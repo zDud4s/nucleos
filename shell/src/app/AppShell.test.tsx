@@ -220,3 +220,40 @@ describe("AppShell - the quota notch", () => {
     expect(document.querySelector(".quota-notch")).toBeNull();
   });
 });
+
+/* ------------------------------------------------------ voice shortcuts, any tab -- */
+
+describe("AppShell - the voice shortcuts", () => {
+  const CHORDS = { hotkey: "Ctrl+Alt+D", memo_hotkey: "Ctrl+Alt+M", conversation_hotkey: "Ctrl+Alt+C", capture_hotkey: "Ctrl+Alt+N" };
+  const registrations = () =>
+    vi.mocked(invoke).mock.calls.filter(([command]) => command === "voice_register_hotkeys");
+
+  function withVoiceConfig() {
+    const rest = daemonFetch(daemonState());
+    daemon.apiFetch.mockImplementation(async (path: string, init?: RequestInit) =>
+      path.startsWith("/voice/config") ? CHORDS : rest(path, init),
+    );
+    vi.mocked(invoke).mockImplementation(async (command: string) =>
+      command === "voice_register_hotkeys" ? [] : command === "notch_mode" ? "global" : null,
+    );
+  }
+
+  it("registers the chords with the Voz tab never mounted", async () => {
+    withVoiceConfig();
+    await renderApp({ initialPath: "/" });
+    await screen.findByRole("navigation", { name: "Sections" });
+    await waitFor(() => expect(registrations()).toHaveLength(1));
+    expect(registrations()[0][1]).toEqual({
+      dictation: "Ctrl+Alt+D", memo: "Ctrl+Alt+M", conversation: "Ctrl+Alt+C", capture: "Ctrl+Alt+N",
+    });
+  });
+
+  it("does not register a second time when the Voz tab mounts", async () => {
+    withVoiceConfig();
+    await renderApp({ initialPath: "/voice" });
+    await screen.findByRole("navigation", { name: "Sections" });
+    await waitFor(() => expect(registrations()).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(registrations()).toHaveLength(1);
+  });
+});
