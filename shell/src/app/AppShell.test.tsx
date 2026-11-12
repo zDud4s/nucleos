@@ -233,6 +233,9 @@ describe("AppShell - the voice shortcuts", () => {
     daemon.apiFetch.mockImplementation(async (path: string, init?: RequestInit) =>
       path.startsWith("/voice/config") ? CHORDS : rest(path, init),
     );
+    // The `invoke` mock is module-wide and nothing resets it between tests: without this the second
+    // test counts the first test's registration too.
+    vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockImplementation(async (command: string) =>
       command === "voice_register_hotkeys" ? [] : command === "notch_mode" ? "global" : null,
     );
