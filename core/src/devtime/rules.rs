@@ -1398,4 +1398,165 @@ mod tests {
         .await;
         assert_eq!(skipped, RulesPassStats::default());
     }
+
+    // --- whole-engine replays (spec §9): the real families, content-free scripts -----------------
+
+    /// A content-free session: only program classes, hashes, outcomes and times, no prompt or output.
+    /// It holds an A1 cycle (fail, edit, green) and an A3 (the same formatter failing then passing).
+    const REPLAY: &str = r#"
+        turn main 0
+        bash main 10+2 prog="cargo test" out=error exit=101 aid=red
+        edit main 20+1 path=core/src/a.rs aid=fix
+        bash main 40+2 prog="cargo test" aid=green
+        bash main 50+2 prog="cargo fmt" hash=h2 out=error exit=1 aid=f
+        bash main 60+2 prog="cargo fmt" hash=h2 aid=p
+    "#;
+
+    /// What a finding says apart from where it is stored: rule, attempts, confidence, repeats, cost.
+    fn shape(f: &Finding) -> (&'static str, Vec<String>, &'static str, i64, i64) {
+        (
+            f.rule_id,
+            f.attempt_ids.clone(),
+            f.confidence.as_str(),
+            f.count,
+            f.cost_ms,
+        )
+    }
+
+    #[test]
+    fn golden_replay_through_every_real_family() {
+        let cfg = DevtimeRulesConfig::default();
+        let facts = script(REPLAY).facts(&cfg);
+        let output = evaluate(&facts, &cfg);
+
+        let a1: Vec<_> = output.findings.iter().filter(|f| f.rule_id == "A1").collect();
+        assert_eq!(a1.len(), 1, "{:?}", rule_ids(&output));
+        assert_eq!(
+            shape(a1[0]),
+            ("A1", vec!["red".to_string(), "green".to_string()], "exact", 1, 28_000)
+        );
+        assert!(
+            output.findings.iter().any(|f| f.rule_id == "A3"),
+            "the formatter failing and then passing is A3: {:?}",
+            rule_ids(&output)
+        );
+        for deferred in ["C4", "D11", "E1", "E2"] {
+            assert!(
+                !rule_ids(&output).contains(&deferred),
+                "{deferred} is deferred or needs the hook"
+            );
+        }
+        // The engine keeps no state: the same facts give the same findings, in the same order.
+        let again = evaluate(&script(REPLAY).facts(&cfg), &cfg);
+        let shapes = |o: &RuleOutput| o.findings.iter().map(shape).collect::<Vec<_>>();
+        assert_eq!(shapes(&output), shapes(&again));
+    }
+
+    #[tokio::test]
+    async fn real_pass_has_no_state_between_cycles() {
+        let pool = test_pool().await;
+        let cfg = DevtimeRulesConfig::default();
+        script(REPLAY).persist(&pool, "p1").await.unwrap();
+        let touched: BTreeSet<String> = ["s1".to_string()].into_iter().collect();
+
+        let first_run = pass(&pool, &cfg, &touched, FAMILIES).await;
+        assert_eq!(first_run.sessions_ruled, 1);
+        assert_eq!(first_run.families_panicked, 0);
+        let first = snapshot(&pool).await;
+        assert!(
+            first
+                .iter()
+                .any(|line| line.starts_with("finding") && line.contains("\"A1\"")),
+            "{first:?}"
+        );
+        assert!(
+            first
+                .iter()
+                .any(|line| line.starts_with("span") && line.contains("\"A1\"")),
+            "the span carries the rule id: {first:?}"
+        );
+        assert!(
+            first
+                .iter()
+                .any(|line| line.starts_with("mark") && line.contains("\"A1\"")),
+            "the attempt carries the rule id: {first:?}"
+        );
+
+        // Ruled again from the stored rows alone, any number of times: the same rows.
+        for _ in 0..2 {
+            assert_eq!(pass(&pool, &cfg, &touched, FAMILIES).await.sessions_ruled, 1);
+            assert_eq!(snapshot(&pool).await, first);
+        }
+    }
+
+    /// The same work, once on the main lane (an app chat) and once on a subagent's own lane.
+    #[test]
+    fn subagent_lane_and_app_chat_lane_give_the_same_findings() {
+        let cfg = DevtimeRulesConfig::default();
+        let work = |lane: &str| {
+            format!(
+                r#"
+                turn main 0
+                agent main 1+90 type=wf-executor id=ag1 aid=ag
+                bash {lane} 10+2 prog="cargo test" out=error exit=101 aid=red
+                edit {lane} 20+1 path=core/src/a.rs aid=fix
+                bash {lane} 40+2 prog="cargo test" aid=green
+                bash {lane} 50+2 prog="cargo fmt" hash=h2 out=error exit=1 aid=f
+                bash {lane} 60+2 prog="cargo fmt" hash=h2 aid=p
+                "#
+            )
+        };
+        let on = |lane: &str| {
+            let facts = script(&work(lane)).facts(&cfg);
+            let output = evaluate(&facts, &cfg);
+            output
+                .findings
+                .iter()
+                .filter(|f| f.lane == lane && ["A1", "A3", "A8"].contains(&f.rule_id))
+                .map(shape)
+                .collect::<Vec<_>>()
+        };
+        let chat = on("main");
+        let sub = on("agent:ag1");
+        assert!(
+            chat.iter().any(|f| f.0 == "A1"),
+            "the app-chat lane finds the cycle: {chat:?}"
+        );
+        assert_eq!(chat, sub, "a subagent's transcript rules the same as a chat's");
+    }
+
+    /// E2 exists only as an adapter on the opt-in permissions hook: without the hook the rule cannot be
+    /// detected, and the engine must say nothing rather than guess (the report states this, spec §3).
+    #[test]
+    fn e2_is_undetectable_without_the_permission_hook() {
+        let cfg = DevtimeRulesConfig::default();
+        let parsed = script(REPLAY);
+        let families: &[(char, FamilyFn)] = &[('E', mixed as FamilyFn)];
+        for hook in [false, true] {
+            let facts = parsed.facts_with(
+                &cfg,
+                AdapterSources {
+                    permission_hook: hook,
+                    heavy_log: false,
+                },
+            );
+            assert_eq!(
+                rule_ids(&evaluate_with(&facts, &cfg, families)).contains(&"E2"),
+                hook,
+                "E2 is reported exactly when the hook is present"
+            );
+        }
+        // Whatever the hook says, no real family invents an E2 or a deferred finding by itself.
+        let hooked = parsed.facts_with(
+            &cfg,
+            AdapterSources {
+                permission_hook: true,
+                heavy_log: true,
+            },
+        );
+        assert!(
+            !rule_ids(&evaluate(&hooked, &cfg)).contains(&"E2"),
+            "E2 needs the hook's own records, which the base families do not read"
+        );
+    }
 }
