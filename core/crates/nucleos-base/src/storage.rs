@@ -561,8 +561,15 @@ mod tests {
         }
     }
 
+    /// Serialises the tests that reach `settle_write`'s ERROR callsite. Tracing caches a callsite's
+    /// interest per process, so a sibling test hitting it (with no subscriber) while the capturing
+    /// scope below is installed can leave it cached as "never" and starve the sink.
+    static SETTLE_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; the lock only orders two tests
     async fn settle_write_gives_up_after_three_busy_attempts_and_says_so() {
+        let _serial = SETTLE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_dir, _holder, other) = locked_database().await;
         let sink = LogSink::default();
         let subscriber = tracing_subscriber::fmt()
@@ -596,7 +603,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn settle_write_does_not_retry_an_error_that_is_not_busy() {
+        let _serial = SETTLE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let pool = crate::testdb::fresh_pool().await;
         let mut calls = 0u32;
         let landed = settle_write("test row", 1, || {
