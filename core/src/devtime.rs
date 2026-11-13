@@ -1677,6 +1677,25 @@ mod tests {
         assert_eq!(dump(&h.pool).await, first);
     }
 
+    /// Spec §4: the derived tables outlive the transcript. The CLI deletes old transcripts; a cycle
+    /// that no longer finds one must leave every row it produced, offsets included, as it was.
+    #[tokio::test]
+    async fn derived_data_survives_the_deletion_of_its_transcript() {
+        let h = harness(&["background", "parallel"]).await;
+        let cfg = cycle_config();
+        ingest_cycle(&h.pool, &cfg, &h.projects).await;
+        let before = dump(&h.pool).await;
+        assert!(before.iter().any(|l| l.starts_with("devtime_spans")));
+        assert!(before.iter().any(|l| l.starts_with("devtime_attempts")));
+
+        let file = proj_file(&h, "s-par.jsonl");
+        std::fs::remove_file(&file).unwrap();
+        let after = ingest_cycle(&h.pool, &cfg, &h.projects).await;
+        assert_eq!(after.lines_read, 0);
+        assert_eq!(after.files_failed, 0);
+        assert_eq!(dump(&h.pool).await, before, "nothing was derived away");
+    }
+
     #[tokio::test]
     async fn unmapped_and_daemon_sessions_are_counted_not_ingested() {
         let h = harness(&["daemon", "unmapped"]).await;
