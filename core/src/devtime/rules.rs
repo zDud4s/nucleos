@@ -1429,11 +1429,21 @@ mod tests {
         let facts = script(REPLAY).facts(&cfg);
         let output = evaluate(&facts, &cfg);
 
-        let a1: Vec<_> = output.findings.iter().filter(|f| f.rule_id == "A1").collect();
+        let a1: Vec<_> = output
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "A1")
+            .collect();
         assert_eq!(a1.len(), 1, "{:?}", rule_ids(&output));
         assert_eq!(
             shape(a1[0]),
-            ("A1", vec!["red".to_string(), "green".to_string()], "exact", 1, 28_000)
+            (
+                "A1",
+                vec!["red".to_string(), "green".to_string()],
+                "exact",
+                1,
+                28_000
+            )
         );
         assert!(
             output.findings.iter().any(|f| f.rule_id == "A3"),
@@ -1484,7 +1494,10 @@ mod tests {
 
         // Ruled again from the stored rows alone, any number of times: the same rows.
         for _ in 0..2 {
-            assert_eq!(pass(&pool, &cfg, &touched, FAMILIES).await.sessions_ruled, 1);
+            assert_eq!(
+                pass(&pool, &cfg, &touched, FAMILIES).await.sessions_ruled,
+                1
+            );
             assert_eq!(snapshot(&pool).await, first);
         }
     }
@@ -1522,7 +1535,10 @@ mod tests {
             chat.iter().any(|f| f.0 == "A1"),
             "the app-chat lane finds the cycle: {chat:?}"
         );
-        assert_eq!(chat, sub, "a subagent's transcript rules the same as a chat's");
+        assert_eq!(
+            chat, sub,
+            "a subagent's transcript rules the same as a chat's"
+        );
     }
 
     /// E2 exists only as an adapter on the opt-in permissions hook: without the hook the rule cannot be
