@@ -757,6 +757,8 @@ pub struct RuleView {
     pub prior: f64,
     pub eligible: bool,
     pub low_precision: bool,
+    /// A correlation, not a proof (spec §5.7): the view shows it with `n_cases` as its case count.
+    pub hypothesis: bool,
 }
 
 pub fn rule_view(p: &RulePrecision, cfg: &DevtimeRulesConfig) -> RuleView {
@@ -770,6 +772,7 @@ pub fn rule_view(p: &RulePrecision, cfg: &DevtimeRulesConfig) -> RuleView {
         prior: p.prior,
         eligible: p.eligible,
         low_precision: enough && p.precision.is_some_and(|value| value < cfg.precision.floor),
+        hypothesis: crate::devtime::rules::rule(&p.rule_id).is_some_and(|rule| rule.hypothesis),
     }
 }
 
@@ -1714,6 +1717,16 @@ mod tests {
             (view.precision, view.low_precision, view.n_cases),
             (None, false, 3)
         );
+    }
+
+    #[test]
+    fn only_d12_is_shown_as_a_hypothesis_with_its_case_count() {
+        let mut d12 = counts(4, 0);
+        d12.rule_id = "D12".into();
+        let view = rule_view(&d12, &precision_cfg());
+        assert!(view.hypothesis);
+        assert_eq!(view.n_cases, 4);
+        assert!(!rule_view(&counts(4, 0), &precision_cfg()).hypothesis);
     }
 
     #[test]
