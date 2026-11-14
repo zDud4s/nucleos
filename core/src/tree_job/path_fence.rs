@@ -64,7 +64,7 @@ pub(super) fn check_leaf_diff(
     let mut reasons = Vec::new();
     if !outside.is_empty() {
         reasons.push(format!(
-            "it changed files outside its declared paths [{}]: {}. Move that change to the branch that owns those paths, or have the parent widen this branch's paths",
+            "it changed files outside its declared paths [{}]: {}. Move that change to the branch that owns those paths, or have the parent widen this branch's paths. A leaf that finds a problem outside its owned paths must report it with task_report, do not fix it",
             paths.join(", "),
             outside.join(", ")
         ));
@@ -370,6 +370,11 @@ mod tests {
         let reason = check_leaf_diff(&owned(), &changed, &[]).unwrap_err();
         assert!(reason.contains("core/src/role_policy.rs"), "{reason}");
         assert!(!reason.contains("execution/a.rs"), "{reason}");
+        assert!(
+            reason.contains("report it with task_report, do not fix it"),
+            "{reason}"
+        );
+        assert_eq!(files_named_in(&reason), s(&["core/src/role_policy.rs"]));
     }
 
     #[test]
