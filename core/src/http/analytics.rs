@@ -657,7 +657,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(summary.leaks.len(), 1);
-        assert_eq!(summary.leaks[0].cases, 2, "k3 is marked, k4 is another project");
+        assert_eq!(
+            summary.leaks[0].cases, 2,
+            "k3 is marked, k4 is another project"
+        );
         assert_eq!(summary.leaks[0].example_finding_key, "k2", "the heaviest");
         assert!(summary.text.contains("A1") && summary.text.contains("2 cases"));
         let none = super::top_leaks(&pool, &Default::default(), "gamma", now)
