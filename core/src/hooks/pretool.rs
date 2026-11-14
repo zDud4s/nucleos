@@ -83,6 +83,266 @@ fn command_runs_git_push(command: &str) -> bool {
         })
 }
 
+/// The git subcommands that change the index, the history or the working tree of a checkout.
+const CHECKOUT_MUTATORS: [&str; 10] = [
+    "commit",
+    "add",
+    "checkout",
+    "reset",
+    "stash",
+    "merge",
+    "rebase",
+    "cherry-pick",
+    "switch",
+    "revert",
+];
+
+/// `path` (joined onto `base` when relative) as one lexical, slash-separated, `..`-resolved
+/// string without its leading `/`; `None` when a `..` climbs above the first segment.
+fn lexical_absolute(path: &str, base: &Path) -> Option<String> {
+    let strip = |text: String| match text.strip_prefix("//?/") {
+        Some(rest) if cfg!(windows) => rest.to_owned(),
+        _ => text,
+    };
+    let path = strip(path.replace('\\', "/"));
+    let full = if crate::governance::classifier::is_absolute_path(&path) {
+        path
+    } else {
+        let base = strip(base.to_string_lossy().replace('\\', "/"));
+        format!("{}/{path}", base.trim_end_matches('/'))
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in full.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Whether `path` is `root` or lies under it (both from `lexical_absolute`).
+fn lexically_within(root: &str, path: &str) -> bool {
+    let fold = |text: &str| {
+        if cfg!(windows) {
+            text.to_ascii_lowercase()
+        } else {
+            text.to_owned()
+        }
+    };
+    let (root, path) = (fold(root), fold(path));
+    path == root || path.starts_with(&format!("{root}/"))
+}
+
+/// The checkout a run works in: the nearest ancestor of `cwd` holding a `.git`, else `cwd`.
+fn worktree_root(cwd: &Path) -> std::path::PathBuf {
+    cwd.ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(cwd)
+        .to_path_buf()
+}
+
+/// Whether the HEAD of the checkout at `root` is a symbolic ref to an integration branch. `.git`
+/// is a file in a linked worktree (`gitdir: <path>`) and a directory in a main checkout.
+/// Fail-open: anything unreadable is `false`.
+fn head_is_integration_branch(root: &Path) -> bool {
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_file() {
+        let Ok(text) = std::fs::read_to_string(&dot_git) else {
+            return false;
+        };
+        let Some(dir) = text.trim().strip_prefix("gitdir:") else {
+            return false;
+        };
+        root.join(dir.trim())
+    } else {
+        dot_git
+    };
+    let Ok(head) = std::fs::read_to_string(git_dir.join("HEAD")) else {
+        return false;
+    };
+    head.trim()
+        .strip_prefix("ref: refs/heads/")
+        .is_some_and(|branch| matches!(branch, "master" | "main"))
+}
+
+fn node_checkout_deny(what: &str) -> Json<Decision> {
+    Json(Decision {
+        decision: "deny".to_owned(),
+        reason: format!(
+            "a node run works only inside its own worktree: {what}. Never touch the main \
+             checkout or the integration branch; the orchestrator lands your work. If you \
+             truly need it, close the node as blocked and give the reason."
+        ),
+    })
+}
+
+/// Keeps a node run inside its own worktree (ticket #44): a Write/Edit/NotebookEdit outside it, and
+/// a mutating `git` aimed outside it (`-C`, `--git-dir`, `--work-tree`, `cd`) or run where HEAD is
+/// the integration branch, are refused before the classifier. The project's state directory (the
+/// node's handoff report, declared docs) stays writable. `None` for a run with
+/// no node, one not in flight (no `cwd`), and anything that stays inside: fail-open.
+async fn node_checkout_decision(
+    state: &AppState,
+    payload: &PreToolUsePayload,
+    run_id: i64,
+    cwd: Option<&Path>,
+) -> Option<Json<Decision>> {
+    let tool = payload.tool_name.as_str();
+    let is_write = crate::governance::classifier::WRITE_TOOLS.contains(&tool)
+        || matches!(tool, "MultiEdit" | "NotebookEdit");
+    let is_shell = matches!(tool, "Bash" | "PowerShell");
+    if !is_write && !is_shell {
+        return None;
+    }
+    let cwd = cwd?;
+    let facts = run_cache::run_facts(state, run_id, true).await.ok()??;
+    let node = facts.node.as_ref()?;
+    let root = worktree_root(cwd);
+    let root_text = lexical_absolute(&root.to_string_lossy(), Path::new("/"))?;
+
+    if is_write {
+        let mut allowed_dirs: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(machine) = state.machine_config_root.as_deref() {
+            allowed_dirs.push(machine.to_path_buf());
+            allowed_dirs.extend(
+                node.project_id
+                    .as_deref()
+                    .and_then(|project| crate::project::state::dir(machine, project)),
+            );
+        }
+        allowed_dirs.extend(
+            crate::agents::prefix::project_root_from(cwd)
+                .and_then(|project| crate::agents::prefix::state_dir_for(&project)),
+        );
+        let allowed_dirs: Vec<String> = allowed_dirs
+            .iter()
+            .filter_map(|dir| lexical_absolute(&dir.to_string_lossy(), Path::new("/")))
+            .collect();
+        let outside = ["file_path", "notebook_path"]
+            .iter()
+            .filter_map(|key| payload.tool_input.get(*key).and_then(Value::as_str))
+            .any(|path| match lexical_absolute(path, &root) {
+                None => true,
+                Some(path) => {
+                    !lexically_within(&root_text, &path)
+                        && !allowed_dirs.iter().any(|dir| lexically_within(dir, &path))
+                }
+            });
+        return outside.then(|| node_checkout_deny("this path lies outside it"));
+    }
+
+    let command = payload.tool_input.get("command").and_then(Value::as_str)?;
+    for segment in crate::execution::vcs::directed_segments(command) {
+        let mut words = crate::governance::classifier::shell_words(&segment.command).into_iter();
+        let is_git = words.next().is_some_and(|word| {
+            word.rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("git"))
+        });
+        if !is_git {
+            continue;
+        }
+        let mut targets: Vec<String> = Vec::new();
+        let mut subcommand: Option<String> = None;
+        while let Some(word) = words.next() {
+            if matches!(word.as_str(), "-C" | "--git-dir" | "--work-tree") {
+                targets.extend(words.next());
+            } else if let Some(value) = word
+                .strip_prefix("--git-dir=")
+                .or_else(|| word.strip_prefix("--work-tree="))
+            {
+                targets.push(value.to_owned());
+            } else if matches!(word.as_str(), "-c" | "--namespace") {
+                words.next();
+            } else if !word.starts_with('-') {
+                subcommand = Some(word.to_ascii_lowercase());
+                break;
+            }
+        }
+        let Some(subcommand) = subcommand.filter(|name| CHECKOUT_MUTATORS.contains(&name.as_str()))
+        else {
+            continue;
+        };
+        let base = match &segment.dir {
+            crate::execution::vcs::SegmentDir::Session => cwd.to_path_buf(),
+            crate::execution::vcs::SegmentDir::Steps(steps) => {
+                crate::execution::vcs::resolve_segment_dir(cwd, steps)
+            }
+            crate::execution::vcs::SegmentDir::Unfollowable(_) => {
+                return Some(node_checkout_deny(
+                    "this git command runs in a directory that cannot be followed",
+                ));
+            }
+        };
+        let aimed_outside = std::iter::once(base.to_string_lossy().into_owned())
+            .chain(targets)
+            .any(|dir| {
+                lexical_absolute(&dir, &base).is_none_or(|dir| !lexically_within(&root_text, &dir))
+            });
+        if aimed_outside {
+            return Some(node_checkout_deny(
+                "this git command is aimed at a directory outside it",
+            ));
+        }
+        if !matches!(subcommand.as_str(), "checkout" | "switch") && head_is_integration_branch(&root)
+        {
+            return Some(node_checkout_deny(
+                "its HEAD is the integration branch, so this git command would change it",
+            ));
+        }
+    }
+    None
+}
+
+/// The replacement input that routes a recognized test/check/build command of an in-flight run
+/// through `--filter-run`, or `None` for anything else. Best effort: never panics, and a failure
+/// to read anything simply leaves the command untouched.
+pub(super) async fn filter_rewrite(
+    state: &AppState,
+    run_id: i64,
+    tool_name: &str,
+    tool_input: &Value,
+) -> Option<Value> {
+    if !state
+        .run_handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&run_id)
+    {
+        return None;
+    }
+    let project_id: Option<String> = run_cache::run_facts(state, run_id, true)
+        .await
+        .ok()??
+        .project_id
+        .clone();
+    let kinds = match project_id.as_deref() {
+        Some(pid) => crate::project::rules::autopilot(pid)
+            .map(|r| r.command_kinds)
+            .unwrap_or_default(),
+        None => crate::config::CommandKinds::default(),
+    };
+    let command = tool_input.get("command").and_then(Value::as_str)?;
+    if crate::governance::command_kind::kind_of(command, classifier::shell_for(tool_name), &kinds)
+        == crate::governance::command_kind::Kind::Other
+    {
+        return None;
+    }
+    // A replaced binary names a path that no longer exists (Linux: "<path> (deleted)"): fail open.
+    let exe = std::env::current_exe().ok().filter(|p| p.is_file())?;
+    let data = crate::daemon_client::data_dir()?;
+    crate::execution::output_filter::rewrite_input(
+        tool_name,
+        tool_input,
+        &exe,
+        &crate::execution::output_filter::run_log_dir(&data, run_id),
+    )
+}
+
 /// `pretooluse_decision` with the moment the request began taken as a parameter, so the budget the
 /// judge may spend (`judge_wait`) can be tested without sleeping through the probes that use it up.
 pub(super) async fn pretooluse_decision_from(
@@ -325,6 +585,14 @@ pub(super) async fn pretooluse_decision_from(
     // path, at any fill, before the classifier (which refuses writes outside the cwd) and the
     // node scope fence.
     if let Some(decision) = node_context::own_report_decision(&state, &payload, run_id).await {
+        return decision;
+    }
+
+    // A node run stays in its own worktree (ticket #44): no write outside it, no mutating git aimed
+    // at the main checkout or run on the integration branch. After the report allowance above.
+    if let Some(decision) =
+        node_checkout_decision(&state, &payload, run_id, cwd.as_deref().map(Path::new)).await
+    {
         return decision;
     }
 
@@ -1632,6 +1900,119 @@ mod tests {
 
     fn assert_allowed(decision: &Decision, what: &str) {
         assert_eq!(decision.decision, "allow", "{what}: {}", decision.reason);
+    }
+
+    /// A main checkout (`main/.git` a directory, HEAD on master) and a linked worktree of it
+    /// (`wt/.git` a file) whose HEAD is `wt_head`, under one temp dir.
+    fn checkout_pair(wt_head: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        let admin = main.join(".git").join("worktrees").join("wt");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(main.join(".git").join("HEAD"), "ref: refs/heads/master\n").unwrap();
+        std::fs::write(admin.join("HEAD"), format!("ref: refs/heads/{wt_head}\n")).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", admin.to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
+        (tmp, main, wt)
+    }
+
+    /// `node_checkout_decision` for a node run whose cwd is `cwd`: `Some(reason)` on a refusal.
+    async fn checkout_refusal(cwd: &Path, tool: &str, input: Value) -> Option<String> {
+        let state = test_state().await;
+        let (run_id, _, _) = seed_node_run(&state, "worktree", "leaf", Some(1_000)).await;
+        sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+            .bind(cwd.to_str().unwrap())
+            .bind(run_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let payload = payload(run_id, tool, input);
+        node_checkout_decision(&state, &payload, run_id, Some(cwd))
+            .await
+            .map(|Json(decision)| {
+                assert_eq!(decision.decision, "deny");
+                decision.reason
+            })
+    }
+
+    #[tokio::test]
+    async fn a_node_run_may_write_inside_its_worktree_but_not_into_the_main_checkout() {
+        let (_tmp, main, wt) = checkout_pair("tree/x");
+        let inside = json!({"file_path": wt.join("src").join("lib.rs").to_str().unwrap()});
+        assert_eq!(checkout_refusal(&wt, "Write", inside).await, None);
+        let relative = json!({"file_path": "src/lib.rs"});
+        assert_eq!(checkout_refusal(&wt, "Edit", relative).await, None);
+        for (tool, key) in [
+            ("Write", "file_path"),
+            ("Edit", "file_path"),
+            ("NotebookEdit", "notebook_path"),
+        ] {
+            let outside = json!({ key: main.join("src").join("lib.rs").to_str().unwrap() });
+            let reason = checkout_refusal(&wt, tool, outside).await;
+            assert!(reason.is_some_and(|r| r.contains("own worktree")), "{tool}");
+        }
+        let climbing = json!({"file_path": "../main/src/lib.rs"});
+        assert!(checkout_refusal(&wt, "Write", climbing).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_node_run_may_not_aim_a_mutating_git_at_the_main_checkout() {
+        let (_tmp, main, wt) = checkout_pair("tree/x");
+        let main_dir = main.to_str().unwrap().replace('\\', "/");
+        for command in [
+            format!("git -C {main_dir} commit -m x"),
+            format!("cd {main_dir} && git add ."),
+            format!("git --git-dir={main_dir}/.git --work-tree={main_dir} commit -m x"),
+            "git -C ../main reset --hard".to_owned(),
+        ] {
+            let refusal = checkout_refusal(&wt, "Bash", json!({ "command": command })).await;
+            assert!(refusal.is_some(), "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_run_on_a_tree_branch_may_commit_in_its_worktree() {
+        let (_tmp, _main, wt) = checkout_pair("tree/x");
+        for command in [
+            "git commit -m x",
+            "git add -A && git commit -m x",
+            "git status",
+            "git -C . log -1",
+        ] {
+            let refusal = checkout_refusal(&wt, "Bash", json!({ "command": command })).await;
+            assert_eq!(refusal, None, "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_run_whose_head_is_the_integration_branch_may_not_change_it() {
+        let (_tmp, _main, wt) = checkout_pair("master");
+        let refusal = checkout_refusal(&wt, "Bash", json!({"command": "git commit -m x"})).await;
+        assert!(refusal.is_some_and(|r| r.contains("integration branch")));
+        // Leaving the branch is the way out, and reading it is harmless.
+        for command in ["git checkout -b tree/y", "git log -1"] {
+            let refusal = checkout_refusal(&wt, "Bash", json!({ "command": command })).await;
+            assert_eq!(refusal, None, "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_with_no_node_is_not_held_to_a_worktree() {
+        let (_tmp, main, wt) = checkout_pair("master");
+        let state = test_state().await;
+        let run_id = seed_run(&state, "worktree", None).await;
+        let input = json!({"file_path": main.join("a.rs").to_str().unwrap()});
+        let payload = payload(run_id, "Write", input);
+        assert!(
+            node_checkout_decision(&state, &payload, run_id, Some(&wt))
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
