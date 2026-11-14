@@ -1110,6 +1110,7 @@ pub async fn post_verify_status(
         .map_err(database_error)?
     {
         Some((_, owner)) if may_read(caller, &owner) => {}
+        Some((_, owner)) if run_reads_tree_gate(&state.pool, caller, &owner).await => {}
         _ => return Err(not_found()),
     }
     let wait = status_hold(args.wait, args.wait_secs);
@@ -1123,6 +1124,34 @@ pub async fn post_verify_status(
         }
         None => Err(not_found()),
     }
+}
+
+/// The tree gate files its tickets as `job:<scope_caller_id(tree_job_id)>`, not as the run that
+/// launched it, so `may_read` alone would hide a tree's own gate verdict from the node's run. A run
+/// reads such a row when the tree its work node belongs to is the one the label names.
+async fn run_reads_tree_gate(pool: &SqlitePool, caller: Caller, row_caller: &str) -> bool {
+    let Caller::Run(run_id) = caller else {
+        return false;
+    };
+    if !row_caller.starts_with("job:") {
+        return false;
+    }
+    let trees: Vec<Option<String>> = match sqlx::query_scalar(
+        "SELECT tree_job_id FROM work_nodes WHERE run_id = CAST(? AS TEXT)",
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(trees) => trees,
+        Err(error) => {
+            tracing::warn!(%error, run_id, "could not look up the tree of a run");
+            return false;
+        }
+    };
+    trees.into_iter().flatten().any(|tree| {
+        Caller::Job(crate::tree_job::landing::scope_caller_id(&tree)).label() == row_caller
+    })
 }
 
 /// A finished ticket handed back to the run that asked for it is a verdict that run has seen, so
@@ -2400,10 +2429,33 @@ tests:
         const RUN: i64 = 987_001;
         let f = fixture(Some(&plain_map()), None, true).await;
         let id = submit(&f.ex, Caller::Owner, &own_core(&f)).await.unwrap();
-        let state = AppState {
+        let state = test_state(f.pool.clone());
+        wake::spawn_watch(state, id, RUN);
+        finished(&f.pool, id).await;
+
+        let delivered = || {
+            DELIVERED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|entry| **entry == (RUN, id))
+                .count()
+        };
+        let started = Instant::now();
+        while delivered() == 0 {
+            assert!(started.elapsed() < WAIT, "the verdict was never delivered");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Long enough for a second delivery, were the watcher to loop past a done ticket.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(delivered(), 1);
+    }
+
+    fn test_state(pool: SqlitePool) -> AppState {
+        AppState {
             startup_config: Default::default(),
             token: crate::auth::Token("test-token".into()),
-            pool: f.pool.clone(),
+            pool,
             channels: Default::default(),
             runner: Arc::new(crate::execution::runner::FakeCommandRunner::default()),
             triage_runner: None,
@@ -2431,26 +2483,55 @@ tests:
             turns: Default::default(),
             progress_timeout: crate::state::DEFAULT_PROGRESS_TIMEOUT,
             run_timeout: crate::state::DEFAULT_RUN_TIMEOUT,
-        };
-        wake::spawn_watch(state, id, RUN);
-        finished(&f.pool, id).await;
-
-        let delivered = || {
-            DELIVERED
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|entry| **entry == (RUN, id))
-                .count()
-        };
-        let started = Instant::now();
-        while delivered() == 0 {
-            assert!(started.elapsed() < WAIT, "the verdict was never delivered");
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        // Long enough for a second delivery, were the watcher to loop past a done ticket.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert_eq!(delivered(), 1);
+    }
+
+    async fn link_node(pool: &SqlitePool, node: &str, run: i64, tree: &str) {
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id, \
+             tree_job_id, created_at, updated_at) \
+             VALUES (?, ?, 1, 'leaf', 't', 'g', 'running', ?, ?, '2026-11-14T00:00:00Z', \
+             '2026-11-14T00:00:00Z')",
+        )
+        .bind(node)
+        .bind(tree)
+        .bind(run.to_string())
+        .bind(tree)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn status_as(state: &AppState, run: i64, ticket: i64) -> Result<(), StatusCode> {
+        post_verify_status(
+            State(state.clone()),
+            Extension(Scope::Run(run)),
+            Json(StatusArgs {
+                ticket,
+                wait: false,
+                wait_secs: None,
+            }),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|(status, _)| status)
+    }
+
+    #[tokio::test]
+    async fn a_run_reads_the_gate_ticket_of_its_own_tree_only() {
+        let f = fixture(Some(&plain_map()), None, true).await;
+        let tree = "tree-37-a";
+        let label = Caller::Job(crate::tree_job::landing::scope_caller_id(tree));
+        let id = submit(&f.ex, label, &own_core(&f)).await.unwrap();
+        finished(&f.pool, id).await;
+        link_node(&f.pool, "node-own", 501, tree).await;
+        link_node(&f.pool, "node-other", 502, "tree-37-b").await;
+        let state = test_state(f.pool.clone());
+
+        assert_eq!(status_as(&state, 501, id).await, Ok(()));
+        assert_eq!(status_as(&state, 502, id).await, Err(StatusCode::NOT_FOUND));
+        // A run with no work node is no tree's run.
+        assert_eq!(status_as(&state, 503, id).await, Err(StatusCode::NOT_FOUND));
     }
 
     async fn insert_run(pool: &SqlitePool, project: &str, cwd: Option<&str>) -> i64 {
