@@ -561,38 +561,54 @@ mod tests {
         }
     }
 
+    /// The process-wide capture of everything this test binary logs, installed on first use.
+    ///
+    /// A scoped (`set_default`) subscriber cannot be made deterministic here: tracing caches each
+    /// callsite's interest per process, and sibling tests running on other threads register and
+    /// rebuild callsites against whatever dispatchers exist at that instant, so the ERROR callsite
+    /// could be left cached as "never" for the capturing thread. A global subscriber is part of
+    /// every interest computation on every thread, so no ordering of the other tests can starve it.
+    /// Nothing else in this crate's tests installs a global subscriber (`logging::init` is not
+    /// called from a test; its own test uses a scoped one, which only wins on its own thread).
+    fn captured_logs() -> &'static LogSink {
+        static CAPTURE: std::sync::OnceLock<LogSink> = std::sync::OnceLock::new();
+        CAPTURE.get_or_init(|| {
+            let sink = LogSink::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(sink.clone())
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other test in this crate may install a global subscriber");
+            sink
+        })
+    }
+
     #[tokio::test]
     async fn settle_write_gives_up_after_three_busy_attempts_and_says_so() {
+        let sink = captured_logs();
         let (_dir, _holder, other) = locked_database().await;
-        let sink = LogSink::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(sink.clone())
-            .with_ansi(false)
-            .finish();
         let mut calls = 0u32;
-        let landed = {
-            // Scoped and thread-local: sound because `#[tokio::test]` polls on this thread.
-            let _scope = tracing::subscriber::set_default(subscriber);
-            // Callsites cache their interest per process: another test's subscriber (or none) may
-            // have registered the ERROR callsite as "never", so recompute it for this scope.
-            tracing::callsite::rebuild_interest_cache();
-            settle_write("test row", 42, || {
-                calls += 1;
-                let other = other.clone();
-                async move {
-                    sqlx::query("INSERT INTO t VALUES (2)")
-                        .execute(&other)
-                        .await
-                }
-            })
-            .await
-        };
+        // A `what` no other test uses, so the assertions read this test's own line.
+        let landed = settle_write("gives-up row", 4242, || {
+            calls += 1;
+            let other = other.clone();
+            async move {
+                sqlx::query("INSERT INTO t VALUES (2)")
+                    .execute(&other)
+                    .await
+            }
+        })
+        .await;
         assert!(!landed);
         assert_eq!(calls, SETTLE_ATTEMPTS);
         let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-        assert!(logged.contains("ERROR"), "{logged}");
-        assert!(logged.contains("test row"), "{logged}");
-        assert!(logged.contains("42"), "{logged}");
+        let line = logged
+            .lines()
+            .find(|l| l.contains("gives-up row"))
+            .unwrap_or_else(|| panic!("no line names the row: {logged}"));
+        assert!(line.contains("ERROR"), "{line}");
+        assert!(line.contains("4242"), "{line}");
     }
 
     #[tokio::test]
