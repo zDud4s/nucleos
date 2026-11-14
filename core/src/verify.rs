@@ -1090,12 +1090,21 @@ pub async fn post_verify(
     }
 }
 
+/// The answer of `POST /verify/status`: the ticket's own fields, plus the queue it waits in.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StatusAnswer {
+    #[serde(flatten)]
+    pub ticket: Ticket,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<verify_runs::QueueDepth>,
+}
+
 /// `POST /verify/status`: one ticket, waited on like `post_verify` unless `wait` is false.
 pub async fn post_verify_status(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
     Json(args): Json<StatusArgs>,
-) -> Result<Json<Ticket>, (StatusCode, String)> {
+) -> Result<Json<StatusAnswer>, (StatusCode, String)> {
     let caller = Caller::from_scope(&scope).ok_or_else(|| {
         (
             StatusCode::FORBIDDEN,
@@ -1119,7 +1128,15 @@ pub async fn post_verify_status(
     {
         Some((ticket, _)) => {
             mark_seen(&state.pool, caller, &ticket).await;
-            Ok(Json(ticket))
+            // Best effort: the queue depth is context, so a failed read never fails the ticket.
+            let queue = match verify_runs::queue_depth(&state.pool, now_ms()).await {
+                Ok(depth) => Some(depth),
+                Err(error) => {
+                    tracing::warn!(%error, "verify: cannot read the queue depth");
+                    None
+                }
+            };
+            Ok(Json(StatusAnswer { ticket, queue }))
         }
         None => Err(not_found()),
     }
