@@ -15,6 +15,7 @@ import { ErrorNote, Segmented, Skeleton, StaleNote, StatCard } from "../ui";
 import { DetailPanel, MetricCard, QuotaSection, TopRunsSection, metrics, unreachable, type MetricKey } from "./sections";
 import { PipelineSection } from "./PipelineSection";
 import { DevtimeSection } from "./DevtimeSection";
+import { DevtimeView } from "./DevtimeView";
 import "./analytics.css";
 
 /**
@@ -126,7 +127,12 @@ export function AnalyticsView({ projectId, days: asked, onDaysChange, section: a
       {/* Its own query and its own failure: the pipeline never goes down with the run analytics. */}
       {section === "pipeline" ? <PipelineSection projectId={projectId} days={days} /> : null}
       {/* Likewise development time. */}
-      {section === "devtime" ? <DevtimeSection projectId={projectId} days={days} /> : null}
+      {section === "devtime" ? (
+        <>
+          <DevtimeSection projectId={projectId} days={days} />
+          <DevtimeView projectId={projectId} days={days} />
+        </>
+      ) : null}
     </div>
   );
 }
