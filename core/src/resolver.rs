@@ -495,6 +495,12 @@ async fn launch_once(state: &AppState) -> Option<i64> {
         target.as_str(),
         candidate.output_tail.as_deref(),
     );
+    let attempts_before: Option<i64> =
+        sqlx::query_scalar("SELECT resolution_attempts FROM vcs_requests WHERE id = ?")
+            .bind(candidate.id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
     let started = crate::execution::runs::create_resolution_run(
         state,
         prompt,
@@ -568,8 +574,37 @@ async fn launch_once(state: &AppState) -> Option<i64> {
                 %error,
                 "resolver: the conflict could not be handed to an agent"
             );
+            // The count is written by `create_run_with` on a best-effort basis (`let _ =`), so a
+            // write that was lost (a busy database under load) would leave a permanently failing
+            // row at the head of the queue with its attempts unspent. The launcher is the one that
+            // promises the cap, so it backstops it: if the row is still open and unclaimed, and
+            // nobody counted, it counts here.
+            ensure_attempt_spent(&state.pool, candidate.id, attempts_before).await;
             None
         }
+    }
+}
+
+/// Makes sure a failed hand-off cost the request one attempt.
+///
+/// A row `create_run_with` already counted, claimed or settled is left alone; only a still-open,
+/// unclaimed row whose counter has not moved since `attempts_before` is bumped.
+async fn ensure_attempt_spent(pool: &sqlx::SqlitePool, id: i64, attempts_before: Option<i64>) {
+    let Some(before) = attempts_before else {
+        return;
+    };
+    if let Err(error) = sqlx::query(
+        "UPDATE vcs_requests
+            SET resolution_attempts = resolution_attempts + 1
+          WHERE id = ? AND resolution_run_id IS NULL AND settled_at IS NULL
+            AND resolution_attempts = ?",
+    )
+    .bind(id)
+    .bind(before)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(vcs_request_id = id, %error, "resolver: could not count a failed hand-off");
     }
 }
 
