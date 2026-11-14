@@ -2553,9 +2553,7 @@ tests:
             .await
             .expect_err("another tree's node is refused");
         assert_eq!(refused.0, StatusCode::NOT_FOUND);
-        let unlinked = status(503)
-            .await
-            .expect_err("a run in no tree is refused");
+        let unlinked = status(503).await.expect_err("a run in no tree is refused");
         assert_eq!(unlinked.0, StatusCode::NOT_FOUND);
     }
 
