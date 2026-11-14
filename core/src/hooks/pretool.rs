@@ -288,7 +288,8 @@ async fn node_checkout_decision(
                 "this git command is aimed at a directory outside it",
             ));
         }
-        if !matches!(subcommand.as_str(), "checkout" | "switch") && head_is_integration_branch(&root)
+        if !matches!(subcommand.as_str(), "checkout" | "switch")
+            && head_is_integration_branch(&root)
         {
             return Some(node_checkout_deny(
                 "its HEAD is the integration branch, so this git command would change it",
