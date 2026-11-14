@@ -2551,13 +2551,11 @@ tests:
         assert!(status(501).await.is_ok(), "the tree's own node reads it");
         let refused = status(502)
             .await
-            .err()
-            .expect("another tree's node is refused");
+            .expect_err("another tree's node is refused");
         assert_eq!(refused.0, StatusCode::NOT_FOUND);
         let unlinked = status(503)
             .await
-            .err()
-            .expect("a run in no tree is refused");
+            .expect_err("a run in no tree is refused");
         assert_eq!(unlinked.0, StatusCode::NOT_FOUND);
     }
 
