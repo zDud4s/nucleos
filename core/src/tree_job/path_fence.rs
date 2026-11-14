@@ -381,7 +381,10 @@ mod tests {
         let reason = check_leaf_diff(&owned(), &changed, &[]).unwrap_err();
         assert!(reason.contains("core/src/x.rs"), "{reason}");
         assert!(reason.contains("shell/y.ts"), "{reason}");
-        assert!(reason.contains("report it with task_report, do not fix it"), "{reason}");
+        assert!(
+            reason.contains("report it with task_report, do not fix it"),
+            "{reason}"
+        );
         assert_eq!(files_named_in(&reason), s(&["core/src/x.rs", "shell/y.ts"]));
     }
 
