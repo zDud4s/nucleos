@@ -638,7 +638,32 @@ mod tests {
 
     #[tokio::test]
     async fn top_leaks_group_by_rule_skip_not_rework_and_stay_in_the_project() {
-        use crate::devtime::store::fixture::finding;
+        // Inline: `devtime::store::fixture` is cfg(test) of another crate, so not visible from here.
+        async fn finding(
+            pool: &sqlx::SqlitePool,
+            key: &str,
+            project: &str,
+            rule: &str,
+            at: &str,
+            cost_ms: i64,
+        ) {
+            sqlx::query(
+                "INSERT INTO devtime_findings (finding_key, project_id, session_id, scope, rule_id,
+                     rule_version, level, waste, lever, confidence, lane, started_at, ended_at,
+                     cost_ms, count, rules_version, parser_version)
+                 VALUES (?, ?, 's1', 'session', ?, 1, 'base', 'rework', 'spec_gap', 'inferred',
+                         'main', ?, ?, ?, 1, 'v1', 1)",
+            )
+            .bind(key)
+            .bind(project)
+            .bind(rule)
+            .bind(at)
+            .bind(at)
+            .bind(cost_ms)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
         let pool = crate::testdb::fresh_pool().await;
         let now = chrono::DateTime::parse_from_rfc3339("2026-10-17T12:00:00Z")
             .unwrap()
