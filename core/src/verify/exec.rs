@@ -335,7 +335,9 @@ impl Executor {
                     );
                 }
             }
-            Err(error) => tracing::warn!(%error, "verify executor: cannot sweep vanished worktrees"),
+            Err(error) => {
+                tracing::warn!(%error, "verify executor: cannot sweep vanished worktrees")
+            }
         }
         loop {
             let queued = match verify_runs::queued(&self.pool).await {

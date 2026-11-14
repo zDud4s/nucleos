@@ -1353,7 +1353,10 @@ mod tests {
     async fn queue_depth_counts_by_priority_and_reports_the_oldest_age() {
         let pool = test_pool().await;
         assert_eq!(
-            queue_depth(&pool, 5_000).await.unwrap().oldest_queued_age_ms,
+            queue_depth(&pool, 5_000)
+                .await
+                .unwrap()
+                .oldest_queued_age_ms,
             None
         );
         queue_in(&pool, "/a", 0, 1_000).await;
