@@ -60,31 +60,39 @@ function under(parent: FleetNode, id: string, over: Partial<FleetNode> & { label
 
 function buildFleet(): { nodes: FleetNode[]; lines: Record<string, TermLine[]>; cost: Record<string, number> } {
   const root = make(`claude-code:${STORY_TREE_ID}`, {
-    label: "PDF export", role: "orchestrate-tdd", model: "opus-5.5", started_at: ago(96), run_id: 52, capabilities: SESSION,
+    label: "PDF export", role: "tree", model: "opus-5.5", started_at: ago(96), run_id: 52, capabilities: SESSION,
   });
 
-  const render = under(root, "claude-code:inv-render", { label: "Renderer", role: "wf-tree-orchestrator", model: "opus-5.5", started_at: ago(92), capabilities: READ });
+  const render = under(root, "claude-code:inv-render", { label: "Render", role: "branch", model: "opus-5.5", started_at: ago(92), capabilities: READ });
+  const rTemplate = under(render, "claude-code:inv-render-template", {
+    label: "Template", role: "wf-leaf", state: "done", started_at: ago(64), ended_at: ago(37), capabilities: READ,
+  });
   const rGolden = under(render, "codex-cli:inv-render-golden", {
-    label: "Golden tests", role: "wf-leaf", harness: "codex-cli", model: "gpt-5-codex", started_at: ago(37), run_id: 58,
+    label: "Golden tests", role: "wf-leaf", harness: "codex-cli", model: "gpt-5-codex", started_at: ago(66), run_id: 58,
     capabilities: { stop: true, open_run: true, full_transcript: true, pin: false },
   });
 
-  const storage = under(root, "claude-code:inv-store", { label: "Storage", role: "wf-tree-orchestrator", model: "opus-5.5", state: "idle", started_at: ago(91), capabilities: READ });
+  const storage = under(root, "claude-code:inv-store", { label: "Storage", role: "branch", model: "opus-5.5", state: "idle", started_at: ago(91), capabilities: READ });
+  const sTrait = under(storage, "claude-code:inv-store-trait", {
+    label: "Store trait", role: "wf-leaf", state: "done", started_at: ago(88), ended_at: ago(51), capabilities: READ,
+  });
   const sChoose = under(storage, `claude-code:${STORY_WAITING_NODE_ID}`, { label: "Pick backend", role: "wf-leaf", state: "idle", started_at: ago(50), capabilities: READ });
 
   const lines: Record<string, TermLine[]> = {
-    [root.id]: [t("prompt", "implement the spec: PDF invoice export"), t("text", "Split into two branches: renderer and storage. Storage is parked on a product call."), t("tool", "Agent wf-tree-orchestrator · PDF renderer"), t("tool", "Agent wf-tree-orchestrator · Storage"), t("status", "waiting on 1 leaf and 1 decision")],
-    [render.id]: [t("prompt", "Branch: Renderer (src/render/**)"), t("status", "waiting on 1 background agent")],
+    [root.id]: [t("prompt", "implement the spec: PDF invoice export"), t("text", "Split into two branches: render and storage. Storage is parked on a product call."), t("tool", "Agent branch · Render"), t("tool", "Agent branch · Storage"), t("status", "waiting on 1 leaf and 1 decision")],
+    [render.id]: [t("prompt", "Branch: Render (src/render/**)"), t("status", "waiting on 1 background agent")],
+    [rTemplate.id]: [t("prompt", "Execution packet: HTML template for the invoice"), t("tool", "apply_patch src/render/template.rs"), t("result", "+112"), t("status", "done")],
+    [sTrait.id]: [t("prompt", "Execution packet: the PdfStore trait and a local backend"), t("tool", "apply_patch src/storage/mod.rs"), t("result", "+86"), t("status", "done")],
     [rGolden.id]: [t("prompt", "Execution packet: golden-file tests for the renderer"), t("tool", "Read src/render/template.rs:1-120"), t("tool", "apply_patch tests/golden/invoice_basic.rs"), t("result", "+64"), t("text", "Basic and multi-page invoices render byte-identically across two runs; adding the VAT-exempt case.")],
     [storage.id]: [t("prompt", "Branch: Storage (src/storage/**)"), t("status", "parked: waiting on the owner (S3 or local disk)")],
     [sChoose.id]: [t("prompt", "Execution packet: wire the production storage backend"), t("tool", "Read src/storage/mod.rs:1-80"), t("text", "The trait has a local backend only. An S3 backend changes the monthly bill and the retention story, so this needs a product call before I write it."), t("status", "waiting on the owner: Store generated PDFs in S3 or on local disk?")],
   };
 
   const cost: Record<string, number> = {
-    [root.id]: 1.84, [render.id]: 0.62, [rGolden.id]: 0.33,
-    [storage.id]: 0.41, [sChoose.id]: 0.17,
+    [root.id]: 1.84, [render.id]: 0.62, [rTemplate.id]: 0.48, [rGolden.id]: 0.33,
+    [storage.id]: 0.41, [sTrait.id]: 0.39, [sChoose.id]: 0.17,
   };
-  return { nodes: [root, render, rGolden, storage, sChoose], lines, cost };
+  return { nodes: [root, render, rTemplate, rGolden, storage, sTrait, sChoose], lines, cost };
 }
 
 export function storySnapshot(): FleetEvent {
@@ -225,9 +233,9 @@ export const STORY_PROJECTS: ProjectSummary[] = [
 
 export const STORY_FEED: FeedEntry[] = [
   { id: 9, project_id: STORY_PROJECT, kind: "job_waiting", summary: "tree PDF export is waiting on you: store generated PDFs in S3 or on local disk?", run_id: 52, subject: "job:52", created_at: ago(50) },
-  { id: 7, project_id: STORY_PROJECT, kind: "job_finished", summary: "leaf HTML template finished after 27 min", run_id: 52, subject: "job:52", created_at: ago(38) },
-  { id: 6, project_id: STORY_PROJECT, kind: "job_started", summary: "leaf Golden tests started on codex", run_id: 58, subject: "job:58", created_at: ago(37) },
-  { id: 5, project_id: STORY_PROJECT, kind: "job_finished", summary: "leaf Storage trait finished after 37 min", run_id: 52, subject: "job:52", created_at: ago(51) },
+  { id: 7, project_id: STORY_PROJECT, kind: "job_finished", summary: "leaf Template finished after 27 min", run_id: 52, subject: "job:52", created_at: ago(37) },
+  { id: 6, project_id: STORY_PROJECT, kind: "job_started", summary: "leaf Golden tests started on codex", run_id: 58, subject: "job:58", created_at: ago(66) },
+  { id: 5, project_id: STORY_PROJECT, kind: "job_finished", summary: "leaf Store trait finished after 37 min", run_id: 52, subject: "job:52", created_at: ago(51) },
   { id: 4, project_id: "storefront", kind: "job_finished", summary: "job 51 finished `completed` after 4 item(s)", run_id: 51, subject: "job:51", created_at: ago(7 * 60) },
   { id: 3, project_id: STORY_PROJECT, kind: "job_started", summary: "tree PDF export started with two branches", run_id: 52, subject: "job:52", created_at: ago(96) },
   { id: 2, project_id: null, kind: "email_digest", summary: "digest: 9 e-mails triaged, nothing urgent", run_id: null, subject: null, created_at: ago(5 * 60) },

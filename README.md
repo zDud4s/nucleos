@@ -46,14 +46,14 @@ irreversible calls reach you — in the app, on Telegram, or in your terminal.
    split into children, and every node runs in its own git worktree.
    Nodes are daemon runs, so the tree resumes headless after a restart or a dropped connection.
 
-<p align="center"><img src=".github/readme/fleet-tree.png" width="800" alt="The Fleet view: a root agent splits into Renderer and Storage branches, each with two leaves; finished leaves are dimmed, one is running and one is waiting for the owner."></p>
+<p align="center"><img src=".github/readme/fleet-tree.png" width="800" alt="The Fleet view: a PDF export root agent splits into Render and Storage branches, each with two leaves. Of the four leaves, two are done and dimmed, one is running and one, Pick backend, is waiting for the owner."></p>
 4. **The verify gate runs.** When a node finishes, the scoped checks for what it touched run in the
    daemon, not in the agent.
    A red gate is retried once before anyone is asked.
 5. **The merge queue lands it.** One branch at a time reaches `master`; agents never push. If
    `master` goes red, the merge is reverted and becomes an incident that launches its own fix tree.
-6. **A decision that is yours reaches you.** Product, cost and irreversible calls go to the app, to
-   Telegram or to your terminal. Everything else keeps going.
+6. **What is yours reaches you.** Owner decisions (product, cost, irreversible calls) and risky
+   actions held for approval go to the app, Telegram or your terminal. Everything else keeps going.
    Answering wakes the tree where it stopped.
 
 <p align="center"><img src=".github/readme/waiting.png" width="800" alt="The Waiting page: one action approval held for the owner, an agent asking to add the S3 SDK before the storage choice is made, with the command, why it was held and the Approve and Decline buttons."></p>
