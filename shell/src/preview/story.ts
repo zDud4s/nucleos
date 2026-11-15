@@ -1,6 +1,6 @@
 import type { FeedEntry } from "../data/feed";
 import type { OwnerDecision } from "../data/owner-decisions";
-import type { BudgetView, HealthReadout, ProjectSummary } from "../data/system";
+import type { BudgetView, HealthReadout, Proposal, ProjectSummary } from "../data/system";
 import type { Capabilities, FleetEvent, FleetNode, NodeMetrics, TermKind, TermLine, TranscriptPage } from "../fleet/types";
 import { NOW } from "./daemon";
 
@@ -238,9 +238,49 @@ export const STORY_FEED: FeedEntry[] = [
   { id: 1, project_id: "notes-cli", kind: "job_finished", summary: "job 49 finished `completed` after 2 item(s)", run_id: 49, subject: "job:49", created_at: ago(26 * 60) },
 ].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
 
-/** What `GET /waiting/count` says: the one open decision, counted in the approvals list. */
+/**
+ * The Waiting page does not draw owner decisions (the inbox does), so what it holds is the action
+ * the same "Pick backend" leaf was stopped on: adding the S3 SDK before the owner has chosen S3.
+ */
+export const STORY_APPROVALS: Proposal[] = [
+  {
+    id: 14,
+    kind: "action-approval",
+    status: "pending",
+    run_id: 52,
+    session_id: "5c1e90a7",
+    project_id: STORY_PROJECT,
+    tool_name: "Bash",
+    reasoning: "unrecognized shell commands and code execution require approval: adding a dependency changes what the project builds and ships",
+    tool_input: JSON.stringify({
+      command: "cargo add aws-sdk-s3 --features behavior-version-latest",
+      description: "Add the S3 client the production backend would use",
+    }),
+    read_from: null,
+    created_at: ago(49),
+    decided_at: null,
+    run_status: "awaiting_approval",
+    run_cwd: "~/code/invoicer/.nucleos/worktrees/inv-store-pick-backend",
+    run_prompt: "Execution packet: wire the production storage backend behind the PdfStore trait.",
+    run_recent: JSON.stringify([
+      { name: "Read", detail: "src/storage/mod.rs:1-80" },
+      { name: "Bash", detail: "cargo test -p invoicer storage" },
+    ]),
+    action_class: "shell_exec",
+    culprit_segment: "cargo add aws-sdk-s3 --features behavior-version-latest",
+    culprit_reason: "adds a new dependency to Cargo.toml",
+    segments: null,
+    run_title: "Pick backend",
+    run_mode: "tree leaf",
+    node_id: STORY_WAITING_NODE_ID,
+    branch: "pdf-export/storage-pick-backend",
+    worktree_path: "~/code/invoicer/.nucleos/worktrees/inv-store-pick-backend",
+  },
+];
+
+/** What `GET /waiting/count` says: the one held action, which is the one thing Waiting lists. */
 export const STORY_WAITING_COUNT = {
-  wheel: 0, approvals: STORY_DECISIONS.length, team_actions: 0, recruits: 0, merges: 0, exclusions: 0, git: 0,
+  wheel: 0, approvals: STORY_APPROVALS.length, team_actions: 0, recruits: 0, merges: 0, exclusions: 0, git: 0,
 };
 
 /**
@@ -256,6 +296,17 @@ export function answerStory(path: string): unknown {
   if (route === "/projects") return STORY_PROJECTS;
   if (route === "/autopilot/budget") return STORY_BUDGET;
   if (route === "/waiting/count") return STORY_WAITING_COUNT;
+  // The Waiting page's own lists: the one held action, every other queue answered and empty.
+  if (route === "/proposals") return STORY_APPROVALS;
+  if (
+    [
+      "/browser/sessions", "/proposals/team-actions", "/proposals/recruits", "/proposals/skipped-items",
+      "/proposals/refused-actions", "/team-actions", "/contacts/merges", "/fleet/exclusions/requests",
+      "/waiting/git", "/vcs/requests", "/runs/awaiting-approval",
+    ].includes(route)
+  ) {
+    return [];
+  }
   // Sidebar noise the default fixtures raise: Brain captures, held notifications, a tight quota.
   if (route === "/capture-requests") return [];
   if (route === "/notifications/pending") return [];

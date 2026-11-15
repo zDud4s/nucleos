@@ -44,6 +44,22 @@ describe("the demo story", () => {
     expect(sumWaitingCount(STORY_WAITING_COUNT)).toBe(open.length);
   });
 
+  it("gives the Waiting page one held action from a node of the tree, and every other queue empty", () => {
+    const { nodes } = snap();
+    const held = answerStory("/proposals") as { kind: string; status: string; project_id: string; node_id: string }[];
+    expect(held).toHaveLength(1);
+    expect(held[0]).toMatchObject({ kind: "action-approval", status: "pending", project_id: "invoicer" });
+    expect(new Set(nodes.map((n) => n.id.split(":")[1])).has(held[0].node_id)).toBe(true);
+    expect(sumWaitingCount(STORY_WAITING_COUNT)).toBe(held.length);
+    expect(STORY_WAITING_COUNT).toMatchObject({ wheel: 0, team_actions: 0, recruits: 0, merges: 0, exclusions: 0, git: 0 });
+    for (const route of [
+      "/browser/sessions", "/proposals/team-actions", "/proposals/recruits", "/contacts/merges",
+      "/fleet/exclusions/requests", "/waiting/git", "/vcs/requests", "/proposals/skipped-items", "/proposals/refused-actions",
+    ]) {
+      expect(answerStory(route)).toEqual([]);
+    }
+  });
+
   it("reads healthy on Home: nothing down or degraded, budget not tight, invoicer listed", () => {
     const readout = answerStory("/health/readout") as { status: string; subsystems: { status: string }[] };
     expect(readout.status).toBe("ok");
