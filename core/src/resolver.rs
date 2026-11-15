@@ -191,6 +191,10 @@ struct Candidate {
     /// cleared it (`vcs::prune`), and the resolution is still worth starting without it — the
     /// conflict is in the branches, not in the text.
     output_tail: Option<String>,
+    /// The count as `next_conflict` read it, in the same statement that chose the row: the baseline
+    /// `ensure_attempt_spent` compares against. A second read for it could fail under load and leave
+    /// the backstop with no baseline, so a lost count went unspent.
+    resolution_attempts: i64,
 }
 
 /// The oldest conflict nobody has attempted, or `None`.
@@ -263,7 +267,7 @@ struct Candidate {
 /// runner to prove.
 async fn next_conflict(pool: &sqlx::SqlitePool) -> sqlx::Result<Option<Candidate>> {
     sqlx::query_as(
-        "SELECT id, op, args, project_id, project_root, output_tail
+        "SELECT id, op, args, project_id, project_root, output_tail, resolution_attempts
            FROM vcs_requests AS conflict
           WHERE status = 'escalated'
             AND op = 'merge'
@@ -495,6 +499,7 @@ async fn launch_once(state: &AppState) -> Option<i64> {
         target.as_str(),
         candidate.output_tail.as_deref(),
     );
+    let attempts_before = candidate.resolution_attempts;
     let started = crate::execution::runs::create_resolution_run(
         state,
         prompt,
@@ -568,10 +573,48 @@ async fn launch_once(state: &AppState) -> Option<i64> {
                 %error,
                 "resolver: the conflict could not be handed to an agent"
             );
+            // The count is written by `create_run_with` on a best-effort basis (`let _ =`), so a
+            // write that was lost (a busy database under load) would leave a permanently failing
+            // row at the head of the queue with its attempts unspent. The launcher is the one that
+            // promises the cap, so it backstops it: if the row is still open and unclaimed, and
+            // nobody counted, it counts here.
+            ensure_attempt_spent(&state.pool, candidate.id, attempts_before).await;
             None
         }
     }
 }
+
+/// Makes sure a failed hand-off cost the request one attempt.
+///
+/// A row `create_run_with` already counted, claimed or settled is left alone; only a still-open,
+/// unclaimed row whose counter has not moved since `attempts_before` is bumped.
+async fn ensure_attempt_spent(pool: &sqlx::SqlitePool, id: i64, before: i64) {
+    // Retried a few times: the write this backstops was lost to a busy database, and the same
+    // pressure can refuse this one too. The UPDATE is guarded on `before`, so a retry after a write
+    // that actually landed matches no row and cannot count twice.
+    for attempt in 1..=COUNT_WRITE_TRIES {
+        match sqlx::query(
+            "UPDATE vcs_requests
+                SET resolution_attempts = resolution_attempts + 1
+              WHERE id = ? AND resolution_run_id IS NULL AND settled_at IS NULL
+                AND resolution_attempts = ?",
+        )
+        .bind(id)
+        .bind(before)
+        .execute(pool)
+        .await
+        {
+            Ok(_) => return,
+            Err(error) if attempt == COUNT_WRITE_TRIES => {
+                tracing::warn!(vcs_request_id = id, %error, "resolver: could not count a failed hand-off");
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
+    }
+}
+
+/// How many times `ensure_attempt_spent` tries its write before giving up.
+const COUNT_WRITE_TRIES: u32 = 5;
 
 /// One published resolution whose cost has not been worked out yet.
 #[derive(sqlx::FromRow)]
