@@ -1110,6 +1110,7 @@ pub async fn post_verify_status(
         .map_err(database_error)?
     {
         Some((_, owner)) if may_read(caller, &owner) => {}
+        Some((_, owner)) if run_reads_tree_gate(&state.pool, caller, &owner).await => {}
         _ => return Err(not_found()),
     }
     let wait = status_hold(args.wait, args.wait_secs);
@@ -1122,6 +1123,35 @@ pub async fn post_verify_status(
             Ok(Json(ticket))
         }
         None => Err(not_found()),
+    }
+}
+
+/// A tree node's run may read the tickets its own tree's gate filed: the gate labels them
+/// `job:<scope_caller_id(tree)>`, which `may_read` refuses a run. The run is tied to its tree by
+/// its `work_nodes` row; another tree's gate, or any other `job:` row, stays unreadable.
+async fn run_reads_tree_gate(pool: &SqlitePool, caller: Caller, row_caller: &str) -> bool {
+    let Caller::Run(run) = caller else {
+        return false;
+    };
+    if !row_caller.starts_with("job:") {
+        return false;
+    }
+    let tree = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT tree_job_id FROM work_nodes WHERE run_id = CAST(? AS TEXT) \
+         AND tree_job_id IS NOT NULL LIMIT 1",
+    )
+    .bind(run)
+    .fetch_optional(pool)
+    .await;
+    match tree {
+        Ok(Some(Some(tree))) => {
+            Caller::Job(crate::tree_job::landing::scope_caller_id(&tree)).label() == row_caller
+        }
+        Ok(_) => false,
+        Err(error) => {
+            tracing::warn!(%error, run, "could not tell which tree a run belongs to");
+            false
+        }
     }
 }
 
@@ -2451,6 +2481,80 @@ tests:
         // Long enough for a second delivery, were the watcher to loop past a done ticket.
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(delivered(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tree_nodes_run_reads_its_own_trees_gate_ticket_and_no_other() {
+        let f = fixture(Some(&plain_map()), None, true).await;
+        let tree = "tree-gate-a";
+        let id = submit(
+            &f.ex,
+            Caller::Job(crate::tree_job::landing::scope_caller_id(tree)),
+            &own_core(&f),
+        )
+        .await
+        .unwrap();
+        for (node, run, job) in [("n-a", 501, tree), ("n-b", 502, "tree-gate-b")] {
+            sqlx::query(
+                "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id, \
+                 tree_job_id, created_at, updated_at) \
+                 VALUES (?, ?, 2, 'leaf', 't', 'g', 'running', ?, ?, 'x', 'x')",
+            )
+            .bind(node)
+            .bind(node)
+            .bind(run.to_string())
+            .bind(job)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        }
+        let state = AppState {
+            startup_config: Default::default(),
+            token: crate::auth::Token("test-token".into()),
+            pool: f.pool.clone(),
+            channels: Default::default(),
+            runner: Arc::new(crate::execution::runner::FakeCommandRunner::default()),
+            triage_runner: None,
+            local_triage_disabled: None,
+            utility_model: None,
+            assistants: Arc::new(crate::assistants::NoAssistants),
+            run_handles: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            run_messages: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            files_root: None,
+            files_trash: None,
+            workflow_library: None,
+            machine_config_root: None,
+            secrets: Arc::new(crate::secrets::InMemorySecrets::default()),
+            email: Arc::new(crate::state::EmailRuntime::default()),
+            voice: Arc::new(crate::integrations::voice::VoiceRuntime::default()),
+            browser: Arc::new(crate::browser::BrowserRuntime::disabled()),
+            github: Arc::new(crate::integrations::github::GithubRuntime::default()),
+            web: Arc::new(crate::integrations::web::WebRuntime::disabled()),
+            quota: Arc::new(crate::quota::QuotaRuntime::disabled()),
+            judge: Arc::new(crate::judge::JudgeRuntime::disabled()),
+            calendar: Arc::new(crate::integrations::calendar::CalendarRuntime::default()),
+            council: Arc::new(crate::council::CouncilRuntime::default()),
+            run_tails: Default::default(),
+            fleet: Default::default(),
+            turns: Default::default(),
+            progress_timeout: crate::state::DEFAULT_PROGRESS_TIMEOUT,
+            run_timeout: crate::state::DEFAULT_RUN_TIMEOUT,
+        };
+        let status = |run: i64| {
+            let state = state.clone();
+            async move {
+                let args: StatusArgs =
+                    serde_json::from_str(&format!(r#"{{"ticket": {id}, "wait": false}}"#)).unwrap();
+                post_verify_status(State(state), Extension(Scope::Run(run)), Json(args)).await
+            }
+        };
+        assert!(status(501).await.is_ok(), "the tree's own node reads it");
+        let refused = status(502)
+            .await
+            .expect_err("another tree's node is refused");
+        assert_eq!(refused.0, StatusCode::NOT_FOUND);
+        let unlinked = status(503).await.expect_err("a run in no tree is refused");
+        assert_eq!(unlinked.0, StatusCode::NOT_FOUND);
     }
 
     async fn insert_run(pool: &SqlitePool, project: &str, cwd: Option<&str>) -> i64 {
