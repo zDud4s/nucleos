@@ -1692,6 +1692,12 @@ fn classify_segment(
         return classify_segment(&inner, cwd, policy, rules, shell, unrecognized);
     }
 
+    // Ticket #53: git aimed at another checkout, or committing on the main branch, from a node
+    // worktree. Raw segment: `-C` and `-c` differ only by case.
+    if let Some(why) = git_escapes_the_worktree(segment, cwd) {
+        return Segment::Unrecognized(why);
+    }
+
     // Raw, not normalized: `normalize_command` lowercases, and a `cd` target is a path. Folding it
     // here would widen the workspace behind the containment check's back, which is the same reason
     // `deletes_outside_cwd` reads raw tokens.
@@ -8600,6 +8606,43 @@ mod tests {
         assert_eq!(ours.decision.decision, bare.decision.decision);
         assert_eq!(ours.action_class, bare.action_class);
         assert_ne!(other.action_class, bare.action_class);
+    }
+
+    /// Ticket #53: a shell `git commit` aimed at the main checkout from a worktree is refused,
+    /// the twin of node_scope's `a_write_into_the_main_checkout_from_a_worktree_is_refused`.
+    #[test]
+    fn a_shell_git_commit_into_the_main_checkout_from_a_worktree_is_refused() {
+        let (base, main, wt) = heavy_fixture("gitfence");
+        for command in [
+            format!("git -C {main} commit -m x"),
+            format!("git --git-dir={main}/.git --work-tree={main} commit -m x"),
+            format!("git --work-tree {main} add -A"),
+        ] {
+            let got = classify_asked_for(&command, Some(&wt));
+            assert_eq!(got.decision.decision, "pending_approval", "{command}");
+        }
+        // The worktree's own commit, and a read through -C, stay allowed.
+        let own = classify_asked_for("git commit -m x", Some(&wt));
+        assert_eq!(own.decision.decision, "allow");
+        assert_eq!(own.action_class, "vcs-local");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Ticket #53: `git commit` while the worktree's HEAD is master is refused.
+    #[test]
+    fn a_shell_git_commit_while_head_is_master_is_refused() {
+        let (base, main, wt) = heavy_fixture("gitmaster");
+        let gitdir = std::path::PathBuf::from(&main)
+            .join(".git")
+            .join("worktrees")
+            .join("wt");
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/master\n").unwrap();
+        let on_master = classify_asked_for("git commit -m x", Some(&wt));
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/tree/x/leaf\n").unwrap();
+        let on_branch = classify_asked_for("git commit -m x", Some(&wt));
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(on_master.decision.decision, "pending_approval");
+        assert_eq!(on_branch.decision.decision, "allow");
     }
 
     /// The decision the chat's real cwd would get for `command`, as the word the wire carries.
