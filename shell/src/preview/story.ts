@@ -74,26 +74,21 @@ function buildFleet(): { nodes: FleetNode[]; lines: Record<string, TermLine[]>; 
   const sTrait = under(storage, "claude-code:inv-store-trait", { label: "Storage trait", role: "wf-leaf", state: "done", started_at: ago(88), ended_at: ago(51) });
   const sChoose = under(storage, `claude-code:${STORY_WAITING_NODE_ID}`, { label: "Pick backend", role: "wf-leaf", state: "idle", started_at: ago(50), capabilities: READ });
 
-  const email = under(root, "claude-code:inv-mail", { label: "Email", role: "wf-tree-orchestrator", model: "opus-5.5", started_at: ago(90), capabilities: READ });
-  const mAttach = under(email, "claude-code:inv-mail-attach", { label: "Attach PDF", role: "wf-leaf", state: "done", started_at: ago(69), ended_at: ago(44) });
-
   const lines: Record<string, TermLine[]> = {
-    [root.id]: [t("prompt", "implement the spec: PDF invoice export"), t("text", "Split into three branches: renderer, storage and email. Storage is parked on a product call."), t("tool", "Agent wf-tree-orchestrator · PDF renderer"), t("tool", "Agent wf-tree-orchestrator · Storage"), t("tool", "Agent wf-tree-orchestrator · Invoice email"), t("status", "waiting on 1 leaf and 1 decision")],
+    [root.id]: [t("prompt", "implement the spec: PDF invoice export"), t("text", "Split into two branches: renderer and storage. Storage is parked on a product call."), t("tool", "Agent wf-tree-orchestrator · PDF renderer"), t("tool", "Agent wf-tree-orchestrator · Storage"), t("status", "waiting on 1 leaf and 1 decision")],
     [render.id]: [t("prompt", "Branch: Renderer (src/render/**)"), t("result", "1 of 2 leaves done"), t("status", "waiting on 1 background agent")],
     [rGolden.id]: [t("prompt", "Execution packet: golden-file tests for the renderer"), t("tool", "Read src/render/template.rs:1-120"), t("tool", "apply_patch tests/golden/invoice_basic.rs"), t("result", "+64"), t("text", "Basic and multi-page invoices render byte-identically across two runs; adding the VAT-exempt case.")],
     [storage.id]: [t("prompt", "Branch: Storage (src/storage/**)"), t("result", "1 of 2 leaves done"), t("status", "parked: waiting on the owner (S3 or local disk)")],
     [sChoose.id]: [t("prompt", "Execution packet: wire the production storage backend"), t("tool", "Read src/storage/mod.rs:1-80"), t("text", "The trait has a local backend only. An S3 backend changes the monthly bill and the retention story, so this needs a product call before I write it."), t("status", "waiting on the owner: Store generated PDFs in S3 or on local disk?")],
-    [email.id]: [t("prompt", "Branch: Email (src/mail/**)"), t("result", "1 of 1 leaves done"), t("status", "waiting on the root to merge")],
     [rTemplate.id]: [t("final", "Template written, 9 tests")],
     [sTrait.id]: [t("final", "Storage trait and local backend done, 5 tests")],
-    [mAttach.id]: [t("final", "PDF attached, 4 tests")],
   };
 
   const cost: Record<string, number> = {
     [root.id]: 1.84, [render.id]: 0.62, [rTemplate.id]: 0.71, [rGolden.id]: 0.33,
-    [storage.id]: 0.41, [sTrait.id]: 0.52, [sChoose.id]: 0.17, [email.id]: 0.38, [mAttach.id]: 0.44,
+    [storage.id]: 0.41, [sTrait.id]: 0.52, [sChoose.id]: 0.17,
   };
-  return { nodes: [root, render, rTemplate, rGolden, storage, sTrait, sChoose, email, mAttach], lines, cost };
+  return { nodes: [root, render, rTemplate, rGolden, storage, sTrait, sChoose], lines, cost };
 }
 
 export function storySnapshot(): FleetEvent {
@@ -200,6 +195,24 @@ export const STORY_BUDGET: BudgetView = {
   relay_chain_limit_usd: 5,
 };
 
+export const STORY_QUOTA = {
+  source: "sidecar",
+  cached: false,
+  providers: [
+    {
+      provider: "claude",
+      fidelity: "official",
+      read_at: ago(1),
+      detail: "",
+      severity: "",
+      windows: [
+        { window: "7d", used_fraction: 0.12, resets_at: new Date(NOW + 4 * 24 * 60 * MIN).toISOString(), stale: false, state: "ok" },
+        { window: "5h", used_fraction: 0.09, resets_at: new Date(NOW + 3 * 60 * MIN).toISOString(), stale: false, state: "ok" },
+      ],
+    },
+  ],
+};
+
 function project(over: Partial<ProjectSummary> & { project_id: string }): ProjectSummary {
   return {
     mode: "active", project_root: null, pending: 0, classes_ready: 0, classes_total: 0, promotable: false,
@@ -216,12 +229,11 @@ export const STORY_PROJECTS: ProjectSummary[] = [
 
 export const STORY_FEED: FeedEntry[] = [
   { id: 9, project_id: STORY_PROJECT, kind: "job_waiting", summary: "tree PDF export is waiting on you: store generated PDFs in S3 or on local disk?", run_id: 52, subject: "job:52", created_at: ago(50) },
-  { id: 8, project_id: STORY_PROJECT, kind: "job_finished", summary: "leaf Attach PDF finished after 25 min", run_id: 52, subject: "job:52", created_at: ago(44) },
   { id: 7, project_id: STORY_PROJECT, kind: "job_finished", summary: "leaf HTML template finished after 27 min", run_id: 52, subject: "job:52", created_at: ago(38) },
   { id: 6, project_id: STORY_PROJECT, kind: "job_started", summary: "leaf Golden tests started on codex", run_id: 58, subject: "job:58", created_at: ago(37) },
   { id: 5, project_id: STORY_PROJECT, kind: "job_finished", summary: "leaf Storage trait finished after 37 min", run_id: 52, subject: "job:52", created_at: ago(51) },
   { id: 4, project_id: "storefront", kind: "job_finished", summary: "job 51 finished `completed` after 4 item(s)", run_id: 51, subject: "job:51", created_at: ago(7 * 60) },
-  { id: 3, project_id: STORY_PROJECT, kind: "job_started", summary: "tree PDF export started with three branches", run_id: 52, subject: "job:52", created_at: ago(96) },
+  { id: 3, project_id: STORY_PROJECT, kind: "job_started", summary: "tree PDF export started with two branches", run_id: 52, subject: "job:52", created_at: ago(96) },
   { id: 2, project_id: null, kind: "email_digest", summary: "digest: 9 e-mails triaged, nothing urgent", run_id: null, subject: null, created_at: ago(5 * 60) },
   { id: 1, project_id: "notes-cli", kind: "job_finished", summary: "job 49 finished `completed` after 2 item(s)", run_id: 49, subject: "job:49", created_at: ago(26 * 60) },
 ].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
@@ -244,6 +256,10 @@ export function answerStory(path: string): unknown {
   if (route === "/projects") return STORY_PROJECTS;
   if (route === "/autopilot/budget") return STORY_BUDGET;
   if (route === "/waiting/count") return STORY_WAITING_COUNT;
+  // Sidebar noise the default fixtures raise: Brain captures, held notifications, a tight quota.
+  if (route === "/capture-requests") return [];
+  if (route === "/notifications/pending") return [];
+  if (route === "/quota") return STORY_QUOTA;
   if (route === "/decisions") {
     const status = query.get("status");
     return status === null || status === "open" ? STORY_DECISIONS : [];

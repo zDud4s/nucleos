@@ -12,7 +12,7 @@ describe("the demo story", () => {
   });
 
   it("answers only the routes it names", () => {
-    expect(answerStory("/quota")).toBeUndefined();
+    expect(answerStory("/files")).toBeUndefined();
     expect(answerStory("/health/readout")).toBeDefined();
   });
 
@@ -26,6 +26,8 @@ describe("the demo story", () => {
       expect(n.root_id).toBe(roots[0].id);
       if (n.parent_id !== null) expect(n.depth).toBe(byId.get(n.parent_id)!.depth + 1);
     }
+    expect(nodes).toHaveLength(7);
+    expect(nodes.filter((n) => nodes.every((m) => m.parent_id !== n.id))).toHaveLength(4);
     expect(Math.max(...nodes.map((n) => n.depth))).toBe(2);
     const states = new Set(nodes.map((n) => n.state));
     expect(states.has("done") && states.has("busy") && states.has("idle")).toBe(true);
@@ -51,6 +53,13 @@ describe("the demo story", () => {
     expect(budget.window_spend_usd / budget.limit_usd).toBeLessThan(0.5);
     const projects = answerStory("/projects") as { project_id: string }[];
     expect(projects.some((p) => p.project_id === "invoicer")).toBe(true);
+  });
+
+  it("quiets the sidebar: no captures, no held notifications, a comfortable quota", () => {
+    expect(answerStory("/capture-requests")).toEqual([]);
+    expect(answerStory("/notifications/pending")).toEqual([]);
+    const q = answerStory("/quota") as { providers: { windows: { used_fraction: number }[] }[] };
+    expect(q.providers.flatMap((p) => p.windows).every((w) => w.used_fraction < 0.5)).toBe(true);
   });
 
   it("streams a snapshot on /fleet/live", async () => {
