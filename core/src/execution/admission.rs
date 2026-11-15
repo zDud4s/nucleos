@@ -37,9 +37,17 @@ const WAITER_POLL_TTL: Duration = Duration::from_secs(60);
 /// How many runs' finished wait totals are remembered.
 const FINISHED_RUNS_KEPT: usize = 1024;
 
-/// Half the physical cores, at least one.
+/// Three quarters of the physical cores (rounded up), at least two and never above the cores.
+/// Half the cores left a weight-2 `cargo` unit alone in the book on a small machine, so verify
+/// units (tree gates included) serialised behind one another.
+pub fn capacity_for_cores(physical: u32) -> u32 {
+    let physical = physical.max(1);
+    (physical * 3).div_ceil(4).max(2).min(physical)
+}
+
+/// The default book capacity for this machine.
 pub fn default_capacity() -> u32 {
-    (num_cpus::get_physical() as u32 / 2).max(1)
+    capacity_for_cores(num_cpus::get_physical() as u32)
 }
 
 /// The answer to asking for admission.
@@ -941,6 +949,17 @@ mod tests {
         assert!(parse_verify_config("admission:\n  grant_ttl_seconds: 59\n").is_err());
         assert!(parse_verify_config("admission:\n  grant_ttl_seconds: 60\n").is_ok());
         assert!(parse_verify_config("admission:\n  no_such_key: 1\n").is_err());
+    }
+
+    #[test]
+    fn capacity_leaves_room_beside_a_weight_two_unit() {
+        use super::capacity_for_cores;
+        assert_eq!(capacity_for_cores(0), 1);
+        assert_eq!(capacity_for_cores(1), 1);
+        assert_eq!(capacity_for_cores(2), 2);
+        assert_eq!(capacity_for_cores(4), 3);
+        assert_eq!(capacity_for_cores(8), 6);
+        assert_eq!(capacity_for_cores(16), 12);
     }
 
     #[test]
