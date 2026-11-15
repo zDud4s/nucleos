@@ -530,6 +530,10 @@ pub async fn cancel_orphaned_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(i64,
 /// How many rows the last `expire_vanished_worktrees` pass ended, for `queue_depth`.
 static LAST_SWEEP_EXPIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The most rows one worktree sweep ends; the rest wait for the next pass, so a huge backlog never
+/// holds the write lock for long.
+const MAX_EXPIRED_PER_SWEEP: usize = 200;
+
 /// Whether `worktree` is certainly gone. Only a definite `NotFound` on an absolute path says so: an
 /// empty or relative path, a permission error or any other I/O error is "unknown", and unknown
 /// never expires a row.
@@ -566,6 +570,7 @@ pub async fn expire_vanished_worktrees(pool: &SqlitePool) -> sqlx::Result<Vec<i6
                 .or_insert_with(|| worktree_is_gone(worktree))
         })
         .map(|(id, _)| id)
+        .take(MAX_EXPIRED_PER_SWEEP)
         .collect();
     if doomed.is_empty() {
         LAST_SWEEP_EXPIRED.store(0, std::sync::atomic::Ordering::Relaxed);
