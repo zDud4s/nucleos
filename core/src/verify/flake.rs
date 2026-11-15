@@ -264,6 +264,26 @@ mod tests {
         assert_eq!(first.key.as_str(), TaskKey::master_red().as_str());
     }
 
+    #[tokio::test]
+    async fn an_incident_without_failure_files_is_still_master_red_not_flaky() {
+        let pool = crate::testdb::fresh_pool().await;
+        let clear = [
+            Elsewhere {
+                files: BTreeSet::new(),
+                ..elsewhere("w1", &["a::t"])
+            },
+            Elsewhere {
+                files: BTreeSet::new(),
+                ..elsewhere("w2", &["a::t"])
+            },
+        ];
+        let task = open_incident(&pool, "p", &set(&["a::t"]), &clear, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(task.key.as_str(), TaskKey::master_red().as_str());
+        assert!(!task.key.as_str().contains("flaky"));
+    }
+
     async fn seed(pool: &SqlitePool, worktree: &str, tests: &[&str], finished_at: DateTime<Utc>) {
         let failures = Failures {
             tests: set(tests),
