@@ -584,7 +584,7 @@ pub async fn expire_vanished_worktrees(pool: &SqlitePool) -> sqlx::Result<Vec<i6
              WHERE id = ? AND status = 'queued'",
         )
         .bind(&finished_at)
-        .bind("expired: the worktree this verification was queued for no longer exists")
+        .bind("expired:orphan: the worktree this verification was queued for no longer exists")
         .bind(id)
         .execute(pool)
         .await;
