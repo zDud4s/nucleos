@@ -373,6 +373,31 @@ mod tests {
         let reason = check_leaf_diff(&owned(), &changed, &[]).unwrap_err();
         assert!(reason.contains("core/src/role_policy.rs"), "{reason}");
         assert!(!reason.contains("execution/a.rs"), "{reason}");
+        assert!(
+            reason.contains("report it with task_report, do not fix it"),
+            "{reason}"
+        );
+        assert_eq!(files_named_in(&reason), s(&["core/src/role_policy.rs"]));
+    }
+
+    #[test]
+    fn two_files_outside_the_paths_are_both_named_with_the_rule() {
+        let changed = s(&[
+            "core/src/execution/a.rs",
+            "core/src/role_policy.rs",
+            "shell/src/x.ts",
+        ]);
+        let reason = check_leaf_diff(&owned(), &changed, &[]).unwrap_err();
+        assert!(reason.contains("core/src/role_policy.rs"), "{reason}");
+        assert!(reason.contains("shell/src/x.ts"), "{reason}");
+        assert!(
+            reason.contains("report it with task_report, do not fix it"),
+            "{reason}"
+        );
+        assert_eq!(
+            files_named_in(&reason),
+            s(&["core/src/role_policy.rs", "shell/src/x.ts"])
+        );
     }
 
     #[test]
