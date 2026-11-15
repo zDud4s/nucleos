@@ -963,6 +963,25 @@ mod tests {
     }
 
     #[test]
+    fn capacity_never_shrinks_with_more_cores_and_fits_two_units_from_four_cores() {
+        use super::capacity_for_cores;
+        let mut previous = 0;
+        for cores in 0..=64 {
+            let capacity = capacity_for_cores(cores);
+            assert!(capacity >= previous, "monotonic at {cores} cores");
+            assert!(capacity <= cores.max(1), "never above the cores at {cores}");
+            if cores >= 3 {
+                // A weight-2 `cargo` unit leaves room for another unit beside it.
+                assert!(
+                    capacity >= 3,
+                    "room beside a weight-2 unit at {cores} cores"
+                );
+            }
+            previous = capacity;
+        }
+    }
+
+    #[test]
     fn default_capacity_is_at_least_one() {
         assert!(default_capacity() >= 1);
     }
