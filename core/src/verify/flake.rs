@@ -1,8 +1,8 @@
 //! A red that is not the branch's although the base is green: a test that also failed in other
 //! worktrees in the last 24 hours, whose diffs do not touch the test's file (autonomy-trees spec,
 //! S5). It extends `inherit::inherited_red`, the one place a tree branch's gate asks "whose red is
-//! this?": the answer is the same `Inherited` verdict, quarantined for that gate only. A global
-//! ticket is opened per test so the flake is not forgotten. Only a branch's own gate asks: the
+//! this?": the answer is the same `Inherited` verdict, quarantined for that gate only. The red is
+//! filed in the one `master-red` incident (never a `topic:flaky-*` ticket per test). Only a branch's own gate asks: the
 //! integrated tip's final verify never does, so there the test counts again.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,9 +104,9 @@ fn touches(changed: &[String], files: &BTreeSet<String>) -> bool {
 }
 
 /// The note of a quarantine, when every failed test of the branch's red also failed in at least two
-/// other worktrees (diffs clear of the test's file) in the last 24 h. Opens one global ticket per
-/// test first; a ticket that cannot be opened leaves the red the branch's, so nothing is quarantined
-/// unseen. Nothing is answered when the base or a diff is unreadable.
+/// other worktrees (diffs clear of the test's file) in the last 24 h. Files it in the one
+/// `master-red` incident first; an incident that cannot be opened leaves the red the branch's, so
+/// nothing is quarantined unseen. Nothing is answered when the base or a diff is unreadable.
 pub async fn quarantine_note(
     pool: &SqlitePool,
     ticket: &Ticket,
