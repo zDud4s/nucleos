@@ -26,11 +26,11 @@ describe("the demo story", () => {
       expect(n.root_id).toBe(roots[0].id);
       if (n.parent_id !== null) expect(n.depth).toBe(byId.get(n.parent_id)!.depth + 1);
     }
-    expect(nodes).toHaveLength(7);
-    expect(nodes.filter((n) => nodes.every((m) => m.parent_id !== n.id))).toHaveLength(4);
+    expect(nodes).toHaveLength(5);
+    expect(nodes.filter((n) => nodes.every((m) => m.parent_id !== n.id))).toHaveLength(2);
     expect(Math.max(...nodes.map((n) => n.depth))).toBe(2);
     const states = new Set(nodes.map((n) => n.state));
-    expect(states.has("done") && states.has("busy") && states.has("idle")).toBe(true);
+    expect(states.has("busy") && states.has("idle")).toBe(true);
   });
 
   it("ties the open decision to a node of that tree and counts it as waiting", () => {

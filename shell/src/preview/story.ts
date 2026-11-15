@@ -64,31 +64,27 @@ function buildFleet(): { nodes: FleetNode[]; lines: Record<string, TermLine[]>; 
   });
 
   const render = under(root, "claude-code:inv-render", { label: "Renderer", role: "wf-tree-orchestrator", model: "opus-5.5", started_at: ago(92), capabilities: READ });
-  const rTemplate = under(render, "claude-code:inv-render-tpl", { label: "HTML template", role: "wf-leaf", state: "done", started_at: ago(90), ended_at: ago(63) });
   const rGolden = under(render, "codex-cli:inv-render-golden", {
     label: "Golden tests", role: "wf-leaf", harness: "codex-cli", model: "gpt-5-codex", started_at: ago(37), run_id: 58,
     capabilities: { stop: true, open_run: true, full_transcript: true, pin: false },
   });
 
   const storage = under(root, "claude-code:inv-store", { label: "Storage", role: "wf-tree-orchestrator", model: "opus-5.5", state: "idle", started_at: ago(91), capabilities: READ });
-  const sTrait = under(storage, "claude-code:inv-store-trait", { label: "Storage trait", role: "wf-leaf", state: "done", started_at: ago(88), ended_at: ago(51) });
   const sChoose = under(storage, `claude-code:${STORY_WAITING_NODE_ID}`, { label: "Pick backend", role: "wf-leaf", state: "idle", started_at: ago(50), capabilities: READ });
 
   const lines: Record<string, TermLine[]> = {
     [root.id]: [t("prompt", "implement the spec: PDF invoice export"), t("text", "Split into two branches: renderer and storage. Storage is parked on a product call."), t("tool", "Agent wf-tree-orchestrator · PDF renderer"), t("tool", "Agent wf-tree-orchestrator · Storage"), t("status", "waiting on 1 leaf and 1 decision")],
-    [render.id]: [t("prompt", "Branch: Renderer (src/render/**)"), t("result", "1 of 2 leaves done"), t("status", "waiting on 1 background agent")],
+    [render.id]: [t("prompt", "Branch: Renderer (src/render/**)"), t("status", "waiting on 1 background agent")],
     [rGolden.id]: [t("prompt", "Execution packet: golden-file tests for the renderer"), t("tool", "Read src/render/template.rs:1-120"), t("tool", "apply_patch tests/golden/invoice_basic.rs"), t("result", "+64"), t("text", "Basic and multi-page invoices render byte-identically across two runs; adding the VAT-exempt case.")],
-    [storage.id]: [t("prompt", "Branch: Storage (src/storage/**)"), t("result", "1 of 2 leaves done"), t("status", "parked: waiting on the owner (S3 or local disk)")],
+    [storage.id]: [t("prompt", "Branch: Storage (src/storage/**)"), t("status", "parked: waiting on the owner (S3 or local disk)")],
     [sChoose.id]: [t("prompt", "Execution packet: wire the production storage backend"), t("tool", "Read src/storage/mod.rs:1-80"), t("text", "The trait has a local backend only. An S3 backend changes the monthly bill and the retention story, so this needs a product call before I write it."), t("status", "waiting on the owner: Store generated PDFs in S3 or on local disk?")],
-    [rTemplate.id]: [t("final", "Template written, 9 tests")],
-    [sTrait.id]: [t("final", "Storage trait and local backend done, 5 tests")],
   };
 
   const cost: Record<string, number> = {
-    [root.id]: 1.84, [render.id]: 0.62, [rTemplate.id]: 0.71, [rGolden.id]: 0.33,
-    [storage.id]: 0.41, [sTrait.id]: 0.52, [sChoose.id]: 0.17,
+    [root.id]: 1.84, [render.id]: 0.62, [rGolden.id]: 0.33,
+    [storage.id]: 0.41, [sChoose.id]: 0.17,
   };
-  return { nodes: [root, render, rTemplate, rGolden, storage, sTrait, sChoose], lines, cost };
+  return { nodes: [root, render, rGolden, storage, sChoose], lines, cost };
 }
 
 export function storySnapshot(): FleetEvent {

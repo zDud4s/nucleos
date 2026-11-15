@@ -663,9 +663,9 @@ const SHOTS_TO_TAKE = [
   ["99-web-browser", { path: "/web" }],
   ["99a-web-browser-archive", { path: "/web/archive" }],
   /* The README story (`?story=demo`, `preview/story.ts`): one project, one tree, one decision. */
-  ["readme-fleet-tree", { path: "/fleet", story: "demo", press: "Collapse the sidebar to icons|Fit", viewport: { width: 1000, height: 440 } }],
-  ["readme-waiting", { path: "/waiting", story: "demo", viewport: { width: 1000, height: 740 } }],
-  ["readme-home", { path: "/", story: "demo" }],
+  ["readme-fleet-tree", { path: "/fleet", story: "demo", viewport: { width: 1440, height: 900 } }],
+  ["readme-waiting", { path: "/waiting", story: "demo", viewport: { width: 1440, height: 900 } }],
+  ["readme-home", { path: "/", story: "demo", viewport: { width: 1440, height: 900 } }],
 ];
 
 const wanted = SHOTS_TO_TAKE.filter(([name]) => ONLY === undefined || name.includes(ONLY));
