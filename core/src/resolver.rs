@@ -589,20 +589,32 @@ async fn launch_once(state: &AppState) -> Option<i64> {
 /// A row `create_run_with` already counted, claimed or settled is left alone; only a still-open,
 /// unclaimed row whose counter has not moved since `attempts_before` is bumped.
 async fn ensure_attempt_spent(pool: &sqlx::SqlitePool, id: i64, before: i64) {
-    if let Err(error) = sqlx::query(
-        "UPDATE vcs_requests
-            SET resolution_attempts = resolution_attempts + 1
-          WHERE id = ? AND resolution_run_id IS NULL AND settled_at IS NULL
-            AND resolution_attempts = ?",
-    )
-    .bind(id)
-    .bind(before)
-    .execute(pool)
-    .await
-    {
-        tracing::warn!(vcs_request_id = id, %error, "resolver: could not count a failed hand-off");
+    // Retried a few times: the write this backstops was lost to a busy database, and the same
+    // pressure can refuse this one too. The UPDATE is guarded on `before`, so a retry after a write
+    // that actually landed matches no row and cannot count twice.
+    for attempt in 1..=COUNT_WRITE_TRIES {
+        match sqlx::query(
+            "UPDATE vcs_requests
+                SET resolution_attempts = resolution_attempts + 1
+              WHERE id = ? AND resolution_run_id IS NULL AND settled_at IS NULL
+                AND resolution_attempts = ?",
+        )
+        .bind(id)
+        .bind(before)
+        .execute(pool)
+        .await
+        {
+            Ok(_) => return,
+            Err(error) if attempt == COUNT_WRITE_TRIES => {
+                tracing::warn!(vcs_request_id = id, %error, "resolver: could not count a failed hand-off");
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+        }
     }
 }
+
+/// How many times `ensure_attempt_spent` tries its write before giving up.
+const COUNT_WRITE_TRIES: u32 = 5;
 
 /// One published resolution whose cost has not been worked out yet.
 #[derive(sqlx::FromRow)]
