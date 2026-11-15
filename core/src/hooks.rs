@@ -8273,7 +8273,9 @@ mod tests {
         assert_eq!(decision.decision, "deny", "{}", decision.reason);
         // Refused earlier now, by the node checkout guard (ticket #44).
         assert!(
-            decision.reason.contains("its HEAD is the integration branch"),
+            decision
+                .reason
+                .contains("its HEAD is the integration branch"),
             "{}",
             decision.reason
         );
