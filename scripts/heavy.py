@@ -2250,6 +2250,8 @@ def run_child(argv: list[str], env: dict | None, job, low: bool = False,
         show_bar = "CARGO_TERM_PROGRESS_WHEN" in env or _isatty(err)
         env.setdefault("CARGO_TERM_PROGRESS_WHEN", "always")
         env.setdefault("CARGO_TERM_PROGRESS_WIDTH", "100")
+    if env is not None and _is_cargo(argv):
+        sanitize_cargo_env(env)
     before = os.times()
     flags = 0
     if low and os.name == "nt":
@@ -2350,6 +2352,76 @@ def _real(path) -> str:
 def _is_cargo(argv: list[str]) -> bool:
     base = os.path.basename(argv[0]).lower() if argv else ""
     return os.path.splitext(base)[0] == "cargo"
+
+
+def _strip_stale_b(flags: list[str]) -> tuple[list[str], bool]:
+    """Drop `-B <dir>` / `-B<dir>` / `-Clink-arg=-B<dir>` whose absolute dir does not exist
+    (a toolchain path of another user profile). Returns (flags, changed)."""
+    out, changed, i = [], False, 0
+    while i < len(flags):
+        f, path, skip = flags[i], None, 0
+        nxt = flags[i + 1] if i + 1 < len(flags) else ""
+        if f in ("-B", "-Clink-arg=-B") and nxt:
+            path, skip = nxt, 1  # `-B <dir>` as two tokens
+        elif f.startswith("-Clink-arg=-B"):
+            path = f[len("-Clink-arg=-B"):]
+        elif f.startswith("-B"):
+            path = f[2:]
+        elif f == "-C" and nxt.startswith("link-arg=-B"):
+            path, skip = nxt[len("link-arg=-B"):], 1
+        if path and os.path.isabs(path) and not os.path.isdir(path):
+            changed, i = True, i + 1 + skip
+            continue
+        out.append(f)
+        i += 1
+    return out, changed
+
+
+def sanitize_cargo_env(env: dict, home: str | None = None) -> dict:
+    """Neutralise stale toolchain paths a cargo child would inherit: a `-B <dir>` link arg
+    (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, or rustflags in $CARGO_HOME/config.toml) naming a
+    directory that does not exist, and an absolute RUSTC_WRAPPER (sccache) that is missing.
+    Edits env in place and returns it. Fail-open: any doubt leaves env as it was."""
+    try:
+        wrapper = env.get("RUSTC_WRAPPER")
+        if wrapper and os.path.isabs(wrapper) and not os.path.exists(wrapper):
+            env["RUSTC_WRAPPER"] = ""
+        enc = env.get("CARGO_ENCODED_RUSTFLAGS")
+        if enc:
+            flags, changed = _strip_stale_b(enc.split("\x1f"))
+            if changed:
+                env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+        rf = env.get("RUSTFLAGS")
+        if rf:
+            flags, changed = _strip_stale_b(rf.split())
+            if changed:
+                env["RUSTFLAGS"] = " ".join(flags)
+        if enc or rf:
+            return env  # these override every config tier below
+        import tomllib
+
+        home = home or env.get("CARGO_HOME") or str(Path.home() / ".cargo")
+        cfg = Path(home) / "config.toml"
+        if not cfg.is_file():
+            cfg = Path(home) / "config"
+        data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+        tables = [("CARGO_BUILD_RUSTFLAGS", (data.get("build") or {}).get("rustflags"))]
+        for triple, t in (data.get("target") or {}).items():
+            if isinstance(t, dict) and not triple.startswith("cfg("):
+                key = "CARGO_TARGET_" + re.sub(r"[^A-Za-z0-9]", "_", triple).upper() + "_RUSTFLAGS"
+                tables.append((key, t.get("rustflags")))
+        for key, flags in tables:
+            if isinstance(flags, str):
+                flags = flags.split()
+            if not isinstance(flags, list) or key in env:
+                continue
+            flags = [str(f) for f in flags]
+            clean, changed = _strip_stale_b(flags)
+            if changed and not any(re.search(r"\s", f) for f in clean):
+                env[key] = " ".join(clean)
+    except Exception:
+        pass
+    return env
 
 
 def pool_argv(argv: list[str], verdict) -> list[str] | None:
