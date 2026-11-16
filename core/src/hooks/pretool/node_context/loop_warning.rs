@@ -190,7 +190,6 @@ async fn record_would_have_said(state: &AppState, run_id: i64, found: &Loop) {
         },
         action_class: "context-warning",
         reason: CONTEXT_WARNING_REASON.to_owned(),
-        segments: Vec::new(),
         culprit: None,
         segments: Vec::new(),
     };

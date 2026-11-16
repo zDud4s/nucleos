@@ -609,7 +609,6 @@ pub(super) async fn record_fence_refusal(
         },
         action_class: "node-scope",
         reason: NODE_SCOPE_REASON.to_owned(),
-        segments: Vec::new(),
         culprit: None,
         segments: Vec::new(),
     };
