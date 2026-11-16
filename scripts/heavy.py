@@ -2456,6 +2456,70 @@ def with_target_dir(argv: list[str], td: str) -> list[str] | None:
     return None
 
 
+def _own_profile(environ) -> str:
+    return (environ.get("USERPROFILE") or os.path.expanduser("~")).replace("\\", "/").rstrip("/")
+
+
+_PROFILE_PATH_RE = re.compile(
+    r"[A-Za-z]:[\\/]+Users[\\/]+(?P<user>[^\\/\s\"']+)(?P<rest>(?:[\\/][^\s\"']*)?)", re.I)
+
+
+def _rehome(value: str, own: str) -> tuple[str, bool]:
+    """Rewrite every `X:/Users/<other>/...` path in one string to the current profile."""
+    changed = False
+
+    def sub(m):
+        nonlocal changed
+        if m.group(0).replace("\\", "/").lower().startswith(own.lower() + "/"):
+            return m.group(0)
+        if m.group(0).replace("\\", "/").lower() == own.lower():
+            return m.group(0)
+        changed = True
+        return own + m.group("rest").replace("\\", "/")
+
+    return _PROFILE_PATH_RE.sub(sub, value), changed
+
+
+def foreign_profile_env(environ, config_path=None) -> dict:
+    """Env overrides for a user-level cargo config that names ANOTHER user's profile.
+
+    Measured 2026-11-16 (#112): `~/.cargo/config.toml` (copied between accounts) carried
+    `rustc-wrapper = C:/Users/Paulo/.../sccache.exe` and a `-B C:/Users/Paulo/.rustup/...` link
+    arg while cargo ran as Dudas; the gate died inside sccache before any crate compiled. Env
+    beats config, so the broker re-homes those paths to the current USERPROFILE: the wrapper (or
+    none, when the re-homed file is absent) and the target rustflags (CARGO_ENCODED_RUSTFLAGS).
+    Anything the caller set explicitly is left alone. Never raises: {} means "change nothing"."""
+    try:
+        import tomllib
+        own = _own_profile(environ)
+        path = Path(config_path) if config_path else (
+            Path(environ.get("CARGO_HOME") or (own + "/.cargo")) / "config.toml")
+        if not path.is_file():
+            return {}
+        cfg = tomllib.loads(path.read_text(encoding="utf-8"))
+        out: dict = {}
+        wrapper = (cfg.get("build") or {}).get("rustc-wrapper")
+        if (isinstance(wrapper, str) and "RUSTC_WRAPPER" not in environ
+                and "CARGO_BUILD_RUSTC_WRAPPER" not in environ):
+            new, changed = _rehome(wrapper, own)
+            if changed:
+                out["CARGO_BUILD_RUSTC_WRAPPER"] = new if Path(new).is_file() else ""
+        if not any(k in environ for k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")):
+            for tbl in (cfg.get("target") or {}).values():
+                flags = tbl.get("rustflags") if isinstance(tbl, dict) else None
+                if isinstance(flags, str):
+                    flags = flags.split()
+                if not isinstance(flags, list):
+                    continue
+                fixed = [_rehome(str(f), own) for f in flags]
+                if any(c for _, c in fixed):
+                    out["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(f for f, _ in fixed)
+                    break
+        return out
+    except Exception:
+        return {}
+
+
 def env_target_dir_flag(argv, environ):
     """Turn an inherited target dir env var into a `--target-dir` flag on a direct cargo call.
 
@@ -3643,6 +3707,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 run_argv = moved[0]
                 for k in moved[1]:
                     stripped[k] = env.pop(k)
+        if env is not None and _is_cargo(argv):
+            env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
         ff = _failfirst_plan(argv, run_argv, directory)
         run_argv = ff.run_argv
         row_tap = _join_taps(ff.tap, cplan.tap)
