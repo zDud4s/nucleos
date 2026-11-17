@@ -30,6 +30,11 @@ mod no_legacy_telegram;
 #[path = "../tests/routes_still_used.rs"]
 mod routes_still_used;
 
+// No two migrations share a number (a silent merge of two branches breaks every DB test).
+#[cfg(test)]
+#[path = "../tests/migration_numbers.rs"]
+mod migration_numbers;
+
 use nucleos_app::*;
 use nucleos_core::*;
 // Both crates have a `channels`; the app's is the lib's plus ingest, media and commands, so name it
@@ -1298,6 +1303,9 @@ async fn daemon_main() -> std::process::ExitCode {
         tokio::spawn(resolver::run_resolution_loop(state.clone()));
         // A ticket nobody took gets a run after ten minutes, at most twice per key, then a decision.
         tokio::spawn(task_claims::launch::run_launch_loop(state.clone()));
+        // The CI of the shas the automations pushed. Its own loop and not a step of the resolver's:
+        // that one holds repository locks, and this one only talks to `gh` and the database.
+        tokio::spawn(automations::ci_watch::run_ci_watch_loop(state.clone()));
     }
     // Only when a local model is already configured, and reusing the triage one rather than adding
     // a key: this reads mail-derived text, which is the text that model was chosen for, and
