@@ -781,6 +781,25 @@ def _wkey(path: Path) -> tuple[int, int]:
     return prio, _epoch_ns(path)
 
 
+LOCK_AGE_STEP_S = 600.0  # a worktree-lock waiter gains one priority level per step waited
+
+
+def _wkey_aged(path: Path, now_ns: int | None = None) -> tuple[int, int]:
+    """`_wkey` with aging: every LOCK_AGE_STEP_S spent waiting lifts the priority one level
+    (never below 0), so a low-priority gate is not starved for ever by a steady stream of
+    higher-priority arrivals (ticket #117: waits of ~1700 s ending in exit 75). Ties still
+    break by arrival, so equal priorities stay FIFO. Used to ORDER waiters only."""
+    prio, arrival = _wkey(path)
+    try:  # not `_env_float`: it reads "0" as unset, and 0 must turn aging off
+        step = float(os.environ.get("NUCLEOS_HEAVY_LOCK_AGE_S", ""))
+    except ValueError:
+        step = LOCK_AGE_STEP_S
+    if step > 0 and arrival > 0 and prio > 0:
+        now = time.time_ns() if now_ns is None else now_ns
+        prio = max(0, prio - int(max(0, now - arrival) / 1e9 // step))
+    return prio, arrival
+
+
 def _effective_prios(state: Path, items: list[tuple[Path, dict]], alive=None
                      ) -> dict[str, int]:
     """Queue-file name -> effective priority: the entry's own, lifted to the best priority
@@ -1613,7 +1632,7 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
                         return False, time.time() - t0, arrival
                     if holder is None:
                         ahead = [f for f, _ in _entries(wdir, alive=_alive_c)
-                                 if f.name != wfile.name and _wkey(f) < mine]
+                                 if f.name != wfile.name and _wkey_aged(f) < _wkey_aged(wfile)]
                         if not ahead:
                             lock.write_text(json.dumps(dict(rec, acquired=time.time())),
                                             encoding="utf-8")
@@ -1626,7 +1645,8 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
             now = time.time()
             if now - t0 >= wait_cap:
                 sys.stderr.write(
-                    f"heavy: waited {int(now - t0)}s for the worktree lock; nothing was "
+                    f"heavy: QUEUE TIMEOUT (exit {EXIT_QUEUE_TIMEOUT}, not a build or test "
+                    f"failure): waited {int(now - t0)}s for the worktree lock; nothing was "
                     "compiled - try again, re-run with the Bash tool timeout set to 600000"
                     + (f" (held by {_holder_line(last_holder, est_for(last_holder))})"
                        if last_holder else "")
@@ -1671,7 +1691,8 @@ def release_lock(directory: Path, h: str):
             _unlink(lock)
         except OSError:
             pass
-        waiting = sorted(_entries(wdir), key=lambda it: _wkey(it[0]))
+        now_ns = time.time_ns()
+        waiting = sorted(_entries(wdir), key=lambda it: _wkey_aged(it[0], now_ns))
         if not waiting:
             return None
         f, wrec = waiting[0]
