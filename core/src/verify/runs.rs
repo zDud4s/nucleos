@@ -36,6 +36,10 @@ pub const STATUS_FAILED: &str = "failed";
 pub const STATUS_ERRORED: &str = "errored";
 /// A unit that did not run because a green with the same fingerprint is still fresh (spec section 5.3).
 pub const STATUS_SKIPPED_CACHED: &str = "skipped_cached";
+/// A queued unit that never ran because the same caller asked for the same group at a newer HEAD
+/// (`verify::supersede`). Terminal and not a failure: the ticket reads `superseded`, which is
+/// neither a pass nor a red.
+pub const STATUS_SUPERSEDED: &str = "superseded";
 pub const STATUS_QUEUED: &str = "queued";
 pub const STATUS_RUNNING: &str = "running";
 
@@ -191,17 +195,32 @@ pub async fn timed_gate(
 
 /// The worktree's HEAD, or `None` when it is not a repository or git did not answer in time.
 async fn head_sha(worktree: &Path) -> Option<String> {
-    let args = [
-        std::ffi::OsStr::new("rev-parse"),
-        std::ffi::OsStr::new("HEAD"),
-    ];
-    let result = crate::execution::git_exec::run_git(worktree, &args, SHA_TIMEOUT)
+    let mut command = crate::execution::worktree::git();
+    command
+        .arg("-C")
+        .arg(worktree)
+        .args(["rev-parse", "HEAD"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    // The unit measures the checkout at `worktree`: a GIT_DIR inherited from the environment the
+    // daemon (or a gate) runs in must not point rev-parse at some other repository.
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(var);
+    }
+    let output = tokio::time::timeout(SHA_TIMEOUT, command.output())
         .await
+        .ok()?
         .ok()?;
-    if result.exit_code != Some(0) {
+    if !output.status.success() {
         return None;
     }
-    let sha = result.stdout.trim();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let sha = stdout.trim();
     (!sha.is_empty()).then(|| sha.to_owned())
 }
 
@@ -279,7 +298,13 @@ pub async fn enqueue(pool: &SqlitePool, request: &Request, now_ms: i64) -> sqlx:
     // IMMEDIATE takes the write lock up front: in a deferred transaction two equal submits could
     // both run the join SELECT, both miss, and both insert (or the second would get SQLITE_BUSY).
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(fingerprint) = &request.fingerprint {
+    // A recheck (`flake-check`) or a bisection probe exists to run again: it never joins a unit
+    // that is already in flight, whatever the fingerprint says.
+    let rerun = matches!(
+        request.requested_by.as_str(),
+        REQUESTED_BY_FLAKE_CHECK | REQUESTED_BY_BISECT | REQUESTED_BY_PROBE
+    );
+    if let Some(fingerprint) = request.fingerprint.as_ref().filter(|_| !rerun) {
         let existing: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM verify_runs WHERE status IN ('queued', 'running') \
              AND project_id IS ? AND worktree = ? AND group_name IS ? AND kind IS ? \
@@ -330,6 +355,19 @@ pub async fn enqueue(pool: &SqlitePool, request: &Request, now_ms: i64) -> sqlx:
     .last_insert_rowid();
     tx.commit().await?;
     Ok(Submitted { id, joined: false })
+}
+
+/// When a `verify` request's oldest unit was queued: the queue position a follow-up request can
+/// inherit. Cache-hit rows carry no enqueue time, so a fully cached request yields `None`.
+pub async fn ticket_queued_since(pool: &SqlitePool, request_id: i64) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar(
+        "SELECT MIN(enqueued_ms) FROM verify_runs \
+         WHERE origin = ? AND origin_id = ? AND enqueued_ms IS NOT NULL",
+    )
+    .bind(ORIGIN_VERIFY)
+    .bind(request_id)
+    .fetch_one(pool)
+    .await
 }
 
 /// Records the workflow task on the unit rows one `verify` request created: the rows it queued and
@@ -623,6 +661,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn head_sha_reads_the_scratch_repository_whatever_git_dir_the_process_carries() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            // The gate runs this suite from inside a git-driven environment: whatever GIT_* it
+            // exports must not point these commands away from the scratch repository.
+            let mut command = std::process::Command::new("git");
+            command.args(args).current_dir(dir.path());
+            for var in [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR",
+            ] {
+                command.env_remove(var);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        let sha = head_sha(dir.path()).await;
+        assert_eq!(sha.map(|s| s.len()), Some(40));
+    }
+
+    #[tokio::test]
     async fn a_passing_gate_is_recorded_with_its_duration() {
         let pool = test_pool().await;
         let dir = tempfile::tempdir().unwrap();
@@ -814,6 +895,17 @@ mod tests {
         assert!(second.joined);
         assert_eq!(first.id, second.id);
         assert_eq!(row_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_recheck_never_joins_a_unit_in_flight() {
+        let pool = test_pool().await;
+        let first = enqueue(&pool, &request(Some("fp"), 1), 100).await.unwrap();
+        let mut recheck = request(Some("fp"), 1);
+        recheck.requested_by = REQUESTED_BY_FLAKE_CHECK.to_owned();
+        let second = enqueue(&pool, &recheck, 101).await.unwrap();
+        assert!(!second.joined);
+        assert_ne!(first.id, second.id);
     }
 
     #[tokio::test]
@@ -1061,6 +1153,20 @@ mod tests {
         r.argv = vec![argv.to_owned()];
         let unit = enqueue(pool, &r, 100).await.unwrap().id;
         (ticket, unit)
+    }
+
+    #[tokio::test]
+    async fn a_ticket_queued_since_is_its_oldest_unit_enqueue_time() {
+        let pool = test_pool().await;
+        for (origin_id, at) in [(7, 150), (7, 100), (8, 50)] {
+            let mut r = request(None, 1);
+            r.origin = ORIGIN_VERIFY.to_owned();
+            r.origin_id = Some(origin_id);
+            enqueue(&pool, &r, at).await.unwrap();
+        }
+        assert_eq!(ticket_queued_since(&pool, 7).await.unwrap(), Some(100));
+        assert_eq!(ticket_queued_since(&pool, 8).await.unwrap(), Some(50));
+        assert_eq!(ticket_queued_since(&pool, 99).await.unwrap(), None);
     }
 
     #[tokio::test]

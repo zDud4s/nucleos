@@ -41,7 +41,15 @@ struct DepRequest {
 
 #[derive(Debug, Deserialize)]
 struct DecisionRequest {
+    #[serde(default)]
     answer: String,
+    /// For a decision a branch is parked on: drop that branch instead of relaunching its node. The
+    /// answer text is then optional.
+    #[serde(default)]
+    drop: bool,
+    /// For a decision a fence refusal opened: the paths the owner widens the branch by, exactly.
+    #[serde(default)]
+    widen_paths: Option<Vec<String>>,
 }
 
 type Answer = (StatusCode, Json<Value>);
@@ -396,14 +404,28 @@ async fn post_decision(
         };
     }
     if id.starts_with("d-") {
-        return match crate::tree_job::open::answer_and_relaunch(
-            &state,
-            &id,
-            &request.answer,
-            "shell",
-        )
-        .await
-        {
+        let answered = if request.drop {
+            let text = match request.answer.trim() {
+                "" => "drop the branch",
+                text => text,
+            };
+            crate::tree_job::decisions::answer_dropping(&state.pool, &id, text, "shell")
+                .await
+                .map(|decision| crate::tree_job::open::Answered {
+                    decision,
+                    relaunched: None,
+                })
+        } else {
+            crate::tree_job::open::answer_and_relaunch_widening(
+                &state,
+                &id,
+                &request.answer,
+                "shell",
+                request.widen_paths.as_deref(),
+            )
+            .await
+        };
+        return match answered {
             Ok(answered) => (
                 StatusCode::OK,
                 Json(json!({ "question": answered.decision.question })),
@@ -415,6 +437,9 @@ async fn post_decision(
                 StatusCode::CONFLICT,
                 format!("decision {id} is already decided"),
             ),
+            Err(DecisionError::Invalid(reason)) => {
+                refuse(StatusCode::BAD_REQUEST, format!("invalid answer: {reason}"))
+            }
             Err(DecisionError::Db(error)) => failed("could not answer the decision", error),
             Err(error) => failed("could not answer the decision", error),
         };
@@ -572,6 +597,50 @@ mod tests {
         assert_eq!(row("pending-http-1")["kind"], "notice");
     }
 
+    #[tokio::test]
+    async fn decisions_route_lists_obsolete_rows_with_reason_and_keeps_them_out_of_open() {
+        let state = state().await;
+        for id in ["d-http-live", "d-http-stale"] {
+            sqlx::query(
+                "INSERT INTO decisions (id, tree_id, node_id, question, origin, at, status) \
+                 VALUES (?, 'tree-h', 'node-h', 'Q?', 'agent', '2026-10-30T09:00:00+00:00', 'open')",
+            )
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        assert!(
+            crate::tree_job::decisions::mark_obsolete(&state.pool, "d-http-stale", "tree gone")
+                .await
+                .unwrap()
+        );
+
+        let (_, open) = request(&app(&state), "GET", "/decisions?status=open", Value::Null).await;
+        let open_ids: Vec<&str> = open
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].as_str().unwrap())
+            .collect();
+        assert!(open_ids.contains(&"d-http-live"));
+        assert!(!open_ids.contains(&"d-http-stale"));
+
+        let (status, obsolete) = request(
+            &app(&state),
+            "GET",
+            "/decisions?status=obsolete",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = obsolete.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "d-http-stale");
+        assert_eq!(rows[0]["status"], "obsolete");
+        assert_eq!(rows[0]["obsolete_reason"], "tree gone");
+    }
+
     /// A spec that is not waiting on the owner, so answering never reopens it and no run starts.
     async fn seed_question(state: &AppState, id: &str, status: &str) {
         sqlx::query(
@@ -613,6 +682,46 @@ mod tests {
                 .unwrap();
         assert_eq!(stored, "answered");
         assert_eq!(answer.as_deref(), Some("ten dollars"));
+    }
+
+    /// `drop: true` needs a branch parked on the decision: with none it is refused (400) and the
+    /// decision stays open; an unknown id is a 404. A blank answer is fine when dropping.
+    #[tokio::test]
+    async fn post_decision_with_drop_refuses_a_decision_no_branch_is_parked_on() {
+        let state = state().await;
+        sqlx::query(
+            "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status) \
+             VALUES ('d-http-drop', 'tree-h', 'node-h', 'Park?', NULL, 'agent', \
+             '2026-10-30T09:00:00+00:00', 'open')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let (status, _) = request(
+            &app(&state),
+            "POST",
+            "/decisions/d-http-drop",
+            json!({"drop": true}),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK);
+        assert_ne!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let (stored,): (String,) =
+            sqlx::query_as("SELECT status FROM decisions WHERE id = 'd-http-drop'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, "open");
+
+        let (missing, _) = request(
+            &app(&state),
+            "POST",
+            "/decisions/d-http-nope",
+            json!({"drop": true}),
+        )
+        .await;
+        assert_eq!(missing, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
