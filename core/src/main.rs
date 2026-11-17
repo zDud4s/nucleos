@@ -30,6 +30,11 @@ mod no_legacy_telegram;
 #[path = "../tests/routes_still_used.rs"]
 mod routes_still_used;
 
+// No two migrations share a number (a silent merge of two branches breaks every DB test).
+#[cfg(test)]
+#[path = "../tests/migration_numbers.rs"]
+mod migration_numbers;
+
 use nucleos_app::*;
 use nucleos_core::*;
 // Both crates have a `channels`; the app's is the lib's plus ingest, media and commands, so name it
@@ -269,6 +274,8 @@ async fn daemon_main() -> std::process::ExitCode {
             None
         }
     };
+    // Decisions orphaned while the daemon was down (tree ended, branch moved on) close now.
+    tree_job::obsolete::sweep_logged(&pool).await;
     // Projects wired by an older daemon keep its hook script and its timeout until rewritten.
     match governance::autopilot::rewire_wired_projects(&pool).await {
         Ok(count) => tracing::info!("rewired the classifier hook in {count} project(s)"),
@@ -1296,6 +1303,9 @@ async fn daemon_main() -> std::process::ExitCode {
         tokio::spawn(resolver::run_resolution_loop(state.clone()));
         // A ticket nobody took gets a run after ten minutes, at most twice per key, then a decision.
         tokio::spawn(task_claims::launch::run_launch_loop(state.clone()));
+        // The CI of the shas the automations pushed. Its own loop and not a step of the resolver's:
+        // that one holds repository locks, and this one only talks to `gh` and the database.
+        tokio::spawn(automations::ci_watch::run_ci_watch_loop(state.clone()));
     }
     // Only when a local model is already configured, and reusing the triage one rather than adding
     // a key: this reads mail-derived text, which is the text that model was chosen for, and
@@ -1499,10 +1509,10 @@ mod tests {
         assert!(runs_scheduled_routine(&machine));
     }
 
-    /// Uma equipa que nunca correu nao se desenha como uma tabela vazia.
+    /// A team that never ran is not drawn as an empty table.
     ///
-    /// Este e o caso de hoje -- `team_runs` esta a zero -- e uma tabela de zeros lia-se como
-    /// aprovacao. Nada foi aprovado: nada aconteceu.
+    /// This is today's case -- `team_runs` is at zero -- and a table of zeros read as
+    /// approval. Nothing was approved: nothing happened.
     #[test]
     fn a_team_that_never_ran_is_drawn_as_that_and_not_as_an_empty_table() {
         let drawn = render_pressure(&serde_json::json!({
@@ -1510,14 +1520,13 @@ mod tests {
             "team": "NucleOS",
         }));
 
-        assert_eq!(drawn, "equipa NucleOS · nunca correu");
+        assert_eq!(drawn, "team NucleOS · never ran");
     }
 
-    /// O que nao foi medido escreve-se `—`, nunca `0`.
+    /// What was not measured is written `—`, never `0`.
     ///
-    /// Um pico ausente e um ajuste que se recusou a existir sao as duas coisas que um desenho
-    /// descuidado transforma em zeros -- e um zero aqui e uma afirmacao sobre uma janela que
-    /// ninguem mediu.
+    /// A missing peak and a fit that refused to exist are the two things a careless drawing turns
+    /// into zeros -- and a zero here is a claim about a window nobody measured.
     #[test]
     fn what_was_not_measured_is_drawn_as_a_dash_and_never_as_a_zero() {
         let drawn = render_pressure(&serde_json::json!({
@@ -1541,23 +1550,23 @@ mod tests {
             }],
         }));
 
-        assert!(drawn.contains("job job-1"), "o job aparece: {drawn}");
-        let row = drawn.lines().last().expect("a linha do rollup");
-        assert!(row.contains("Nucleo"), "o agente aparece: {row}");
-        // Os dois picos, as tres colunas do ajuste que nao existe, e o veredicto que nao ha. As
-        // contagens que valem zero -- `comp`, `sem run` -- ficam a zero de proposito: essas foram
-        // medidas.
+        assert!(drawn.contains("job job-1"), "the job appears: {drawn}");
+        let row = drawn.lines().last().expect("the rollup row");
+        assert!(row.contains("Nucleo"), "the agent appears: {row}");
+        // The two peaks, the three columns of the fit that does not exist, and the verdict that is
+        // absent. The counts that are zero -- `comp`, `sem run` -- stay zero on purpose: those
+        // were measured.
         assert_eq!(
             row.matches('—').count(),
             6,
-            "cada celula por medir sai como travessao: {row}"
+            "every unmeasured cell is drawn as a dash: {row}"
         );
     }
 
-    /// Um ajuste que existe desenha-se com o R2 ao lado.
+    /// A fit that exists is drawn with its R2 beside it.
     ///
-    /// O R2 nao e decoracao: com uma variavel e tarefas heterogeneas isto e diagnostico
-    /// populacional, e um arranque sem ele le-se com uma confianca que nao tem.
+    /// The R2 is not decoration: with one variable and heterogeneous tasks this is population
+    /// diagnostics, and an intercept without it is read with a confidence it does not have.
     #[test]
     fn a_fit_that_exists_is_drawn_with_its_r2_beside_it() {
         let drawn = render_pressure(&serde_json::json!({
@@ -1581,11 +1590,11 @@ mod tests {
             }],
         }));
 
-        assert!(drawn.contains("50000"), "o arranque: {drawn}");
-        assert!(drawn.contains("0.87"), "o R2: {drawn}");
+        assert!(drawn.contains("50000"), "the intercept: {drawn}");
+        assert!(drawn.contains("0.87"), "the R2: {drawn}");
         assert!(
             drawn.contains("split_speciality, trim_prompt"),
-            "os dois veredictos, e nao so o primeiro: {drawn}"
+            "both verdicts, not just the first: {drawn}"
         );
     }
 
@@ -1641,8 +1650,8 @@ mod tests {
     fn a_command_line_without_land_names_no_target() {
         let args = [
             "nucleos-core".to_owned(),
-            "--pressao".to_owned(),
-            "--equipa".to_owned(),
+            "--pressure".to_owned(),
+            "--team".to_owned(),
             "NucleOS".to_owned(),
         ];
         assert_eq!(land_target_from(&args), None);

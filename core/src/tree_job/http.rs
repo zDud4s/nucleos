@@ -463,8 +463,13 @@ async fn post_tree(
             "tree job {} is open but its root run did not start: {reason}",
             job.id
         );
-        let _ =
-            crate::feed::append(&state.pool, None, ROOT_START_FAILED_KIND, &line, None, None).await;
+        // A locked database or an exhausted pool is not a root run that cannot start: held kind.
+        let kind =
+            crate::execution::runs::transient::feed_kind_for(ROOT_START_FAILED_KIND, &reason);
+        let _ = crate::execution::runs::transient::retry_transient(|| {
+            crate::feed::append(&state.pool, None, kind, &line, None, None)
+        })
+        .await;
         // Reload so the answer carries the marker `root_pending::start` stored.
         let stored = store::load(&state.pool, &id).await.ok().flatten();
         return Ok(Json(summary(stored.as_ref().unwrap_or(&job), false)));
@@ -721,6 +726,8 @@ async fn post_abandon(
     store::update(&state.pool, &job)
         .await
         .map_err(store_refusal)?;
+    super::obsolete::close_tree_logged(&state.pool, &id, &super::obsolete::tree_end_reason(&job))
+        .await;
     Ok(Json(json!({
         "id": id, "state": job.state, "finish": finish,
         "dropped_branches": dropped, "dropped_pending_starts": pending,
@@ -1003,6 +1010,7 @@ async fn post_transition(
         ));
     };
     let from = branch.state.clone();
+    let park_before = branch.park.clone();
     apply_transition(branch, &transition)
         .map_err(|error| refuse(StatusCode::CONFLICT, error.to_string()))?;
     if transition == "parked" {
@@ -1024,6 +1032,26 @@ async fn post_transition(
     store::update(&state.pool, &job)
         .await
         .map_err(store_refusal)?;
+    if from == "parked" && transition != "parked" {
+        // The branch left its park: the decision it waited on can no longer act on an answer.
+        super::obsolete::close_parked_decision_logged(
+            &state.pool,
+            park_before.as_ref(),
+            &format!("branch {name} left the park ({transition})"),
+        )
+        .await;
+    }
+    if transition == "dropped" {
+        // A dropped branch leaves no open decision: the park record names only the last one, and
+        // the branch may not even have been parked.
+        super::obsolete::close_node_decisions_logged(
+            &state.pool,
+            &id,
+            &node,
+            &format!("branch {name} dropped"),
+        )
+        .await;
+    }
     let applied = node_run::apply(&state.pool, &node, &transition, &key, &transition)
         .await
         .map_err(run_refusal)?;
@@ -3558,6 +3586,34 @@ mod tests {
         let (status, body) = move_branch(&app, JOB, NODE, "building", KEY).await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
         assert_eq!(branch_state(&state.pool, JOB, BRANCH).await, "building");
+    }
+
+    /// A dropped branch leaves no open decision: the park record names only the last one, so an
+    /// earlier park of the same node used to stay open in `open_decisions`.
+    #[tokio::test]
+    async fn transition_to_dropped_closes_every_open_park_decision_of_the_node() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_one_branch(&state.pool, "queued").await;
+        seed_decision(&state.pool, "d-first", NODE, "First park?", "open").await;
+        seed_decision(&state.pool, "d-last", NODE, "Second park?", "open").await;
+        park_on(&state.pool, "d-last").await;
+
+        let (status, body) = move_branch(&app, JOB, NODE, "dropped", KEY).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(branch_state(&state.pool, JOB, BRANCH).await, "dropped");
+
+        let open: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM decisions WHERE tree_id = ? AND node_id = ? AND status = 'open'",
+        )
+        .bind(JOB)
+        .bind(NODE)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap();
+        assert!(open.is_empty(), "open decisions left: {open:?}");
+        let (_, tree) = get(&app, &format!("/trees/{JOB}")).await;
+        assert_eq!(tree["open_decisions"], json!([]));
     }
 
     /// `done` is no member of `BRANCH_STATES`, yet the engine knows it for the docs layer alone.

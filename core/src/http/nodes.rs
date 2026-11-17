@@ -40,6 +40,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/nodes/scope", post(post_scope))
         .route("/nodes/{id}", patch(patch_node))
         .route("/nodes/{id}/close", post(post_close))
+        // Owner-level: no `Scope::Run` allowlist names these, so a tree run's key never reaches them.
+        .merge(crate::tree_job::decision_tools::routes())
 }
 
 type Refusal = (StatusCode, Json<Value>);
@@ -87,6 +89,8 @@ struct OpenBody {
     title: Option<String>,
     goal: Option<String>,
     owned_paths: Option<Vec<String>>,
+    /// Files to start from; absent is none.
+    pointers: Option<Vec<String>>,
     budget_tokens: Option<i64>,
     task_id: Option<String>,
     session_id: Option<String>,
@@ -170,12 +174,21 @@ async fn post_node(
             ));
         }
     }
+    let owned_paths = body.owned_paths.unwrap_or_default();
+    // Shadow by default: only a `live` pointer pair appends the learned pointers (never owned paths).
+    let pointers = crate::context_fit::learn::with_learned(
+        &state.pool,
+        &owned_paths,
+        body.pointers.unwrap_or_default(),
+    )
+    .await;
     let args = OpenArgs {
         parent_id: present(body.parent_id),
         kind: required("kind", body.kind)?,
         title: required("title", body.title)?,
         goal: required("goal", body.goal)?,
-        owned_paths: body.owned_paths.unwrap_or_default(),
+        owned_paths,
+        pointers,
         budget_tokens: body.budget_tokens,
         task_id: present(body.task_id),
         session_id: present(body.session_id),
@@ -256,7 +269,7 @@ async fn post_node(
     Ok(Json(opened))
 }
 
-/// `PATCH /nodes/{id}`: `{status?, decision?, context_peak?, widen_paths?}`; only what is sent
+/// `PATCH /nodes/{id}`: `{status?, decision?, context_peak?, widen_paths?, pointers?}`; only what is sent
 /// changes. A widen refused for a running sibling's path is a 409 naming that sibling.
 async fn patch_node(
     State(state): State<AppState>,
@@ -413,6 +426,12 @@ async fn announce_close(pool: &sqlx::SqlitePool, node: &work_nodes::Node) {
     let Some((kind, summary)) = work_nodes::feed_line(&root_title, node) else {
         return;
     };
+    // A root parked again on the same open decision is not news: skip the repeat line.
+    if kind == "work_tree_parked"
+        && work_nodes::repeats_latest_park(pool, &root_title, node, &summary).await
+    {
+        return;
+    }
     if let Err(error) =
         crate::feed::append(pool, node.project_id.as_deref(), kind, &summary, None, None).await
     {
@@ -596,7 +615,7 @@ mod tests {
     ) -> Vec<(String, String, Option<String>, Option<i64>)> {
         sqlx::query_as(
             "SELECT kind, summary, project_id, run_id FROM feed \
-             WHERE kind LIKE 'work_tree_%' ORDER BY id",
+             WHERE kind LIKE 'work_tree_%' AND kind != 'work_tree_context_fit' ORDER BY id",
         )
         .fetch_all(pool)
         .await
@@ -1349,6 +1368,40 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(root_agent, None);
+    }
+
+    #[tokio::test]
+    async fn node_open_stores_pointers_and_node_tree_returns_them_or_an_empty_list() {
+        let app = app().await;
+        let root = open_root(&app, "s-pointers").await;
+        let (status, with) = call(
+            &app,
+            "POST",
+            "/nodes",
+            Some(json!({
+                "parent_id": root, "kind": "leaf", "title": "With", "goal": "Do a part",
+                "owned_paths": ["core/src/a/**"], "pointers": ["core/src/a/x.rs", "docs/a.md"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{with}");
+        let (status, without) = open_leaf(&app, &root, "Without", &["core/src/b/**"]).await;
+        assert_eq!(status, StatusCode::OK, "{without}");
+
+        let (status, tree) =
+            call(&app, "GET", &format!("/nodes/tree/{root}?view=full"), None).await;
+        assert_eq!(status, StatusCode::OK, "{tree}");
+        let pointers_of = |opened: &Value| {
+            tree["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["id"] == opened["id"])
+                .unwrap()["pointers"]
+                .clone()
+        };
+        assert_eq!(pointers_of(&with), json!(["core/src/a/x.rs", "docs/a.md"]));
+        assert_eq!(pointers_of(&without), json!([]));
     }
 
     #[tokio::test]

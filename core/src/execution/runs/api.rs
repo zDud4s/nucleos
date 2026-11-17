@@ -411,6 +411,10 @@ pub struct RunStatusResponse {
     pub cache_read_tokens: Option<i64>,
     pub num_turns: Option<i64>,
     pub context_fill: Option<i64>,
+    /// Input-side tokens of the run's first assistant turn (what it started from).
+    pub initial_context: Option<i64>,
+    /// JSON list of the tools the run was launched with, from the stream's `init` event.
+    pub tools_given: Option<String>,
     /// Whether this run accepts `POST /runs/{id}/message`. Reported because a caller that is
     /// refused otherwise cannot tell a run that never opted in from one that has already ended.
     pub steerable: bool,
@@ -489,6 +493,18 @@ pub struct RunStatusResponse {
     /// The pool account this run launched under; `null` before the launch picks one, and for any
     /// run that ran as today (no accounts).
     pub account_id: Option<String>,
+    /// The chain of runs this one belongs to, root to newest, itself included.
+    #[sqlx(skip)]
+    #[serde(default)]
+    pub lineage: Vec<super::lineage::LineageLeg>,
+    /// True when a cycle or the cap cut the chain short.
+    #[sqlx(skip)]
+    #[serde(default)]
+    pub lineage_truncated: bool,
+    /// The tree node or job item the chain belongs to; `null` for a loose run.
+    #[sqlx(skip)]
+    #[serde(default)]
+    pub part_of: Option<super::lineage::PartOf>,
 }
 
 impl RunStatusResponse {
@@ -798,14 +814,14 @@ pub async fn get_run(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<RunStatusResponse>, StatusCode> {
-    let run = sqlx::query_as::<_, RunStatusResponse>(
+    let mut run = sqlx::query_as::<_, RunStatusResponse>(
         // `cache_creation_tokens` and `authored_prompt_chars` are read and not answered: they are
         // the two inputs `with_prompt_budget` needs to derive the pair of estimates this response
         // does answer. Selecting them here rather than in a second query keeps the residual and the
         // numbers it was computed from as one read of one row.
         "SELECT id, project_id, status, mode, gate_status, gate_exit_code, gate_output, exit_code,
                 stdout, stderr, session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens,
-                num_turns, context_fill, steerable, successor_run_id, chat_id, cache_creation_tokens,
+                num_turns, context_fill, initial_context, tools_given, steerable, successor_run_id, chat_id, cache_creation_tokens,
                 authored_prompt_chars, model, effort, runner, route_mode, route_decision_id,
                 advised_runner, advised_model, advised_effort, route_failed, account_id
          FROM runs WHERE id = ?",
@@ -815,6 +831,16 @@ pub async fn get_run(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .ok_or(StatusCode::NOT_FOUND)?;
+
+    let (lineage, truncated) = super::lineage::load(&state.pool, id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let chain_ids: Vec<i64> = lineage.iter().map(|leg| leg.id).collect();
+    run.part_of = super::lineage::part_of(&state.pool, id, &chain_ids)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    run.lineage = lineage;
+    run.lineage_truncated = truncated;
 
     Ok(Json(run.with_prompt_budget()))
 }

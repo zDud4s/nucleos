@@ -1101,10 +1101,11 @@ CONDUCTOR_HEAVY_PROGRAMS = ("cargo", "cargo.exe", "go", "go.exe", "npx", "npx.cm
 CONDUCTOR_REFUSAL = (
     "This session is a conductor: launch an agent (`Agent`, `create_run`) or a tree (`tree_launch`) "
     "instead of doing this by hand. The root may itself run `scripts/gates.sh`, "
-    "`python scripts/heavy.py cargo|go|npx|npm ...`, `python <workflow bundle>/scripts/spec_loop.py start ...`, "
+    "`python scripts/heavy.py cargo|go|npx|npm ...`, `<workflow bundle>/scripts/spec_loop.py start`, "
     "read-only git, `nucleos-core.exe --land` / "
-    "`--verify-ticket N`, `scripts/run-daemon.ps1`, Read/Grep/Glob up to ~15k tokens per call, and small "
-    "Edit/Write changes (at most 2 files and 40 changed lines per owner prompt). "
+    "`--verify-ticket N`, `scripts/run-daemon.ps1`, Read/Grep/Glob up to ~15k tokens per call, small "
+    "Edit/Write changes inside the project (at most 2 files and 40 changed lines per owner prompt) "
+    "and plain read-only shell (`ls`, `pwd`, `cat`/`head`/`tail`/`wc` of a named file). "
     "If you are the owner, start the prompt with `manual:` (one prompt) or `manual:on` (until "
     "`manual:off`) for what neither the root nor an agent may do."
 )
@@ -1734,7 +1735,10 @@ def _conductor_git_accepts(tokens, cwd):
         # Only the yes/no question; the other forms print or walk, and stay with an agent.
         return len(args) == 3 and args[0] == "--is-ancestor" and not any(a.startswith("-") for a in args[1:])
     if verb == "branch":
-        return args[:1] == ["--list"] and not any(arg.startswith("-") for arg in args[1:])
+        if args[:1] == ["--list"]:
+            return not any(arg.startswith("-") for arg in args[1:])
+        # Bare listing forms only: no name (create), no -d/-m/-c/-D.
+        return all(arg in ("-a", "-r", "-v", "-vv", "--all", "--remotes", "--show-current") for arg in args)
     if verb == "worktree":
         if args[:1] == ["list"]:
             return True
@@ -1787,6 +1791,8 @@ def _conductor_small_accepts(tokens):
         return not args or (len(args) == 1 and args[0].startswith("+"))
     if name == "get-date":
         return not args or (len(args) == 2 and args[0].lower() == "-format" and not args[1].startswith("-"))
+    if name in ("pwd", "get-location"):
+        return not args
     if name in ("sleep", "start-sleep"):
         if args[:1] and args[0].lower() == "-seconds":
             args = args[1:]
@@ -1822,6 +1828,7 @@ CONDUCTOR_STATE_READERS = {
     "type": ((), (), False),
     "head": ((), ("-n",), False),
     "tail": ((), ("-n",), False),
+    "wc": (("-l", "-w", "-c", "-m"), (), False),
     "get-content": (("-raw",), ("-path", "-literalpath", "-totalcount", "-head", "-first", "-tail",
                                 "-last", "-encoding"), False),
     "select-string": (("-simplematch", "-casesensitive", "-quiet", "-list", "-notmatch", "-raw"),
@@ -1847,7 +1854,21 @@ def _conductor_state_read_target(path, state, cwd):
     return "tool-results" in os.path.relpath(target, claude_projects).split(os.sep)[:-1]
 
 
-def _conductor_state_read_accepts(tokens, state, cwd):
+def _conductor_plain_read_target(path, name, cwd):
+    """An existing, wildcard-free file anywhere (the Read tool is not confined either). `cat`-like
+    readers print the whole file, so they carry the Read call budget; `head`/`tail`/`wc` are bounded."""
+    if not path or any(mark in path for mark in "*?["):
+        return False
+    target = _conductor_path(path, cwd)
+    if not os.path.isfile(target):
+        return False
+    if name in ("cat", "type", "get-content"):
+        size = os.path.getsize(target)
+        return size <= CONDUCTOR_READ_CALL_TOKENS * CONDUCTOR_READ_BYTES_PER_TOKEN
+    return True
+
+
+def _conductor_state_read_accepts(tokens, state, cwd, anywhere=False):
     """`cat|type|head|tail|Get-Content|Select-String <file>...` whose every file is state.
 
     The caller has already refused redirects, pipes (but a closing `| tail|head -N`) and any
@@ -1855,7 +1876,7 @@ def _conductor_state_read_accepts(tokens, state, cwd):
     """
     name, args = tokens[0].lower(), tokens[1:]
     spec = CONDUCTOR_STATE_READERS.get(name)
-    if spec is None:
+    if spec is None or (anywhere and name == "select-string"):
         return False
     switches, valued, pattern_first = spec
     paths, pattern_seen, index = [], not pattern_first, 0
@@ -1887,7 +1908,61 @@ def _conductor_state_read_accepts(tokens, state, cwd):
         else:
             pattern_seen = True
         index += 1
+    if anywhere:
+        return bool(paths) and all(_conductor_plain_read_target(path, name, cwd) for path in paths)
     return bool(paths) and all(_conductor_state_read_target(path, state, cwd) for path in paths)
+
+
+# `ls`-style listings: no recursion (`-R`, `-Recurse`), so the output stays one folder deep.
+CONDUCTOR_LISTERS = ("ls", "dir", "get-childitem", "gci")
+CONDUCTOR_LIST_SWITCHES = ("-name", "-force", "-file", "-directory")
+CONDUCTOR_LIST_VALUED = ("-path", "-literalpath", "-filter")
+
+
+def _conductor_list_accepts(tokens):
+    name, args, index = tokens[0].lower(), tokens[1:], 0
+    if name not in CONDUCTOR_LISTERS:
+        return False
+    while index < len(args):
+        arg, low = args[index], args[index].lower()
+        if name in ("ls", "dir"):
+            if arg.startswith("-") and len(arg) > 1:
+                if re.fullmatch(r"-[a-zA-Z1]+", arg) is None or "R" in arg:
+                    return False
+        elif low.startswith("-") and len(low) > 1:
+            if low in CONDUCTOR_LIST_SWITCHES:
+                pass
+            elif low in CONDUCTOR_LIST_VALUED and index + 1 < len(args):
+                index += 1
+            else:
+                return False
+        index += 1
+    return True
+
+
+# What may follow a pipe: filters that read the previous command's output and name no file.
+CONDUCTOR_FILTER_GREP_SWITCHES = re.compile(r"-[ivcEnF]+")
+
+
+def _conductor_filter_accepts(tokens):
+    name, args = tokens[0].lower(), tokens[1:]
+    if name in ("head", "tail"):
+        return (len(args) == 2 and args[0] == "-n" and re.fullmatch(r"[0-9]+", args[1]) is not None) or (
+            len(args) == 1 and re.fullmatch(r"-[0-9]+", args[0]) is not None
+        )
+    if name == "wc":
+        return all(arg in ("-l", "-w", "-c", "-m") for arg in args)
+    if name == "select-object":
+        return (
+            len(args) == 2
+            and args[0].lower() in ("-first", "-last")
+            and re.fullmatch(r"[0-9]+", args[1]) is not None
+        )
+    if name == "grep":
+        # Switches, then exactly one pattern: no file to read, no `-f`/`-r`.
+        rest = [arg for arg in args if CONDUCTOR_FILTER_GREP_SWITCHES.fullmatch(arg) is None]
+        return len(rest) == 1 and not rest[0].startswith("-")
+    return False
 
 
 def _conductor_part_accepts(part, cwd, state=None, reads=True):
@@ -1923,7 +1998,9 @@ def _conductor_part_accepts(part, cwd, state=None, reads=True):
         or _conductor_env_prefix_accepts(tokens, cwd)
         or _conductor_git_accepts(tokens, cwd)
         or _conductor_small_accepts(tokens)
+        or _conductor_list_accepts(tokens)
         or (reads and _conductor_state_read_accepts(tokens, state, cwd))
+        or (reads and _conductor_state_read_accepts(tokens, state, cwd, anywhere=True))
     ), cwd
 
 
@@ -1952,7 +2029,20 @@ def _conductor_command_accepted(command, state, cwd):
     if not ok or len(parts) > CONDUCTOR_MAX_PARTS:
         return False
     for part in parts:
-        accepted, cwd = _conductor_part_accepts(part.strip(), cwd, state, reads=not redirected)
+        part = part.strip()
+        if "|" in part and "||" not in part:
+            # `a | filter | filter`: the first is judged like any part, the rest must be filters.
+            pieces = [piece.strip() for piece in part.split("|")]
+            if not all(pieces):
+                return False
+            accepted, _ = _conductor_part_accepts(pieces[0], cwd, state, reads=not redirected)
+            if not accepted or any(
+                not (tokens := _conductor_part_tokens(piece)) or not _conductor_filter_accepts(tokens)
+                for piece in pieces[1:]
+            ):
+                return False
+            continue
+        accepted, cwd = _conductor_part_accepts(part, cwd, state, reads=not redirected)
         if not accepted:
             return False
     return True
@@ -2010,6 +2100,25 @@ def conductor_verdict(payload, state):
     except Exception as exc:
         sys.stderr.write(f"conductor: guard failed, allowing the call ({exc})\n")
         return allowed
+
+
+CONDUCTOR_CONTEXT = (
+    "Conductor session: by hand you may use Agent/create_run/tree_launch, Read/Grep/Glob (small), "
+    "up to 2 file Edits of 40 lines inside the project, `ls`/`pwd`/`cat`/`head`/`tail`/`wc`, read-only "
+    "git, scripts/gates.sh and scripts/heavy.py. Anything else (other shell, edits outside the project) "
+    "goes to an agent."
+)
+
+
+def conductor_context(payload):
+    """The one line SessionStart tells a conductor root about what it may do by hand, or "".
+    Silent on every error and when the policy is not `on` for this session."""
+    try:
+        if payload.get("hook_event_name") != "SessionStart" or not is_root_call(payload):
+            return ""
+        return CONDUCTOR_CONTEXT if conductor_mode(conductor_state(payload)) == "on" else ""
+    except Exception:
+        return ""
 
 
 def _conductor_probe(payload):
@@ -2214,6 +2323,65 @@ def scope_refusal(payload):
         return None
 
 
+AGENT_TOOLS = ("Agent", "Task")  # `Agent` on Claude Code 2.1.x, `Task` is the legacy alias
+AGENT_MODEL_TIMEOUT = 2.0
+AGENT_MODEL_PROMPT_CAP = 4000
+AGENT_MODEL_ALIASES = ("haiku", "sonnet", "opus")
+
+
+def rewrite_input(updated_input: dict) -> None:
+    """Rewrites the tool input and gives NO permission opinion.
+
+    Not `approve()`: that forces `allow`, which would skip the permission prompt of a spawn the
+    session would have asked about. Spike 2026-11-12: `updatedInput` alone sets `model` and the
+    session's own permissions still decide.
+    """
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": updated_input}}))
+    sys.exit(0)
+
+
+def agent_model_decision(payload: dict):
+    """Asks the daemon which model a subagent spawn gets. Returns the full `updatedInput` to emit,
+    or None for "no opinion".
+
+    The daemon records every ask (shadow included) and answers `model: null` unless the surface is
+    in apply mode, so in shadow this only asks. Interactive sessions only (a run's token has no
+    such route); a call that already names a `model` is not asked about. Fails open on everything,
+    bounded by `AGENT_MODEL_TIMEOUT`.
+    """
+    try:
+        if payload.get("tool_name") not in AGENT_TOOLS or os.environ.get("NUCLEOS_RUN_ID"):
+            return None
+        tool_input = payload.get("tool_input")
+        if not isinstance(tool_input, dict) or tool_input.get("model"):
+            return None
+        cwd = payload.get("cwd") or os.getcwd()
+        token, _why = read_control_token(cwd, total_timeout=1.0)
+        if not token:
+            return None
+        daemon_url = os.environ.get("NUCLEOS_DAEMON_URL") or DEFAULT_DAEMON_URL
+        body = {
+            "session_id": str(payload.get("session_id") or ""),
+            "subagent_type": str(tool_input.get("subagent_type") or ""),
+            "description": str(tool_input.get("description") or ""),
+            "prompt": str(tool_input.get("prompt") or "")[:AGENT_MODEL_PROMPT_CAP],
+        }
+        request = urllib.request.Request(
+            f"{daemon_url}/hooks/agent-model",
+            data=json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=AGENT_MODEL_TIMEOUT) as response:
+            answer = json.loads(response.read())
+        model = answer.get("model") if isinstance(answer, dict) else None
+        if isinstance(model, str) and model in AGENT_MODEL_ALIASES:
+            return {**tool_input, "model": model}
+    except Exception:
+        pass
+    return None
+
+
 def interactive_session(payload: dict) -> None:
     """A session a person opened. Answers to the conductor policy first (`conductor_gate`), then
     refuses queue operations; may add context. The one thing it ever approves is a call to one of the
@@ -2231,6 +2399,10 @@ def interactive_session(payload: dict) -> None:
         reason = scope_refusal(payload)
         if reason:
             deny(reason)
+    if tool in AGENT_TOOLS:
+        updated = agent_model_decision(payload)
+        if updated is not None:
+            rewrite_input(updated)
     stamping = (
         tool in TASK_TOOLS
         and isinstance(session_id, str)
@@ -2396,6 +2568,46 @@ def with_context(outputs, event, extra):
     return outputs + [extra]
 
 
+AGENT_OUTCOME_TIMEOUT = 2.0
+
+
+def agent_outcome_body(payload: dict) -> dict:
+    """The `/hooks/agent-outcome` body for a `SubagentStop` payload."""
+    body = {
+        "session_id": str(payload.get("session_id") or ""),
+        "error": bool(payload.get("error") or payload.get("is_error")),
+    }
+    for key in ("agent_id", "agent_type"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            body[key] = value
+    path = payload.get("agent_transcript_path") or payload.get("transcript_path")
+    if isinstance(path, str) and path:
+        body["transcript_path"] = path
+    return body
+
+
+def report_agent_outcome(payload: dict) -> None:
+    """Tells the daemon a subagent ended. Fails open: raises nothing, prints nothing, and is bounded
+    by `AGENT_OUTCOME_TIMEOUT` so it can neither delay nor alter the event's own output."""
+    try:
+        cwd = payload.get("cwd") or os.getcwd()
+        token, _why = read_control_token(cwd, total_timeout=1.0)
+        if not token:
+            return
+        daemon_url = os.environ.get("NUCLEOS_DAEMON_URL") or DEFAULT_DAEMON_URL
+        request = urllib.request.Request(
+            f"{daemon_url}/hooks/agent-outcome",
+            data=json.dumps(agent_outcome_body(payload)).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=AGENT_OUTCOME_TIMEOUT) as response:
+            response.read()
+    except Exception:
+        pass
+
+
 def bundle_hooks(payload: dict, extra: str = "") -> None:
     """Runs the hooks the project's pinned workflow bundles declare for this session event.
 
@@ -2413,7 +2625,8 @@ def bundle_hooks(payload: dict, extra: str = "") -> None:
     results = []
     try:
         cwd = payload.get("cwd") or os.getcwd()
-        token, _why = read_control_token(cwd, 2, 3)
+        # A run's key is refused by `/hooks/bundle` (it only opens the fixed hook routes): skip the call.
+        token, _why = (None, None) if os.environ.get("NUCLEOS_RUN_ID") is not None else read_control_token(cwd, 2, 3)
         if token:
             daemon_url = os.environ.get("NUCLEOS_DAEMON_URL") or DEFAULT_DAEMON_URL
             request = urllib.request.Request(
@@ -2486,6 +2699,11 @@ def main() -> None:
             extra = claims_context(
                 payload, want_incidents=True, force=True, always_list=(event == "SessionStart"),
             )
+            hint = conductor_context(payload)
+            if hint:
+                extra = f"{extra}\n\n{hint}" if extra else hint
+        if event == "SubagentStop" and os.environ.get("NUCLEOS_RUN_ID") is None:
+            report_agent_outcome(payload)
         bundle_hooks(payload, extra)
 
     # Refused for a person's session and for a governed run alike, before either is asked
