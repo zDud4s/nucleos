@@ -790,7 +790,10 @@ def _wkey_aged(path: Path, now_ns: int | None = None) -> tuple[int, int]:
     higher-priority arrivals (ticket #117: waits of ~1700 s ending in exit 75). Ties still
     break by arrival, so equal priorities stay FIFO. Used to ORDER waiters only."""
     prio, arrival = _wkey(path)
-    step = _env_float("NUCLEOS_HEAVY_LOCK_AGE_S", LOCK_AGE_STEP_S)
+    try:  # not `_env_float`: it reads "0" as unset, and 0 must turn aging off
+        step = float(os.environ.get("NUCLEOS_HEAVY_LOCK_AGE_S", ""))
+    except ValueError:
+        step = LOCK_AGE_STEP_S
     if step > 0 and arrival > 0 and prio > 0:
         now = time.time_ns() if now_ns is None else now_ns
         prio = max(0, prio - int(max(0, now - arrival) / 1e9 // step))
