@@ -902,7 +902,11 @@ fn ensure_env(app: &AppHandle, key: &EnvKey) -> Result<EnvInfo, String> {
         return Ok(existing);
     }
     // The port is picked outside the registry lock; a lost race just wastes one port.
-    let port = if OWNER_CDP { Some(free_loopback_port()?) } else { None };
+    let port = if OWNER_CDP {
+        Some(free_loopback_port()?)
+    } else {
+        None
+    };
     let mut registry = state.registry();
     Ok(registry.ensure_env(key, || owner_env(data_dir(&base, key), port)))
 }
