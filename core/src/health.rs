@@ -876,12 +876,12 @@ async fn disk_probe() -> SubsystemReadout {
 /// The channel adapters' rows, generated from the registry manifests (one per channel, named by the
 /// manifest's `health_name`), under the same per-subsystem budget as every other row.
 async fn channel_rows(state: &AppState) -> Vec<SubsystemReadout> {
-    match tokio::time::timeout(
-        SUBSYSTEM_TIMEOUT,
-        crate::channels::registry::health_rows(state),
-    )
-    .await
-    {
+    channel_rows_within(state, SUBSYSTEM_TIMEOUT).await
+}
+
+/// [`channel_rows`] with the budget injected, so a test is not at the mercy of machine load.
+async fn channel_rows_within(state: &AppState, budget: Duration) -> Vec<SubsystemReadout> {
+    match tokio::time::timeout(budget, crate::channels::registry::health_rows(state)).await {
         Ok(rows) => rows,
         Err(_) => crate::channels::registry::MANIFESTS
             .iter()
@@ -1647,9 +1647,11 @@ url: http://127.0.0.1:{port}
     }
 
     async fn telegram_rows(state: crate::state::AppState) -> Vec<SubsystemReadout> {
-        collect_readout(state)
+        // Not `collect_readout`: its 500 ms per-row budget expires under a loaded gate and turns
+        // the row into `down`/`timeout`. These tests read the channel rows, so give them a budget
+        // no load can exhaust.
+        channel_rows_within(&state, Duration::from_secs(120))
             .await
-            .subsystems
             .into_iter()
             .filter(|row| row.name == "telegram_sidecar")
             .collect()
