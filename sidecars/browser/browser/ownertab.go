@@ -114,7 +114,8 @@ var (
 	ErrNotOwnerSession = errors.New("browser: the session is not an owner tab")
 	// ErrNoSuchNavigation means the navigation id is unknown: already answered, timed out, or its
 	// session is gone.
-	ErrNoSuchNavigation = errors.New("browser: no such suspended navigation"))
+	ErrNoSuchNavigation = errors.New("browser: no such suspended navigation")
+)
 
 // OwnerTabs is the optional half of a driver that can attach to a tab of the owner's browser. A
 // driver that cannot does not implement it, and the routes answer 501.
