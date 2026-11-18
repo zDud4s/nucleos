@@ -61,6 +61,12 @@ func (d *Driver) onFetchPaused(event cdp.Event) {
 		return
 	}
 
+	// An owner tab has no site list to apply: its only fence is the top-level navigation hold.
+	if d.owner != nil {
+		d.ownerPaused(event.Session, paused)
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), fenceCallTimeout)
 	defer cancel()
 

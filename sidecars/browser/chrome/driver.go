@@ -110,6 +110,9 @@ type Driver struct {
 	embedded bool
 	// onGone is told which session's tab the person closed (embedded only), guarded by mu.
 	onGone func(browser.SessionID)
+	// owner is set on a driver that works in a tab of the OWNER's browser (see ConnectOwner), and
+	// nil on every other driver. It is read-only after construction.
+	owner *ownerState
 }
 
 type session struct {
@@ -776,6 +779,9 @@ func (d *Driver) lookup(id browser.SessionID) (*session, error) {
 	if !ok {
 		return nil, browser.ErrNoSuchSession
 	}
+	if d.owner != nil {
+		d.owner.touch()
+	}
 	return entry, nil
 }
 
@@ -836,6 +842,10 @@ func (d *Driver) Close(ctx context.Context, id browser.SessionID) error {
 	entry, err := d.lookup(id)
 	if err != nil {
 		return err
+	}
+	// The owner's tab is not ours to close: closing the session lets go of it.
+	if d.owner != nil {
+		return d.detachOwner(ctx, id)
 	}
 	// Before the target goes: Chromium then reports it destroyed, and that is not the person closing
 	// the window.
