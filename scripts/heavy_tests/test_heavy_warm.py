@@ -312,9 +312,13 @@ class WarmTests(unittest.TestCase):
         rc, out, elapsed = self.warm(self.repo_a)
         self.assertEqual(rc, 0, out)
         self.assertIn("warming", out)
-        self.assertLess(elapsed, 4.0, "warm must return within ~3 s, not wait for the build")
+        # warm must detach: it returned while the build is still blocked (the fake only ends on
+        # `.stop`, written below). The wall-time bound is only a generous load-proof backstop.
+        self.assertFalse((self.d / "no-run.stop").exists())
+        self.assertLess(elapsed, 30.0, "warm must return promptly, not wait for the build")
         # The build continues in a background broker.
         self.assert_started("no-run")
+        self.assertEqual(self.log_rows(), [], "warm returned before the build ended")
         self.assertEqual((self.d / "no-run.argv").read_text(),
                          f"test --target-dir {self.td} -p nucleos-core -p nucleos-app -p nucleos-daemon --no-run")
         self.assertTrue(same_path((self.d / "no-run.cwd").read_text(), self.repo_a),
