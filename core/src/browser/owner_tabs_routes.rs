@@ -510,7 +510,7 @@ pub async fn post_bind(
     if let Err(response) = target_ok(&body.target_id, &body.url) {
         return *response;
     }
-    let holder =match (body.conversation_id.as_deref(), body.tree_id.as_deref()) {
+    let holder = match (body.conversation_id.as_deref(), body.tree_id.as_deref()) {
         (Some(id), None) if !id.is_empty() => Holder::Chat(id.to_owned()),
         (None, Some(id)) if !id.is_empty() => Holder::Tree(id.to_owned()),
         _ => return bad_request("exactly one of conversation_id and tree_id"),
