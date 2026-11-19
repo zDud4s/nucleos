@@ -800,10 +800,10 @@ pub async fn post_new_conversation(
 mod tests {
     use super::*;
 
-    async fn exec<'q>(pool: &SqlitePool, sql: &'q str, binds: &[&'q str]) {
+    async fn exec(pool: &SqlitePool, sql: &'static str, binds: &[&str]) {
         let mut query = sqlx::query(sql);
         for bind in binds {
-            query = query.bind(*bind);
+            query = query.bind(bind.to_string());
         }
         query.execute(pool).await.unwrap();
     }
