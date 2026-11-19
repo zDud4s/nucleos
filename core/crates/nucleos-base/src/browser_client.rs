@@ -140,7 +140,8 @@ pub struct OwnerAttached {
     pub site: String,
 }
 
-/// Whether an attach failure is the sidecar's 409 `tab_busy` (the tab already has a lease there).
+/// Whether an attach failure is the sidecar's 409 `tab_busy` (the tab already has a lease there);
+/// the one place that knows how that refusal is spelled in the `Failed` text.
 pub fn is_tab_busy(error: &BrowserError) -> bool {
     matches!(error, BrowserError::Failed(why) if why.starts_with("409") && why.contains("tab_busy"))
 }
