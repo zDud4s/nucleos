@@ -131,6 +131,20 @@ pub struct Refusal {
     pub detail: String,
 }
 
+/// The reply of `/owner/attach`: the session (driven through the ordinary session routes) and the
+/// registrable domain (eTLD+1) of the tab at attach time.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OwnerAttached {
+    pub session: Session,
+    #[serde(default)]
+    pub site: String,
+}
+
+/// Whether an attach failure is the sidecar's 409 `tab_busy` (the tab already has a lease there).
+pub fn is_tab_busy(error: &BrowserError) -> bool {
+    matches!(error, BrowserError::Failed(why) if why.starts_with("409") && why.contains("tab_busy"))
+}
+
 /// One browsing session.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Session {
@@ -848,6 +862,38 @@ impl BrowserClient {
             )
             .await?;
         Ok(reattached.chain)
+    }
+
+    /// Attaches to one of the OWNER's own tabs, by its CDP `target_id`, in the owner browser
+    /// reachable at `cdp_http` (`POST /owner/attach`). The sidecar checks the id against that
+    /// browser's `/json/list`: an id it does not list, or one that is not a page, answers 404 and
+    /// arrives here as `NoSuchSession`. A tab another lease already holds answers 409
+    /// `{"error":"tab_busy"}`, which [`is_tab_busy`] recognizes in the `Failed` text.
+    pub async fn owner_attach(
+        &self,
+        cdp_http: &str,
+        target_id: &str,
+    ) -> Result<OwnerAttached, BrowserError> {
+        self.call(
+            "/owner/attach",
+            &serde_json::json!({ "cdp_http": cdp_http, "target_id": target_id }),
+        )
+        .await
+    }
+
+    /// Lets go of an owner-tab session without closing the tab (204).
+    pub async fn owner_detach(&self, session_id: &str) -> Result<(), BrowserError> {
+        let response = self
+            .post(
+                "/owner/detach",
+                &serde_json::json!({ "session_id": session_id }),
+            )
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(self.read_error(status, response).await)
     }
 
     async fn call<T: serde::de::DeserializeOwned>(

@@ -164,6 +164,8 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     ("browser_look", ToolEffect::ReadsUntrusted),
     ("browser_open", ToolEffect::ReadsUntrusted),
     ("browser_snapshot", ToolEffect::ReadsUntrusted),
+    // Tab titles and urls are text a page chose, so the listing is a reading of strangers' words.
+    ("browser_tabs", ToolEffect::ReadsUntrusted),
     // Stopping a job, graded like stopping a run and for the same reason: it ends work that is
     // already in flight, which is an effect on the world and not a reading of it.
     ("cancel_job", ToolEffect::Acts),
