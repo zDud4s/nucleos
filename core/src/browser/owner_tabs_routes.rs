@@ -485,12 +485,12 @@ pub struct BindBody {
     pub url: String,
 }
 
-fn target_ok(target_id: &str, url: &str) -> Result<(), Response> {
+fn target_ok(target_id: &str, url: &str) -> Result<(), Box<Response>> {
     if target_id.is_empty() || target_id.len() > 256 {
-        return Err(bad_request("target_id is empty or too long"));
+        return Err(Box::new(bad_request("target_id is empty or too long")));
     }
     if url.len() > 4096 {
-        return Err(bad_request("url is too long"));
+        return Err(Box::new(bad_request("url is too long")));
     }
     Ok(())
 }
@@ -508,9 +508,9 @@ pub async fn post_bind(
         return tab_error(TabError::BadTab);
     }
     if let Err(response) = target_ok(&body.target_id, &body.url) {
-        return response;
+        return *response;
     }
-    let holder = match (body.conversation_id.as_deref(), body.tree_id.as_deref()) {
+    let holder =match (body.conversation_id.as_deref(), body.tree_id.as_deref()) {
         (Some(id), None) if !id.is_empty() => Holder::Chat(id.to_owned()),
         (None, Some(id)) if !id.is_empty() => Holder::Tree(id.to_owned()),
         _ => return bad_request("exactly one of conversation_id and tree_id"),
@@ -748,7 +748,7 @@ pub async fn post_new_conversation(
         return tab_error(TabError::BadTab);
     }
     if let Err(response) = target_ok(&body.target_id, &body.url) {
-        return response;
+        return *response;
     }
     let project = body
         .project
