@@ -455,6 +455,16 @@ const GEMINI_API_MODELS: [&str; 4] = [
     "gemini-3.5-flash-lite",
 ];
 
+impl AssistantChoice {
+    /// The runner this choice belongs to; an absent or unknown name falls to the default runner.
+    pub fn runner_id(&self) -> &'static str {
+        crate::engines::runner_id_in(
+            crate::engines::TABLE,
+            self.runner.as_deref().unwrap_or_default(),
+        )
+    }
+}
+
 impl ModelsConfig {
     /// Returns the CLI configured for a cloud model id.
     pub fn runner_of(&self, id: &str) -> Option<&'static str> {
@@ -481,10 +491,18 @@ impl ModelsConfig {
     /// defaults to `claude-sonnet-5` while the catalogue offers the alias `sonnet`, and listing
     /// both would put one model on the menu twice under two names.
     pub fn configured_model(&self) -> &str {
-        if self.active_runner() == "codex" {
-            &self.codex_model
-        } else {
-            &self.claude_model
+        let default = crate::engines::runner_id_in(crate::engines::TABLE, "");
+        self.model_of(self.active_runner())
+            .or_else(|| self.model_of(default))
+            .unwrap_or(&self.claude_model)
+    }
+
+    /// The model this file pins for a runner, or `None` for one it holds no model for.
+    pub fn model_of(&self, runner: &str) -> Option<&str> {
+        match runner {
+            crate::engines::CLAUDE => Some(&self.claude_model),
+            crate::engines::CODEX => Some(&self.codex_model),
+            _ => None,
         }
     }
 
@@ -548,9 +566,7 @@ impl ModelsConfig {
         // Cloud only. The local route is the same whichever CLI is configured, so filtering it by
         // the runner would hide a working model for a reason that has nothing to do with it.
         choices.retain(|choice| {
-            choice.brain != "cloud"
-                || every_runner
-                || choice.runner.as_deref().unwrap_or("claude") == active
+            choice.brain != "cloud" || every_runner || choice.runner_id() == active
         });
         // A file that says nothing about the running CLI would otherwise produce an empty menu.
         // The configured model always works — it is what the runner was built with.
