@@ -15,8 +15,10 @@ use crate::config::{ModelsConfig, SeatKind};
 use crate::execution::runner::CommandRunner;
 use crate::models::model_catalog::Discovered;
 
+pub mod adapters;
 pub mod agy;
 mod agy_setting;
+pub mod events;
 // Sibling files of this one (not under `engines/`): the descriptor data and the per-unit config dir.
 #[path = "engines_descriptor.rs"]
 pub mod descriptor;
