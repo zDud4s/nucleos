@@ -11,9 +11,13 @@
 //! - a lease idles out after [`LEASE_IDLE`]; expiry is lazy (checked on access), with no reaper;
 //! - **pause marks the tab human BEFORE the sidecar is told to detach**, so a command that races the
 //!   detach is refused with `owner_has_control` instead of reaching a page the person has taken back;
-//! - the daemon is the source of truth for all of it.
+//! - the daemon is the source of truth for all of it;
+//! - **sites** (§4): a binding starts authorized for the tab's own eTLD+1 only. A cross-site top-level
+//!   navigation the sidecar suspends becomes an [`Approval`] (tab visible: the owner answers within
+//!   [`APPROVAL_WAIT`], silence is a refusal) or a `site_pending` record tied to a decision of the
+//!   inbox (tab hidden or owner absent). An approved site joins the binding until it ends.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -23,6 +27,14 @@ use super::embedded::Registry;
 /// How long a lease may sit unused before the next access drops it. Matches the sidecar's own idle
 /// timeout, after which its session id answers 404.
 pub const LEASE_IDLE: Duration = Duration::from_secs(30);
+
+/// How long a suspended navigation waits for the owner on a visible tab. Silence is a refusal. The
+/// sidecar holds the request for the same time and denies it by itself afterwards.
+pub const APPROVAL_WAIT: Duration = Duration::from_secs(120);
+
+/// How long the shell's last "this tab is on screen" report keeps the tab visible. The shell repeats
+/// it with every poll of the approvals, so a closed or absent shell stops counting after this.
+pub const WATCH_FRESH: Duration = Duration::from_secs(10);
 
 /// Who a tab is lent to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -66,8 +78,53 @@ pub struct Lease {
     pub last_used: std::time::Instant,
 }
 
+/// One cross-site navigation waiting for the owner's `[Permitir <site>] [Recusar]` on a visible tab.
+#[derive(Debug, Clone)]
+pub struct Approval {
+    pub id: String,
+    pub tab: String,
+    pub holder: Holder,
+    pub site: String,
+    pub url: String,
+    pub deadline: std::time::Instant,
+    /// `None` while the owner has not answered.
+    pub verdict: Option<bool>,
+}
+
+/// An approval as the AgentPanel sees it (`GET /browser/embedded/approvals`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalView {
+    pub id: String,
+    pub tab: String,
+    pub conversation_id: Option<String>,
+    pub tree_id: Option<String>,
+    pub site: String,
+    pub url: String,
+    pub expires_in_secs: u64,
+}
+
+/// How a waiting approval stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalState {
+    Waiting,
+    Allowed,
+    /// Refused by the owner, or unanswered at the deadline.
+    Denied,
+    /// Unknown id (collected already, or the binding ended).
+    Gone,
+}
+
 #[derive(Default)]
 pub struct TabsState {
+    /// Authorized sites (eTLD+1) per tab, for as long as the binding lasts.
+    sites: HashMap<String, BTreeSet<String>>,
+    /// Navigations waiting for the owner on a visible tab, by approval id.
+    approvals: HashMap<String, Approval>,
+    next_approval: u64,
+    /// When the shell last reported each tab as on screen.
+    watched: HashMap<String, std::time::Instant>,
+    /// (tab, site) -> id of the inbox decision a hidden-tab navigation opened.
+    pending_sites: HashMap<(String, String), String>,
     bindings: HashMap<String, Binding>,
     leases: HashMap<String, Lease>,
     /// Tabs the person has taken back (Retomar). Cleared by Devolver.
@@ -90,8 +147,17 @@ impl TabsState {
         }
     }
 
+    /// Forgets what a binding learned about sites: authorized set, approvals, visibility, pending.
+    fn drop_site_state(&mut self, tab: &str) {
+        self.sites.remove(tab);
+        self.watched.remove(tab);
+        self.approvals.retain(|_, approval| approval.tab != tab);
+        self.pending_sites.retain(|(pending, _), _| pending != tab);
+    }
+
     fn forget(&mut self, tab: &str) -> Option<Lease> {
         self.bindings.remove(tab);
+        self.drop_site_state(tab);
         self.paused.remove(tab);
         self.attaching.remove(tab);
         self.leases.remove(tab)
@@ -176,6 +242,7 @@ impl Registry {
         let tabs = &mut inner.tabs;
         let stale = match tabs.bindings.get(tab) {
             Some(old) if old.holder != holder || old.target_id != target_id => {
+                tabs.drop_site_state(tab);
                 tabs.paused.remove(tab);
                 tabs.leases.remove(tab)
             }
@@ -356,6 +423,12 @@ impl Registry {
         if !tabs.bindings.contains_key(tab) || tabs.paused.contains(tab) {
             return false;
         }
+        if !site.is_empty() {
+            tabs.sites
+                .entry(tab.to_owned())
+                .or_default()
+                .insert(site.to_owned());
+        }
         tabs.leases.insert(
             tab.to_owned(),
             Lease {
@@ -397,6 +470,197 @@ impl Registry {
     /// The lease of a tab, if any (for the close verb, which detaches).
     pub fn lease_of(&self, tab: &str) -> Option<Lease> {
         self.lock().tabs.leases.get(tab).cloned()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Sites and approvals (spec §4)
+    // -----------------------------------------------------------------------------------------
+
+    /// The sites the binding may navigate to, sorted. Starts with the tab's own eTLD+1 (recorded at
+    /// the first attach) and only grows.
+    pub fn authorized_sites(&self, tab: &str) -> Vec<String> {
+        let inner = self.lock();
+        inner
+            .tabs
+            .sites
+            .get(tab)
+            .map(|sites| sites.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Adds an approved site to a bound tab. `false` for an unbound tab or an empty site.
+    pub fn authorize_site(&self, tab: &str, site: &str) -> bool {
+        let mut inner = self.lock();
+        if site.is_empty() || !inner.tabs.bindings.contains_key(tab) {
+            return false;
+        }
+        inner
+            .tabs
+            .sites
+            .entry(tab.to_owned())
+            .or_default()
+            .insert(site.to_owned());
+        true
+    }
+
+    /// Records that the shell shows these tabs on screen right now.
+    pub fn watch_tabs(&self, tabs: &[String]) {
+        let now = self.now();
+        let mut inner = self.lock();
+        for tab in tabs {
+            if inner.tabs.bindings.contains_key(tab) {
+                inner.tabs.watched.insert(tab.clone(), now);
+            }
+        }
+    }
+
+    /// Whether the owner is looking at the tab: the shell reported it within [`WATCH_FRESH`].
+    pub fn tab_watched(&self, tab: &str) -> bool {
+        let now = self.now();
+        let inner = self.lock();
+        inner
+            .tabs
+            .watched
+            .get(tab)
+            .is_some_and(|at| now.saturating_duration_since(*at) < WATCH_FRESH)
+    }
+
+    /// Opens the owner's decision for a navigation to `site`, waiting [`APPROVAL_WAIT`] for it. One
+    /// open approval per tab and site: a second navigation to the same site joins it. `None` for an
+    /// unbound tab.
+    pub fn open_approval(&self, tab: &str, site: &str, url: &str) -> Option<String> {
+        let now = self.now();
+        let mut inner = self.lock();
+        let holder = inner.tabs.bindings.get(tab)?.holder.clone();
+        if let Some(existing) = inner.tabs.approvals.values().find(|approval| {
+            approval.tab == tab && approval.site == site && approval.verdict.is_none()
+        }) {
+            return Some(existing.id.clone());
+        }
+        inner.tabs.next_approval += 1;
+        let id = format!("ap{}", inner.tabs.next_approval);
+        inner.tabs.approvals.insert(
+            id.clone(),
+            Approval {
+                id: id.clone(),
+                tab: tab.to_owned(),
+                holder,
+                site: site.to_owned(),
+                url: url.to_owned(),
+                deadline: now + APPROVAL_WAIT,
+                verdict: None,
+            },
+        );
+        Some(id)
+    }
+
+    /// The owner's answer. An approved site joins the binding at once. `false` when the approval is
+    /// unknown, already answered or past its deadline (a late answer changes nothing).
+    pub fn answer_approval(&self, id: &str, allow: bool) -> bool {
+        let now = self.now();
+        let mut inner = self.lock();
+        let Some(approval) = inner.tabs.approvals.get_mut(id) else {
+            return false;
+        };
+        if approval.verdict.is_some() || now >= approval.deadline {
+            return false;
+        }
+        approval.verdict = Some(allow);
+        let (tab, site) = (approval.tab.clone(), approval.site.clone());
+        if allow {
+            inner.tabs.sites.entry(tab).or_default().insert(site);
+        }
+        true
+    }
+
+    pub fn approval_state(&self, id: &str) -> ApprovalState {
+        let now = self.now();
+        let inner = self.lock();
+        match inner.tabs.approvals.get(id) {
+            None => ApprovalState::Gone,
+            Some(approval) => match approval.verdict {
+                Some(true) => ApprovalState::Allowed,
+                Some(false) => ApprovalState::Denied,
+                None if now >= approval.deadline => ApprovalState::Denied,
+                None => ApprovalState::Waiting,
+            },
+        }
+    }
+
+    /// Forgets an approval once its waiter has the verdict.
+    pub fn close_approval(&self, id: &str) {
+        self.lock().tabs.approvals.remove(id);
+    }
+
+    /// The approvals still waiting for the owner, soonest deadline first.
+    pub fn approval_views(&self) -> Vec<ApprovalView> {
+        let now = self.now();
+        let inner = self.lock();
+        let mut open: Vec<&Approval> = inner
+            .tabs
+            .approvals
+            .values()
+            .filter(|approval| approval.verdict.is_none() && now < approval.deadline)
+            .collect();
+        open.sort_by_key(|approval| approval.deadline);
+        open.into_iter()
+            .map(|approval| {
+                let (conversation_id, tree_id) = match &approval.holder {
+                    Holder::Chat(id) => (Some(id.clone()), None),
+                    Holder::Tree(id) => (None, Some(id.clone())),
+                };
+                ApprovalView {
+                    id: approval.id.clone(),
+                    tab: approval.tab.clone(),
+                    conversation_id,
+                    tree_id,
+                    site: approval.site.clone(),
+                    url: approval.url.clone(),
+                    expires_in_secs: approval.deadline.saturating_duration_since(now).as_secs(),
+                }
+            })
+            .collect()
+    }
+
+    /// Remembers the inbox decision a hidden-tab navigation to `site` opened.
+    pub fn set_pending_site(&self, tab: &str, site: &str, decision_id: &str) {
+        let mut inner = self.lock();
+        if inner.tabs.bindings.contains_key(tab) {
+            inner
+                .tabs
+                .pending_sites
+                .insert((tab.to_owned(), site.to_owned()), decision_id.to_owned());
+        }
+    }
+
+    /// The decision id waiting on `site` for `tab`, if any.
+    pub fn pending_site(&self, tab: &str, site: &str) -> Option<String> {
+        self.lock()
+            .tabs
+            .pending_sites
+            .get(&(tab.to_owned(), site.to_owned()))
+            .cloned()
+    }
+
+    /// Every (site, decision id) waiting on the owner for `tab`, sorted.
+    pub fn pending_sites_of(&self, tab: &str) -> Vec<(String, String)> {
+        let inner = self.lock();
+        let mut out: Vec<(String, String)> = inner
+            .tabs
+            .pending_sites
+            .iter()
+            .filter(|((pending, _), _)| pending == tab)
+            .map(|((_, site), decision)| (site.clone(), decision.clone()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    pub fn clear_pending_site(&self, tab: &str, site: &str) {
+        self.lock()
+            .tabs
+            .pending_sites
+            .remove(&(tab.to_owned(), site.to_owned()));
     }
 }
 
@@ -592,5 +856,130 @@ mod tests {
         registry.lock().tabs.drop_where(|b| b.project == "p");
         assert!(registry.binding_of("t1").is_none());
         assert!(registry.lease_of("t1").is_none());
+    }
+
+    fn tick(clock: &Arc<Mutex<Instant>>, secs: u64) {
+        *clock.lock().unwrap() += Duration::from_secs(secs);
+    }
+
+    #[test]
+    fn a_binding_starts_with_its_own_site_only() {
+        let (registry, _) = registry();
+        bind(&registry, "t1", Holder::Chat("c1".into()));
+        assert!(registry.authorized_sites("t1").is_empty());
+        lease(&registry, "t1", &chat("c1"));
+        assert_eq!(registry.authorized_sites("t1"), vec!["example.com"]);
+        assert!(!registry.authorize_site("nope", "other.org"));
+        assert!(registry.authorize_site("t1", "other.org"));
+        assert_eq!(
+            registry.authorized_sites("t1"),
+            vec!["example.com", "other.org"]
+        );
+    }
+
+    #[test]
+    fn an_accepted_approval_adds_the_site_until_the_binding_ends() {
+        let (registry, _) = registry();
+        bind(&registry, "t1", Holder::Chat("c1".into()));
+        lease(&registry, "t1", &chat("c1"));
+        let id = registry
+            .open_approval("t1", "other.org", "https://other.org/x")
+            .unwrap();
+        assert_eq!(registry.approval_state(&id), ApprovalState::Waiting);
+        let views = registry.approval_views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].conversation_id.as_deref(), Some("c1"));
+        assert_eq!(views[0].site, "other.org");
+        assert_eq!(views[0].expires_in_secs, 120);
+        // A second navigation to the same site joins the open approval.
+        assert_eq!(
+            registry.open_approval("t1", "other.org", "https://other.org/y"),
+            Some(id.clone())
+        );
+
+        assert!(registry.answer_approval(&id, true));
+        assert_eq!(registry.approval_state(&id), ApprovalState::Allowed);
+        assert!(registry.approval_views().is_empty());
+        assert!(
+            registry
+                .authorized_sites("t1")
+                .contains(&"other.org".to_owned())
+        );
+        // An answer is final.
+        assert!(!registry.answer_approval(&id, false));
+
+        registry.close_approval(&id);
+        assert_eq!(registry.approval_state(&id), ApprovalState::Gone);
+        registry.unbind_tab("t1");
+        assert!(registry.authorized_sites("t1").is_empty());
+    }
+
+    #[test]
+    fn a_refused_approval_adds_nothing() {
+        let (registry, _) = registry();
+        bind(&registry, "t1", Holder::Tree("tree-1".into()));
+        lease(&registry, "t1", &node("tree-1", "n1"));
+        let id = registry
+            .open_approval("t1", "other.org", "https://other.org/")
+            .unwrap();
+        assert_eq!(
+            registry.approval_views()[0].tree_id.as_deref(),
+            Some("tree-1")
+        );
+        assert!(registry.answer_approval(&id, false));
+        assert_eq!(registry.approval_state(&id), ApprovalState::Denied);
+        assert_eq!(registry.authorized_sites("t1"), vec!["example.com"]);
+    }
+
+    #[test]
+    fn silence_for_two_minutes_is_a_refusal() {
+        let (registry, clock) = registry();
+        bind(&registry, "t1", Holder::Chat("c1".into()));
+        lease(&registry, "t1", &chat("c1"));
+        let id = registry
+            .open_approval("t1", "other.org", "https://other.org/")
+            .unwrap();
+        tick(&clock, 119);
+        assert_eq!(registry.approval_state(&id), ApprovalState::Waiting);
+        tick(&clock, 1);
+        assert_eq!(registry.approval_state(&id), ApprovalState::Denied);
+        assert!(registry.approval_views().is_empty());
+        // A late answer changes nothing.
+        assert!(!registry.answer_approval(&id, true));
+        assert_eq!(registry.authorized_sites("t1"), vec!["example.com"]);
+    }
+
+    #[test]
+    fn a_tab_is_visible_only_while_the_shell_keeps_reporting_it() {
+        let (registry, clock) = registry();
+        bind(&registry, "t1", Holder::Chat("c1".into()));
+        assert!(!registry.tab_watched("t1"));
+        registry.watch_tabs(&["t1".to_owned(), "unbound".to_owned()]);
+        assert!(registry.tab_watched("t1"));
+        assert!(!registry.tab_watched("unbound"));
+        tick(&clock, 9);
+        assert!(registry.tab_watched("t1"));
+        tick(&clock, 1);
+        assert!(!registry.tab_watched("t1"));
+    }
+
+    #[test]
+    fn pending_sites_are_kept_per_tab_and_end_with_the_binding() {
+        let (registry, _) = registry();
+        bind(&registry, "t1", Holder::Chat("c1".into()));
+        registry.set_pending_site("t1", "other.org", "d-1");
+        assert_eq!(
+            registry.pending_site("t1", "other.org").as_deref(),
+            Some("d-1")
+        );
+        assert_eq!(
+            registry.pending_sites_of("t1"),
+            vec![("other.org".to_owned(), "d-1".to_owned())]
+        );
+        registry.clear_pending_site("t1", "other.org");
+        assert!(registry.pending_site("t1", "other.org").is_none());
+        registry.set_pending_site("t1", "again.org", "d-2");
+        registry.unbind_tab("t1");
+        assert!(registry.pending_sites_of("t1").is_empty());
     }
 }

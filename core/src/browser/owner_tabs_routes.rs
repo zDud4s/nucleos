@@ -27,7 +27,26 @@
 //! The first command opens the lease (sidecar attach by `target_id`); it idles out after 30 s. Errors
 //! on the agent routes: 404 `{"error":"tab_gone"}`, 409 `{"error":"tab_busy"}`, and the 200
 //! `{"outcome":"refused","refusal":{"consequence":"owner_has_control",..}}` while the person holds
-//! the tab. Until phase 3 the sidecar's default deny refuses every cross-site top-level navigation.
+//! the tab.
+//!
+//! # Sites (spec §4)
+//!
+//! A binding starts authorized for the tab's own eTLD+1. After each verb the daemon asks the sidecar
+//! for the cross-site top-level navigations it suspended:
+//!
+//! - **tab visible** (the shell named it in `visible=` within the last 10 s): the verb waits up to 2
+//!   minutes for the owner. The 200 answer then carries `navigation: {site, allowed}`. Silence denies.
+//! - **tab hidden or shell absent**: the navigation is denied at once and the verb answers 200
+//!   `{"outcome":"refused","refusal":{"consequence":"site_pending","detail","site","decision_id"}}`.
+//!   The question "Permitir <site> na aba <tab>?" is an open row of the decision inbox
+//!   (`decision_list` / `decision_answer`, origin `browser`); an answer starting with "permitir"
+//!   authorizes the site on the agent's next verb, any other answer refuses it.
+//!
+//! An approved site joins the binding until the binding ends. Shell routes for the AgentPanel:
+//!
+//! - `GET /browser/embedded/approvals?visible=<tab>,<tab>` — `{approvals: [{id, tab, conversation_id,
+//!   tree_id, site, url, expires_in_secs}]}`; poll it about every 2 s while a bound tab is on screen.
+//! - `POST /browser/embedded/approvals/{id}` — body `{allow: bool}`; 204, or 404 `approval_gone`.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -172,6 +191,17 @@ fn owner_has_control() -> Response {
     .into_response()
 }
 
+fn upload_refused() -> Response {
+    Json(json!({
+        "outcome": "refused",
+        "refusal": {
+            "consequence": "upload_refused",
+            "detail": "a lent tab does not take uploads",
+        },
+    }))
+    .into_response()
+}
+
 fn tab_error(error: TabError) -> Response {
     match error {
         TabError::TabGone => {
@@ -231,6 +261,11 @@ async fn lease_for(state: &AppState, tab: &str, caller: &Caller) -> Result<Strin
             Ok(attached) => {
                 let session_id = attached.session.id;
                 if registry.finish_attach(tab, caller, &session_id, &cdp, &attached.site) {
+                    // A new lease starts with the sites the binding already earned.
+                    let sites = registry.authorized_sites(tab);
+                    if sites.iter().any(|site| *site != attached.site) {
+                        let _ = state.browser.client.owner_sites(&session_id, &sites).await;
+                    }
                     return Ok(session_id);
                 }
                 // Unbound or paused while the attach was in flight: nobody may hold it.
@@ -257,6 +292,202 @@ async fn lease_for(state: &AppState, tab: &str, caller: &Caller) -> Result<Strin
     Err(tab_error(TabError::TabGone))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Sites (spec §4)
+// ---------------------------------------------------------------------------------------------
+
+/// How often a waiting approval looks at its verdict.
+const APPROVAL_POLL: Duration = Duration::from_millis(100);
+
+/// The inbox `origin` of a decision a lent tab opened.
+const ORIGIN_BROWSER: &str = "browser";
+
+fn site_pending(site: &str, decision_id: &str) -> Response {
+    Json(json!({
+        "outcome": "refused",
+        "refusal": {
+            "consequence": "site_pending",
+            "detail": "the owner has not allowed this site yet; the question is in their decision inbox. Retry after they answer",
+            "site": site,
+            "decision_id": decision_id,
+        },
+    }))
+    .into_response()
+}
+
+/// Whether an inbox answer reads as a yes to "Permitir <site>".
+fn answer_allows(answer: &str) -> bool {
+    let answer = answer.trim().to_lowercase();
+    ["permit", "allow", "sim", "yes", "ok"]
+        .iter()
+        .any(|yes| answer.starts_with(yes))
+}
+
+/// The holder as text for the audit line and the inbox question.
+fn holder_text(holder: &Holder) -> String {
+    match holder {
+        Holder::Chat(id) => format!("conversation {id}"),
+        Holder::Tree(id) => format!("tree {id}"),
+    }
+}
+
+/// Opens (or reuses) the inbox decision for a navigation to `site` on a tab the owner is not
+/// looking at. Tree-less on purpose: it only carries the question, the answer is free text.
+async fn open_site_decision(
+    pool: &SqlitePool,
+    registry: &super::embedded::Registry,
+    tab: &str,
+    holder: &Holder,
+    site: &str,
+) -> Option<String> {
+    use rand::RngExt;
+    if let Some(existing) = registry.pending_site(tab, site) {
+        return Some(existing);
+    }
+    let id = format!("d-{:08x}", rand::rng().random::<u32>());
+    let question = format!(
+        "Permitir {site} na aba {tab}? ({}) Answer \"permitir\" to allow it, anything else refuses.",
+        holder_text(holder)
+    );
+    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+    sqlx::query(
+        "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status) \
+         VALUES (?, NULL, NULL, ?, NULL, ?, ?, 'open')",
+    )
+    .bind(&id)
+    .bind(question)
+    .bind(ORIGIN_BROWSER)
+    .bind(at)
+    .execute(pool)
+    .await
+    .ok()?;
+    registry.set_pending_site(tab, site, &id);
+    Some(id)
+}
+
+/// Settles the inbox decisions of a tab's hidden-tab navigations: an answered "permitir" authorizes
+/// the site (and tells the lease), any other answer drops the question. Open ones stay.
+async fn settle_pending(state: &AppState, tab: &str, session: &str) {
+    let registry = &state.browser.embedded;
+    if settle_decisions(&state.pool, registry, tab).await {
+        let _ = state
+            .browser
+            .client
+            .owner_sites(session, &registry.authorized_sites(tab))
+            .await;
+    }
+}
+
+/// The database half of [`settle_pending`]: `true` when a site was authorized.
+async fn settle_decisions(
+    pool: &SqlitePool,
+    registry: &super::embedded::Registry,
+    tab: &str,
+) -> bool {
+    let mut authorized = false;
+    for (site, decision_id) in registry.pending_sites_of(tab) {
+        let row: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT status, answer FROM decisions WHERE id = ?")
+                .bind(&decision_id)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten();
+        match row {
+            Some((status, _)) if status == "open" => {}
+            Some((status, Some(answer))) if status == "answered" && answer_allows(&answer) => {
+                authorized |= registry.authorize_site(tab, &site);
+                registry.clear_pending_site(tab, &site);
+                tracing::info!(tab, site = %site, decision = %decision_id, "owner tab: site allowed from the inbox");
+            }
+            // Refused, obsolete or gone: the question is over.
+            Some(_) | None => registry.clear_pending_site(tab, &site),
+        }
+    }
+    authorized
+}
+
+/// Waits for the owner's `[Permitir <site>] [Recusar]` on a visible tab. Silence for
+/// [`super::owner_tabs::APPROVAL_WAIT`] is a refusal.
+async fn await_approval(
+    state: &AppState,
+    tab: &str,
+    session: &str,
+    nav: &crate::browser_client::SuspendedNavigation,
+) -> bool {
+    use super::owner_tabs::ApprovalState;
+    let registry = &state.browser.embedded;
+    let client = &state.browser.client;
+    let Some(approval) = registry.open_approval(tab, &nav.site, &nav.url) else {
+        let _ = client.owner_answer(session, &nav.id, false).await;
+        return false;
+    };
+    let verdict = loop {
+        match registry.approval_state(&approval) {
+            ApprovalState::Waiting => tokio::time::sleep(APPROVAL_POLL).await,
+            settled => break settled,
+        }
+    };
+    registry.close_approval(&approval);
+    // A joined waiter finds the approval collected already: the binding then tells.
+    let allow = verdict == ApprovalState::Allowed
+        || (verdict == ApprovalState::Gone && registry.authorized_sites(tab).contains(&nav.site));
+    // A 404 is the sidecar's own two-minute hold running out first: the navigation is denied already.
+    let _ = client.owner_answer(session, &nav.id, allow).await;
+    if allow {
+        let _ = client
+            .owner_sites(session, &registry.authorized_sites(tab))
+            .await;
+    }
+    allow
+}
+
+/// Looks at the navigations the sidecar suspended on the lease. An authorized site goes through; a
+/// visible tab asks the owner and waits; a hidden one is refused at once and opens an inbox decision.
+/// `Ok` carries a note per decided navigation, `Err` the `site_pending` refusal.
+async fn drain_navigations(
+    state: &AppState,
+    tab: &str,
+    session: &str,
+) -> Result<Vec<serde_json::Value>, Response> {
+    let registry = &state.browser.embedded;
+    let client = &state.browser.client;
+    let Ok(navigations) = client.owner_navigations(session, 0).await else {
+        return Ok(Vec::new());
+    };
+    let holder = registry.binding_of(tab).map(|binding| binding.holder);
+    let mut notes = Vec::new();
+    let mut pending: Option<Response> = None;
+    for nav in navigations {
+        if registry.authorized_sites(tab).contains(&nav.site) {
+            let _ = client.owner_answer(session, &nav.id, true).await;
+            continue;
+        }
+        let Some(holder) = holder.as_ref() else {
+            let _ = client.owner_answer(session, &nav.id, false).await;
+            continue;
+        };
+        if registry.tab_watched(tab) {
+            let allowed = await_approval(state, tab, session, &nav).await;
+            // The audit line: tab, holder and site. Never page, cookie or storage content.
+            tracing::info!(tab, holder = %holder_text(holder), site = %nav.site, allowed, "owner tab: cross-site navigation decided by the owner");
+            notes.push(json!({ "site": nav.site, "allowed": allowed }));
+        } else {
+            let _ = client.owner_answer(session, &nav.id, false).await;
+            if let Some(decision_id) =
+                open_site_decision(&state.pool, registry, tab, holder, &nav.site).await
+            {
+                tracing::info!(tab, holder = %holder_text(holder), site = %nav.site, decision = %decision_id, "owner tab: cross-site navigation refused, decision opened");
+                pending.get_or_insert_with(|| site_pending(&nav.site, &decision_id));
+            }
+        }
+    }
+    match pending {
+        Some(response) => Err(response),
+        None => Ok(notes),
+    }
+}
+
 enum Verb {
     Snapshot(SnapshotBody),
     Act(ActBody),
@@ -272,6 +503,7 @@ async fn run_verb(state: &AppState, tab: &str, caller: &Caller, verb: Verb) -> R
             Ok(session) => session,
             Err(response) => return response,
         };
+        settle_pending(state, tab, &session).await;
         let outcome: Result<serde_json::Value, BrowserError> = match &verb {
             Verb::Snapshot(body) => client
                 .snapshot(
@@ -303,9 +535,19 @@ async fn run_verb(state: &AppState, tab: &str, caller: &Caller, verb: Verb) -> R
                 .map(|value| serde_json::to_value(value).unwrap_or_default()),
         };
         match outcome {
-            Ok(value) => {
+            Ok(mut value) => {
                 state.browser.embedded.touch_lease(tab);
-                return Json(value).into_response();
+                return match drain_navigations(state, tab, &session).await {
+                    Err(refusal) => refusal,
+                    Ok(notes) => {
+                        if let (Some(note), Some(object)) =
+                            (notes.into_iter().next(), value.as_object_mut())
+                        {
+                            object.insert("navigation".to_owned(), note);
+                        }
+                        Json(value).into_response()
+                    }
+                };
             }
             Err(BrowserError::NoSuchSession(_)) => {
                 state.browser.embedded.drop_lease(tab, &session);
@@ -402,14 +644,7 @@ pub async fn post_tab_act(
 ) -> Response {
     if body.kind == "upload" {
         // A person's file never leaves a lent tab on the agent's say-so.
-        return Json(json!({
-            "outcome": "refused",
-            "refusal": {
-                "consequence": "upload_refused",
-                "detail": "a lent tab does not take uploads",
-            },
-        }))
-        .into_response();
+        return upload_refused();
     }
     tab_verb(&state, &scope, &tab, Verb::Act(body)).await
 }
@@ -631,6 +866,61 @@ pub async fn post_resume(State(state): State<AppState>, UrlPath(tab): UrlPath<St
     match state.browser.embedded.resume_tab(&tab) {
         Ok(()) => Json(json!({ "tab": tab, "state": "idle" })).into_response(),
         Err(error) => tab_error(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ApprovalsQuery {
+    /// Comma-separated tab names the shell shows on screen right now.
+    #[serde(default)]
+    pub visible: String,
+}
+
+/// `GET /browser/embedded/approvals?visible=<tab>,<tab>` — the cross-site navigations waiting for the
+/// owner, `{approvals: [{id, tab, conversation_id, tree_id, site, url, expires_in_secs}]}`. The
+/// `visible` list is the shell's "on screen" report: a tab named in a poll within the last 10 s is
+/// visible, so its navigations wait here for the owner; any other tab sends them to the decision inbox.
+pub async fn get_approvals(
+    State(state): State<AppState>,
+    Query(query): Query<ApprovalsQuery>,
+) -> Response {
+    if !state.browser.enabled {
+        return pillar_off();
+    }
+    let visible: Vec<String> = query
+        .visible
+        .split(',')
+        .map(str::trim)
+        .filter(|tab| valid_tab(tab))
+        .map(str::to_owned)
+        .collect();
+    state.browser.embedded.watch_tabs(&visible);
+    Json(json!({ "approvals": state.browser.embedded.approval_views() })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApprovalAnswer {
+    pub allow: bool,
+}
+
+/// `POST /browser/embedded/approvals/{id}` — body `{allow: bool}` (`[Permitir <site>]` / `[Recusar]`).
+/// 204; 404 when the approval is unknown, answered already or past its two minutes.
+pub async fn post_approval(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<ApprovalAnswer>,
+) -> Response {
+    if !state.browser.enabled {
+        return pillar_off();
+    }
+    if state.browser.embedded.answer_approval(&id, body.allow) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "approval_gone" })),
+        )
+            .into_response()
     }
 }
 
@@ -998,5 +1288,138 @@ mod tests {
             tab_error(TabError::BadTab).status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    async fn body_of(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn bound_registry() -> super::super::embedded::Registry {
+        let registry = super::super::embedded::Registry::new();
+        registry
+            .bind_tab(
+                "t1",
+                "p",
+                Holder::Chat("c1".into()),
+                "T1",
+                "https://example.com/a",
+            )
+            .unwrap();
+        registry
+    }
+
+    #[tokio::test]
+    async fn upload_is_refused_at_the_daemon() {
+        let body = body_of(upload_refused()).await;
+        assert_eq!(body["outcome"], "refused");
+        assert_eq!(body["refusal"]["consequence"], "upload_refused");
+    }
+
+    #[tokio::test]
+    async fn a_pending_site_answers_site_pending_with_its_decision() {
+        let body = body_of(site_pending("other.org", "d-1")).await;
+        assert_eq!(body["outcome"], "refused");
+        assert_eq!(body["refusal"]["consequence"], "site_pending");
+        assert_eq!(body["refusal"]["site"], "other.org");
+        assert_eq!(body["refusal"]["decision_id"], "d-1");
+    }
+
+    #[test]
+    fn only_a_yes_in_the_inbox_allows_the_site() {
+        for yes in ["permitir", "Permitir", " sim", "allow", "yes please", "ok"] {
+            assert!(answer_allows(yes), "{yes}");
+        }
+        for no in ["", "recusar", "no", "deny", "talvez"] {
+            assert!(!answer_allows(no), "{no}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hidden_tab_opens_one_inbox_decision_per_site() {
+        let pool = crate::testdb::fresh_pool().await;
+        let registry = bound_registry();
+        let holder = Holder::Chat("c1".into());
+        let id = open_site_decision(&pool, &registry, "t1", &holder, "other.org")
+            .await
+            .unwrap();
+        let again = open_site_decision(&pool, &registry, "t1", &holder, "other.org")
+            .await
+            .unwrap();
+        assert_eq!(id, again);
+
+        let rows: Vec<(String, Option<String>, String, String)> =
+            sqlx::query_as("SELECT id, tree_id, origin, status FROM decisions")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, id);
+        assert!(rows[0].1.is_none());
+        assert_eq!(rows[0].2, ORIGIN_BROWSER);
+        assert_eq!(rows[0].3, "open");
+        let question: String = sqlx::query_scalar("SELECT question FROM decisions WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(question.contains("other.org") && question.contains("t1"));
+        assert_eq!(registry.pending_site("t1", "other.org"), Some(id));
+    }
+
+    #[tokio::test]
+    async fn an_open_question_changes_nothing_and_a_yes_authorizes_the_site() {
+        let pool = crate::testdb::fresh_pool().await;
+        let registry = bound_registry();
+        let holder = Holder::Chat("c1".into());
+        let id = open_site_decision(&pool, &registry, "t1", &holder, "other.org")
+            .await
+            .unwrap();
+
+        // Unanswered: still pending, still refused.
+        assert!(!settle_decisions(&pool, &registry, "t1").await);
+        assert_eq!(registry.pending_site("t1", "other.org"), Some(id.clone()));
+        assert!(registry.authorized_sites("t1").is_empty());
+
+        sqlx::query("UPDATE decisions SET status = 'answered', answer = 'permitir' WHERE id = ?")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(settle_decisions(&pool, &registry, "t1").await);
+        assert!(registry.pending_site("t1", "other.org").is_none());
+        assert_eq!(registry.authorized_sites("t1"), vec!["other.org"]);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_or_a_vanished_row_ends_the_question_without_the_site() {
+        let pool = crate::testdb::fresh_pool().await;
+        let registry = bound_registry();
+        let holder = Holder::Chat("c1".into());
+        let id = open_site_decision(&pool, &registry, "t1", &holder, "other.org")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE decisions SET status = 'answered', answer = 'recusar' WHERE id = ?")
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!settle_decisions(&pool, &registry, "t1").await);
+        assert!(registry.pending_site("t1", "other.org").is_none());
+        assert!(registry.authorized_sites("t1").is_empty());
+
+        // A retry opens a fresh question; deleting its row also ends it.
+        let second = open_site_decision(&pool, &registry, "t1", &holder, "other.org")
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM decisions WHERE id = ?")
+            .bind(&second)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!settle_decisions(&pool, &registry, "t1").await);
+        assert!(registry.pending_site("t1", "other.org").is_none());
     }
 }

@@ -160,6 +160,14 @@ pub(super) fn routes() -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(crate::browser::embedded::BODY_LIMIT)),
         )
         .route(
+            "/browser/embedded/approvals",
+            get(crate::browser::owner_tabs_routes::get_approvals),
+        )
+        .route(
+            "/browser/embedded/approvals/{id}",
+            post(crate::browser::owner_tabs_routes::post_approval),
+        )
+        .route(
             "/browser/embedded/bindable",
             get(crate::browser::owner_tabs_routes::get_bindable),
         )
