@@ -407,6 +407,15 @@ pub struct RunRequest {
     /// variadic, so a second occurrence REPLACES the first: two flags would be a per-run preference
     /// silently undoing a safety property.
     pub denied_tools: Vec<String>,
+    /// Built-in tool schemas the daemon would like this run's CLI to start without, to save the
+    /// first request's tokens. A HINT, not a permission: unlike `denied_tools` it takes nothing
+    /// from what the run may do, only from what it is shown.
+    ///
+    /// A runner that can drop schemas applies it (Claude folds it into the same
+    /// `--disallowedTools` flag as `denied_tools`). A runner that cannot skips it and records on
+    /// the run that the hint was not applied — it never refuses the run over it, so a hint cannot
+    /// keep an engine from starting. Set by tree leaves only.
+    pub schema_diet: Vec<String>,
     /// What to call this run's session where the CLI shows sessions, or `None` for nameless.
     ///
     /// Cosmetic and nothing else: it reaches the `--resume` picker and the terminal title, and no
@@ -491,7 +500,7 @@ pub(super) fn cli_launches_on_this_thread() -> usize {
 
 /// Starts a CLI runner's configured command through the sandbox door and returns the child and the
 /// killer of its tree. The one launch of `claude`, `codex` and `agy`.
-pub(super) fn start_cli(
+pub(crate) fn start_cli(
     command: Command,
     request: &RunRequest,
 ) -> std::io::Result<crate::sandbox::Contained> {
@@ -503,7 +512,7 @@ pub(super) fn start_cli(
 
 /// A request with every control at its neutral value, for the runners' launch tests.
 #[cfg(test)]
-pub(super) fn neutral_request(prompt: &str) -> RunRequest {
+pub(crate) fn neutral_request(prompt: &str) -> RunRequest {
     RunRequest {
         prompt: prompt.to_string(),
         env: Vec::new(),
@@ -531,6 +540,7 @@ pub(super) fn neutral_request(prompt: &str) -> RunRequest {
         agents: Vec::new(),
         append_system_prompt: None,
         denied_tools: Vec::new(),
+        schema_diet: Vec::new(),
         session_name: None,
         context_window: None,
         messages: None,
@@ -558,7 +568,7 @@ pub(super) fn launches_during<F: std::future::Future>(run: F) -> usize {
 /// not exist: the launch is attempted (and counted) and fails, so no real CLI ever starts. Holds
 /// the process-wide environment lock for the duration.
 #[cfg(test)]
-pub(super) fn launches_with_missing_bin<F: std::future::Future>(bin_var: &str, run: F) -> usize {
+pub(crate) fn launches_with_missing_bin<F: std::future::Future>(bin_var: &str, run: F) -> usize {
     let _lock = crate::execution::worktree::test_env_lock();
     let previous = std::env::var_os(bin_var);
     let missing = std::env::temp_dir().join("nucleos-no-such-cli-binary");

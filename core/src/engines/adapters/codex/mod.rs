@@ -1,19 +1,13 @@
-//! The Codex engine adapter: today the stream parser; the other contract members join later.
+//! The Codex adapter: the CLI runner (with its MCP and rollout helpers), the account adapter and
+//! the execution adapter.
+
+pub mod account;
+pub mod engine;
+pub mod runner;
 
 mod parse;
 
-use super::EngineAdapter;
-use crate::engines::events::EngineEvent;
-
-pub const ENGINE: &str = "codex";
-
-pub struct CodexEngine;
-
-impl EngineAdapter for CodexEngine {
-    fn engine(&self) -> &'static str {
-        ENGINE
-    }
-    fn parse(&self, line: &str) -> Vec<EngineEvent> {
-        parse::parse(line)
-    }
+/// One line of the Codex CLI's run stream as normalised events (see `engines::events`).
+pub fn parse(line: &str) -> Vec<crate::engines::events::EngineEvent> {
+    parse::parse(line)
 }

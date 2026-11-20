@@ -3,8 +3,19 @@
 //! `usage` here is the session's running total, good for costs and analytics but NOT for context
 //! occupancy; that comes from the rollout file (see `rollout`).
 
-use super::*;
-use std::path::Path;
+use crate::execution::runner::claude::{RunTokenFile, split_daemon_token};
+use crate::execution::runner::request::start_cli;
+use crate::execution::runner::stream::KEPT_ALIVE;
+use crate::execution::runner::*;
+use crate::process_tree::TreeKiller;
+use async_trait::async_trait;
+use base64::Engine as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc::UnboundedSender;
 
 mod mcp;
 mod rollout;
@@ -378,6 +389,19 @@ pub struct CodexCliRunner {
     pub web_search: Option<&'static str>,
 }
 
+/// The line recorded on a run whose `schema_diet` this runner skipped, or `None` when it carried
+/// none. `codex exec` cannot start without a tool's schema, and the hint is only an economy, so the
+/// run goes ahead; what must not happen is the hint vanishing unnoticed.
+fn schema_diet_note(request: &RunRequest) -> Option<String> {
+    if request.schema_diet.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[nucleos] schema_diet not applied by codex exec: {}",
+        request.schema_diet.join(",")
+    ))
+}
+
 impl CodexCliRunner {
     /// Builds the runner used for a chat turn answered by Codex (`Assistants::cli_runner`).
     /// The owner's 2026-09-14 decision pins chat turns read-only; an `McpOnly` turn is pinned
@@ -520,9 +544,9 @@ impl CommandRunner for CodexCliRunner {
         // Written before anything else is spawned or staged, so a failure to write is the `Err`
         // that means the CLI never ran; the file lives until this function returns, after the CLI
         // has been reaped.
-        let (child_env, daemon_token) = super::claude::split_daemon_token(&request.env);
+        let (child_env, daemon_token) = split_daemon_token(&request.env);
         let token_file = match daemon_token {
-            Some(token) => Some(super::claude::RunTokenFile::write(token)?),
+            Some(token) => Some(RunTokenFile::write(token)?),
             None => None,
         };
         let (mcp_overrides, mcp_env) = match &request.mcp_config {
@@ -612,14 +636,14 @@ impl CommandRunner for CodexCliRunner {
         // The ONLY `?` from here on, for the reason spelled out in `ClaudeCliRunner`: past the spawn
         // a failure becomes a failed `RunOutcome`, because an `Err` claims no work was done.
         // Through the sandbox door, which sets kill-on-drop and the own process group.
-        let crate::sandbox::Contained { killer, child } = super::request::start_cli(cmd, &request)?;
+        let crate::sandbox::Contained { killer, child } = start_cli(cmd, &request)?;
         let mut child = child;
 
         // Declared after the child so it drops FIRST, which is what keeps the pid it names ours —
         // see `TreeKiller`. `codex` supervises its own tools, so terminating just the parent orphans
         // a build still holding locks inside the worktree the run was supposed to release.
         let mut tree_killer: Option<TreeKiller> = killer;
-        let _cli_pid = super::cli_pids::register(&request.env, child.id());
+        let _cli_pid = crate::execution::runner::cli_pids::register(&request.env, child.id());
         // Held by the kernel so a hard-killed daemon takes the CLI's whole tree with it.
         if let Some(pid) = child.id() {
             KEPT_ALIVE.adopt(pid);
@@ -636,6 +660,16 @@ impl CommandRunner for CodexCliRunner {
 
         let stdout = child.stdout.take().expect("stdout piped above");
         let stderr = child.stderr.take().expect("stderr piped above");
+
+        // A schema diet is a hint this runner cannot apply: say so on the run instead of refusing
+        // it (the way `denied_tools` is) or dropping it without a word.
+        if let Some(note) = schema_diet_note(&request) {
+            tracing::warn!("{note}");
+            if let Ok(mut shared) = transcript.lock() {
+                shared.push_str(&note);
+                shared.push('\n');
+            }
+        }
 
         // Concurrent, because reading only stdout while the child writes stderr deadlocks the moment
         // the OS stderr pipe buffer fills.
@@ -715,9 +749,12 @@ impl CommandRunner for CodexCliRunner {
                 None
             }
         };
-        // Reaped, so the process is gone and there is nothing left to kill.
+        // The CLI is reaped and stdout has ended, so terminate whatever it left running rather than
+        // letting it outlive the run. Bytes already written to stderr stay readable in the pipe after
+        // its writers die, so the drain below loses none (and a leftover holding stderr can no
+        // longer stall it).
         if let Some(killer) = tree_killer.as_mut() {
-            killer.disarm();
+            killer.reap();
         }
 
         let mut stderr_str = stderr_task.await.unwrap_or_default();
@@ -790,17 +827,19 @@ mod tests {
         };
         let (session_tx, _session_rx) = tokio::sync::mpsc::unbounded_channel();
         let transcript = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let launches =
-            super::super::request::launches_with_missing_bin("NUCLEOS_CODEX_BIN", async {
+        let launches = crate::execution::runner::request::launches_with_missing_bin(
+            "NUCLEOS_CODEX_BIN",
+            async {
                 let outcome = runner
                     .run_prompt(
-                        super::super::request::neutral_request("hello"),
+                        crate::execution::runner::request::neutral_request("hello"),
                         session_tx,
                         transcript,
                     )
                     .await;
                 assert!(outcome.is_err(), "the missing binary fails the spawn");
-            });
+            },
+        );
         assert_eq!(launches, 1);
     }
 
@@ -814,9 +853,9 @@ mod tests {
             ),
             ("NUCLEOS_RUN_ID".to_string(), "42".to_string()),
         ];
-        let (child_env, token) = super::super::claude::split_daemon_token(&request_env);
+        let (child_env, token) = crate::execution::runner::claude::split_daemon_token(&request_env);
         assert_eq!(token, Some("7.request-secret"));
-        let file = super::super::claude::RunTokenFile::write(token.unwrap()).unwrap();
+        let file = crate::execution::runner::claude::RunTokenFile::write(token.unwrap()).unwrap();
         let path = file.path.clone();
 
         let mut cmd = Command::new("codex");
@@ -937,6 +976,7 @@ mod tests {
             agents: Vec::new(),
             append_system_prompt: None,
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             messages: None,
@@ -944,6 +984,33 @@ mod tests {
             allowed_mcp_tools: None,
             background_tasks: false,
         }
+    }
+
+    #[test]
+    fn a_codex_request_with_a_schema_diet_builds_args_and_records_the_skipped_hint() {
+        let mut request = request_with(ToolPolicy::Unrestricted, Vec::new());
+        assert_eq!(schema_diet_note(&request), None);
+        request.schema_diet = vec!["PowerShell".to_string(), "Agent".to_string()];
+        let args = codex_cli_args(&request, "gpt-5.6-terra", &CodexStaged::default()).unwrap();
+        assert!(
+            !args.iter().any(|a| a.contains("PowerShell")),
+            "the hint is skipped, not passed on: {args:?}"
+        );
+        let note = schema_diet_note(&request).expect("a skipped hint leaves a note");
+        assert!(note.contains("schema_diet not applied"), "{note}");
+        assert!(note.contains("PowerShell,Agent"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn a_codex_request_with_denied_tools_is_still_refused() {
+        let mut request = request_with(ToolPolicy::Unrestricted, Vec::new());
+        request.denied_tools = vec!["Bash".to_string()];
+        let (session_tx, _session_rx) = tokio::sync::mpsc::unbounded_channel();
+        let error = CodexCliRunner::for_chat("gpt-5.6-terra".to_string())
+            .run_prompt(request, session_tx, Default::default())
+            .await
+            .expect_err("denied_tools has no counterpart on codex exec");
+        assert!(error.to_string().contains("denied_tools"), "{error}");
     }
 
     #[test]

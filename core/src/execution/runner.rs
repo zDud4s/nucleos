@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use base64::Engine;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -13,26 +12,22 @@ use crate::process_tree::TreeKiller;
 
 mod agy;
 mod auth_watch;
-mod claude;
-mod claude_args;
+pub(crate) mod claude;
 pub mod cli_pids;
-mod codex;
 mod command;
 #[cfg(any(test, feature = "testkit"))]
 mod fake;
 mod live;
 mod local_triage;
 mod ollama;
-mod request;
-mod stream;
+pub(crate) mod request;
+pub(crate) mod stream;
 mod turns;
 mod wire;
 
 pub use self::agy::{AgyCliRunner, agy_program};
 pub use self::auth_watch::watch_claude_auth;
 pub use self::claude::*;
-pub use self::claude_args::*;
-pub use self::codex::*;
 pub use self::command::*;
 #[cfg(any(test, feature = "testkit"))]
 pub use self::fake::*;
@@ -43,6 +38,8 @@ pub use self::request::*;
 pub use self::stream::*;
 pub use self::turns::*;
 pub use self::wire::*;
+pub use crate::engines::adapters::claude::args::*;
+pub use crate::engines::adapters::codex::runner::*;
 
 #[cfg(test)]
 mod tests {
@@ -440,6 +437,35 @@ mod tests {
 
         let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
         assert_eq!(args[at + 1], "Bash,Edit");
+    }
+
+    /// A tree leaf's schema diet reaches the Claude CLI exactly as its denied list used to: in the
+    /// one `--disallowedTools` flag, beside the run's own denials.
+    #[test]
+    fn a_schema_diet_rides_in_the_one_disallowed_tools_flag() {
+        let mut request = baseline_run_request();
+        request.tool_policy = ToolPolicy::Unrestricted;
+        request.schema_diet = ["PowerShell", "Workflow", "ScheduleWakeup", "Agent"]
+            .map(String::from)
+            .to_vec();
+
+        let args = cli_args(&request, "sonnet");
+
+        assert_eq!(
+            args.iter().filter(|a| *a == "--disallowedTools").count(),
+            1,
+            "a second flag would replace the first"
+        );
+        let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        assert_eq!(args[at + 1], "PowerShell,Workflow,ScheduleWakeup,Agent");
+
+        request.denied_tools = vec!["Bash".to_string()];
+        let args = cli_args(&request, "sonnet");
+        let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        assert_eq!(
+            args[at + 1],
+            "Bash,PowerShell,Workflow,ScheduleWakeup,Agent"
+        );
     }
 
     /// And the wildcard stands alone. Naming individual tools beside `*` would add stderr lines
@@ -925,6 +951,7 @@ mod tests {
             agents: Vec::new(),
             append_system_prompt: None,
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             messages: None,
@@ -1161,6 +1188,7 @@ mod tests {
             agents: Vec::new(),
             append_system_prompt: None,
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             messages: None,
@@ -3874,8 +3902,9 @@ mod tests {
             .expect("run_prompt posted a chat request");
         assert_eq!(
             body["options"]["num_ctx"].as_u64(),
-            Some(crate::governance::triage::LOCAL_NUM_CTX as u64)
+            Some(crate::models::local_ctx::local_num_ctx() as u64)
         );
+        assert_eq!(body["options"]["num_ctx"].as_u64(), Some(8192));
         assert_eq!(body["options"]["temperature"].as_u64(), Some(0));
         assert_eq!(body["think"].as_bool(), Some(false));
         assert_eq!(body["stream"].as_bool(), Some(false));
@@ -3884,6 +3913,39 @@ mod tests {
             body["format"]["items"]["required"],
             serde_json::json!(["id", "class", "summary"])
         );
+    }
+
+    /// The local agent turn shares the one process-wide `num_ctx` with every other Ollama call, so
+    /// Ollama never reloads the model between features.
+    #[tokio::test]
+    async fn ollama_chat_agent_turn_carries_the_shared_num_ctx() {
+        use crate::models::local_agent::LocalChat;
+
+        let (runner, seen) = ollama_runner_capturing("fine").await;
+        let chat = OllamaChat::with_client(
+            runner.client.clone(),
+            runner.base_url.clone(),
+            runner.model.clone(),
+        );
+
+        chat.exchange(
+            vec![serde_json::json!({"role": "user", "content": "hi"})],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let body = seen
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("the agent turn posted a chat request");
+        assert_eq!(
+            body["options"]["num_ctx"].as_u64(),
+            Some(crate::models::local_ctx::local_num_ctx() as u64)
+        );
+        assert_eq!(body["options"]["num_ctx"].as_u64(), Some(8192));
     }
 
     /// The batch-size half of the same contract, on a prompt that actually carries message markers.

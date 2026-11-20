@@ -128,7 +128,7 @@ const DAEMON_TOKEN_VAR: &str = "NUCLEOS_DAEMON_TOKEN";
 
 /// The request's environment without the daemon key, and the key. Case-insensitive like agy's
 /// filter, because Windows reads environment names that way. An empty key is no key.
-pub(super) fn split_daemon_token(
+pub(crate) fn split_daemon_token(
     env: &[(String, String)],
 ) -> (Vec<&(String, String)>, Option<&str>) {
     let mut token = None;
@@ -156,12 +156,12 @@ pub(super) fn split_daemon_token(
 /// Administrators), under a name with a fresh UUID so no other run can guess it, created with
 /// `create_new` so a file planted at that name is refused rather than reused, and `0600` off
 /// Windows. Outside every worktree, so it can never be committed.
-pub(super) struct RunTokenFile {
-    pub(super) path: PathBuf,
+pub(crate) struct RunTokenFile {
+    pub(crate) path: PathBuf,
 }
 
 impl RunTokenFile {
-    pub(super) fn write(token: &str) -> std::io::Result<Self> {
+    pub(crate) fn write(token: &str) -> std::io::Result<Self> {
         let path = std::env::temp_dir().join(format!(
             "nucleos-run-token-{}-{}",
             std::process::id(),
@@ -665,9 +665,11 @@ impl CommandRunner for ClaudeCliRunner {
                 None
             }
         };
-        // Reaped, so the process is gone and there is nothing left to kill.
+        // The CLI is reaped and stdout has ended, so terminate whatever it left running (a tool's
+        // background process) rather than letting it outlive the run. Bytes the CLI already wrote
+        // to stderr stay readable in the pipe after its writers die, so the drain below loses none.
         if let Some(killer) = tree_killer.as_mut() {
-            killer.disarm();
+            killer.reap();
         }
 
         // The CLI has been reaped, so whatever still holds stderr open is a descendant of it; give the

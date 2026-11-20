@@ -5,9 +5,8 @@
 //!
 //! * [`EngineEvent`] is the vocabulary below.
 //! * `crate::engines::adapters::parse_line(engine, line) -> Option<Vec<EngineEvent>>` is the
-//!   by-engine entry point (None for an engine with no adapter); the trait method behind it is
-//!   `EngineAdapter::parse(&self, line: &str) -> Vec<EngineEvent>`, and `adapter_for(engine)`
-//!   returns the adapter.
+//!   by-engine entry point (None for an engine with no parser); each adapter module exposes
+//!   `parse(line: &str) -> Vec<EngineEvent>`.
 //! * `parse` is stateless: one line in, zero or more events out, in stream order. A line that
 //!   means nothing to NucleOS (blank, not JSON, an unknown type) yields `[Raw]`. Recognised lines
 //!   never yield `Raw`; the caller that records a transcript keeps the line itself.
