@@ -133,6 +133,63 @@ pub(super) fn routes() -> Router<AppState> {
             post(crate::browser::embedded_owner::post_owner)
                 .layer(DefaultBodyLimit::max(crate::browser::embedded::BODY_LIMIT)),
         )
+        // Owner tabs lent to the agent (spec 2026-11-18). The `embedded/` routes are the shell's
+        // (control token only); `/browser/tabs*` are the agent's, admitted to a run key by the
+        // owner-tab door in `auth`. Route and JSON names: the doc comment of `owner_tabs_routes`.
+        .route(
+            "/browser/embedded/tabs/{tab}/bind",
+            post(crate::browser::owner_tabs_routes::post_bind)
+                .delete(crate::browser::owner_tabs_routes::delete_bind)
+                .layer(DefaultBodyLimit::max(crate::browser::embedded::BODY_LIMIT)),
+        )
+        .route(
+            "/browser/embedded/tabs",
+            get(crate::browser::owner_tabs_routes::get_tabs),
+        )
+        .route(
+            "/browser/embedded/tabs/{tab}/pause",
+            post(crate::browser::owner_tabs_routes::post_pause),
+        )
+        .route(
+            "/browser/embedded/tabs/{tab}/resume",
+            post(crate::browser::owner_tabs_routes::post_resume),
+        )
+        .route(
+            "/browser/embedded/tabs/{tab}/conversation",
+            post(crate::browser::owner_tabs_routes::post_new_conversation)
+                .layer(DefaultBodyLimit::max(crate::browser::embedded::BODY_LIMIT)),
+        )
+        .route(
+            "/browser/embedded/bindable",
+            get(crate::browser::owner_tabs_routes::get_bindable),
+        )
+        .route(
+            "/browser/tabs",
+            get(crate::browser::owner_tabs_routes::get_agent_tabs),
+        )
+        .route(
+            "/browser/tabs/{tab}/snapshot",
+            post(crate::browser::owner_tabs_routes::post_tab_snapshot)
+                .layer(DefaultBodyLimit::max(crate::browser::embedded::BODY_LIMIT)),
+        )
+        .route(
+            "/browser/tabs/{tab}/act",
+            post(crate::browser::owner_tabs_routes::post_tab_act)
+                .layer(DefaultBodyLimit::max(crate::browser::embedded::BODY_LIMIT)),
+        )
+        .route(
+            "/browser/tabs/{tab}/look",
+            post(crate::browser::owner_tabs_routes::post_tab_look),
+        )
+        .route(
+            "/browser/tabs/{tab}/handoff",
+            post(crate::browser::owner_tabs_routes::post_tab_handoff)
+                .layer(DefaultBodyLimit::max(crate::browser::embedded::BODY_LIMIT)),
+        )
+        .route(
+            "/browser/tabs/{tab}/close",
+            post(crate::browser::owner_tabs_routes::post_tab_close),
+        )
         .route(
             "/browser/sites/{project_id}",
             get(crate::browser::get_sites),

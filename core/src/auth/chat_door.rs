@@ -74,6 +74,36 @@ pub(super) async fn chat_browser_admits(
     }
 }
 
+/// The owner-tab routes a run key may reach (spec 2026-11-18): `GET /browser/tabs` and the POST
+/// verbs on one tab. Like the chat-browser door, decided in `require_token`; the handler re-resolves
+/// the caller and only ever serves tabs bound to it.
+pub(super) const OWNER_TAB_ROUTES: &[(&str, bool)] = &[
+    ("/browser/tabs", false),
+    ("/browser/tabs/{tab}/snapshot", true),
+    ("/browser/tabs/{tab}/act", true),
+    ("/browser/tabs/{tab}/look", true),
+    ("/browser/tabs/{tab}/handoff", true),
+    ("/browser/tabs/{tab}/close", true),
+];
+
+/// Whether `route` with `method` is an owner-tab route a run key may reach.
+pub(super) fn owner_tab_route(route: &str, post: bool) -> bool {
+    OWNER_TAB_ROUTES
+        .iter()
+        .any(|(template, wants_post)| *template == route && *wants_post == post)
+}
+
+/// Whether a run key speaks for a conversation or a tree node, which is all an owner-tab route asks
+/// of it. None for every other scope and for every error.
+pub(super) async fn owner_tab_admits(pool: &sqlx::SqlitePool, scope: &Scope) -> bool {
+    let Scope::Run(id) = scope else {
+        return false;
+    };
+    crate::browser::owner_tabs_routes::resolve_caller(pool, *id)
+        .await
+        .is_some()
+}
+
 /// The one assistant route a chat turn's key may reach (plan browser-agent-linked, D2): starting a
 /// linked browser agent. POST only. Like the chat-browser door, it is decided in `require_token`
 /// and the fixed scope tables know nothing of it; the handler still re-derives the sender from
