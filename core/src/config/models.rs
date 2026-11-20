@@ -491,16 +491,17 @@ impl ModelsConfig {
     /// defaults to `claude-sonnet-5` while the catalogue offers the alias `sonnet`, and listing
     /// both would put one model on the menu twice under two names.
     pub fn configured_model(&self) -> &str {
+        let default = crate::engines::runner_id_in(crate::engines::TABLE, "");
         self.model_of(self.active_runner())
-            .or_else(|| self.model_of(crate::engines::runner_id_in(crate::engines::TABLE, "")))
+            .or_else(|| self.model_of(default))
             .unwrap_or(&self.claude_model)
     }
 
     /// The model this file pins for a runner, or `None` for one it holds no model for.
     pub fn model_of(&self, runner: &str) -> Option<&str> {
         match runner {
-            "claude" => Some(&self.claude_model),
-            "codex" => Some(&self.codex_model),
+            crate::engines::CLAUDE => Some(&self.claude_model),
+            crate::engines::CODEX => Some(&self.codex_model),
             _ => None,
         }
     }
