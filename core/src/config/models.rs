@@ -565,9 +565,7 @@ impl ModelsConfig {
         // Cloud only. The local route is the same whichever CLI is configured, so filtering it by
         // the runner would hide a working model for a reason that has nothing to do with it.
         choices.retain(|choice| {
-            choice.brain != "cloud"
-                || every_runner
-                || choice.runner_id() == active
+            choice.brain != "cloud" || every_runner || choice.runner_id() == active
         });
         // A file that says nothing about the running CLI would otherwise produce an empty menu.
         // The configured model always works — it is what the runner was built with.
