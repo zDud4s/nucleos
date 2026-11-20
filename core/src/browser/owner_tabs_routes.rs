@@ -1089,6 +1089,7 @@ pub async fn post_new_conversation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     async fn exec(pool: &SqlitePool, sql: &'static str, binds: &[&str]) {
         let mut query = sqlx::query(sql);
