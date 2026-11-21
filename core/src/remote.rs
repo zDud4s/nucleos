@@ -148,14 +148,15 @@ pub async fn create_pairing_code_of_kind(
         .execute(pool)
         .await?;
     sqlx::query(
-        "INSERT INTO pairing_codes (code_hash, access_level, device_name, expires_at, owner) \
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO pairing_codes (code_hash, access_level, device_name, expires_at, owner, kind) \
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(hash_secret(&raw))
     .bind(level.as_str())
     .bind(&device_name)
     .bind(&expires_at)
     .bind(i64::from(owner))
+    .bind(kind)
     .execute(pool)
     .await?;
 
