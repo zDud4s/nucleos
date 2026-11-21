@@ -28,6 +28,8 @@ mod embedded_close;
 pub mod embedded_owner;
 pub mod live;
 pub mod local_origins;
+pub mod owner_tabs;
+pub mod owner_tabs_routes;
 pub mod panel;
 pub mod seat;
 pub mod wheel;

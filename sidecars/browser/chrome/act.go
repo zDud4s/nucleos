@@ -66,6 +66,11 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 		), nil
 	}
 
+	// An owner tab never takes a file: the agent's disk is not the owner's page's business.
+	if refusal := d.ownerRefusal(action.Kind); refusal != nil {
+		return browser.Refused(refusal.Consequence, refusal.Detail), nil
+	}
+
 	if needsRef(action.Kind) && action.Ref == "" {
 		return browser.Refused(
 			browser.ConsequenceNotApplicable,
