@@ -641,7 +641,7 @@ pub async fn clean_up(voice: &VoiceRuntime, raw: &str) -> Cleaned {
             &voice.client,
             &voice.ollama_base_url,
             model,
-            &build_cleanup_prompt(&voice.cleanup_prompt, &chunk),
+            &build_cleanup_prompt(&voice.cleanup_prompt, chunk),
             serde_json::json!({"num_ctx": crate::models::local_ctx::local_num_ctx(), "temperature": 0}),
             // No grammar: cleanup is plain text in, plain text out. A sampling grammar here would
             // constrain prose to a shape it has no reason to take.
