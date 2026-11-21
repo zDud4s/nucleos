@@ -113,6 +113,21 @@ fn seconds_to_ms(seconds: u64) -> i64 {
     i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX)
 }
 
+/// The floor of a `full`-scope unit's timeout. Under machine load every test takes ~15 s instead
+/// of 1-2 s and the core suite ran 3477 s (ticket #173), well past the 1800 s default.
+pub const FULL_SCOPE_MIN_TIMEOUT_SECS: u64 = 7200;
+
+/// The timeout, in seconds, a unit of `scope` gets when its request names none: the configured
+/// `unit_timeout_seconds`, raised to [`FULL_SCOPE_MIN_TIMEOUT_SECS`] for a full-scope unit. A
+/// timeout is an errored unit (`status_of`), never a failed one.
+fn default_timeout_secs(scope: &str, configured: u64) -> u64 {
+    if scope == verify_runs::SCOPE_FULL {
+        configured.max(FULL_SCOPE_MIN_TIMEOUT_SECS)
+    } else {
+        configured
+    }
+}
+
 #[derive(Default)]
 struct InFlight {
     /// Weight of every unit reserved or running.
@@ -307,7 +322,10 @@ impl Executor {
             weight_of(&request.argv, capacity)
         };
         if request.timeout_ms <= 0 {
-            request.timeout_ms = seconds_to_ms(self.limits.unit_timeout_seconds());
+            request.timeout_ms = seconds_to_ms(default_timeout_secs(
+                &request.scope,
+                self.limits.unit_timeout_seconds(),
+            ));
         }
         let now = now_ms();
         let enqueued = since_ms.map_or(now, |since| since.min(now));
@@ -713,6 +731,14 @@ mod tests {
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
+    }
+
+    #[test]
+    fn a_full_scope_unit_gets_a_larger_default_timeout() {
+        assert_eq!(default_timeout_secs("full", 1800), 7200);
+        assert_eq!(default_timeout_secs("full", 9000), 9000);
+        assert_eq!(default_timeout_secs("diff", 1800), 1800);
+        assert_eq!(default_timeout_secs("other", 90), 90);
     }
 
     /// A project's disk cap comes from its stored rules, not from a file under the machine root; an
@@ -1280,10 +1306,14 @@ mod tests {
         let setting: Setting = Arc::new(Mutex::new(None));
         let ex = live_executor(settings(4, 600), root.path(), &setting).await;
         let argv = ["git", "--version"];
-        let before = ex.submit(request(wt.path(), &argv, None, 0)).await.unwrap();
+        let diff_request = || Request {
+            scope: "diff".to_owned(),
+            ..request(wt.path(), &argv, None, 0)
+        };
+        let before = ex.submit(diff_request()).await.unwrap();
 
         *setting.lock().unwrap() = Some(settings(4, 30));
-        let after = ex.submit(request(wt.path(), &argv, None, 0)).await.unwrap();
+        let after = ex.submit(diff_request()).await.unwrap();
 
         assert_eq!(stored_timeout_ms(&ex, before.id).await, Some(600_000));
         assert_eq!(stored_timeout_ms(&ex, after.id).await, Some(30_000));
