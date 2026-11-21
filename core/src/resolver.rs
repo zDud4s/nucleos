@@ -3131,7 +3131,49 @@ mod tests {
         state: AppState,
         _worktrees: tempfile::TempDir,
         _env: crate::execution::runs::tests::WorktreeRootEnv,
+        _git_env: ScrubbedGitEnv,
         _env_lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    /// Variables that make git ignore `-C` and act on an outer repository. A git hook or a
+    /// worktree-scoped gate exports them; inherited here, `aut/integ` would look absent in the
+    /// fixture repo, `settle_missing_target` would settle the request and no attempt would be spent.
+    const REPO_LOCATING_GIT_ENV: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+    ];
+
+    /// Removes `REPO_LOCATING_GIT_ENV` for the test and restores the previous values on drop. Only
+    /// built while the env lock is held.
+    struct ScrubbedGitEnv(Vec<(&'static str, std::ffi::OsString)>);
+
+    impl ScrubbedGitEnv {
+        fn new() -> Self {
+            let saved = REPO_LOCATING_GIT_ENV
+                .iter()
+                .filter_map(|name| std::env::var_os(name).map(|value| (*name, value)))
+                .collect();
+            for name in REPO_LOCATING_GIT_ENV {
+                // SAFETY: callers hold `test_env_lock`, which serialises every env mutation.
+                unsafe { std::env::remove_var(name) };
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for ScrubbedGitEnv {
+        fn drop(&mut self) {
+            for (name, value) in self.0.drain(..) {
+                // SAFETY: still under `test_env_lock` (the guard drops before it).
+                unsafe { std::env::set_var(name, value) };
+            }
+        }
     }
 
     /// The env lock first, then the rules gate (taken inside `test_state_with_runner`): the order
@@ -3141,6 +3183,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn launch_fixture(prefix: &str) -> LaunchFixture {
         let env_lock = crate::execution::worktree::test_env_lock();
+        let git_env = ScrubbedGitEnv::new();
         let worktrees = crate::execution::git_exec::testkit::space_free_tempdir(prefix);
         let env = crate::execution::runs::tests::WorktreeRootEnv::set(worktrees.path());
         let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
@@ -3152,6 +3195,7 @@ mod tests {
             state,
             _worktrees: worktrees,
             _env: env,
+            _git_env: git_env,
             _env_lock: env_lock,
         }
     }
