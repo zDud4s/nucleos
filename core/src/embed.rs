@@ -21,7 +21,70 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 #[async_trait::async_trait]
 pub trait Embedder: Send + Sync {
     fn model(&self) -> &str;
+    /// Embeds a document (a knowledge row, a note): the text goes to the model as it is.
     async fn embed(&self, text: &str) -> std::io::Result<Vec<f32>>;
+
+    /// Embeds a free-text search query. Models trained with an instruction prefix get it here
+    /// (see [`query_input`]); for every other model this is exactly [`Embedder::embed`].
+    async fn embed_query(&self, text: &str) -> std::io::Result<Vec<f32>> {
+        self.embed(&query_input(self.model(), text)).await
+    }
+}
+
+/// The instruction `qwen3-embedding` expects in front of a query (documents stay raw).
+const QWEN3_QUERY_INSTRUCTION: &str = "Instruct: Given a search query, retrieve relevant notes, decisions and emails that answer the query\nQuery: ";
+
+fn is_qwen3(model: &str) -> bool {
+    model.starts_with("qwen3-embedding")
+}
+
+/// The text sent to `model` for a query: prefixed for `qwen3-embedding*`, unchanged otherwise.
+pub fn query_input(model: &str, query: &str) -> String {
+    if is_qwen3(model) {
+        format!("{QWEN3_QUERY_INSTRUCTION}{query}")
+    } else {
+        query.to_string()
+    }
+}
+
+/// The similarity thresholds of one embedding model: cosines are not comparable across models, so
+/// each use site takes the profile of the model its vectors were made with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Thresholds {
+    /// A new learning is the same as a stored one (spec 5.3).
+    pub sim_same: f32,
+    /// A new learning resembles a stored one (spec 5.3).
+    pub sim_near: f32,
+    /// Lessons cluster into a generalisation group (also the note floor).
+    pub generalise_cluster: f32,
+    /// Rows cluster into a theme (spec 6.2).
+    pub themes_cluster: f32,
+    /// A note-to-note cosine counts as a relation.
+    pub related_floor: f64,
+}
+
+impl Thresholds {
+    /// The profile of `model`: the nomic-tuned values unless it is `qwen3-embedding*`, whose values
+    /// come from a 2026-11 synthetic PT/EN calibration.
+    pub fn for_model(model: &str) -> Self {
+        if is_qwen3(model) {
+            Self {
+                sim_same: 0.86,
+                sim_near: 0.80,
+                generalise_cluster: 0.80,
+                themes_cluster: 0.60,
+                related_floor: 0.35,
+            }
+        } else {
+            Self {
+                sim_same: 0.92,
+                sim_near: 0.80,
+                generalise_cluster: 0.80,
+                themes_cluster: 0.70,
+                related_floor: 0.5,
+            }
+        }
+    }
 }
 
 pub struct OllamaEmbedder {
@@ -467,8 +530,8 @@ mod tests {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     use super::{
-        Embedder, OllamaEmbedder, backfill, cosine, decode, encode, nearest_in, nearest_in_scope,
-        store_in,
+        Embedder, OllamaEmbedder, Thresholds, backfill, cosine, decode, encode, nearest_in,
+        nearest_in_scope, store_in,
     };
 
     async fn test_pool() -> SqlitePool {
@@ -702,6 +765,80 @@ mod tests {
         assert_eq!(
             seen[0].1,
             serde_json::json!({"model": "tiny-embed", "input": "a title\na body"})
+        );
+    }
+
+    /// What `embed_query` and `embed` send to `/api/embed` for `model`, as the `input` strings.
+    async fn posted_inputs(model: &str) -> (String, String) {
+        let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let recorder = seen.clone();
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let recorder = recorder.clone();
+                async move {
+                    recorder.lock().unwrap().push(body);
+                    axum::Json(serde_json::json!({"embeddings": [[0.1, 0.2]]}))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let embedder = OllamaEmbedder::new(format!("http://{address}"), model.to_string());
+        embedder.embed_query("find the plan").await.unwrap();
+        embedder.embed("find the plan").await.unwrap();
+        let seen = seen.lock().unwrap();
+        let input = |i: usize| seen[i]["input"].as_str().unwrap().to_string();
+        (input(0), input(1))
+    }
+
+    #[tokio::test]
+    async fn a_qwen3_query_carries_the_instruction_and_a_document_does_not() {
+        let (query, document) = posted_inputs("qwen3-embedding:0.6b").await;
+
+        assert_eq!(
+            query,
+            "Instruct: Given a search query, retrieve relevant notes, decisions and emails that answer the query\nQuery: find the plan"
+        );
+        assert_eq!(document, "find the plan");
+    }
+
+    #[tokio::test]
+    async fn a_query_to_any_other_model_is_byte_identical_to_a_document() {
+        for model in ["nomic-embed-text", "bge-m3"] {
+            let (query, document) = posted_inputs(model).await;
+            assert_eq!(query, "find the plan");
+            assert_eq!(document, "find the plan");
+        }
+    }
+
+    #[test]
+    fn thresholds_follow_the_model_family() {
+        let nomic = Thresholds::for_model("nomic-embed-text");
+        assert_eq!(nomic, Thresholds::for_model("bge-m3"));
+        assert_eq!(
+            (
+                nomic.sim_same,
+                nomic.sim_near,
+                nomic.generalise_cluster,
+                nomic.themes_cluster,
+                nomic.related_floor
+            ),
+            (0.92, 0.80, 0.80, 0.70, 0.5)
+        );
+        let qwen = Thresholds::for_model("qwen3-embedding:0.6b");
+        assert_eq!(qwen, Thresholds::for_model("qwen3-embedding"));
+        assert_eq!(
+            (
+                qwen.sim_same,
+                qwen.sim_near,
+                qwen.generalise_cluster,
+                qwen.themes_cluster,
+                qwen.related_floor
+            ),
+            (0.86, 0.80, 0.80, 0.60, 0.35)
         );
     }
 
