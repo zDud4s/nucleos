@@ -91,7 +91,15 @@ pub fn prompt_for(field: &str, text: &str) -> String {
         "Find personal data in the text below. Answer with a JSON array and nothing else. \
 Each entry: {{\"class\": one of name|address|health|financial, \"excerpt\": the exact substring \
 from the text, \"confidence\": 0.0 to 1.0}}. Copy each excerpt character for character from the \
-text; do not paraphrase, translate or shorten it. If there is no personal data, answer [].\n\n\
+text; do not paraphrase or translate it. The excerpt is the shortest span that is the personal \
+data (a name, an address, one number), never the whole text.\n\
+Report: any first name or full name of a person, even a bare \"Rafael\" (name); street addresses \
+(address); diseases, diagnoses, medical specialties, exams, sick leave and medication names \
+(health); IBANs, bank account numbers, payment card numbers and tax ids (financial).\n\
+Never report: company, product, service or newsletter names (Microsoft, Amazon, Newsletter Tech); \
+invoice, order, ticket or tracking numbers (Fatura 2026-0034, Order #88231); one-time verification \
+codes; error codes; percentages, dates, times and amounts. None of these is financial data.\n\
+If there is no personal data, answer [].\n\n\
 Field: {field}\nText:\n{capped}"
     )
 }
@@ -234,6 +242,20 @@ const SWEEP_BATCH: i64 = 6;
 /// schema, qwen3.5:4b answers `[]` without thinking and
 /// `[{"class":"name","excerpt":"Rafael","confidence":1.0}]` with it.
 ///
+/// Re-measured on qwen3:14b in 2026-11 (42 synthetic fields, the current prompt, `num_ctx` 8192):
+///
+/// | mode                     | recall | precision | p50    | max     |
+/// |--------------------------|--------|-----------|--------|---------|
+/// | think on                 | 0.97   | 0.79      | 32.5 s | 220.8 s |
+/// | think off                | 0.74   | 1.00      |  4.0 s |  46.7 s |
+/// | off, think on if `[]`    | 0.86   | 0.77      | 19.6 s |  74.2 s |
+///
+/// Think off still misses bare first names ("Marta", "Paulo Gil"), "oncologista", "colesterol" and
+/// "metformin". Escalating only the empty answers recovers some of that, but not the fields where
+/// it found one span and missed another, so it does not reach think-on recall. Recall is what this
+/// pass exists for (a miss is a clean row nobody revisits) and the think-on false positives are
+/// cheap to read off the table, so thinking stays on.
+///
 /// The two settings are not the same trade in the two places. Triage is on the path of mail a
 /// person is waiting for, and a verdict that is a little worse but arrives is the right call. This
 /// is a background sweep nobody waits for, where a fast answer that finds nothing is not cheaper
@@ -273,12 +295,14 @@ const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(900);
 
 /// How long one whole sweep may run before it stops and waits for the next tick.
 ///
-/// The batch count alone bounds nothing: six fields at the per-request timeout is eighteen minutes
-/// against a fifteen-minute period, because the batch was sized from the forty seconds a call
-/// typically takes rather than from the ceiling the code actually enforces. Two thirds of the
-/// period leaves the local model free for triage and the chat even when every field is slow, and
-/// what does not get looked at simply waits — this is a measurement, and nothing is behind it.
-const SWEEP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+/// The batch count alone bounds nothing, and the deadline is sized from measurements rather than
+/// from the ceiling: on qwen3:14b a reasoning call averages 45 s with a p95 of about 104 s (2026-11
+/// bench), so a batch of six is about 270 s typically and about 620 s at p95 — the old 600 s
+/// deadline cut a slow batch short. 720 s fits six calls at p95 and stays under the 900 s period. A
+/// field is only started before the deadline, so one slow call that starts just inside it can
+/// overrun it by up to `SWEEP_REQUEST_TIMEOUT`, which `MissedTickBehavior::Delay` absorbs. What does
+/// not get looked at simply waits — this is a measurement, and nothing is behind it.
+const SWEEP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(720);
 
 /// How long one field may occupy the model before the sweep gives up on it.
 ///
@@ -288,9 +312,12 @@ const SWEEP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
 /// failed request stops the whole sweep, the sweep simply never completed. A timeout added to stop
 /// the table silently not filling was what stopped it filling.
 ///
-/// Three minutes is far above anything observed and still finite, which is all it needs to be: the
-/// thing it exists to catch is a generation that has stalled, not one that is slow.
-const SWEEP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Six minutes, because three was no longer above everything observed: on qwen3:14b the slowest of
+/// 42 reasoning calls took 220 s (2026-11 bench), and a 180 s limit would have recorded it as a
+/// timeout and counted it against `MAX_UNREADABLE_ATTEMPTS`. 360 s is 1.6x that. Still finite,
+/// which is all it needs to be: the thing it exists to catch is a generation that has stalled, not
+/// one that is slow.
+const SWEEP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(360);
 
 /// Observes the summaries triage has written and not yet been looked at.
 ///
@@ -1300,6 +1327,27 @@ mod tests {
                 "{column} is allowed in Rust and not in SQL"
             );
         }
+    }
+
+    /// The rules that cut the think-on false positives measured on qwen3:14b (2026-11), and the
+    /// timing the sweep was sized from. Neither is checkable from an outcome against a stub.
+    #[test]
+    fn the_prompt_carries_the_exclusions_and_the_timing_fits_the_measured_worst_case() {
+        let prompt = prompt_for("subject", "x");
+        for rule in [
+            "shortest span",
+            "bare \"Rafael\"",
+            "Never report",
+            "one-time verification codes",
+            "medication names",
+        ] {
+            assert!(prompt.contains(rule), "the prompt lost its rule: {rule}");
+        }
+        // Slowest reasoning call observed was 220.8 s; the timeout keeps 1.5x headroom over it.
+        assert!(SWEEP_REQUEST_TIMEOUT.as_secs_f64() >= 220.8 * 1.5);
+        // Six calls at the measured p95 (~104 s) fit inside one sweep.
+        assert!(SWEEP_DEADLINE.as_secs() as i64 >= SWEEP_BATCH * 104);
+        assert!(SWEEP_DEADLINE < SWEEP_INTERVAL);
     }
 
     /// A subject is third-party text, so its length is chosen by whoever sent the mail. Counting a
