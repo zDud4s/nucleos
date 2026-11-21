@@ -182,6 +182,7 @@ pub fn branch_admission(
     }
     let checked = check_admission(book, manifest, layer, free_disk_gb - growth_gb, floor_gb);
     let disk_only = checked.disk_only && !capped;
+    let waitable = checked.waitable && !capped; // the cap lifts only when a branch ends
     reasons.extend(checked.reasons);
     if !reasons.is_empty() && growth_gb > 0.0 {
         reasons.push(format!(
@@ -193,6 +194,7 @@ pub fn branch_admission(
         cost_gb: checked.cost_gb,
         reasons,
         disk_only,
+        waitable,
     }
 }
 
@@ -654,6 +656,7 @@ async fn get_tree(
         "manifest": manifest,
         "nodes": nodes,
         "start_refusals": start_refusals,
+        "pending_starts": crate::tree_job::start_log::pending_starts_view(&job.manifest),
         "open_decisions": open_decisions,
     })))
 }
@@ -887,7 +890,9 @@ async fn post_branch(
     );
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
-        let mut refusal = json!({ "error": error, "reasons": admission.reasons });
+        let waitable = admission.waitable;
+        let mut refusal =
+            json!({"error": error, "reasons": admission.reasons, "waitable": waitable});
         if admission.disk_only {
             // `branch_start` reads this to remember the start for the driver to retry.
             refusal["disk_only"] = json!(true);
@@ -3070,6 +3075,35 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK, "{body:?}");
         assert_eq!(body["start_refusals"], json!([refusal]));
+        assert_eq!(body["pending_starts"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn get_tree_lists_pending_starts_oldest_first() {
+        let state = test_state().await;
+        seed_one_branch(&state.pool, "queued").await;
+        let mut job = loaded(&state.pool, JOB).await;
+        job.manifest.extra.insert(
+            "pending_starts".to_owned(),
+            json!({
+                "no-stamp": { "layer": "code" },
+                "late": { "queued_at": "2026-11-21T10:00:00Z", "reason": "no free slot" },
+                "early": { "queued_at": "2026-11-21T09:00:00Z" },
+            }),
+        );
+        store::update(&state.pool, &job).await.unwrap();
+
+        let (status, body) = get(&app(&state), &format!("/trees/{JOB}")).await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(
+            body["pending_starts"],
+            json!([
+                { "name": "early", "since": "2026-11-21T09:00:00Z", "reason": null },
+                { "name": "late", "since": "2026-11-21T10:00:00Z", "reason": "no free slot" },
+                { "name": "no-stamp", "since": null, "reason": null },
+            ])
+        );
     }
 
     async fn seed_decision(pool: &SqlitePool, id: &str, node: &str, question: &str, status: &str) {
