@@ -1084,6 +1084,7 @@ pub async fn run_ingest_loop(pool: SqlitePool, cfg: DevtimeConfig, projects_dir:
         }
         return;
     };
+    account::backfill(&pool, &projects_dir).await;
     let mut ticker = tokio::time::interval(Duration::from_secs(cfg.cycle_seconds.max(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut totals = CycleStats::default();
