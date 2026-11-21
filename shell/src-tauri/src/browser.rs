@@ -42,7 +42,7 @@ use tauri::{
 
 /// Every event goes to the main window only: a browser tab's URL and title are the owner's
 /// business, and a broadcast would offer them to the pages themselves.
-const MAIN_LABEL: &str = "main";
+pub(crate) const MAIN_LABEL: &str = "main";
 
 /// `{tabId, url, title, loading, canGoBack, canGoForward, secure}`, on every navigation, title or
 /// load change.
