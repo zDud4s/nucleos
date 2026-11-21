@@ -3,6 +3,8 @@
 //! the feature owns, the role of this daemon, and the rules the central publishes.
 
 pub mod link;
+pub mod outbox;
+pub mod payload;
 pub mod role;
 pub mod rules;
 

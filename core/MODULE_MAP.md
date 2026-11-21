@@ -26,6 +26,8 @@ the contract, not a snapshot.
 | `crates/nucleos-base/src/backup.rs` | Backup files: takes a consistent snapshot, verifies one, and stages a restore for the next startup to apply. |
 | `central.rs` | Central and nodes: the protocol version, the `schema_meta` keys the feature owns (`central.role`, `central.rules`, `central.rules_copy`, `central.verdict`, `central.link`) and the two helpers that read and write them. Parent of `central/`. |
 | `central/link.rs` | The node side of the link: `join` (pairing code to session, hello, rules copy, `node` role), the `NodeCredentials` trait over the OS credential store, and the origin rule. |
+| `central/outbox.rs` | The node's outbox (migration 0322 queues every replicated row change by trigger, inside the writer's transaction): `next_batch`, `ack` by `(kind, source_id, seq)`, `fail`, and `enqueue_history` for the rows that exist at join. |
+| `central/payload.rs` | The slim projection a node pushes for one outbox row (`build`): an allow-list per kind, never a prompt, stream or local path; a devtime session also carries its day-bucketed `day_rows`. |
 | `central/role.rs` | This daemon's role (`central`, `node`, `unset`) in `schema_meta`. |
 | `central/rules.rs` | The rules the central publishes to its nodes (protocol window, workflow bundle, the central's machine id), the window check, and the node's stored copy of them. Only meaningful on the central. |
 | `machine_id.rs` | This install's stable machine id: a UUID generated at first start and kept in `schema_meta` (`machine.id` in `nucleos.db`). Unlike the pairing alias, which differs per paired machine, it is the same for every peer that asks, so a move history entry can name its destination unambiguously. |
