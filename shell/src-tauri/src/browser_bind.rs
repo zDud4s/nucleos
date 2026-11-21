@@ -28,12 +28,27 @@
 //!
 //! [`get_target_id`] is the one place `CoreWebView2.CallDevToolsProtocolMethod("Target.getTargetInfo")`
 //! is called, and [`parse_target_id`] the one place its reply is read. If the phase-0 spike shows
-//! the call does not work on a child webview, only those two change.
+//! the call does not work on a child webview, only those two change. The COM call itself lives in
+//! [`call_cdp`].
+//!
+//! # Phase-0 spike checklist (manual, WebView2, Windows; the owner runs these once)
+//!
+//! - (a) Open the owner environment with CDP on an existing data folder: the logins of a tab opened
+//!   before this version are still there.
+//! - (b) `browser_tab_bind` on a tab: the `target_id` it sends equals the `id` of that page in
+//!   `http://127.0.0.1:<port>/json/list` of the same environment.
+//! - (c) Attach and detach a CDP client (the sidecar) to an owner tab: the page does not reload,
+//!   lose scroll or form state, or flicker.
+//! - (d) With `spike_fetch_enable` on: a top-level navigation is paused while sub-resources and
+//!   iframes still load; `spike_fetch_disable` restores normal navigation.
+//!
+//! A failed item changes only: (a) `owner_args`, (b) `get_target_id`/`parse_target_id`, (c) the
+//! sidecar attach, (d) `main_frame_fetch_params` and the spike functions.
 
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 use crate::browser::{check_tab_id, owner_cdp_of, tab_scope, Role};
 
@@ -43,6 +58,19 @@ const DAEMON_URL: &str = "http://127.0.0.1:8791";
 const BIND_ROUTE: &str = "/browser/embedded/tabs/{tab}/bind";
 /// How long to wait for the CDP reply and for the daemon.
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// `{tabId, conversationId, treeId}`: the daemon accepted the binding of that tab.
+const TAB_BOUND_EVENT: &str = "browser://tab-bound";
+/// `{tabId}`: the binding of that tab was removed.
+const TAB_UNBOUND_EVENT: &str = "browser://tab-unbound";
+
+/// Payload of [`TAB_BOUND_EVENT`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TabBound {
+    tab_id: String,
+    conversation_id: Option<String>,
+    tree_id: Option<String>,
+}
 
 /// The JSON body of `POST` bind. `None` fields are omitted, so exactly one of `conversation_id` and
 /// `tree_id` is sent.
@@ -103,10 +131,16 @@ fn parse_target_id(reply: &str) -> Result<String, String> {
         .ok_or_else(|| "target_info_invalid".to_string())
 }
 
-/// The CDP `Target.targetId` of the tab's page, from `CoreWebView2.CallDevToolsProtocolMethod`.
-/// Isolated on purpose (spec phase 0 b): the one function that changes if the spike fails.
+/// Sends one DevTools-protocol method to the tab's own page through
+/// `CoreWebView2.CallDevToolsProtocolMethod` and returns the reply JSON. The only place the COM
+/// call is made.
 #[cfg(windows)]
-async fn get_target_id(app: &AppHandle, tab_id: &str) -> Result<String, String> {
+async fn call_cdp(
+    app: &AppHandle,
+    tab_id: &str,
+    method_name: &'static str,
+    params_json: String,
+) -> Result<String, String> {
     use webview2_com::{CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR};
 
     let webview = crate::browser::webview_of(app, tab_id)?;
@@ -119,7 +153,7 @@ async fn get_target_id(app: &AppHandle, tab_id: &str) -> Result<String, String> 
                 let core = match platform.controller().CoreWebView2() {
                     Ok(core) => core,
                     Err(e) => {
-                        let _ = tx.send(Err(format!("target_info_failed: {e}")));
+                        let _ = tx.send(Err(format!("cdp_failed: {e}")));
                         return;
                     }
                 };
@@ -128,30 +162,71 @@ async fn get_target_id(app: &AppHandle, tab_id: &str) -> Result<String, String> 
                     move |status, json| {
                         let _ = tx_done.send(match status {
                             Ok(()) => Ok(json),
-                            Err(e) => Err(format!("target_info_failed: {e}")),
+                            Err(e) => Err(format!("cdp_failed: {e}")),
                         });
                         Ok(())
                     },
                 ));
-                let method = CoTaskMemPWSTR::from("Target.getTargetInfo");
-                let params = CoTaskMemPWSTR::from("{}");
+                let method = CoTaskMemPWSTR::from(method_name);
+                let params = CoTaskMemPWSTR::from(params_json.as_str());
                 if let Err(e) = core.CallDevToolsProtocolMethod(
                     *method.as_ref().as_pcwstr(),
                     *params.as_ref().as_pcwstr(),
                     &handler,
                 ) {
-                    let _ = tx.send(Err(format!("target_info_failed: {e}")));
+                    let _ = tx.send(Err(format!("cdp_failed: {e}")));
                 }
             }
         })
-        .map_err(|e| format!("target_info_failed: {e}"))?;
-    let reply = tauri::async_runtime::spawn_blocking(move || {
+        .map_err(|e| format!("cdp_failed: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
         rx.recv_timeout(TIMEOUT)
-            .map_err(|_| "target_info_timeout".to_string())?
+            .map_err(|_| "cdp_timeout".to_string())?
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?
+}
+
+/// The CDP `Target.targetId` of the tab's page, via `Target.getTargetInfo`.
+/// Isolated on purpose (spec phase 0 b): the one function that changes if the spike fails.
+#[cfg(windows)]
+async fn get_target_id(app: &AppHandle, tab_id: &str) -> Result<String, String> {
+    let reply = call_cdp(app, tab_id, "Target.getTargetInfo", "{}".to_string()).await?;
     parse_target_id(&reply)
+}
+
+/// `Fetch.enable` params that pause only `Document` requests at the request stage (spec phase 0 d,
+/// §4). CDP patterns cannot tell frames apart, so the receiver of `Fetch.requestPaused` must keep
+/// only main-frame events (`frameId` equal to the page's); sub-resources never match.
+pub(crate) fn main_frame_fetch_params() -> serde_json::Value {
+    serde_json::json!({
+        "patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]
+    })
+}
+
+/// Spike (phase 0 d): turns on the `Document` interception of the tab. Nothing consumes
+/// `Fetch.requestPaused` here, so it is for the manual check only; the real contention is the
+/// sidecar's job once the spike passes.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) async fn spike_fetch_enable(app: &AppHandle, tab_id: &str) -> Result<(), String> {
+    call_cdp(
+        app,
+        tab_id,
+        "Fetch.enable",
+        main_frame_fetch_params().to_string(),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Spike (phase 0 d): turns the interception of [`spike_fetch_enable`] off again.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) async fn spike_fetch_disable(app: &AppHandle, tab_id: &str) -> Result<(), String> {
+    call_cdp(app, tab_id, "Fetch.disable", "{}".to_string())
+        .await
+        .map(|_| ())
 }
 
 #[cfg(not(windows))]
@@ -213,19 +288,35 @@ pub async fn browser_tab_bind(
     check_bind_scope(tab_project.as_deref(), role, project.as_deref())?;
     let target_id = get_target_id(&app, &tab_id).await?;
     let body = BindBody {
-        conversation_id,
-        tree_id,
+        conversation_id: conversation_id.clone(),
+        tree_id: tree_id.clone(),
         target_id,
         url,
     };
-    call_daemon(reqwest::Method::POST, &tab_id, Some(&body)).await
+    call_daemon(reqwest::Method::POST, &tab_id, Some(&body)).await?;
+    let _ = app.emit_to(
+        crate::browser::MAIN_LABEL,
+        TAB_BOUND_EVENT,
+        TabBound {
+            tab_id,
+            conversation_id,
+            tree_id,
+        },
+    );
+    Ok(())
 }
 
 /// Removes the binding of the tab `tab_id`.
 #[tauri::command]
-pub async fn browser_tab_unbind(tab_id: String) -> Result<(), String> {
+pub async fn browser_tab_unbind(app: AppHandle, tab_id: String) -> Result<(), String> {
     check_tab_id(&tab_id)?;
-    call_daemon(reqwest::Method::DELETE, &tab_id, None).await
+    call_daemon(reqwest::Method::DELETE, &tab_id, None).await?;
+    let _ = app.emit_to(
+        crate::browser::MAIN_LABEL,
+        TAB_UNBOUND_EVENT,
+        serde_json::json!({ "tabId": tab_id }),
+    );
+    Ok(())
 }
 
 /// The owner CDP endpoint of a project (`null` = no project), or `null` if that environment is not
@@ -313,6 +404,28 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&body).unwrap(),
             serde_json::json!({"tree_id": "t1", "target_id": "T", "url": "u"})
+        );
+    }
+
+    #[test]
+    fn fetch_params_match_only_documents_at_request_stage() {
+        let p = main_frame_fetch_params();
+        let patterns = p["patterns"].as_array().unwrap();
+        assert_eq!(patterns.len(), 1);
+        assert_eq!(patterns[0]["resourceType"], "Document");
+        assert_eq!(patterns[0]["requestStage"], "Request");
+    }
+
+    #[test]
+    fn bound_event_payload_is_camel_case() {
+        let ev = TabBound {
+            tab_id: "t".into(),
+            conversation_id: None,
+            tree_id: Some("x".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&ev).unwrap(),
+            serde_json::json!({"tabId": "t", "conversationId": null, "treeId": "x"})
         );
     }
 
