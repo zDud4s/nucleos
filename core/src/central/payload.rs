@@ -84,35 +84,46 @@ async fn session(pool: &SqlitePool, session_id: &str) -> sqlx::Result<Option<Val
     Ok(Some(value))
 }
 
-/// The session's span, message, turn and finding rows grouped by day. A span counts on the day it
-/// starts (the per-window midnight split of `reads::span_day_rows` needs a window; here the whole
-/// session is sent).
+/// The session's span, message, turn and finding rows grouped by day. Spans come from the local
+/// read's own query over the whole session (`reads::session_span_day_rows`), so a span that crosses
+/// a UTC midnight splits as it does locally. Message rows carry `prompt` (one request's input +
+/// cache reads + cache writes) instead of the local read's `bucket`: the bucket depends on the price
+/// table's thresholds, which the node's outbox does not hold, so the central buckets by `prompt`.
 async fn day_rows(pool: &SqlitePool, session_id: &str) -> sqlx::Result<Value> {
-    let spans: String = sqlx::query_scalar(
-        "SELECT COALESCE(json_group_array(json_object(
-                    'day', day, 'kind', kind, 'waste', waste, 'rule_id', rule_id, 'lever', lever,
-                    'confidence', confidence, 'lane_class', lane_class, 'ms', ms)), '[]')
-         FROM (
-             SELECT substr(started_at, 1, 10) AS day, kind, waste, rule_id, lever, confidence,
-                    CASE WHEN lane = 'main' THEN 'main' ELSE 'other' END AS lane_class,
-                    CAST(round(SUM((julianday(ended_at) - julianday(started_at)) * 86400000.0))
-                         AS INTEGER) AS ms
-             FROM devtime_spans WHERE session_id = ?
-             GROUP BY 1, 2, 3, 4, 5, 6, 7
-         )",
+    let window: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT MIN(started_at), MAX(ended_at) FROM devtime_spans WHERE session_id = ?",
     )
     .bind(session_id)
     .fetch_one(pool)
     .await?;
+    let spans = match window {
+        (Some(since), Some(until)) => {
+            crate::devtime::store::session_span_day_rows(pool, session_id, &since, &until)
+                .await?
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "day": row.day, "kind": row.kind, "waste": row.waste,
+                        "rule_id": row.rule_id, "lever": row.lever,
+                        "confidence": row.confidence, "lane_class": row.lane_class,
+                        "ms": row.ms,
+                    })
+                })
+                .collect::<Vec<_>>()
+        }
+        _ => Vec::new(),
+    };
     let messages: String = sqlx::query_scalar(
         "SELECT COALESCE(json_group_array(json_object(
                     'day', day, 'model', model, 'effort', effort, 'speed', speed,
-                    'inference_geo', inference_geo, 'input', input, 'cache_read', cache_read,
+                    'inference_geo', inference_geo, 'prompt', prompt,
+                    'input', input, 'cache_read', cache_read,
                     'cache_creation', cache_creation, 'cache_creation_1h', cache_creation_1h,
                     'cache_creation_unknown', cache_creation_unknown, 'output', output,
                     'messages', messages)), '[]')
          FROM (
              SELECT substr(first_at, 1, 10) AS day, model, effort, speed, inference_geo,
+                    (input_tokens + cache_read_tokens + cache_creation_tokens) AS prompt,
                     COALESCE(SUM(input_tokens), 0) AS input,
                     COALESCE(SUM(cache_read_tokens), 0) AS cache_read,
                     COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation,
@@ -124,7 +135,7 @@ async fn day_rows(pool: &SqlitePool, session_id: &str) -> sqlx::Result<Value> {
                     COALESCE(SUM(output_tokens), 0) AS output,
                     COUNT(*) AS messages
              FROM devtime_messages WHERE session_id = ?
-             GROUP BY 1, 2, 3, 4, 5
+             GROUP BY 1, 2, 3, 4, 5, 6
          )",
     )
     .bind(session_id)
@@ -159,7 +170,7 @@ async fn day_rows(pool: &SqlitePool, session_id: &str) -> sqlx::Result<Value> {
     .fetch_one(pool)
     .await?;
     Ok(serde_json::json!({
-        "spans": decode(&spans)?,
+        "spans": spans,
         "messages": decode(&messages)?,
         "turns": decode(&turns)?,
         "findings": decode(&findings)?,

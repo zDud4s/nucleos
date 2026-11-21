@@ -42,6 +42,22 @@ macro_rules! global_and_project {
         pub(crate) const $global: &str = concat!($head, $tail);
         pub(crate) const $project: &str = concat!($head, $filter, $tail);
     };
+    // Also a one-session form (`$session_filter`), for the central outbox payload.
+    (
+        $global:ident,
+        $project:ident,
+        $session:ident,
+        $head:literal,
+        $filter:literal,
+        $session_filter:literal,
+        $mid:literal,
+        $tail:literal $(,)?
+    ) => {
+        pub(crate) const $global: &str = concat!($head, $mid, $tail);
+        pub(crate) const $project: &str = concat!($head, $filter, $mid, $filter, $tail);
+        pub(crate) const $session: &str =
+            concat!($head, $session_filter, $mid, $session_filter, $tail);
+    };
     (
         $global:ident,
         $project:ident,
@@ -69,6 +85,7 @@ macro_rules! global_and_project {
 global_and_project!(
     SPAN_DAY_SQL,
     SPAN_DAY_PROJECT_SQL,
+    SPAN_DAY_SESSION_SQL,
     "WITH RECURSIVE one_day AS (
          SELECT substr(sp.started_at, 1, 10) AS d, sp.kind, sp.waste, sp.rule_id, sp.lever,
                 sp.confidence,
@@ -82,6 +99,7 @@ global_and_project!(
            AND sp.started_at < ?2 AND sp.ended_at > ?1
            AND min(sp.ended_at, ?2) > substr(sp.started_at, 1, 10) || 'T00:00:00.000Z'",
     " AND ss.project_id = ?3",
+    " AND ss.session_id = ?3",
     "
          GROUP BY 1, 2, 3, 4, 5, 6, 7
      ),
@@ -138,6 +156,21 @@ pub async fn span_day_rows(
         Some(project) => query.bind(until).bind(project).fetch_all(pool).await,
         None => query.bind(until).fetch_all(pool).await,
     }
+}
+
+/// [`span_day_rows`] for one session instead of a project: what the node sends to the central.
+pub(crate) async fn session_span_day_rows(
+    pool: &SqlitePool,
+    session_id: &str,
+    since: &str,
+    until: &str,
+) -> sqlx::Result<Vec<SpanDayRow>> {
+    sqlx::query_as::<_, SpanDayRow>(SPAN_DAY_SESSION_SQL)
+        .bind(since)
+        .bind(until)
+        .bind(session_id)
+        .fetch_all(pool)
+        .await
 }
 
 /// Tokens on one UTC day (of `first_at`, no split: a message is an instant), per model, effort,
