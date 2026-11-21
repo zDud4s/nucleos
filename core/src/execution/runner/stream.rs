@@ -407,10 +407,7 @@ pub(crate) static KEPT_ALIVE: std::sync::LazyLock<crate::process_tree::Litter> =
 /// Codex and a kept process's `LiveChat::gather` — shares one reading of it.
 pub fn track_open_tools(line: &str, open: &mut std::collections::HashSet<String>) {
     // Cheap exit for the bulk of a stream: no engine opens or closes a call without one of these.
-    if !line.contains("tool_use")
-        && !line.contains("tool_result")
-        && !line.contains("item.")
-    {
+    if !line.contains("tool_use") && !line.contains("tool_result") && !line.contains("item.") {
         return;
     }
     super::fold::fold_open_tools(&super::fold::events_of(line).1, open);

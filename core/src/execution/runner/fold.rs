@@ -193,7 +193,8 @@ mod tests {
         assert!(signals.rate_limited.is_some(), "{signals:?}");
         assert!(!signals.turn_ok);
 
-        let codex_refused = r#"{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized"}}"#;
+        let codex_refused =
+            r#"{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized"}}"#;
         let signals = account_signals(&events_of(codex_refused).1);
         assert_eq!(signals.auth_problem.as_deref(), Some("unauthorized"));
         assert!(ends_the_turn(&events_of(codex_refused).1));

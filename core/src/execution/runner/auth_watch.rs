@@ -471,10 +471,7 @@ mod tests {
             engine: crate::engines::CODEX,
             kind: "unauthorized".into(),
         };
-        assert_eq!(
-            watch.on(&refused).map(|(kind, _)| kind),
-            Some(REFUSED_KIND)
-        );
+        assert_eq!(watch.on(&refused).map(|(kind, _)| kind), Some(REFUSED_KIND));
         assert_eq!(watch.on(&refused), None);
         watch.on(&AuthSignal::Recovered {
             engine: crate::engines::CODEX,
