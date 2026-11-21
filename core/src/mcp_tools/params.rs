@@ -296,14 +296,22 @@ pub(super) struct BrowserOpenParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct BrowserSessionParams {
-    /// The session id browser_open gave back.
-    pub(super) session_id: i64,
+    /// The session id browser_open gave back. Leave it out when you pass `tab`.
+    #[serde(default)]
+    pub(super) session_id: Option<i64>,
+    /// A tab id browser_tabs listed: works the person's own tab instead of a session of yours.
+    #[serde(default)]
+    pub(super) tab: Option<String>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct BrowserSnapshotParams {
-    /// The session id browser_open gave back.
-    pub(super) session_id: i64,
+    /// The session id browser_open gave back. Leave it out when you pass `tab`.
+    #[serde(default)]
+    pub(super) session_id: Option<i64>,
+    /// A tab id browser_tabs listed: reads the person's own tab instead of a session of yours.
+    #[serde(default)]
+    pub(super) tab: Option<String>,
     /// Ask for what changed since your last snapshot of this session instead of the whole page.
     /// Refs stay the same across snapshots, so what you already know stays true.
     #[serde(default)]
@@ -328,8 +336,13 @@ pub(super) struct BrowserSnapshotParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct BrowserActParams {
-    /// The session id browser_open gave back.
-    pub(super) session_id: i64,
+    /// The session id browser_open gave back. Leave it out when you pass `tab`.
+    #[serde(default)]
+    pub(super) session_id: Option<i64>,
+    /// A tab id browser_tabs listed: acts on the person's own tab instead of a session of yours.
+    /// Upload is not available there.
+    #[serde(default)]
+    pub(super) tab: Option<String>,
     /// One of: click, type, scroll, select, press, back, goto, upload.
     pub(super) kind: String,
     /// A ref from the most recent snapshot, such as "e5". Never a CSS selector, and never a ref
@@ -357,8 +370,12 @@ pub(super) struct BrowserActParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct BrowserHandoffParams {
-    /// The session id browser_open gave back.
-    pub(super) session_id: i64,
+    /// The session id browser_open gave back. Leave it out when you pass `tab`.
+    #[serde(default)]
+    pub(super) session_id: Option<i64>,
+    /// A tab id browser_tabs listed: asks a person about the person's own tab.
+    #[serde(default)]
+    pub(super) tab: Option<String>,
     /// Why a person is needed, in one sentence. They read this before deciding.
     pub(super) reason: String,
 }

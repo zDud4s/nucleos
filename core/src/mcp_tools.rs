@@ -1043,6 +1043,7 @@ mod tests {
                 "browser_look",
                 "browser_open",
                 "browser_snapshot",
+                "browser_tabs",
                 "cancel_job",
                 "cancel_run",
                 "create_job",
@@ -1230,9 +1231,11 @@ mod tests {
                 "browser_look",
                 "browser_open",
                 "browser_snapshot",
+                "browser_tabs",
             ],
-            "the browser surface changed; spec §6.1a classifies exactly these six verbs, and \
-             browser_agent opens a conversation, not a page"
+            "the browser surface changed; spec §6.1a classifies exactly these six verbs, \
+             browser_agent opens a conversation, not a page, and browser_tabs only lists the \
+             owner tabs lent to the caller (spec 2026-11-18)"
         );
     }
 

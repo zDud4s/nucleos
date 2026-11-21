@@ -5,6 +5,7 @@
 mod browser;
 /// Pure helpers for the agent browser environment.
 mod browser_agent;
+mod browser_bind;
 pub mod daemon;
 /// The OS calls that carry those decisions out, and nothing else. Holds no rules.
 pub mod dictation;
@@ -295,6 +296,9 @@ pub fn run() {
             browser::browser_tab_stop,
             browser::browser_tabs_show,
             browser::browser_tab_close,
+            browser_bind::browser_tab_bind,
+            browser_bind::browser_tab_unbind,
+            browser_bind::browser_owner_cdp,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
