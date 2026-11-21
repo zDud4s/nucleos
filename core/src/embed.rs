@@ -15,6 +15,11 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 /// The deadline a briefing gives an embedding: past it the briefing goes without similarity.
 pub const EMBED_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Texts per batched embed request in a backfill. Measured 2026-11 on qwen3-embedding:0.6b with
+/// ~350-char texts: 20 per request was the fastest (1.8x over singles, 0.28 s a request); 50 gave
+/// no further gain and a 0.7 MB response.
+pub const EMBED_BATCH: usize = 20;
+
 /// The client's own timeout, long enough for a cold model load on a write or a backfill.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -23,6 +28,17 @@ pub trait Embedder: Send + Sync {
     fn model(&self) -> &str;
     /// Embeds a document (a knowledge row, a note): the text goes to the model as it is.
     async fn embed(&self, text: &str) -> std::io::Result<Vec<f32>>;
+
+    /// Embeds several documents at once, one vector per text in the same order. The default asks
+    /// for each text in turn; a backend with a batch call overrides it. An error fails the whole
+    /// call: the caller falls back to [`Embedder::embed`] to find the bad text.
+    async fn embed_many(&self, texts: &[String]) -> std::io::Result<Vec<Vec<f32>>> {
+        let mut vectors = Vec::with_capacity(texts.len());
+        for text in texts {
+            vectors.push(self.embed(text).await?);
+        }
+        Ok(vectors)
+    }
 
     /// Embeds a free-text search query. Models trained with an instruction prefix get it here
     /// (see [`query_input`]); for every other model this is exactly [`Embedder::embed`].
@@ -122,10 +138,42 @@ impl Embedder for OllamaEmbedder {
     }
 
     async fn embed(&self, text: &str) -> std::io::Result<Vec<f32>> {
+        let body = self.request(serde_json::json!(text)).await?;
+        let first = body
+            .get("embeddings")
+            .and_then(|embeddings| embeddings.get(0))
+            .ok_or_else(|| std::io::Error::other("Ollama response did not contain an embedding"))?;
+        parse_vector(first)
+    }
+
+    async fn embed_many(&self, texts: &[String]) -> std::io::Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body = self.request(serde_json::json!(texts)).await?;
+        let embeddings = body
+            .get("embeddings")
+            .and_then(|embeddings| embeddings.as_array())
+            .ok_or_else(|| std::io::Error::other("Ollama response did not contain embeddings"))?;
+        if embeddings.len() != texts.len() {
+            return Err(std::io::Error::other(format!(
+                "Ollama returned {} embeddings for {} texts",
+                embeddings.len(),
+                texts.len()
+            )));
+        }
+        embeddings.iter().map(parse_vector).collect()
+    }
+}
+
+impl OllamaEmbedder {
+    /// The one HTTP call to `/api/embed`: `input` is a string or an array of strings. Returns the
+    /// parsed response body.
+    async fn request(&self, input: serde_json::Value) -> std::io::Result<serde_json::Value> {
         let response = self
             .client
             .post(format!("{}/api/embed", self.base_url))
-            .json(&serde_json::json!({"model": self.model, "input": text}))
+            .json(&serde_json::json!({"model": self.model, "input": input}))
             .send()
             .await
             .map_err(classify)?;
@@ -137,25 +185,26 @@ impl Embedder for OllamaEmbedder {
                 detail.trim()
             )));
         }
-        let body = response
+        response
             .json::<serde_json::Value>()
             .await
-            .map_err(classify)?;
-        let first = body
-            .get("embeddings")
-            .and_then(|embeddings| embeddings.get(0))
-            .and_then(|vector| vector.as_array())
-            .ok_or_else(|| std::io::Error::other("Ollama response did not contain an embedding"))?;
-        first
-            .iter()
-            .map(|number| {
-                number
-                    .as_f64()
-                    .map(|value| value as f32)
-                    .ok_or_else(|| std::io::Error::other("Ollama embedding held a non-number"))
-            })
-            .collect()
+            .map_err(classify)
     }
+}
+
+fn parse_vector(value: &serde_json::Value) -> std::io::Result<Vec<f32>> {
+    let numbers = value
+        .as_array()
+        .ok_or_else(|| std::io::Error::other("Ollama response did not contain an embedding"))?;
+    numbers
+        .iter()
+        .map(|number| {
+            number
+                .as_f64()
+                .map(|value| value as f32)
+                .ok_or_else(|| std::io::Error::other("Ollama embedding held a non-number"))
+        })
+        .collect()
 }
 
 /// The text a knowledge row is embedded from.
@@ -386,34 +435,50 @@ pub async fn backfill(
     .await?;
     let mut done = 0;
     let mut failing: Vec<i64> = Vec::new();
-    for row in rows {
-        let id: i64 = row.get("id");
-        let title: String = row.get("title");
-        let body: String = row.get("body");
-        let Ok(vector) = embedder.embed(&text_of(&title, &body)).await else {
-            failing.push(id);
-            if failing.len() >= DOWN_AFTER {
-                break;
+    let items: Vec<(i64, String)> = rows
+        .iter()
+        .map(|row| {
+            let title: String = row.get("title");
+            let body: String = row.get("body");
+            (row.get("id"), text_of(&title, &body))
+        })
+        .collect();
+    'pass: for chunk in items.chunks(EMBED_BATCH) {
+        // One batched request per chunk; if it fails, the rows go one by one so the bad one is
+        // found and the rest still embed.
+        let texts: Vec<String> = chunk.iter().map(|(_, text)| text.clone()).collect();
+        let mut batched = embedder.embed_many(&texts).await.ok().map(Vec::into_iter);
+        for (id, text) in chunk {
+            let id = *id;
+            let vector = match batched.as_mut().and_then(Iterator::next) {
+                Some(vector) => Ok(vector),
+                None => embedder.embed(text).await,
+            };
+            let Ok(vector) = vector else {
+                failing.push(id);
+                if failing.len() >= DOWN_AFTER {
+                    break 'pass;
+                }
+                continue;
+            };
+            let mut conn = pool.acquire().await?;
+            for failed in failing.drain(..) {
+                sqlx::query(
+                    "INSERT INTO knowledge_embed_failures (knowledge_id, model, failed_at)
+                     VALUES (?, ?, ?)
+                     ON CONFLICT(knowledge_id) DO UPDATE SET
+                       model = excluded.model,
+                       failed_at = excluded.failed_at",
+                )
+                .bind(failed)
+                .bind(embedder.model())
+                .bind(chrono::Utc::now().to_rfc3339())
+                .execute(&mut *conn)
+                .await?;
             }
-            continue;
-        };
-        let mut conn = pool.acquire().await?;
-        for failed in failing.drain(..) {
-            sqlx::query(
-                "INSERT INTO knowledge_embed_failures (knowledge_id, model, failed_at)
-                 VALUES (?, ?, ?)
-                 ON CONFLICT(knowledge_id) DO UPDATE SET
-                   model = excluded.model,
-                   failed_at = excluded.failed_at",
-            )
-            .bind(failed)
-            .bind(embedder.model())
-            .bind(chrono::Utc::now().to_rfc3339())
-            .execute(&mut *conn)
-            .await?;
+            store_in(&mut conn, id, embedder.model(), &vector).await?;
+            done += 1;
         }
-        store_in(&mut conn, id, embedder.model(), &vector).await?;
-        done += 1;
     }
     Ok(done)
 }
@@ -518,6 +583,25 @@ pub mod fake {
                 .map(|(_, vector)| vector.clone())
                 .or_else(|| self.default.clone())
                 .ok_or_else(|| std::io::Error::other("fake embedder has no vector"))
+        }
+
+        /// Like a real batch call: one text it cannot answer fails the whole batch, and a failed
+        /// batch is a single request, so it records no per-text call.
+        async fn embed_many(&self, texts: &[String]) -> std::io::Result<Vec<Vec<f32>>> {
+            let answers = |text: &str| {
+                self.vectors
+                    .iter()
+                    .any(|(key, _)| text.starts_with(key.as_str()))
+                    || self.default.is_some()
+            };
+            if self.fail || !texts.iter().all(|text| answers(text)) {
+                return Err(std::io::Error::other("fake embedder batch failure"));
+            }
+            let mut vectors = Vec::with_capacity(texts.len());
+            for text in texts {
+                vectors.push(self.embed(text).await?);
+            }
+            Ok(vectors)
         }
     }
 }
@@ -768,6 +852,79 @@ mod tests {
         );
     }
 
+    /// A server that records every body and answers `answer(input)` embeddings.
+    async fn recording_server(
+        answer: fn(&serde_json::Value) -> serde_json::Value,
+    ) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+        let recorder = seen.clone();
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let recorder = recorder.clone();
+                async move {
+                    let reply = answer(&body["input"]);
+                    recorder.lock().unwrap().push(body);
+                    axum::Json(reply)
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}"), seen)
+    }
+
+    #[tokio::test]
+    async fn a_batch_posts_the_inputs_as_an_array_in_order() {
+        // Answers one vector per input, [index, 0], so the order of the reply is checkable.
+        let (url, seen) = recording_server(|input| {
+            let count = input.as_array().map_or(1, Vec::len);
+            serde_json::json!({"embeddings": (0..count).map(|i| vec![i as f64, 0.0]).collect::<Vec<_>>()})
+        })
+        .await;
+        let embedder = OllamaEmbedder::new(url, "tiny-embed".to_string());
+        let texts = vec!["one".to_string(), "two".to_string(), "three".to_string()];
+
+        let vectors = embedder.embed_many(&texts).await.unwrap();
+
+        assert_eq!(
+            vectors,
+            vec![vec![0.0, 0.0], vec![1.0, 0.0], vec![2.0, 0.0]]
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0],
+            serde_json::json!({"model": "tiny-embed", "input": ["one", "two", "three"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_answer_with_the_wrong_count_is_an_error() {
+        let (url, _seen) =
+            recording_server(|_| serde_json::json!({"embeddings": [[0.1, 0.2]]})).await;
+        let embedder = OllamaEmbedder::new(url, "tiny-embed".to_string());
+        let texts = vec!["one".to_string(), "two".to_string()];
+
+        assert!(embedder.embed_many(&texts).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_default_embed_many_embeds_each_text_in_order() {
+        let embedder = Constant {
+            model: "m".to_string(),
+            calls: Mutex::default(),
+        };
+        let texts = vec!["a".to_string(), "b".to_string()];
+
+        let vectors = embedder.embed_many(&texts).await.unwrap();
+
+        assert_eq!(vectors, vec![vec![1.0, 0.0], vec![1.0, 0.0]]);
+        assert_eq!(*embedder.calls.lock().unwrap(), vec!["a", "b"]);
+    }
+
     /// What `embed_query` and `embed` send to `/api/embed` for `model`, as the `input` strings.
     async fn posted_inputs(model: &str) -> (String, String) {
         let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
@@ -929,6 +1086,81 @@ mod tests {
             .unwrap();
         assert_eq!(backfill(&pool, &embedder, 5).await.unwrap(), 1);
         assert_eq!(stored_model(&pool, poison).await.as_deref(), Some("m"));
+    }
+
+    /// Fails a batch holding "poison" and a single "poison" text; records the batches it saw.
+    struct Batchy {
+        batches: Mutex<Vec<Vec<String>>>,
+        singles: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for Batchy {
+        fn model(&self) -> &str {
+            "m"
+        }
+
+        async fn embed(&self, text: &str) -> std::io::Result<Vec<f32>> {
+            self.singles.lock().unwrap().push(text.to_string());
+            if text.contains("poison") {
+                return Err(std::io::Error::other("no"));
+            }
+            Ok(vec![1.0, 0.0])
+        }
+
+        async fn embed_many(&self, texts: &[String]) -> std::io::Result<Vec<Vec<f32>>> {
+            self.batches.lock().unwrap().push(texts.to_vec());
+            if texts.iter().any(|text| text.contains("poison")) {
+                return Err(std::io::Error::other("no"));
+            }
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_good_batch_is_one_request_and_a_bad_one_falls_back_to_singles() {
+        let pool = test_pool().await;
+        let first = seed(&pool, "alpha", "active", "fine one").await;
+        let poison = seed(&pool, "alpha", "active", "poison").await;
+        let last = seed(&pool, "alpha", "active", "fine two").await;
+        let embedder = Batchy {
+            batches: Mutex::default(),
+            singles: Mutex::default(),
+        };
+
+        assert_eq!(backfill(&pool, &embedder, 10).await.unwrap(), 2);
+
+        // One batch request with all three rows in id order, then one single per row.
+        let batches = embedder.batches.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 3);
+        assert_eq!(embedder.singles.lock().unwrap().len(), 3);
+        assert_eq!(stored_model(&pool, first).await.as_deref(), Some("m"));
+        assert_eq!(stored_model(&pool, last).await.as_deref(), Some("m"));
+        assert_eq!(stored_model(&pool, poison).await, None);
+        let marked: Vec<i64> =
+            sqlx::query_scalar("SELECT knowledge_id FROM knowledge_embed_failures")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(marked, vec![poison]);
+    }
+
+    #[tokio::test]
+    async fn a_clean_batch_makes_no_single_requests() {
+        let pool = test_pool().await;
+        for title in ["a", "b", "c"] {
+            seed(&pool, "alpha", "active", title).await;
+        }
+        let embedder = Batchy {
+            batches: Mutex::default(),
+            singles: Mutex::default(),
+        };
+
+        assert_eq!(backfill(&pool, &embedder, 10).await.unwrap(), 3);
+
+        assert_eq!(embedder.batches.lock().unwrap().len(), 1);
+        assert!(embedder.singles.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
