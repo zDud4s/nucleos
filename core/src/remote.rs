@@ -252,14 +252,15 @@ pub async fn exchange(
     let owner = owner_flag != 0 && level == ApiTokenLevel::Admin;
     let session = crate::auth::mint_secret("device");
     let (device_id,): (i64,) = sqlx::query_as(
-        "INSERT INTO remote_devices (name, access_level, session_hash, created_at, owner) \
-         VALUES (?, ?, ?, ?, ?) RETURNING id",
+        "INSERT INTO remote_devices (name, access_level, session_hash, created_at, owner, kind) \
+         VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(&name)
     .bind(level.as_str())
     .bind(hash_secret(&session))
     .bind(&now_text)
     .bind(i64::from(owner))
+    .bind(&kind)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -338,8 +339,8 @@ pub async fn authenticate(
     now: DateTime<Utc>,
 ) -> Result<Device, SessionError> {
     let row: Option<DeviceRow> = sqlx::query_as(
-        "SELECT id, name, access_level, created_at, last_seen_at, revoked_at, owner, stepup_until \
-         FROM remote_devices WHERE session_hash = ?",
+        "SELECT id, name, access_level, created_at, last_seen_at, revoked_at, owner, stepup_until, \
+         kind, machine_id FROM remote_devices WHERE session_hash = ?",
     )
     .bind(hash_secret(session_secret))
     .fetch_optional(pool)
