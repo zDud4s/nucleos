@@ -95,12 +95,32 @@ impl NucleosTools {
         &self,
         Parameters(BrowserSnapshotParams {
             session_id,
+            tab,
             changes_only,
             text_from,
             controls_from,
             find,
         }): Parameters<BrowserSnapshotParams>,
     ) -> String {
+        if let Some(tab) = tab {
+            return json_result(
+                self.client
+                    .browser_tab_verb(
+                        &tab,
+                        "snapshot",
+                        serde_json::json!({
+                            "changes_only": changes_only.unwrap_or(false),
+                            "text_from": text_from.unwrap_or(0),
+                            "controls_from": controls_from.unwrap_or(0),
+                            "find": find.as_deref().unwrap_or(""),
+                        }),
+                    )
+                    .await,
+            );
+        }
+        let Some(session_id) = session_id else {
+            return error_json("pass `session_id` or `tab`".to_owned());
+        };
         json_result(
             self.client
                 .browser_snapshot(
@@ -158,12 +178,32 @@ impl NucleosTools {
         &self,
         Parameters(BrowserActParams {
             session_id,
+            tab,
             kind,
             element_ref,
             text,
             filename,
         }): Parameters<BrowserActParams>,
     ) -> String {
+        if let Some(tab) = tab {
+            return json_result(
+                self.client
+                    .browser_tab_verb(
+                        &tab,
+                        "act",
+                        serde_json::json!({
+                            "kind": kind,
+                            "ref": element_ref,
+                            "text": text.unwrap_or_default(),
+                            "filename": filename.unwrap_or_default(),
+                        }),
+                    )
+                    .await,
+            );
+        }
+        let Some(session_id) = session_id else {
+            return error_json("pass `session_id` or `tab`".to_owned());
+        };
         json_result(
             self.client
                 .browser_act(session_id, &kind, &element_ref, text, filename)
@@ -193,9 +233,18 @@ impl NucleosTools {
     )]
     pub(super) async fn browser_look(
         &self,
-        Parameters(BrowserSessionParams { session_id }): Parameters<BrowserSessionParams>,
+        Parameters(BrowserSessionParams { session_id, tab }): Parameters<BrowserSessionParams>,
     ) -> rmcp::model::CallToolResult {
-        let answer = match self.client.browser_look(session_id).await {
+        let looked = match (tab, session_id) {
+            (Some(tab), _) => {
+                self.client
+                    .browser_tab_verb(&tab, "look", serde_json::json!({}))
+                    .await
+            }
+            (None, Some(session_id)) => self.client.browser_look(session_id).await,
+            (None, None) => Err("pass `session_id` or `tab`".to_owned()),
+        };
+        let answer = match looked {
             Ok(answer) => answer,
             Err(message) => {
                 return rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(
@@ -247,9 +296,37 @@ impl NucleosTools {
     )]
     pub(super) async fn browser_handoff(
         &self,
-        Parameters(BrowserHandoffParams { session_id, reason }): Parameters<BrowserHandoffParams>,
+        Parameters(BrowserHandoffParams {
+            session_id,
+            tab,
+            reason,
+        }): Parameters<BrowserHandoffParams>,
     ) -> String {
+        if let Some(tab) = tab {
+            return json_result(
+                self.client
+                    .browser_tab_verb(&tab, "handoff", serde_json::json!({ "reason": reason }))
+                    .await,
+            );
+        }
+        let Some(session_id) = session_id else {
+            return error_json("pass `session_id` or `tab`".to_owned());
+        };
         json_result(self.client.browser_handoff(session_id, &reason).await)
+    }
+
+    #[tool(
+        description = "List the tabs of the person's own browser window that they have lent to \
+                       you: each is {tab, title, url, site, state}. `state` says whether you can \
+                       work it now (`idle`, `leased`) or a person has the wheel (`human`). Work a \
+                       tab by passing its `tab` id to browser_snapshot, browser_act, browser_look, \
+                       browser_handoff or browser_close instead of a session_id. It is the \
+                       person's real tab with their real logins: it is attached when you use it \
+                       and let go after a short idle, and while they have taken it back your \
+                       commands answer `owner_has_control`. An empty list means nothing is lent."
+    )]
+    pub(super) async fn browser_tabs(&self) -> String {
+        json_result(self.client.browser_tabs().await)
     }
 
     #[tool(
@@ -259,8 +336,18 @@ impl NucleosTools {
     )]
     pub(super) async fn browser_close(
         &self,
-        Parameters(BrowserSessionParams { session_id }): Parameters<BrowserSessionParams>,
+        Parameters(BrowserSessionParams { session_id, tab }): Parameters<BrowserSessionParams>,
     ) -> String {
+        if let Some(tab) = tab {
+            return json_result(
+                self.client
+                    .browser_tab_verb(&tab, "close", serde_json::json!({}))
+                    .await,
+            );
+        }
+        let Some(session_id) = session_id else {
+            return error_json("pass `session_id` or `tab`".to_owned());
+        };
         json_result(self.client.browser_close(session_id).await)
     }
 
