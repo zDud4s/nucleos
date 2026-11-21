@@ -231,6 +231,21 @@ async fn a_review_that_hit_the_limit_on_the_only_account_parks_with_the_resume_t
     assert!(detail.contains("every account is out"), "{detail}");
 }
 
+/// The limit is read through the engine's normalised events as well as its provider wording: Claude
+/// keeps its classification, a retried 429 is no limit, and Codex's usage limit names its reset.
+#[test]
+fn claude_and_codex_limits_are_read_off_their_streams() {
+    let retry = r#"{"type":"system","subtype":"api_retry","error_status":429}"#;
+    let limit = r#"{"type":"result","is_error":true,"api_error_status":429,"result":"rate limited"}"#;
+    let ok = r#"{"type":"result","is_error":false,"result":"done"}"#;
+    assert!(limit_hit("claude", &format!("{retry}\n{limit}\n")).is_some());
+    assert!(limit_hit("claude", &format!("{retry}\n{ok}\n")).is_none());
+    let codex = r#"{"type":"error","message":"You've hit your usage limit. Try again in 2 hours."}"#;
+    let hit = limit_hit("codex", codex).expect("a Codex usage limit");
+    assert!(hit.resets_at.is_some(), "the reset is read from the message");
+    assert!(limit_hit("codex", "plain output").is_none());
+}
+
 /// An empty pool (no accounts set up) is today's launch: nothing to park on.
 #[tokio::test]
 async fn an_empty_pool_never_parks_a_job() {

@@ -1172,26 +1172,32 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
                     // Cache-read tokens count as context because they occupy the window exactly as
                     // fresh input does. A resumed conversation is nearly all cache: reading only
                     // `input_tokens` would report a session at 96k as sitting at 9k.
-                    let claude_fill = o.stdout.lines().fold(None, |fill, line| {
-                        crate::execution::runner::context_fill_from_line(line, fill)
-                    });
-                    // Codex's `turn.completed` carries the session's running total, not the window, so
-                    // its figure is read from the thread's rollout file. That is synchronous fs work,
-                    // hence `spawn_blocking`; it is skipped for any other engine and whenever the
-                    // Claude stream already gave a figure.
-                    let context_fill = match (claude_fill, o.session_id.clone()) {
-                        (None, Some(thread_id)) if cli == "codex" => {
-                            tokio::task::spawn_blocking(move || {
-                                // Without a resolvable home there is nothing to read: an empty path
-                                // would scan the working directory.
-                                let home = codex_home_now()?;
-                                rotation_fill(None, "", Some(&thread_id), &home)
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                        }
-                        (claude_fill, _) => claude_fill,
+                    //
+                    // Read through the engine's normalised events: the stream's figure (Claude)
+                    // wins and never touches the disk. Codex's `turn.completed` carries the
+                    // session's running total, not the window, so its figure is read from the
+                    // thread's rollout file. That is synchronous fs work, hence `spawn_blocking`.
+                    let context_fill = {
+                        let (engine, stdout, thread_id) =
+                            (cli.to_owned(), o.stdout.clone(), o.session_id.clone());
+                        tokio::task::spawn_blocking(move || {
+                            // Without a resolvable home there is nothing to read: an empty path
+                            // would scan the working directory.
+                            let streamed = crate::engines::fold::context_fill(&engine, &stdout);
+                            if streamed.is_some() {
+                                return streamed;
+                            }
+                            let home = codex_home_now()?;
+                            crate::engines::fold::context_fill_or_session(
+                                &engine,
+                                &stdout,
+                                thread_id.as_deref(),
+                                &home,
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten()
                     };
                     // Taken off the outcome and not re-derived from the transcript beside it: on the
                     // multi-turn path the transcript belongs to a PROCESS that may have served several
@@ -1409,24 +1415,6 @@ fn codex_home_now() -> Option<std::path::PathBuf> {
     )
 }
 
-/// The context fill of a CLI turn: the Claude figure when there is one, else Codex's. Codex has no
-/// `assistant` usage events, and its `turn.completed` `usage.input_tokens` is the session's running
-/// total rather than the window, so the figure is the thread's last `token_count` in its rollout
-/// under `codex_home`. `_stdout` is not read: the tests pin the four-argument shape, and their
-/// point is exactly that the stream's cumulative figure must not stand in.
-fn rotation_fill(
-    claude: Option<i64>,
-    _stdout: &str,
-    thread_id: Option<&str>,
-    codex_home: &std::path::Path,
-) -> Option<i64> {
-    claude.or_else(|| {
-        thread_id.and_then(|thread_id| {
-            crate::execution::runner::codex_rollout_fill(codex_home, thread_id)
-        })
-    })
-}
-
 /// Rotates the chat after a completed turn when `rotation::rotate` says so. Never fails, and never
 /// rotates on a compaction turn, whose settle consumes the rotation (`consume_older`).
 async fn rotate_after_turn(
@@ -1600,8 +1588,8 @@ mod tests {
     {
         let home = tempfile::tempdir().unwrap();
         write_codex_rollout(home.path(), "thread-aaa", 16_000);
-        let fill = rotation_fill(
-            None,
+        let fill = crate::engines::fold::context_fill_or_session(
+            "codex",
             CODEX_STREAM_CUMULATIVE_130K,
             Some("thread-aaa"),
             home.path(),
@@ -1614,8 +1602,8 @@ mod tests {
     async fn a_codex_turn_whose_rollout_says_130k_rotates_and_compacts() {
         let home = tempfile::tempdir().unwrap();
         write_codex_rollout(home.path(), "thread-aaa", 130_000);
-        let fill = rotation_fill(
-            None,
+        let fill = crate::engines::fold::context_fill_or_session(
+            "codex",
             CODEX_STREAM_CUMULATIVE_130K,
             Some("thread-aaa"),
             home.path(),
@@ -1628,8 +1616,8 @@ mod tests {
     async fn a_codex_turn_without_a_rollout_has_no_figure_and_neither_rotates_nor_compacts() {
         // An empty home: no rollout for the thread. The 130k in `turn.completed` must not stand in.
         let home = tempfile::tempdir().unwrap();
-        let fill = rotation_fill(
-            None,
+        let fill = crate::engines::fold::context_fill_or_session(
+            "codex",
             CODEX_STREAM_CUMULATIVE_130K,
             Some("thread-aaa"),
             home.path(),
@@ -1638,19 +1626,25 @@ mod tests {
         assert_eq!(fires(fill).await, (false, false));
         // No thread id at all behaves the same.
         assert_eq!(
-            rotation_fill(None, CODEX_STREAM_CUMULATIVE_130K, None, home.path()),
+            crate::engines::fold::context_fill_or_session(
+                "codex",
+                CODEX_STREAM_CUMULATIVE_130K,
+                None,
+                home.path()
+            ),
             None
         );
     }
 
     #[test]
-    fn rotation_fill_prefers_claude_over_codex() {
+    fn the_claude_stream_figure_beats_a_codex_rollout() {
         let home = tempfile::tempdir().unwrap();
         write_codex_rollout(home.path(), "thread-aaa", 16_000);
+        let claude = r#"{"type":"assistant","message":{"content":[],"usage":{"input_tokens":500,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}"#;
         assert_eq!(
-            rotation_fill(
-                Some(500),
-                CODEX_STREAM_CUMULATIVE_130K,
+            crate::engines::fold::context_fill_or_session(
+                "claude",
+                claude,
                 Some("thread-aaa"),
                 home.path()
             ),
@@ -1659,9 +1653,12 @@ mod tests {
     }
 
     #[test]
-    fn rotation_fill_is_none_when_no_engine_measured_one() {
+    fn no_fill_when_no_engine_measured_one() {
         let home = tempfile::tempdir().unwrap();
-        assert_eq!(rotation_fill(None, "plain text", None, home.path()), None);
+        assert_eq!(
+            crate::engines::fold::context_fill_or_session("claude", "plain text", None, home.path()),
+            None
+        );
     }
 
     pub(super) async fn test_state(runner: Arc<FakeCommandRunner>) -> AppState {
