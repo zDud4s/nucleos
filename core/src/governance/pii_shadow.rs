@@ -104,6 +104,29 @@ Field: {field}\nText:\n{capped}"
     )
 }
 
+/// PURE: whether a `financial` excerpt could be an IBAN, a card number, a tax id or an account
+/// number, judged by shape alone.
+///
+/// The local model reports invoice numbers ("2026-0034"), six-digit codes, hex error codes
+/// ("0x80070005"), percentages and amounts as financial. Every real financial identifier in the
+/// bench set carries at least nine digits (a NIF has nine; IBANs and cards have far more), and none
+/// of those false positives is both that long and free of the shapes rejected here. Checksums
+/// (mod-97, Luhn) are deliberately not required: the bench's own sample IBANs and card-like numbers
+/// do not all validate, and a failed checksum would cost recall on real, mistyped data.
+fn plausible_financial(excerpt: &str) -> bool {
+    let text = excerpt.trim();
+    let lower = text.to_lowercase();
+    let is_hex = lower
+        .strip_prefix("0x")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()));
+    let is_amount = ["%", "eur", "€", "usd", "$"].iter().any(|unit| lower.ends_with(unit))
+        || ["eur", "€", "$"].iter().any(|unit| lower.starts_with(unit));
+    let b = text.as_bytes();
+    let is_date = b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
+    !is_hex && !is_amount && !is_date && text.chars().filter(char::is_ascii_digit).count() >= 9
+}
+
 /// PURE: the observations in a model's answer that are actually supported by the text.
 ///
 /// Three filters, and each drops a specific failure seen from small models rather than a
@@ -130,6 +153,7 @@ pub fn parse_observations(answer: &str, source: &str) -> Option<Vec<Observation>
         .into_iter()
         .filter(|entry| !entry.excerpt.trim().is_empty())
         .filter(|entry| source.contains(entry.excerpt.trim()))
+        .filter(|entry| entry.class != "financial" || plausible_financial(&entry.excerpt))
         .filter(|entry| seen.insert((entry.class.clone(), entry.excerpt.trim().to_string())))
         .map(|entry| Observation {
             class: if KNOWN_CLASSES.contains(&entry.class.as_str()) {
@@ -696,6 +720,37 @@ mod tests {
         let found = parse_observations(answer, source).expect("a JSON array parses");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].excerpt, "Rita");
+    }
+
+    #[test]
+    fn financial_findings_without_a_financial_shape_are_dropped() {
+        let source = "Fatura 2026-0034, code 482913, erro 0x80070005, ref 774201, desconto 30%,                       conta PT50 0018 0003 1234 5678 9015 8, NIF 123 456 789, cartao 4111 1111 1111 1111,                       ligar 912 345 678, 12345678 9 ZZ1, 4411-9087-2233, IBAN: DE89370400440532013000";
+        let fake = ["2026-0034", "482913", "0x80070005", "774201", "30%"];
+        let real = [
+            "PT50 0018 0003 1234 5678 9015 8",
+            "NIF 123 456 789",
+            "4111 1111 1111 1111",
+            "912 345 678",
+            "12345678 9 ZZ1",
+            "4411-9087-2233",
+            "IBAN: DE89370400440532013000",
+        ];
+        let entries: Vec<String> = fake
+            .iter()
+            .chain(real.iter())
+            .map(|e| format!(r#"{{"class":"financial","excerpt":"{e}"}}"#))
+            .collect();
+        let answer = format!("[{}]", entries.join(","));
+        let found = parse_observations(&answer, source).expect("readable");
+        let kept: Vec<&str> = found.iter().map(|o| o.excerpt.as_str()).collect();
+        assert_eq!(kept, real);
+    }
+
+    #[test]
+    fn the_financial_filter_leaves_other_classes_alone() {
+        let source = "Rita 30%";
+        let answer = r#"[{"class":"name","excerpt":"Rita"},{"class":"health","excerpt":"30%"}]"#;
+        assert_eq!(parse_observations(answer, source).expect("readable").len(), 2);
     }
 
     #[test]
