@@ -150,18 +150,28 @@ func StrictlyAbove(uids []imapv2.UID, lastUID uint32) []imapv2.UID {
 	return kept
 }
 
-// Once performs a single poll: connect, read what is new, deliver it.
-func Once(cfg config.Config, client *daemon.Client, target Target) error {
+// Session is the IMAP connection as the poll loop uses it: one login, many mailboxes selected in
+// turn. It is an interface so the one-connection rule and the per-mailbox isolation can be tested
+// without a server.
+type Session interface {
+	Fetcher
+	Select(mailbox string) (uint32, error)
+	SearchAbove(lastUID uint32) ([]imapv2.UID, error)
+	SearchSince(since time.Time) ([]imapv2.UID, error)
+}
+
+// Deliverer is the slice of the núcleo's client that Once needs.
+type Deliverer interface {
+	GetCursor(mailbox string) (*daemon.Cursor, error)
+	Deliver(batch daemon.Batch) (daemon.IngestResult, error)
+}
+
+// Once performs a single poll of one target over an already-open session.
+func Once(conn Session, client Deliverer, target Target) error {
 	cursor, err := client.GetCursor(target.Mailbox)
 	if err != nil {
 		return err
 	}
-
-	conn, err := imap.Dial(cfg.Addr(), cfg.Username, cfg.Password)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
 
 	uidValidity, err := conn.Select(target.Mailbox)
 	if err != nil {
@@ -223,24 +233,32 @@ func Once(cfg config.Config, client *daemon.Client, target Target) error {
 	return nil
 }
 
+// Pass polls every target over ONE connection and isolates failures per target: a sent folder that
+// does not exist is reported and the inbox is unaffected, in either order. Cursors live per mailbox
+// in the núcleo, so a failure leaves no state that could contaminate the other target.
+func Pass(conn Session, client Deliverer, targets []Target) []error {
+	return Cycle(targets, func(target Target) error {
+		if err := Once(conn, client, target); err != nil {
+			return fmt.Errorf("%s mailbox %q: %w", target.Direction, target.Mailbox, err)
+		}
+		return nil
+	})
+}
+
 // Run polls until the process is stopped. Errors are logged and retried on the next tick: the
 // daemon supervises this process, and a mailbox that is briefly unreachable is not an emergency.
+// One IMAP connection per cycle serves every mailbox.
 func Run(cfg config.Config, client *daemon.Client) {
 	targets := Targets(cfg)
 	for {
-		failures := Cycle(targets, func(target Target) error {
-			if err := Once(cfg, client, target); err != nil {
-				return fmt.Errorf(
-					"%s mailbox %q: %w",
-					target.Direction,
-					target.Mailbox,
-					err,
-				)
-			}
-			return nil
-		})
-		for _, err := range failures {
+		conn, err := imap.Dial(cfg.Addr(), cfg.Username, cfg.Password)
+		if err != nil {
 			log.Printf("email: poll failed: %v", err)
+		} else {
+			for _, err := range Pass(conn, client, targets) {
+				log.Printf("email: poll failed: %v", err)
+			}
+			conn.Close()
 		}
 		time.Sleep(cfg.PollInterval)
 	}
