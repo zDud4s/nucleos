@@ -733,7 +733,13 @@ fn moved(stamped: &str, current: &str) -> Option<Lapse> {
 /// is still 65× the measured figure — so it cannot fire because a cold cache or a busy disk made one
 /// call slow — and it is short enough that the failure arrives as `Lapse::Unreadable`, which is a
 /// sentence the owner can read, rather than as a window that never finishes loading.
+#[cfg(not(any(test, feature = "testkit")))]
 const LS_FILES_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tests only bound a hang; `testkit` as well as `cfg(test)` because the binary crate's `http.rs`
+/// tests compile this library without `cfg(test)` (ticket #176).
+#[cfg(any(test, feature = "testkit"))]
+const LS_FILES_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The fixed argv every call carries, before the anchor paths.
 ///
