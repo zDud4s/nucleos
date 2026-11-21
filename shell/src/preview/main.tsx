@@ -150,6 +150,8 @@ const hover = params.get("hover");
 interface PreviewWindow {
   /** Set once the page has settled, so the driver shoots a finished frame and not a spinner. */
   ready: boolean;
+  /** Every path the router registers, as TanStack spells it (`/runs/$runId`); read by `scripts/screens.mjs`. */
+  routes?: string[];
 }
 
 declare global {
@@ -193,6 +195,8 @@ if (windowKind(window.location.search) === "notch") {
   );
 } else {
   const router = createAppRouter(path);
+  // The screens script takes its route list from here, so a new route is picked up without an edit.
+  window.__preview.routes = Object.keys(router.routesByPath);
   root.render(
     <QueryClientProvider client={queryClient}>
       <RouterProvider router={router} />
