@@ -1,4 +1,4 @@
-import { GAP_X, MIN_W, wrap } from "../canvas/layered";
+import { CHAR_W, GAP_X, MIN_W, PAD_X, widthOf, wrap } from "../canvas/layered";
 import type { Agent } from "../data/agents";
 import type { TeamRunView, TeamView } from "../data/teams";
 
@@ -58,15 +58,6 @@ export interface RosterNode {
   crosses: boolean;
 }
 
-export interface RosterInput {
-  team: TeamView;
-  agents: Agent[];
-  /** Every department, so a specialist can be told which others it serves. */
-  teams: TeamView[];
-  /** Only the LIVE runs of this department. A finished run is history, not work in flight. */
-  runs: TeamRunView[];
-}
-
 export interface RosterModel {
   nodes: RosterNode[];
 }
@@ -121,8 +112,16 @@ function memberSaid(id: string, who: Agent | undefined, team: TeamView, teams: T
  * the picture under whoever is reading it, so members sort by label and work sorts by (run,
  * ordinal) — both total, both stable.
  */
-export function buildRoster(input: RosterInput): RosterModel {
-  const { team, agents, teams, runs } = input;
+export function buildRoster(
+  team: TeamView,
+  agents: Agent[],
+  /** Every department, so a specialist can be told which others it serves. */
+  teams: TeamView[],
+  /** Only the LIVE runs of this department. A finished run is history, not work in flight. */
+  runs: TeamRunView[],
+  /** Live runs whose `GET` has not come back: the work rank says so instead of jumping in later. */
+  pending: string[] = [],
+): RosterModel {
 
   const catalogue = new Map(agents.map((who) => [who.id, who]));
   const teamNode = `team:${team.id}`;
@@ -216,6 +215,25 @@ export function buildRoster(input: RosterInput): RosterModel {
     });
   }
 
+  /*
+    A live run whose items have not arrived. This stands in for the work rank so it does not
+    appear from nowhere when the answer lands, while the ranks above draw at once.
+  */
+  for (const id of [...pending].sort()) {
+    nodes.push({
+      id: `pending:${id}`,
+      layer: 3,
+      label: "reading the work…",
+      said: "",
+      facts: [],
+      state: "reading",
+      parent: directorNode ?? teamNode,
+      href: null,
+      missing: false,
+      crosses: true,
+    });
+  }
+
   return { nodes };
 }
 
@@ -304,11 +322,10 @@ const rowY = (layer: RosterLayer): number =>
  * as `no ceiling of its own · 5 ope…` in a box that had refused to grow to hold them.
  */
 /**
- * The chart's own measure. `layered.ts`' CHAR_W is tuned to its 12px job graph; this chart is drawn
- * at 13px (`.teams-org-svg`), and at the old measure the department's limits ran to its border.
+ * `layered.ts`' CHAR_W and PAD_X are tuned to its 12px job graph; this chart is drawn at 13px
+ * (`.teams-org-svg`), so that measure is scaled by the ratio rather than redefined here.
  */
-const CHAR_W = 7.4;
-const PAD_X = 40;
+const FONT = 13 / 12;
 
 /**
  * A floor per rank, so one department reads as one set of boxes and not a box per label length —
@@ -322,7 +339,10 @@ function boxWidth(layer: RosterLayer, lines: string[], said: string, facts: stri
     clip(said).length,
     ...facts.map((fact) => fact.length),
   );
-  return Math.max(RANK_MIN[layer], Math.round(longest * CHAR_W + PAD_X));
+  const scaled = Math.round(longest * CHAR_W * FONT + PAD_X * 2);
+  // `widthOf` is the canvas' own answer for one line; it is the floor under the scaled measure.
+  const widest = [...lines, clip(said), ...facts].reduce((a, b) => (b.length > a.length ? b : a), "");
+  return Math.max(RANK_MIN[layer], MIN_W, scaled, widthOf(widest));
 }
 
 /**
@@ -338,7 +358,8 @@ function boxWidth(layer: RosterLayer, lines: string[], said: string, facts: stri
  * its children divide it in order — so a parent always sits over the middle of its children and
  * nothing can overlap, because no two spans intersect.
  */
-export function placeRoster(nodes: RosterNode[]): RosterLayout {
+export function placeRoster(model: RosterModel): RosterLayout {
+  const nodes = model.nodes;
   if (nodes.length === 0) return { boxes: [], edges: [], width: 0, height: 0 };
 
   const byId = new Map(nodes.map((node) => [node.id, node]));
