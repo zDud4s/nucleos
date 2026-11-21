@@ -794,6 +794,12 @@ the contract, not a snapshot.
 | `engines_descriptor.rs` | The engine descriptor as data (`EngineDescriptor`: binary, config var, settings flag, domains) in the `engine_descriptors` machine settings document, stored in nucleos.db and never under `.ai/`; `refuse_under_grants` refuses one that sits under a sandbox grant; `builtin()` holds claude and codex. |
 | `engines_unit_config.rs` | The config dir of one unit (run or chat) outside the working tree, named by the engine's adapter (`.claude` for Claude; `unit_config_dir_for` asks any engine): paths of the settings file, hook script and MCP config, and `write_in`/`write_mcp`, which write through the sandbox crossing with the config dir as the only grant. |
 | `engines/agy_setting.rs` | The `agy` settings document, `AgyDoc { enabled, acknowledged_warning_version }`; `finish` refuses `enabled` without the current warning version, so no door stores an unacknowledged opt-in. |
+| `engines/events.rs` | `EngineEvent`, the normalised vocabulary of an engine's stream (spec motor-por-contrato §6.4), and the minimum contract each adapter's `parse` keeps. |
+| `engines/adapters/mod.rs` | The engine registry (`REGISTRY`, `entry_of`, `capabilities_of`, `execution_of`) and `parse_line(engine, line)`, which routes a stream line to the engine's `parse`. |
+| `engines/adapters/claude/mod.rs` | The Claude engine adapter. |
+| `engines/adapters/claude/parse.rs` | `claude -p --output-format stream-json` lines as `EngineEvent`s, with fixture tests. |
+| `engines/adapters/codex/mod.rs` | The Codex engine adapter. |
+| `engines/adapters/codex/parse.rs` | `codex exec --json` lines as `EngineEvent`s, with fixture tests. |
 | `engines/agy.rs` | The agy (Antigravity CLI) engine: the unsupported-use `WARNING` and its `WARNING_VERSION`, `enabled()` (the one reader of the opt-in document, false on any read error), `installed()` and `runner()`. |
 | `embed/cluster.rs` | **Pure.** The one deterministic vector grouping (seed-anchored, inclusive cosine threshold, no chaining) shared by the generalisation pass and the themes. |
 | `embed/model.rs` | Which Ollama model embeds knowledge rows: the owner's choice persisted in `schema_meta` over the yaml default, `/config/embedding`, and the reinstall plus nudge that swaps it without a restart. |
