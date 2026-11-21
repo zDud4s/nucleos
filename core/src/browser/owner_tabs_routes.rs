@@ -4,8 +4,11 @@
 //! # Routes for the shell (control token only; the pillar must be on, else 409 `pillar_off`)
 //!
 //! - `POST /browser/embedded/tabs/{tab}/bind` — body `{conversation_id | tree_id (exactly one),
-//!   target_id, url}`. 200 `{tab, project, conversation_id | tree_id}`. 400 bad body or tab name, 404
-//!   unknown conversation / tree, 409 `conversation_archived` / `tree_finished`.
+//!   target_id, url, project?}`. `project` is the scope key the tab's shell registered under: absent or
+//!   the no-project key lets the tab bind to any project; a project key binds only to a holder of that
+//!   project (409 `project_mismatch`). 200 `{tab, project, conversation_id | tree_id}`. 400 bad body or
+//!   tab name, 404 unknown conversation / tree, 409 `conversation_archived` / `tree_finished` /
+//!   `project_mismatch`.
 //! - `DELETE /browser/embedded/tabs/{tab}/bind` — 204, also when nothing was bound.
 //! - `GET /browser/embedded/tabs` — `{tabs: [{tab, project, conversation_id, tree_id, title, url,
 //!   site, state}]}`, `state` one of `idle | leased | busy | human`.
@@ -718,6 +721,17 @@ pub struct BindBody {
     pub target_id: String,
     #[serde(default)]
     pub url: String,
+    /// The scope key of the tab's shell registration; see the module doc.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+/// A project tab binds only to its own project; a no-project tab binds to any.
+fn project_allows(tab_scope: Option<&str>, holder_project: &str) -> bool {
+    match tab_scope {
+        None | Some("") | Some(NO_PROJECT_KEY) => true,
+        Some(scope) => scope == holder_project,
+    }
 }
 
 fn target_ok(target_id: &str, url: &str) -> Result<(), Box<Response>> {
@@ -754,6 +768,13 @@ pub async fn post_bind(
         return response;
     }
     let project = project_of(&state.pool, &holder).await;
+    if !project_allows(body.project.as_deref(), &project) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "project_mismatch" })),
+        )
+            .into_response();
+    }
     bind_to(&state, &tab, &project, holder, &body.target_id, &body.url).await
 }
 
@@ -1240,6 +1261,16 @@ mod tests {
             project_of(&pool, &Holder::Chat("no-such-chat".into())).await,
             NO_PROJECT_KEY
         );
+    }
+
+    #[test]
+    fn a_project_tab_binds_only_to_its_own_project() {
+        assert!(project_allows(None, "proj-a"));
+        assert!(project_allows(Some(NO_PROJECT_KEY), "proj-a"));
+        assert!(project_allows(Some(NO_PROJECT_KEY), NO_PROJECT_KEY));
+        assert!(project_allows(Some("proj-a"), "proj-a"));
+        assert!(!project_allows(Some("proj-a"), "proj-b"));
+        assert!(!project_allows(Some("proj-a"), NO_PROJECT_KEY));
     }
 
     #[tokio::test]
