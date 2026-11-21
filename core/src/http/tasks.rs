@@ -22,6 +22,7 @@ use crate::task_claims::{
     ClaimOutcome, Closer, Holder, HolderKind, NewTask, Reporter, Status, TaskKind, TaskRow,
     competence, keys, offers, sessions, store,
 };
+use crate::task_claims::list_compact::{CompactQuery, list_compact};
 
 /// The result of resolving one `cwd`: `(project_id, canonical worktree root)`, or `None` when no
 /// project on the roster is rooted there.
@@ -300,6 +301,12 @@ pub(super) struct CloseBody {
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct ListBody {
     worktree: Option<String>,
+    /// The compact listing's knobs (see `task_claims::list_compact::CompactQuery`).
+    #[serde(default)]
+    detail: bool,
+    id: Option<i64>,
+    include: Option<String>,
+    limit: Option<usize>,
 }
 
 type Now = chrono::DateTime<chrono::Utc>;
@@ -870,19 +877,29 @@ async fn post_list(
     Extension(scope): Extension<Scope>,
     Json(body): Json<ListBody>,
 ) -> Reply {
-    list_in(&state.pool, &scope, body.worktree.as_deref())
+    let query = CompactQuery {
+        detail: body.detail,
+        id: body.id,
+        include: body.include.clone(),
+        limit: body.limit,
+    };
+    list_in(&state.pool, &scope, body.worktree.as_deref(), &query)
         .await
         .map(Json)
 }
 
-/// A listing is a read: it needs the worktree, never a registered session or a holder.
+/// A listing is a read: it needs the worktree, never a registered session or a holder. It is the
+/// compact one (`task_claims::list_compact`); the shell's full listing is `list_tasks`.
 async fn list_in(
     pool: &sqlx::SqlitePool,
     scope: &Scope,
     worktree: Option<&str>,
+    query: &CompactQuery,
 ) -> Result<Value, Fail> {
     let at = locate(pool, scope, worktree).await?;
-    list_tasks(pool, &at.project_id, chrono::Utc::now()).await
+    list_compact(pool, &at.project_id, query, chrono::Utc::now())
+        .await
+        .map_err(internal)
 }
 
 async fn post_claim(
@@ -1828,7 +1845,12 @@ mod tests {
         // Owner, no session: the refusal is about the checkout (not on the roster), never about a
         // missing session. Registering a project in a unit test is not available here, so this
         // pins the error `list_in` can raise.
-        let refused = list_in(&pool, &Scope::Control, Some(&cwd))
+        let refused = list_in(
+            &pool,
+            &Scope::Control,
+            Some(&cwd),
+            &CompactQuery::default(),
+        )
             .await
             .unwrap_err();
         assert_eq!(refused.0, StatusCode::NOT_FOUND);
