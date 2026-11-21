@@ -2,7 +2,7 @@
 //! the model because two callers asked for different windows.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::execution::runner::ModelError;
 
@@ -56,6 +56,37 @@ pub fn init_local_num_ctx(declared: Option<usize>) -> usize {
     let value = resolve_local_num_ctx(declared, None);
     LOCAL_NUM_CTX.store(value, Ordering::Relaxed);
     value
+}
+
+/// The window an OpenAI-compatible local engine declares (`local_context_tokens`); 0 = none declared.
+static OPENAI_LOCAL_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static LOCAL_ENGINE_IS_OPENAI: AtomicBool = AtomicBool::new(false);
+
+/// Startup: records which engine serves the local brain and, for an OpenAI-compatible one, the
+/// window the operator declared for it.
+pub fn init_local_engine_window(openai_compatible: bool, declared: Option<usize>) {
+    LOCAL_ENGINE_IS_OPENAI.store(openai_compatible, Ordering::Relaxed);
+    OPENAI_LOCAL_WINDOW.store(
+        if openai_compatible {
+            declared.unwrap_or(0)
+        } else {
+            0
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// The window the local brain really runs in: the shared `num_ctx` on Ollama, the declared window
+/// on an OpenAI-compatible engine, `None` when that engine's window is not declared.
+pub fn local_chat_window() -> Option<i64> {
+    if LOCAL_ENGINE_IS_OPENAI.load(Ordering::Relaxed) {
+        match OPENAI_LOCAL_WINDOW.load(Ordering::Relaxed) {
+            0 => None,
+            declared => Some(declared as i64),
+        }
+    } else {
+        Some(local_num_ctx() as i64)
+    }
 }
 
 /// PURE: a probe that found a window between the floor and `current` is accepted and shrinks the
