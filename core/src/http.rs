@@ -36,6 +36,7 @@ mod agents;
 mod analytics;
 mod analytics_pipeline;
 mod brains;
+mod central;
 mod chat_edit;
 mod chat_transfer;
 mod chat_turns;
@@ -161,6 +162,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(proposals::routes())
         .merge(relay::routes())
         .merge(remote::routes())
+        .merge(central::routes())
         .merge(stepup::routes())
         .merge(repo::routes())
         .merge(run_queue::routes())

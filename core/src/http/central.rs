@@ -1,0 +1,278 @@
+//! Central and nodes (`/central/*`): this daemon's role, and the rules the central publishes.
+//! Thin over `crate::central`; the owner's routes here take the control token only. Each area of
+//! the surface lives in its own child module (`central/rules.rs`, ...).
+
+use super::*;
+
+use axum::routing::put;
+
+use crate::central::role::{self, Role};
+
+mod rules;
+
+/// Role bodies are a single word.
+const ROLE_BODY_LIMIT: usize = 1024;
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/central/state", get(get_state))
+        .route(
+            "/central/role",
+            put(put_role).layer(DefaultBodyLimit::max(ROLE_BODY_LIMIT)),
+        )
+        .merge(rules::routes())
+}
+
+/// Only the control token: not an API key of any level, not a run, not a paired device. The same
+/// lock as `/remote/setup`, so a device level added later cannot reach these routes.
+fn require_control(scope: &Scope) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if *scope == Scope::Control {
+        Ok(())
+    } else {
+        tracing::warn!(?scope, "refused a caller other than the control token on /central");
+        Err(refusal(StatusCode::FORBIDDEN, "control_only"))
+    }
+}
+
+fn storage_failure(error: impl std::fmt::Display) -> (StatusCode, Json<serde_json::Value>) {
+    tracing::warn!("central storage failed: {error}");
+    refusal(StatusCode::INTERNAL_SERVER_ERROR, "storage_failed")
+}
+
+#[derive(Serialize)]
+struct StateView {
+    role: &'static str,
+    protocol_version: u32,
+    machine_id: String,
+}
+
+/// `GET /central/state`: this daemon's role, protocol version and machine id.
+async fn get_state(
+    State(state): State<AppState>,
+    Extension(scope): Extension<Scope>,
+) -> impl IntoResponse {
+    if let Err(denied) = require_control(&scope) {
+        return denied.into_response();
+    }
+    let role = match role::get(&state.pool).await {
+        Ok(role) => role,
+        Err(error) => return storage_failure(error).into_response(),
+    };
+    match crate::machine_id::get_or_create(&state.pool).await {
+        Ok(machine_id) => Json(StateView {
+            role: role.as_str(),
+            protocol_version: crate::central::PROTOCOL_VERSION,
+            machine_id,
+        })
+        .into_response(),
+        Err(error) => storage_failure(error).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RoleBody {
+    role: String,
+}
+
+/// `PUT /central/role {role}`: `central`, `node` or `unset`.
+async fn put_role(
+    State(state): State<AppState>,
+    Extension(scope): Extension<Scope>,
+    Json(body): Json<RoleBody>,
+) -> impl IntoResponse {
+    if let Err(denied) = require_control(&scope) {
+        return denied.into_response();
+    }
+    let Some(role) = Role::from_str(&body.role) else {
+        return refusal(StatusCode::BAD_REQUEST, "invalid_role").into_response();
+    };
+    match role::set(&state.pool, role).await {
+        Ok(()) => Json(serde_json::json!({ "role": role.as_str() })).into_response(),
+        Err(error) => storage_failure(error).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{DEVICE_SESSION_HEADER, Service, Token, mint_service_token};
+    use crate::execution::runner::FakeCommandRunner;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const CONTROL: &str = "control-token";
+
+    async fn test_state() -> AppState {
+        let pool = crate::testdb::fresh_pool().await;
+        AppState {
+            startup_config: Default::default(),
+            token: Token(CONTROL.to_string()),
+            pool,
+            channels: Default::default(),
+            runner: Arc::new(FakeCommandRunner::default()),
+            triage_runner: None,
+            local_triage_disabled: None,
+            utility_model: None,
+            assistants: std::sync::Arc::new(crate::assistants::NoAssistants),
+            run_handles: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            run_messages: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            run_tails: Default::default(),
+            fleet: Default::default(),
+            turns: Default::default(),
+            files_root: None,
+            files_trash: None,
+            workflow_library: None,
+            machine_config_root: None,
+            secrets: std::sync::Arc::new(crate::secrets::InMemorySecrets::default()),
+            email: std::sync::Arc::new(crate::state::EmailRuntime::default()),
+            voice: std::sync::Arc::new(crate::integrations::voice::VoiceRuntime::default()),
+            browser: std::sync::Arc::new(crate::browser::BrowserRuntime::disabled()),
+            github: std::sync::Arc::new(crate::integrations::github::GithubRuntime::default()),
+            web: std::sync::Arc::new(crate::integrations::web::WebRuntime::disabled()),
+            quota: std::sync::Arc::new(crate::quota::QuotaRuntime::disabled()),
+            judge: std::sync::Arc::new(crate::judge::JudgeRuntime::disabled()),
+            calendar: std::sync::Arc::new(crate::integrations::calendar::CalendarRuntime::default()),
+            council: std::sync::Arc::new(crate::council::CouncilRuntime::default()),
+            progress_timeout: crate::state::DEFAULT_PROGRESS_TIMEOUT,
+            run_timeout: crate::state::DEFAULT_RUN_TIMEOUT,
+        }
+    }
+
+    /// This file's routes behind the real token check, as `build_router` mounts them.
+    fn router(state: AppState) -> Router {
+        routes()
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::auth::require_token,
+            ))
+            .with_state(state)
+    }
+
+    async fn send(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        bearer: &str,
+        session: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let mut request = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", format!("Bearer {bearer}"));
+        if let Some(session) = session {
+            request = request.header(DEVICE_SESSION_HEADER, session);
+        }
+        let body = match body {
+            Some(value) => {
+                request = request.header("Content-Type", "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = app
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn json(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Pairs an admin device through the domain module and returns its session secret.
+    async fn pair_admin(state: &AppState) -> String {
+        let created = crate::remote::create_pairing_code(
+            &state.pool,
+            ApiTokenLevel::Admin,
+            "test phone",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        match crate::remote::exchange(&state.pool, &created.code, chrono::Utc::now()).await {
+            Ok(paired) => paired.session,
+            Err(_) => panic!("a fresh code must exchange"),
+        }
+    }
+
+    #[tokio::test]
+    async fn put_rules_is_refused_unless_this_daemon_is_the_central() {
+        let state = test_state().await;
+        let pool = state.pool.clone();
+        let app = router(state);
+        let body = serde_json::json!({ "min_protocol": 1, "max_protocol": 1 });
+        let (status, text) = send(&app, "PUT", "/central/rules", CONTROL, None, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json(&text)["refusal"], "not_central");
+
+        role::set(&pool, Role::Central).await.unwrap();
+        let (status, _) = send(&app, "PUT", "/central/rules", CONTROL, None, Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, text) = send(&app, "GET", "/central/rules", CONTROL, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&text)["protocol"], crate::central::PROTOCOL_VERSION);
+    }
+
+    #[tokio::test]
+    async fn the_control_token_sets_and_reads_the_role() {
+        let state = test_state().await;
+        let app = router(state);
+        let (status, text) = send(&app, "GET", "/central/state", CONTROL, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&text)["role"], "unset");
+        let (status, _) = send(
+            &app,
+            "PUT",
+            "/central/role",
+            CONTROL,
+            None,
+            Some(serde_json::json!({ "role": "node" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, text) = send(&app, "GET", "/central/state", CONTROL, None, None).await;
+        assert_eq!(json(&text)["role"], "node");
+        let (status, _) = send(
+            &app,
+            "PUT",
+            "/central/role",
+            CONTROL,
+            None,
+            Some(serde_json::json!({ "role": "boss" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_device_cannot_set_the_role() {
+        let state = test_state().await;
+        // The gateway's key plus a paired Admin device's session, as a device reaches the daemon.
+        let key = mint_service_token(&state.pool, Service::Remote)
+            .await
+            .unwrap();
+        let session = pair_admin(&state).await;
+        let pool = state.pool.clone();
+        let app = router(state);
+        let (status, _) = send(
+            &app,
+            "PUT",
+            "/central/role",
+            &key,
+            Some(&session),
+            Some(serde_json::json!({ "role": "central" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(role::get(&pool).await.unwrap(), Role::Unset);
+    }
+}

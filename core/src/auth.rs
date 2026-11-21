@@ -740,6 +740,7 @@ const REMOTE_DENIED_SEGMENTS: &[&str] = &[
     "backups",
     "browser",
     "capture-digests",
+    "central",
     "channels",
     "chats",
     "config",
@@ -806,6 +807,10 @@ const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
     (
         "capture-digests",
         "digests an agent session writes about its own capture",
+    ),
+    (
+        "central",
+        "the central role and node replication surface, control token or a node device only",
     ),
     (
         "chats",
