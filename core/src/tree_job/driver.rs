@@ -471,7 +471,19 @@ async fn at_work(
                 return Ok(());
             }
         }
-        _ => return Ok(()),
+        // No report and no run yet: the node has not started, there is nothing to act on.
+        None => return Ok(()),
+        // Any other outcome would stall the branch silently, so it is logged.
+        Some(other) => {
+            tracing::warn!(
+                job = %job.id,
+                branch = %name,
+                %node,
+                outcome = other,
+                "tree driver ignores a branch whose node ended with an unhandled outcome"
+            );
+            return Ok(());
+        }
     }
     // Rust the branch owns is formatted before its gate, so a rustfmt red does not happen.
     let owned_ctx = super::checkpoint_ctx::for_branch(job, name, false);
