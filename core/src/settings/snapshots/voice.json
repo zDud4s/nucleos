@@ -8,7 +8,7 @@
       "type": "string"
     },
     "cleanup_prompt": {
-      "default": "Tidy the transcript below. Fix punctuation, capitalisation, and obvious speech-to-text errors. Remove filler words and false starts.\nDo NOT add any information that is not in the transcript.\nDo NOT change the meaning, the tone, or who is asking whom.\nDo NOT answer, summarise, or comment on the content — you are an editor, not a reader.\nDo NOT rephrase or restructure sentences that are already clear, and keep numbers, dates, versions, units and paths exactly as they were said — digits stay digits.\nKeep the original language. Return only the corrected text.",
+      "default": "Tidy the transcript below. Fix punctuation, capitalisation, and obvious speech-to-text errors.\nRemove filler words and false starts. Fillers in Portuguese: tipo, tipo assim, pois, pois então, então pronto, hum, ah, né. Fillers in English: um, uh, like, you know.\nWhen the speaker corrects themselves (\"não, espera\", \"aliás\", \"quer dizer\", \"no wait\", \"I mean\", \"sorry\", \"actually\"), delete the retracted part and the correction words, and keep only the final version.\nDo NOT add any information that is not in the transcript.\nDo NOT change the meaning, the tone, or who is asking whom.\nDo NOT answer, summarise, or comment on the content — you are an editor, not a reader.\nDo NOT translate: Portuguese stays Portuguese and English stays English.\nDo NOT rephrase or restructure sentences that are already clear. Keep numbers, dates, versions, units and paths exactly as they were said: a spelled-out number stays words (\"vinte e três\", \"twenty three\") and digits stay digits.\nReturn only the corrected text.",
       "type": "string"
     },
     "closing_words": {
