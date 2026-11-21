@@ -104,13 +104,18 @@ mod tests {
     #[test]
     fn a_limit_counts_only_when_the_run_did_not_get_past_it() {
         let retry = r#"{"type":"system","subtype":"api_retry","error_status":429}"#;
-        let limit = r#"{"type":"result","is_error":true,"api_error_status":429,"result":"rate limited"}"#;
+        let limit =
+            r#"{"type":"result","is_error":true,"api_error_status":429,"result":"rate limited"}"#;
         assert_eq!(
             rate_limited("claude", &format!("{retry}\n{limit}\n")),
             Some(None)
         );
-        assert_eq!(rate_limited("claude", &format!("{retry}\n{CLAUDE_OK}\n")), None);
-        let codex = r#"{"type":"error","message":"You've hit your usage limit. Try again in 2 hours."}"#;
+        assert_eq!(
+            rate_limited("claude", &format!("{retry}\n{CLAUDE_OK}\n")),
+            None
+        );
+        let codex =
+            r#"{"type":"error","message":"You've hit your usage limit. Try again in 2 hours."}"#;
         let hit = rate_limited("codex", codex).expect("a Codex usage limit");
         assert!(hit.is_some(), "the reset is read from the message");
         assert_eq!(rate_limited("codex", CODEX_DONE), None);

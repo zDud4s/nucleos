@@ -60,7 +60,8 @@ pub(super) fn limit_hit(engine: &str, stdout: &str) -> Option<crate::accounts::p
 /// on another account or after the reset.
 pub(super) fn failed_on_account_limit(stdout: &str) -> bool {
     let engine = engine_or_active(None);
-    crate::accounts::adapters::adapter_for(&engine).is_some() && limit_hit(&engine, stdout).is_some()
+    crate::accounts::adapters::adapter_for(&engine).is_some()
+        && limit_hit(&engine, stdout).is_some()
 }
 
 /// A sequential node (the review) is owed a retry after failing: a transient API error, or an

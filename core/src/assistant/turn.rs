@@ -1656,7 +1656,12 @@ mod tests {
     fn no_fill_when_no_engine_measured_one() {
         let home = tempfile::tempdir().unwrap();
         assert_eq!(
-            crate::engines::fold::context_fill_or_session("claude", "plain text", None, home.path()),
+            crate::engines::fold::context_fill_or_session(
+                "claude",
+                "plain text",
+                None,
+                home.path()
+            ),
             None
         );
     }
