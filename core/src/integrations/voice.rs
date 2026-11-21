@@ -670,7 +670,9 @@ pub async fn clean_up(voice: &VoiceRuntime, raw: &str) -> Cleaned {
             state: CleanupState::Cleaned,
         }
     } else {
-        tracing::warn!("voice: every cleanup chunk was refused by the guard; keeping the raw transcript");
+        tracing::warn!(
+            "voice: every cleanup chunk was refused by the guard; keeping the raw transcript"
+        );
         Cleaned {
             text: raw.to_string(),
             state: CleanupState::Shrunk,
@@ -2228,7 +2230,10 @@ mod tests {
         // Changed: the kept run is not one the speaker said.
         assert!(!accept_cleanup("at 9 am no wait 10 am", "At 11 am."));
         // Added: a digit run the raw text never had.
-        assert!(!accept_cleanup("at 9 am no wait 10 am", "At 10 am on 5 May."));
+        assert!(!accept_cleanup(
+            "at 9 am no wait 10 am",
+            "At 10 am on 5 May."
+        ));
         // Reordered.
         assert!(!accept_cleanup(
             "ports 8791 and 11434 I mean 9000",
@@ -2271,8 +2276,11 @@ mod tests {
 
     #[test]
     fn every_chunk_accepted_joins_trimmed_answers_with_one_space() {
-        let chunks = vec!["um olá bom dia. ".to_string(), "um adeus a todos.".to_string()];
-        let answers = vec!["Olá.\n".to_string(), " Adeus.".to_string()];
+        let chunks = vec![
+            "um olá bom dia. ".to_string(),
+            "um adeus a todos.".to_string(),
+        ];
+        let answers = vec!["Olá, bom dia.\n".to_string(), " Adeus a todos.".to_string()];
 
         let (merged, accepted) = merge_chunk_cleanups(&chunks, &answers);
 
