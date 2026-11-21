@@ -4161,7 +4161,7 @@ cycle_seconds: 30
     /// predates it must keep working, so absence is the small default rather than an error.
     #[test]
     fn embedding_model_defaults_to_a_small_ollama_model_and_can_be_overridden() {
-        assert_eq!(DEFAULT_EMBEDDING_MODEL, "nomic-embed-text");
+        assert_eq!(DEFAULT_EMBEDDING_MODEL, "qwen3-embedding:0.6b");
         assert_eq!(
             ModelsConfig::default().embedding_model,
             DEFAULT_EMBEDDING_MODEL
