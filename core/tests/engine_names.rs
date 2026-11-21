@@ -75,10 +75,6 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "migrates in phase 2: the active-runner Codex branch",
     ),
     (
-        "execution/runner/auth_watch.rs",
-        "migrates in phase 3: the default engine of the auth watch",
-    ),
-    (
         "execution/runner/stream.rs",
         "migrates in phase 3: Claude Code env knobs (auto-compact window, background tasks)",
     ),

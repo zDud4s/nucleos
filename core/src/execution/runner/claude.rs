@@ -602,11 +602,12 @@ impl CommandRunner for ClaudeCliRunner {
                         // A pooled account that hit its limit mid-session is marked exhausted, so
                         // the next pick skips it; the reset is the CLI's when it named one.
                         if rate_limited
+                            && let (Some(engine), _) = super::fold::events_of(&line)
                             && let Some(account) = crate::accounts::account_of(&request.env)
                         {
                             super::auth_watch::report(
                                 super::auth_watch::AuthSignal::AccountLimited {
-                                    engine: crate::engines::CLAUDE,
+                                    engine,
                                     account: account.to_owned(),
                                     resets_at: reset.flatten(),
                                 },
