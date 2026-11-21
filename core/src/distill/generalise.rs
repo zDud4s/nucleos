@@ -14,9 +14,9 @@ use chrono::{DateTime, Utc};
 use sqlx::{Row, SqlitePool};
 
 use self::plan::{
-    Candidate, GroupMemory, MAX_EVIDENCE, MAX_GROUP_SIZE,
-    MAX_PASS_GROUPS_PER_DAY, Member, Outcome, Placement, Reach, Seal, Subject, due, members_hash,
-    memory_key, order_groups, scope_for, seal_start, settle, stale_keys, subjects_of,
+    Candidate, GroupMemory, MAX_EVIDENCE, MAX_GROUP_SIZE, MAX_PASS_GROUPS_PER_DAY, Member, Outcome,
+    Placement, Reach, Seal, Subject, due, members_hash, memory_key, order_groups, scope_for,
+    seal_start, settle, stale_keys, subjects_of,
 };
 use super::extract;
 use crate::embed::Embedder;
@@ -370,7 +370,8 @@ pub(crate) async fn write_lesson(
         {
             if similarity >= thresholds.sim_same {
                 hit = Some(id);
-            } else if similarity >= thresholds.sim_near && best.is_none_or(|(_, top)| similarity > top)
+            } else if similarity >= thresholds.sim_near
+                && best.is_none_or(|(_, top)| similarity > top)
             {
                 best = Some((id, similarity));
             }
