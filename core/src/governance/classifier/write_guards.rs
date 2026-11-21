@@ -385,6 +385,98 @@ pub(super) fn main_checkout_of(cwd: &Path) -> Option<String> {
     (!main.is_empty()).then(|| normalize_path(main, None))
 }
 
+/// Git subcommands that only read, so `-C` / `--git-dir` / `--work-tree` on them cannot move a
+/// commit anywhere.
+const GIT_READ_SUBCOMMANDS: &[&str] = &[
+    "status",
+    "log",
+    "show",
+    "diff",
+    "rev-parse",
+    "ls-files",
+    "blame",
+    "branch",
+    "describe",
+    "cat-file",
+    "rev-list",
+];
+
+/// The branch a linked worktree's HEAD names (`ref: refs/heads/<branch>`), or `None` when HEAD is
+/// detached, unreadable, or `cwd` is not inside a linked worktree.
+fn worktree_head_branch(cwd: &Path) -> Option<String> {
+    let dir = cwd.ancestors().find(|a| a.join(".git").exists())?;
+    let dot_git = dir.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("gitdir:"))?
+        .trim()
+        .to_owned();
+    let head = std::fs::read_to_string(Path::new(&gitdir).join("HEAD")).ok()?;
+    head.trim()
+        .strip_prefix("ref: refs/heads/")
+        .map(ToOwned::to_owned)
+}
+
+/// Whether `cwd` lies inside a LINKED worktree (its `.git` is a file), i.e. a node run's checkout.
+fn in_linked_worktree(cwd: &Path) -> bool {
+    cwd.ancestors()
+        .find(|a| a.join(".git").exists())
+        .is_some_and(|dir| dir.join(".git").is_file())
+}
+
+/// Ticket #53: the shell twin of `node_scope`'s write fence. A run in a linked worktree may not
+/// steer git at another checkout (`-C`, `--git-dir`, `--work-tree`) with a command that can write,
+/// and may not `git commit` while its HEAD is `master`/`main` — both are how a shell `git commit`
+/// landed on the main checkout's branch. Returns the reason, or `None` when the segment is fine
+/// (or not git, or there is no worktree cwd to judge against).
+pub(super) fn git_escapes_the_worktree(segment: &str, cwd: Option<&Path>) -> Option<String> {
+    let cwd = cwd.filter(|cwd| in_linked_worktree(cwd))?;
+    let words = shell_words(segment);
+    let program = program_name(words.first()?).to_ascii_lowercase();
+    if program != "git" && program != "git.exe" {
+        return None;
+    }
+    let mut redirected = false;
+    let mut subcommand = None;
+    let mut index = 1;
+    while let Some(word) = words.get(index) {
+        index += 1;
+        match word.as_str() {
+            "-C" | "--git-dir" | "--work-tree" => {
+                redirected = true;
+                index += 1;
+            }
+            "-c" | "--namespace" | "--exec-path" => index += 1,
+            w if w.starts_with("--git-dir=") || w.starts_with("--work-tree=") => {
+                redirected = true;
+            }
+            w if w.starts_with('-') => {}
+            w => {
+                subcommand = Some(w.to_ascii_lowercase());
+                break;
+            }
+        }
+    }
+    let subcommand = subcommand?;
+    if redirected && !GIT_READ_SUBCOMMANDS.contains(&subcommand.as_str()) {
+        return Some(format!(
+            "`{segment}` points git at another checkout (-C / --git-dir / --work-tree)"
+        ));
+    }
+    if subcommand == "commit"
+        && worktree_head_branch(cwd).is_some_and(|branch| branch == "master" || branch == "main")
+    {
+        return Some(format!(
+            "`{segment}` commits while the worktree's HEAD is the main branch"
+        ));
+    }
+    None
+}
+
 pub fn path_has_suffix(path: &str, suffix: &str) -> bool {
     path == suffix || path.ends_with(&format!("/{suffix}"))
 }
