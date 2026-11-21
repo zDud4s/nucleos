@@ -61,6 +61,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn existing_rows_are_stamped_with_the_local_machine_id() {
+        let pool = crate::testdb::pool_migrated_through(319).await;
+        sqlx::query("INSERT INTO runs (prompt, status, created_at) VALUES ('p', 'completed', 't')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO devtime_sessions (session_id, project_id, parser_version, updated_at) \
+             VALUES ('s', 'p', 1, 't')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO quota_readings (provider, window_name, used_fraction, fidelity, read_at) \
+             VALUES ('anthropic', '5h', 0.5, 'official', 't')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO workflow_records (project_id, kind, task_id, created_at, payload) \
+             VALUES ('p', 'metric', 'T', 't', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::testdb::apply_migrations_after(&pool, 319).await;
+
+        let id = get_or_create(&pool).await.unwrap();
+        for table in ["runs", "devtime_sessions", "quota_readings", "workflow_records"] {
+            let stamped: Vec<Option<String>> =
+                sqlx::query_scalar(&format!("SELECT machine_id FROM {table}"))
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(stamped, vec![Some(id.clone())], "{table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_row_gets_the_local_machine_id_without_the_writer_knowing() {
+        let pool = crate::testdb::fresh_pool().await;
+        sqlx::query("INSERT INTO runs (prompt, status, created_at) VALUES ('p', 'running', 't')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let stamped: Option<String> = sqlx::query_scalar("SELECT machine_id FROM runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stamped, Some(get_or_create(&pool).await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn the_seeded_id_is_a_version_4_uuid() {
+        let pool = crate::testdb::fresh_pool().await;
+        let seeded: String =
+            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'machine.id'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(seeded.len(), 36);
+        assert_eq!(seeded.as_bytes()[14], b'4');
+        assert_eq!(get_or_create(&pool).await.unwrap(), seeded);
+    }
+
+    #[tokio::test]
     async fn two_installs_get_different_ids() {
         let a = get_or_create(&crate::testdb::fresh_pool().await)
             .await
