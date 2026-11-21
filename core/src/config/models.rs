@@ -974,7 +974,7 @@ impl Default for ModelsConfig {
 }
 
 /// The small Ollama embedding model an untouched install uses.
-pub const DEFAULT_EMBEDDING_MODEL: &str = "nomic-embed-text";
+pub const DEFAULT_EMBEDDING_MODEL: &str = "qwen3-embedding:0.6b";
 
 pub(super) fn default_embedding_model() -> String {
     DEFAULT_EMBEDDING_MODEL.to_string()

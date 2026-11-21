@@ -244,12 +244,6 @@ use crate::map::intent::Extractor;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-/// Cosine at or above which a new learning is the same as a stored one. A guess until real data
-/// exists (spec 5.3).
-pub const SIM_SAME: f32 = 0.92;
-/// Cosine at or above which a new learning is written but noted as resembling a stored one. A
-/// guess until real data exists (spec 5.3).
-pub const SIM_NEAR: f32 = 0.80;
 /// Rows embedded per idle tick once the queue is served.
 pub const BACKFILL_PER_TICK: i64 = 20;
 
@@ -260,11 +254,12 @@ pub enum Dedup {
     New,
 }
 
-/// The pure threshold split over the best `(id, cosine)` match, if any.
-pub fn dedup_verdict(best: Option<(i64, f32)>) -> Dedup {
+/// The pure threshold split over the best `(id, cosine)` match, if any, under the thresholds of the
+/// model that made the vectors (`sim_same` is the same, `sim_near` resembles).
+pub fn dedup_verdict(best: Option<(i64, f32)>, thresholds: &crate::embed::Thresholds) -> Dedup {
     match best {
-        Some((id, similarity)) if similarity >= SIM_SAME => Dedup::Same(id),
-        Some((id, similarity)) if similarity >= SIM_NEAR => Dedup::Near(id),
+        Some((id, similarity)) if similarity >= thresholds.sim_same => Dedup::Same(id),
+        Some((id, similarity)) if similarity >= thresholds.sim_near => Dedup::Near(id),
         _ => Dedup::New,
     }
 }
@@ -660,7 +655,7 @@ async fn write_one_item(
 }
 
 /// Whether a retired lesson blocks a new one: a `reverted`, `rejected` or `superseded` row with
-/// the same fingerprint or a neighbour by embedding (>= `SIM_SAME`), or an `expired` one that
+/// the same fingerprint or a neighbour by embedding (>= the model's `sim_same`), or an `expired` one that
 /// ended less than `TRIAL_COOLOFF_DAYS` before `now`. On a hit a `skipped: tombstone` event lands
 /// on the matched row. Matching on the F2 `cause_key` waits for the rework writer; no distiller
 /// row carries one yet.
@@ -688,6 +683,7 @@ async fn tombstoned_in(
     if hit.is_none()
         && let Some((vector, model)) = embedded
     {
+        let sim_same = crate::embed::Thresholds::for_model(model).sim_same;
         let dead = crate::embed::nearest_in_scope(
             tx,
             "project",
@@ -699,7 +695,7 @@ async fn tombstoned_in(
         )
         .await?;
         if let Some((id, similarity)) = dead
-            && similarity >= SIM_SAME
+            && similarity >= sim_same
         {
             hit = Some(id);
         } else {
@@ -724,7 +720,7 @@ async fn tombstoned_in(
                 &stale,
             )
             .await?
-                && similarity >= SIM_SAME
+                && similarity >= sim_same
             {
                 hit = Some(id);
             }
@@ -761,7 +757,7 @@ async fn write_one_item_at(
     let mut near: Option<i64> = None;
     if let Some((vector, model)) = embedded {
         let best = crate::embed::nearest_in(tx, subject.project_id, model, vector).await?;
-        match dedup_verdict(best) {
+        match dedup_verdict(best, &crate::embed::Thresholds::for_model(model)) {
             Dedup::Same(id) => {
                 if crate::knowledge::reconfirm_id_in(tx, id, subject.evidence).await? {
                     return Ok(Written::Skipped);
@@ -3047,7 +3043,8 @@ mod tests {
 
     // ---- phase B: cosine dedup, stored vectors, backfill ----
 
-    use super::{Dedup, SIM_NEAR, SIM_SAME, dedup_verdict, tick};
+    use super::{Dedup, dedup_verdict, tick};
+    use crate::embed::Thresholds;
     use crate::embed::{Embedder, FakeEmbedder};
 
     async fn embedding_count(pool: &SqlitePool) -> i64 {
@@ -3067,28 +3064,44 @@ mod tests {
 
     #[test]
     fn dedup_thresholds_split_same_near_and_new() {
-        const { assert!(SIM_SAME > SIM_NEAR, "same sits above near") };
+        let t = Thresholds::for_model("nomic-embed-text");
+        let (same, near) = (t.sim_same, t.sim_near);
+        assert!(same > near, "same sits above near");
         assert!(matches!(
-            dedup_verdict(Some((7, SIM_SAME + 0.01))),
+            dedup_verdict(Some((7, same + 0.01)), &t),
             Dedup::Same(7)
         ));
         assert!(
-            matches!(dedup_verdict(Some((7, SIM_SAME))), Dedup::Same(7)),
+            matches!(dedup_verdict(Some((7, same)), &t), Dedup::Same(7)),
             "the same threshold is inclusive"
         );
         assert!(matches!(
-            dedup_verdict(Some((8, SIM_SAME - 0.01))),
+            dedup_verdict(Some((8, same - 0.01)), &t),
             Dedup::Near(8)
         ));
         assert!(
-            matches!(dedup_verdict(Some((8, SIM_NEAR))), Dedup::Near(8)),
+            matches!(dedup_verdict(Some((8, near)), &t), Dedup::Near(8)),
             "the near threshold is inclusive"
         );
         assert!(matches!(
-            dedup_verdict(Some((9, SIM_NEAR - 0.01))),
+            dedup_verdict(Some((9, near - 0.01)), &t),
             Dedup::New
         ));
-        assert!(matches!(dedup_verdict(None), Dedup::New));
+        assert!(matches!(dedup_verdict(None, &t), Dedup::New));
+    }
+
+    #[test]
+    fn a_qwen3_pair_at_087_is_the_same_but_a_nomic_pair_is_only_near() {
+        let qwen = Thresholds::for_model("qwen3-embedding:0.6b");
+        let nomic = Thresholds::for_model("nomic-embed-text");
+        assert!(matches!(
+            dedup_verdict(Some((1, 0.87)), &qwen),
+            Dedup::Same(1)
+        ));
+        assert!(matches!(
+            dedup_verdict(Some((1, 0.87)), &nomic),
+            Dedup::Near(1)
+        ));
     }
 
     #[tokio::test]
