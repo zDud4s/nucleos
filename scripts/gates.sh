@@ -614,11 +614,20 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
   #
   # Guarded on shell/dist because `tauri::generate_context!()` embeds the built frontend at COMPILE
   # time: without it the crate does not compile, and the gate would report a Rust failure for a
-  # missing frontend. A fresh clone has to build the frontend once before the Rust side will build.
+  # missing frontend. shell/dist is gitignored, so a fresh clone or worktree has none: the gate builds
+  # it here (`npm ci` first if node_modules is absent) and only a failed build is a failure.
+  # Whether the branch touches shell/ at all is decided upstream: scripts/gate-diff.sh selects the
+  # tauri target only for such a diff.
   if [ ! -d shell/dist ]; then
-    echo "shell/dist missing — run (cd shell && npm run build) first; src-tauri embeds it at compile time" >&2
-    failures="$failures  shell/src-tauri: frontend not built"$'\n'
-  else
+    if [ ! -d shell/node_modules ]; then
+      run "shell/src-tauri: npm ci" shell npm ci
+    fi
+    run "shell/src-tauri: frontend build" shell npm run build
+    if [ ! -d shell/dist ] && [ -z "$failures" ]; then
+      failures="$failures  shell/src-tauri: frontend build failed"$'\n'
+    fi
+  fi
+  if [ -d shell/dist ]; then
     run "shell/src-tauri: fmt"    shell/src-tauri cargo fmt --all -- --check
     run "shell/src-tauri: clippy" shell/src-tauri cargo clippy --all-targets -- -D warnings
     run "shell/src-tauri: test"   shell/src-tauri cargo test
