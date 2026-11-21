@@ -1179,6 +1179,10 @@ mod tests {
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
         delay: Duration,
+        /// When non-zero, the first `rendezvous` launches wait until that many have arrived,
+        /// so overlap does not depend on scheduler timing. Gives up after a generous timeout.
+        rendezvous: AtomicUsize,
+        arrived: AtomicUsize,
     }
 
     impl FakeLauncher {
@@ -1192,7 +1196,14 @@ mod tests {
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 delay: Duration::from_millis(40),
+                rendezvous: AtomicUsize::new(0),
+                arrived: AtomicUsize::new(0),
             }
+        }
+
+        fn with_rendezvous(self, launches: usize) -> Self {
+            self.rendezvous.store(launches, Ordering::SeqCst);
+            self
         }
 
         fn requests(&self) -> Vec<TreeRequest> {
@@ -1225,6 +1236,15 @@ mod tests {
                 .push(format!("tree:{}", request.spec_id));
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            let target = self.rendezvous.load(Ordering::SeqCst);
+            if target > 0 && self.arrived.fetch_add(1, Ordering::SeqCst) < target {
+                let _ = tokio::time::timeout(Duration::from_secs(30), async {
+                    while self.arrived.load(Ordering::SeqCst) < target {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await;
+            }
             tokio::time::sleep(self.delay).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             Ok(TreeOutcome {
@@ -2976,7 +2996,7 @@ mod tests {
         ];
         let refs: Vec<&String> = ids.iter().collect();
         let log = Log::default();
-        let launcher = FakeLauncher::new(&log);
+        let launcher = FakeLauncher::new(&log).with_rendezvous(2);
         let prep = FakePreparer::new(&pool, &log, &refs);
         let mut config = cfg();
         config.max_parallel = 2;
