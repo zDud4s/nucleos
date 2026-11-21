@@ -185,10 +185,7 @@ impl OllamaEmbedder {
                 detail.trim()
             )));
         }
-        response
-            .json::<serde_json::Value>()
-            .await
-            .map_err(classify)
+        response.json::<serde_json::Value>().await.map_err(classify)
     }
 }
 
