@@ -63,6 +63,72 @@ pub fn resolve_account(
     best.map(|(_, id)| id.to_owned())
 }
 
+const BACKFILL_BATCH: i64 = 500;
+
+/// One-shot: fills `devtime_files.account_id` for rows ingested before the column existed. Only
+/// NULL rows are read and written (`AND account_id IS NULL` on the update), so a set value is never
+/// overwritten and a rerun is a no-op; rows no account owns stay NULL. Never fails: errors are
+/// logged and the backfill stops. Returns the number of rows updated.
+pub async fn backfill(pool: &SqlitePool, projects_dir: &Path) -> u64 {
+    let (accounts, default_dir) = load(pool, projects_dir).await;
+    backfill_with(pool, &accounts, &default_dir).await
+}
+
+async fn backfill_with(pool: &SqlitePool, accounts: &[Account], default_dir: &str) -> u64 {
+    if accounts.is_empty() {
+        return 0;
+    }
+    let mut updated = 0u64;
+    let mut after = String::new();
+    loop {
+        // Keyset pagination on the primary key: unresolved rows stay NULL, so they must not be re-read.
+        let rows: Vec<(String,)> = match sqlx::query_as(
+            "SELECT path FROM devtime_files WHERE account_id IS NULL AND path > ? ORDER BY path LIMIT ?",
+        )
+        .bind(&after)
+        .bind(BACKFILL_BATCH)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "devtime: account backfill could not read the files");
+                return updated;
+            }
+        };
+        let Some((last,)) = rows.last() else {
+            break;
+        };
+        after = last.clone();
+        for (path,) in &rows {
+            let Some(id) = resolve_account(path, default_dir, accounts) else {
+                continue;
+            };
+            match sqlx::query(
+                "UPDATE devtime_files SET account_id = ? WHERE path = ? AND account_id IS NULL",
+            )
+            .bind(&id)
+            .bind(path)
+            .execute(pool)
+            .await
+            {
+                Ok(done) => updated += done.rows_affected(),
+                Err(error) => {
+                    tracing::warn!(%error, "devtime: account backfill could not update a file");
+                    return updated;
+                }
+            }
+        }
+    }
+    if updated > 0 {
+        tracing::info!(
+            updated,
+            "devtime: backfilled the account of old transcripts"
+        );
+    }
+    updated
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +153,53 @@ mod tests {
             account("default:claude", None),
             account("claude:ab12cd34", Some("/data/acc/work")),
         ]
+    }
+
+    #[tokio::test]
+    async fn backfill_fills_only_resolvable_null_rows() {
+        let db = crate::testdb::fresh_pool().await;
+        let now = "2026-01-01T00:00:00Z";
+        // `default:claude` is already seeded by the migrations; only the custom account is added.
+        let mut a = account("claude:ab12cd34", Some("/data/acc/work"));
+        a.created_at = now.into();
+        a.updated_at = now.into();
+        crate::accounts::store::insert(&db, &a).await.unwrap();
+        for (path, acc) in [
+            ("/home/u/.claude/projects/p/a.jsonl", None),
+            ("/data/acc/work/projects/p/b.jsonl", None),
+            ("/elsewhere/projects/p/c.jsonl", None),
+            ("/data/acc/work/projects/p/d.jsonl", Some("default:claude")),
+        ] {
+            sqlx::query(
+                "INSERT INTO devtime_files (path, parser_version, updated_at, account_id) VALUES (?, 1, ?, ?)",
+            )
+            .bind(path)
+            .bind(now)
+            .bind(acc)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let accounts = crate::accounts::store::list(&db).await.unwrap();
+        assert_eq!(backfill_with(&db, &accounts, "/home/u/.claude").await, 2);
+        let got: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT path, account_id FROM devtime_files ORDER BY path")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        let of = |suffix: &str| {
+            got.iter()
+                .find(|(p, _)| p.ends_with(suffix))
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(of("a.jsonl").as_deref(), Some("default:claude"));
+        assert_eq!(of("b.jsonl").as_deref(), Some("claude:ab12cd34"));
+        assert_eq!(of("c.jsonl"), None);
+        assert_eq!(of("d.jsonl").as_deref(), Some("default:claude"));
+        // Idempotent.
+        assert_eq!(backfill_with(&db, &accounts, "/home/u/.claude").await, 0);
     }
 
     #[test]
