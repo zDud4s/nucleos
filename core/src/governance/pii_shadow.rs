@@ -119,11 +119,19 @@ fn plausible_financial(excerpt: &str) -> bool {
     let is_hex = lower
         .strip_prefix("0x")
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()));
-    let is_amount = ["%", "eur", "€", "usd", "$"].iter().any(|unit| lower.ends_with(unit))
+    let is_amount = ["%", "eur", "€", "usd", "$"]
+        .iter()
+        .any(|unit| lower.ends_with(unit))
         || ["eur", "€", "$"].iter().any(|unit| lower.starts_with(unit));
     let b = text.as_bytes();
     let is_date = b.len() == 10
-        && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        });
     !is_hex && !is_amount && !is_date && text.chars().filter(char::is_ascii_digit).count() >= 9
 }
 
@@ -750,7 +758,10 @@ mod tests {
     fn the_financial_filter_leaves_other_classes_alone() {
         let source = "Rita 30%";
         let answer = r#"[{"class":"name","excerpt":"Rita"},{"class":"health","excerpt":"30%"}]"#;
-        assert_eq!(parse_observations(answer, source).expect("readable").len(), 2);
+        assert_eq!(
+            parse_observations(answer, source).expect("readable").len(),
+            2
+        );
     }
 
     #[test]
