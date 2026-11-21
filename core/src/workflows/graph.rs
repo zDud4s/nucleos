@@ -818,6 +818,25 @@ edges:
         assert!(parse("nodes:\n  - {id: risk, type: decision}\n").is_err());
     }
 
+    /// A decision with no `condition` is refused BY NAME, not by a generic parse failure: the
+    /// author has to be told which node is missing the one field a decision cannot work without.
+    #[test]
+    fn a_decision_with_no_condition_is_refused_and_says_so() {
+        let error = parse(&format!(
+            "nodes:\n  - {{id: a, type: agent}}\n  - {{id: d, type: decision}}\n  \
+             - {{id: yes, type: agent}}\n  - {{id: no, type: agent}}\nedges:\n  \
+             - {{from: a, to: d}}\n{BOTH_OUT}"
+        ))
+        .unwrap_err();
+        assert!(
+            error.contains("`d`") && error.contains("no condition"),
+            "{error}"
+        );
+    }
+
+    const BOTH_OUT: &str =
+        "  - {from: d, to: yes, when: true}\n  - {from: d, to: no, when: false}\n";
+
     /// §6.2: a node this project switched off stays in the graph, dotted, with its edges. Hiding it
     /// would make the picture lie about what the workflow is.
     #[test]
