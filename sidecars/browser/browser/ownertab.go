@@ -38,7 +38,12 @@ import (
 //	    allow=false fails the request (net::ERR_BLOCKED_BY_CLIENT). 404 for an unknown session or
 //	    navigation id (already answered, timed out or the session is gone).
 //
-//	POST /owner/sites   {"session_id":"s1","sites":["example.org"]} -> 204
+//	POST /owner/human   {"session_id":"s1"} -> 204
+//	    Marks the tab the owner's before a detach: verbs that start afterwards answer as for a
+//	    person driving (a command already in flight may complete). It does not detach; /owner/detach
+//	    still works. Unknown id: 404.
+//
+//	POST /owner/sites  {"session_id":"s1","sites":["example.org"]} -> 204
 //	    Extends the lease's authorized site set. The set starts as the tab's own eTLD+1.
 //
 // # What an owner session is
@@ -132,6 +137,17 @@ type OwnerTabs interface {
 	AnswerOwnerNavigation(ctx context.Context, id SessionID, navID string, allow bool) error
 	// AuthorizeOwnerSites adds sites (eTLD+1) to the lease's authorized set.
 	AuthorizeOwnerSites(ctx context.Context, id SessionID, sites []string) error
+	// MarkOwnerHuman refuses every verb that starts after it with ErrPersonIsDriving, without
+	// detaching: the daemon marks the tab human first, then detaches (spec §3 "Pausa").
+	MarkOwnerHuman(ctx context.Context, id SessionID) error
+}
+
+// MarkOwnerHuman on the Fake records the id.
+func (f *Fake) MarkOwnerHuman(_ context.Context, id SessionID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.OwnerHuman = append(f.OwnerHuman, id)
+	return f.ownerSessionErr(id)
 }
 
 // Fake support. The fields are recording slices and error switches, as in embedded.go.

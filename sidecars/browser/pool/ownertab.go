@@ -238,6 +238,15 @@ func (p *Pool) AuthorizeOwnerSites(ctx context.Context, id browser.SessionID, si
 	return driver.AuthorizeOwnerSites(ctx, inner, sites)
 }
 
+// MarkOwnerHuman refuses the session's later verbs; the detach is a separate call.
+func (p *Pool) MarkOwnerHuman(ctx context.Context, id browser.SessionID) error {
+	driver, inner, err := p.ownerDriver(id)
+	if err != nil {
+		return err
+	}
+	return driver.MarkOwnerHuman(ctx, inner)
+}
+
 // shutdownOwnerTabs lets go of every owner tab. Called by Shutdown with p.mu NOT held.
 func (p *Pool) shutdownOwnerTabs(ctx context.Context, tabs map[string]*ownerInstance) {
 	for _, instance := range tabs {

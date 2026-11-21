@@ -45,6 +45,9 @@ type ownerState struct {
 	timer   *time.Timer
 	done    chan struct{}
 	closed  bool
+	// human is set once the owner took the tab back: every verb that starts later is refused, one
+	// already in flight completes, and the detach that follows is not a verb.
+	human   bool
 	holders sync.WaitGroup
 }
 
@@ -427,6 +430,26 @@ func (o *ownerState) dropLocked(navID string) {
 			break
 		}
 	}
+}
+
+// MarkOwnerHuman marks the tab as the owner's: verbs that start after this return
+// [browser.ErrPersonIsDriving]. The daemon calls it BEFORE the detach, so a command still in flight
+// may finish and the next ones are refused. Idempotent. Held navigations stay held until the detach.
+func (d *Driver) MarkOwnerHuman(_ context.Context, id browser.SessionID) error {
+	if _, err := d.ownerSession(id); err != nil {
+		return err
+	}
+	d.owner.mu.Lock()
+	d.owner.human = true
+	d.owner.mu.Unlock()
+	return nil
+}
+
+// ownerHuman reports whether MarkOwnerHuman was called.
+func (o *ownerState) ownerHuman() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.human
 }
 
 // ownerSession is lookup without the idle touch: the daemon's housekeeping calls are not a verb.

@@ -70,6 +70,14 @@ func ownerRoutes(mux *http.ServeMux, token string, driver browser.Driver) {
 		finish(w, "/owner/detach", owner.DetachOwner(r.Context(), request.SessionID))
 	})
 
+	handle("/owner/human", func(w http.ResponseWriter, r *http.Request, owner browser.OwnerTabs) {
+		var request browser.EmbeddedSessionRequest
+		if !decode(w, r, &request) || !needSession(w, request.SessionID) {
+			return
+		}
+		finish(w, "/owner/human", owner.MarkOwnerHuman(r.Context(), request.SessionID))
+	})
+
 	handle("/owner/navigations", func(w http.ResponseWriter, r *http.Request, owner browser.OwnerTabs) {
 		var request browser.OwnerNavigationsRequest
 		if !decode(w, r, &request) || !needSession(w, request.SessionID) {
