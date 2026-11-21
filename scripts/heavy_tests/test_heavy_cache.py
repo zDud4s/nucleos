@@ -302,10 +302,20 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(r.get("src_state"), tree, r)
 
     def test_state_cost_is_small(self) -> None:
-        t = time.time()
+        # Cost is counted in git invocations (load-independent), not wall time: a fixed
+        # handful, never one per file or per entry.
+        calls: list[tuple] = []
+        real = hc._git
+
+        def counting(cwd, *args, **kw):
+            calls.append(args)
+            return real(cwd, *args, **kw)
+
+        hc._git = counting
+        self.addCleanup(setattr, hc, "_git", real)
         st = hc.source_state(str(self.repo))
         self.assertIsNotNone(st)
-        self.assertLess(time.time() - t, 5)
+        self.assertLessEqual(len(calls), 6, calls)
 
     def test_store_is_bounded(self) -> None:
         old = hc.MAX_ENTRIES
