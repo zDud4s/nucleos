@@ -18,11 +18,11 @@ use serde_json::{Value, json};
 
 use crate::auth::{ApiTokenLevel, Scope};
 use crate::state::AppState;
+use crate::task_claims::list_compact::{CompactQuery, list_compact};
 use crate::task_claims::{
     ClaimOutcome, Closer, Holder, HolderKind, NewTask, Reporter, Status, TaskKind, TaskRow,
     competence, keys, offers, sessions, store,
 };
-use crate::task_claims::list_compact::{CompactQuery, list_compact};
 
 /// The result of resolving one `cwd`: `(project_id, canonical worktree root)`, or `None` when no
 /// project on the roster is rooted there.
@@ -1845,12 +1845,7 @@ mod tests {
         // Owner, no session: the refusal is about the checkout (not on the roster), never about a
         // missing session. Registering a project in a unit test is not available here, so this
         // pins the error `list_in` can raise.
-        let refused = list_in(
-            &pool,
-            &Scope::Control,
-            Some(&cwd),
-            &CompactQuery::default(),
-        )
+        let refused = list_in(&pool, &Scope::Control, Some(&cwd), &CompactQuery::default())
             .await
             .unwrap_err();
         assert_eq!(refused.0, StatusCode::NOT_FOUND);
