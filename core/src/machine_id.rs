@@ -10,16 +10,42 @@ const KEY: &str = "machine.id";
 
 /// The machine id, generated and stored on first use. Later calls (and restarts on the same db)
 /// return the same value; two racing first calls agree because the insert keeps the first row.
+///
+/// When this call creates the id it also stamps every row of the replicated tables that has no
+/// machine id yet (rows written before the id existed), in the same transaction.
 pub async fn get_or_create(pool: &SqlitePool) -> sqlx::Result<String> {
-    sqlx::query("INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?, ?)")
+    let mut tx = pool.begin().await?;
+    let created = sqlx::query("INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?, ?)")
         .bind(KEY)
         .bind(crate::auth::generate_uuid_v4())
-        .execute(pool)
-        .await?;
-    sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = ?")
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0;
+    let id: String = sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = ?")
         .bind(KEY)
-        .fetch_one(pool)
-        .await
+        .fetch_one(&mut *tx)
+        .await?;
+    if created {
+        sqlx::query("UPDATE runs SET machine_id = ? WHERE machine_id IS NULL")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE devtime_sessions SET machine_id = ? WHERE machine_id IS NULL")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE quota_readings SET machine_id = ? WHERE machine_id IS NULL")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE workflow_records SET machine_id = ? WHERE machine_id IS NULL")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -51,6 +77,15 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+            // Creating the id also stamps these tables, so a hand-built db needs them.
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS runs (machine_id TEXT)",
+                "CREATE TABLE IF NOT EXISTS devtime_sessions (machine_id TEXT)",
+                "CREATE TABLE IF NOT EXISTS quota_readings (machine_id TEXT)",
+                "CREATE TABLE IF NOT EXISTS workflow_records (machine_id TEXT)",
+            ] {
+                sqlx::query(sql).execute(&pool).await.unwrap();
+            }
             pool
         };
         let first_pool = open().await;
@@ -60,9 +95,9 @@ mod tests {
         assert_eq!(get_or_create(&second_pool).await.unwrap(), first);
     }
 
-    #[tokio::test]
-    async fn existing_rows_are_stamped_with_the_local_machine_id() {
-        let pool = crate::testdb::pool_migrated_through(319).await;
+    /// One row in each replicated table, written the way a pre-0320 install wrote them.
+    async fn insert_old_rows(pool: &SqlitePool) {
+        let pool = pool.clone();
         sqlx::query("INSERT INTO runs (prompt, status, created_at) VALUES ('p', 'completed', 't')")
             .execute(&pool)
             .await
@@ -88,22 +123,49 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+    }
+
+    async fn assert_every_table_stamped_with(pool: &SqlitePool, id: &str) {
+        for (table, sql) in [
+            ("runs", "SELECT machine_id FROM runs"),
+            ("devtime_sessions", "SELECT machine_id FROM devtime_sessions"),
+            ("quota_readings", "SELECT machine_id FROM quota_readings"),
+            ("workflow_records", "SELECT machine_id FROM workflow_records"),
+        ] {
+            let stamped: Vec<Option<String>> =
+                sqlx::query_scalar(sql).fetch_all(pool).await.unwrap();
+            assert_eq!(stamped, vec![Some(id.to_string())], "{table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_rows_are_stamped_by_the_migration_when_the_id_already_existed() {
+        let pool = crate::testdb::pool_migrated_through(319).await;
+        insert_old_rows(&pool).await;
+        sqlx::query("INSERT INTO schema_meta (key, value) VALUES ('machine.id', 'existing-id')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::testdb::apply_migrations_after(&pool, 319).await;
+
+        assert_every_table_stamped_with(&pool, "existing-id").await;
+        assert_eq!(get_or_create(&pool).await.unwrap(), "existing-id");
+    }
+
+    #[tokio::test]
+    async fn existing_rows_are_stamped_when_the_id_is_first_created() {
+        let pool = crate::testdb::pool_migrated_through(319).await;
+        insert_old_rows(&pool).await;
         crate::testdb::apply_migrations_after(&pool, 319).await;
 
         let id = get_or_create(&pool).await.unwrap();
-        for table in ["runs", "devtime_sessions", "quota_readings", "workflow_records"] {
-            let stamped: Vec<Option<String>> =
-                sqlx::query_scalar(&format!("SELECT machine_id FROM {table}"))
-                    .fetch_all(&pool)
-                    .await
-                    .unwrap();
-            assert_eq!(stamped, vec![Some(id.clone())], "{table}");
-        }
+        assert_every_table_stamped_with(&pool, &id).await;
     }
 
     #[tokio::test]
     async fn a_new_row_gets_the_local_machine_id_without_the_writer_knowing() {
         let pool = crate::testdb::fresh_pool().await;
+        let id = get_or_create(&pool).await.unwrap();
         sqlx::query("INSERT INTO runs (prompt, status, created_at) VALUES ('p', 'running', 't')")
             .execute(&pool)
             .await
@@ -112,20 +174,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(stamped, Some(get_or_create(&pool).await.unwrap()));
-    }
-
-    #[tokio::test]
-    async fn the_seeded_id_is_a_version_4_uuid() {
-        let pool = crate::testdb::fresh_pool().await;
-        let seeded: String =
-            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'machine.id'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(seeded.len(), 36);
-        assert_eq!(seeded.as_bytes()[14], b'4');
-        assert_eq!(get_or_create(&pool).await.unwrap(), seeded);
+        assert_eq!(stamped, Some(id));
     }
 
     #[tokio::test]
