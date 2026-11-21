@@ -22,6 +22,22 @@ pub(crate) fn agent_args(proxy_addr: &str, port: u16) -> Vec<String> {
     ]
 }
 
+/// The extra browser arguments of the owner environment (spec agente-nas-abas-do-dono §1): CDP on a
+/// loopback port and the same empty-in-practice origin allow-list as the agent environment, and
+/// NO proxy and no loopback rule: the owner's normal browsing must not change. This is the one
+/// place the owner's CDP flags are spelled, so a failed spike (phase 0 a) changes only this.
+pub(crate) fn owner_args(port: u16) -> Vec<String> {
+    vec![
+        format!("--remote-debugging-port={port}"),
+        "--remote-allow-origins=http://127.0.0.1:1".to_string(),
+    ]
+}
+
+/// The CDP HTTP endpoint of an environment listening on `port`, as `register` carries it.
+pub(crate) fn cdp_http_of(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
 /// A free TCP port on the loopback interface. The listener is dropped before returning, so the
 /// port is only free at that instant.
 pub(crate) fn free_loopback_port() -> Result<u16, String> {
@@ -108,6 +124,19 @@ mod tests {
                 "--remote-allow-origins=http://127.0.0.1:1".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn owner_args_are_cdp_only_without_proxy() {
+        assert_eq!(
+            owner_args(9333),
+            vec![
+                "--remote-debugging-port=9333".to_string(),
+                "--remote-allow-origins=http://127.0.0.1:1".to_string(),
+            ]
+        );
+        assert!(owner_args(9333).iter().all(|a| !a.contains("proxy")));
+        assert_eq!(cdp_http_of(9333), "http://127.0.0.1:9333");
     }
 
     #[test]

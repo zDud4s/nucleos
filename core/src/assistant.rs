@@ -86,6 +86,25 @@ pub fn window_of(asked: Option<i64>) -> i64 {
         .clamp(CONTEXT_WINDOW_TOKENS, LARGEST_WINDOW_TOKENS)
 }
 
+/// The window a chat reports and compacts against: the real local window for the local brain,
+/// `window_of` for every other.
+pub fn window_for(brain: Option<crate::chats::Brain>, asked: Option<i64>) -> i64 {
+    window_for_with(brain, asked, crate::models::local_ctx::local_chat_window())
+}
+
+/// PURE core of [`window_for`]: `local_window` is what the local engine runs in, `None` when it
+/// declares none (then the local brain keeps the default, as before).
+pub fn window_for_with(
+    brain: Option<crate::chats::Brain>,
+    asked: Option<i64>,
+    local_window: Option<i64>,
+) -> i64 {
+    match (brain, local_window) {
+        (Some(crate::chats::Brain::Local), Some(local)) => local,
+        _ => window_of(asked),
+    }
+}
+
 /// The session a chat's next turn resumes, or `None` when it must start clean.
 ///
 /// The `NOT EXISTS` is the second half of the barrier `hooks.rs` opens. That one refuses to let a
@@ -1425,6 +1444,42 @@ mod tests {
             LARGEST_WINDOW_TOKENS,
             "a window larger than the model's is a promise the model cannot keep"
         );
+    }
+
+    /// The local brain reports the window it really runs in; hosted brains keep their own.
+    #[test]
+    fn a_local_chat_reports_the_local_models_window() {
+        use crate::chats::Brain;
+        assert_eq!(
+            window_for_with(Some(Brain::Local), None, Some(8192)),
+            8192,
+            "not the 140k floor window_of applies to hosted chats"
+        );
+        assert_eq!(
+            window_for_with(Some(Brain::Local), Some(180_000), Some(8192)),
+            8192,
+            "a picked-up CLI window says nothing about the local model"
+        );
+        // Under the test default the shared Ollama `num_ctx` is 8192.
+        assert_eq!(window_for(Some(Brain::Local), None), 8192);
+        assert_eq!(
+            window_for_with(Some(Brain::Local), None, None),
+            CONTEXT_WINDOW_TOKENS,
+            "an undeclared OpenAI-compatible window falls back to the old default"
+        );
+    }
+
+    #[test]
+    fn hosted_chats_still_report_their_own_window() {
+        use crate::chats::Brain;
+        for brain in [Some(Brain::Cloud), Some(Brain::OpenRouter), None] {
+            assert_eq!(
+                window_for_with(brain, None, Some(8192)),
+                CONTEXT_WINDOW_TOKENS
+            );
+            assert_eq!(window_for_with(brain, Some(180_000), Some(8192)), 180_000);
+            assert_eq!(window_for(brain, Some(900_000)), LARGEST_WINDOW_TOKENS);
+        }
     }
 
     /// A conversation too large to resume is still continued, from what it was handed.
