@@ -4179,7 +4179,7 @@ export function answer(path: string, init?: RequestInit): unknown {
   }
   if (path === "/config/capture" && init?.method === undefined) return { answer_days: 5, digest_hour: 18 };
   if (path === "/capture-digests") return [];
-  if (path === "/config/embedding" && init?.method === undefined) return { model: "nomic-embed-text" };
+  if (path === "/config/embedding" && init?.method === undefined) return { model: "qwen3-embedding:0.6b" };
   if (path === "/config/secrets" && init?.method === undefined) return { secrets: MACHINE_SECRETS };
   if (route === "/notifications/policy") {
     const channel = query.get("channel");

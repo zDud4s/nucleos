@@ -10,10 +10,9 @@ use sqlx::SqlitePool;
 
 use super::{LinkError, NOTE_COLUMNS, NoteError, OwnerNote, TARGET_KINDS};
 
-/// Weight of the embedding signal: the cosine itself, once it clears [`EMBEDDING_FLOOR`].
+/// Weight of the embedding signal: the cosine itself, once it clears the model's `related_floor`
+/// (`embed::Thresholds`).
 const EMBEDDING_WEIGHT: f64 = 0.5;
-/// Cosines below this are noise between unrelated texts and add neither score nor a reason.
-const EMBEDDING_FLOOR: f64 = 0.5;
 /// Weight of the first shared `(target_kind, target_ref)`.
 const SHARED_BASE: f64 = 0.3;
 /// Each further shared target adds this much, up to [`SHARED_EXTRA_MAX`] extra targets.
@@ -188,6 +187,8 @@ async fn gather_embeddings(
     let Some(source_vector) = crate::embed::decode(&blob, dim) else {
         return Ok(());
     };
+    // Cosines below the floor are noise between unrelated texts and add neither score nor a reason.
+    let floor = crate::embed::Thresholds::for_model(&model).related_floor;
     let others: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(
         "SELECT e.note_id, e.dim, e.vector
          FROM owner_note_embeddings e JOIN owner_notes n ON n.id = e.note_id
@@ -205,7 +206,7 @@ async fn gather_embeddings(
             continue;
         };
         let cosine = f64::from(cosine);
-        if cosine >= EMBEDDING_FLOOR {
+        if cosine >= floor {
             signals.entry(note_id).or_default().embedding = Some(cosine.min(1.0));
         }
     }
@@ -407,6 +408,24 @@ mod tests {
 
         // From the other model's side the picture is the mirror: nobody shares its model.
         assert!(related(&pool, other, 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cosine_of_040_relates_qwen3_notes_but_not_nomic_ones() {
+        let pool = crate::testdb::fresh_pool().await;
+        let (qa, qb) = (note(&pool, "one").await, note(&pool, "two").await);
+        let (na, nb) = (note(&pool, "three").await, note(&pool, "four").await);
+        // cosine([1, 0], [0.4, 0.9165]) is about 0.40: above the qwen3 floor, below the nomic one.
+        embed(&pool, qa, "qwen3-embedding:0.6b", &[1.0, 0.0]).await;
+        embed(&pool, qb, "qwen3-embedding:0.6b", &[0.4, 0.9165]).await;
+        embed(&pool, na, "nomic-embed-text", &[1.0, 0.0]).await;
+        embed(&pool, nb, "nomic-embed-text", &[0.4, 0.9165]).await;
+
+        let qwen = related(&pool, qa, 10).await.unwrap();
+        assert_eq!(qwen.len(), 1);
+        assert_eq!(qwen[0].note.id, qb);
+        assert_eq!(qwen[0].reasons, vec!["embedding"]);
+        assert!(related(&pool, na, 10).await.unwrap().is_empty());
     }
 
     #[tokio::test]

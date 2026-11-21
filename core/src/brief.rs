@@ -360,7 +360,7 @@ pub async fn of_with(
     let mut query_embedded = false;
     if let Some(embedder) = embedder {
         let text = format!("{query}\n{}", context.files.join("\n"));
-        match tokio::time::timeout(deadline, embedder.embed(&text)).await {
+        match tokio::time::timeout(deadline, embedder.embed_query(&text)).await {
             Ok(Ok(query_vector)) => {
                 match crate::embed::vectors_for(pool, &candidate_ids, embedder.model()).await {
                     Ok(vectors) => {

@@ -127,7 +127,7 @@
       "x-widget": "model-picker"
     },
     "embedding_model": {
-      "default": "nomic-embed-text",
+      "default": "qwen3-embedding:0.6b",
       "description": "The Ollama model that embeds knowledge rows (spec 5.4, D6). Embeddings are always local:\nno text of a project leaves the machine for this.",
       "type": "string"
     },
