@@ -859,6 +859,12 @@ async fn daemon_main() -> std::process::ExitCode {
                 None,
             ),
         };
+    // The window a local chat reports: the shared Ollama `num_ctx`, or what the OpenAI-compatible
+    // engine declares.
+    models::local_ctx::init_local_engine_window(
+        local_engine == config::LocalEngine::OpenAiCompatible,
+        local_context_tokens,
+    );
 
     // Assembles the assistant that answers a turn from what was just resolved above — one factory
     // in place of the two singletons `local_assistant`/`hosted_assistant` used to be. No production
