@@ -839,13 +839,13 @@ func (d *Driver) Handoff(ctx context.Context, id browser.SessionID, reason strin
 
 // Close ends one session's target.
 func (d *Driver) Close(ctx context.Context, id browser.SessionID) error {
+	// The owner's tab is not ours to close: closing the session lets go of it, human-marked or not.
+	if d.owner != nil {
+		return d.detachOwner(ctx, id)
+	}
 	entry, err := d.lookup(id)
 	if err != nil {
 		return err
-	}
-	// The owner's tab is not ours to close: closing the session lets go of it.
-	if d.owner != nil {
-		return d.detachOwner(ctx, id)
 	}
 	// Before the target goes: Chromium then reports it destroyed, and that is not the person closing
 	// the window.

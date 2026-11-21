@@ -79,6 +79,7 @@ type Fake struct {
 	OwnerPolled    []time.Duration
 	OwnerAnswered  []OwnerAnswerRequest
 	OwnerSites     []OwnerSitesRequest
+	OwnerHuman     []SessionID
 	OwnerSuspended []SuspendedNavigation // what OwnerNavigations answers, once
 	OwnerSite      string                // the site AttachOwner reports
 	// OwnerErr, if set, is what all five owner methods fail with.

@@ -187,6 +187,25 @@ func TestOwnerDetachAnswerAndSitesAre204(t *testing.T) {
 	}
 }
 
+func TestOwnerHumanIs204AndUnknownSessionIs404(t *testing.T) {
+	fake := &browser.Fake{}
+	server := ownerServer(t, fake)
+	var reply browser.OwnerAttachReply
+	attach := post(t, server, "/owner/attach", browser.OwnerAttachRequest{CDPHTTP: "http://127.0.0.1:9222", TargetID: "T1"}, true)
+	if err := json.NewDecoder(attach.Body).Decode(&reply); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got := post(t, server, "/owner/human", browser.EmbeddedSessionRequest{SessionID: reply.Session.ID}, true).StatusCode; got != http.StatusNoContent {
+		t.Errorf("human: got %d", got)
+	}
+	if got := post(t, server, "/owner/human", browser.EmbeddedSessionRequest{SessionID: "nope"}, true).StatusCode; got != http.StatusNotFound {
+		t.Errorf("unknown: got %d", got)
+	}
+	if len(fake.OwnerHuman) != 2 {
+		t.Errorf("human = %v", fake.OwnerHuman)
+	}
+}
+
 // TestOwnerRoutesAreSafeUnderConcurrentRequests guards the per-request decode: a request value shared
 // between calls would be a data race (run with -race).
 func TestOwnerRoutesAreSafeUnderConcurrentRequests(t *testing.T) {

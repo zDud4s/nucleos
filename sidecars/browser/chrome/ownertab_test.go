@@ -402,6 +402,28 @@ func TestOwnerNavigationsPollTimesOutEmpty(t *testing.T) {
 	}
 }
 
+func TestOwnerMarkedHumanRefusesVerbsButStillDetaches(t *testing.T) {
+	fake, driver, id := attachedOwner(t)
+	if err := driver.MarkOwnerHuman(context.Background(), id); err != nil {
+		t.Fatalf("mark human: %v", err)
+	}
+	if _, err := driver.Snapshot(context.Background(), id, browser.SnapshotRequest{}); !errors.Is(err, browser.ErrPersonIsDriving) {
+		t.Errorf("snapshot after mark = %v, want ErrPersonIsDriving", err)
+	}
+	if _, err := driver.Act(context.Background(), id, browser.Action{Kind: browser.ActionClick, Ref: "e1"}); !errors.Is(err, browser.ErrPersonIsDriving) {
+		t.Errorf("act after mark = %v, want ErrPersonIsDriving", err)
+	}
+	if fake.IndexOf("Target.detachFromTarget") >= 0 {
+		t.Fatal("marking human detached the tab")
+	}
+	if err := driver.Close(context.Background(), id); err != nil {
+		t.Fatalf("close after mark: %v", err)
+	}
+	if fake.IndexOf("Target.detachFromTarget") < 0 {
+		t.Fatalf("not detached: %v", fake.Methods())
+	}
+}
+
 func TestNonOwnerDriverRefusesOwnerCalls(t *testing.T) {
 	_, conn := dial(t)
 	driver := newDriver(conn, projectPolicy())
