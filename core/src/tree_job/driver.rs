@@ -471,16 +471,16 @@ async fn at_work(
                 return Ok(());
             }
         }
-        // No report and no run yet: the node has not started, there is nothing to act on.
+        // No report and no run yet: nothing to do until the node's run starts.
         None => return Ok(()),
-        // Any other outcome would stall the branch silently, so it is logged.
+        // A result this driver has no step for must not stall the branch silently.
         Some(other) => {
             tracing::warn!(
                 job = %job.id,
-                branch = %name,
-                %node,
-                outcome = other,
-                "tree driver ignores a branch whose node ended with an unhandled outcome"
+                branch = name,
+                node = %node,
+                state = other,
+                "tree driver has no step for this node result: the branch is left as it is"
             );
             return Ok(());
         }
