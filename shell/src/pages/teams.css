@@ -1688,11 +1688,11 @@
 }
 
 /* One unit for the text and the box geometry: the chart sizes itself in em, off this. */
-/* A chart wider than the panel shrinks to fit it; `height: auto` keeps the aspect, or the fixed
-   height attribute would leave empty bands above and below the shrunken drawing. */
+/* A chart wider than the panel keeps its own width and the panel scrolls it sideways — the page
+   never does. Shrinking a large roster to fit would make its text unreadable. */
 .teams-org-svg {
   display: block;
-  max-width: 100%;
+  max-width: none;
   height: auto;
   margin-inline: auto;
   font-size: var(--text-sm);
@@ -1812,6 +1812,11 @@
 
 .teams-org-failed .teams-org-box {
   stroke: var(--tone-danger-border);
+}
+
+/* The placeholder for work whose run has not answered yet: dashed, like work not started. */
+.teams-org-reading .teams-org-box {
+  stroke-dasharray: 3 3;
 }
 
 /* Not started is a resting state and has no tone. */
