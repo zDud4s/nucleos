@@ -258,6 +258,9 @@ struct CodeBody {
     /// Pair an owner device. Needs an explicit `admin` access level, and only the host mints it.
     #[serde(default)]
     owner: Option<bool>,
+    /// `browser` (default) or `node`: a node code pairs a daemon with its central, read-only.
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 /// `POST /remote/pairing-codes`: the owner mints a code, shown once, at `access_level` (read-only
@@ -274,6 +277,15 @@ async fn post_pairing_code(
         return refusal(StatusCode::BAD_REQUEST, "invalid_device_name").into_response();
     }
     let owner = body.owner.unwrap_or(false);
+    let kind = body.kind.as_deref().unwrap_or(crate::remote::KIND_BROWSER);
+    if kind != crate::remote::KIND_BROWSER && kind != crate::remote::KIND_NODE {
+        return refusal(StatusCode::BAD_REQUEST, "invalid_kind").into_response();
+    }
+    if kind == crate::remote::KIND_NODE
+        && (owner || body.access_level.is_some_and(|l| l != ApiTokenLevel::ReadOnly))
+    {
+        return refusal(StatusCode::BAD_REQUEST, "node_needs_read_only").into_response();
+    }
     if owner && device.is_some() {
         return refusal(StatusCode::FORBIDDEN, "owner_code_needs_the_host").into_response();
     }
@@ -288,10 +300,11 @@ async fn post_pairing_code(
     // Least privilege: a code minted without an explicit level pairs a read-only device. Admin has
     // to be asked for by name.
     let level = body.access_level.unwrap_or(ApiTokenLevel::ReadOnly);
-    match crate::remote::create_pairing_code_for(
+    match crate::remote::create_pairing_code_of_kind(
         &state.pool,
         level,
         owner,
+        kind,
         &body.device_name,
         chrono::Utc::now(),
     )
@@ -890,7 +903,7 @@ mod tests {
                 axum::http::Method::DELETE,
             ] {
                 assert!(
-                    !crate::auth::remote_device_permits(level, false, &method, "/remote/setup"),
+                    !crate::auth::remote_device_permits(level, false, false, &method, "/remote/setup"),
                     "{level:?} {method}"
                 );
             }
@@ -902,6 +915,7 @@ mod tests {
             access_level: level,
             device_name: "laptop".to_string(),
             owner,
+            kind: None,
         })
     }
 
@@ -911,6 +925,9 @@ mod tests {
         for owner_device in [false, true] {
             let device = RemoteDevice {
                 id: 3,
+                device_id: 3,
+                node: false,
+                machine_id: None,
                 owner: owner_device,
                 stepped_up: true,
             };

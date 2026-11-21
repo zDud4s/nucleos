@@ -4,10 +4,12 @@
 
 use super::*;
 
-use axum::routing::put;
+use axum::routing::{post, put};
 
 use crate::central::role::{self, Role};
 
+mod hello;
+mod join;
 mod rules;
 
 /// Role bodies are a single word.
@@ -21,6 +23,8 @@ pub(super) fn routes() -> Router<AppState> {
             put(put_role).layer(DefaultBodyLimit::max(ROLE_BODY_LIMIT)),
         )
         .merge(rules::routes())
+        .merge(join::routes())
+        .merge(hello::routes())
 }
 
 /// Only the control token: not an API key of any level, not a run, not a paired device. The same
@@ -220,6 +224,76 @@ mod tests {
         let (status, text) = send(&app, "GET", "/central/rules", CONTROL, None, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&text)["protocol"], crate::central::PROTOCOL_VERSION);
+    }
+
+    #[tokio::test]
+    async fn put_rules_refuses_an_inverted_window() {
+        let state = test_state().await;
+        role::set(&state.pool, Role::Central).await.unwrap();
+        let app = router(state);
+        let body = serde_json::json!({ "min_protocol": 2, "max_protocol": 1 });
+        let (status, text) = send(&app, "PUT", "/central/rules", CONTROL, None, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&text)["refusal"], "invalid_window");
+    }
+
+    /// Pairs a node device (read-only, kind `node`) and returns its session secret.
+    async fn pair_node(state: &AppState) -> String {
+        let created = crate::remote::create_pairing_code_of_kind(
+            &state.pool,
+            ApiTokenLevel::ReadOnly,
+            false,
+            crate::remote::KIND_NODE,
+            "tower",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        match crate::remote::exchange(&state.pool, &created.code, chrono::Utc::now()).await {
+            Ok(paired) => paired.session,
+            Err(_) => panic!("a fresh code must exchange"),
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_binds_the_machine_id_once_and_refuses_a_different_one() {
+        let state = test_state().await;
+        role::set(&state.pool, Role::Central).await.unwrap();
+        let key = mint_service_token(&state.pool, Service::Remote)
+            .await
+            .unwrap();
+        let session = pair_node(&state).await;
+        let pool = state.pool.clone();
+        let app = router(state);
+        let hello = |id: &'static str| {
+            let app = app.clone();
+            let key = key.clone();
+            let session = session.clone();
+            async move {
+                send(
+                    &app,
+                    "POST",
+                    "/central/hello",
+                    &key,
+                    Some(&session),
+                    Some(serde_json::json!({ "machine_id": id, "protocol": 1 })),
+                )
+                .await
+            }
+        };
+        let (status, text) = hello("machine-a").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(json(&text)["protocol"], crate::central::PROTOCOL_VERSION);
+        let (status, _) = hello("machine-a").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, text) = hello("machine-b").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json(&text)["refusal"], "machine_mismatch");
+        let bound: Option<String> = sqlx::query_scalar("SELECT machine_id FROM remote_devices")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(bound.as_deref(), Some("machine-a"));
     }
 
     #[tokio::test]

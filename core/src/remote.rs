@@ -106,12 +106,30 @@ pub async fn create_pairing_code(
     create_pairing_code_for(pool, level, false, device_name, now).await
 }
 
+/// The `kind` of an ordinary paired browser.
+pub const KIND_BROWSER: &str = "browser";
+/// The `kind` of a node daemon paired with its central: it reaches only the node routes.
+pub const KIND_NODE: &str = "node";
+
 /// [`create_pairing_code`] with the owner flag. `owner` only counts at the Admin level: any other
 /// level stores `0`, so a code without Admin can never produce an owner device.
 pub async fn create_pairing_code_for(
     pool: &SqlitePool,
     level: ApiTokenLevel,
     owner: bool,
+    device_name: &str,
+    now: DateTime<Utc>,
+) -> Result<CreatedCode, sqlx::Error> {
+    create_pairing_code_of_kind(pool, level, owner, KIND_BROWSER, device_name, now).await
+}
+
+/// [`create_pairing_code_for`] with the device kind: [`KIND_BROWSER`] or [`KIND_NODE`]. The kind
+/// travels with the code into the device the exchange creates.
+pub async fn create_pairing_code_of_kind(
+    pool: &SqlitePool,
+    level: ApiTokenLevel,
+    owner: bool,
+    kind: &str,
     device_name: &str,
     now: DateTime<Utc>,
 ) -> Result<CreatedCode, sqlx::Error> {
@@ -224,8 +242,8 @@ pub async fn exchange(
         return Err(ExchangeError::Invalid);
     }
 
-    let (level_text, name, owner_flag): (String, String, i64) = sqlx::query_as(
-        "SELECT access_level, device_name, owner FROM pairing_codes WHERE code_hash = ?",
+    let (level_text, name, owner_flag, kind): (String, String, i64, String) = sqlx::query_as(
+        "SELECT access_level, device_name, owner, kind FROM pairing_codes WHERE code_hash = ?",
     )
     .bind(&hash)
     .fetch_one(&mut *tx)
@@ -269,6 +287,10 @@ pub struct Device {
     /// The session holds a live step-up: `stepup_until` is in the future and no further away than
     /// [`STEP_UP_WINDOW`]. Anything else in the column (absent, unparseable, too far ahead) is false.
     pub stepped_up: bool,
+    /// [`KIND_BROWSER`] or [`KIND_NODE`].
+    pub kind: String,
+    /// The machine a node device is bound to (`POST /central/hello`); `None` until bound.
+    pub machine_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -304,6 +326,8 @@ type DeviceRow = (
     Option<String>,
     i64,
     Option<String>,
+    String,
+    Option<String>,
 );
 
 /// Looks a session secret up and checks it is revoked, expired or idle for none of the reasons.
@@ -320,8 +344,18 @@ pub async fn authenticate(
     .bind(hash_secret(session_secret))
     .fetch_optional(pool)
     .await?;
-    let Some((id, name, level_text, created_text, seen_text, revoked, owner_flag, stepup_text)) =
-        row
+    let Some((
+        id,
+        name,
+        level_text,
+        created_text,
+        seen_text,
+        revoked,
+        owner_flag,
+        stepup_text,
+        kind,
+        machine_id,
+    )) = row
     else {
         return Err(SessionError::Invalid);
     };
@@ -353,6 +387,8 @@ pub async fn authenticate(
         expires_at: stamp(created + SESSION_ABSOLUTE),
         owner: owner_flag != 0 && level == ApiTokenLevel::Admin,
         stepped_up,
+        kind,
+        machine_id,
     })
 }
 
@@ -769,6 +805,30 @@ mod tests {
         assert_eq!(device.level, ApiTokenLevel::Admin);
         assert!(!device.owner);
         assert!(!list_devices(&pool).await.unwrap()[0].owner);
+    }
+
+    #[tokio::test]
+    async fn a_node_code_exchanges_into_a_node_device() {
+        let pool = pool().await;
+        let code = create_pairing_code_of_kind(
+            &pool,
+            ApiTokenLevel::ReadOnly,
+            false,
+            KIND_NODE,
+            "tower",
+            t0(),
+        )
+        .await
+        .unwrap();
+        let paired = exchange(&pool, &code.code, t0()).await.unwrap();
+        let device = authenticate(&pool, &paired.session, t0()).await.unwrap();
+        assert_eq!(device.kind, "node");
+        assert_eq!(device.machine_id, None);
+
+        // An ordinary code stays a browser device.
+        let plain = paired_with(&pool, ApiTokenLevel::ReadOnly, false).await;
+        let browser = authenticate(&pool, &plain.session, t0()).await.unwrap();
+        assert_eq!(browser.kind, "browser");
     }
 
     #[tokio::test]
@@ -1217,6 +1277,7 @@ mod tests {
         ] {
             assert!(!crate::auth::remote_device_permits(
                 level,
+                false,
                 false,
                 &Method::POST,
                 "/remote/step-up/ticket/consume"

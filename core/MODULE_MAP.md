@@ -25,6 +25,7 @@ the contract, not a snapshot.
 | `crates/nucleos-base/src/supervise.rs` | Pure decisions of `--supervise`: which daemon exit is a failure, how long to pause, when to give up. |
 | `crates/nucleos-base/src/backup.rs` | Backup files: takes a consistent snapshot, verifies one, and stages a restore for the next startup to apply. |
 | `central.rs` | Central and nodes: the protocol version, the `schema_meta` keys the feature owns (`central.role`, `central.rules`, `central.rules_copy`, `central.verdict`, `central.link`) and the two helpers that read and write them. Parent of `central/`. |
+| `central/link.rs` | The node side of the link: `join` (pairing code to session, hello, rules copy, `node` role), the `NodeCredentials` trait over the OS credential store, and the origin rule. |
 | `central/role.rs` | This daemon's role (`central`, `node`, `unset`) in `schema_meta`. |
 | `central/rules.rs` | The rules the central publishes to its nodes (protocol window, workflow bundle, the central's machine id), the window check, and the node's stored copy of them. Only meaningful on the central. |
 | `machine_id.rs` | This install's stable machine id: a UUID generated at first start and kept in `schema_meta` (`machine.id` in `nucleos.db`). Unlike the pairing alias, which differs per paired machine, it is the same for every peer that asks, so a move history entry can name its destination unambiguously. |
@@ -208,6 +209,8 @@ the contract, not a snapshot.
 | `http/relay.rs` | Notifications, PII, voice, web and browser seats (`/notifications/*`, `/pii`, `/voice/*`, `/web/*`, `/browser/*`). |
 | `http/restart.rs` | `POST /system/restart`: starts the drain and, when running work has settled (or `force`), stops the daemon for a relaunch; a timed-out wait keeps it up. |
 | `http/central.rs` | Central and nodes (`/central/state`, `/central/role`): this daemon's role, control token only; module root of the `/central/*` routes, thin over `central.rs`. |
+| `http/central/join.rs` | `POST`/`DELETE /central/join`: this daemon joins a central as a node with a pairing code, or leaves it; control token only. |
+| `http/central/hello.rs` | `POST /central/hello`: a node device introduces itself; binds `remote_devices.machine_id` once (409 `machine_mismatch` after). |
 | `http/central/rules.rs` | `GET`/`PUT /central/rules`: the rules the central publishes (protocol window, workflow bundle); control token only, and `PUT` is refused with `not_central` unless the role is `central`. |
 | `http/remote.rs` | Remote access (`/remote/pair`, `/remote/session`, `/remote/logout`, `/remote/pairing-codes`, `/remote/devices*`, and the gateway-only passkey calls `/remote/passkeys*` and `/remote/step-up`): thin over `remote.rs` and `remote/passkeys.rs`; who reaches which route is decided in `auth::require_token`. |
 | `remote/passkeys.rs` | The passkeys of an owner's remote device (table `remote_passkeys`, migration 0278): `standing` (owner, step-up, credentials), `add_passkey` (owner AND (no passkey yet OR stepped up), decided inside the INSERT), `replace_passkey` (a device's own row only, the new sign count) and `open_step_up` (live owner device with a passkey). Stores the gateway's opaque credential JSON, never logs it; the WebAuthn ceremony itself is the gateway's (`sidecars/remote/serve/passkey.go`). |
