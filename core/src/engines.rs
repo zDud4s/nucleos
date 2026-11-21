@@ -15,6 +15,7 @@ use crate::config::{ModelsConfig, SeatKind};
 use crate::execution::runner::CommandRunner;
 use crate::models::model_catalog::Discovered;
 
+pub mod adapters;
 pub mod agy;
 mod agy_setting;
 // Sibling files of this one (not under `engines/`): the descriptor data and the per-unit config dir.
@@ -1156,6 +1157,7 @@ pub mod agy_test_support {
             agents: Vec::new(),
             append_system_prompt: None,
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             messages: None,

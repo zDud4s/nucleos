@@ -3,6 +3,8 @@ import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router"
 import { validateSystemSearch } from "./systemSearch";
 import { apiFetch, isApiRefusal } from "../data/client";
 import { keys } from "../data/keys";
+import { useSandboxStatus, type SandboxStatus } from "../data/sandbox";
+import { sandboxTone } from "../ui/sandbox-tone";
 import { registerPrefetcher } from "../lib/prefetch";
 import { formatBytes } from "../data/files";
 import { routeTriple, useRouteReport, type RoutePair } from "../data/route";
@@ -40,15 +42,12 @@ import {
   type BackupInfo,
   type BudgetChange,
   type BudgetView,
-  type CalendarConfig,
   type CreatedApiToken,
-  type EmailConfig,
   type HealthReadout,
   type PiiTallyRow,
   type QuotaBrakeView,
   type SidecarState,
   type SubsystemReadout,
-  type VoiceConfig,
 } from "../data/system";
 import {
   Badge,
@@ -85,7 +84,11 @@ import {
 import { RemoteDevices } from "../system/RemoteDevices";
 import { Autostart } from "../system/Autostart";
 import { RestartDaemon } from "../system/RestartDaemon";
-import { MachineSettings } from "./MachineSettings";
+import { MachineSettings, SecretControl } from "./MachineSettings";
+import { useMachineSecrets } from "../data/secrets";
+import { SettingsForm } from "../settings/SettingsForm";
+import type { SettingsGroup } from "../settings/FieldNode";
+import { ChannelTiles, type ChannelTile } from "../channels/ChannelDetail";
 import { ChannelsView, type ChannelConfigEntry } from "./ChannelsView";
 import { RestartSidecar } from "../channels/RestartSidecar";
 import { NotificationsView } from "./NotificationsView";
@@ -103,7 +106,7 @@ registerPrefetcher("/system", (qc) =>
 import { DAEMON_NAME } from "../copy";
 import { percentText } from "../lib/format";
 import { plural } from "../lib/plural";
-import { BackupRowsSkeleton, ConfigFactsSkeleton, PiiTableSkeleton, TokenRowsSkeleton } from "../system/SkeletonLists";
+import { BackupRowsSkeleton, PiiTableSkeleton, TokenRowsSkeleton } from "../system/SkeletonLists";
 
 /**
  * System — the machine's own state, not a project's.
@@ -296,18 +299,51 @@ function HealthView({
   return (
     <>
       <HealthReadoutPanel health={health} />
-      <RouterReportPanel />
       <SidecarCardsPanel sidecars={sidecars} />
+      <RouterReportPanel />
     </>
   );
 }
 
-/** How a subsystem's detail reads in the strip tooltip and the drawer: the reason, then its tallies. */
+const SANDBOX_LABELS: Record<SandboxStatus["state"], string> = {
+  no_backend: "Not implemented",
+  off: "Off",
+  armed: "Armed",
+  refused: "Refused",
+};
+
+/** One small line in the Subsystems panel: the OS sandbox's state as a badge, with the explanation in a Tip. */
+function SandboxLine() {
+  const status = useSandboxStatus();
+  if (status.data === undefined) return null;
+  const tone = sandboxTone(status.data.state);
+  const label = SANDBOX_LABELS[status.data.state];
+  const refused = status.data.state === "refused";
+  return (
+    <div className="sy-sandbox">
+      <span>Sandbox</span>
+      <Badge tone={tone}>{label}</Badge>
+      {refused && status.data.banner !== null && <Tip name="Why it was refused" tip={<span>{status.data.banner}</span>} />}
+      <Tip
+        name="About the sandbox"
+        tip={<span>Runs are not contained by a sandbox yet. Only a refused sandbox blocks runs.</span>}
+      />
+    </div>
+  );
+}
+
+/** A daemon reason as a short phrase: `not-running` reads "Not running", `reason: low-disk-space` "Low disk space". */
+function humanizeReason(reason: string): string {
+  const words = reason.replace(/^reason:\s*/i, "").replace(/[-_]+/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** How a subsystem's detail reads in the attention rows and the drawer: the reason, then its tallies. */
 function subsystemDetail(row: SubsystemReadout): string {
   const tallies = subsystemCounts(row)
     .filter((count) => !count.instant)
     .map((count) => `${count.label} ${String(count.value)}`);
-  const parts = [row.reason === undefined ? null : `reason: ${row.reason}`, ...tallies];
+  const parts = [row.reason === undefined ? null : humanizeReason(row.reason), ...tallies];
   return parts.filter((part) => part !== null).join(" · ");
 }
 
@@ -322,6 +358,28 @@ function attentionNames<T>(items: readonly T[], shown: number): { head: T[]; mor
   return { head: items.slice(0, shown), more: Math.max(0, items.length - shown) };
 }
 
+interface KpiItem {
+  label: string;
+  value: string | number;
+  tone?: string;
+}
+
+/** Compact KPI tiles (the Limits tab's tile style) for a panel body. */
+function KpiTiles({ items }: { items: readonly KpiItem[] }) {
+  return (
+    <div className="sy-kpis sy-kpis-compact">
+      {items.map((item) => (
+        <div key={item.label} className="sy-kpi">
+          <dl>
+            <dt>{item.label}</dt>
+            <dd className={item.tone}>{item.value}</dd>
+          </dl>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function HealthReadoutPanel({
   health,
 }: {
@@ -334,20 +392,16 @@ function HealthReadoutPanel({
       ? [...health.data.subsystems].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       : [];
   const count = (status: SubsystemReadout["status"]) => rows.filter((row) => row.status === status).length;
-  const attention = rows.filter((row) => row.status !== "ok").sort(bySubsystemHealth);
-  // Always three slots, so the card is as tall for none as for ten.
-  const slots: (SubsystemReadout | "ok" | "more" | "empty")[] =
-    attention.length === 0
-      ? ["ok", "empty", "empty"]
-      : attention.length > 3
-        ? [attention[0], attention[1], "more"]
-        : [...attention, ...Array<"empty">(3 - attention.length).fill("empty")];
-  const stats: { label: string; value: number; tone?: string }[] = [
-    { label: "Subsystems", value: rows.length },
+  // The sidecar pillars are reported by the Sidecars panel below; the tiles still count them.
+  const attention = rows
+    .filter((row) => row.status !== "ok" && !row.name.endsWith("_sidecar"))
+    .sort(bySubsystemHealth);
+  const shown = attention.length > 4 ? attention.slice(0, 3) : attention;
+  const stats: KpiItem[] = [
     { label: "Ok", value: count("ok") },
     { label: "Degraded", value: count("degraded"), tone: count("degraded") > 0 ? "sy-stat-warn" : undefined },
     { label: "Down", value: count("down"), tone: count("down") > 0 ? "sy-stat-danger" : undefined },
-    { label: "Disabled", value: count("disabled"), tone: count("disabled") > 0 ? "sy-stat-warn" : undefined },
+    { label: "Disabled", value: count("disabled") },
   ];
   const aside = ready ? (
     <Button variant="quiet" aria-expanded={open} onClick={() => { setOpen(true); }}>
@@ -356,61 +410,44 @@ function HealthReadoutPanel({
   ) : undefined;
   return (
     <Panel title="Subsystems" aside={aside}>
+      <SandboxLine />
       {health.data === undefined && !health.isError && (
-        <>
-          {/* The stat strip's five tracks, then the three fixed attention rows (2.5rem each). */}
-          <Skeleton label="Reading the subsystems" variant="cards" count={5} gridClassName="sy-stats-skeleton" height="2.75rem" />
-          <Skeleton label="Reading the subsystems" variant="row" count={3} height="2.5rem" />
-        </>
+        <Skeleton label="Reading the subsystems" variant="cards" count={4} gridClassName="sy-kpis-skeleton" height="3.75rem" />
       )}
       {health.isError && health.data === undefined && (
         <HealthError error={health.error} />
       )}
       {health.data !== undefined && isAggregateTimeout(health.data) && (
         <Notice tone="pending" role="status">
-          The readout timed out before it could measure anything below the aggregate, so no
-          subsystem was reached. That is not the same as all of them being down.
+          The readout timed out.
+          <Tip
+            name="About the timeout"
+            tip="It could not measure anything below the aggregate, so no subsystem was reached. That is not the same as all of them being down."
+          />
         </Notice>
       )}
       {ready && (
         <>
-          <dl className="sy-router-totals sy-stats">
-            {stats.map((stat) => (
-              <div key={stat.label} className="sy-router-total">
-                <dt>{stat.label}</dt>
-                <dd className={stat.tone}>{stat.value}</dd>
-              </div>
-            ))}
-          </dl>
-          <Rows label="Subsystems" className="sy-attn">
-            {slots.map((slot, index) =>
-              slot === "empty" ? (
-                <li key={`empty-${String(index)}`} className="ui-rows-row ui-rows-row-dense sy-attn-row" aria-hidden="true" />
-              ) : slot === "ok" ? (
-                <Row key="ok" dense className="sy-attn-row">
-                  <span className="sy-attn-ok">All subsystems ok</span>
-                </Row>
-              ) : slot === "more" ? (
-                <Row key="more" dense className="sy-attn-row">
-                  <span className="sy-attn-more">+{attention.length - 2} more</span>
-                  <span className="sy-attn-tools">
-                    <Button variant="quiet" onClick={() => { setOpen(true); }}>Details</Button>
-                  </span>
-                </Row>
-              ) : (
-                <Row key={slot.name} dense className="sy-attn-row">
-                  <span className="sy-sidecar-name" title={slot.name}>{slot.name}</span>
+          <KpiTiles items={stats} />
+          {attention.length === 0 && count("ok") === rows.length && <Quiet compact says="All ok" />}
+          {attention.length > 0 && (
+            <Rows label="Subsystems" className="sy-attn">
+              {shown.map((row) => (
+                <Row key={row.name} dense className="sy-attn-row">
+                  <span className="sy-sidecar-name" title={row.name}>{row.name}</span>
                   <span className="sy-sidecar-state">
-                    <StateBadge domain="pillar" state={slot.status} />
+                    <StateBadge domain="pillar" state={row.status} />
                   </span>
-                  <span className="sy-attn-detail" title={subsystemDetail(slot)}>{subsystemDetail(slot)}</span>
-                  <span className="sy-attn-tools">
-                    <Button variant="quiet" aria-label={`Details for ${slot.name}`} onClick={() => { setOpen(true); }}>Details</Button>
-                  </span>
+                  <span className="sy-attn-detail" title={subsystemDetail(row)}>{subsystemDetail(row)}</span>
                 </Row>
-              ),
-            )}
-          </Rows>
+              ))}
+              {shown.length < attention.length && (
+                <Row dense className="sy-attn-row">
+                  <span className="sy-attn-more">+{attention.length - shown.length} more</span>
+                </Row>
+              )}
+            </Rows>
+          )}
         </>
       )}
       {open && ready && (
@@ -457,9 +494,15 @@ function HealthReadoutPanel({
   );
 }
 
-/** One side of a pair as `runner · model · effort`, skipping what is unknown. */
-function pairLabel(runner: string | null, model: string | null, effort: string | null): string {
-  return routeTriple([runner, model, effort]) ?? "unknown";
+/** One side of a pair as `model · effort` (the runner is dropped when `dropRunner`), skipping what is unknown. */
+function pairLabel(
+  runner: string | null,
+  model: string | null,
+  effort: string | null,
+  dropRunner: boolean,
+): string {
+  const label = routeTriple([dropRunner ? null : runner, model, effort]) ?? "unknown";
+  return dropRunner ? label.charAt(0).toUpperCase() + label.slice(1) : label;
 }
 
 /**
@@ -472,67 +515,77 @@ function pairLabel(runner: string | null, model: string | null, effort: string |
  * surface, in `router.yaml` (`core/src/route_report.rs`)? That sits beside the
  * subsystems readout and its `llm_router` row, not above a list of runs.
  *
- * The words are the router's own and are spelt out because the Runs page has a
- * run *mode* called "shadow" too (plan mode, no relation): here shadow is "advice
- * only" and apply is "advice applied", with the raw word kept in parentheses so
- * it still matches the file being edited.
+ * The Runs page has a run *mode* called "shadow" too (plan mode, no relation), so the
+ * panel's tip spells the router's two words out.
  *
- * Nothing at all while loading, on any failure (a 404 from an older daemon is
- * one) or when no run was routed: an empty panel would claim a router that has
- * not spoken.
+ * Loading, a failure (a 404 from an older daemon is one) and an empty window all draw the
+ * same panel with one short line, so the page does not shift when the report arrives.
  */
 function RouterReportPanel() {
   const report = useRouteReport();
   const data = report.data;
-  // Said, not silent: "the router is not configured" and "the report failed" are different
-  // facts, and a page whose thesis is that the safety layer is visible cannot omit either.
-  if (report.isError) {
-    return <Section label="Router"><Quiet says="the router report is unavailable." /></Section>;
-  }
-  if (data === undefined) return null;
-  if (data.runs <= 0) {
-    return <Section label="Router"><Quiet says="No routed runs">Nothing was routed in the last 30 days.</Quiet></Section>;
+  if (data === undefined || data.runs <= 0) {
+    return (
+      <Panel title="Router">
+        {report.isError ? (
+          <Quiet compact says="Router report unavailable" />
+        ) : data === undefined ? (
+          <Skeleton label="Reading the router report" variant="cards" count={5} gridClassName="sy-kpis-skeleton" height="3.75rem" />
+        ) : (
+          <Quiet compact says="No routed runs in the last 30 days" />
+        )}
+      </Panel>
+    );
   }
   // Among shadow runs with advice only: an apply run launched its advice and cannot disagree.
   const shadowAdvised = data.shadow_advised;
   const rate = shadowAdvised > 0 ? percentText(data.matched / shadowAdvised) : "n/a";
   const pairs: RoutePair[] = data.pairs.slice(0, 5);
-  const totals: readonly { label: string; value: string }[] = [
+  const totals: readonly KpiItem[] = [
     { label: "Routed runs", value: String(data.runs) },
-    { label: "Advice only (shadow)", value: String(data.shadow) },
-    { label: "Advice applied (apply)", value: String(data.apply) },
+    { label: "Shadow", value: String(data.shadow) },
+    { label: "Applied", value: String(data.apply) },
     { label: "With advice", value: String(data.advised) },
     { label: "Match rate", value: rate },
   ];
   return (
-    <Panel title={`Router (last ${String(data.days)} days)`}>
-      <dl className="sy-router-totals">
-        {totals.map((total) => (
-          <div key={total.label} className="sy-router-total">
-            <dt>{total.label}</dt>
-            <dd>{total.value}</dd>
-          </div>
-        ))}
-      </dl>
+    <Panel
+      title="Router"
+      aside={
+        <>
+          <span className="sy-panel-quiet">{String(data.days)} days</span>
+          <Tip
+            name="About the router"
+            tip="Shadow: the router advised and the run kept its own choice. Applied: the run launched the advice. Not the Runs page's shadow mode. Each row counts runs that ran on one model while the router advised another, and how many passed."
+          />
+        </>
+      }
+    >
+      <KpiTiles items={totals} />
       {pairs.length > 0 && (
-        <Table caption="Ran → advised">
+        <Table label="Runs by model and advice">
           <thead>
             <tr>
-              <Th>Pair</Th>
+              <Th>Ran on</Th>
+              <Th>Advised</Th>
               <Th num>Runs</Th>
               <Th num>Passed</Th>
               <Th num>Failed</Th>
             </tr>
           </thead>
           <tbody>
-            {pairs.map((pair, index) => (
-              <tr key={index}>
-                <Td>{`${pairLabel(pair.runner, pair.model, pair.effort)} → ${pairLabel(pair.advised_runner, pair.advised_model, pair.advised_effort)}`}</Td>
-                <Td num>{pair.runs}</Td>
-                <Td num>{pair.passed}</Td>
-                <Td num>{pair.failed}</Td>
-              </tr>
-            ))}
+            {pairs.map((pair, index) => {
+              const sameRunner = pair.runner === pair.advised_runner;
+              return (
+                <tr key={index}>
+                  <Td>{pairLabel(pair.runner, pair.model, pair.effort, sameRunner)}</Td>
+                  <Td>{pairLabel(pair.advised_runner, pair.advised_model, pair.advised_effort, sameRunner)}</Td>
+                  <Td num>{pair.runs}</Td>
+                  <Td num>{pair.passed}</Td>
+                  <Td num>{pair.failed}</Td>
+                </tr>
+              );
+            })}
           </tbody>
         </Table>
       )}
@@ -543,10 +596,7 @@ function RouterReportPanel() {
 function HealthError({ error }: { error: unknown }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote>
-      the {DAEMON_NAME} is not responding: nothing is known about the machine&apos;s
-      health
-    </ErrorNote>
+    <ErrorNote>Daemon not responding</ErrorNote>
   );
 }
 
@@ -565,12 +615,18 @@ function SidecarCardsPanel({
         <Skeleton label="Reading the sidecars" variant="row" count={3} />
       )}
       {sidecars.isError && sidecars.data === undefined && (
-        <ErrorNote>
-          the {DAEMON_NAME} is not responding: nothing is known about the sidecars
-        </ErrorNote>
+        <ErrorNote>Daemon not responding</ErrorNote>
       )}
       {sidecars.data !== undefined && sidecars.data.length > 0 && (
         <Rows label="Sidecars">
+          <Row dense className="sy-sidecar-row sy-sidecar-head">
+            <span>Name</span>
+            <span>State</span>
+            <span>Started</span>
+            <span>Restarts</span>
+            <span>Last output</span>
+            <span />
+          </Row>
           {sidecars.data.map((row) => (
             <SidecarCard key={row.name} sidecar={row} />
           ))}
@@ -592,22 +648,10 @@ function SidecarCard({ sidecar }: { sidecar: SidecarState }) {
       <span className="sy-sidecar-state">
         <StateBadge domain="sidecar" state={sidecar.state} />
       </span>
-      <dl className="sy-sidecar-facts">
-        <div className="sy-fact">
-          {sidecar.started_at !== null && (
-            <>
-              <dt>started</dt>
-              <dd>
-                <RelativeTime at={sidecar.started_at} />
-              </dd>
-            </>
-          )}
-        </div>
-        <div className="sy-fact">
-          <dt>restarts</dt>
-          <dd>{sidecar.restarts}</dd>
-        </div>
-      </dl>
+      <span className="sy-sidecar-fact">
+        {sidecar.started_at !== null && <RelativeTime at={sidecar.started_at} />}
+      </span>
+      <span className="sy-sidecar-fact">{sidecar.restarts}</span>
       {/* What the sidecar last said, and the failure above it when there is one — each one
           clipped line, the whole text in the tooltip. */}
       <div className={wide ? "sy-sidecar-out sy-sidecar-out-wide" : "sy-sidecar-out"}>
@@ -623,7 +667,7 @@ function SidecarCard({ sidecar }: { sidecar: SidecarState }) {
           </p>
         )}
         {sidecar.last_line !== null && (
-          <p className="sy-sidecar-line">
+          <p className="sy-sidecar-line" title={sidecar.last_line}>
             <code>{sidecar.last_line}</code>
             {sidecar.last_line_at !== null && (
               <span className="sy-sidecar-when">
@@ -664,7 +708,6 @@ function SidecarCard({ sidecar }: { sidecar: SidecarState }) {
  * duplicating one here is the specific failure the design names.
  */
 function SpendBrakesPanel() {
-  const budget = useBudget();
   const projects = useProjects();
   const kills = useScopedKills();
   const setKill = useSetScopedKill();
@@ -676,9 +719,9 @@ function SpendBrakesPanel() {
     .sort((a, b) => (a.project_id < b.project_id ? -1 : a.project_id > b.project_id ? 1 : 0));
   const attention = attentionNames(braked, 3);
   const loaded = projects.data !== undefined;
-  // Always drawn, disabled when there is nothing to list, so the header is one height for 0 projects too.
-  const aside = (
-    <span className="sy-strip-tools">
+  // Always drawn, disabled when there is nothing to list, so the tile is one height for 0 projects too.
+  const tools = (
+    <span className="sy-kpi-tools">
       <Tip
         name="About project brakes"
         persist
@@ -698,55 +741,49 @@ function SpendBrakesPanel() {
   const dash = <span aria-hidden="true">—</span>;
 
   return (
-    <Panel title="Spend & brakes" aside={aside}>
-      {budget.isError && budget.data === undefined && <SystemListError error={budget.error} what="the budget" />}
+    <section aria-label="Spend & brakes" className="sy-kpi-section">
       {kills.isError && kills.data === undefined && <SystemListError error={kills.error} what="the project brakes" />}
       {projects.isError && projects.data === undefined && (
         <SystemListError error={projects.error} what="the projects" />
       )}
-      {budget.data !== undefined && budget.data.paused && (
-        <Notice tone="paused" role="status">
-          Autonomous work is currently held: {budget.data.reason}
-        </Notice>
-      )}
-      <dl className="sy-strip" aria-label="Spend and brakes">
-        <div className="sy-fact">
-          <dt>Window spend</dt>
-          <dd>{budget.data === undefined ? dash : `$${budget.data.window_spend_usd.toFixed(2)}`}</dd>
+      {/* Same column template as `.sy-limits`, so each tile sits above one limits panel. */}
+      <div className="sy-kpis">
+        <div className="sy-kpi">
+          <dl>
+            <dt>Projects</dt>
+            <dd>{loaded ? list.length : dash}</dd>
+          </dl>
         </div>
-        <div className="sy-fact">
-          <dt>Hourly</dt>
-          <dd>{budget.data === undefined ? dash : `$${budget.data.hourly_spend_usd.toFixed(2)}`}</dd>
+        <div className="sy-kpi">
+          <dl>
+            <dt>Running</dt>
+            <dd>{loaded ? list.length - braked.length : dash}</dd>
+          </dl>
         </div>
-        <div className="sy-fact">
-          <dt>Projects</dt>
-          <dd>{loaded ? list.length : dash}</dd>
+        <div className="sy-kpi">
+          <dl>
+            <dt>Braked</dt>
+            <dd>
+              {!loaded || kills.data === undefined ? (
+                dash
+              ) : attention.head.length === 0 ? (
+                "None"
+              ) : (
+                <span className="sy-strip-braked">
+                  {attention.head.map((project) => (
+                    <span key={project.project_id} className="sy-attention-item" title={project.project_id}>
+                      <span className="sy-dot sy-tone-danger" aria-hidden="true" />
+                      {project.project_id}
+                    </span>
+                  ))}
+                  {attention.more > 0 && <span className="sy-attention-more">+{attention.more} more</span>}
+                </span>
+              )}
+            </dd>
+          </dl>
+          {tools}
         </div>
-        <div className="sy-fact">
-          <dt>Running</dt>
-          <dd>{loaded ? list.length - braked.length : dash}</dd>
-        </div>
-        <div className="sy-fact">
-          <dt>Braked</dt>
-          <dd>
-            {!loaded || kills.data === undefined ? (
-              dash
-            ) : attention.head.length === 0 ? (
-              "None"
-            ) : (
-              <span className="sy-strip-braked">
-                {attention.head.map((project) => (
-                  <span key={project.project_id} className="sy-attention-item" title={project.project_id}>
-                    <span className="sy-dot sy-tone-danger" aria-hidden="true" />
-                    {project.project_id}
-                  </span>
-                ))}
-                {attention.more > 0 && <span className="sy-attention-more">+{attention.more} more</span>}
-              </span>
-            )}
-          </dd>
-        </div>
-      </dl>
+      </div>
       {open && loaded && (
         <Drawer title="Project brakes" onClose={() => { setOpen(false); }}>
           <table className="sy-dtable" aria-label="All project brakes">
@@ -798,7 +835,7 @@ function SpendBrakesPanel() {
           that brake was not changed: the {DAEMON_NAME} refused or is not responding
         </ErrorNote>
       )}
-    </Panel>
+    </section>
   );
 }
 
@@ -1634,7 +1671,18 @@ function TokensPanel() {
   }
 
   return (
-    <Panel title="API tokens">
+    <Panel
+      title="API tokens"
+      aside={
+        <span id="sy-token-hint">
+          <Tip
+            name="About token names and levels"
+            persist
+            tip={`1–64 characters: letters, digits, hyphen or underscore. The ${level} level ${TOKEN_LEVEL_HINT[level]} A read-only token cannot read the budget or the kill switch, since both sit outside its read allowlist.`}
+          />
+        </span>
+      }
+    >
       {minted !== null && (
         <CopyOnce
           value={minted.token}
@@ -1688,13 +1736,6 @@ function TokensPanel() {
         >
           {adminAsked ? "Mint an admin token" : "Mint token"}
         </Button>
-        <span id="sy-token-hint">
-          <Tip
-            name="About token names and levels"
-            persist
-            tip={`1–64 characters: letters, digits, hyphen or underscore. The ${level} level ${TOKEN_LEVEL_HINT[level]} A read-only token cannot read the budget or the kill switch, since both sit outside its read allowlist.`}
-          />
-        </span>
       </form>
       {adminAsked && (
         <Notice tone="pending" role="status">
@@ -1800,33 +1841,27 @@ function RevokeError({ error }: { error: unknown }) {
 /* ------------------------------------------------------------------- config -- */
 
 /**
- * What the pillars are actually DOING, as the daemon has them in memory.
- *
- * These three stay here, and stay read-only, now that the Settings tab can
- * write the files they come from. They are not the same reading and neither
- * replaces the other: this is the parsed and running view — clamps applied,
- * `armed` computed, a malformed file already fallen back to defaults — where
- * the Settings tab shows the bytes on disk. The two disagree exactly when
- * somebody has edited a file and not restarted, and that gap is the thing
- * worth being able to see rather than the thing to design away.
- *
- * The panel that used to sit here naming `web`, `browser`, `council` and
- * `models` as areas with no configuration route is gone, because that is no
- * longer true of any of them.
+ * The pillars Email, Voice and Calendar beside the channels: their state badges come from the daemon's
+ * parsed, running view (`armed` is computed there and stays read-only), and the values are the machine
+ * settings document, edited in place. A saved change applies when the daemon restarts.
  */
 const RUNNING_CONFIGS: ChannelConfigEntry[] = [
-  { id: "email", label: "Email", badge: <EmailStateBadge />, detail: <EmailConfigDetail /> },
-  { id: "voice", label: "Voice", badge: <VoiceStateBadge />, detail: <VoiceConfigDetail /> },
-  { id: "calendar", label: "Calendar", detail: <CalendarConfigDetail /> },
+  {
+    id: "email",
+    label: "Email",
+    badge: <EmailStateBadge />,
+    headerBadge: <EmailHeaderBadges />,
+    detail: <EmailConfigDetail />,
+    aside: <RestartTip />,
+  },
+  { id: "voice", label: "Voice", badge: <VoiceStateBadge />, detail: <VoiceConfigDetail />, aside: <RestartTip /> },
+  // Calendar has no state badge of its own: the header shows the name and the about mark only.
+  { id: "calendar", label: "Calendar", detail: <CalendarConfigDetail />, aside: <RestartTip /> },
 ];
 
-function ConfigFact({ term, value }: { term: string; value: string }) {
-  return (
-    <div className="sy-fact">
-      <dt>{term}</dt>
-      <dd>{value}</dd>
-    </div>
-  );
+/** Beside each config title: what a saved change waits for. */
+function RestartTip() {
+  return <Tip name="When changes apply" tip="Applies when the daemon restarts." />;
 }
 
 /** The list row's reading of the mailbox: armed beats enabled, and nothing is drawn until it is read. */
@@ -1836,67 +1871,92 @@ function EmailStateBadge() {
   return <StateBadge domain="setting" state={email.data.armed ? "armed" : email.data.enabled ? "enabled" : "disabled"} />;
 }
 
-function EmailConfigDetail() {
+/** The header's two mailbox badges: `enabled` and `armed` are separate facts (see `EmailConfigDetail`). */
+function EmailHeaderBadges() {
   const email = useEmailConfig();
+  if (email.data === undefined) return null;
   return (
     <>
-      {email.isError && email.data === undefined && (
-        <SystemListError error={email.error} what="the e-mail configuration" />
-      )}
-      {!email.isError && email.data === undefined && (
-        <ConfigFactsSkeleton label="Reading the e-mail configuration" flags={2} facts={8} note />
-      )}
-      {email.data !== undefined && <EmailConfigFacts config={email.data} />}
+      <StateBadge domain="setting" state={email.data.enabled ? "enabled" : "disabled"} />
+      <StateBadge domain="setting" state={email.data.armed ? "armed" : "unarmed"} />
+    </>
+  );
+}
+
+/** A tile value that is read from the daemon: a dash while it is unknown or empty. */
+function tileText(value: string | number | null | undefined): string {
+  return value === undefined || value === null || value === "" ? "—" : String(value);
+}
+
+/**
+ * The body of a running configuration inside the shared `ChannelDetail` frame (the frame, with the
+ * state badges and the about mark, is drawn by `ChannelsView`): a row of tiles, then the editable
+ * machine document as rows in cards. The form is the only place the values are edited: the tiles
+ * come from the daemon's parsed reading (`armed` is computed there), the fields from the file on
+ * disk, which is what a save writes.
+ */
+function ConfigDetail({
+  name,
+  notice,
+  tiles,
+  groups,
+}: {
+  name: string;
+  /** A read error or a standing note, above the tiles. */
+  notice?: ReactNode;
+  tiles: readonly ChannelTile[];
+  /** How the document's fields split into cards (`SettingsGroup`). */
+  groups: readonly SettingsGroup[];
+}) {
+  return (
+    <>
+      {notice}
+      <ChannelTiles label={`${name} facts`} tiles={tiles} />
+      <SettingsForm scope="machine" name={name} layout="rows" groups={groups} />
     </>
   );
 }
 
 /**
- * `enabled` and `armed` are rendered as two separate facts on purpose — the
- * daemon's own comment says an enabled-but-unarmed mailbox is a real state:
- * the pillar keeps its retention either way, and triage can be held while
- * mail keeps arriving. `local_triage_disabled` is a reason string when local
- * triage was configured and could not be trusted; `null` means nothing is
- * wrong, not that it is off.
+ * `enabled` and `armed` are two separate badges on purpose — the daemon's own comment says an
+ * enabled-but-unarmed mailbox is a real state: the pillar keeps its retention either way, and triage
+ * can be held while mail keeps arriving. `local_triage_disabled` is a reason string when local triage
+ * was configured and could not be trusted; `null` means nothing is wrong, not that it is off.
  */
-function EmailConfigFacts({ config }: { config: EmailConfig }) {
+function EmailConfigDetail() {
+  const email = useEmailConfig();
+  const secrets = useMachineSecrets();
+  const config = email.data;
+  const own = (secrets.data?.secrets ?? []).filter((secret) => secret.area === "email");
+  const state = config === undefined ? undefined : config.armed ? "Armed" : config.enabled ? "Enabled" : "Disabled";
   return (
-    <>
-      <div className="sy-config-flags">
-        <StateBadge domain="setting" state={config.enabled ? "enabled" : "disabled"} />
-        <StateBadge domain="setting" state={config.armed ? "armed" : "unarmed"} />
-      </div>
-      <dl className="sy-config-facts">
-        <ConfigFact term="host" value={config.host} />
-        <ConfigFact term="username" value={config.username} />
-        <ConfigFact term="mailbox" value={config.mailbox} />
-        <ConfigFact
-          term="sent mailbox"
-          value={config.sent_mailbox ?? "not set"}
-        />
-        <ConfigFact
-          term="poll interval"
-          value={`${String(config.poll_interval_secs)}s`}
-        />
-        <ConfigFact
-          term="notify classes"
-          value={config.notify_classes.join(", ") || "none"}
-        />
-        <ConfigFact
-          term="digest hour (UTC)"
-          value={String(config.digest_hour_utc)}
-        />
-        <ConfigFact
-          term="retain bodies (days)"
-          value={String(config.retain_bodies_days)}
-        />
-      </dl>
-      <p className="sy-note">
-        {config.local_triage_disabled === null
-          ? "local triage: no problem reported."
-          : `local triage disabled: ${config.local_triage_disabled}`}
-      </p>
-    </>
+    <ConfigDetail
+      name="email"
+      notice={
+        config === undefined && email.isError ? (
+          <SystemListError error={email.error} what="the e-mail configuration" />
+        ) : config?.local_triage_disabled != null ? (
+          <p className="sy-note">local triage disabled: {config.local_triage_disabled}</p>
+        ) : null
+      }
+      tiles={[
+        { term: "State", value: tileText(state) },
+        { term: "Host", value: tileText(config?.host) },
+        { term: "Account", value: tileText(config?.username) },
+      ]}
+      groups={[
+        {
+          title: "Account",
+          fields: ["host", "username", "mailbox", "sent_mailbox"],
+          // The password is not part of the document: it is one more row of this card.
+          extra: own.map((secret) => <SecretControl key={secret.key} secret={secret} compact />),
+        },
+        {
+          title: "Behaviour",
+          fields: ["enabled", "poll_interval_secs", "digest_hour_utc", "retain_bodies_days", "notify_classes"],
+        },
+      ]}
+    />
   );
 }
 
@@ -1908,83 +1968,52 @@ function VoiceStateBadge() {
 
 function VoiceConfigDetail() {
   const voice = useVoiceConfig();
+  const config = voice.data;
   return (
-    <>
-      {voice.isError && voice.data === undefined && (
-        <SystemListError error={voice.error} what="the voice configuration" />
-      )}
-      {!voice.isError && voice.data === undefined && (
-        <ConfigFactsSkeleton label="Reading the voice configuration" flags={1} facts={7} />
-      )}
-      {voice.data !== undefined && <VoiceConfigFacts config={voice.data} />}
-    </>
-  );
-}
-
-function VoiceConfigFacts({ config }: { config: VoiceConfig }) {
-  return (
-    <>
-      <div className="sy-config-flags">
-        <StateBadge domain="setting" state={config.armed ? "armed" : "unarmed"} />
-      </div>
-      <dl className="sy-config-facts">
-        <ConfigFact term="hotkey" value={config.hotkey} />
-        <ConfigFact term="memo hotkey" value={config.memo_hotkey} />
-        <ConfigFact
-          term="cleanup model"
-          value={config.cleanup_model ?? "none configured"}
-        />
-        <ConfigFact
-          term="retain dictations (days)"
-          value={String(config.retain_dictations_days)}
-        />
-        <ConfigFact
-          term="max capture (s)"
-          value={String(config.max_capture_seconds)}
-        />
-        <ConfigFact
-          term="max body (bytes)"
-          value={String(config.max_body_bytes)}
-        />
-        <ConfigFact term="hints" value={config.hints.join(", ") || "none"} />
-      </dl>
-    </>
+    <ConfigDetail
+      name="voice"
+      notice={
+        config === undefined && voice.isError ? (
+          <SystemListError error={voice.error} what="the voice configuration" />
+        ) : null
+      }
+      tiles={[
+        { term: "State", value: tileText(config === undefined ? undefined : config.armed ? "Armed" : "Unarmed") },
+        { term: "Hotkey", value: tileText(config?.hotkey) },
+        { term: "Cleanup model", value: tileText(config?.cleanup_model) },
+      ]}
+      groups={[
+        { title: "Hotkeys", fields: ["hotkey", "memo_hotkey", "conversation_hotkey", "capture_hotkey"] },
+        { title: "Cleanup", fields: ["cleanup_model", "cleanup_prompt", "hints"] },
+        { title: "Limits", fields: ["retain_dictations_days", "max_capture_seconds", "max_body_bytes"] },
+      ]}
+    />
   );
 }
 
 function CalendarConfigDetail() {
   const calendar = useCalendarConfig();
+  const config = calendar.data;
   return (
-    <>
-      {calendar.isError && calendar.data === undefined && (
-        <SystemListError
-          error={calendar.error}
-          what="the calendar configuration"
-        />
-      )}
-      {!calendar.isError && calendar.data === undefined && (
-        <ConfigFactsSkeleton label="Reading the calendar configuration" facts={3} />
-      )}
-      {calendar.data !== undefined && (
-        <CalendarConfigFacts config={calendar.data} />
-      )}
-    </>
-  );
-}
-
-function CalendarConfigFacts({ config }: { config: CalendarConfig }) {
-  return (
-    <dl className="sy-config-facts">
-      <ConfigFact term="default timezone" value={config.default_tz} />
-      <ConfigFact
-        term="working hours"
-        value={`${config.working_hours_start}–${config.working_hours_end}`}
-      />
-      <ConfigFact
-        term="working weekdays"
-        value={config.working_weekdays.join(", ")}
-      />
-    </dl>
+    <ConfigDetail
+      name="calendar"
+      notice={
+        calendar.isError && config === undefined ? (
+          <SystemListError error={calendar.error} what="the calendar configuration" />
+        ) : null
+      }
+      tiles={[
+        { term: "Timezone", value: tileText(config?.default_tz) },
+        {
+          term: "Working hours",
+          value: config === undefined ? "—" : `${config.working_hours_start}–${config.working_hours_end}`,
+        },
+      ]}
+      groups={[
+        { title: "Timezone", fields: ["default_tz", "working_weekdays"] },
+        { title: "Working hours", fields: ["working_hours_start", "working_hours_end"] },
+      ]}
+    />
   );
 }
 
