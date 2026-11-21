@@ -68,6 +68,8 @@ Email ingestion reads the inbox and a configured sent folder. The sent folder is
 
 **Retention.** An outbound row expires after `ROW_RETENTION_DAYS` in `core/src/governance/triage.rs`, on the same thirty-day clock as mail in the content triage classes. The accumulated fact in `contact_addresses` survives (gap 5), which is why ingestion accumulates it instead of counting retained mail.
 
+**Retention of contacts (the §7.2 answer).** Contacts keep counters, dates and addresses, never message content, so they are kept indefinitely. That is defensible because §7.2 limits how long untrusted content sits at rest, and a counter is not content. The boundary that keeps it true is on the sent path: headers and subject only, never the body, rows marked `direction = 'outbound'`, and the whole path off unless `sent_mailbox` is set.
+
 ## The files folder
 
 `core/src/files.rs` owns one directory under the daemon's own data directory (`…\data\files`, renamed once from `…\data\mail`). It is the only place on this disk a stranger's bytes are written, and it is also where the owner uploads, browses, renames and deletes files of their own from the Files tab.
