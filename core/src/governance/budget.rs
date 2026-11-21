@@ -283,14 +283,30 @@ type RawRow = (
 /// INSERT that also sets `mode = 'assistant'` (`assistant::send_message_inner`'s own doc), and set
 /// on nothing else this list already reaches — every mode above is already counted by name, and
 /// none of them is ever relay-born.
-async fn autonomous_rows(pool: &SqlitePool) -> sqlx::Result<Vec<SpendRow>> {
+///
+/// **Bounded by `since` in SQL, and read from a covering index.** The callers only want runs that
+/// were still spending when their window opened (`overlaps_window`), so the query drops every run
+/// that finished well before it. The bound is a prefilter, one minute wide of `since` and compared
+/// as text against the stored RFC 3339 strings; the exact test stays `overlaps_window` in Rust.
+/// Every column read here is in `runs_spend_cover` (migration 0320), so SQLite never touches the
+/// table rows: the cost columns were added by `ALTER TABLE` and sit after `stdout` in the row, and
+/// reaching them walked each run's transcript overflow pages — about a gigabyte per call, which on
+/// 2026-11-21 held all twelve pool connections and starved every other query.
+async fn autonomous_rows(pool: &SqlitePool, since: DateTime<Utc>) -> sqlx::Result<Vec<SpendRow>> {
+    let bound = since
+        .checked_sub_signed(chrono::Duration::minutes(1))
+        .unwrap_or(since)
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
     let raw: Vec<RawRow> = sqlx::query_as(
         "SELECT session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens, num_turns,
                 created_at, completed_at, model_watch, model_requested_at
-         FROM runs
-         WHERE mode IN ('shadow', 'worktree', 'email_triage', 'council', 'team')
-            OR from_relay_id IS NOT NULL",
+         FROM runs INDEXED BY runs_spend_cover
+         WHERE (completed_at IS NULL OR completed_at >= ?1)
+           AND (mode IN ('shadow', 'worktree', 'email_triage', 'council', 'team')
+                OR from_relay_id IS NOT NULL)",
     )
+    .bind(bound)
     .fetch_all(pool)
     .await?;
     spend_rows(raw)
@@ -565,7 +581,7 @@ pub async fn job_spend(pool: &SqlitePool, job_id: i64, now: DateTime<Utc>) -> sq
 pub async fn window_spend(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<f64> {
     let cfg = load_budget_config(pool).await?;
     let since = window_start(cfg.period, now);
-    let rows: Vec<SpendRow> = autonomous_rows(pool)
+    let rows: Vec<SpendRow> = autonomous_rows(pool, since)
         .await?
         .into_iter()
         .filter(|row| overlaps_window(row, since))
@@ -598,7 +614,7 @@ fn overlaps_window(row: &SpendRow, since: DateTime<Utc>) -> bool {
 pub async fn hourly_spend(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<f64> {
     let cfg = load_budget_config(pool).await?;
     let since = now - chrono::Duration::hours(1);
-    let rows: Vec<SpendRow> = autonomous_rows(pool)
+    let rows: Vec<SpendRow> = autonomous_rows(pool, since)
         .await?
         .into_iter()
         .filter(|row| overlaps_window(row, since))
@@ -1144,6 +1160,42 @@ mod tests {
         );
     }
 
+    /// The SQL bound only drops runs that finished before the window opened: a run still going, one
+    /// that finished inside the window and one that finished a few seconds after `since` all come
+    /// back, and `overlaps_window` stays the exact test.
+    #[tokio::test]
+    async fn autonomous_rows_drops_only_runs_finished_before_the_window() {
+        let pool = test_pool().await;
+        for (created, completed) in [
+            ("2026-07-09T08:00:00Z", Some("2026-07-09T09:00:00Z")),
+            ("2026-07-09T23:00:00Z", Some("2026-07-10T00:00:03.5+00:00")),
+            ("2026-07-10T01:00:00Z", Some("2026-07-10T02:00:00Z")),
+            ("2026-07-09T22:00:00Z", None),
+        ] {
+            sqlx::query(
+                "INSERT INTO runs (prompt, status, mode, created_at, completed_at)
+                 VALUES ('p', 'cancelled', 'worktree', ?, ?)",
+            )
+            .bind(created)
+            .bind(completed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let since = ts("2026-07-10T00:00:00Z");
+        let rows = autonomous_rows(&pool, since).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| overlaps_window(row, since)));
+        assert_eq!(
+            autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
     #[tokio::test]
     async fn the_ceiling_counts_nothing_for_a_run_that_never_requested() {
         let pool = test_pool().await;
@@ -1164,7 +1216,9 @@ mod tests {
             .unwrap();
         }
 
-        let rows = autonomous_rows(&pool).await.unwrap();
+        let rows = autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 2);
         // Only the run that may have reached the model is priced: one hour at the default $3/h.
         approx(
@@ -1235,7 +1289,9 @@ mod tests {
                 (4, approved.to_owned()),
             ]
         );
-        let rows = autonomous_rows(&pool).await.unwrap();
+        let rows = autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+            .await
+            .unwrap();
         // Four minutes at $3/h, where the approval time would have hit the four-hour cap ($12).
         approx(
             compute_spend(&rows, ts("2026-08-09T00:00:00Z"), &cfg(3.0)),
@@ -1279,8 +1335,12 @@ mod tests {
         // before it runs — is pinned by `runs::tests::a_gate_is_not_billed_to_the_run_it_measures`,
         // which can fail. Delete this one once that is habit rather than news.
         let pool = test_pool().await;
-        let before = autonomous_rows(&pool).await.unwrap();
-        let after = autonomous_rows(&pool).await.unwrap();
+        let before = autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+            .await
+            .unwrap();
+        let after = autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+            .await
+            .unwrap();
         assert_eq!(after.len(), before.len());
     }
 
@@ -1319,7 +1379,9 @@ mod tests {
         )
         .await;
 
-        let rows = autonomous_rows(&pool).await.unwrap();
+        let rows = autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+            .await
+            .unwrap();
         assert_eq!(
             rows.len(),
             5,
@@ -1359,7 +1421,9 @@ mod tests {
         .await
         .unwrap();
 
-        let rows = autonomous_rows(&pool).await.unwrap();
+        let rows = autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+            .await
+            .unwrap();
         assert_eq!(
             rows.len(),
             1,
