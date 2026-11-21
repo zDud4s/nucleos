@@ -1128,7 +1128,7 @@ mod tests {
         assert_eq!(backfill(&pool, &embedder, 10).await.unwrap(), 2);
 
         // One batch request with all three rows in id order, then one single per row.
-        let batches = embedder.batches.lock().unwrap();
+        let batches = embedder.batches.lock().unwrap().clone();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].len(), 3);
         assert_eq!(embedder.singles.lock().unwrap().len(), 3);
