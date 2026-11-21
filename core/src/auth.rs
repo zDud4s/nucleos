@@ -872,7 +872,7 @@ pub use chat_door::ChatBrowser;
 mod scoped_routes;
 use chat_door::{
     CHAT_BROWSER_AGENT_ROUTE, CHAT_BROWSER_BODY_LIMIT, CHAT_BROWSER_ROUTES, chat_browser_admits,
-    chat_browser_agent_admits,
+    chat_browser_agent_admits, owner_tab_admits, owner_tab_route,
 };
 use scoped_routes::{COUNCIL_ROUTES, TEAM_ROUTES};
 
@@ -1447,6 +1447,18 @@ pub async fn require_token(
             req.extensions_mut().insert(turn);
         }
     }
+    // The owner-tab door: a run key that speaks for a conversation or a tree node, on the routes
+    // that lend it the owner's tabs bound to it.
+    if !allowed
+        && device.is_none()
+        && matches!(scope, Scope::Run(_))
+        && route
+            .as_deref()
+            .is_some_and(|r| owner_tab_route(r, req.method() == Method::POST))
+        && owner_tab_admits(&state.pool, &scope).await
+    {
+        allowed = true;
+    }
     // The browser-agents door: a chat turn's conversation key may start a linked browser agent.
     // A paired device never uses it: the door is for a chat turn's own key, not a browser session.
     if !allowed
@@ -1713,6 +1725,10 @@ mod tests {
             .route("/browser/writes/{project_id}", get(|| async {}))
             .route("/browser/embedded/prepare", post(|| async {}))
             .route("/browser/embedded/register", post(|| async {}))
+            .route(
+                "/browser/embedded/tabs/{tab}/bind",
+                post(|| async {}).delete(|| async {}),
+            )
             .route("/browser/embedded/requests", get(|| async {}))
             .route("/browser/embedded/requests/{id}/ack", post(|| async {}))
             .route("/browser/embedded/sessions/{id}/closed", post(|| async {}))
@@ -4636,6 +4652,8 @@ mod tests {
             // acks a webview, whatever the key's level.
             ("POST", "/browser/embedded/prepare"),
             ("POST", "/browser/embedded/register"),
+            ("POST", "/browser/embedded/tabs/t1/bind"),
+            ("DELETE", "/browser/embedded/tabs/t1/bind"),
             ("GET", "/browser/embedded/requests"),
             ("POST", "/browser/embedded/requests/er-1/ack"),
             ("POST", "/browser/embedded/sessions/s1/closed"),
@@ -6611,6 +6629,10 @@ mod tests {
             .route("/browser/sessions/{id}/live", get(|| async {}))
             .route("/browser/embedded/prepare", post(|| async {}))
             .route("/browser/embedded/register", post(|| async {}))
+            .route(
+                "/browser/embedded/tabs/{tab}/bind",
+                post(|| async {}).delete(|| async {}),
+            )
             .route("/browser/embedded/requests", get(|| async {}))
             .route("/browser/embedded/requests/{id}/ack", post(|| async {}))
             .route("/browser/embedded/sessions/{id}/closed", post(|| async {}))

@@ -324,7 +324,7 @@ func (d *Driver) lookupAttached(id browser.SessionID) (*session, error) {
 	if !ok {
 		return nil, browser.ErrNoSuchSession
 	}
-	if entry.detached {
+	if entry.detached || (d.owner != nil && d.owner.ownerHuman()) {
 		return nil, browser.ErrPersonIsDriving
 	}
 	return entry, nil

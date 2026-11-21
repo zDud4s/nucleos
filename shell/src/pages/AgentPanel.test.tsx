@@ -5,6 +5,7 @@ import { resetBrowserStore, setActiveTab } from "../data/browser-store";
 import { NO_PROJECT, newTab } from "../data/browser-tabs";
 import { daemonFetch, daemonState, project, renderWithRouter } from "../test/harness";
 import type { Turn } from "../lib/turns";
+import { chooseTabProject, type OwnerTabRow } from "../data/browser-owner-agent";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -96,14 +97,18 @@ const chatList = [
 
 const sendSpy = vi.fn();
 
-function lastBrowserChat(chatId: string, title: string) {
+/** One row of `GET /browser/embedded/tabs`. */
+function ownerRow(over: Partial<OwnerTabRow>): OwnerTabRow {
   return {
-    chat_id: chatId,
-    title,
-    parent_chat_id: null,
-    parent_title: null,
-    project_id: "p1",
-    created_at: "2026-10-22 09:00:00",
+    tab: "tab-owner",
+    project: "p1",
+    conversation_id: null,
+    tree_id: null,
+    title: "Example",
+    url: "https://example.com/",
+    site: "example.com",
+    state: "idle",
+    ...over,
   };
 }
 
@@ -211,15 +216,17 @@ describe("the Agent panel", () => {
     expect(screen.queryByRole("button", { name: "New task" })).toBeNull();
   });
 
-  it("an owner tab shows the newest browser conversation of its scope or the empty state with New task", async () => {
-    agentChat.useLastBrowserChat.mockImplementation((scope: string) =>
-      done(scope === "p1" ? lastBrowserChat("last-1", "Browser · laptops") : null),
-    );
+  it("an owner tab shows its bound conversation, or the composer when it has none", async () => {
+    daemon.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/browser/embedded/tabs") {
+        return { tabs: [ownerRow({ tab: "tab-owner", project: "p1", conversation_id: "last-1" })] };
+      }
+      return daemonFetch(daemonState())(path, init);
+    });
     act(() => setActiveTab({ scope: "p1", tab: newTab("tab-owner", "https://example.com/") }));
     await renderPanel();
 
     expect(await screen.findByText("Compare three laptops")).toBeDefined();
-    expect(agentChat.useLastBrowserChat).toHaveBeenCalledWith("p1");
     expect(chats.useChatTranscript).toHaveBeenCalledWith("last-1");
     expect(screen.queryByRole("button", { name: "New task" })).toBeNull();
 
@@ -287,6 +294,109 @@ describe("the Agent panel", () => {
     });
     expect(agentChat.createBrowserTask).not.toHaveBeenCalled();
     expect((box as HTMLTextAreaElement).value).toBe("Book a table for two");
+  });
+
+  describe("an owner tab and its agent", () => {
+    /** The daemon's owner-tab routes over the plain test daemon. */
+    function ownerDaemon(
+      rows: OwnerTabRow[],
+      extra: { approvals?: unknown[]; trees?: { id: string; title: string; state: string }[]; projects?: ReturnType<typeof project>[] } = {},
+    ) {
+      const base = daemonFetch(
+        daemonState({ projects: extra.projects ?? [project({ project_id: "p1", project_root: "C:/work/p1" })] }),
+      );
+      daemon.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+        if (path === "/browser/embedded/tabs") return { tabs: rows };
+        if (path.startsWith("/browser/embedded/bindable")) return { conversations: [], trees: extra.trees ?? [] };
+        if (path.startsWith("/browser/embedded/approvals?")) return { approvals: extra.approvals ?? [] };
+        if (path.startsWith("/browser/embedded/approvals/")) return undefined;
+        return base(path, init);
+      });
+    }
+
+    it("with no project bound the panel offers only the project picker, no composer", async () => {
+      ownerDaemon([]);
+      act(() => setActiveTab({ scope: NO_PROJECT, tab: newTab("tab-owner", "https://example.com/") }));
+      await renderPanel();
+
+      expect(await screen.findByLabelText("Agent project")).toBeDefined();
+      expect(composer()).toBeNull();
+      expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+    });
+
+    it("picking a project in the panel opens the composer", async () => {
+      ownerDaemon([]);
+      act(() => setActiveTab({ scope: NO_PROJECT, tab: newTab("tab-owner", "https://example.com/") }));
+      await renderPanel();
+
+      fireEvent.change(await screen.findByLabelText("Agent project"), { target: { value: "p1" } });
+      expect(await screen.findByPlaceholderText("Message the agent…")).toBeDefined();
+      act(() => chooseTabProject("tab-owner", null));
+    });
+
+    it("writing on a tab of a bound project with no conversation creates one and binds it to the tab", async () => {
+      ownerDaemon([]);
+      agentChat.createBrowserTask.mockResolvedValue({ chat_id: "new-1", turn_id: 3 });
+      act(() => setActiveTab({ scope: "p1", tab: newTab("tab-owner", "https://example.com/") }));
+      await renderPanel();
+
+      const box = await screen.findByPlaceholderText("Message the agent…");
+      fireEvent.change(box, { target: { value: "Book a table for two" } });
+      await waitFor(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        expect(agentChat.createBrowserTask).toHaveBeenCalledTimes(1);
+      });
+      expect(agentChat.createBrowserTask).toHaveBeenCalledWith("Book a table for two", "C:/work/p1", {
+        tabId: "tab-owner",
+        project: "p1",
+        url: "https://example.com/",
+      });
+    });
+
+    it("a tab bound to a tree shows the tree and who drives it, not a composer for a new task", async () => {
+      ownerDaemon([ownerRow({ tab: "tab-owner", conversation_id: null, tree_id: "tr1", state: "busy" })], {
+        trees: [{ id: "tr1", title: "Refactor the parser", state: "running" }],
+      });
+      act(() => setActiveTab({ scope: "p1", tab: newTab("tab-owner", "https://example.com/") }));
+      await renderPanel();
+
+      expect(await screen.findByText("Refactor the parser")).toBeDefined();
+      expect(await screen.findByText(/Agente a conduzir/)).toBeDefined();
+      expect(agentChat.createBrowserTask).not.toHaveBeenCalled();
+    });
+
+    it("a site approval asks Permitir or Recusar and posts the answer", async () => {
+      ownerDaemon([ownerRow({ tab: "tab-owner", conversation_id: "last-1" })], {
+        approvals: [
+          {
+            id: "ap1",
+            tab: "tab-owner",
+            conversation_id: "last-1",
+            tree_id: null,
+            site: "shop.example",
+            url: "https://shop.example/",
+            expires_in_secs: 60,
+          },
+        ],
+      });
+      act(() => setActiveTab({ scope: "p1", tab: newTab("tab-owner", "https://example.com/") }));
+      await renderPanel();
+
+      fireEvent.click(await screen.findByRole("button", { name: "Permitir shop.example" }));
+      await waitFor(() =>
+        expect(daemon.apiFetch).toHaveBeenCalledWith(
+          "/browser/embedded/approvals/ap1",
+          expect.objectContaining({ method: "POST", body: JSON.stringify({ allow: true }) }),
+        ),
+      );
+      fireEvent.click(await screen.findByRole("button", { name: "Recusar" }));
+      await waitFor(() =>
+        expect(daemon.apiFetch).toHaveBeenCalledWith(
+          "/browser/embedded/approvals/ap1",
+          expect.objectContaining({ body: JSON.stringify({ allow: false }) }),
+        ),
+      );
+    });
   });
 
   it("a failed New task shows the error and keeps the draft", async () => {

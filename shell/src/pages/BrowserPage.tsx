@@ -30,6 +30,9 @@ import {
   useBrowserStore,
 } from "../data/browser-store";
 import { AgentControlBar, useHumanDriving } from "./AgentControlBar";
+import { OwnerAgentBar } from "./OwnerAgentBar";
+import { TabBindingPicker } from "./TabBindingPicker";
+import { isBound, isDriving, useOwnerTabs } from "../data/browser-owner-agent";
 import { Button, ErrorNote, IconButton, Select } from "../ui";
 import { useOverlayOpen } from "../ui/overlay";
 import { resolveOmnibox } from "./browser-omnibox";
@@ -76,7 +79,11 @@ export function BrowserPage({ actions }: { actions?: ReactNode } = {}) {
   // An agent tab belongs to the agent until the person presses [Take control]; a detached one
   // (no session id, e.g. after a process failure) never becomes drivable again.
   const humanDriving = useHumanDriving(active?.sessionId);
-  const agentLocked = active?.role === "agent" && !humanDriving;
+  // An owner tab the agent drives (leased/busy) is locked too; the state is the daemon's row.
+  const { rowOf, rows: ownerRows } = useOwnerTabs();
+  const activeRow = active === null || active.role === "agent" ? undefined : rowOf(active.id);
+  const ownerDriven = isDriving(activeRow);
+  const agentLocked = (active?.role === "agent" && !humanDriving) || ownerDriven;
 
   const readBounds = useCallback((): Bounds => {
     const el = placeholder.current;
@@ -246,12 +253,17 @@ export function BrowserPage({ actions }: { actions?: ReactNode } = {}) {
     <section className="browser-page" onMouseUp={onPointerNav} onKeyDown={onKeyNav}>
       <header className="browser-bar">
         <div className="browser-tabs" role="tablist">
-          {current.tabs.map((tab) => (
+          {current.tabs.map((tab) => {
+            const row = tab.role === "agent" ? undefined : ownerRows.find((r) => r.tab === tab.id);
+            const driving = isDriving(row);
+            const hiddenDriven = driving && tab.id !== current.activeId;
+            return (
             <div
               key={tab.id}
               className="browser-tab"
               data-active={tab.id === current.activeId}
               data-role={tab.role}
+              data-driving={driving ? "true" : undefined}
             >
               {tab.role === "agent" ? (
                 <Bot className="browser-tab-badge" aria-label="Agent tab" role="img" size={14}>
@@ -265,15 +277,20 @@ export function BrowserPage({ actions }: { actions?: ReactNode } = {}) {
                 className="browser-tab-title"
                 onClick={() => activate(tab.id)}
               >
+                {isBound(row) ? <span className="browser-tab-bound">⛓ </span> : null}
                 {tab.title || tab.url || "New tab"}
               </button>
+              {hiddenDriven ? (
+                <span className="browser-tab-driving" role="img" aria-label="Agent is driving this tab" />
+              ) : null}
               <IconButton
                 label={`Close ${tab.title || tab.url || "tab"}`}
                 icon={X}
                 onClick={() => closeTab(tab.id)}
               />
             </div>
-          ))}
+            );
+          })}
           <IconButton
             label="New tab"
             icon={Plus}
@@ -340,6 +357,15 @@ export function BrowserPage({ actions }: { actions?: ReactNode } = {}) {
             disabled={active === null || agentLocked}
             onChange={(e) => setDraft(e.target.value)}
           />
+          {active !== null && active.role === "owner" ? (
+            <TabBindingPicker
+              tabId={active.id}
+              url={active.url}
+              scope={project}
+              row={activeRow}
+              disabled={ownerDriven}
+            />
+          ) : null}
         </form>
         {actions}
       </div>
@@ -364,13 +390,16 @@ export function BrowserPage({ actions }: { actions?: ReactNode } = {}) {
           onOpenInMyTabs={openInMyTabs}
         />
       ) : null}
+      {activeRow !== undefined && isBound(activeRow) && activeRow.state !== "idle" ? (
+        <OwnerAgentBar key={activeRow.tab} row={activeRow} />
+      ) : null}
       {agentNotice[project] !== undefined ? (
         <p className="browser-agent-notice">
           Agent browser unavailable: {agentNotice[project]}. Your own tabs still work.
         </p>
       ) : null}
 
-      <div className="browser-content">
+      <div className="browser-content" data-driving={ownerDriven ? "true" : undefined}>
         {runtimeMissing ? (
           <p
             className="browser-message"
