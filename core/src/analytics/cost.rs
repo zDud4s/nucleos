@@ -574,7 +574,9 @@ mod tests {
         // 1.5 measured + 3.0 estimated + 0.75 judge, worked out by hand.
         assert!(close(spend.usd, 5.25));
 
-        let global = report(&pool, Scope::Global, window, now(), None).await.unwrap();
+        let global = report(&pool, Scope::Global, window, now(), None)
+            .await
+            .unwrap();
         let all = crate::governance::budget::judge_spend(
             &pool,
             Some(window.start()),

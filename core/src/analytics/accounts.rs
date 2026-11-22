@@ -218,7 +218,9 @@ mod tests {
         run_on(&pool, "p", Some("a"), 0.5).await;
         run_on(&pool, "q", Some("a"), 8.0).await;
 
-        let totals = run_totals(&pool, Scope::Global, window(), None).await.unwrap();
+        let totals = run_totals(&pool, Scope::Global, window(), None)
+            .await
+            .unwrap();
         let keys: Vec<_> = totals.iter().map(|t| t.account_id.as_deref()).collect();
         assert_eq!(keys, [Some("a"), Some("b"), None]);
         assert_eq!(totals[0].items, 3);
@@ -282,18 +284,49 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         name_this_machine(&pool).await;
         run_on(&pool, "p", Some("a"), 1.0).await;
-        replica_run(&pool, NODE, "5", 2.5, serde_json::json!({ "account_id": "a" })).await;
-        replica_run(&pool, NODE, "6", 4.0, serde_json::json!({ "account_id": "b" })).await;
+        replica_run(
+            &pool,
+            NODE,
+            "5",
+            2.5,
+            serde_json::json!({ "account_id": "a" }),
+        )
+        .await;
+        replica_run(
+            &pool,
+            NODE,
+            "6",
+            4.0,
+            serde_json::json!({ "account_id": "b" }),
+        )
+        .await;
 
-        let all = run_totals(&pool, Scope::Global, window(), None).await.unwrap();
-        let shape: Vec<_> = all.iter().map(|t| (t.account_id.as_deref(), t.items, t.cost_usd)).collect();
-        assert_eq!(shape, [(Some("a"), 2, Some(3.5)), (Some("b"), 1, Some(4.0))]);
+        let all = run_totals(&pool, Scope::Global, window(), None)
+            .await
+            .unwrap();
+        let shape: Vec<_> = all
+            .iter()
+            .map(|t| (t.account_id.as_deref(), t.items, t.cost_usd))
+            .collect();
+        assert_eq!(
+            shape,
+            [(Some("a"), 2, Some(3.5)), (Some("b"), 1, Some(4.0))]
+        );
 
-        let node = run_totals(&pool, Scope::Global, window(), Some(NODE)).await.unwrap();
+        let node = run_totals(&pool, Scope::Global, window(), Some(NODE))
+            .await
+            .unwrap();
         assert_eq!(node.iter().map(|t| t.items).sum::<i64>(), 2);
-        let own = run_totals(&pool, Scope::Global, window(), Some(NATIVE)).await.unwrap();
+        let own = run_totals(&pool, Scope::Global, window(), Some(NATIVE))
+            .await
+            .unwrap();
         assert_eq!(own.len(), 1);
         assert_eq!(own[0].cost_usd, Some(1.0));
-        assert!(run_totals(&pool, Scope::Global, window(), Some("nobody")).await.unwrap().is_empty());
+        assert!(
+            run_totals(&pool, Scope::Global, window(), Some("nobody"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

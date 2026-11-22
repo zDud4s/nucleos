@@ -287,7 +287,12 @@ pub async fn devtime_overview(
         messages
             .iter()
             .filter_map(|row| row.model.as_deref())
-            .chain(replica.messages.iter().filter_map(|row| row.model.as_deref())),
+            .chain(
+                replica
+                    .messages
+                    .iter()
+                    .filter_map(|row| row.model.as_deref()),
+            ),
     );
     if native && !thresholds.is_empty() {
         messages = store::message_day_rows(pool, project, &since, &until, &thresholds).await?;
@@ -344,7 +349,11 @@ pub async fn devtime_overview(
         findings.extend(store::finding_rule_counts(pool, project, &current, &until).await?);
     }
     let current_day = day_of_stamp(&current);
-    for row in replica.findings.iter().filter(|row| row.day.as_str() >= current_day) {
+    for row in replica
+        .findings
+        .iter()
+        .filter(|row| row.day.as_str() >= current_day)
+    {
         *findings.entry(row.rule_id.clone()).or_default() += row.findings;
     }
     let reads = Reads {
@@ -354,7 +363,11 @@ pub async fn devtime_overview(
         turns,
         sessions,
         findings_by_rule: findings.into_iter().collect(),
-        ingest: if native { store::read_ingest_status(pool).await? } else { None },
+        ingest: if native {
+            store::read_ingest_status(pool).await?
+        } else {
+            None
+        },
         attempts: if native {
             store::attempt_failure_rows(pool, project, &current, &until).await?
         } else {

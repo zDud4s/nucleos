@@ -59,7 +59,9 @@ impl std::fmt::Display for IngestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             IngestError::Outdated => write!(f, "protocol outdated"),
-            IngestError::SelfAddressed => write!(f, "batch addressed from the central's own machine"),
+            IngestError::SelfAddressed => {
+                write!(f, "batch addressed from the central's own machine")
+            }
             IngestError::UnknownKind(kind) => write!(f, "unknown kind {kind}"),
             IngestError::Storage(error) => write!(f, "storage: {error}"),
         }
@@ -125,7 +127,9 @@ pub async fn apply(
             .await?;
         } else if item.kind == "project" {
             // The project registry, not a replica row: the uid is the central's to mint.
-            let Some(slug) = item.payload["slug"].as_str() else { continue };
+            let Some(slug) = item.payload["slug"].as_str() else {
+                continue;
+            };
             let remote = item.payload["remote"].as_str();
             let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             super::registry::assign_in(&mut tx, slug, remote, authed_machine_id, &stamp).await?;
@@ -199,9 +203,13 @@ mod tests {
     async fn the_same_batch_twice_leaves_one_row_per_key_and_equal_totals() {
         let pool = crate::testdb::fresh_pool().await;
         let batch = vec![run_item("1", 1, 0.5), run_item("2", 1, 0.25)];
-        let first = apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &batch).await.unwrap();
+        let first = apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &batch)
+            .await
+            .unwrap();
         let before = totals(&pool, None).await.unwrap();
-        let second = apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &batch).await.unwrap();
+        let second = apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &batch)
+            .await
+            .unwrap();
         assert_eq!(first, second);
         assert_eq!(rows(&pool).await, 2);
         assert_eq!(totals(&pool, None).await.unwrap(), before);
@@ -212,12 +220,34 @@ mod tests {
     #[tokio::test]
     async fn a_later_seq_replaces_the_run_and_an_older_one_does_not() {
         let pool = crate::testdb::fresh_pool().await;
-        apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[run_item("1", 2, 1.0)]).await.unwrap();
-        apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[run_item("1", 3, 2.0)]).await.unwrap();
+        apply(
+            &pool,
+            &rules(),
+            "node-a",
+            PROTOCOL_VERSION,
+            &[run_item("1", 2, 1.0)],
+        )
+        .await
+        .unwrap();
+        apply(
+            &pool,
+            &rules(),
+            "node-a",
+            PROTOCOL_VERSION,
+            &[run_item("1", 3, 2.0)],
+        )
+        .await
+        .unwrap();
         // The late duplicate of seq 2 arrives after seq 3.
-        let acks = apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[run_item("1", 2, 1.0)])
-            .await
-            .unwrap();
+        let acks = apply(
+            &pool,
+            &rules(),
+            "node-a",
+            PROTOCOL_VERSION,
+            &[run_item("1", 2, 1.0)],
+        )
+        .await
+        .unwrap();
         assert_eq!(acks.len(), 1, "an old item is still acknowledged");
         let t = totals(&pool, Some("node-a")).await.unwrap();
         assert_eq!(t.runs, 1);
@@ -235,7 +265,15 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[run_item("7", 1, 3.0)]).await.unwrap();
+        apply(
+            &pool,
+            &rules(),
+            "node-a",
+            PROTOCOL_VERSION,
+            &[run_item("7", 1, 3.0)],
+        )
+        .await
+        .unwrap();
         assert_eq!(totals(&pool, None).await.unwrap().runs, 2);
         assert_eq!(totals(&pool, Some(CENTRAL)).await.unwrap().runs, 1);
         assert_eq!(totals(&pool, Some("node-a")).await.unwrap().runs, 1);
@@ -244,7 +282,14 @@ mod tests {
     #[tokio::test]
     async fn a_batch_addressed_from_the_centrals_own_machine_id_is_refused() {
         let pool = crate::testdb::fresh_pool().await;
-        let result = apply(&pool, &rules(), CENTRAL, PROTOCOL_VERSION, &[run_item("1", 1, 1.0)]).await;
+        let result = apply(
+            &pool,
+            &rules(),
+            CENTRAL,
+            PROTOCOL_VERSION,
+            &[run_item("1", 1, 1.0)],
+        )
+        .await;
         assert!(matches!(result, Err(IngestError::SelfAddressed)));
         assert_eq!(rows(&pool).await, 0);
     }
@@ -254,7 +299,9 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         let mut item = run_item("1", 1, 1.0);
         item.payload["machine_id"] = json!("someone-else");
-        apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[item]).await.unwrap();
+        apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[item])
+            .await
+            .unwrap();
         let stored: String = sqlx::query_scalar("SELECT machine_id FROM replica_rows")
             .fetch_one(&pool)
             .await
@@ -272,8 +319,24 @@ mod tests {
             seq: 1,
             payload: json!({ "text": text }),
         };
-        apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[item("first")]).await.unwrap();
-        apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[item("second")]).await.unwrap();
+        apply(
+            &pool,
+            &rules(),
+            "node-a",
+            PROTOCOL_VERSION,
+            &[item("first")],
+        )
+        .await
+        .unwrap();
+        apply(
+            &pool,
+            &rules(),
+            "node-a",
+            PROTOCOL_VERSION,
+            &[item("second")],
+        )
+        .await
+        .unwrap();
         let payload: String = sqlx::query_scalar("SELECT payload FROM replica_rows")
             .fetch_one(&pool)
             .await
@@ -284,7 +347,14 @@ mod tests {
     #[tokio::test]
     async fn an_outdated_protocol_is_refused_and_writes_nothing() {
         let pool = crate::testdb::fresh_pool().await;
-        let result = apply(&pool, &rules(), "node-a", PROTOCOL_VERSION + 1, &[run_item("1", 1, 1.0)]).await;
+        let result = apply(
+            &pool,
+            &rules(),
+            "node-a",
+            PROTOCOL_VERSION + 1,
+            &[run_item("1", 1, 1.0)],
+        )
+        .await;
         assert!(matches!(result, Err(IngestError::Outdated)));
         assert_eq!(rows(&pool).await, 0);
     }
@@ -298,14 +368,32 @@ mod tests {
             seq: 1,
             payload: json!({ "slug": "app", "remote": remote, "machine_id": "someone-else" }),
         };
-        let acks = apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[item("https://h/x/app.git")])
-            .await
-            .unwrap();
+        let acks = apply(
+            &pool,
+            &rules(),
+            "node-a",
+            PROTOCOL_VERSION,
+            &[item("https://h/x/app.git")],
+        )
+        .await
+        .unwrap();
         assert_eq!(acks.len(), 1);
-        apply(&pool, &rules(), "node-b", PROTOCOL_VERSION, &[item("https://H/x/app")]).await.unwrap();
+        apply(
+            &pool,
+            &rules(),
+            "node-b",
+            PROTOCOL_VERSION,
+            &[item("https://H/x/app")],
+        )
+        .await
+        .unwrap();
         let view = crate::central::registry::snapshot(&pool).await.unwrap();
         assert_eq!(view.projects.len(), 1);
-        let machines: Vec<&str> = view.projects[0].machines.iter().map(|m| m.machine_id.as_str()).collect();
+        let machines: Vec<&str> = view.projects[0]
+            .machines
+            .iter()
+            .map(|m| m.machine_id.as_str())
+            .collect();
         assert_eq!(machines, ["node-a", "node-b"]);
         assert_eq!(rows(&pool).await, 0, "the registry is not a replica row");
     }
@@ -319,9 +407,15 @@ mod tests {
             seq: 1,
             payload: json!({}),
         };
-        let acks = apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[odd, run_item("1", 1, 1.0)])
-            .await
-            .unwrap();
+        let acks = apply(
+            &pool,
+            &rules(),
+            "node-a",
+            PROTOCOL_VERSION,
+            &[odd, run_item("1", 1, 1.0)],
+        )
+        .await
+        .unwrap();
         assert_eq!(acks.len(), 1);
         assert_eq!(acks[0].kind, "runs");
         assert_eq!(rows(&pool).await, 1);

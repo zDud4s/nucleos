@@ -27,7 +27,11 @@ pub async fn machines(pool: &SqlitePool) -> sqlx::Result<Vec<MachineLabel>> {
             nodes.push(MachineLabel { machine_id, name });
         }
     }
-    nodes.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.machine_id.cmp(&b.machine_id)));
+    nodes.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.machine_id.cmp(&b.machine_id))
+    });
     let mut out = vec![MachineLabel {
         machine_id: own,
         name: super::registry::host_name(),
@@ -320,18 +324,32 @@ mod tests {
     #[tokio::test]
     async fn replica_day_rows_sum_sessions_and_filter_by_machine_and_window() {
         let pool = crate::testdb::fresh_pool().await;
-        apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[
-            session_item("s1", "p", day_rows(1000, 7)),
-            session_item("s2", "p", day_rows(500, 3)),
-        ])
+        apply(
+            &pool,
+            &rules(),
+            "node-a",
+            PROTOCOL_VERSION,
+            &[
+                session_item("s1", "p", day_rows(1000, 7)),
+                session_item("s2", "p", day_rows(500, 3)),
+            ],
+        )
         .await
         .unwrap();
-        apply(&pool, &rules(), "node-b", PROTOCOL_VERSION, &[session_item("s3", "q", day_rows(250, 1))])
-            .await
-            .unwrap();
+        apply(
+            &pool,
+            &rules(),
+            "node-b",
+            PROTOCOL_VERSION,
+            &[session_item("s3", "q", day_rows(250, 1))],
+        )
+        .await
+        .unwrap();
         let (since, until) = ("2026-11-19T00:00:00.000Z", "2026-11-21T00:00:00.000Z");
 
-        let all = replica_day_rows(&pool, None, None, since, until).await.unwrap();
+        let all = replica_day_rows(&pool, None, None, since, until)
+            .await
+            .unwrap();
         assert_eq!(all.spans.len(), 1);
         assert_eq!(all.spans[0].ms, 1750);
         assert_eq!(all.messages.len(), 1);
@@ -339,21 +357,37 @@ mod tests {
         assert_eq!((all.turns[0].turns, all.turns[0].interrupted), (6, 3));
         assert_eq!(all.findings[0].findings, 9);
 
-        let a = replica_day_rows(&pool, Some("node-a"), None, since, until).await.unwrap();
-        assert_eq!(a.spans[0].ms, 1500);
-        let project_q = replica_day_rows(&pool, None, Some("q"), since, until).await.unwrap();
-        assert_eq!(project_q.spans[0].ms, 250);
-        let nobody = replica_day_rows(&pool, Some("nobody"), None, since, until).await.unwrap();
-        assert_eq!(nobody, DevtimeDayRows::default());
-        // Outside the window by day.
-        let later = replica_day_rows(&pool, None, None, "2026-11-21T00:00:00.000Z", "2026-11-22T00:00:00.000Z")
+        let a = replica_day_rows(&pool, Some("node-a"), None, since, until)
             .await
             .unwrap();
+        assert_eq!(a.spans[0].ms, 1500);
+        let project_q = replica_day_rows(&pool, None, Some("q"), since, until)
+            .await
+            .unwrap();
+        assert_eq!(project_q.spans[0].ms, 250);
+        let nobody = replica_day_rows(&pool, Some("nobody"), None, since, until)
+            .await
+            .unwrap();
+        assert_eq!(nobody, DevtimeDayRows::default());
+        // Outside the window by day.
+        let later = replica_day_rows(
+            &pool,
+            None,
+            None,
+            "2026-11-21T00:00:00.000Z",
+            "2026-11-22T00:00:00.000Z",
+        )
+        .await
+        .unwrap();
         assert_eq!(later, DevtimeDayRows::default());
 
-        let counts = replica_session_counts(&pool, None, None, since, until).await.unwrap();
+        let counts = replica_session_counts(&pool, None, None, since, until)
+            .await
+            .unwrap();
         assert_eq!((counts.sessions, counts.dirty, counts.unruled), (3, 3, 3));
-        let one = replica_session_counts(&pool, Some("node-b"), None, since, until).await.unwrap();
+        let one = replica_session_counts(&pool, Some("node-b"), None, since, until)
+            .await
+            .unwrap();
         assert_eq!(one.sessions, 1);
     }
 
@@ -378,8 +412,24 @@ mod tests {
             payload: json!({ "provider": "claude", "window_name": "5h", "used_fraction": 0.5,
                               "fidelity": "official", "stale": 0, "read_at": "2026-11-20T10:00:00Z" }),
         };
-        apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[reading("claude|5h")]).await.unwrap();
-        apply(&pool, &rules(), "node-b", PROTOCOL_VERSION, &[reading("claude|5h")]).await.unwrap();
+        apply(
+            &pool,
+            &rules(),
+            "node-a",
+            PROTOCOL_VERSION,
+            &[reading("claude|5h")],
+        )
+        .await
+        .unwrap();
+        apply(
+            &pool,
+            &rules(),
+            "node-b",
+            PROTOCOL_VERSION,
+            &[reading("claude|5h")],
+        )
+        .await
+        .unwrap();
         let rows: Vec<(String, f64)> = sqlx::query_as(
             "SELECT machine_id, used_fraction FROM unified_quota_readings
               WHERE provider = 'claude' AND window_name = '5h' ORDER BY machine_id",
@@ -389,7 +439,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             rows,
-            vec![("native-m".into(), 0.1), ("node-a".into(), 0.5), ("node-b".into(), 0.5)]
+            vec![
+                ("native-m".into(), 0.1),
+                ("node-a".into(), 0.5),
+                ("node-b".into(), 0.5)
+            ]
         );
     }
 }

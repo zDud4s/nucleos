@@ -282,7 +282,10 @@ async fn post_pairing_code(
         return refusal(StatusCode::BAD_REQUEST, "invalid_kind").into_response();
     }
     if kind == crate::remote::KIND_NODE
-        && (owner || body.access_level.is_some_and(|l| l != ApiTokenLevel::ReadOnly))
+        && (owner
+            || body
+                .access_level
+                .is_some_and(|l| l != ApiTokenLevel::ReadOnly))
     {
         return refusal(StatusCode::BAD_REQUEST, "node_needs_read_only").into_response();
     }
@@ -903,7 +906,13 @@ mod tests {
                 axum::http::Method::DELETE,
             ] {
                 assert!(
-                    !crate::auth::remote_device_permits(level, false, false, &method, "/remote/setup"),
+                    !crate::auth::remote_device_permits(
+                        level,
+                        false,
+                        false,
+                        &method,
+                        "/remote/setup"
+                    ),
                     "{level:?} {method}"
                 );
             }

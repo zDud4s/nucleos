@@ -228,7 +228,8 @@ fn gateway_headers(origin: &str, session: Option<&str>) -> Result<HeaderMap, Joi
 pub(super) fn node_headers(session: &str) -> Result<HeaderMap, ()> {
     let mut headers = HeaderMap::new();
     headers.insert(CSRF_HEADER, HeaderValue::from_static("1"));
-    let mut cookie = HeaderValue::from_str(&format!("{SESSION_COOKIE}={session}")).map_err(|_| ())?;
+    let mut cookie =
+        HeaderValue::from_str(&format!("{SESSION_COOKIE}={session}")).map_err(|_| ())?;
     cookie.set_sensitive(true);
     headers.insert(COOKIE, cookie);
     Ok(headers)

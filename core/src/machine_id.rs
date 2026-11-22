@@ -128,9 +128,15 @@ mod tests {
     async fn assert_every_table_stamped_with(pool: &SqlitePool, id: &str) {
         for (table, sql) in [
             ("runs", "SELECT machine_id FROM runs"),
-            ("devtime_sessions", "SELECT machine_id FROM devtime_sessions"),
+            (
+                "devtime_sessions",
+                "SELECT machine_id FROM devtime_sessions",
+            ),
             ("quota_readings", "SELECT machine_id FROM quota_readings"),
-            ("workflow_records", "SELECT machine_id FROM workflow_records"),
+            (
+                "workflow_records",
+                "SELECT machine_id FROM workflow_records",
+            ),
         ] {
             let stamped: Vec<Option<String>> =
                 sqlx::query_scalar(sql).fetch_all(pool).await.unwrap();

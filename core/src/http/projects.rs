@@ -128,7 +128,9 @@ pub(super) async fn get_projects(
             |entry| match (&entry.summary.project_root, entry.root_exists) {
                 (Some(root), Some(true)) => {
                     let root = root.clone();
-                    Some(tokio::spawn(async move { crate::central::origin::roster_origin(&root).await }))
+                    Some(tokio::spawn(async move {
+                        crate::central::origin::roster_origin(&root).await
+                    }))
                 }
                 _ => None,
             },

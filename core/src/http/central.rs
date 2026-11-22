@@ -39,7 +39,10 @@ fn require_control(scope: &Scope) -> Result<(), (StatusCode, Json<serde_json::Va
     if *scope == Scope::Control {
         Ok(())
     } else {
-        tracing::warn!(?scope, "refused a caller other than the control token on /central");
+        tracing::warn!(
+            ?scope,
+            "refused a caller other than the control token on /central"
+        );
         Err(refusal(StatusCode::FORBIDDEN, "control_only"))
     }
 }
@@ -220,7 +223,15 @@ mod tests {
         let pool = state.pool.clone();
         let app = router(state);
         let body = serde_json::json!({ "min_protocol": 1, "max_protocol": 1 });
-        let (status, text) = send(&app, "PUT", "/central/rules", CONTROL, None, Some(body.clone())).await;
+        let (status, text) = send(
+            &app,
+            "PUT",
+            "/central/rules",
+            CONTROL,
+            None,
+            Some(body.clone()),
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(json(&text)["refusal"], "not_central");
 
@@ -306,7 +317,9 @@ mod tests {
     async fn a_bound_node_device_reads_the_rules_but_others_cannot() {
         let state = test_state().await;
         role::set(&state.pool, Role::Central).await.unwrap();
-        let key = mint_service_token(&state.pool, Service::Remote).await.unwrap();
+        let key = mint_service_token(&state.pool, Service::Remote)
+            .await
+            .unwrap();
         let node = pair_node(&state).await;
         let admin = pair_admin(&state).await;
         let app = router(state);
@@ -315,7 +328,15 @@ mod tests {
         let (status, _) = send(&app, "GET", "/central/rules", &key, Some(&node), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         let hello = serde_json::json!({ "machine_id": "node-a", "protocol": 1 });
-        let (status, _) = send(&app, "POST", "/central/hello", &key, Some(&node), Some(hello)).await;
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/central/hello",
+            &key,
+            Some(&node),
+            Some(hello),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
 
         let (status, text) = send(&app, "GET", "/central/rules", &key, Some(&node), None).await;
@@ -333,7 +354,9 @@ mod tests {
     async fn ingest_needs_a_bound_node_and_applies_idempotently() {
         let state = test_state().await;
         role::set(&state.pool, Role::Central).await.unwrap();
-        let key = mint_service_token(&state.pool, Service::Remote).await.unwrap();
+        let key = mint_service_token(&state.pool, Service::Remote)
+            .await
+            .unwrap();
         let session = pair_node(&state).await;
         let app = router(state);
         let batch = serde_json::json!({
@@ -343,21 +366,47 @@ mod tests {
         });
         let ingest = |body: serde_json::Value| {
             let (app, key, session) = (app.clone(), key.clone(), session.clone());
-            async move { send(&app, "POST", "/central/ingest", &key, Some(&session), Some(body)).await }
+            async move {
+                send(
+                    &app,
+                    "POST",
+                    "/central/ingest",
+                    &key,
+                    Some(&session),
+                    Some(body),
+                )
+                .await
+            }
         };
         let (status, text) = ingest(batch.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json(&text)["refusal"], "not_bound");
 
         let hello = serde_json::json!({ "machine_id": "node-a", "protocol": 1 });
-        let (status, _) = send(&app, "POST", "/central/hello", &key, Some(&session), Some(hello)).await;
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/central/hello",
+            &key,
+            Some(&session),
+            Some(hello),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         for _ in 0..2 {
             let (status, text) = ingest(batch.clone()).await;
             assert_eq!(status, StatusCode::OK, "{text}");
             assert_eq!(json(&text)["accepted"].as_array().unwrap().len(), 1);
         }
-        let (status, text) = send(&app, "GET", "/central/totals?machine_id=node-a", CONTROL, None, None).await;
+        let (status, text) = send(
+            &app,
+            "GET",
+            "/central/totals?machine_id=node-a",
+            CONTROL,
+            None,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&text)["runs"], 1);
 
@@ -385,10 +434,12 @@ mod tests {
         crate::central::registry::store_copy(&state.pool, &view, "2026-11-21T10:00:00.000Z")
             .await
             .unwrap();
-        sqlx::query("INSERT INTO outbox (kind, source_id, seq, enqueued_at) VALUES ('runs', '1', 1, 't')")
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO outbox (kind, source_id, seq, enqueued_at) VALUES ('runs', '1', 1, 't')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
         let pool = state.pool.clone();
         let app = router(state);
         let (status, text) = send(&app, "GET", "/central/projects", CONTROL, None, None).await;
@@ -421,7 +472,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let key = mint_service_token(&state.pool, Service::Remote).await.unwrap();
+        let key = mint_service_token(&state.pool, Service::Remote)
+            .await
+            .unwrap();
         let node = pair_node(&state).await;
         let admin = pair_admin(&state).await;
         let app = router(state);
@@ -436,7 +489,15 @@ mod tests {
         let (status, _) = send(&app, "GET", "/central/registry", &key, Some(&node), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "not bound yet");
         let hello = serde_json::json!({ "machine_id": "node-a", "protocol": 1 });
-        send(&app, "POST", "/central/hello", &key, Some(&node), Some(hello)).await;
+        send(
+            &app,
+            "POST",
+            "/central/hello",
+            &key,
+            Some(&node),
+            Some(hello),
+        )
+        .await;
         let (status, text) = send(&app, "GET", "/central/registry", &key, Some(&node), None).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(json(&text)["projects"][0]["slug"], "app");
@@ -468,7 +529,15 @@ mod tests {
         let (status, text) = send(&app, "GET", "/central/machines", CONTROL, None, None).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(json(&text)["machines"][0]["machine_id"], own);
-        let (status, _) = send(&app, "GET", "/central/machines", "not-the-token", None, None).await;
+        let (status, _) = send(
+            &app,
+            "GET",
+            "/central/machines",
+            "not-the-token",
+            None,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 

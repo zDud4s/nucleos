@@ -225,7 +225,10 @@ async fn room_for_on(
     if crate::shutdown::is_draining() {
         return Ok(Some(NoRoom::Draining));
     }
-    if crate::central::gate::refusal_on(&mut *conn).await?.is_some() {
+    if crate::central::gate::refusal_on(&mut *conn)
+        .await?
+        .is_some()
+    {
         return Ok(Some(NoRoom::ProtocolOutdated));
     }
     let house = house_limit_on(conn).await?;

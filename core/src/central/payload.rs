@@ -19,12 +19,10 @@ pub async fn build(pool: &SqlitePool, p: &Pending) -> sqlx::Result<Option<Value>
     match p.kind.as_str() {
         "runs" => run(pool, &p.source_id).await,
         "devtime_sessions" => session(pool, &p.source_id).await,
-        "quota_readings" => {
-            match p.source_id.split_once('|') {
-                Some((provider, window)) => quota_reading(pool, provider, window).await,
-                None => Ok(None),
-            }
-        }
+        "quota_readings" => match p.source_id.split_once('|') {
+            Some((provider, window)) => quota_reading(pool, provider, window).await,
+            None => Ok(None),
+        },
         "quota_history" => {
             let mut parts = p.source_id.splitn(3, '|');
             match (parts.next(), parts.next(), parts.next()) {

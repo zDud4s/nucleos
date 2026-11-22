@@ -184,7 +184,10 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         assert_eq!(stored_verdict(&pool).await.unwrap(), None);
         store_verdict(&pool, Verdict::Outdated).await.unwrap();
-        assert_eq!(stored_verdict(&pool).await.unwrap(), Some(Verdict::Outdated));
+        assert_eq!(
+            stored_verdict(&pool).await.unwrap(),
+            Some(Verdict::Outdated)
+        );
         store_verdict(&pool, Verdict::Ok).await.unwrap();
         assert_eq!(stored_verdict(&pool).await.unwrap(), Some(Verdict::Ok));
     }

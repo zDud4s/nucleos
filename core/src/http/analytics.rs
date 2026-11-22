@@ -111,8 +111,8 @@ pub(super) async fn get_analytics(
         query.machine.as_deref(),
     )
     .await
-        .map(Json)
-        .map_err(|error| failed(error, "analytics"))
+    .map(Json)
+    .map_err(|error| failed(error, "analytics"))
 }
 
 pub(super) async fn get_project_analytics(
@@ -225,11 +225,14 @@ async fn devtime_findings(
 ) -> Result<Json<crate::analytics::devtime::DevtimeFindings>, Response> {
     use crate::devtime::store::FindingOrder;
     let now = chrono::Utc::now();
-    let window =
-        window_of(&DaysQuery {
+    let window = window_of(
+        &DaysQuery {
             days: params.days,
             machine: None,
-        }, now).map_err(IntoResponse::into_response)?;
+        },
+        now,
+    )
+    .map_err(IntoResponse::into_response)?;
     let order = match params.order.as_deref() {
         None | Some("cost") => FindingOrder::Cost,
         Some("recent") => FindingOrder::Recent,

@@ -50,7 +50,11 @@ impl Backoff {
         let doubled = BACKOFF_BASE.saturating_mul(1u32 << self.failures.min(20));
         let base = doubled.min(BACKOFF_CEILING);
         self.failures = self.failures.saturating_add(1);
-        let jitter = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.0 };
+        let jitter = if jitter.is_finite() {
+            jitter.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         base.mul_f64(1.0 + 0.2 * jitter).min(BACKOFF_CEILING)
     }
 
@@ -122,7 +126,10 @@ impl Central for HttpCentral {
             .map_err(|_| PushError::Unreachable)?;
         let status = response.status();
         if status.is_success() {
-            return response.json().await.map_err(|_| PushError::Refused(status.as_u16()));
+            return response
+                .json()
+                .await
+                .map_err(|_| PushError::Refused(status.as_u16()));
         }
         if status == reqwest::StatusCode::CONFLICT {
             let body: serde_json::Value = response.json().await.unwrap_or_default();
@@ -147,7 +154,10 @@ impl Central for HttpCentral {
         if !status.is_success() {
             return Err(PushError::Refused(status.as_u16()));
         }
-        response.json().await.map_err(|_| PushError::Refused(status.as_u16()))
+        response
+            .json()
+            .await
+            .map_err(|_| PushError::Refused(status.as_u16()))
     }
 
     async fn registry(&self) -> Result<RegistryView, PushError> {
@@ -162,7 +172,10 @@ impl Central for HttpCentral {
         if !status.is_success() {
             return Err(PushError::Refused(status.as_u16()));
         }
-        response.json().await.map_err(|_| PushError::Refused(status.as_u16()))
+        response
+            .json()
+            .await
+            .map_err(|_| PushError::Refused(status.as_u16()))
     }
 }
 
@@ -250,7 +263,9 @@ async fn tick_limited(
     };
     if items.is_empty() {
         return Ok(if removed > 0 {
-            TickOutcome::Sent { acked: removed as usize }
+            TickOutcome::Sent {
+                acked: removed as usize,
+            }
         } else {
             TickOutcome::Idle
         });
@@ -261,11 +276,12 @@ async fn tick_limited(
             Ok(TickOutcome::Waiting(backoff.next_delay(jitter())))
         }
         Ok(reply) => {
-            let (acked, unacked): (Vec<Pending>, Vec<Pending>) = sent.into_iter().partition(|row| {
-                reply.accepted.iter().any(|ack| {
-                    ack.kind == row.kind && ack.source_id == row.source_id && ack.seq == row.seq
-                })
-            });
+            let (acked, unacked): (Vec<Pending>, Vec<Pending>) =
+                sent.into_iter().partition(|row| {
+                    reply.accepted.iter().any(|ack| {
+                        ack.kind == row.kind && ack.source_id == row.source_id && ack.seq == row.seq
+                    })
+                });
             removed += outbox::ack(pool, &acked).await?;
             // Sent but not acknowledged (e.g. a kind the central does not know): one more failed
             // attempt, which lengthens the row's own retry interval.
@@ -278,7 +294,9 @@ async fn tick_limited(
                 let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 registry::store_copy(pool, &view, &stamp).await?;
             }
-            Ok(TickOutcome::Sent { acked: removed as usize })
+            Ok(TickOutcome::Sent {
+                acked: removed as usize,
+            })
         }
         Err(PushError::Outdated(fresh)) => {
             rules::store_copy(pool, &fresh).await?;
@@ -400,10 +418,12 @@ mod tests {
     #[async_trait]
     impl Central for Fake {
         async fn push(&self, _protocol: u32, items: &[Item]) -> Result<PushReply, PushError> {
-            self.pushes
-                .lock()
-                .unwrap()
-                .push(items.iter().map(|i| (i.kind.clone(), i.source_id.clone())).collect());
+            self.pushes.lock().unwrap().push(
+                items
+                    .iter()
+                    .map(|i| (i.kind.clone(), i.source_id.clone()))
+                    .collect(),
+            );
             let touch = self.touch_run.lock().unwrap().take();
             if let Some((pool, id)) = touch {
                 sqlx::query("UPDATE runs SET status = 'completed' WHERE id = ?")
@@ -419,10 +439,20 @@ mod tests {
             let accepted: Vec<Ack> = items
                 .iter()
                 .filter(|i| !never.contains(&i.source_id))
-                .map(|i| Ack { kind: i.kind.clone(), source_id: i.source_id.clone(), seq: i.seq })
+                .map(|i| Ack {
+                    kind: i.kind.clone(),
+                    source_id: i.source_id.clone(),
+                    seq: i.seq,
+                })
                 .collect();
-            self.delivered.lock().unwrap().extend(accepted.iter().map(|a| a.source_id.clone()));
-            Ok(PushReply { accepted, refusal: None })
+            self.delivered
+                .lock()
+                .unwrap()
+                .extend(accepted.iter().map(|a| a.source_id.clone()));
+            Ok(PushReply {
+                accepted,
+                refusal: None,
+            })
         }
 
         async fn rules(&self) -> Result<Rules, PushError> {
@@ -430,7 +460,11 @@ mod tests {
         }
 
         async fn registry(&self) -> Result<RegistryView, PushError> {
-            self.registry.lock().unwrap().clone().ok_or(PushError::Unreachable)
+            self.registry
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(PushError::Unreachable)
         }
     }
 
@@ -458,7 +492,11 @@ mod tests {
     #[tokio::test]
     async fn a_batch_is_sent_and_only_the_acked_rows_leave_the_outbox() {
         let pool = joined_pool().await;
-        let ids = [insert_run(&pool).await, insert_run(&pool).await, insert_run(&pool).await];
+        let ids = [
+            insert_run(&pool).await,
+            insert_run(&pool).await,
+            insert_run(&pool).await,
+        ];
         let fake = Fake::new();
         fake.never_ack.lock().unwrap().insert(ids[2].to_string());
         let outcome = tick(&pool, &fake, &mut Backoff::default()).await.unwrap();
@@ -508,8 +546,12 @@ mod tests {
         let mut backoff = Backoff::default();
         let mut last = Duration::ZERO;
         for round in 0..12 {
-            fake.script.lock().unwrap().push_back(Err(PushError::Unreachable));
-            let TickOutcome::Waiting(delay) = tick(&pool, &fake, &mut backoff).await.unwrap() else {
+            fake.script
+                .lock()
+                .unwrap()
+                .push_back(Err(PushError::Unreachable));
+            let TickOutcome::Waiting(delay) = tick(&pool, &fake, &mut backoff).await.unwrap()
+            else {
                 panic!("an unreachable central must make the sender wait");
             };
             assert!(delay <= BACKOFF_CEILING, "round {round}: {delay:?}");
@@ -541,7 +583,10 @@ mod tests {
         let fake = Fake::new();
         let mut backoff = Backoff::default();
         for _ in 0..10 {
-            fake.script.lock().unwrap().push_back(Err(PushError::Unreachable));
+            fake.script
+                .lock()
+                .unwrap()
+                .push_back(Err(PushError::Unreachable));
             assert!(matches!(
                 tick(&pool, &fake, &mut backoff).await.unwrap(),
                 TickOutcome::Waiting(_)
@@ -549,7 +594,13 @@ mod tests {
         }
         while tick(&pool, &fake, &mut backoff).await.unwrap() != TickOutcome::Idle {}
         assert_eq!(fake.seen_keys(), expected);
-        assert!(fake.pushes.lock().unwrap().iter().all(|b| b.len() as i64 <= MAX_BATCH_ROWS));
+        assert!(
+            fake.pushes
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|b| b.len() as i64 <= MAX_BATCH_ROWS)
+        );
         assert!(outbox_rows(&pool).await.is_empty());
     }
 
@@ -561,7 +612,11 @@ mod tests {
         }
         let one = payload::build(
             &pool,
-            &Pending { kind: "runs".into(), source_id: "1".into(), seq: 1 },
+            &Pending {
+                kind: "runs".into(),
+                source_id: "1".into(),
+                seq: 1,
+            },
         )
         .await
         .unwrap()
@@ -572,10 +627,14 @@ mod tests {
         let mut backoff = Backoff::default();
         // Room for two payloads, not three.
         let limit = one * 2 + one / 2;
-        tick_limited(&pool, &fake, &mut backoff, MAX_BATCH_ROWS, limit).await.unwrap();
+        tick_limited(&pool, &fake, &mut backoff, MAX_BATCH_ROWS, limit)
+            .await
+            .unwrap();
         assert_eq!(fake.pushes.lock().unwrap()[0].len(), 2);
         // A single payload above the limit still goes alone, so it can never wedge the queue.
-        tick_limited(&pool, &fake, &mut backoff, MAX_BATCH_ROWS, 1).await.unwrap();
+        tick_limited(&pool, &fake, &mut backoff, MAX_BATCH_ROWS, 1)
+            .await
+            .unwrap();
         assert_eq!(fake.pushes.lock().unwrap()[1].len(), 1);
     }
 
@@ -583,7 +642,11 @@ mod tests {
     async fn a_row_deleted_before_sending_is_dropped_without_a_push() {
         let pool = joined_pool().await;
         let id = insert_run(&pool).await;
-        sqlx::query("DELETE FROM runs WHERE id = ?").bind(id).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM runs WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
         assert_eq!(outbox_rows(&pool).await.len(), 1);
         let fake = Fake::new();
         let outcome = tick(&pool, &fake, &mut Backoff::default()).await.unwrap();
@@ -617,25 +680,49 @@ mod tests {
             .unwrap()
             .push_back(Err(PushError::Outdated(rules_window(2, 2))));
         let mut backoff = Backoff::default();
-        assert_eq!(tick(&pool, &fake, &mut backoff).await.unwrap(), TickOutcome::Outdated);
-        assert_eq!(rules::stored_verdict(&pool).await.unwrap(), Some(Verdict::Outdated));
+        assert_eq!(
+            tick(&pool, &fake, &mut backoff).await.unwrap(),
+            TickOutcome::Outdated
+        );
+        assert_eq!(
+            rules::stored_verdict(&pool).await.unwrap(),
+            Some(Verdict::Outdated)
+        );
         assert_eq!(rules::stored_copy(&pool).await, Some(rules_window(2, 2)));
 
-        assert_eq!(tick(&pool, &fake, &mut backoff).await.unwrap(), TickOutcome::Outdated);
-        assert_eq!(fake.push_count(), 1, "no push while the rules still refuse this protocol");
+        assert_eq!(
+            tick(&pool, &fake, &mut backoff).await.unwrap(),
+            TickOutcome::Outdated
+        );
+        assert_eq!(
+            fake.push_count(),
+            1,
+            "no push while the rules still refuse this protocol"
+        );
         assert_eq!(outbox_rows(&pool).await.len(), 1);
 
         *fake.rules.lock().unwrap() = rules_window(1, 2);
-        assert_eq!(tick(&pool, &fake, &mut backoff).await.unwrap(), TickOutcome::Sent { acked: 1 });
-        assert_eq!(rules::stored_verdict(&pool).await.unwrap(), Some(Verdict::Ok));
+        assert_eq!(
+            tick(&pool, &fake, &mut backoff).await.unwrap(),
+            TickOutcome::Sent { acked: 1 }
+        );
+        assert_eq!(
+            rules::stored_verdict(&pool).await.unwrap(),
+            Some(Verdict::Ok)
+        );
     }
 
     #[tokio::test]
     async fn an_ok_push_stores_an_ok_verdict() {
         let pool = joined_pool().await;
         insert_run(&pool).await;
-        tick(&pool, &Fake::new(), &mut Backoff::default()).await.unwrap();
-        assert_eq!(rules::stored_verdict(&pool).await.unwrap(), Some(Verdict::Ok));
+        tick(&pool, &Fake::new(), &mut Backoff::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rules::stored_verdict(&pool).await.unwrap(),
+            Some(Verdict::Ok)
+        );
     }
 
     #[tokio::test]
@@ -645,10 +732,16 @@ mod tests {
         let fake = Fake::new();
         let mut backoff = Backoff::default();
         for _ in 0..3 {
-            fake.script.lock().unwrap().push_back(Err(PushError::Unreachable));
+            fake.script
+                .lock()
+                .unwrap()
+                .push_back(Err(PushError::Unreachable));
             tick(&pool, &fake, &mut backoff).await.unwrap();
         }
-        assert_eq!(tick(&pool, &fake, &mut backoff).await.unwrap(), TickOutcome::Sent { acked: 1 });
+        assert_eq!(
+            tick(&pool, &fake, &mut backoff).await.unwrap(),
+            TickOutcome::Sent { acked: 1 }
+        );
         assert_eq!(backoff.next_delay(0.0), BACKOFF_BASE);
     }
 
@@ -679,6 +772,9 @@ mod tests {
             tick(&pool, &fake, &mut backoff).await.unwrap();
         }
         let retries = fake.push_count() - before;
-        assert!(retries < 10, "{retries} retries in 30 ticks is not a backoff");
+        assert!(
+            retries < 10,
+            "{retries} retries in 30 ticks is not a backoff"
+        );
     }
 }

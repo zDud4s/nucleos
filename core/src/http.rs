@@ -26153,7 +26153,11 @@ mod tests {
             assert_eq!(get_status(&state, uri).await, StatusCode::OK, "{uri}");
         }
         let other = get_json(&state, "/analytics?machine=nobody").await;
-        assert_eq!(other["top_runs"].as_array().map(Vec::len), Some(0), "{other}");
+        assert_eq!(
+            other["top_runs"].as_array().map(Vec::len),
+            Some(0),
+            "{other}"
+        );
     }
 
     /// Spec §5.2 and §7.1: the envelope and the MVP blocks, globally and per project.

@@ -141,7 +141,7 @@ pub async fn enqueue_history(pool: &SqlitePool) -> sqlx::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::central::{meta_set, payload, LINK_KEY};
+    use crate::central::{LINK_KEY, meta_set, payload};
 
     async fn join(pool: &SqlitePool) {
         meta_set(pool, LINK_KEY, "{}").await.unwrap();
@@ -413,9 +413,17 @@ mod tests {
             let json = payload::build(&pool, pending).await.unwrap().unwrap();
             let object = json.as_object().unwrap();
             for key in ["cwd", "worktree", "prompt", "stdout", "stderr", "thought"] {
-                assert!(!object.contains_key(key), "{} payload has {key}", pending.kind);
+                assert!(
+                    !object.contains_key(key),
+                    "{} payload has {key}",
+                    pending.kind
+                );
             }
-            assert!(!json.to_string().contains("C:/secret"), "{} leaks a path", pending.kind);
+            assert!(
+                !json.to_string().contains("C:/secret"),
+                "{} leaks a path",
+                pending.kind
+            );
         }
     }
 

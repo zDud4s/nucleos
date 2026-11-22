@@ -44,7 +44,11 @@ pub struct ProjectDescriptor {
 impl ProjectDescriptor {
     /// Changes exactly when the slug or the remote does.
     fn hash(&self) -> String {
-        let text = format!("{}\0{}", self.slug, self.remote.as_deref().unwrap_or("\u{1}none"));
+        let text = format!(
+            "{}\0{}",
+            self.slug,
+            self.remote.as_deref().unwrap_or("\u{1}none")
+        );
         format!("{:x}", Sha256::digest(text.as_bytes()))
     }
 }
@@ -54,7 +58,11 @@ impl ProjectDescriptor {
 pub fn normalize_remote(remote: &str) -> String {
     let stripped = super::origin::strip_credentials(remote.trim());
     let text = stripped.trim_end_matches('/');
-    let text = text.strip_suffix(".git").unwrap_or(text).trim_end_matches('/').to_owned();
+    let text = text
+        .strip_suffix(".git")
+        .unwrap_or(text)
+        .trim_end_matches('/')
+        .to_owned();
     if let Some((scheme, rest)) = text.split_once("://") {
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         return format!("{scheme}://{}{}", rest[..end].to_lowercase(), &rest[end..]);
@@ -100,11 +108,13 @@ pub(crate) async fn assign_in(
     let remote = remote.map(normalize_remote).filter(|r| !r.is_empty());
     let existing: Option<String> = match &remote {
         Some(remote) => {
-            sqlx::query_scalar("SELECT project_uid FROM central_projects WHERE slug = ? AND remote = ?")
-                .bind(slug)
-                .bind(remote)
-                .fetch_optional(&mut *conn)
-                .await?
+            sqlx::query_scalar(
+                "SELECT project_uid FROM central_projects WHERE slug = ? AND remote = ?",
+            )
+            .bind(slug)
+            .bind(remote)
+            .fetch_optional(&mut *conn)
+            .await?
         }
         None => {
             sqlx::query_scalar(
@@ -192,9 +202,17 @@ pub async fn snapshot(pool: &SqlitePool) -> sqlx::Result<RegistryView> {
                 machine_id,
             })
             .collect();
-        out.push(RegistryProject { project_uid, slug, remote, machines });
+        out.push(RegistryProject {
+            project_uid,
+            slug,
+            remote,
+            machines,
+        });
     }
-    Ok(RegistryView { projects: out, synced_at: None })
+    Ok(RegistryView {
+        projects: out,
+        synced_at: None,
+    })
 }
 
 /// The central's own view with `synced_at = now`: what `GET /central/projects` answers on the central.
@@ -207,7 +225,9 @@ pub async fn snapshot_now(pool: &SqlitePool) -> sqlx::Result<RegistryView> {
 /// A node keeps what the central told it, replacing the previous copy, and the time it did.
 pub async fn store_copy(pool: &SqlitePool, view: &RegistryView, now: &str) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM registry_copy").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM registry_copy")
+        .execute(&mut *tx)
+        .await?;
     for project in &view.projects {
         let machines = serde_json::to_string(&project.machines)
             .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
@@ -248,7 +268,10 @@ pub async fn read_copy(pool: &SqlitePool) -> sqlx::Result<RegistryView> {
             machines: serde_json::from_str(&machines).unwrap_or_default(),
         })
         .collect();
-    Ok(RegistryView { projects, synced_at: meta_get(pool, SYNCED_AT_KEY).await? })
+    Ok(RegistryView {
+        projects,
+        synced_at: meta_get(pool, SYNCED_AT_KEY).await?,
+    })
 }
 
 /// This machine's projects as descriptors: the slug is the `project_id`, the remote is the git
@@ -366,8 +389,12 @@ mod tests {
     #[tokio::test]
     async fn the_same_slug_and_remote_from_two_nodes_is_one_project() {
         let pool = crate::testdb::fresh_pool().await;
-        let a = assign(&pool, "app", Some("https://h/x/app.git"), "m1", T).await.unwrap();
-        let b = assign(&pool, "app", Some("https://h/x/app.git"), "m2", T).await.unwrap();
+        let a = assign(&pool, "app", Some("https://h/x/app.git"), "m1", T)
+            .await
+            .unwrap();
+        let b = assign(&pool, "app", Some("https://h/x/app.git"), "m2", T)
+            .await
+            .unwrap();
         assert_eq!(a, b);
         let nodes: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM central_project_nodes WHERE project_uid = ?")
@@ -384,20 +411,35 @@ mod tests {
     #[tokio::test]
     async fn the_same_slug_with_different_remotes_are_two_projects() {
         let pool = crate::testdb::fresh_pool().await;
-        let a = assign(&pool, "app", Some("https://h/x/app"), "m1", T).await.unwrap();
-        let b = assign(&pool, "app", Some("https://h/y/app"), "m2", T).await.unwrap();
+        let a = assign(&pool, "app", Some("https://h/x/app"), "m1", T)
+            .await
+            .unwrap();
+        let b = assign(&pool, "app", Some("https://h/y/app"), "m2", T)
+            .await
+            .unwrap();
         assert_ne!(a, b);
     }
 
     #[tokio::test]
     async fn a_credentialed_remote_and_a_plain_one_are_the_same_project() {
         let pool = crate::testdb::fresh_pool().await;
-        let a = assign(&pool, "app", Some("https://user:tok@GitHub.com/x/app.git/"), "m1", T)
+        let a = assign(
+            &pool,
+            "app",
+            Some("https://user:tok@GitHub.com/x/app.git/"),
+            "m1",
+            T,
+        )
+        .await
+        .unwrap();
+        let b = assign(&pool, "app", Some("https://github.com/x/app"), "m2", T)
             .await
             .unwrap();
-        let b = assign(&pool, "app", Some("https://github.com/x/app"), "m2", T).await.unwrap();
         assert_eq!(a, b);
-        assert_eq!(normalize_remote("git@Host.com:x/app.git"), "git@host.com:x/app");
+        assert_eq!(
+            normalize_remote("git@Host.com:x/app.git"),
+            "git@host.com:x/app"
+        );
     }
 
     #[tokio::test]
@@ -426,9 +468,15 @@ mod tests {
         enqueue_projects(&pool, &descriptors).await.unwrap();
         let batch = outbox::next_batch(&pool, 10).await.unwrap();
         let project = batch.iter().find(|p| p.kind == "project").unwrap();
-        let json = crate::central::payload::build(&pool, project).await.unwrap().unwrap();
+        let json = crate::central::payload::build(&pool, project)
+            .await
+            .unwrap()
+            .unwrap();
         let text = json.to_string();
-        assert!(!text.contains("secret") && !text.contains("project_root"), "{text}");
+        assert!(
+            !text.contains("secret") && !text.contains("project_root"),
+            "{text}"
+        );
         let mut keys: Vec<&String> = json.as_object().unwrap().keys().collect();
         keys.sort();
         assert_eq!(keys, ["remote", "slug"]);
@@ -437,7 +485,10 @@ mod tests {
     #[tokio::test]
     async fn an_unchanged_roster_enqueues_nothing_and_a_changed_remote_bumps_seq() {
         let pool = crate::testdb::fresh_pool().await;
-        let mut d = vec![ProjectDescriptor { slug: "app".into(), remote: Some("https://h/a".into()) }];
+        let mut d = vec![ProjectDescriptor {
+            slug: "app".into(),
+            remote: Some("https://h/a".into()),
+        }];
         assert_eq!(enqueue_projects(&pool, &d).await.unwrap(), 1);
         assert_eq!(enqueue_projects(&pool, &d).await.unwrap(), 0);
         let seq = |pool: SqlitePool| async move {
@@ -455,7 +506,10 @@ mod tests {
     #[tokio::test]
     async fn a_join_reset_makes_the_next_tick_announce_every_project_again() {
         let pool = crate::testdb::fresh_pool().await;
-        let d = vec![ProjectDescriptor { slug: "app".into(), remote: Some("https://h/a".into()) }];
+        let d = vec![ProjectDescriptor {
+            slug: "app".into(),
+            remote: Some("https://h/a".into()),
+        }];
         assert_eq!(enqueue_projects(&pool, &d).await.unwrap(), 1);
         assert_eq!(enqueue_projects(&pool, &d).await.unwrap(), 0);
         reset_descriptors(&pool).await.unwrap();
@@ -468,7 +522,10 @@ mod tests {
                 project_uid: "u1".into(),
                 slug: slug.into(),
                 remote: None,
-                machines: vec![MachineLabel { machine_id: "m1".into(), name: "tower".into() }],
+                machines: vec![MachineLabel {
+                    machine_id: "m1".into(),
+                    name: "tower".into(),
+                }],
             }],
             synced_at: None,
         }

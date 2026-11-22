@@ -215,13 +215,27 @@ mod tests {
         let shape: Vec<(&str, Vec<f64>)> = both
             .series
             .iter()
-            .map(|s| (s.machine_id.as_str(), s.points.iter().map(|p| p.used_fraction).collect()))
+            .map(|s| {
+                (
+                    s.machine_id.as_str(),
+                    s.points.iter().map(|p| p.used_fraction).collect(),
+                )
+            })
             .collect();
-        assert_eq!(shape, vec![("node-a", vec![0.2, 0.4]), ("node-b", vec![0.9])]);
+        assert_eq!(
+            shape,
+            vec![("node-a", vec![0.2, 0.4]), ("node-b", vec![0.9])]
+        );
 
         let one = quota_history(&pool, window, Some("node-b")).await.unwrap();
         assert_eq!(one.series.len(), 1);
         assert_eq!(one.series[0].machine_id, "node-b");
-        assert!(quota_history(&pool, window, Some("nobody")).await.unwrap().series.is_empty());
+        assert!(
+            quota_history(&pool, window, Some("nobody"))
+                .await
+                .unwrap()
+                .series
+                .is_empty()
+        );
     }
 }

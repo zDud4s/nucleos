@@ -1392,27 +1392,23 @@ pub async fn require_token(
     let mut allowed = match (req.extensions().get::<MatchedPath>(), &device) {
         // A paired device is graded by its own function: the deny list sits in front of `grants`.
         (Some(matched), Some(found)) => match &scope {
-            Scope::ApiToken(level) => {
-                remote_device_permits(
-                    *level,
-                    found.owner,
-                    found.node,
-                    req.method(),
-                    matched.as_str(),
-                )
-            }
+            Scope::ApiToken(level) => remote_device_permits(
+                *level,
+                found.owner,
+                found.node,
+                req.method(),
+                matched.as_str(),
+            ),
             _ => false,
         },
         (None, Some(found)) => match &scope {
-            Scope::ApiToken(level) => {
-                remote_device_permits(
-                    *level,
-                    found.owner,
-                    found.node,
-                    req.method(),
-                    req.uri().path(),
-                )
-            }
+            Scope::ApiToken(level) => remote_device_permits(
+                *level,
+                found.owner,
+                found.node,
+                req.method(),
+                req.uri().path(),
+            ),
             _ => false,
         },
         (Some(matched), None) => permits_route(&scope, req.method(), matched.as_str()),

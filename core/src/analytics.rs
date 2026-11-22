@@ -1057,7 +1057,11 @@ pub(crate) mod tests {
     async fn a_replica_runs_cost_appears_in_the_centrals_existing_cost_total() {
         let pool = two_machines().await;
         let report = report_of(&pool, Scope::Global, 30).await;
-        assert!((report.cost.total.measured_usd - 3.5).abs() < 1e-9, "{:?}", report.cost.total);
+        assert!(
+            (report.cost.total.measured_usd - 3.5).abs() < 1e-9,
+            "{:?}",
+            report.cost.total
+        );
         // 100 + 400 input tokens: the replica's tokens are in the sum.
         assert_eq!(report.tokens.total.input, 500);
         assert_eq!(report.throughput.total.runs_completed, 2);
@@ -1088,16 +1092,30 @@ pub(crate) mod tests {
         let pool = crate::testdb::fresh_pool().await;
         name_this_machine(&pool).await;
         insert(&pool, done("alpha", "2026-10-16T10:00:00Z")).await;
-        insert(&pool, Run { gate: Some("passed"), ..done("beta", "2026-10-15T10:00:00Z") }).await;
+        insert(
+            &pool,
+            Run {
+                gate: Some("passed"),
+                ..done("beta", "2026-10-15T10:00:00Z")
+            },
+        )
+        .await;
         let replicas: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM replica_rows")
             .fetch_one(&pool)
             .await
             .unwrap();
         assert_eq!(replicas, 0);
         let window = Window::new(30, now()).unwrap();
-        let all = report(&pool, Scope::Global, window, now(), None).await.unwrap();
-        let own = report(&pool, Scope::Global, window, now(), Some(NATIVE)).await.unwrap();
-        assert_eq!(serde_json::to_value(&all).unwrap(), serde_json::to_value(&own).unwrap());
+        let all = report(&pool, Scope::Global, window, now(), None)
+            .await
+            .unwrap();
+        let own = report(&pool, Scope::Global, window, now(), Some(NATIVE))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&all).unwrap(),
+            serde_json::to_value(&own).unwrap()
+        );
         assert!((all.cost.total.measured_usd - 2.0).abs() < 1e-9);
         assert!(all.top_runs.iter().all(|top| top.local));
     }
@@ -1133,9 +1151,18 @@ pub(crate) mod tests {
         replica_run(&pool, NODE, &native.to_string(), 2.5, serde_json::json!({})).await;
         let report = report_of(&pool, Scope::Global, 30).await;
         assert_eq!(report.top_runs.len(), 2);
-        let remote = report.top_runs.iter().find(|top| top.machine_id == NODE).unwrap();
+        let remote = report
+            .top_runs
+            .iter()
+            .find(|top| top.machine_id == NODE)
+            .unwrap();
         assert!(!remote.local);
-        assert!(report.top_runs.iter().any(|top| top.local && top.machine_id == NATIVE));
+        assert!(
+            report
+                .top_runs
+                .iter()
+                .any(|top| top.local && top.machine_id == NATIVE)
+        );
         assert_eq!(report.tokens.total.measured_sessions, 2);
     }
 }
