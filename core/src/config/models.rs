@@ -12,11 +12,12 @@ pub struct ModelsConfig {
     /// Absent keeps the established CLI path active, which lets local triage ship dark until an
     /// operator explicitly names a model that can keep message bodies on the machine.
     #[serde(default, deserialize_with = "deserialize_optional_model")]
-    #[schemars(extend("x-widget" = "model-picker"))]
+    #[schemars(extend("x-widget" = "local-model"))]
     pub local_triage_model: Option<String>,
     /// Absent leaves voice cleanup unarmed, so a transcript is delivered raw rather than not at all.
     /// Named here rather than in `~/.nucleos/voice.yaml` because pinning models is this file's whole job.
     #[serde(default, deserialize_with = "deserialize_optional_model")]
+    #[schemars(extend("x-widget" = "local-model"))]
     pub voice_cleanup_model: Option<String>,
     /// The cheap model background one-shots (the rotation compactor) ask the runner for. Absent
     /// picks the active runner's own default (`model_catalog::utility_default`), so a file written
@@ -52,6 +53,7 @@ pub struct ModelsConfig {
     /// either: this key changes the behaviour of a channel already in daily use, so an upgrade must
     /// change nothing at all until somebody asks for it by name.
     #[serde(default, deserialize_with = "deserialize_optional_model")]
+    #[schemars(extend("x-widget" = "local-model"))]
     pub local_assistant_model: Option<String>,
     /// Which model a hosted chat turn is sent to over OpenRouter — `openai_compatible.rs`'s
     /// `OpenAiCompatibleChat`, the second `LocalChat` implementation beside `runner::OllamaChat`. Not the

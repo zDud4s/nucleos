@@ -725,6 +725,8 @@ export const keys = {
     captureConfig: ["system", "captureConfig"] as const,
     /** `GET /config/embedding` — which Ollama model embeds knowledge rows. */
     embedding: ["system", "embedding"] as const,
+    /** `GET /config/local-models` — the Ollama models installed on this machine. */
+    localModels: ["system", "localModels"] as const,
     /** The credentials this machine holds, by presence only -- `GET /config/secrets`. */
     secrets: ["system", "secrets"] as const,
   },
