@@ -735,6 +735,19 @@ impl NucleosTools {
     }
 
     #[tool(
+        description = "Cancel one verification unit by its id. A queued unit is ended before it \
+                       runs; a running one has its process tree killed; a running row nothing \
+                       drives is closed. Every case ends `errored` with a `cancelled:` note. A \
+                       unit that already finished is refused with its status."
+    )]
+    pub(super) async fn verify_cancel(
+        &self,
+        Parameters(VerifyCancelParams { id }): Parameters<VerifyCancelParams>,
+    ) -> String {
+        json_result(self.client.verify_cancel(id).await)
+    }
+
+    #[tool(
         description = "Read a verification ticket once: per-unit status, durations and output \
                        tails. It returns within seconds, finished or not. It is for reading a \
                        ticket, not for waiting: do not call it in a loop. A ticket that is not \
