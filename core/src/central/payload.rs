@@ -34,8 +34,45 @@ pub async fn build(pool: &SqlitePool, p: &Pending) -> sqlx::Result<Option<Value>
         }
         "workflow_records" => workflow_record(pool, &p.source_id).await,
         "project" => super::registry::descriptor_payload(pool, &p.source_id).await,
+        super::outbox::CONTEXT_ENTRY_KIND => context_entry(pool, &p.source_id).await,
         _ => Ok(None),
     }
+}
+
+/// The wire form of a context entry: `{entry_id, slug, remote, kind, topic, body, supersedes,
+/// created_at}`. The project is named by slug and normalized remote, never by a path; the origin
+/// machine is not in it, the central takes that from the authenticated device.
+pub fn entry_json(
+    e: &super::context::entries::Entry,
+    slug: &str,
+    remote: Option<&str>,
+) -> Value {
+    serde_json::json!({
+        "entry_id": e.entry_id,
+        "slug": slug,
+        "remote": remote.map(super::registry::normalize_remote),
+        "kind": e.kind.as_str(),
+        "topic": e.topic,
+        "body": e.body,
+        "supersedes": e.supersedes,
+        "created_at": e.created_at,
+    })
+}
+
+/// One entry with its project's slug and remote from `project_descriptors`. A project the node has
+/// not described yet goes out under its slug with no remote: the central then cannot resolve it
+/// until the descriptor lands, and the sender builds this payload again on the retry.
+async fn context_entry(pool: &SqlitePool, entry_id: &str) -> sqlx::Result<Option<Value>> {
+    let Some(entry) = super::context::entries::get(pool, entry_id).await? else {
+        return Ok(None);
+    };
+    let described: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT slug, remote FROM project_descriptors WHERE project_id = ?")
+            .bind(&entry.project_id)
+            .fetch_optional(pool)
+            .await?;
+    let (slug, remote) = described.unwrap_or_else(|| (entry.project_id.clone(), None));
+    Ok(Some(entry_json(&entry, &slug, remote.as_deref())))
 }
 
 /// Every column `analytics::sessions::RunRow` and `analytics::accounts` read, plus the identity and

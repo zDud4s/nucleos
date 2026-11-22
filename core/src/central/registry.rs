@@ -166,6 +166,56 @@ pub(crate) async fn assign_in(
     Ok(uid)
 }
 
+/// The slug and normalized remote the central registered under `project_uid`.
+pub(crate) async fn slug_and_remote(
+    conn: &mut SqliteConnection,
+    project_uid: &str,
+) -> sqlx::Result<Option<(String, Option<String>)>> {
+    sqlx::query_as("SELECT slug, remote FROM central_projects WHERE project_uid = ?")
+        .bind(project_uid)
+        .fetch_optional(conn)
+        .await
+}
+
+/// The uid of a project of this daemon when it is the central: the one registered for its own
+/// machine under that slug (a project with a remote shares the uid every node holding the same
+/// remote has), else minted now from the project's own remote (none: a `(slug, NULL)` project of
+/// this machine only). `None` only for an empty `project_id`.
+pub async fn uid_for_local_project(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> sqlx::Result<Option<String>> {
+    if project_id.is_empty() {
+        return Ok(None);
+    }
+    let own = crate::machine_id::get_or_create(pool).await?;
+    let known: Option<String> = sqlx::query_scalar(
+        "SELECT p.project_uid FROM central_projects p
+         JOIN central_project_nodes n ON n.project_uid = p.project_uid
+         WHERE p.slug = ? AND n.machine_id = ?
+         ORDER BY n.last_seen DESC, p.project_uid LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(&own)
+    .fetch_optional(pool)
+    .await?;
+    if known.is_some() {
+        return Ok(known);
+    }
+    let root: Option<Option<String>> =
+        sqlx::query_scalar("SELECT project_root FROM autopilot_state WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await?;
+    let remote = match root.flatten() {
+        Some(root) => super::origin::roster_origin(&root).await,
+        None => None,
+    };
+    assign(pool, project_id, remote.as_deref(), &own, &now())
+        .await
+        .map(Some)
+}
+
 /// This machine's name when it is the central: the configured name, else the host name.
 pub(crate) fn host_name() -> String {
     crate::config::MachineConfig::default().name()
@@ -551,5 +601,34 @@ mod tests {
         let read = read_copy(&pool).await.unwrap();
         assert!(read.projects.is_empty());
         assert_eq!(read.synced_at, None);
+    }
+
+    #[tokio::test]
+    async fn uid_for_local_project_resolves_by_remote_or_creates_one_for_the_central_machine() {
+        let pool = crate::testdb::fresh_pool().await;
+        let own = crate::machine_id::get_or_create(&pool).await.unwrap();
+        assert_eq!(uid_for_local_project(&pool, "").await.unwrap(), None);
+
+        // A project with a remote: the uid a node holding the same remote already has.
+        let node = assign(&pool, "app", Some("https://h/x/app.git"), "node-a", T)
+            .await
+            .unwrap();
+        let central = assign(&pool, "app", Some("https://h/x/app.git"), &own, T)
+            .await
+            .unwrap();
+        assert_eq!(node, central);
+        assert_eq!(
+            uid_for_local_project(&pool, "app").await.unwrap(),
+            Some(central)
+        );
+
+        // A remote-less one: minted for the central's own machine once, apart from a node's.
+        let theirs = assign(&pool, "notes", None, "node-a", T).await.unwrap();
+        let mine = uid_for_local_project(&pool, "notes").await.unwrap().unwrap();
+        assert_ne!(mine, theirs);
+        assert_eq!(
+            uid_for_local_project(&pool, "notes").await.unwrap(),
+            Some(mine)
+        );
     }
 }

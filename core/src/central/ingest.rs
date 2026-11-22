@@ -6,8 +6,10 @@
 //! never rolls a row back; append-only kinds keep their first payload. A batch is one transaction.
 
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
+use super::context::entries::{self, Entry, EntryKind};
+use super::outbox::CONTEXT_ENTRY_KIND;
 use super::rules::{Rules, accepts};
 
 /// One row a node pushes: its kind, the source row's key on the node, the node's change counter and
@@ -72,8 +74,8 @@ impl std::error::Error for IngestError {}
 
 /// Kinds whose row is replaced by a newer state of the same source row.
 const STATE_KINDS: &[&str] = &["runs", "devtime_sessions", "quota_readings"];
-/// Kinds that are written once and never change. (`project` is the third accepted kind: it feeds
-/// `central::registry`, not `replica_rows`.)
+/// Kinds that are written once and never change. (`project` and `context_entry` are accepted too:
+/// they feed `central::registry` and the context tables, not `replica_rows`.)
 const APPEND_ONLY_KINDS: &[&str] = &["workflow_records", "quota_history"];
 
 /// Applies one batch from the node authenticated as `authed_machine_id`. Returns the acks of the
@@ -94,7 +96,11 @@ pub async fn apply(
     }
     let mut tx = pool.begin().await?;
     let mut acks = Vec::with_capacity(items.len());
-    for item in items {
+    // `project` items first (a stable sort keeps the rest in order): a descriptor and the entries
+    // that name its project may travel in one batch, in any order.
+    let mut ordered: Vec<&Item> = items.iter().collect();
+    ordered.sort_by_key(|item| item.kind != "project");
+    for item in ordered {
         let payload = item.payload.to_string();
         if STATE_KINDS.contains(&item.kind.as_str()) {
             sqlx::query(
@@ -133,6 +139,12 @@ pub async fn apply(
             let remote = item.payload["remote"].as_str();
             let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             super::registry::assign_in(&mut tx, slug, remote, authed_machine_id, &stamp).await?;
+        } else if item.kind == CONTEXT_ENTRY_KIND {
+            // Left unacknowledged when it is malformed or its project is not resolvable yet: the
+            // node keeps it and sends it again once the `project` descriptor has landed.
+            if !apply_entry(&mut tx, authed_machine_id, item).await? {
+                continue;
+            }
         } else {
             continue;
         }
@@ -144,6 +156,63 @@ pub async fn apply(
     }
     tx.commit().await?;
     Ok(acks)
+}
+
+/// Applies one `context_entry` item into the central's own tables. The project is resolved from
+/// the payload's slug and remote among the projects the authenticated machine registered; the
+/// origin is always that machine, whatever the payload claims. Returns `false` when the item is
+/// malformed or its project is unknown.
+async fn apply_entry(
+    conn: &mut SqliteConnection,
+    machine_id: &str,
+    item: &Item,
+) -> sqlx::Result<bool> {
+    let Some(entry) = entry_of(item, machine_id) else {
+        return Ok(false);
+    };
+    let remote = item.payload["remote"]
+        .as_str()
+        .map(super::registry::normalize_remote)
+        .filter(|r| !r.is_empty());
+    let uid: Option<String> = sqlx::query_scalar(
+        "SELECT p.project_uid FROM central_projects p
+         JOIN central_project_nodes n ON n.project_uid = p.project_uid
+         WHERE n.machine_id = ? AND p.slug = ?
+           AND ((? IS NULL AND p.remote IS NULL) OR p.remote = ?)
+         ORDER BY n.last_seen DESC, p.project_uid LIMIT 1",
+    )
+    .bind(machine_id)
+    .bind(&entry.project_id)
+    .bind(&remote)
+    .bind(&remote)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(uid) = uid else { return Ok(false) };
+    // A secret is quarantined and the item still acknowledged (it will never become acceptable).
+    entries::store_on_central_in(conn, &uid, &entry).await?;
+    Ok(true)
+}
+
+/// The entry a `context_entry` payload describes, with `machine_id` as its origin and the payload's
+/// slug as its display `project_id`. `None` when a field is missing or the id is not the item's.
+fn entry_of(item: &Item, machine_id: &str) -> Option<Entry> {
+    let p = &item.payload;
+    let entry_id = p["entry_id"].as_str().filter(|id| *id == item.source_id)?;
+    let supersedes = p["supersedes"]
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Entry {
+        entry_id: entry_id.to_owned(),
+        project_id: p["slug"].as_str()?.to_owned(),
+        kind: EntryKind::parse(p["kind"].as_str()?)?,
+        origin_machine_id: machine_id.to_owned(),
+        topic: p["topic"].as_str()?.to_owned(),
+        body: p["body"].as_str()?.to_owned(),
+        supersedes,
+        created_at: p["created_at"].as_str()?.to_owned(),
+    })
 }
 
 /// Runs and their cost across the central's own and every node's, optionally for one machine.
@@ -488,5 +557,234 @@ mod tests {
             payload.contains("completed"),
             "the central kept a stale row: {payload}"
         );
+    }
+
+    mod context_entries {
+        use super::*;
+        use crate::central::context::entries::{self, EntryKind};
+        use crate::central::context::view::{ViewHeader, render};
+        use crate::central::role::{self, Role};
+        use crate::central::{payload, registry};
+
+        const REMOTE: &str = "https://h/x/app.git";
+        const T: &str = "2026-11-22T10:00:00.000Z";
+
+        fn project_item(slug: &str, remote: Option<&str>) -> Item {
+            Item {
+                kind: "project".into(),
+                source_id: slug.into(),
+                seq: 1,
+                payload: json!({ "slug": slug, "remote": remote }),
+            }
+        }
+
+        fn entry_item(id: &str, slug: &str, remote: Option<&str>, body: &str) -> Item {
+            Item {
+                kind: "context_entry".into(),
+                source_id: id.into(),
+                seq: 1,
+                payload: json!({
+                    "entry_id": id, "slug": slug, "remote": remote, "kind": "memory",
+                    "topic": "t", "body": body, "supersedes": [], "created_at": T,
+                }),
+            }
+        }
+
+        async fn push(pool: &SqlitePool, machine: &str, items: &[Item]) -> Vec<Ack> {
+            apply(pool, &rules(), machine, PROTOCOL_VERSION, items)
+                .await
+                .unwrap()
+        }
+
+        async fn count(pool: &SqlitePool, table: &str) -> i64 {
+            // Safe: test helper, `table` is always a literal table name.
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        }
+
+        async fn logged_ids(pool: &SqlitePool) -> Vec<String> {
+            sqlx::query_scalar("SELECT item_id FROM context_log ORDER BY item_id")
+                .fetch_all(pool)
+                .await
+                .unwrap()
+        }
+
+        async fn two_entries_each(pool: &SqlitePool, order: [&str; 2]) {
+            for machine in order {
+                let items = [
+                    entry_item(&format!("{machine}-1"), "app", Some(REMOTE), "one"),
+                    entry_item(&format!("{machine}-2"), "app", Some(REMOTE), "two"),
+                ];
+                let mut batch = vec![project_item("app", Some(REMOTE))];
+                batch.extend(items);
+                assert_eq!(push(pool, machine, &batch).await.len(), 3);
+            }
+        }
+
+        #[tokio::test]
+        async fn the_same_entry_batch_twice_leaves_one_log_row() {
+            let pool = crate::testdb::fresh_pool().await;
+            let batch = [
+                project_item("app", Some(REMOTE)),
+                entry_item("e1", "app", Some(REMOTE), "fact"),
+            ];
+            let first = push(&pool, "node-a", &batch).await;
+            let second = push(&pool, "node-a", &batch).await;
+            assert_eq!(first.len(), 2);
+            assert_eq!(first.len(), second.len());
+            assert_eq!(count(&pool, "context_log").await, 1);
+            assert_eq!(count(&pool, "context_entries").await, 1);
+        }
+
+        #[tokio::test]
+        async fn two_nodes_offline_entries_merge_to_the_union() {
+            let ab = crate::testdb::fresh_pool().await;
+            two_entries_each(&ab, ["node-a", "node-b"]).await;
+            let ba = crate::testdb::fresh_pool().await;
+            two_entries_each(&ba, ["node-b", "node-a"]).await;
+            assert_eq!(logged_ids(&ab).await.len(), 4);
+            assert_eq!(logged_ids(&ab).await, logged_ids(&ba).await);
+            let uids: Vec<String> =
+                sqlx::query_scalar("SELECT DISTINCT project_uid FROM context_log")
+                    .fetch_all(&ab)
+                    .await
+                    .unwrap();
+            assert_eq!(uids.len(), 1, "one project for the same slug and remote");
+        }
+
+        #[tokio::test]
+        async fn the_central_as_target_renders_the_union() {
+            let pool = crate::testdb::fresh_pool().await;
+            role::set(&pool, Role::Central).await.unwrap();
+            let own = crate::machine_id::get_or_create(&pool).await.unwrap();
+            // What `register_local` does for the central's own project.
+            registry::assign(&pool, "app", Some(REMOTE), &own, T)
+                .await
+                .unwrap();
+            two_entries_each(&pool, ["node-a", "node-b"]).await;
+            entries::append(&pool, "app", EntryKind::Memory, "t", "central fact", &[])
+                .await
+                .unwrap();
+            let header = ViewHeader {
+                memory: "# Memory".into(),
+                decisions: "# Decisions".into(),
+            };
+            let views = render(&pool, "app", &header).await.unwrap();
+            assert_eq!(views.memory.matches("\n- ").count(), 5, "{}", views.memory);
+            assert!(views.memory.contains("central fact"));
+            assert_eq!(count(&pool, "context_entries").await, 5);
+            let unset: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM context_entries WHERE project_uid IS NULL",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(unset, 0);
+        }
+
+        #[tokio::test]
+        async fn an_entry_for_a_project_the_central_cannot_resolve_is_not_acked_and_lands_after_the_descriptor()
+         {
+            let pool = crate::testdb::fresh_pool().await;
+            let entry = entry_item("e1", "app", Some(REMOTE), "fact");
+            let early = push(&pool, "node-a", std::slice::from_ref(&entry)).await;
+            assert!(early.is_empty());
+            assert_eq!(count(&pool, "context_log").await, 0);
+            assert_eq!(count(&pool, "context_entries").await, 0);
+
+            push(&pool, "node-a", &[project_item("app", Some(REMOTE))]).await;
+            assert_eq!(push(&pool, "node-a", &[entry]).await.len(), 1);
+            assert_eq!(count(&pool, "context_log").await, 1);
+        }
+
+        #[tokio::test]
+        async fn a_project_item_in_the_same_batch_is_applied_before_its_entries() {
+            let pool = crate::testdb::fresh_pool().await;
+            let batch = [
+                entry_item("e1", "app", Some(REMOTE), "fact"),
+                project_item("app", Some(REMOTE)),
+            ];
+            assert_eq!(push(&pool, "node-a", &batch).await.len(), 2);
+            assert_eq!(count(&pool, "context_log").await, 1);
+        }
+
+        #[tokio::test]
+        async fn the_payload_origin_is_ignored_the_authenticated_machine_wins() {
+            let pool = crate::testdb::fresh_pool().await;
+            let mut entry = entry_item("e1", "app", Some(REMOTE), "fact");
+            entry.payload["origin_machine_id"] = json!("someone-else");
+            entry.payload["machine_id"] = json!("someone-else");
+            push(&pool, "node-a", &[project_item("app", Some(REMOTE)), entry]).await;
+            let log: String = sqlx::query_scalar("SELECT origin_machine_id FROM context_log")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let stored: String =
+                sqlx::query_scalar("SELECT origin_machine_id FROM context_entries")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!((log.as_str(), stored.as_str()), ("node-a", "node-a"));
+        }
+
+        #[tokio::test]
+        async fn an_ingested_entry_with_a_secret_is_quarantined_acked_and_not_logged_as_an_entry() {
+            let pool = crate::testdb::fresh_pool().await;
+            let secret = "key sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
+            let batch = [
+                project_item("app", Some(REMOTE)),
+                entry_item("e1", "app", Some(REMOTE), secret),
+            ];
+            assert_eq!(push(&pool, "node-a", &batch).await.len(), 2);
+            assert_eq!(count(&pool, "context_entries").await, 0);
+            assert_eq!(count(&pool, "context_log").await, 0);
+            assert_eq!(count(&pool, "context_quarantine").await, 1);
+        }
+
+        #[tokio::test]
+        async fn two_remote_less_projects_with_the_same_slug_stay_apart_on_the_central() {
+            let pool = crate::testdb::fresh_pool().await;
+            for (machine, id, body) in [("node-a", "ea", "from a"), ("node-b", "eb", "from b")] {
+                let batch = [
+                    project_item("notes", None),
+                    entry_item(id, "notes", None, body),
+                ];
+                assert_eq!(push(&pool, machine, &batch).await.len(), 2);
+            }
+            let uids: Vec<String> = sqlx::query_scalar(
+                "SELECT project_uid FROM context_log ORDER BY item_id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(uids.len(), 2);
+            assert_ne!(uids[0], uids[1]);
+            for (uid, body) in uids.iter().zip(["from a", "from b"]) {
+                let live = entries::live_by_uid(&pool, uid, EntryKind::Memory)
+                    .await
+                    .unwrap();
+                assert_eq!(live.len(), 1);
+                assert_eq!(live[0].body, body);
+            }
+        }
+
+        #[tokio::test]
+        async fn the_logged_payload_is_the_wire_form_with_the_registered_slug() {
+            let pool = crate::testdb::fresh_pool().await;
+            let batch = [
+                project_item("app", Some(REMOTE)),
+                entry_item("e1", "app", Some(REMOTE), "fact"),
+            ];
+            push(&pool, "node-a", &batch).await;
+            let text: String = sqlx::query_scalar("SELECT payload FROM context_log")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let logged: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let entry = entries::get(&pool, "e1").await.unwrap().unwrap();
+            assert_eq!(logged, payload::entry_json(&entry, "app", Some(REMOTE)));
+        }
     }
 }

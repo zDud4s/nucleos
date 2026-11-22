@@ -215,15 +215,15 @@ fn parse_decisions(rest: &str) -> Vec<ParsedLine> {
     out
 }
 
-/// Where an imported entry goes. Every import funnels through here, so the central's own log
-/// (`append_on_central`, a later task) is a one-line change.
+/// Where an imported entry goes: the write path of this machine's role (`entries::store_local`):
+/// the central appends to its own log, a node queues the entry once linked.
 async fn store(pool: &SqlitePool, e: &Entry) -> sqlx::Result<InsertOutcome> {
-    entries::insert_remote(pool, e).await
+    entries::store_local(pool, e).await
 }
 
 /// The one-time import of a file's text, and the drift import after it: inserts the parsed lines
 /// that are not already a live entry (same kind, date, topic and normalized body). A secret is
-/// quarantined by `insert_remote` and the rest still imports. Re-importing the same text adds
+/// quarantined (as `insert_remote` does) and the rest still imports. Re-importing the same text adds
 /// nothing.
 pub async fn import_text(
     pool: &SqlitePool,
