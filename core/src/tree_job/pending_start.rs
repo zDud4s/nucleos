@@ -37,19 +37,87 @@ pub(super) async fn retry_pending_starts(state: &AppState, job_id: &str) -> Resu
     else {
         return Ok(());
     };
-    for (name, record) in pending {
+    // First come, first served: the oldest record is tried first, and the first one the admission
+    // still refuses ends the sweep, so a later (smaller or luckier) start never jumps the queue.
+    let names: Vec<String> = fifo_order(pending)
+        .into_iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    for (turn, name) in names.iter().enumerate() {
+        // A start of this sweep changed the manifest (a branch, a slot): later records read it fresh.
+        let job = if turn == 0 {
+            job.clone()
+        } else {
+            match store::load(&state.pool, job_id).await {
+                Ok(Some(fresh)) => fresh,
+                _ => return Ok(()),
+            }
+        };
+        let Some(record) = job
+            .manifest
+            .extra
+            .get("pending_starts")
+            .and_then(|held| held.get(name))
+            .cloned()
+        else {
+            continue;
+        };
+        let record = &record;
         // A branch that failed lately waits out its backoff: no attempt, no log line.
         if !is_due(record) {
             continue;
         }
-        if let Err(error) = retry_pending_start(state, &job, name, record).await {
-            tracing::warn!(job = job_id, branch = %name, %error, "a pending start could not be retried");
-            if let Err(stored) = record_failure(&state.pool, job_id, name, &error).await {
-                tracing::warn!(job = job_id, branch = %name, error = %stored, "could not record the failed retry");
+        match retry_pending_start(state, &job, name, record).await {
+            Ok(Replay::Refused) => break,
+            Ok(Replay::Settled) => {}
+            Err(error) => {
+                tracing::warn!(job = job_id, branch = %name, %error, "a pending start could not be retried");
+                if let Err(stored) = record_failure(&state.pool, job_id, name, &error).await {
+                    tracing::warn!(job = job_id, branch = %name, error = %stored, "could not record the failed retry");
+                }
             }
         }
     }
     Ok(())
+}
+
+/// `manifest.extra` key of the counter that numbers pending records in the order they queued.
+pub(super) const QUEUE_SEQ_KEY: &str = "pending_start_seq";
+
+/// The next queue number, advancing the manifest's counter (the caller persists the manifest).
+pub(super) fn take_queue_seq(extra: &mut std::collections::BTreeMap<String, Value>) -> u64 {
+    let seq = extra
+        .get(QUEUE_SEQ_KEY)
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        + 1;
+    extra.insert(QUEUE_SEQ_KEY.to_owned(), json!(seq));
+    seq
+}
+
+/// PURE: the pending records oldest first: by `queued_at`, ties by `queue_seq`, then by name. A
+/// record written before the queue existed has neither and goes first.
+fn fifo_order(pending: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)> {
+    let mut ordered: Vec<_> = pending.iter().collect();
+    ordered.sort_by(|(a_name, a), (b_name, b)| {
+        let key = |name: &String, record: &Value| {
+            (
+                record["queued_at"].as_str().unwrap_or("").to_owned(),
+                record["queue_seq"].as_u64().unwrap_or(0),
+                name.clone(),
+            )
+        };
+        key(a_name, a).cmp(&key(b_name, b))
+    });
+    ordered
+}
+
+/// How a replay ended, as far as the queue is concerned.
+enum Replay {
+    /// Started, failed for good, dropped or waiting on its base: the next record may be tried.
+    Settled,
+    /// Admission still refuses it (a slot or the disk): the records behind it wait too.
+    Refused,
 }
 
 async fn retry_pending_start(
@@ -57,11 +125,13 @@ async fn retry_pending_start(
     job: &TreeJob,
     name: &str,
     record: &Value,
-) -> Result<(), String> {
+) -> Result<Replay, String> {
     let pool = &state.pool;
     let caller = record["caller"].as_str().unwrap_or_default();
     let Ok(caller_node) = work_nodes::get(pool, caller).await else {
-        return drop_pending_start(pool, &job.id, name).await;
+        return drop_pending_start(pool, &job.id, name)
+            .await
+            .map(|()| Replay::Settled);
     };
     // A start waiting for its base replays only once that base has merged.
     let waits_for_base = record["waits_for_base"].as_str();
@@ -71,12 +141,15 @@ async fn retry_pending_start(
         // The base was dropped (or left the tree): it will never merge, so the waiting branch is
         // dropped with the base named, instead of staying queued behind a start nobody retries.
         let reason = format!("base branch {base} was dropped");
-        return drop_waiting_branch(pool, &job.id, name, &reason, None).await;
+        return drop_waiting_branch(pool, &job.id, name, &reason, None)
+            .await
+            .map(|()| Replay::Settled);
     }
     if let Some(base) = waits_for_base
         && base_still_unmerged(&job.manifest, base)
     {
-        return Ok(());
+        // Waiting for a base is not waiting for room: it does not hold the queue back.
+        return Ok(Replay::Settled);
     }
     // A branch already added by an earlier, half-finished replay needs no admission: the replay
     // only finishes its remaining steps.
@@ -90,20 +163,25 @@ async fn retry_pending_start(
                 "parent node {caller} is already {}; it cannot take new children",
                 caller_node.status
             );
-            return fail_pending_start(state, job, name, record, &reason).await;
+            return fail_pending_start(state, job, name, record, &reason)
+                .await
+                .map(|()| Replay::Settled);
         }
         let layer = record["layer"].as_str().unwrap_or("code");
         let admission = super::http::current_admission(&job.manifest, layer).await?;
         if !admission.admit {
-            if admission.disk_only {
-                // A record a crash left without its decision asks now, once.
-                if record["decision_id"].as_str().is_none() {
-                    super::branch_start::heal_pending_decision(state, &job.id, name).await?;
-                }
+            // A record from before congestion waits (it has a decision, or crashed before it) asks
+            // now, once. A congestion record never asks anybody.
+            if admission.disk_only
+                && record["congestion"] != json!(true)
+                && record["decision_id"].as_str().is_none()
+            {
+                super::branch_start::heal_pending_decision(state, &job.id, name).await?;
             }
-            // Disk or slot: either clears by itself later, so the record stays for the next sweep.
-            // Dropping it for a missing slot used to strand the whole subtree behind it.
-            return Ok(());
+            // Disk or slot: either clears by itself later, so the record stays for the next sweep,
+            // and the records queued behind it stay too. Dropping it for a missing slot used to
+            // strand the whole subtree behind it.
+            return Ok(Replay::Refused);
         }
     }
     if let Err((status, reason)) =
@@ -115,7 +193,7 @@ async fn retry_pending_start(
             let reason = format!("the start was refused ({status}): {reason}");
             fail_pending_start(state, job, name, record, &reason).await?;
             tell_caller(state, job, &caller_node, name, record, &reason).await;
-            return Ok(());
+            return Ok(Replay::Settled);
         }
         return Err(format!("{status}: {reason}"));
     }
@@ -139,28 +217,32 @@ async fn retry_pending_start(
         {
             tracing::warn!(job = %job.id, %error, "could not announce a started branch");
         }
-        return Ok(());
+        return Ok(Replay::Settled);
     }
 
-    // Start, then answer, then drop the record: a crash between any two repeats safely. A record
-    // with no id may still have a decision (a crash between the ask and the id): the id is fixed.
-    let generation = record["generation"].as_u64().unwrap_or(1);
-    let fallback = super::branch_start::pending_decision_id(&job.id, name, generation);
-    let decision = record["decision_id"].as_str().unwrap_or(&fallback);
-    let text = format!("disk freed: branch {name} admitted automatically");
-    match decisions::answer(pool, decision, &text, "driver").await {
-        // The owner answered first: their answer stays. No row: nothing was ever asked.
-        Ok(_)
-        | Err(
-            decisions::DecisionError::AlreadyDecided(_) | decisions::DecisionError::NotFound(_),
-        ) => {}
-        Err(error) => {
-            tracing::warn!(job = %job.id, decision, %error, "could not answer the pending start's decision");
+    // Start, then answer, then drop the record: a crash between any two repeats safely. A
+    // congestion record never asked anybody, so it answers nothing. Another record with no id may
+    // still have a decision (a crash between the ask and the id): the id is fixed.
+    let congestion = record["congestion"] == json!(true);
+    if !congestion || record["decision_id"].as_str().is_some() {
+        let generation = record["generation"].as_u64().unwrap_or(1);
+        let fallback = super::branch_start::pending_decision_id(&job.id, name, generation);
+        let decision = record["decision_id"].as_str().unwrap_or(&fallback);
+        let text = format!("slot freed: branch {name} admitted automatically");
+        match decisions::answer(pool, decision, &text, "driver").await {
+            // The owner answered first: their answer stays. No row: nothing was ever asked.
+            Ok(_)
+            | Err(
+                decisions::DecisionError::AlreadyDecided(_) | decisions::DecisionError::NotFound(_),
+            ) => {}
+            Err(error) => {
+                tracing::warn!(job = %job.id, decision, %error, "could not answer the pending start's decision");
+            }
         }
     }
     drop_pending_start(pool, &job.id, name).await?;
     let line = format!(
-        "{}: branch {name} admitted automatically, the disk is freed",
+        "{}: branch {name} admitted automatically, a slot freed",
         job.goal
     );
     if let Err(error) = crate::feed::append(
@@ -175,7 +257,7 @@ async fn retry_pending_start(
     {
         tracing::warn!(job = %job.id, %error, "could not announce an admitted pending start");
     }
-    Ok(())
+    Ok(Replay::Settled)
 }
 
 /// PURE: whether `base` is a branch of the tree that has not merged. A base the tree does not know
@@ -534,6 +616,25 @@ mod tests {
         let created: Value = serde_json::from_slice(&bytes).unwrap();
         let root = created["root_node_id"].as_str().unwrap().to_owned();
         (state, container, root)
+    }
+
+    #[test]
+    fn pending_records_go_oldest_first_with_the_counter_breaking_ties() {
+        let pending = json!({
+            "late": {"queued_at": "2026-11-22T10:00:05+00:00", "queue_seq": 3},
+            "tie-b": {"queued_at": "2026-11-22T10:00:01+00:00", "queue_seq": 2},
+            "tie-a": {"queued_at": "2026-11-22T10:00:01+00:00", "queue_seq": 1},
+            "legacy": {},
+        });
+        let order: Vec<&str> = fifo_order(pending.as_object().unwrap())
+            .into_iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(order, ["legacy", "tie-a", "tie-b", "late"]);
+
+        let mut extra = std::collections::BTreeMap::new();
+        assert_eq!(take_queue_seq(&mut extra), 1);
+        assert_eq!(take_queue_seq(&mut extra), 2);
     }
 
     #[tokio::test]
