@@ -262,11 +262,7 @@ async fn adopt_unkeyed_in(
     Ok(())
 }
 
-async fn log_entry(
-    conn: &mut SqliteConnection,
-    project_uid: &str,
-    e: &Entry,
-) -> sqlx::Result<()> {
+async fn log_entry(conn: &mut SqliteConnection, project_uid: &str, e: &Entry) -> sqlx::Result<()> {
     let (slug, remote) = registry::slug_and_remote(conn, project_uid)
         .await?
         .unwrap_or_else(|| (e.project_id.clone(), None));
@@ -883,7 +879,13 @@ mod tests {
         let mut want = vec![a.entry_id.clone(), b.entry_id.clone()];
         want.sort();
         assert_eq!(ids, want);
-        assert_eq!(live_by_uid(&pool, &uid, EntryKind::Memory).await.unwrap().len(), 2);
+        assert_eq!(
+            live_by_uid(&pool, &uid, EntryKind::Memory)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(count(&pool, "context_log").await, 2);
 
         // A second read and a write on the central log nothing again.
@@ -913,7 +915,13 @@ mod tests {
         let nodes = count(&pool, "central_project_nodes").await;
         let rows = live(&pool, "p", EntryKind::Memory).await.unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(superseded(&pool, "p", EntryKind::Memory).await.unwrap().len(), 0);
+        assert_eq!(
+            superseded(&pool, "p", EntryKind::Memory)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
         assert_eq!(count(&pool, "central_projects").await, before);
         assert_eq!(count(&pool, "central_project_nodes").await, nodes);
         assert_eq!(count(&pool, "context_log").await, 0);
