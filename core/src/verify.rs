@@ -30,6 +30,7 @@ pub mod store;
 pub mod supersede;
 
 mod caller;
+mod finish_retry;
 mod live;
 mod resolve;
 mod scope_gate;

@@ -464,20 +464,54 @@ impl Executor {
     async fn reap_orphans(&self) -> sqlx::Result<u64> {
         // Rows first, then the live set: a row seen `running` was claimed after its id entered
         // `live`, and leaves it only once terminal, so nothing healthy is reaped.
-        let running: Vec<i64> =
-            sqlx::query_scalar("SELECT id FROM verify_runs WHERE status = 'running'")
-                .fetch_all(&self.pool)
-                .await?;
-        let orphans: Vec<i64> = {
+        let running: Vec<(i64, Option<String>, i64)> = sqlx::query_as(
+            "SELECT id, started_at, timeout_ms FROM verify_runs WHERE status = 'running'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let orphans: Vec<(i64, Option<String>, i64)> = {
             let state = self.lock();
             running
                 .into_iter()
-                .filter(|id| !state.live.contains(id))
+                .filter(|(id, _, _)| !state.live.contains(id))
                 .collect()
         };
-        let now = chrono::Utc::now().to_rfc3339();
+        let now_at = chrono::Utc::now();
+        let now = now_at.to_rfc3339();
         let mut touched = 0;
-        for id in orphans {
+        for (id, started_at, timeout_ms) in orphans {
+            // A unit that is not live and whose own timeout plus the hard deadline (twice the
+            // grace, to be sure) is long past already ran to its end; its result was lost, so it
+            // cannot be run again as if it were interrupted: it is `errored`, never requeued.
+            let timeout_ms = if timeout_ms > 0 {
+                u64::try_from(timeout_ms).unwrap_or(u64::MAX)
+            } else {
+                self.limits.unit_timeout_seconds().saturating_mul(1000)
+            };
+            let started = started_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&chrono::Utc));
+            if let Some(started) = started {
+                let budget = Duration::from_millis(timeout_ms)
+                    .saturating_add(HARD_DEADLINE_GRACE.saturating_mul(2));
+                let elapsed = (now_at - started).to_std().unwrap_or_default();
+                if elapsed > budget {
+                    touched += sqlx::query(
+                        "UPDATE verify_runs SET status = 'errored', finished_at = ?, \
+                         duration_ms = ?, output_tail = ?, interruptions = interruptions + 1 \
+                         WHERE id = ? AND status = 'running'",
+                    )
+                    .bind(&now)
+                    .bind(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+                    .bind("orphaned: still running long past its timeout; the result was lost")
+                    .bind(id)
+                    .execute(&self.writes())
+                    .await?
+                    .rows_affected();
+                    continue;
+                }
+            }
             touched += sqlx::query(
                 "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ?, \
                  interruptions = interruptions + 1 \
@@ -650,7 +684,7 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
         tracing::warn!(%error, id = claimed.id, "verify executor: cannot record the failed test ids");
     }
     let duration_ms = i64::try_from(outcome.duration.as_millis()).unwrap_or(i64::MAX);
-    if let Err(error) = verify_runs::finish(
+    if let Err(error) = crate::verify::finish_retry::finish(
         &executor.writes(),
         claimed.id,
         status,
@@ -931,6 +965,39 @@ mod tests {
         assert_eq!(ex.reap_orphans().await.unwrap(), 1);
         let state = ex.get(id).await.unwrap().unwrap();
         assert_eq!(state.status, verify_runs::STATUS_ERRORED);
+    }
+
+    #[tokio::test]
+    async fn a_long_expired_orphan_is_errored_and_a_recent_one_requeued() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let old = ex
+            .submit(request(wt.path(), &["git", "--version"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        let recent = ex
+            .submit(request(wt.path(), &["git", "--status"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        verify_runs::claim(&ex.pool, old).await.unwrap().unwrap();
+        verify_runs::claim(&ex.pool, recent).await.unwrap().unwrap();
+        let twelve_hours_ago = (chrono::Utc::now() - chrono::Duration::hours(12)).to_rfc3339();
+        sqlx::query("UPDATE verify_runs SET started_at = ? WHERE id = ?")
+            .bind(twelve_hours_ago)
+            .bind(old)
+            .execute(&ex.pool)
+            .await
+            .unwrap();
+        assert_eq!(ex.reap_orphans().await.unwrap(), 2);
+        let old = ex.get(old).await.unwrap().unwrap();
+        assert_eq!(old.status, verify_runs::STATUS_ERRORED);
+        assert!(old.duration_ms.unwrap_or(0) > 0);
+        assert!(old.output_tail.unwrap_or_default().contains("orphaned"));
+        let recent = ex.get(recent).await.unwrap().unwrap();
+        assert_eq!(recent.status, verify_runs::STATUS_QUEUED);
     }
 
     #[tokio::test]
