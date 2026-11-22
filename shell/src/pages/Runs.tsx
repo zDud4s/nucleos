@@ -26,7 +26,9 @@ import {
   type RunSearchResult,
 } from "../data/runs";
 import { MachinePicker, useNewWorkMachine } from "../chats/MachinePicker";
+import { useCentralProjects } from "../data/central";
 import { useMachines } from "../data/machines";
+import { useLaunchTarget } from "./LaunchTarget";
 import { useAccounts } from "../data/accounts";
 import {
   useCreatePreset,
@@ -1268,35 +1270,53 @@ function NewRunForm({
   // `off` (`core/src/runs.rs`, 422). Said before the press, from the project's
   // own reading, so the default mode is never a refusal waiting to happen.
   const chosen = projects?.find((candidate) => candidate.project_id === project);
+  // A project of the central registry is launched through its holder: the picker below takes it
+  // over first when another node is chosen. Anything else keeps the plain machine picker.
+  const registry = useCentralProjects().data?.projects;
+  const launch = useLaunchTarget(
+    chosen !== undefined && Array.isArray(registry)
+      ? registry.find((entry) => entry.slug === chosen.project_id)
+      : undefined,
+  );
   const unwatched =
     chosen !== undefined && chosen.mode === "off" && draft.mode !== "real";
 
   const isReal = draft.mode === "real";
+  const launchBlocked = launch.active && launch.blocked !== null;
 
   // #19: one press is one intent. A second press while the POST is in flight returns the same
   // promise instead of starting a second run, and the intent's key rides as `Idempotency-Key` so a
   // retried request cannot create a twin either.
-  const guard = useGuardedAction((intent) =>
-    create
+  const guard = useGuardedAction(async (intent) => {
+    let where = machine;
+    if (launch.active) {
+      try {
+        // The take comes first: a refused one (stale holder, unreachable node) starts no run.
+        where = await launch.prepare();
+      } catch {
+        return;
+      }
+    }
+    await create
       .mutateAsync({
         ...body,
         steerable: draft.steerable,
-        machine,
+        machine: where,
         ...(draft.account === "auto" ? {} : { account_choice: draft.account }),
         idempotencyKey: intent.key,
       })
       .then((answer) => {
         setDraft(EMPTY_DRAFT);
         // The run's page reads this machine; a run created elsewhere is not on it.
-        if (machine === "here") onStarted(answer.id);
-        else setStartedOn(machines.find((entry) => entry.id === machine)?.name ?? "another machine");
+        if (where === "here") onStarted(answer.id);
+        else setStartedOn(machines.find((entry) => entry.id === where)?.name ?? "another machine");
       })
       // The refusal is drawn from `create.error` below; nothing more to do with it here.
-      .catch(() => undefined),
-  );
+      .catch(() => undefined);
+  });
 
   function start() {
-    if (blank || create.isPending || guard.pending) return;
+    if (blank || create.isPending || guard.pending || (launch.active && launch.blocked !== null)) return;
     setStartedOn(null);
     void guard.run();
   }
@@ -1334,11 +1354,15 @@ function NewRunForm({
           />
         </Field>
 
-        <MachinePicker
-          value={machine}
-          onChange={setMachine}
-          project={{ machine: "here", remote: chosen?.remote ?? null }}
-        />
+        {launch.active ? (
+          launch.view
+        ) : (
+          <MachinePicker
+            value={machine}
+            onChange={setMachine}
+            project={{ machine: "here", remote: chosen?.remote ?? null }}
+          />
+        )}
 
         <div className="runs-new-where">
           <Field label="Project for this run">
@@ -1426,7 +1450,7 @@ function NewRunForm({
               sayAs="starts a real run, acting on the files in the working directory as they are"
               variant="approve"
               intent="go"
-              disabled={blank || create.isPending || guard.pending}
+              disabled={blank || create.isPending || guard.pending || launchBlocked}
               describedBy={[describedBy, realId].filter(Boolean).join(" ")}
               onConfirm={start}
             />
@@ -1435,7 +1459,8 @@ function NewRunForm({
               type="submit"
               variant="primary"
               intent="go"
-              disabled={blank || create.isPending || guard.pending}
+              disabled={blank || create.isPending || guard.pending || launchBlocked}
+              title={launchBlocked ? (launch.blocked ?? undefined) : undefined}
               aria-describedby={describedBy}
             >
               Start run

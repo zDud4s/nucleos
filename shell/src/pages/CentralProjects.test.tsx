@@ -21,8 +21,15 @@ const answer = (over: Record<string, unknown> = {}) => ({
         { machine_id: "m1", name: "laptop" },
         { machine_id: "m2", name: "desk" },
       ],
+      holder: { machine_id: "m2", epoch: 3 },
     },
-    { project_uid: "u2", slug: "bravo", remote: null, machines: [{ machine_id: "m1", name: "laptop" }] },
+    {
+      project_uid: "u2",
+      slug: "bravo",
+      remote: null,
+      machines: [{ machine_id: "m1", name: "laptop" }],
+      holder: { machine_id: "m1", epoch: 1 },
+    },
   ],
   synced_at: "2026-11-21T10:00:00Z",
   pending: 3,
@@ -73,5 +80,29 @@ describe("CentralProjects", () => {
     daemon.apiFetch.mockRejectedValue(new Error("down"));
     await queryClient.refetchQueries({ queryKey: ["central", "projects"] });
     expect(screen.getByText("alpha")).toBeTruthy();
+  });
+
+  it("the_projects_list_marks_the_holder_and_offers_take_on_the_others", async () => {
+    // This machine is m1: it holds bravo, and alpha is held by m2.
+    daemon.apiFetch.mockImplementation(async (path: string) =>
+      path === "/central/machines"
+        ? { machines: [{ machine_id: "m1", name: "laptop" }, { machine_id: "m2", name: "desk" }] }
+        : path.endsWith("/take")
+          ? { epoch: 4 }
+          : answer(),
+    );
+    renderWithQuery(<CentralProjects />);
+    await screen.findByText("alpha");
+    const holders = await screen.findAllByTitle("Holder");
+    expect(holders.map((node) => node.textContent)).toEqual(["desk", "laptop"]);
+    const takes = await screen.findAllByRole("button", { name: "Take" });
+    expect(takes).toHaveLength(1);
+    fireEvent.click(takes[0]);
+    await waitFor(() =>
+      expect(daemon.apiFetch).toHaveBeenCalledWith(
+        "/central/projects/u1/take",
+        { method: "POST", body: "{}" },
+      ),
+    );
   });
 });
