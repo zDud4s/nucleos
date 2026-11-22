@@ -45,10 +45,13 @@ pub fn is_generated_context_file(state_dir: &Path, path: &Path) -> bool {
     let Some((parent, name)) = key.rsplit_once('/') else {
         return false;
     };
-    GENERATED_FILES
-        .iter()
-        .any(|file| name == if cfg!(windows) { file.to_lowercase() } else { (*file).to_owned() })
-        && parent == lexical_key(&state_dir.to_string_lossy())
+    GENERATED_FILES.iter().any(|file| {
+        name == if cfg!(windows) {
+            file.to_lowercase()
+        } else {
+            (*file).to_owned()
+        }
+    }) && parent == lexical_key(&state_dir.to_string_lossy())
 }
 
 /// Refuses a Write/Edit of a generated file. `None` for any other tool, for a run not in flight
@@ -100,7 +103,10 @@ mod tests {
             dir,
             Path::new("/home/u/.nucleos/projects/p/notes/../memory.md")
         ));
-        assert!(!is_generated_context_file(dir, &dir.join("notes/memory.md")));
+        assert!(!is_generated_context_file(
+            dir,
+            &dir.join("notes/memory.md")
+        ));
         assert!(!is_generated_context_file(dir, &dir.join("plans.md")));
         assert!(!is_generated_context_file(
             dir,

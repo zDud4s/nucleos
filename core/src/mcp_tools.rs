@@ -1135,13 +1135,22 @@ mod tests {
     fn the_tool_set_is_registered_everywhere() {
         let registered = every_tool_name();
         for name in ["memory_append", "decision_append", "context_list"] {
-            assert!(registered.iter().any(|r| r == name), "{name} is not registered");
+            assert!(
+                registered.iter().any(|r| r == name),
+                "{name} is not registered"
+            );
             assert!(
                 TOOL_EFFECTS.iter().any(|(n, _)| *n == name),
                 "{name} is missing from TOOL_EFFECTS"
             );
-            assert!(WORKTREE_BOX_TOOLS.contains(&name), "{name} left the worktree box");
-            assert!(served_in_box(&McpBox::All, name), "the unboxed server lost {name}");
+            assert!(
+                WORKTREE_BOX_TOOLS.contains(&name),
+                "{name} left the worktree box"
+            );
+            assert!(
+                served_in_box(&McpBox::All, name),
+                "the unboxed server lost {name}"
+            );
         }
         assert_eq!(tool_effect("memory_append"), ToolEffect::Acts);
         assert_eq!(tool_effect("decision_append"), ToolEffect::Acts);

@@ -302,7 +302,10 @@ mod tests {
         };
         apply(&pool, "p", dir.path(), &fixed).await.unwrap();
         let text = std::fs::read_to_string(dir.path().join("memory.md")).unwrap();
-        assert!(text.contains("uses sqlite") && !text.contains("uses mysql"), "{text}");
+        assert!(
+            text.contains("uses sqlite") && !text.contains("uses mysql"),
+            "{text}"
+        );
         let unknown = Op::MemoryAppend {
             topic: "storage".to_owned(),
             body: "x".to_owned(),
@@ -381,10 +384,7 @@ mod tests {
                 };
                 *slot = "a\r\nb".to_owned();
             }
-            let args = ContextArgs {
-                worktree: None,
-                op,
-            };
+            let args = ContextArgs { worktree: None, op };
             let (status, message) = call(&pool, None, Caller::Run(1), &args).await.unwrap_err();
             assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
             assert!(message.contains(field), "{message}");

@@ -2291,7 +2291,11 @@ mod tests {
             for file in ["memory.md", "decisions.md", "memory-archive.md"] {
                 for tool in ["Write", "Edit"] {
                     let decision = decide(&state, run_id, tool, write_input(&dir.join(file))).await;
-                    assert_eq!(decision.decision, "deny", "{tool} {file}: {}", decision.reason);
+                    assert_eq!(
+                        decision.decision, "deny",
+                        "{tool} {file}: {}",
+                        decision.reason
+                    );
                     for word in ["memory_append", "decision_append", "supersedes"] {
                         assert!(
                             decision.reason.contains(word),

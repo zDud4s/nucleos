@@ -442,9 +442,16 @@ mod tests {
         assert!(matches!(r, Err(AppendError::EmptyTopic)));
         assert_eq!(count(&pool, "context_entries").await, 0);
         // A decision has no topic, and an empty one stays legal.
-        append(&pool, "p", EntryKind::Decision, "", "- Date: 2026-07-17", &[])
-            .await
-            .unwrap();
+        append(
+            &pool,
+            "p",
+            EntryKind::Decision,
+            "",
+            "- Date: 2026-07-17",
+            &[],
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
