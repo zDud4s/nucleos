@@ -85,7 +85,7 @@ async fn session(pool: &SqlitePool, session_id: &str) -> sqlx::Result<Option<Val
 }
 
 /// The session's span, message, turn and finding rows grouped by day. Spans come from the local
-/// read's own query over the whole session (`reads::session_span_day_rows`), so a span that crosses
+/// read's own query over the whole session (`span_days::session_span_day_rows`), so a span that crosses
 /// a UTC midnight splits as it does locally. Message rows carry `prompt` (one request's input +
 /// cache reads + cache writes) instead of the local read's `bucket`: the bucket depends on the price
 /// table's thresholds, which the node's outbox does not hold, so the central buckets by `prompt`.
@@ -98,7 +98,7 @@ async fn day_rows(pool: &SqlitePool, session_id: &str) -> sqlx::Result<Value> {
     .await?;
     let spans = match window {
         (Some(since), Some(until)) => {
-            crate::devtime::store::session_span_day_rows(pool, session_id, &since, &until)
+            crate::central::span_days::session_span_day_rows(pool, session_id, &since, &until)
                 .await?
                 .into_iter()
                 .map(|row| {

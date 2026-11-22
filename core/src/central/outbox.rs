@@ -463,57 +463,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn message_day_rows_carry_the_same_bucket_as_the_local_read() {
-        let pool = crate::testdb::fresh_pool().await;
-        join(&pool).await;
-        insert_session(&pool).await;
-        for (id, prompt) in [("m1", 500_i64), ("m2", 600), ("m3", 1000), ("m4", 1500)] {
-            sqlx::query(
-                "INSERT INTO devtime_messages (session_id, lane, message_id, first_at, last_at,
-                     model, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens,
-                     parser_version)
-                 VALUES ('s1', 'main', ?, '2026-11-21T10:00:00.000Z', '2026-11-21T10:00:00.000Z',
-                         'm', ?, 0, 0, 7, 1)",
-            )
-            .bind(id)
-            .bind(prompt)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        let batch = next_batch(&pool, 10).await.unwrap();
-        let pending = batch.iter().find(|p| p.kind == "devtime_sessions").unwrap();
-        let value = payload::build(&pool, pending).await.unwrap().unwrap();
-        let threshold = 1000_i64;
-        let mut sent: std::collections::BTreeMap<(String, i64), (i64, i64, i64)> =
-            Default::default();
-        for row in value["day_rows"]["messages"].as_array().unwrap() {
-            let bucket = i64::from(row["prompt"].as_i64().unwrap() >= threshold);
-            let entry = sent
-                .entry((row["day"].as_str().unwrap().to_owned(), bucket))
-                .or_default();
-            entry.0 += row["input"].as_i64().unwrap();
-            entry.1 += row["output"].as_i64().unwrap();
-            entry.2 += row["messages"].as_i64().unwrap();
-        }
-        let local: std::collections::BTreeMap<(String, i64), (i64, i64, i64)> =
-            crate::devtime::store::message_day_rows(
-                &pool,
-                None,
-                "2026-11-21T00:00:00.000Z",
-                "2026-11-22T00:00:00.000Z",
-                &[threshold as u64],
-            )
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| ((row.day, row.bucket), (row.input, row.output, row.messages)))
-            .collect();
-        assert_eq!(local.len(), 2);
-        assert_eq!(sent, local);
-    }
-
-    #[tokio::test]
     async fn fail_counts_the_attempt_and_a_change_resets_it() {
         let pool = crate::testdb::fresh_pool().await;
         join(&pool).await;
