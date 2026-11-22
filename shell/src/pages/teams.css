@@ -99,18 +99,14 @@
 
 .teams-flight {
   margin: 0;
-  padding: var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
 }
 
 .teams-flight-title {
   display: flex;
   align-items: baseline;
   gap: var(--space-2);
-  margin: 0 0 var(--space-3);
-  font-size: var(--text-sm);
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-xs);
   font-weight: 600;
   letter-spacing: var(--tracking-wide);
   text-transform: uppercase;
@@ -185,7 +181,7 @@
 .teams-table-scroller .ui-table tbody th,
 .teams-table-scroller .ui-table tbody td {
   padding: var(--space-3);
-  vertical-align: top;
+  vertical-align: middle;
 }
 
 /* The row header is the department's name, not a column title: undo the head's small caps. */
@@ -220,8 +216,8 @@
 .teams-row-name {
   /* No `position` here: the link's overlay is sized against the ROW (`tr` below), so the
      whole row is the target. */
-  min-width: 14rem;
-  max-width: 24rem;
+  min-width: 12rem;
+  max-width: 19rem;
   font-weight: 400;
 }
 
@@ -238,11 +234,6 @@
 .teams-row-pulse svg {
   position: relative;
   z-index: 1;
-}
-
-/* The word beside a power's mark, so the mark is never the only carrier of the meaning. */
-.teams-alone-said {
-  color: var(--text-muted);
 }
 
 .teams-key-pulse {
@@ -286,20 +277,27 @@
   would otherwise set the height of every column beside it — which is the defect
   the cards had, in miniature.
 */
+.teams-row-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.teams-row-line > a {
+  flex: none;
+}
+
 .teams-row-remit {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 1;
   overflow: hidden;
-  margin-top: var(--space-1);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
   font-size: var(--text-sm);
-  line-height: var(--leading-normal);
   color: var(--text-muted);
   /* Above the stretched link, or the overlay would swallow the title that carries the full text. */
   position: relative;
   z-index: 1;
-  width: fit-content;
-  max-width: 100%;
 }
 
 .teams-row-unwritten {
@@ -362,9 +360,9 @@
 */
 .teams-alone {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: baseline;
-  gap: var(--space-1) var(--space-4);
+  gap: var(--space-1) var(--space-3);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -488,6 +486,97 @@
 
 /* ============================================================== live task == */
 
+/* One line per task: team, request, when, spend, state. Columns, so the rows line up. */
+.teams-flt {
+  display: grid;
+  grid-template-columns: 7rem minmax(0, 1fr) auto 11rem 6rem;
+  align-items: center;
+  gap: var(--space-4);
+  font-size: var(--text-sm);
+  min-width: 0;
+}
+
+.teams-flt .ui-badge,
+.teams-flt > :last-child {
+  justify-self: end;
+}
+
+.teams-flt-spend {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.teams-flt-spend .ui-gauge {
+  flex: 1;
+  min-width: 2rem;
+  margin: 0;
+}
+
+.teams-flt-figure {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.teams-flt-reading {
+  color: var(--text-faint);
+}
+
+/*
+  Which department is running this. In the strip every task needs it — the
+  card it used to live in said so by containing it, and nothing contains it
+  now.
+*/
+.teams-flt-dept {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text);
+}
+
+/*
+  A run whose department is not in `GET /teams` — deleted while it ran. Drawn,
+  not dropped: a running task nobody can attribute is worth seeing more, not
+  less.
+*/
+.teams-flt-orphan {
+  color: var(--tone-danger-fg);
+  font-style: italic;
+}
+
+/* The task's title is the content, so it takes the text colour and leaves the accent for the
+   pointer: in cyan it competed with the state badge beside it for the same job. */
+.teams-flt-what {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.teams-flt-what:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+/* A relative time and a round number: the body face, tabular, not an identifier. */
+.teams-flt-when {
+  margin: 0;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+
+/* ================================================== bench live task (team/Work.tsx) == */
+
 .teams-task {
   display: flex;
   flex-direction: column;
@@ -503,31 +592,6 @@
   overflow-wrap: anywhere;
 }
 
-/*
-  Which department is running this. In the strip every task needs it — the
-  card it used to live in said so by containing it, and nothing contains it
-  now.
-*/
-.teams-task-dept {
-  font-size: var(--text-xs);
-  font-weight: 600;
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text);
-}
-
-/*
-  A run whose department is not in `GET /teams` — deleted while it ran. Drawn,
-  not dropped: a running task nobody can attribute is worth seeing more, not
-  less.
-*/
-.teams-task-orphan {
-  color: var(--tone-danger-fg);
-  font-style: italic;
-}
-
-/* The task's title is the content, so it takes the text colour and leaves the accent for the
-   pointer: in cyan it competed with the state badge beside it for the same job. */
 .teams-task-what {
   flex: 1 1 18rem;
   color: var(--text);
@@ -539,7 +603,6 @@
   text-decoration: underline;
 }
 
-/* A relative time and a round number: the body face, tabular, not an identifier. */
 .teams-task-when {
   margin: 0;
   font-size: var(--text-sm);

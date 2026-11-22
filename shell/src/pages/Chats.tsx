@@ -167,6 +167,7 @@ import {
   IconButton,
   Quiet,
   RefusalNote,
+  StateView,
   RelativeTime,
   Select,
   StaleNote,
@@ -455,7 +456,7 @@ export function Chats() {
 
       {stale && <StaleNote dataUpdatedAt={chats.dataUpdatedAt} />}
       {chats.isError && chats.data === undefined && (
-        <ListError error={chats.error} />
+        <ListError error={chats.error} onRetry={() => void chats.refetch()} />
       )}
 
       <div
@@ -568,12 +569,16 @@ export function folderName(path: string): string {
   return parts[parts.length - 1] ?? path;
 }
 
-function ListError({ error }: { error: unknown }) {
+function ListError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote>
-      The {DAEMON_NAME} is not responding. Nothing is known about your conversations
-    </ErrorNote>
+    <StateView
+      kind="error"
+      size="inline"
+      title={`The ${DAEMON_NAME} is not responding`}
+      detail="Nothing is known about your conversations"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 
@@ -1272,9 +1277,15 @@ function NothingOpen() {
   return (
     <div className="chats-front">
       <div className="chats-front-inner">
-        <h2 className="chats-front-greeting">
-          {greetingFor(new Date().getHours())}
-        </h2>
+        <div className="chats-front-head">
+          <h2 className="chats-front-greeting">
+            {greetingFor(new Date().getHours())}
+          </h2>
+          <Tip
+            name="About conversations"
+            tip="Every turn is a billed run. Nothing here is ever quietly deleted: ending a conversation only archives it, and every turn it ever had stays readable."
+          />
+        </div>
         <MachinePicker value={machine} onChange={setMachine} />
         <StartBox
           pending={start.isPending || opening.pending}
@@ -1293,10 +1304,6 @@ function NothingOpen() {
           }
         />
         {start.isError && <CreateRefusal error={start.error} />}
-        <Tip
-          name="About conversations"
-          tip="Every turn is a billed run. Nothing here is ever quietly deleted: ending a conversation only archives it, and every turn it ever had stays readable."
-        />
       </div>
     </div>
   );

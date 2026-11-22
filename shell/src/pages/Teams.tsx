@@ -26,18 +26,19 @@ import {
   Meter,
   Modal,
   PageHeader,
-  Quiet,
   RefusalNote,
   RelativeTime,
   Skeleton,
   Sparkline,
   StaleNote,
   StateBadge,
+  StateView,
   Table,
   Td,
   Th,
   Tip,
   usd,
+  useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
@@ -110,6 +111,7 @@ export function Teams() {
   const actions = useOpenTeamActions();
   const [creating, setCreating] = useState(false);
   const [formState, setFormState] = useState({ canSubmit: false, busy: false });
+  const showSkeleton = useDelayedLoading(teams.data === undefined && !teams.isError);
 
   const rows = teams.data ?? [];
   const allRuns = runs.data ?? [];
@@ -209,15 +211,18 @@ export function Teams() {
       {teams.data === undefined ? (
         // Still reading, or the read failed (the error is drawn above): never "No team yet",
         // which would say the teams are gone about a read that has not finished.
-        teams.isError ? null : <Skeleton label="Loading the teams" variant="row" count={4} />
+        teams.isError || !showSkeleton ? null : <Skeleton label="Loading the teams" variant="row" count={4} />
       ) : rows.length === 0 ? (
-        <Quiet says="No team yet">
-          <p>
-            A team is a permanent unit (Finance, Marketing, Security), not a task. It has a
-            director, a roster of specialists, what it may do on its own, and the ceilings every
-            task of its runs under. Tasks and routines belong to it and are set up inside it.
-          </p>
-        </Quiet>
+        <StateView
+          kind="empty"
+          title="No team yet"
+          detail="A team is a standing unit with a director and a roster"
+          action={
+            <Button intent="create" onClick={openCreate}>
+              New team
+            </Button>
+          }
+        />
       ) : (
         // One column with one gap, so the strip, the table and the matrix never butt against
         // each other and no block carries its own margin to make room.
@@ -352,40 +357,45 @@ function InFlight({ teams, runs }: { teams: TeamView[]; runs: TeamRun[] }) {
 function LiveTask({ run, team }: { run: TeamRun; team: TeamView | null }) {
   const detail = useTeamRun(run.id);
 
+  const spent = detail.data?.cost_usd;
+  const ceiling = team?.budget_usd ?? null;
   return (
-    <article className="teams-task">
-      <div className="teams-task-head">
-        {team === null ? (
-          <span className="teams-task-dept teams-task-orphan">no team</span>
-        ) : (
-          <Link className="teams-task-dept" to={`/teams/${team.id}`}>
-            {team.name}
-          </Link>
-        )}
-        <Link className="teams-task-what" to={`/team-runs/${run.id}`}>
-          {run.request}
+    <article className="teams-flt">
+      {team === null ? (
+        <span className="teams-flt-dept teams-flt-orphan">no team</span>
+      ) : (
+        <Link className="teams-flt-dept" to={`/teams/${team.id}`}>
+          {team.name}
         </Link>
-        {/* The department's own word, "at work", as in the table and the headline; the
-            task's phase (planning, delivering) moves to the line below as plain text. */}
-        <StateBadge domain="department" state="working" />
-      </div>
-      <p className="teams-task-when">
-        {run.state === "working" ? "" : `${run.state} · `}round {run.round} · started{" "}
-        <RelativeTime at={run.created_at} />
-      </p>
-      {detail.data === undefined ? (
-        <Quiet says="Reading what it has spent…" />
+      )}
+      <Link className="teams-flt-what" to={`/team-runs/${run.id}`} title={run.request}>
+        {run.request}
+      </Link>
+      <span className="teams-flt-when">
+        {run.state === "working" ? "" : `${run.state} · `}round {run.round} · <RelativeTime at={run.created_at} />
+      </span>
+      {spent === undefined ? (
+        <span className="teams-flt-spend teams-flt-reading">…</span>
       ) : (
         // The money meter lives here and only here: this is the one place in the pillar where a
         // spend and its ceiling both exist. Money taken is a fact, not work in flight.
-        <Meter
-          label="spent on this task"
-          value={detail.data.cost_usd}
-          ceiling={team?.budget_usd ?? null}
-          format={usd}
-          tone="quantity"
-        />
+        <div className="teams-flt-spend">
+          <span className="teams-flt-figure">
+            {usd(spent)}
+            {ceiling !== null && <span className="teams-figure-of"> / {usd(ceiling)}</span>}
+          </span>
+          <Meter
+            label="spent on this task"
+            value={spent}
+            ceiling={ceiling}
+            format={usd}
+            tone="quantity"
+            head={false}
+          />
+        </div>
       )}
+      {/* The department's own word, "at work", as in the table and the headline. */}
+      <StateBadge domain="department" state="working" />
     </article>
   );
 }
@@ -566,17 +576,16 @@ function DepartmentRow({
       <th scope="row" className="teams-row-name">
         {/* The link's `::after` is stretched over the whole row (`tr` is the positioned
             ancestor), so the row is the target; the link stays the keyboard stop. */}
-        <Link to={`/teams/${team.id}`}>{team.name}</Link>
-        {/* Drawn whether or not there is one: a remit that appeared on some rows
-            and not others would start the next line at two different heights,
-            which is the defect the cards had. The clamp cuts it to a line, so the full
-            text is in the title. */}
-        <span
-          className={team.mission === "" ? "teams-row-remit teams-row-unwritten" : "teams-row-remit"}
-          title={team.mission === "" ? undefined : team.mission}
-        >
-          {team.mission === "" ? "No description yet" : team.mission}
-        </span>
+        <div className="teams-row-line">
+          <Link to={`/teams/${team.id}`}>{team.name}</Link>
+          {/* One line: the clamp is an ellipsis, and the full text is in the title. */}
+          <span
+            className={team.mission === "" ? "teams-row-remit teams-row-unwritten" : "teams-row-remit"}
+            title={team.mission === "" ? undefined : team.mission}
+          >
+            {team.mission === "" ? "No description yet" : team.mission}
+          </span>
+        </div>
       </th>
       <Td>
         <RowState live={runsKnown ? live.length : null} waiting={waiting} />
@@ -703,12 +712,10 @@ function OnItsOwn({ grants, triggers }: { grants: TeamGrant[]; triggers: TeamTri
           <li
             className={`teams-alone-item teams-alone-${mode}`}
             key={kind}
+            title={`${name}: ${MODE_SHORT[mode]}`}
           >
             <Mark mode={mode} />
             <span aria-hidden="true">{name}</span>
-            <span aria-hidden="true" className="teams-alone-said">
-              {MODE_SHORT[mode]}
-            </span>
             <span className="sr-only">
               {name}: {said}
             </span>

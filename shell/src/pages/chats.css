@@ -411,6 +411,13 @@
 /* `--text-2xl`, which is the rank a page's own title has everywhere else in the app. At
    `--text-3xl` the greeting on the front door was the largest type in the shell — larger
    than any heading on any page — for a line that says the same thing every morning. */
+.chats-front-head {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+}
+
 .chats-front-greeting {
   margin: 0;
   font-family: var(--font-display);
