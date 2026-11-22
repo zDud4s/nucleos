@@ -50,6 +50,10 @@ use crate::tree_cost::budget::{self as tree_budget, Permit};
 use crate::verify::ScopeVerdict;
 use crate::work_nodes::{self, CLOSE_STATUSES, CloseArgs, NodeLimits};
 
+mod catchup;
+#[cfg(test)]
+mod catchup_tests;
+
 /// How long the production gate waits for the verify queue.
 const GATE_WAIT: Duration = Duration::from_secs(900);
 /// How long a conflict may wait for a resolver run before the owner is asked instead.
@@ -758,6 +762,19 @@ async fn red(
         autofmt::count_run(held);
         apply_transition(held, "fixing").map_err(|e| e.to_string())?;
         return persist(pool, job).await;
+    }
+
+    // A branch that lacks the feature branch's head may be red on what a sibling already fixed
+    // there: merge the feature branch in and re-gate, with no fix counted.
+    if matches!(
+        catchup::catch_up(state, job, name, &node, parks).await?,
+        catchup::Outcome::Handled
+    ) {
+        return Ok(());
+    }
+    // The same failed tests twice in a row, outside the fix's diff: not another fix.
+    if catchup::repeated_red(state, job, name, &node, parks).await? {
+        return Ok(());
     }
 
     let key = format!("{FIX_PREFIX}{run}");

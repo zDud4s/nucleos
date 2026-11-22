@@ -7,6 +7,7 @@ import "../tailwind.css";
 import "../base.css";
 import "../ui.css";
 import "../app.css";
+import "../b2.css";
 import { createAppQueryClient } from "../app/queryClient";
 import { NotchWindow } from "../app/NotchWindow";
 import { windowKind } from "../app/notch-mode";
