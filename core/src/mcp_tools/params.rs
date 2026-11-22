@@ -746,6 +746,14 @@ pub(super) struct NodeActiveParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct TaskListParams {
+    /// A task id: only that task, in full (parked ones too).
+    pub(super) id: Option<i64>,
+    /// `true`: full rows (detail cut to 2000 chars) instead of one line each.
+    pub(super) detail: Option<bool>,
+    /// Comma-separated extras: `tasks` adds the declared tasks, `parked` the parked tickets.
+    pub(super) include: Option<String>,
+    /// At most this many lines or rows (default 50).
+    pub(super) limit: Option<u32>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
 }

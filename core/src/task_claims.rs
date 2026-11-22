@@ -19,6 +19,7 @@ pub mod detect;
 pub mod direct_write;
 pub mod keys;
 pub mod launch;
+pub mod list_compact;
 pub mod machine;
 pub mod offers;
 pub mod probes;
