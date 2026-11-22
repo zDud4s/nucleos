@@ -236,7 +236,8 @@ async fn list(
          WHERE e.project_id = ? AND e.kind = ? AND {not}{IS_SUPERSEDED} \
          ORDER BY e.created_at, e.entry_id"
     );
-    let rows = sqlx::query(&sql)
+    // Safe: `sql` is built only from compile-time constants; caller data goes through binds.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(project_id)
         .bind(kind.as_str())
         .fetch_all(pool)
@@ -282,7 +283,8 @@ mod tests {
     }
 
     async fn count(pool: &SqlitePool, table: &str) -> i64 {
-        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+        // Safe: test helper, `table` is always a literal table name.
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
             .fetch_one(pool)
             .await
             .unwrap()
