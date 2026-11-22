@@ -561,6 +561,7 @@ mod tests {
                 slug: "app".into(),
                 remote: None,
                 machines: Vec::new(),
+                holder: None,
             }],
             synced_at: None,
         });
@@ -835,6 +836,7 @@ mod tests {
                 slug: "app".into(),
                 remote: None,
                 machines: Vec::new(),
+                holder: None,
             }],
             synced_at: None,
         });

@@ -4,6 +4,7 @@
 
 pub mod context;
 pub mod gate;
+pub mod holder;
 pub mod ingest;
 pub mod link;
 pub mod metrics;

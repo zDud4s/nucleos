@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
 
+use super::holder::HolderView;
 use super::meta_get;
 
 /// `schema_meta` key holding when a node last stored the central's registry.
@@ -25,6 +26,9 @@ pub struct RegistryProject {
     pub slug: String,
     pub remote: Option<String>,
     pub machines: Vec<MachineLabel>,
+    /// The machine holding the project now; `None` for a registry from before holders existed.
+    #[serde(default)]
+    pub holder: Option<HolderView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -163,6 +167,15 @@ pub(crate) async fn assign_in(
     .bind(now)
     .execute(&mut *conn)
     .await?;
+    // The first machine to register a uid holds it at epoch 1; a later one never changes it.
+    sqlx::query(
+        "INSERT INTO project_holders (project_uid, machine_id, epoch) VALUES (?, ?, 1)
+         ON CONFLICT (project_uid) DO NOTHING",
+    )
+    .bind(&uid)
+    .bind(machine_id)
+    .execute(&mut *conn)
+    .await?;
     Ok(uid)
 }
 
@@ -264,11 +277,13 @@ pub async fn snapshot(pool: &SqlitePool) -> sqlx::Result<RegistryView> {
                 machine_id,
             })
             .collect();
+        let holder = super::holder::central_holder(pool, &project_uid).await?;
         out.push(RegistryProject {
             project_uid,
             slug,
             remote,
             machines,
+            holder,
         });
     }
     Ok(RegistryView {
@@ -290,6 +305,9 @@ pub async fn store_copy(pool: &SqlitePool, view: &RegistryView, now: &str) -> sq
     sqlx::query("DELETE FROM registry_copy")
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM holder_copy")
+        .execute(&mut *tx)
+        .await?;
     for project in &view.projects {
         let machines = serde_json::to_string(&project.machines)
             .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
@@ -303,6 +321,7 @@ pub async fn store_copy(pool: &SqlitePool, view: &RegistryView, now: &str) -> sq
         .execute(&mut *tx)
         .await?;
     }
+    super::holder::store_copies(&mut *tx, &view.projects, now).await?;
     sqlx::query(
         "INSERT INTO schema_meta (key, value) VALUES (?, ?)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -321,15 +340,17 @@ pub async fn read_copy(pool: &SqlitePool) -> sqlx::Result<RegistryView> {
     )
     .fetch_all(pool)
     .await?;
-    let projects = rows
-        .into_iter()
-        .map(|(project_uid, slug, remote, machines)| RegistryProject {
+    let mut projects = Vec::with_capacity(rows.len());
+    for (project_uid, slug, remote, machines) in rows {
+        let holder = super::holder::copy_holder(pool, &project_uid).await?;
+        projects.push(RegistryProject {
             project_uid,
             slug,
             remote,
             machines: serde_json::from_str(&machines).unwrap_or_default(),
-        })
-        .collect();
+            holder,
+        });
+    }
     Ok(RegistryView {
         projects,
         synced_at: meta_get(pool, SYNCED_AT_KEY).await?,
@@ -590,6 +611,10 @@ mod tests {
                     machine_id: "m1".into(),
                     name: "tower".into(),
                 }],
+                holder: Some(HolderView {
+                    machine_id: "m1".into(),
+                    epoch: 1,
+                }),
             }],
             synced_at: None,
         }

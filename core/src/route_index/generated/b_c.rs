@@ -425,6 +425,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/central/holder/move",
+        purpose: "Post holder move.",
+        body: Body::Shapeless("MoveBody"),
+        handler: "post_holder_move",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/central/ingest",
         purpose: "Post ingest.",
         body: Body::Shapeless("IngestBody"),
