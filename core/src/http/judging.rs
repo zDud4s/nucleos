@@ -20,6 +20,12 @@ pub(super) fn routes() -> Router<AppState> {
             "/verify/box/beat",
             post(crate::verify::ide_box::post_box_beat),
         )
+        // Control/admin only, on purpose: absent from the `auth.rs` scope tables, so a run key
+        // cannot cancel other callers' verify units.
+        .route(
+            "/verify/cancel",
+            post(crate::verify::cancel::post_verify_cancel),
+        )
         .route("/shadow-decisions", get(get_unreviewed_shadow_decisions))
         .route("/shadow-decisions/{id}/verdict", post(post_shadow_verdict))
         .route(

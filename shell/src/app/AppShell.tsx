@@ -135,7 +135,12 @@ function Frame() {
             pending: project.open_review_items,
           }))}
           systemAlert={wantsAttention(health.data)}
-          besideSystem={<NotificationsDrawer />}
+          besideSystem={
+            <>
+              <NotificationsDrawer />
+              <OwnerDecisionsInbox />
+            </>
+          }
         >
           {/*
             The connection line used to be here, and it was removed on 2026-09-05
@@ -167,7 +172,6 @@ function Frame() {
             people already know — the drawer is somewhere you choose to go, which
             is a lower claim on the footer than the emergency stop has.
           */}
-          <OwnerDecisionsInbox />
           <UpdateNotice />
           {/*
             The break this footer actually has. Everything above it is somewhere to
