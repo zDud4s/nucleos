@@ -1,0 +1,455 @@
+//! Binding assignment (spec 2026-11-21-tickets-despacho, section 4.1-4.3): which claims an
+//! interactive claimer is refused.
+//!
+//! [`check`] is called by `store::claim` and `store::claim_by_id` before the compare-and-swap. It only
+//! ever refuses a `Session`, `Run` or `Job` claimer; the postgate and verify claims that share the same
+//! CAS are never refused. It refuses, in this order:
+//!
+//! 1. a ticket reserved for a live tree (`tree_jobs` `ticket-<id>-<k>`, not `finished`) when the claimer
+//!    is not a node of that tree;
+//! 2. a ticket with a live offer to somebody else (`offered_at + OFFER_TTL_SECONDS > now` and the
+//!    offeree still alive);
+//! 3. a machine key (`is_machine`, less `master-red` and `fmt:`, which have their own owners) that is
+//!    neither offered to the claimer nor reserved for its tree: `not_assigned`.
+//!
+//! A node of the reserved tree is assigned by definition and passes 2 and 3.
+
+use chrono::{DateTime, Duration, Utc};
+use sqlx::SqliteConnection;
+
+use crate::execution::wave::stamp;
+use crate::task_claims::store::{job_is_live, run_is_live};
+use crate::task_claims::{
+    ClaimOutcome, Holder, HolderKind, SESSION_LEASE_SECONDS, Status, TaskRow,
+};
+
+/// How long an offer binds: an offer is live while `offered_at + OFFER_TTL_SECONDS > now` and the
+/// offered holder is alive.
+pub const OFFER_TTL_SECONDS: i64 = 600;
+
+/// Why a claim was refused. `Display` is the message the `Lost` answer carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reason {
+    /// Reserved for the tree job with this id.
+    ReservedForTree(String),
+    /// Offered to this holder and the offer is live.
+    OfferedTo(Holder),
+    /// A daemon-opened key nobody assigned to the claimer.
+    NotAssigned,
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReservedForTree(id) => write!(f, "reserved for tree {id}"),
+            Self::OfferedTo(to) => write!(f, "offered to {}:{}", to.kind.as_str(), to.id),
+            Self::NotAssigned => f.write_str("not_assigned"),
+        }
+    }
+}
+
+/// A refused claim: the reason and the holder the `Lost` answer names (the offeree, a `job` holder
+/// carrying the tree id, or a `postgate` holder `not_assigned`, since the store's `Lost` has no free text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub reason: Reason,
+    pub holder: Holder,
+}
+
+impl Refusal {
+    /// The `Lost` answer for the refused `row`; a refused claimer sees no similar tickets.
+    pub fn into_outcome(self, row: TaskRow) -> ClaimOutcome {
+        ClaimOutcome::Lost {
+            task: row,
+            holder: self.holder,
+            similar: Vec::new(),
+        }
+    }
+}
+
+fn pseudo(kind: HolderKind, id: &str) -> Holder {
+    Holder {
+        kind,
+        id: id.to_owned(),
+        worktree: String::new(),
+    }
+}
+
+/// `master-red` and `fmt:` are machine keys with their own owner (verify, postgate): exempt.
+fn needs_assignment(row: &TaskRow) -> bool {
+    row.key.is_machine() && !matches!(row.key.prefix(), "master-red" | "fmt")
+}
+
+/// The refusal for `holder` claiming `row`, or `None` when the claim may go on to the CAS.
+pub(super) async fn check(
+    conn: &mut SqliteConnection,
+    row: &TaskRow,
+    holder: &Holder,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<Refusal>> {
+    if !matches!(
+        holder.kind,
+        HolderKind::Session | HolderKind::Run | HolderKind::Job
+    ) {
+        return Ok(None);
+    }
+    if !matches!(row.status, Status::Open | Status::Claimed)
+        || row
+            .holder()
+            .is_some_and(|current| current.same_owner(holder))
+    {
+        return Ok(None);
+    }
+    if let Some(tree) = reserved_tree(conn, row.id).await? {
+        if is_tree_node(conn, &tree, holder).await? {
+            return Ok(None);
+        }
+        return Ok(Some(Refusal {
+            holder: pseudo(HolderKind::Job, &tree),
+            reason: Reason::ReservedForTree(tree),
+        }));
+    }
+    let offeree = row.offered_to.as_ref();
+    if let Some(to) = offeree
+        && !to.same_owner(holder)
+        && offer_is_live(conn, row, to, now).await?
+    {
+        return Ok(Some(Refusal {
+            holder: to.clone(),
+            reason: Reason::OfferedTo(to.clone()),
+        }));
+    }
+    if needs_assignment(row) && !offeree.is_some_and(|to| to.same_owner(holder)) {
+        return Ok(Some(Refusal {
+            holder: pseudo(HolderKind::Postgate, "not_assigned"),
+            reason: Reason::NotAssigned,
+        }));
+    }
+    Ok(None)
+}
+
+/// A live offer: inside its TTL and the offeree still alive (`min(OFFER_TTL, live session)`).
+async fn offer_is_live(
+    conn: &mut SqliteConnection,
+    row: &TaskRow,
+    to: &Holder,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let fresh = stamp(now - Duration::seconds(OFFER_TTL_SECONDS));
+    if !row
+        .offered_at
+        .as_deref()
+        .is_some_and(|at| at > fresh.as_str())
+    {
+        return Ok(false);
+    }
+    match to.kind {
+        HolderKind::Session => {
+            let seen = stamp(now - Duration::seconds(SESSION_LEASE_SECONDS));
+            let found: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM task_sessions WHERE session_id = ? AND last_seen >= ?)",
+            )
+            .bind(&to.id)
+            .bind(seen)
+            .fetch_one(conn)
+            .await?;
+            Ok(found != 0)
+        }
+        HolderKind::Run => run_is_live(conn, &to.id).await,
+        HolderKind::Job => job_is_live(conn, &to.id).await,
+        HolderKind::Postgate | HolderKind::Verify => Ok(true),
+    }
+}
+
+/// The id of a non-finished tree job reserved for ticket `task_id` (`ticket-<id>-<k>`).
+async fn reserved_tree(conn: &mut SqliteConnection, task_id: i64) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("SELECT id FROM tree_jobs WHERE id LIKE ? AND state != 'finished' LIMIT 1")
+        .bind(format!("ticket-{task_id}-%"))
+        .fetch_optional(conn)
+        .await
+}
+
+/// Whether the claimer is a node of the tree: its run (or, for a `job` holder, one of the job's runs)
+/// is the `run_id` of a `work_nodes` row linked to the tree. A session is never a node.
+async fn is_tree_node(
+    conn: &mut SqliteConnection,
+    tree: &str,
+    holder: &Holder,
+) -> sqlx::Result<bool> {
+    let sql = match holder.kind {
+        HolderKind::Run => {
+            "SELECT EXISTS(SELECT 1 FROM work_nodes WHERE tree_job_id = ? AND run_id = ?)"
+        }
+        HolderKind::Job => {
+            "SELECT EXISTS(SELECT 1 FROM work_nodes WHERE tree_job_id = ? AND run_id IN
+                (SELECT CAST(id AS TEXT) FROM runs WHERE job_id = ?))"
+        }
+        _ => return Ok(false),
+    };
+    let found: i64 = sqlx::query_scalar(sql)
+        .bind(tree)
+        .bind(&holder.id)
+        .fetch_one(conn)
+        .await?;
+    Ok(found != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task_claims::store::{self, encode_holder};
+    use crate::task_claims::{TaskKind, testing};
+    use chrono::TimeZone;
+    use sqlx::SqlitePool;
+
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 11, 21, 10, 0, 0).unwrap()
+    }
+
+    fn holder(kind: HolderKind, id: &str) -> Holder {
+        Holder {
+            kind,
+            id: id.to_owned(),
+            worktree: format!("/wt/{id}"),
+        }
+    }
+
+    fn session(id: &str) -> Holder {
+        holder(HolderKind::Session, id)
+    }
+
+    async fn seen(pool: &SqlitePool, id: &str, at: DateTime<Utc>) {
+        sqlx::query(
+            "INSERT INTO task_sessions (session_id, project_id, worktree, last_seen)
+             VALUES (?, 'alpha', ?, ?)",
+        )
+        .bind(id)
+        .bind(format!("/wt/{id}"))
+        .bind(stamp(at))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// An `open` ticket of `kind` with `key`, created the way the daemon or an agent would.
+    async fn ticket(pool: &SqlitePool, key: &str, kind: TaskKind) -> i64 {
+        let mut new = testing::new_task(key, kind);
+        new.guard_paths = vec!["core/a.rs".to_owned()];
+        store::create_or_adopt_open(pool, "alpha", new, t0())
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn offer(pool: &SqlitePool, id: i64, to: &Holder, at: DateTime<Utc>) {
+        sqlx::query("UPDATE task_claims SET offered_to = ?, offered_at = ? WHERE id = ?")
+            .bind(encode_holder(to))
+            .bind(stamp(at))
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn insert_run(pool: &SqlitePool) -> i64 {
+        sqlx::query("INSERT INTO runs (prompt, status, created_at) VALUES ('x', 'running', 't')")
+            .execute(pool)
+            .await
+            .unwrap()
+            .last_insert_rowid()
+    }
+
+    async fn tree(pool: &SqlitePool, id: &str, state: &str, node_run: Option<i64>) {
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, goal, state, manifest, created_at, updated_at)
+             VALUES (?, ?, 'g', ?, '{}', 't', 't')",
+        )
+        .bind(id)
+        .bind(format!("root-{id}"))
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+        if let Some(run) = node_run {
+            sqlx::query(
+                "INSERT INTO work_nodes (id, project_id, root_id, depth, kind, title, goal, status,
+                                         owned_paths, run_id, tree_job_id, created_at, updated_at)
+                 VALUES (?, 'alpha', ?, 0, 'leaf', 't', 'g', 'running', '[]', ?, ?, 't', 't')",
+            )
+            .bind(format!("node-{id}"))
+            .bind(format!("root-{id}"))
+            .bind(run.to_string())
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn by_id(pool: &SqlitePool, id: i64, who: &Holder) -> ClaimOutcome {
+        store::claim_by_id(pool, id, who, t0()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_live_offer_refuses_another_session_and_the_offeree_wins() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = ticket(&pool, "file:core/a.rs", TaskKind::Declared).await;
+        seen(&pool, "s1", t0()).await;
+        offer(&pool, id, &session("s1"), t0()).await;
+
+        let lost = by_id(&pool, id, &session("stranger")).await;
+        let ClaimOutcome::Lost { holder, .. } = lost else {
+            panic!("a live offer binds")
+        };
+        assert_eq!(holder, session("s1"), "the Lost names the offeree");
+
+        let ClaimOutcome::Won { task, .. } = by_id(&pool, id, &session("s1")).await else {
+            panic!("the offeree claims")
+        };
+        assert_eq!(task.offered_to, None, "claiming clears the offer");
+    }
+
+    #[tokio::test]
+    async fn an_expired_offer_or_a_dead_offeree_does_not_bind() {
+        let pool = crate::testdb::fresh_pool().await;
+        let old = ticket(&pool, "file:core/old.rs", TaskKind::Declared).await;
+        seen(&pool, "s1", t0()).await;
+        offer(&pool, old, &session("s1"), t0() - Duration::seconds(601)).await;
+        assert!(by_id(&pool, old, &session("stranger")).await.is_won());
+
+        let gone = ticket(&pool, "file:core/gone.rs", TaskKind::Declared).await;
+        seen(
+            &pool,
+            "s2",
+            t0() - Duration::seconds(SESSION_LEASE_SECONDS + 1),
+        )
+        .await;
+        offer(&pool, gone, &session("s2"), t0()).await;
+        assert!(by_id(&pool, gone, &session("stranger")).await.is_won());
+    }
+
+    #[tokio::test]
+    async fn a_machine_key_without_an_offer_is_not_assigned_by_both_routes() {
+        let pool = crate::testdb::fresh_pool().await;
+        let by_key = ticket(&pool, "conflict:a->b", TaskKind::Incident).await;
+        let stranger = session("stranger");
+
+        // Declared route: `claim` with a declared key of a machine prefix.
+        let new = testing::new_task("conflict:a->b", TaskKind::Declared);
+        let outcome = store::claim(&pool, "alpha", new, &stranger, t0())
+            .await
+            .unwrap();
+        assert!(!outcome.is_won(), "declared route");
+        // Incident route: `claim` by an incident-kind key and `claim_by_id`.
+        let new = testing::new_task("conflict:a->b", TaskKind::Incident);
+        let outcome = store::claim(&pool, "alpha", new, &stranger, t0())
+            .await
+            .unwrap();
+        assert!(!outcome.is_won(), "incident route through claim");
+        assert!(
+            !by_id(&pool, by_key, &stranger).await.is_won(),
+            "claim_by_id"
+        );
+        assert_eq!(testing::state_of(&pool, by_key).await.0, "open");
+
+        // The same refusal for a run and a job.
+        assert!(
+            !by_id(&pool, by_key, &holder(HolderKind::Run, "7"))
+                .await
+                .is_won()
+        );
+        assert!(
+            !by_id(&pool, by_key, &holder(HolderKind::Job, "7"))
+                .await
+                .is_won()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_offeree_claims_a_machine_key_and_non_machine_keys_stay_open() {
+        let pool = crate::testdb::fresh_pool().await;
+        let machine = ticket(&pool, "direct-write:core/x.rs", TaskKind::Incident).await;
+        seen(&pool, "s1", t0()).await;
+        offer(&pool, machine, &session("s1"), t0()).await;
+        assert!(by_id(&pool, machine, &session("s1")).await.is_won());
+
+        for key in [
+            "master-red",
+            "fmt:core",
+            "test:core/a.rs::x",
+            "file:core/b.rs",
+        ] {
+            let kind = if key.starts_with("test") || key.starts_with("file") {
+                TaskKind::Declared
+            } else {
+                TaskKind::Incident
+            };
+            let id = ticket(&pool, key, kind).await;
+            assert!(
+                by_id(&pool, id, &session("stranger")).await.is_won(),
+                "{key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn postgate_and_verify_are_never_refused() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = ticket(&pool, "conflict:a->b", TaskKind::Incident).await;
+        seen(&pool, "s1", t0()).await;
+        offer(&pool, id, &session("s1"), t0()).await;
+        let gate = holder(HolderKind::Postgate, "alpha");
+        assert!(by_id(&pool, id, &gate).await.is_won());
+    }
+
+    #[tokio::test]
+    async fn a_live_tree_reservation_refuses_non_nodes_only() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = ticket(&pool, "file:core/a.rs", TaskKind::Declared).await;
+        let run = insert_run(&pool).await;
+        tree(&pool, &format!("ticket-{id}-1"), "running", Some(run)).await;
+
+        let ClaimOutcome::Lost { holder: named, .. } = by_id(&pool, id, &session("s1")).await
+        else {
+            panic!("reserved")
+        };
+        assert_eq!(named.id, format!("ticket-{id}-1"));
+        let other_run = insert_run(&pool).await;
+        assert!(
+            !by_id(&pool, id, &holder(HolderKind::Run, &other_run.to_string()))
+                .await
+                .is_won()
+        );
+        assert!(
+            by_id(&pool, id, &holder(HolderKind::Run, &run.to_string()))
+                .await
+                .is_won()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_tree_reserves_nothing() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = ticket(&pool, "file:core/a.rs", TaskKind::Declared).await;
+        tree(&pool, &format!("ticket-{id}-1"), "finished", None).await;
+        assert!(by_id(&pool, id, &session("s1")).await.is_won());
+    }
+
+    #[tokio::test]
+    async fn a_refused_claimer_does_not_widen_the_paths() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = ticket(&pool, "file:core/a.rs", TaskKind::Declared).await;
+        seen(&pool, "s1", t0()).await;
+        offer(&pool, id, &session("s1"), t0()).await;
+
+        let mut new = testing::new_task("file:core/a.rs", TaskKind::Declared);
+        new.guard_paths = vec!["core/elsewhere.rs".to_owned()];
+        let outcome = store::claim(&pool, "alpha", new, &session("stranger"), t0())
+            .await
+            .unwrap();
+        assert!(!outcome.is_won());
+        let mut conn = pool.acquire().await.unwrap();
+        let row = store::row_by_id(&mut conn, id).await.unwrap().unwrap();
+        assert_eq!(row.guard_paths, vec!["core/a.rs".to_owned()]);
+    }
+}
