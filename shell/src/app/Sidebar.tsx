@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type TransitionEvent } from "react";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import { Check, ChevronsUpDown, LayoutList, PanelLeftClose, Plus, Search } from "lucide-react";
+import { Check, ChevronDown, LayoutList, PanelLeftClose, Plus, Search } from "lucide-react";
 import { NAV, SYSTEM_ITEM, type NavBadge, type NavItem } from "./nav";
 import type { AutopilotMode } from "../data/system";
 import { LogoMark } from "../ui/LogoMark";
@@ -411,36 +411,24 @@ function SwitcherPanel({
 function ProjectSwitcher({
   projects,
   pathname,
-  collapsed,
   open,
   onOpenChange,
-  onExpand,
 }: {
   projects: ProjectNavEntry[] | undefined;
   pathname: string;
-  collapsed: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /**
-   * What the button does at icon width, where it is not a switcher at all.
-   *
-   * A rail collapsed to 56px has no room for the name, the note or the chevron,
-   * and a panel opening out of a 56px strip has no anchor. So the button becomes
-   * the way back out — which is also the only control the collapsed rail then
-   * needs. Ctrl+P still works there: it expands the rail first.
-   */
-  onExpand: () => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const panelId = `${useId()}-switch`;
-  const showing = open && !collapsed;
+  // At icon width the rail draws no switcher at all (the brand mark is the way back out), so a
+  // panel never hangs off a 56px strip.
+  const showing = open;
 
   const here = projectOf(pathname);
   const hereMode = projects?.find((project) => project.id === here)?.mode;
   const name = here ?? "NucleOS";
-  // The mode in words where the menu only draws a dot — the button is the workspace's own line.
-  const note = here === undefined ? DAEMON_NAME : hereMode === undefined ? "project" : modeWord(hereMode);
 
   /*
     Closing on a press anywhere else, without a full-screen invisible overlay.
@@ -470,46 +458,28 @@ function ProjectSwitcher({
         ref={button}
         type="button"
         className="nav-switch-button"
-        /*
-          Two controls in one box, and the attributes say which one it currently
-          is. Collapsed it is not a disclosure at all, so it carries no
-          `aria-expanded` and no `aria-controls` — claiming to own a panel that
-          cannot open is worse than claiming nothing.
-        */
-        aria-expanded={collapsed ? undefined : showing}
-        aria-controls={collapsed || !showing ? undefined : panelId}
+        aria-expanded={showing}
+        aria-controls={showing ? panelId : undefined}
         /*
           Spelled out rather than left to the button's text, which would run the
-          name into the note ("NucleOS the núcleo"). Collapsed there is no text at
-          all, and a button whose whole content is an `alt=""` image has no name.
+          small label into the name ("Project nucleos").
         */
-        aria-label={collapsed ? "Expand the sidebar" : `${name}: switch project`}
-        title={collapsed ? "Expand the sidebar" : undefined}
-        onClick={collapsed ? onExpand : () => onOpenChange(!showing)}
+        aria-label={`${name}: switch project`}
+        title={hereMode === undefined ? undefined : modeWord(hereMode)}
+        onClick={() => onOpenChange(!showing)}
       >
-        {/*
-          The lead box: the mark on the núcleo, the project's initial inside one.
-          The mark is the one place in the rail the brand appears, and `--accent`
-          is never spent on state — so the mode inside a project is a dot in the
-          corner, on its own tone, and never a cyan anything.
-        */}
-        <span className="nav-switch-lead">
-          {here === undefined ? (
-            <LogoMark mode="static" size={22} label="" className="nav-switch-mark" />
-          ) : (
-            <>
-              <span className="nav-switch-initial">{here.charAt(0).toUpperCase()}</span>
-              {hereMode === undefined ? null : (
-                <span className="nav-switch-dot nav-switch-corner" data-mode={hereMode} />
-              )}
-            </>
-          )}
-        </span>
         <span className="nav-switch-text">
-          <span className="nav-switch-name">{name}</span>
-          <span className="nav-switch-note">{note}</span>
+          <span className="nav-switch-label-small">Project</span>
+          <span className="nav-switch-name">
+            {/*
+              The mode is a dot on its own tone, never a cyan anything: `--accent` is not spent on
+              state. Its word is the button's title.
+            */}
+            {hereMode === undefined ? null : <span className="nav-switch-dot" data-mode={hereMode} />}
+            {name}
+          </span>
         </span>
-        <ChevronsUpDown className="nav-switch-chevron" strokeWidth={1.5} aria-hidden="true" />
+        <ChevronDown className="nav-switch-chevron" strokeWidth={1.5} aria-hidden="true" />
       </button>
 
       {showing ? <SwitcherPanel id={panelId} projects={projects} here={here} onClose={close} /> : null}
@@ -765,7 +735,7 @@ export function Sidebar({ badges, urgentCapture, projects, systemAlert, besideSy
         aria-label={spokenName(entry.label, counted ? count : undefined, noun, alert)}
         title={iconsOnly || markOnly ? entry.label : undefined}
       >
-        <Icon className="nav-icon" strokeWidth={1.5} aria-hidden="true" />
+        <Icon className="nav-icon" strokeWidth={1.7} aria-hidden="true" />
         <span className="nav-label">{entry.label}</span>
         {counted ? (
           <span className="nav-badge" aria-hidden="true">
@@ -792,39 +762,52 @@ export function Sidebar({ badges, urgentCapture, projects, systemAlert, besideSy
       onTransitionEnd={onSlideEnd}
     >
       <div className="nav-brand">
-        <ProjectSwitcher
-          projects={projects}
-          pathname={pathname}
-          collapsed={iconsOnly}
-          open={switcherOpen}
-          onOpenChange={setSwitcherOpen}
-          onExpand={toggleCollapsed}
-        />
-        {/*
-          Only on the way in, and that is the whole of the change: collapsed, the
-          mark above is the way back out, so a second arrow beside it would be a
-          duplicate control in the one place with no room for it — and the row
-          keeps exactly the height it had, which is what stops the rail's rows
-          from shifting under the pointer when the state changes.
+        <div className="nav-brand-row">
+          {/*
+            The brand: the logo (static, the mark and nothing moving) and the wordmark in the accent,
+            B2's one spend of it on text. Collapsed, the mark is the way back out, so a second arrow
+            beside it would be a duplicate control in the one place with no room for it.
 
-          A raw button rather than the `Button` primitive: this is chrome for the
-          rail itself, sized to the rail, and `Button` deliberately refuses a
-          className so that nothing can quietly grow a fourteenth variant.
-
-          No `aria-pressed`. This is no longer one toggle in two states but two
-          controls, each of which does one thing, and a pressed state on a button
-          that disappears when pressed says nothing anybody can use.
-        */}
+            A raw button rather than the `Button` primitive: this is chrome for the rail itself,
+            sized to the rail, and `Button` deliberately refuses a className so that nothing can
+            quietly grow a fourteenth variant. No `aria-pressed`: two controls, each doing one thing.
+          */}
+          {iconsOnly ? (
+            <button
+              type="button"
+              className="nav-brand-expand"
+              onClick={toggleCollapsed}
+              aria-label="Expand the sidebar"
+              title="Expand the sidebar"
+            >
+              <LogoMark mode="static" size={30} label="" className="nav-brand-mark" />
+            </button>
+          ) : (
+            <>
+              <LogoMark mode="static" size={34} label="" className="nav-brand-mark" />
+              <span className="nav-brand-text">
+                <b className="nav-brand-name">NucleOS</b>
+                <small className="nav-brand-note">{DAEMON_NAME}</small>
+              </span>
+              <button
+                type="button"
+                className="nav-collapse"
+                onClick={toggleCollapsed}
+                aria-label="Collapse the sidebar to icons"
+                title="Collapse the sidebar to icons"
+              >
+                <PanelLeftClose className="nav-collapse-icon" strokeWidth={1.5} aria-hidden="true" />
+              </button>
+            </>
+          )}
+        </div>
         {iconsOnly ? null : (
-          <button
-            type="button"
-            className="nav-collapse"
-            onClick={toggleCollapsed}
-            aria-label="Collapse the sidebar to icons"
-            title="Collapse the sidebar to icons"
-          >
-            <PanelLeftClose className="nav-collapse-icon" strokeWidth={1.5} aria-hidden="true" />
-          </button>
+          <ProjectSwitcher
+            projects={projects}
+            pathname={pathname}
+            open={switcherOpen}
+            onOpenChange={setSwitcherOpen}
+          />
         )}
       </div>
 
