@@ -31,11 +31,12 @@ import {
   Inset,
   Modal,
   Panel,
-  Quiet,
+  Skeleton,
+  StateView,
   Tip,
   RefusalNote,
   RelativeTime,
-  Section,
+  useDelayedLoading,
 } from "../ui";
 
 /**
@@ -125,10 +126,11 @@ export function JudgePanel({
   /** The change waiting on its dialog: only the two that cost something outside the app open one. */
   const [asking, setAsking] = useState<"observe" | "enforce" | null>(null);
   const prereqId = useId();
+  const showSkeleton = useDelayedLoading(projectId !== null && status.data === undefined && !status.isError);
   if (projectId === null) {
     return (
       <Panel title="Judge">
-        <Quiet says="Choose a project above." />
+        <StateView kind="empty" size="inline" title="Choose a project above." />
       </Panel>
     );
   }
@@ -153,8 +155,14 @@ export function JudgePanel({
   return (
     <Panel title="Judge" aside={<span className="ap-project-name">{projectId}</span>}>
       {status.isError && status.data === undefined && (
-        <ErrorNote>Could not reach the {DAEMON_NAME}: nothing is known about the judge.</ErrorNote>
+        <StateView
+          kind="error"
+          size="inline"
+          title={`Could not reach the ${DAEMON_NAME}`}
+          detail="Nothing is known about the judge"
+        />
       )}
+      {showSkeleton && <Skeleton label="Reading the judge" variant="block" height="2.75rem" />}
       <p className="ap-reason">
         Mode{current === undefined ? null : <> <strong>{MODE_NOW[current]}</strong></>}{" "}
         <Tip
@@ -297,17 +305,19 @@ export function JudgeReviewPanel({ projectId }: { projectId: string | null }) {
   const verdicts = useJudgeVerdicts(projectId);
   const answer = useSetJudgeVerdict();
   const rows = verdicts.data ?? [];
-  // An empty queue is a quiet line, like the other review panels, not a panel with a zero in it.
+  const showSkeleton = useDelayedLoading(projectId !== null && verdicts.data === undefined && !verdicts.isError);
+  // An empty queue is one inline state, like the other review panels, not a panel with a zero in it.
   if (projectId !== null && verdicts.data !== undefined && rows.length === 0) {
     return (
-      <Section label="Judge verdicts">
-        <Quiet says="No verdict of the judge is waiting for you." />
-      </Section>
+      <Panel title="Judge verdicts">
+        <StateView kind="empty" size="inline" title="No verdict of the judge is waiting for you." />
+      </Panel>
     );
   }
   return (
     <Panel title="Judge verdicts" aside={<Count n={projectId === null ? undefined : rows.length} />}>
-      {projectId === null && <Quiet says="Choose a project above." />}
+      {projectId === null && <StateView kind="empty" size="inline" title="Choose a project above." />}
+      {showSkeleton && <Skeleton label="Reading the verdicts" variant="cards" count={1} gridClassName="ap-list" height="9rem" />}
       {rows.length > 0 && (
         <ul className="ap-list" aria-label="Judge verdicts">
           {rows.map((verdict) => (

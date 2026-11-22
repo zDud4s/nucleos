@@ -1290,11 +1290,11 @@ describe("Autopilot - the overnight and barrier records", () => {
 
     await renderRecords();
 
-    // Empty: one quiet line each, with the reasoning behind "why?".
-    const skipped = await screen.findByRole("region", { name: "Skipped items" });
-    expect(within(skipped).getByText("no job put anything down")).toBeDefined();
-    const refused = screen.getByRole("region", { name: "Refused actions" });
-    expect(within(refused).getByText("the barrier has refused nothing")).toBeDefined();
+    // Empty: one inline state each, with the reasoning behind an info tip beside the title.
+    expect(await screen.findByText("No job put anything down")).toBeDefined();
+    expect(screen.getByText("The barrier has refused nothing")).toBeDefined();
+    expect(screen.getByRole("button", { name: "About skipped items" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "About refused actions" })).toBeDefined();
   });
 
   it("posts a skipped item to /dismiss and never to /reject", async () => {
@@ -1409,7 +1409,11 @@ describe("Autopilot - the overnight and barrier records", () => {
 
     // Nothing to allow: the turn that reached for this ended long ago, so a control here would
     // read as "handled" for something nobody handled.
-    expect(within(panel as HTMLElement).queryAllByRole("button")).toEqual([]);
+    // (The info mark beside the title is the one button, and it only explains.)
+    const controls = within(panel as HTMLElement)
+      .queryAllByRole("button")
+      .filter((button) => button.getAttribute("aria-label") !== "About refused actions");
+    expect(controls).toEqual([]);
 
     // It is still a record worth reading — the verb, and what it was going to do, as fields
     // rather than as a JSON dump.
@@ -1643,7 +1647,7 @@ describe("Autopilot - the page map and the advanced panels", () => {
 
     fireEvent.click(records);
     expect(records.getAttribute("aria-expanded")).toBe("true");
-    expect(await screen.findByRole("region", { name: "Skipped items" })).toBeDefined();
+    expect(await screen.findByRole("heading", { name: "Skipped items" })).toBeDefined();
   });
 
   it("puts the trigger brakes in the same group as the ledger", async () => {
