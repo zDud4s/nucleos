@@ -180,8 +180,8 @@ pub fn parse_observations(answer: &str, source: &str) -> Option<Vec<Observation>
 ///
 /// Deterministic and kept OUT of the prompt: putting terms into the prompt was measured and made the
 /// bench worse (the model then reported "análises" instead of "colesterol"). Generic words such as
-/// "consulta", "análise" or "exame" are deliberately absent: they appear as "consulta jurídica" or
-/// "análise de dados". Matched case-insensitively, on word boundaries, so "tumor" does not match
+/// "consulta", "análise", "exame", "diagnóstico" or "depressão" are deliberately absent: they appear
+/// as "consulta jurídica", "análise de dados", "diagnóstico de rede" or "depressão tropical". Matched case-insensitively, on word boundaries, so "tumor" does not match
 /// "tumores" (add the plural as its own entry if wanted).
 const HEALTH_TERMS: &[&str] = &[
     "baixa médica",
@@ -199,16 +199,13 @@ const HEALTH_TERMS: &[&str] = &[
     "asma",
     "cancro",
     "tumor",
-    "diagnóstico",
     "internamento",
-    "depressão",
     "gravidez",
     "metformina",
     "metformin",
     "VIH",
     "HIV",
     "chemotherapy",
-    "diagnosis",
     "sick leave",
 ];
 
@@ -231,7 +228,11 @@ fn lexicon_health(source: &str) -> Vec<Observation> {
             if end < chars.len() && chars[end].1.is_alphanumeric() {
                 continue;
             }
-            if !term.iter().enumerate().all(|(k, t)| same(chars[start + k].1, *t)) {
+            if !term
+                .iter()
+                .enumerate()
+                .all(|(k, t)| same(chars[start + k].1, *t))
+            {
                 continue;
             }
             let from = chars[start].0;
@@ -599,8 +600,9 @@ async fn observe_column(
 
         let observations = match answer {
             // Only a parsed answer is merged: a garbled reply stays unrecorded, never a clean verdict.
-            Ok(answer) => parse_observations(&answer, &summary)
-                .map(|found| merge_lexicon(found, &summary)),
+            Ok(answer) => {
+                parse_observations(&answer, &summary).map(|found| merge_lexicon(found, &summary))
+            }
 
             // An interactive call took the model and this field was dropped mid-flight. It is not
             // a timeout (must not feed `MAX_CONSECUTIVE_TIMEOUTS`), not an endpoint failure and
@@ -819,7 +821,11 @@ mod tests {
         let excerpts: Vec<&str> = found.iter().map(|o| o.excerpt.as_str()).collect();
         assert!(excerpts.contains(&"Biópsia"), "{excerpts:?}");
         assert!(excerpts.contains(&"baixa médica"), "{excerpts:?}");
-        assert!(found.iter().all(|o| o.class == "health" && o.confidence.is_none()));
+        assert!(
+            found
+                .iter()
+                .all(|o| o.class == "health" && o.confidence.is_none())
+        );
     }
 
     #[test]
