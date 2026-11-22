@@ -199,6 +199,7 @@ describe("TeamRunDetail - a run stopped at a ceiling", () => {
 
     await renderTeamRunDetail("/team-runs/run-1");
 
+    fireEvent.click(await screen.findByRole("button", { name: "About the outcome" }));
     expect(await screen.findByText("the team's ceiling of $5.00 is spent ($5.12)")).toBeDefined();
     expect(document.querySelector(".ui-badge-danger")).toBeNull();
     expect(screen.queryByText(/fail/i)).toBeNull();
@@ -327,22 +328,26 @@ describe("TeamRunDetail - what the page is about", () => {
    * between them a matter of aim. Delete is now a quiet control at the foot of the
    * right column.
    */
-  it("cancel and delete do not sit side by side", async () => {
+  it("offers only Cancel, in the header, while the run is live", async () => {
     const run = teamRunView({ id: "run-1", state: "working" });
     daemon.apiFetch.mockImplementation(teamRunFetch({ "run-1": run }));
 
     await renderTeamRunDetail("/team-runs/run-1");
 
     const cancel = await screen.findByRole("button", { name: "Cancel" });
-    const remove = await screen.findByRole("button", { name: "Delete run" });
-
-    // The live control is in the header, where a page's own actions live.
     expect(cancel.closest("header.ui-page-header")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete run" })).toBeNull();
+  });
 
-    // The destructive one is not — it is the last thing in the right column, in no panel.
-    expect(remove.closest("header.ui-page-header")).toBeNull();
-    expect(remove.closest("section")).toBeNull();
-    expect(screen.queryByText("Ending this run")).toBeNull();
+  it("offers only Delete, in the header, on an ended run", async () => {
+    const run = teamRunView({ id: "run-2", state: "done" });
+    daemon.apiFetch.mockImplementation(teamRunFetch({ "run-2": run }));
+
+    await renderTeamRunDetail("/team-runs/run-2");
+
+    const remove = await screen.findByRole("button", { name: "Delete run" });
+    expect(remove.closest("header.ui-page-header")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   });
 
   it("deletes the run only after the confirmation, then returns to the teams", async () => {
@@ -494,13 +499,26 @@ describe("TeamRunDetail - reading the run", () => {
     expect(phrase.getAttribute("title")).toBe("replanning");
   });
 
-  it("puts the outcome under the title, outside the origin line", async () => {
+  it("keeps the outcome behind an info mark beside the badge, not as a line of prose", async () => {
     const run = teamRunView({ id: "run-1", state: "stopped", why: "the team's ceiling of $5.00 is spent ($5.12)" });
     daemon.apiFetch.mockImplementation(teamRunFetch({ "run-1": run }));
 
     await renderTeamRunDetail("/team-runs/run-1");
 
-    const why = await screen.findByText("the team's ceiling of $5.00 is spent ($5.12)");
-    expect(why.className).toContain("teams-why");
+    const mark = await screen.findByRole("button", { name: "About the outcome" });
+    expect(screen.queryByText("the team's ceiling of $5.00 is spent ($5.12)")).toBeNull();
+    fireEvent.click(mark);
+    expect(await screen.findByText("the team's ceiling of $5.00 is spent ($5.12)")).toBeDefined();
+  });
+
+  it("shows a live run as a dot with the words in its title, not a line", async () => {
+    const run = teamRunView({ id: "run-1", state: "working" });
+    daemon.apiFetch.mockImplementation(teamRunFetch({ "run-1": run }));
+
+    await renderTeamRunDetail("/team-runs/run-1");
+
+    const live = await screen.findByRole("status", { name: "Live" });
+    expect(live.getAttribute("title")).toMatch(/^Live · updated /);
+    expect(screen.queryByText(/updated/)).toBeNull();
   });
 });

@@ -34,6 +34,7 @@ import {
   Tip,
   money,
   readState,
+  relativeText,
   useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
@@ -114,7 +115,20 @@ export function TeamRunDetail() {
         title={shortRequest(detail.request)}
         headline={
           <>
-            <StateBadge domain="team_run" state={detail.state} /> · {detail.team_id} · started{" "}
+            <StateBadge domain="team_run" state={detail.state} />
+            {/* The outcome sits behind the info mark that follows the badge it explains. A stopped
+                or expired run must not carry any word or tone of failure: the badge refuses to,
+                and neither does this. `why` is shown exactly as the daemon wrote it. */}
+            {detail.why !== null && <Tip name="About the outcome" tip={detail.why} />}
+            {alive && !run.isError && run.dataUpdatedAt > 0 && (
+              <span
+                className="teams-live"
+                role="status"
+                aria-label="Live"
+                title={`Live · updated ${relativeText(run.dataUpdatedAt, Date.now())}`}
+              />
+            )}{" "}
+            · {detail.team_id} · started{" "}
             <RelativeTime at={detail.created_at} />
           </>
         }
@@ -134,7 +148,17 @@ export function TeamRunDetail() {
               disabled={cancel.isPending}
               onConfirm={() => cancel.mutate(id)}
             />
-          ) : undefined
+          ) : (
+            // The run has ended: the one thing left to end is its record. Same slot, same style.
+            <ConfirmButton
+              label="Delete run"
+              confirmLabel="Delete it, and its folder"
+              variant="danger"
+              intent="stop"
+              disabled={del.isPending}
+              onConfirm={() => del.mutate(id, { onSuccess: () => void navigate({ to: "/teams" }) })}
+            />
+          )
         }
       />
 
@@ -151,17 +175,7 @@ export function TeamRunDetail() {
       {/* A poll that failed mid-run leaves the last good read on screen; say how old it is.
           The "updated" line is the one polite live region for a run that changes under you. */}
       {run.isError && <StaleNote dataUpdatedAt={run.dataUpdatedAt} />}
-      {alive && !run.isError && run.dataUpdatedAt > 0 && (
-        <p className="teams-note" role="status">
-          Live · updated <RelativeTime at={new Date(run.dataUpdatedAt).toISOString()} />
-        </p>
-      )}
-
-      {/* The outcome is the first thing a reader wants, so it sits right under the title at
-          body weight. A stopped or expired run must not carry any word or tone of failure
-          anywhere on this page — the badge already refuses to, and this must not put it
-          back. `why` renders exactly as the daemon wrote it. */}
-      {detail.why !== null && <p className="teams-why">{detail.why}</p>}
+      {del.isError && <DeleteNote error={del.error} />}
 
       <div className="teams-cols">
         <div className="teams-stack">
@@ -176,20 +190,6 @@ export function TeamRunDetail() {
             isError={actions.isError}
             error={actions.isError ? actions.error : undefined}
           />
-          {/* Last on the page and quiet: a destructive write is not a page action, it is the end
-              of the thing the page is about. `DeleteNote` stays with the control that produced
-              it. */}
-          <div className="teams-delete">
-            <ConfirmButton
-              label="Delete run"
-              confirmLabel="Delete it, and its folder"
-              variant="quiet"
-              intent="stop"
-              disabled={del.isPending}
-              onConfirm={() => del.mutate(id, { onSuccess: () => void navigate({ to: "/teams" }) })}
-            />
-            {del.isError && <DeleteNote error={del.error} />}
-          </div>
         </div>
       </div>
     </>
