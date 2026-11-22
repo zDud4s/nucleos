@@ -28,14 +28,15 @@ import {
   ListFilter,
   PageHeader,
   Panel,
-  Quiet,
   RefusalNote,
   RelativeTime,
   Row,
   Rows,
   Section,
   Skeleton,
+  StateView,
   StaleNote,
+  useDelayedLoading,
   useUndoToast,
   type UndoToastOptions,
   Tip,
@@ -74,6 +75,7 @@ export function Contacts() {
   const merges = useContactMerges();
   const rows = contacts.data;
   const stale = contacts.isError && rows !== undefined;
+  const showSkeleton = useDelayedLoading(rows === undefined && !contacts.isError);
 
   return (
     <>
@@ -83,15 +85,20 @@ export function Contacts() {
 
       {rows !== undefined && rows.length === 0 ? (
         <Section label="People">
-          <QuietLine says="no one has written in yet">
-            Every address that has sent or received mail lands here, one row per address.
-          </QuietLine>
+          <StateView
+            kind="empty"
+            size="inline"
+            title="No one has written in yet"
+            detail="Every address that has sent or received mail lands here"
+          />
         </Section>
       ) : (
         <Panel title="People" aside={<Count n={rows?.length} />}>
           {stale && <StaleNote dataUpdatedAt={contacts.dataUpdatedAt} />}
-          {contacts.isError && rows === undefined && <RosterError error={contacts.error} />}
-          {rows === undefined && !contacts.isError && <Skeleton label="Loading the roster" lines={3} />}
+          {contacts.isError && rows === undefined && (
+            <RosterError error={contacts.error} onRetry={() => void contacts.refetch()} />
+          )}
+          {showSkeleton && <Skeleton label="Loading the roster" variant="row" count={6} />}
           {rows !== undefined && <PeopleRoster rows={rows} />}
         </Panel>
       )}
@@ -110,14 +117,17 @@ function mergedContactIds(rows: Correspondent[]): Set<number> {
   return merged;
 }
 
-function RosterError({ error }: { error: unknown }) {
+function RosterError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
-  return <ErrorNote>The {DAEMON_NAME} is not responding: nothing is known about the roster</ErrorNote>;
-}
-
-/** An empty section's one line: the state in view, its reason behind "Why?". */
-function QuietLine({ says, children }: { says: string; children: ReactNode }) {
-  return <Quiet says={says}>{children}</Quiet>;
+  return (
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about the roster"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
+  );
 }
 
 /* -------------------------------------------------------- identity questions -- */
@@ -138,14 +148,17 @@ function IdentityQuestions({ view }: { view: ReturnType<typeof useContactMerges>
   // decision resets `decide.data`, which clears the receipt below.
   const [decided, setDecided] = useState<string | null>(null);
   const rows = view.data ?? [];
+  const showSkeleton = useDelayedLoading(view.data === undefined && !view.isError);
 
   if (view.data !== undefined && rows.length === 0) {
     return (
       <Section label="Identity questions">
-        <QuietLine says="nothing looks like the same person">
-          The matcher sweeps the roster on its own; an empty list is it finding no match, not a
-          sign anything here is stuck.
-        </QuietLine>
+        <StateView
+          kind="empty"
+          size="inline"
+          title="Nothing looks like the same person"
+          detail="The matcher sweeps the roster on its own"
+        />
       </Section>
     );
   }
@@ -153,15 +166,16 @@ function IdentityQuestions({ view }: { view: ReturnType<typeof useContactMerges>
   if (view.data === undefined && !view.isError) {
     return (
       <Panel title="Identity questions" aside={<Count n={undefined} />}>
-        <Skeleton label="Loading the suggestions" lines={2} />
+        {showSkeleton && <Skeleton label="Loading the suggestions" variant="row" count={2} />}
       </Panel>
     );
   }
 
   return (
     <Panel title="Identity questions" aside={<Count n={view.data?.length} />}>
-      <Tip name="About merges" tip="Two records that may be one person. Yes merges them (undo it per address in People below). No is permanent: this pair is never suggested again." />
-      {view.isError && rows.length === 0 && <MergesError error={view.error} />}
+      {view.isError && rows.length === 0 && (
+        <MergesError error={view.error} onRetry={() => void view.refetch()} />
+      )}
       {rows.length > 0 && (
         <Rows label="Identity questions" className="contacts-questions">
           {rows.map((suggestion) => (
@@ -179,9 +193,17 @@ function IdentityQuestions({ view }: { view: ReturnType<typeof useContactMerges>
   );
 }
 
-function MergesError({ error }: { error: unknown }) {
+function MergesError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
-  return <ErrorNote>The {DAEMON_NAME} is not responding: nothing is known about the suggested merges</ErrorNote>;
+  return (
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about the suggested merges"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
+  );
 }
 
 function IdentityQuestion({
@@ -211,13 +233,19 @@ function IdentityQuestion({
         <span className="contacts-question-who">
           Are {keepName} and {absorbName} one person?
         </span>
+        <Tip
+          name="About merges"
+          tip="Yes merges them (undo it per address in People below). No is permanent: this pair is never suggested again."
+        />
         <RelativeTime at={suggestion.created_at} />
       </div>
-      <p className="contacts-reasoning">{suggestion.reasoning}</p>
-      <div className="contacts-merge">
+      <p className="contacts-reasoning" title={suggestion.reasoning}>
+        {suggestion.reasoning}
+      </p>
+      <dl className="contacts-sides">
         <MergeSideView side={suggestion.keep} role="Stays" />
         <MergeSideView side={suggestion.absorb} role="Merged in" />
-      </div>
+      </dl>
       {conflict && (
         <div id={noteId} className="contacts-conflict">
           <ConflictNote>Decisions disagree</ConflictNote>
@@ -266,34 +294,22 @@ function pairNames(keep: MergeSide, absorb: MergeSide): [string, string] {
   return [keep.addresses[0] ?? first, absorb.addresses[0] ?? second];
 }
 
-/**
- * One side of a suggested merge, under the word for what happens to it.
- *
- * "Stays" and "Merged in" are a heading and not a field label — the whole point
- * of showing both sides is that the merge is not symmetrical, and which of the
- * two survives is the first thing a reader has to know. `Section` is the
- * heading rank; the label rank it used to be written in is what a `dt` gets,
- * and at 11px the two are told apart by 0.06em of tracking and nothing else.
- *
- * `level={3}` because the `Panel` above already spends the `h2` on "Identity
- * questions". Announced as an `h2` these would be that panel's siblings, which
- * is the opposite of what the page means.
- */
+/** One side of a suggested merge, on one line under the word for what happens to it. */
 function MergeSideView({ side, role }: { side: MergeSide; role: string }) {
+  const name = side.display_name ?? "no name recorded";
+  const addresses = side.addresses.join(", ");
+  const messages = `${plural(side.messages_in, "message")} in`;
   return (
-    <Section label={role} level={3}>
-      <div className="contacts-side">
-        <p className={side.display_name === null ? "contacts-side-name contacts-missing" : "contacts-side-name"}>
-          {side.display_name ?? "no name recorded"}
-        </p>
-        <ul className="contacts-side-addresses">
-          {side.addresses.map((address) => (
-            <li key={address}>{address}</li>
-          ))}
-        </ul>
-        <p className="contacts-meta">{plural(side.messages_in, "message")} in</p>
-      </div>
-    </Section>
+    <div className="contacts-side">
+      <dt>{role}</dt>
+      <dd title={`${name} · ${addresses} · ${messages}`}>
+        <span className={side.display_name === null ? "contacts-side-name contacts-missing" : "contacts-side-name"}>
+          {name}
+        </span>
+        <span className="contacts-side-addresses">{addresses}</span>
+        <span className="contacts-meta">{messages}</span>
+      </dd>
+    </div>
   );
 }
 
@@ -326,9 +342,13 @@ function DecisionNotes({
     <>
       {outcome !== undefined && (
         <p className="contacts-outcome" role="status">
-          {outcome.merged === true
-            ? `${names} are one person now. To undo it, use "Not the same person" on the address in People below.`
-            : `Refused: ${names} won't be suggested again.`}
+          {outcome.merged === true ? `${names} are one person now` : `Refused: ${names} won't be suggested again`}
+          {outcome.merged === true && (
+            <Tip
+              name="About undoing"
+              tip={'To undo it, use "Not the same person" on the address in People below.'}
+            />
+          )}
         </p>
       )}
       {error !== null && <IdentityRefusal error={error} />}
@@ -410,9 +430,13 @@ function PeopleRoster({ rows }: { rows: Correspondent[] }) {
     label,
     count: ordered.filter((row) => matchesFilter(row, key, merged)).length,
   }));
-  // A grid of profile cards, one per address — the owner's call (2026-10-02):
-  // the roster is browsed for people, not scanned down like the mail queue.
-  // Each card is the inset rank, the one card a Panel is allowed to hold.
+  const clear = () => {
+    setQuery("");
+    setSelected([]);
+    setShown(PAGE_SIZE);
+  };
+  // One line per address, the columns shared by every row (a subgrid), so the name, the
+  // address, the badges, the counts and the buttons line up down the list.
   return (
     <>
       <div className="contacts-filter">
@@ -434,19 +458,20 @@ function PeopleRoster({ rows }: { rows: Correspondent[] }) {
             setShown(PAGE_SIZE);
           }}
           resultCount={visible.length}
-          onClear={() => {
-            setQuery("");
-            setSelected([]);
-            setShown(PAGE_SIZE);
-          }}
+          onClear={clear}
         />
       </div>
       {visible.length === 0 ? (
-        <p className="contacts-note">No one matches{needle === "" ? "" : ` "${query.trim()}"`}.</p>
+        <StateView
+          kind="empty"
+          size="inline"
+          title={needle === "" ? "No one matches" : `No one matches "${query.trim()}"`}
+          action={<Button onClick={clear}>Clear filters</Button>}
+        />
       ) : (
-        <ul className="contacts-cards" aria-label="People">
+        <Rows label="People" className="contacts-people">
           {drawn.map((row) => (
-            <PersonCard
+            <PersonRow
               key={row.address}
               row={row}
               onVerdictSet={undo.show}
@@ -455,7 +480,7 @@ function PeopleRoster({ rows }: { rows: Correspondent[] }) {
                 .map((other) => other.address)}
             />
           ))}
-        </ul>
+        </Rows>
       )}
       {visible.length > drawn.length && (
         <div className="contacts-more">
@@ -469,15 +494,7 @@ function PeopleRoster({ rows }: { rows: Correspondent[] }) {
   );
 }
 
-/** Up to two letters for the avatar: the name's initials, else the address's first letter. */
-function initials(row: Correspondent): string {
-  const words = (row.display_name ?? "").trim().split(/\s+/).filter((word) => word !== "");
-  if (words.length >= 2) return (words[0][0] + words[words.length - 1][0]).toUpperCase();
-  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
-  return row.address.slice(0, 1).toUpperCase();
-}
-
-function PersonCard({
+function PersonRow({
   row,
   sameAs,
   onVerdictSet,
@@ -491,48 +508,38 @@ function PersonCard({
   const merged = sameAs.length > 0;
   const [problem, setProblem] = useState<ReactNode | null>(null);
   const onProblem: ReportProblem = setProblem;
+  const name = row.display_name ?? "no name recorded";
   return (
-    <li className="ui-panel-inset contacts-card">
-      <div className="contacts-card-head">
-        <span className="contacts-avatar" aria-hidden="true">
-          {initials(row)}
-        </span>
-        <div className="contacts-card-who">
-          <span
-            className={row.display_name === null ? "contacts-card-name contacts-missing" : "contacts-card-name"}
-            title={row.display_name ?? undefined}
-          >
-            {row.display_name ?? "no name recorded"}
-          </span>
-          <span className="contacts-card-address">{row.address}</span>
-        </div>
-      </div>
+    <Row className="contacts-person">
+      <span
+        className={row.display_name === null ? "contacts-person-name contacts-missing" : "contacts-person-name"}
+        title={name}
+      >
+        {name}
+      </span>
+      <span className="contacts-person-address" title={row.address}>
+        {row.address}
+      </span>
       {/* §6.13's badges, every one derived from this one row — there is no
           daemon-side rollup to read any of them off instead. */}
-      {(row.verdict !== null || row.outbound_ever === 1 || merged) && (
-        <div className="contacts-card-badges">
-          {row.verdict === "pin" && <Badge tone="pending">urgent</Badge>}
-          {row.verdict === "mute" && <Badge tone="off">noise</Badge>}
-          {row.outbound_ever === 1 && <Badge tone="info">you write back</Badge>}
-          {merged && <Badge tone="shadow">merged</Badge>}
-        </div>
-      )}
-      {/* The unmerge stays out of the action row: an extra control there wrapped
-          to a second line and lifted that card's Pin above every other card's
-          (owner's call, 2026-10-09). It sits on the line that states the link it
-          undoes — beside the badges it wrapped onto a line of its own, apart from
-          the sentence it answers. */}
-      {(merged || row.linked_by === "human") && (
-        <div className="contacts-sameas">
-          {merged && <span>Same person as {sameAs.join(", ")}</span>}
-          <UnmergeButton address={row.address} linkedBy={row.linked_by} onProblem={onProblem} />
-        </div>
-      )}
-      <p className="contacts-meta">
-        {plural(row.messages_in, "message")} in · last seen{" "}
-        <RelativeTime at={row.last_seen} />
-      </p>
-      <div className="contacts-card-actions">
+      <span className="contacts-person-badges">
+        {row.verdict === "pin" && <Badge tone="pending">urgent</Badge>}
+        {row.verdict === "mute" && <Badge tone="off">noise</Badge>}
+        {row.outbound_ever === 1 && (
+          <Badge tone="info" title="You write back to this address">
+            replied
+          </Badge>
+        )}
+        {merged && (
+          <Badge tone="shadow" title={`Same person as ${sameAs.join(", ")}`}>
+            merged
+          </Badge>
+        )}
+      </span>
+      <span className="contacts-person-meta contacts-meta" title={`${plural(row.messages_in, "message")} in`}>
+        {row.messages_in} in · <RelativeTime at={row.last_seen} />
+      </span>
+      <span className="contacts-person-actions">
         <SenderVerdictToggles
           address={row.address}
           verdict={row.verdict}
@@ -540,9 +547,10 @@ function PersonCard({
           onProblem={onProblem}
           onVerdictSet={onVerdictSet}
         />
-      </div>
+        <UnmergeButton address={row.address} linkedBy={row.linked_by} onProblem={onProblem} />
+      </span>
       {problem !== null && <div className="contacts-problem">{problem}</div>}
-    </li>
+    </Row>
   );
 }
 
@@ -588,7 +596,7 @@ function SenderVerdictToggles({
   // `aria-pressed` and not a variant swap: a button that changes weight when pressed
   // changes the card's metrics, and the "urgent" / "noise" badge already says it.
   return (
-    <div className="contacts-actions">
+    <div className="contacts-actions contacts-verdicts">
       <Button variant="ghost" aria-pressed={verdict === "pin"} disabled={mutate.isPending} onClick={() => send("pin")}>
         Pin
       </Button>

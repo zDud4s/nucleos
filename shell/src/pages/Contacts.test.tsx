@@ -67,7 +67,7 @@ function afterDwell(): Promise<void> {
 /* --------------------------------------------------------------- roster -- */
 
 describe("Contacts — the roster", () => {
-  it("renders empty panels as one line under their headings", async () => {
+  it("renders empty panels as one state under their headings", async () => {
     daemon.apiFetch.mockImplementation(async (path: string) => {
       if (path === "/contacts" || path === "/contacts/merges") return [];
       return undefined;
@@ -77,7 +77,7 @@ describe("Contacts — the roster", () => {
 
     for (const name of ["Identity questions", "People"]) {
       const section = await screen.findByRole("region", { name });
-      expect(section.querySelectorAll(".ui-quiet")).toHaveLength(1);
+      expect(section.querySelectorAll(".ui-stateview")).toHaveLength(1);
       expect(section.querySelector(".ui-panel")).toBeNull();
     }
   });
