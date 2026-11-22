@@ -99,6 +99,22 @@
 
 /* The name of something that can be opened — an archived page, or a hit about
    to become one. Two writings of the same declarations. */
+.web-row-link .web-row-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-row-link .web-row-host {
+  flex: 0 1 8rem;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .web-row-title,
 .web-search-title {
   color: var(--text);
@@ -233,10 +249,9 @@
 /* =================================================================== list == */
 
 .web-row-link {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: baseline;
-  gap: var(--space-1) var(--space-2);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
   color: inherit;
   text-decoration: none;
 }
@@ -377,24 +392,48 @@
   display: flex;
   flex: none;
   align-items: center;
-  gap: var(--space-2);
+  gap: 0;
+}
+
+.web-panel-toggles > :not(.web-panel-toggle) {
+  margin-right: var(--space-2);
+}
+
+/* One segmented group: the three panels share a hairline and the open one takes the raised ground. */
+.web-panel-toggles .web-panel-toggle {
+  border-radius: 0;
+  margin-left: -1px;
+}
+
+.web-panel-toggles .web-panel-toggle:first-of-type {
+  margin-left: 0;
+  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+}
+
+.web-panel-toggles .web-panel-toggle:last-of-type {
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 
 .web-panel-toggle {
   font: inherit;
   font-size: var(--text-sm);
   padding: var(--space-1) var(--space-3);
-  border: 1px solid currentColor;
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm, 4px);
   background: none;
-  color: inherit;
+  color: var(--text-muted);
   cursor: pointer;
-  opacity: 0.7;
+}
+
+.web-panel-toggle:hover {
+  color: var(--text);
 }
 
 .web-panel-toggle[aria-pressed="true"] {
-  opacity: 1;
-  font-weight: 600;
+  position: relative;
+  border-color: var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
 }
 
 .web-split-row {

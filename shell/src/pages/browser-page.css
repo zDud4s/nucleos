@@ -171,10 +171,14 @@
   outline-offset: 2px;
 }
 
+/* One line; the full sentence is the title. */
 .browser-agent-notice {
   margin: 0;
+  overflow: hidden;
   color: var(--text-faint);
   font-size: var(--text-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .browser-content {
