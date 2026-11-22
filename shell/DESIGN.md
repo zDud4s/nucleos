@@ -21,7 +21,7 @@ Dark is the base, light the override (`prefers-color-scheme`). Only colour and s
 | Ground | `--bg` #0a0c0f, `--surface` #0f1217 (cards), `--surface-raised` #161a21 (hover, active row), `--surface-sunken` #07090c (notch, wells), `--surface-rail` #0d0f13 (sidebar) |
 | Edges | `--border` #232933 (card), `--border-strong` #2a313d (hover, top edge of a stat), `--border-row` #1b2028 (rows inside a card), `--border-field` (form controls) |
 | Text | `--text`, `--text-muted`, `--text-faint` (all AA on every ground) |
-| Brand | `--accent` only for links, focus ring, the active-nav edge. Never a state |
+| Brand | `--accent` (cyan) is the theme's identity (owner, 2026-11-22). Allowed: links, the logo and wordmark, the current location (sidebar active row's icon, edge and quiet fill, plus the existing current-row exceptions), the contacts avatar. Never a status colour (ok, error, pending have their own tones) and never loose decoration (shadows, borders, headings). `reserved-cyan.test.ts` enforces it: a new use needs an entry there with a reason |
 | State | seven tones `--tone-{active,shadow,off,pending,paused,danger,info}-{fg,bg,border}` plus `awaiting` |
 | Type | display `--font-display` (titles, empty-state headings), body `--font-body`, figures `--font-mono`. Scale `--text-xs` 11 / `sm` 13 / `base` 15 / `md` 16 / `lg` 18 / `xl` 22 / `2xl` 28 / `3xl` 36px; weights 400/500/600/700 |
 | Spacing | 4px grid `--space-1..8`. B2 aliases: `--page-pad`, `--section-gap` (18px), `--card-pad` (18x20px) |
@@ -106,10 +106,10 @@ Use the tokens and `ui-` primitives; delete the screen's own card shadows, radii
 `src/app/Sidebar.tsx`, styled in the rail block of `src/b2.css`. Every route in `nav.ts` stays; the keyboard model (arrows, Home/End, Enter, Ctrl+P) and the a11y names are unchanged.
 
 - **Width and ground.** 248px open, `--nav-shut` (56px) collapsed, `--surface-rail`, a hairline on the page side. Collapse is by icons only; the slide and the axis arithmetic are the old ones.
-- **Brand row.** Static `LogoMark` (34px, a faint accent glow), the wordmark `NucleOS` in `--accent` (the one text spend of it) over the daemon's name in faint text, the collapse arrow at the end. Collapsed, the mark alone is the button that expands.
+- **Brand row.** Static `LogoMark` (34px, no glow), the wordmark `NucleOS` in `--accent` (the one text spend of it) over the daemon's name in faint text, the collapse arrow at the end. Collapsed, the mark alone is the button that expands.
 - **Project switcher.** A card under the brand: a 10px small-caps "Project" over the name, a dot for the mode (its word is the `title`), a chevron. The panel and Ctrl+P are unchanged. Not drawn when collapsed (Ctrl+P expands first).
 - **Groups.** Operate, Work, Pillars; label 11px uppercase, tracking .08em, faint. Groups sit `--space-3` apart.
 - **Rows.** 28px, 13px label, 17px lucide icon at stroke 1.7, 11px gap, 1px between rows. Hover `--surface-raised`. Active: `--surface-raised` ground, the icon and the 2px left edge in `--accent`, label at full ink.
 - **Counts.** A solid pill in the pending tone (`--tone-pending-fg`), mono 11px. A dot for an alert (System).
-- **Footer.** Pinned, never inside the scroller. System and Notifications are boxed 34px tiles (marks only, word in the name and title), then Decisions, then the kill switch.
+- **Footer.** Pinned, never inside the scroller. System, Notifications and Decisions are one row of three boxed 34px tiles (marks only, word in the name and title; Decisions carries a pending-tone count only when above zero), then the kill switch. Collapsed, the three stack as icons.
 - **Beside the notch.** The sidebar and the notch never touch: the notch lives in the 46px gutter at the right edge of the page area, the sidebar on the left.
