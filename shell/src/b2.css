@@ -190,8 +190,12 @@
 }
 
 .nav-switch-wordmark {
-  color: var(--accent);
+  color: var(--text);
   font-weight: var(--weight-bold);
+}
+
+.nav-switch-wordmark-os {
+  color: var(--accent);
 }
 
 .nav-switch-cbox {
