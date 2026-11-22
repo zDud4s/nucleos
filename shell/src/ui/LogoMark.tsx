@@ -327,7 +327,7 @@ export function LogoMark({ mode, size = 48, className, label }: LogoMarkProps) {
     const el = host.current;
     if (!el) return;
     el.innerHTML = html;
-    if (!animated || mode === "static" || typeof Element.prototype.animate !== "function") return;
+    if (!animated || typeof Element.prototype.animate !== "function") return;
     const { P0, fn } = SEQUENCES[mode];
     const c = new Ctx(el, prefix, P0);
     try {
