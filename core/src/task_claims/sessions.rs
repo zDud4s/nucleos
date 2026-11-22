@@ -1168,11 +1168,14 @@ mod tests {
         let pool = pool().await;
         let id = offerable_ticket(&pool, "s1").await;
         offers::route(&pool, id, t0()).await.unwrap();
-        store::claim_by_id(&pool, id, &holder("s2"), t0() + secs(1))
+        // A live offer binds, so another session can only take the ticket once the offer has expired.
+        let later = t0() + secs(crate::task_claims::store::assignment::OFFER_TTL_SECONDS + 1);
+        let outcome = store::claim_by_id(&pool, id, &holder("s2"), later)
             .await
             .unwrap();
+        assert!(matches!(outcome, ClaimOutcome::Won { .. }), "{outcome:?}");
 
-        let notices = take_notices(&pool, "s1", HolderKind::Session, "s1", t0() + secs(2))
+        let notices = take_notices(&pool, "s1", HolderKind::Session, "s1", later + secs(1))
             .await
             .unwrap();
         assert!(
