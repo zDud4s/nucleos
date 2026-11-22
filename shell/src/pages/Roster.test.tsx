@@ -277,7 +277,9 @@ describe("the roster", () => {
     await openRoster([fine("alpha"), fine("beta")]);
     await screen.findByRole("region", { name: "Quiet" });
 
-    expect(screen.getByText("2 projects")).toBeDefined();
+    // The sidebar's project switcher also counts projects; only the headline is the roster's own.
+    const headline = screen.getAllByText("2 projects").filter((el) => el.closest(".nav-switch-button") === null);
+    expect(headline).toHaveLength(1);
     expect(screen.queryByText(/to review/)).toBeNull();
   });
 
