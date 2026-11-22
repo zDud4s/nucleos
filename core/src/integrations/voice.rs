@@ -221,7 +221,11 @@ impl Default for VoiceRuntime {
             conversation_hotkey: String::new(),
             capture_hotkey: String::new(),
             speaker: None,
-            client: reqwest::Client::new(),
+            // Bounded, so a hung local model cannot hold a dictation for ever.
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(180))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 }
