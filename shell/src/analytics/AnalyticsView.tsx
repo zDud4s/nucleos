@@ -11,7 +11,7 @@ import {
   type QuotaHistory,
 } from "../data/analytics";
 import { clockText } from "../lib/when";
-import { ErrorNote, Segmented, Skeleton, StaleNote, StatCard } from "../ui";
+import { Button, Segmented, Skeleton, StateView, StaleNote, StatCard, Tip, useDelayedLoading } from "../ui";
 import { DetailPanel, MetricCard, QuotaSection, TopRunsSection, metrics, unreachable, type MetricKey } from "./sections";
 import { PipelineSection } from "./PipelineSection";
 import { DevtimeSection } from "./DevtimeSection";
@@ -91,17 +91,19 @@ export function AnalyticsView({ projectId, days: asked, onDaysChange, section: a
               if (option !== days) choose(option);
             }}
           />
-          <p className="an-head-note">
-            {data === undefined
-              ? "days in UTC"
-              : `${data.window.from} to ${data.window.to}, days in UTC · read at ${clockText(report.dataUpdatedAt)}`}
-          </p>
-          {data === undefined || data.counted.modes === "all" ? (
-            <details className="an-about">
-              <summary className="an-about-toggle">About these numbers</summary>
-              <p className="an-about-text">{COVERAGE}</p>
-            </details>
-          ) : null}
+          <div className="an-head-note-line">
+            <p
+              className="an-head-note"
+              title={
+                data === undefined
+                  ? "Days in UTC"
+                  : `Days in UTC · read at ${clockText(report.dataUpdatedAt)}`
+              }
+            >
+              {data === undefined ? "UTC" : `${data.window.from} to ${data.window.to}`}
+            </p>
+            {data === undefined || data.counted.modes === "all" ? <Tip tip={COVERAGE} name="About these numbers" /> : null}
+          </div>
         </div>
       </div>
       {section === "summary" ? (
@@ -158,12 +160,27 @@ interface ReadoutProps {
 /** Absent, refused, stale and read are four different answers (§9.7), and never render as one. */
 function Readout({ data, failed, missing, updatedAt, global, quota, quotaFailed, quotaUpdatedAt, open, onOpen, onRetry, onRetryQuota }: ReadoutProps) {
   const panelId = `an-detail-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const showSkeleton = useDelayedLoading(data === undefined && !failed && !missing);
   if (data === undefined) {
     // A 404 only means "no such project" when a project was asked for; the global page has none to miss.
     if (missing && !global) return <Absent label="Analytics" why="No project by that name." />;
-    if (failed || missing) return <ErrorNote onRetry={onRetry}>{unreachable("analytics")}</ErrorNote>;
+    if (failed || missing) {
+      return (
+        <StateView
+          kind="error"
+          title={unreachable("analytics")}
+          action={
+            <Button variant="ghost" onClick={onRetry}>
+              Retry
+            </Button>
+          }
+        />
+      );
+    }
     // Height reserved for the cards and the panel, so the page does not jump when they land.
     // Mirrors the loaded page: four KPI cards, the full-width chart panel, then the lower row.
+    // Drawn only once the read has taken a moment, so a fast one never flashes grey.
+    if (!showSkeleton) return null;
     return (
       <>
         <Skeleton label="Loading analytics" variant="cards" count={4} gridClassName="an-metrics" height="11.125rem" />

@@ -1143,6 +1143,7 @@ export function Files() {
             {searching ? (
               <SearchResults
                 result={search}
+                onClear={() => setQInput("")}
                 onOpenFolder={setPath}
                 onOpenFile={handleOpen}
                 onReveal={reveal}

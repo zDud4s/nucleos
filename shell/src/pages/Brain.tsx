@@ -29,7 +29,7 @@ import { useKnowledge, type Known } from "../data/knowledge";
 import { useLoadoutTools } from "../data/loadout-tools";
 import { useNotesGraph, useCreateNote, useOwnerNotes } from "../data/owner-notes";
 import { useProjects } from "../data/system";
-import { Button, ErrorNote, PageHeader, Quiet, Skeleton } from "../ui";
+import { Button, ErrorNote, PageHeader, Quiet, Skeleton, StateView, useDelayedLoading } from "../ui";
 import { DAEMON_NAME } from "../copy";
 import "./brain.css";
 
@@ -325,6 +325,7 @@ export function BrainGraphView({
   const openCapture = useCallback(() => setTool("capture"), []);
   const [stage, setStage] = useState<HTMLDivElement | null>(null);
   const graph = useNotesGraph(filters.showArchived);
+  const showSkeleton = useDelayedLoading(graph.data === undefined && !graph.isError);
   const knowledge = useKnowledge();
   const projects = useProjects();
   const themes = useGraphThemes();
@@ -352,11 +353,22 @@ export function BrainGraphView({
   };
 
   if (graph.isError)
-    return <ErrorNote onRetry={() => void graph.refetch()}>the {DAEMON_NAME} is not responding: the graph is not known</ErrorNote>;
+    return (
+      <StateView
+        kind="error"
+        title="The graph could not be read"
+        detail={`The ${DAEMON_NAME} is not responding`}
+        action={
+          <Button variant="ghost" onClick={() => void graph.refetch()}>
+            Retry
+          </Button>
+        }
+      />
+    );
   if (graph.data === undefined || model === null)
     return (
       <div className="brain-stage brain-stage-loading">
-        <Skeleton label="Loading the graph" variant="block" height="100%" />
+        {showSkeleton && <Skeleton label="Loading the graph" variant="block" height="100%" />}
       </div>
     );
   const missing = missingSentence(knowledge, projects);
@@ -512,7 +524,7 @@ export function BrainListView({
         ) : (
           <>
             <span title="Pick a row to read it whole, see what it links to, or teach it to the agent.">
-              <Quiet compact says="Nothing open." />
+              <StateView kind="empty" size="inline" title="Nothing open" />
             </span>
             <AboutYou />
           </>

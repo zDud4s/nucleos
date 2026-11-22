@@ -3,10 +3,9 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  padding: var(--space-3) var(--space-4);
-  border: var(--hairline) solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--surface-raised);
+  /* B2: a ruled band, not a card; the page's one capture box is the only raised thing above the list. */
+  padding: var(--space-3) 0;
+  border-block: var(--hairline) solid var(--border);
 }
 
 .brain-week-head {

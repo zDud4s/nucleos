@@ -390,12 +390,6 @@
 
 /* ================================================================ trash == */
 
-.fi-trash-note {
-  margin: 0 0 var(--space-2);
-  font-size: var(--text-xs);
-  color: var(--text-faint);
-}
-
 /* A trashed entry is still a name off the disk: mono, wrapping, never
    truncated — two items can differ only in their last folder. */
 /* Its own line, the term and Restore under it: beside them in a 14rem column
@@ -409,12 +403,8 @@
   overflow-wrap: anywhere;
 }
 
-.fi-trash-when,
-.fi-upload-limit {
-  font-variant-numeric: tabular-nums;
-}
-
 .fi-trash-when {
+  font-variant-numeric: tabular-nums;
   font-size: var(--text-xs);
   color: var(--text-muted);
   white-space: nowrap;
@@ -529,22 +519,6 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-}
-
-.fi-upload-limit {
-  font-size: var(--text-xs);
-  color: var(--text-faint);
-  white-space: nowrap;
-}
-
-/* When the header is too narrow for it beside the title, the ceiling moves
-   into the button's tooltip. The refusal after a too-large file still names
-   it. Measured on the header, not the window: the app's rail takes its share
-   first. */
-@container fi-head (max-width: 36rem) {
-  .fi-upload-limit {
-    display: none;
-  }
 }
 
 /* Drawn to `.ui-button`'s measure — its padding, radius, border and line

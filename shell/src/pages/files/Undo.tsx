@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef } from "react";
 import { TRASH_RETENTION_DAYS, fileName, parentPath, trashDaysLeft, useTrash, type Trashed } from "../../data/files";
-import { Button, Count, Quiet, RelativeTime, Row, Rows, Skeleton, StaleNote } from "../../ui";
+import { Button, Count, RelativeTime, Row, Rows, Skeleton, StateView, StaleNote } from "../../ui";
 import { RefusalOrError, TRASH_SENTENCES, onEscape, type Undo } from "./shared";
 
 /*
@@ -194,16 +194,18 @@ export function RecentlyDeleted({
   const items = trash.data;
   return (
     <details className="fi-fold">
-      <summary className="fi-fold-summary">
+      <summary
+        className="fi-fold-summary"
+        title={`Kept ${String(TRASH_RETENTION_DAYS)} days, then removed for good`}
+      >
         Recently deleted <Count n={items?.length} />
       </summary>
-      <p className="fi-trash-note">kept {TRASH_RETENTION_DAYS} days, then removed for good.</p>
       {trash.isError && items !== undefined && <StaleNote dataUpdatedAt={trash.dataUpdatedAt} />}
       {trash.isError && items === undefined && (
         <RefusalOrError error={trash.error} sentences={TRASH_SENTENCES} what="nothing is known about the trash" />
       )}
       {!trash.isError && items === undefined && <Skeleton label="Reading the trash…" variant="row" count={2} />}
-      {items !== undefined && items.length === 0 && <Quiet says="nothing deleted recently." />}
+      {items !== undefined && items.length === 0 && <StateView kind="empty" size="inline" title="Nothing deleted recently" />}
       {items !== undefined && items.length > 0 && (
         <Rows label="Recently deleted">
           {items.map((item) => (
