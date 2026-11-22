@@ -310,7 +310,7 @@ function FactsPanel({ run }: { run: Run }) {
         <Fact label="Project">{run.project_id ?? "no project"}</Fact>
         <Fact label="Session">{run.session_id ?? "none recorded"}</Fact>
         <Fact label="Turns">{run.num_turns === null ? "none recorded" : String(run.num_turns)}</Fact>
-        <Fact label="Steerable">{run.steerable ? "yes: it accepts more turns" : "no"}</Fact>
+        <Fact label="Steerable">{run.steerable ? "yes" : "no"}</Fact>
       </dl>
 
       <RouteBlock run={run} />
@@ -373,12 +373,23 @@ function RouteBlock({ run }: { run: Run }) {
           <span className="runs-route-label">Router advised</span> {advised}{" "}
           <Badge tone={mode === "apply" ? "active" : "shadow"}>{mode}</Badge>
           {mode === "shadow" && (
-            <span className="runs-route-match">{matched ? "matched what ran" : "differs from what ran"}</span>
+            <span
+              className="runs-route-match"
+              title={matched ? "Matches what ran" : "Differs from what ran"}
+            >
+              {matched ? "matches" : "differs"}
+            </span>
           )}
         </p>
       )}
-      {unadvised && <p className="runs-successor">No usable advice; ran as configured.</p>}
-      {failed !== null && <p className="runs-successor">{`Already failed on this item: ${failed}`}</p>}
+      {unadvised && (
+        <p className="runs-successor" title="No usable advice; ran as configured">
+          No advice
+        </p>
+      )}
+      {failed !== null && (
+        <p className="runs-successor" title="Already failed on this item">{`Failed before: ${failed}`}</p>
+      )}
     </div>
   );
 }
@@ -414,7 +425,11 @@ function PromptBudget({ authored, cliOwn }: { authored: number | null; cliOwn: n
   // separator is a fact about this page and not about the machine showing it.
   const grouped = (value: number) => value.toLocaleString("en-US");
   if (authored === null) {
-    return <p className="runs-successor">This run did not record what went into its prompt.</p>;
+    return (
+      <p className="runs-successor" title="This run did not record what went into its prompt">
+        Prompt not recorded
+      </p>
+    );
   }
   return (
     <>
@@ -499,8 +514,8 @@ function GateSection({ run }: { run: Run }) {
         </p>
       )}
       {!measured && (
-        <p className="runs-gate-note">
-          Nothing measured: no gate configured.
+        <p className="runs-gate-note" title="Nothing measured: no gate configured">
+          No gate
         </p>
       )}
       {run.gate_output !== null && run.gate_output !== "" && (
@@ -544,19 +559,21 @@ function StopSection({ id, alive }: { id: number; alive: boolean }) {
           or the run simply asked for nothing, and only one of those is worth a
           person's time. */}
       {!data.decisions_recorded && (
-        <p className="runs-gate-note">
-          Watched by its starter: no tool gate decisions recorded.
+        <p className="runs-gate-note" title="Watched by its starter: no tool gate decisions recorded">
+          No gate decisions
         </p>
       )}
 
       {data.timeout !== null && (
         <p className="runs-gate-note">
-          {`Ran ${minutes(data.timeout.elapsed_seconds)} against a ${minutes(
+          {`Ran ${minutes(data.timeout.elapsed_seconds)}, silence ceiling ${minutes(
             data.timeout.silence_ceiling_seconds,
-          )} silence ceiling and a ${minutes(data.timeout.wall_ceiling_seconds)} wall clock. `}
-          {data.timeout.verdict === "silence"
-            ? "It went quiet."
-            : "Which limit fired is unknown."}
+          )}, wall clock ${minutes(data.timeout.wall_ceiling_seconds)}`}
+          {data.timeout.verdict === "silence" ? (
+            <span> · went quiet</span>
+          ) : (
+            <span title="Which limit fired is unknown"> · limit unknown</span>
+          )}
         </p>
       )}
 
@@ -568,7 +585,7 @@ function StopSection({ id, alive }: { id: number; alive: boolean }) {
 
       {data.leading_up !== null && data.leading_up.length > 0 && (
         <>
-          <p className="runs-gate-note">What it did just before, most recent first:</p>
+          <p className="runs-gate-note" title="Most recent first">Just before</p>
           {data.leading_up.map((decision, index) => (
             <StopDecisionLine key={`${decision.created_at}-${index}`} decision={decision} />
           ))}
@@ -585,22 +602,22 @@ function BriefingBlock({ id }: { id: number }) {
   // explains a run that is already visible and must not become a second error.
   if (isError || !data || typeof data.traced !== "boolean") return null;
 
-  let explanation: string | null = null;
+  let explanation: { label: string; why: string } | null = null;
   if (data.reason === "no_trace_context") {
-    explanation =
-      "This kind of run is briefed without a trace.";
+    explanation = { label: "No trace", why: "This kind of run is briefed without a trace." };
   } else if (data.reason === "past_retention") {
-    explanation =
-      "The briefing trace is past its retention window and was deleted.";
+    explanation = {
+      label: "Trace expired",
+      why: "The briefing trace is past its retention window and was deleted.",
+    };
   } else if (data.reason === "nothing_offered") {
-    explanation =
-      "Nothing was on offer: no approved knowledge in scope.";
+    explanation = { label: "Nothing offered", why: "Nothing was on offer: no approved knowledge in scope." };
   }
 
   return (
     <Panel title="What it was told">
       {explanation !== null ? (
-        <p className="runs-briefing-meta">{explanation}</p>
+        <p className="runs-briefing-meta" title={explanation.why}>{explanation.label}</p>
       ) : data.traced ? (
         <>
           <BriefingList title="Shown to the run" items={data.items.filter((item) => item.shown)} />
@@ -780,9 +797,8 @@ function RunTail({ id, alive, recorded }: { id: number; alive: boolean; recorded
         </ErrorNote>
       )}
       {chunk === RECORDED && (
-        <p className="runs-tail-note">
-          recorded: no live tail; see the stored output below
-          {recorded === null ? " (none kept)" : ""}.
+        <p className="runs-tail-note" title="No live tail: see the stored output below">
+          {recorded === null ? "Recorded, none kept" : "Recorded"}
         </p>
       )}
       {text !== "" &&
@@ -920,8 +936,8 @@ const RunEventRow = memo(function RunEventRow({ event }: { event: RunEvent }) {
           <p className="runs-event-text">{event.text}</p>
         )}
         {event.kind === "result" && event.more > 0 && (
-          <span className="runs-event-more">
-            … {event.more} more {pluralWord(event.more, "line")}. Raw shows them
+          <span className="runs-event-more" title="Raw output shows them">
+            … {event.more} more {pluralWord(event.more, "line")}
           </span>
         )}
       </div>
@@ -976,10 +992,11 @@ function StdStreams({ run }: { run: Run }) {
           <pre className="runs-pre">{run.stderr ?? "nothing recorded"}</pre>
         </>
       ) : (
-        <p className="runs-tail-note">
-          {run.stdout === null && run.stderr === null
-            ? "nothing was recorded for this run"
-            : "hidden: usually long"}
+        <p
+          className="runs-tail-note"
+          title={run.stdout === null && run.stderr === null ? undefined : "Usually long"}
+        >
+          {run.stdout === null && run.stderr === null ? "Nothing recorded" : "Hidden"}
         </p>
       )}
     </Panel>
@@ -1008,8 +1025,8 @@ function SteeringBox({ id, running }: { id: number; running: boolean }) {
     return (
       <Panel title="Speak to this run">
         <div className="runs-steer">
-          <p className="runs-tail-note">
-            No longer running: it cannot take another turn.
+          <p className="runs-tail-note" title="It cannot take another turn">
+            Not running
           </p>
           <div className="runs-steer-actions">
             <ConfirmButton

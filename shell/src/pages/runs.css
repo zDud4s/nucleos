@@ -1178,8 +1178,20 @@
   transition: background var(--t3-fast) var(--t3-ease-out);
 }
 
+/* Attention rows: one-line title, id beneath, facts on the right; about 60px. */
 .runs-row-attn {
-  padding-block: var(--space-5);
+  align-items: center;
+  padding-block: var(--space-3);
+}
+
+.runs-row-attn .runs-row-main {
+  gap: 2px;
+  padding-block: 0;
+}
+
+.runs-row-attn .runs-row-name {
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
 }
 
 .runs-row-name {
@@ -1187,7 +1199,8 @@
 }
 
 .runs-row-attn .runs-row-name {
-  font-size: var(--text-lg);
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
 }
 
 /* The day: a small-caps label with the date and the count receding beside it. */
@@ -1255,4 +1268,16 @@
 
 .runs-instruments {
   margin-bottom: var(--section-gap);
+}
+
+/* Attention rows keep the id and the router's advice on one line under the title. */
+.runs-row-attn .runs-row-main {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: var(--space-3);
+  align-items: baseline;
+}
+
+.runs-row-attn .runs-row-main > .runs-row-name {
+  grid-column: 1 / -1;
 }

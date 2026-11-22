@@ -234,11 +234,7 @@ describe("RunDetail — what it was told", () => {
 
     await renderApp({ initialPath: "/runs/5" });
 
-    expect(
-      await screen.findByText(
-        "This kind of run is briefed without a trace.",
-      ),
-    ).toBeDefined();
+    expect(await screen.findByTitle("This kind of run is briefed without a trace.")).toBeDefined();
     expect(screen.queryByRole("heading", { name: "Shown to the run" })).toBeNull();
   });
 
@@ -256,9 +252,7 @@ describe("RunDetail — what it was told", () => {
     await renderApp({ initialPath: "/runs/5" });
 
     expect(
-      await screen.findByText(
-        "The briefing trace is past its retention window and was deleted.",
-      ),
+      await screen.findByTitle("The briefing trace is past its retention window and was deleted."),
     ).toBeDefined();
   });
 
@@ -276,9 +270,7 @@ describe("RunDetail — what it was told", () => {
     await renderApp({ initialPath: "/runs/5" });
 
     expect(
-      await screen.findByText(
-        "Nothing was on offer: no approved knowledge in scope.",
-      ),
+      await screen.findByTitle("Nothing was on offer: no approved knowledge in scope."),
     ).toBeDefined();
   });
 
@@ -333,7 +325,7 @@ describe("RunDetail — the gate", () => {
     expect(await screen.findByText("claude · sonnet · high")).toBeDefined();
     expect(screen.getByText("claude · haiku · low", { exact: false })).toBeDefined();
     expect(screen.getByText("shadow")).toBeDefined();
-    expect(screen.getByText("differs from what ran")).toBeDefined();
+    expect(screen.getByTitle("Differs from what ran")).toBeDefined();
   });
 
   it("says a shadow advice matched when it did", async () => {
@@ -348,7 +340,7 @@ describe("RunDetail — the gate", () => {
       ),
     );
     await renderApp({ initialPath: "/runs/5" });
-    expect(await screen.findByText("matched what ran")).toBeDefined();
+    expect(await screen.findByTitle("Matches what ran")).toBeDefined();
   });
 
   it("says when the router gave no usable advice, and lists what had already failed", async () => {
@@ -360,8 +352,8 @@ describe("RunDetail — the gate", () => {
       ),
     );
     const first = await renderApp({ initialPath: "/runs/5" });
-    expect(await screen.findByText("No usable advice; ran as configured.")).toBeDefined();
-    expect(screen.getByText("Already failed on this item: sonnet@low, opus")).toBeDefined();
+    expect(await screen.findByTitle("No usable advice; ran as configured")).toBeDefined();
+    expect(screen.getByText("Failed before: sonnet@low, opus")).toBeDefined();
     expect(screen.queryByText("Router advised")).toBeNull();
     first.unmount?.();
   });
@@ -397,7 +389,7 @@ describe("RunDetail — the gate", () => {
     expect(screen.queryByText(/gate failed/i)).toBeNull();
     // And it does not borrow the passing tone either: nothing measured this.
     expect(screen.queryByText(/gate passed/i)).toBeNull();
-    expect(screen.getByText(/Nothing measured: no gate configured/)).toBeDefined();
+    expect(screen.getByTitle("Nothing measured: no gate configured")).toBeDefined();
   });
 
   it("draws the chain of a run that was continued and opens a leg on click", async () => {
@@ -583,7 +575,7 @@ describe("RunDetail — why it stopped", () => {
 
     await renderApp({ initialPath: "/runs/5" });
 
-    expect(await screen.findByText(/no tool gate decisions recorded/)).toBeDefined();
+    expect(await screen.findByTitle(/no tool gate decisions recorded/)).toBeDefined();
   });
 
   /**
@@ -616,9 +608,9 @@ describe("RunDetail — why it stopped", () => {
 
     await renderApp({ initialPath: "/runs/5" });
 
-    expect(await screen.findByText(/32 minutes against a 30 minutes silence ceiling/)).toBeDefined();
-    expect(screen.getByText(/120 minutes wall clock/)).toBeDefined();
-    expect(screen.getByText(/It went quiet/)).toBeDefined();
+    expect(await screen.findByText(/32 minutes, silence ceiling 30 minutes/)).toBeDefined();
+    expect(screen.getByText(/wall clock 120 minutes/)).toBeDefined();
+    expect(screen.getByText(/went quiet/)).toBeDefined();
   });
 
   /**
@@ -696,7 +688,7 @@ describe("RunDetail — the live tail", () => {
 
     await renderApp({ initialPath: "/runs/5" });
 
-    expect(await screen.findByText(/recorded/)).toBeDefined();
+    expect(await screen.findByText(/Recorded/)).toBeDefined();
     // The output is not missing — it is in `runs.stdout`. A retry would achieve
     // nothing, so nothing on screen offers one.
     expect(screen.queryByText(/unreachable/)).toBeNull();
@@ -889,7 +881,7 @@ describe("RunDetail — the prompt budget", () => {
 
     await renderApp({ initialPath: "/runs/5" });
 
-    expect(await screen.findByText("This run did not record what went into its prompt.")).toBeDefined();
+    expect(await screen.findByTitle("This run did not record what went into its prompt")).toBeDefined();
     expect(screen.queryByText(/estimate: what we wrote/)).toBeNull();
   });
 });
