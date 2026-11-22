@@ -249,7 +249,17 @@ async fn ensure_with(
     let mut imported = ImportReport::default();
     let mut written: Vec<String> = Vec::new();
     for attempt in 0..MAX_ATTEMPTS {
-        let (more, mut snapshot) = drift::import(pool, project_id, state_dir).await?;
+        // Asked on every attempt: a take that lands between two attempts changes the answer.
+        let policy = if crate::central::readonly::refusal(pool, project_id)
+            .await?
+            .is_some()
+        {
+            drift::HandEdits::ReadOnly
+        } else {
+            drift::HandEdits::Accept
+        };
+        let (more, mut snapshot) =
+            drift::import_with(pool, project_id, state_dir, policy).await?;
         imported.imported += more.imported;
         imported.skipped += more.skipped;
         imported.quarantined += more.quarantined;

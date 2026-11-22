@@ -178,6 +178,12 @@ pub async fn apply(
             supersedes.clone(),
         ),
     };
+    if let Some(reason) = crate::central::readonly::refusal(pool, project_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        return Err((StatusCode::CONFLICT, reason));
+    }
     let supersedes = supersedes.unwrap_or_default();
     let entry = entries::append(pool, project_id, kind, &topic, &body, &supersedes)
         .await

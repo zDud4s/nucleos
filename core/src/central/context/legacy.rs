@@ -261,3 +261,43 @@ pub async fn import_text(
     }
     Ok(report)
 }
+
+/// The drift import of a read-only machine: every parsed line that is not already a live entry is
+/// recorded in `context_quarantine` as `read_only` (id and kind, never the text) and nothing is
+/// appended. Counts as quarantined.
+pub async fn quarantine_text(
+    pool: &SqlitePool,
+    project_id: &str,
+    kind: EntryKind,
+    text: &str,
+    machine_id: &str,
+) -> sqlx::Result<ImportReport> {
+    let known: HashSet<FactKey> = entries::live(pool, project_id, kind)
+        .await?
+        .iter()
+        .map(|e| fact_key(kind, &entry_date(e), &e.topic, &e.body))
+        .collect();
+    let mut report = ImportReport::default();
+    for p in parse_lines(kind, text) {
+        if known.contains(&p.key()) {
+            report.skipped += 1;
+            continue;
+        }
+        sqlx::query(
+            "INSERT OR IGNORE INTO context_quarantine              (item_id, project_id, kind, source, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(p.entry_id(project_id))
+        .bind(project_id)
+        .bind(kind.as_str())
+        .bind(machine_id)
+        .bind(READ_ONLY_REASON)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(pool)
+        .await?;
+        report.quarantined += 1;
+    }
+    Ok(report)
+}
+
+/// The `context_quarantine.reason` of a hand edit refused on a read-only machine.
+pub const READ_ONLY_REASON: &str = "read_only";

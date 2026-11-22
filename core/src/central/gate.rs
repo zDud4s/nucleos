@@ -57,7 +57,27 @@ pub fn gated(method: &Method, path: &str) -> bool {
     )
 }
 
+/// The project a gated route names in its path (`POST /projects/{p}/commands/{c}/run`). The other
+/// gated routes carry it in the body, which the middleware does not parse: `POST /runs` checks
+/// `readonly::refusal` in its handler and the rest reach `concurrency::room_for_on`.
+fn project_in_path(path: &str) -> Option<&str> {
+    match path.trim_matches('/').split('/').collect::<Vec<_>>().as_slice() {
+        ["projects", project, "commands", _, "run"] => Some(project),
+        _ => None,
+    }
+}
+
 async fn refuse_on(pool: &SqlitePool, request: Request, next: Next) -> Response {
+    if gated(request.method(), request.uri().path())
+        && let Some(project) = project_in_path(request.uri().path())
+        && let Ok(Some(reason)) = super::readonly::refusal(pool, project).await
+    {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({"error": "read_only_node", "reason": reason})),
+        )
+            .into_response();
+    }
     if gated(request.method(), request.uri().path())
         // A database that cannot answer must not stop local work on a guess.
         && let Ok(Some(reason)) = refusal(pool).await

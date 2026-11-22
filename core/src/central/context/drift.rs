@@ -20,11 +20,13 @@ use super::view::{self, ViewError};
 /// `ensure` can tell a hand edit that landed after the read.
 pub type Snapshot = Vec<(&'static str, Option<Vec<u8>>)>;
 
-/// Whether hand edits become entries. Only `Accept` exists; the read-only guard adds its own case
-/// here when a node refuses edits.
+/// Whether hand edits become entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandEdits {
     Accept,
+    /// A machine that does not hold the project: the edited lines are quarantined as `read_only`
+    /// (without their text) and never appended; the render then restores the file.
+    ReadOnly,
 }
 
 /// Imports the drift of `memory.md` and `decisions.md` under `state_dir`, accepting hand edits.
@@ -43,7 +45,6 @@ pub async fn import_with(
     state_dir: &Path,
     policy: HandEdits,
 ) -> Result<(ImportReport, Snapshot), ViewError> {
-    let HandEdits::Accept = policy;
     let mut total = ImportReport::default();
     let mut snapshot: Snapshot = Vec::new();
     for (kind, file) in [
@@ -70,7 +71,14 @@ pub async fn import_with(
             continue;
         }
         let machine = crate::machine_id::get_or_create(pool).await?;
-        let r = legacy::import_text(pool, project_id, kind, &text, &machine).await?;
+        let r = match policy {
+            HandEdits::Accept => {
+                legacy::import_text(pool, project_id, kind, &text, &machine).await?
+            }
+            HandEdits::ReadOnly => {
+                legacy::quarantine_text(pool, project_id, kind, &text, &machine).await?
+            }
+        };
         total.imported += r.imported;
         total.skipped += r.skipped;
         total.quarantined += r.quarantined;
