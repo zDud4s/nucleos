@@ -32,6 +32,7 @@ pub use nucleos_base::browser_client;
 pub use nucleos_base::browser_policy;
 pub mod capabilities;
 pub mod capture;
+pub mod central;
 pub mod channels;
 pub mod chats;
 pub use nucleos_base::command_reader;

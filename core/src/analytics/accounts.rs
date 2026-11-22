@@ -34,11 +34,14 @@ pub struct AccountsBlock {
 }
 
 /// `GROUP BY account_id` totals of finished runs completed in `window`, imported rows excluded
-/// (as `sessions::finished_runs`). Measured cost only: no time estimate is added here.
+/// (as `sessions::finished_runs`), over every machine's runs or the one `machine` names. An account
+/// id is only a label, so one account used on two machines is one group. Measured cost only: no
+/// time estimate is added here.
 pub async fn run_totals(
     pool: &SqlitePool,
     scope: Scope<'_>,
     window: Window,
+    machine: Option<&str>,
 ) -> sqlx::Result<Vec<AccountTotal>> {
     let rows = sqlx::query(
         "SELECT account_id,
@@ -48,16 +51,19 @@ pub async fn run_totals(
                 COALESCE(SUM(output_tokens), 0) AS output,
                 COUNT(*) AS items,
                 COALESCE(SUM(cost_usd), 0.0) AS cost
-           FROM runs
+           FROM unified_runs
           WHERE completed_at IS NOT NULL AND completed_at >= ?1 AND completed_at < ?2
             AND (?3 IS NULL OR project_id = ?3)
             AND imported_at IS NULL
+            AND (?4 IS NULL OR COALESCE(machine_id,
+                    (SELECT value FROM schema_meta WHERE key = 'machine.id'), '') = ?4)
           GROUP BY account_id
           ORDER BY account_id IS NULL, account_id",
     )
     .bind(window.from_bound())
     .bind(window.to_bound())
     .bind(scope.project())
+    .bind(machine)
     .fetch_all(pool)
     .await?;
     rows.iter()
@@ -121,15 +127,26 @@ pub async fn devtime_totals(
         .collect()
 }
 
-/// Both groupings for one scope and window.
+/// Both groupings for one scope and window. The devtime messages are not replicated per account
+/// (the accounts block of a node's sessions stays that node's own), so they are this machine's
+/// own and are left out when `machine` names another one.
 pub async fn accounts_block(
     pool: &SqlitePool,
     scope: Scope<'_>,
     window: Window,
+    machine: Option<&str>,
 ) -> sqlx::Result<AccountsBlock> {
+    let native = match machine {
+        None => true,
+        Some(machine) => machine == crate::machine_id::get_or_create(pool).await?,
+    };
     Ok(AccountsBlock {
-        runs: run_totals(pool, scope, window).await?,
-        devtime: devtime_totals(pool, scope, window).await?,
+        runs: run_totals(pool, scope, window, machine).await?,
+        devtime: if native {
+            devtime_totals(pool, scope, window).await?
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -186,7 +203,7 @@ mod tests {
     #[tokio::test]
     async fn empty_history_gives_empty_groups() {
         let pool = crate::testdb::fresh_pool().await;
-        let block = accounts_block(&pool, Scope::Global, window())
+        let block = accounts_block(&pool, Scope::Global, window(), None)
             .await
             .unwrap();
         assert_eq!(block, AccountsBlock::default());
@@ -201,7 +218,9 @@ mod tests {
         run_on(&pool, "p", Some("a"), 0.5).await;
         run_on(&pool, "q", Some("a"), 8.0).await;
 
-        let totals = run_totals(&pool, Scope::Global, window()).await.unwrap();
+        let totals = run_totals(&pool, Scope::Global, window(), None)
+            .await
+            .unwrap();
         let keys: Vec<_> = totals.iter().map(|t| t.account_id.as_deref()).collect();
         assert_eq!(keys, [Some("a"), Some("b"), None]);
         assert_eq!(totals[0].items, 3);
@@ -209,7 +228,7 @@ mod tests {
         assert_eq!((totals[0].input, totals[0].output), (300, 30));
         assert_eq!(totals[2].cost_usd, Some(4.0));
 
-        let scoped = run_totals(&pool, Scope::Project("p"), window())
+        let scoped = run_totals(&pool, Scope::Project("p"), window(), None)
             .await
             .unwrap();
         assert_eq!(scoped[0].items, 2);
@@ -221,7 +240,7 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         insert(&pool, done("p", "2026-09-01T10:00:00Z")).await;
         assert!(
-            run_totals(&pool, Scope::Global, window())
+            run_totals(&pool, Scope::Global, window(), None)
                 .await
                 .unwrap()
                 .is_empty()
@@ -257,5 +276,57 @@ mod tests {
         assert_eq!(totals[1].output, 7);
         assert_eq!((totals[2].items, totals[2].output), (2, 4));
         assert!(totals.iter().all(|t| t.cost_usd.is_none()));
+    }
+
+    #[tokio::test]
+    async fn accounts_sum_across_machines_and_filter_by_machine() {
+        use crate::analytics::tests::{NATIVE, NODE, name_this_machine, replica_run};
+        let pool = crate::testdb::fresh_pool().await;
+        name_this_machine(&pool).await;
+        run_on(&pool, "p", Some("a"), 1.0).await;
+        replica_run(
+            &pool,
+            NODE,
+            "5",
+            2.5,
+            serde_json::json!({ "account_id": "a" }),
+        )
+        .await;
+        replica_run(
+            &pool,
+            NODE,
+            "6",
+            4.0,
+            serde_json::json!({ "account_id": "b" }),
+        )
+        .await;
+
+        let all = run_totals(&pool, Scope::Global, window(), None)
+            .await
+            .unwrap();
+        let shape: Vec<_> = all
+            .iter()
+            .map(|t| (t.account_id.as_deref(), t.items, t.cost_usd))
+            .collect();
+        assert_eq!(
+            shape,
+            [(Some("a"), 2, Some(3.5)), (Some("b"), 1, Some(4.0))]
+        );
+
+        let node = run_totals(&pool, Scope::Global, window(), Some(NODE))
+            .await
+            .unwrap();
+        assert_eq!(node.iter().map(|t| t.items).sum::<i64>(), 2);
+        let own = run_totals(&pool, Scope::Global, window(), Some(NATIVE))
+            .await
+            .unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].cost_usd, Some(1.0));
+        assert!(
+            run_totals(&pool, Scope::Global, window(), Some("nobody"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

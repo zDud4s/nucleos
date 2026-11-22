@@ -2,8 +2,9 @@ import { useId, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { TriangleAlert } from "lucide-react";
 import type { AnalyticsReport, QuotaHistory } from "../data/analytics";
+import { useCentralMachines } from "../data/central";
 import { compactTokens, humanMinutes } from "../data/project-readings";
-import { DAEMON_NAME } from "../copy";
+import { DAEMON_NAME, THIS_MACHINE_ONLY } from "../copy";
 import { percentText } from "../lib/format";
 import { plural } from "../lib/plural";
 import { AreaChart, ErrorNote, ShareBar, Skeleton, StaleNote, StepLine, usd, type ChartDatum, type ChartKey } from "../ui";
@@ -177,7 +178,9 @@ export function MetricCard({ metric, open, controls, onOpen }: MetricCardProps) 
     <div className={classes.filter((name) => name !== "").join(" ")}>
       <button type="button" className="an-metric-button" aria-pressed={open} aria-controls={controls} onClick={onOpen}>
         <span className="an-metric-top">
-          <span className="an-metric-label">{metric.label}</span>
+          <span className="an-metric-label" title={metric.key === "delivered" ? THIS_MACHINE_ONLY : undefined}>
+            {metric.label}
+          </span>
           <span className="an-metric-hint" aria-hidden="true">
             {open ? "showing" : "show chart"}
           </span>
@@ -425,10 +428,8 @@ export function TopRunsSection({ report }: SectionProps) {
               const day = run.completed_at.slice(0, 10);
               // A share of the costliest, as an svg attribute: a bar width in CSS would be inline style.
               const share = top > 0 ? Math.round((run.cost_usd / top) * 1000) / 10 : 0;
-              return (
-                <li key={run.run_id}>
-                  {/* `run_id` is the session's last run, an integer: `/runs/$runId` as the rest of the shell links it. */}
-                  <Link to={`/runs/${run.run_id}`} className="an-top-link">
+              const inner = (
+                <>
                     <span className="an-top-name">{global ? (run.project_id ?? "No project") : run.mode}</span>
                     <span className="an-top-meta">{global ? `${run.mode} · ${day}` : day}</span>
                     <svg
@@ -447,8 +448,20 @@ export function TopRunsSection({ report }: SectionProps) {
                         <span aria-hidden="true">est.</span>
                         <span className="sr-only"> (estimated)</span>
                       </span>
-                    ) : null}
-                  </Link>
+    ) : null}
+                </>
+              );
+              return (
+                <li key={`${run.machine_id}:${run.run_id}`}>
+                  {/* `run_id` is the session's last run, an integer: `/runs/$runId` as the rest of the shell links it. */}
+                  {/* A run of another machine has no page here: the row is plain. */}
+                  {run.local ? (
+                    <Link to={`/runs/${run.run_id}`} className="an-top-link">
+                      {inner}
+                    </Link>
+                  ) : (
+                    <div className="an-top-link">{inner}</div>
+                  )}
                 </li>
               );
             })}
@@ -496,6 +509,7 @@ export function QuotaSection({ report, history, failed, staleSince, onRetry }: Q
 }
 
 function QuotaBody({ report, history, failed, staleSince, onRetry }: QuotaSectionProps) {
+  const machines = useCentralMachines().data?.machines;
   if (history === undefined) {
     return failed ? (
       <ErrorNote onRetry={onRetry}>{unreachable("the quota history")}</ErrorNote>
@@ -516,7 +530,7 @@ function QuotaBody({ report, history, failed, staleSince, onRetry }: QuotaSectio
           : `Recorded since ${since}, only while the app is open. Each reading holds until the next.`}
       </p>
       <StepLine
-        series={quotaSeries(history)}
+        series={quotaSeries(history, new Map((machines ?? []).map((one) => [one.machine_id, one.name])))}
         from={from}
         to={Date.parse(report.now)}
         label={`Quota used, 5h and 7d windows, last ${report.days} days`}
