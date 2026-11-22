@@ -798,6 +798,7 @@ the contract, not a snapshot.
 | `engines_unit_config.rs` | The config dir of one unit (run or chat) outside the working tree, named by the engine's adapter (`.claude` for Claude; `unit_config_dir_for` asks any engine): paths of the settings file, hook script and MCP config, and `write_in`/`write_mcp`, which write through the sandbox crossing with the config dir as the only grant. |
 | `engines/agy_setting.rs` | The `agy` settings document, `AgyDoc { enabled, acknowledged_warning_version }`; `finish` refuses `enabled` without the current warning version, so no door stores an unacknowledged opt-in. |
 | `engines/events.rs` | `EngineEvent`, the normalised vocabulary of an engine's stream (spec motor-por-contrato §6.4), and the minimum contract each adapter's `parse` keeps. |
+| `engines/fold.rs` | What the stream consumers ask of normalised events (spec motor-por-contrato §6.4): `context_fill`, `context_fill_or_session`, `compacted` and `rate_limited`, each reading `adapters::parse_line(engine, line)` so one parser serves every consumer. |
 | `engines/adapters/mod.rs` | The engine registry (`REGISTRY`, `entry_of`, `capabilities_of`, `execution_of`) and `parse_line(engine, line)`, which routes a stream line to the engine's `parse`. |
 | `engines/adapters/claude/mod.rs` | The Claude engine adapter. |
 | `engines/adapters/claude/parse.rs` | `claude -p --output-format stream-json` lines as `EngineEvent`s, with fixture tests. |
