@@ -35,6 +35,8 @@ const IDLE_POLL: Duration = Duration::from_secs(30);
 const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
 /// How often a unit looks again at a warm dir the sweep is removing.
 const REMOVING_POLL: Duration = Duration::from_millis(100);
+/// How long past its ceiling a unit may hang before the executor gives up on it itself.
+const HARD_DEADLINE_GRACE: Duration = Duration::from_secs(120);
 const GIB: u64 = 1024 * 1024 * 1024;
 /// Budget for the few git reads that find a post-merge gate unit's `NUCLEOS_GATE_BASE`.
 const GATE_BASE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -124,6 +126,9 @@ struct InFlight {
     in_use: HashMap<PathBuf, usize>,
     /// Warm worktree dirs the sweep is removing right now; no unit may hold one.
     removing: HashSet<PathBuf>,
+    /// Ids of the rows this executor claimed and whose unit has not ended: a `running` row outside
+    /// this set has no task behind it (a panic, a lost task) and is reaped by `reap_orphans`.
+    live: HashSet<i64>,
 }
 
 pub struct Executor {
@@ -145,6 +150,8 @@ pub struct Executor {
 /// Holds a unit's weight and warm dirs; gives them back on drop, whatever path ended the unit.
 struct Reservation {
     executor: Arc<Executor>,
+    /// The row this reservation runs; leaves `InFlight::live` when it drops.
+    id: i64,
     weight: i64,
     dirs: Vec<PathBuf>,
     /// The unit's share of the runs' budget; returned when the reservation drops.
@@ -173,6 +180,7 @@ impl Drop for Reservation {
         {
             let mut state = self.executor.lock();
             state.used -= self.weight;
+            state.live.remove(&self.id);
             for dir in self.dirs.drain(..) {
                 if let Some(count) = state.in_use.get_mut(&dir) {
                     *count -= 1;
@@ -324,6 +332,11 @@ impl Executor {
     pub async fn start_ready(self: &Arc<Self>) -> usize {
         let aging_ms = seconds_to_ms(self.config.aging_seconds);
         let mut started = 0;
+        match self.reap_orphans().await {
+            Ok(0) => {}
+            Ok(count) => tracing::warn!(count, "verify executor: reaped orphaned running units"),
+            Err(error) => tracing::warn!(%error, "verify executor: cannot reap orphaned units"),
+        }
         // Units whose asking run ended or is gone fail fast, loudly, before they take a slot.
         match verify_runs::cancel_orphaned_queued(&self.writes()).await {
             Ok(orphans) => {
@@ -415,8 +428,11 @@ impl Executor {
             let Some((id, weight, project, grant)) = picked else {
                 break;
             };
+            // Live BEFORE the claim makes the row `running`, so the reaper never sees it orphaned.
+            self.lock().live.insert(id);
             let reservation = Reservation {
                 executor: Arc::clone(self),
+                id,
                 weight,
                 dirs: Vec::new(),
                 _admission: grant,
@@ -440,6 +456,87 @@ impl Executor {
             started += 1;
         }
         started
+    }
+
+    /// Ends every `running` row no task of this executor owns (its task panicked or was lost, or a
+    /// restart left it): back to the queue, or `errored` (never `failed`) once it has been
+    /// interrupted `MAX_INTERRUPTIONS` times. Returns how many rows it touched.
+    async fn reap_orphans(&self) -> sqlx::Result<u64> {
+        // Rows first, then the live set: a row seen `running` was claimed after its id entered
+        // `live`, and leaves it only once terminal, so nothing healthy is reaped.
+        let running: Vec<(i64, Option<String>, i64)> = sqlx::query_as(
+            "SELECT id, started_at, timeout_ms FROM verify_runs WHERE status = 'running'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let orphans: Vec<(i64, Option<String>, i64)> = {
+            let state = self.lock();
+            running
+                .into_iter()
+                .filter(|(id, _, _)| !state.live.contains(id))
+                .collect()
+        };
+        let now_at = chrono::Utc::now();
+        let now = now_at.to_rfc3339();
+        let mut touched = 0;
+        for (id, started_at, timeout_ms) in orphans {
+            // A unit that is not live and whose own timeout plus the hard deadline (twice the
+            // grace, to be sure) is long past already ran to its end; its result was lost, so it
+            // cannot be run again as if it were interrupted: it is `errored`, never requeued.
+            let timeout_ms = if timeout_ms > 0 {
+                u64::try_from(timeout_ms).unwrap_or(u64::MAX)
+            } else {
+                self.limits.unit_timeout_seconds().saturating_mul(1000)
+            };
+            let started = started_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&chrono::Utc));
+            if let Some(started) = started {
+                let budget = Duration::from_millis(timeout_ms)
+                    .saturating_add(HARD_DEADLINE_GRACE.saturating_mul(2));
+                let elapsed = (now_at - started).to_std().unwrap_or_default();
+                if elapsed > budget {
+                    touched += sqlx::query(
+                        "UPDATE verify_runs SET status = 'errored', finished_at = ?, \
+                         duration_ms = ?, output_tail = ?, interruptions = interruptions + 1 \
+                         WHERE id = ? AND status = 'running'",
+                    )
+                    .bind(&now)
+                    .bind(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+                    .bind("orphaned: still running long past its timeout; the result was lost")
+                    .bind(id)
+                    .execute(&self.writes())
+                    .await?
+                    .rows_affected();
+                    continue;
+                }
+            }
+            touched += sqlx::query(
+                "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ?, \
+                 interruptions = interruptions + 1 \
+                 WHERE id = ? AND status = 'running' AND interruptions + 1 >= ?",
+            )
+            .bind(&now)
+            .bind("orphaned: no process or task owned this unit")
+            .bind(id)
+            .bind(verify_runs::MAX_INTERRUPTIONS)
+            .execute(&self.writes())
+            .await?
+            .rows_affected();
+            touched += sqlx::query(
+                "UPDATE verify_runs SET status = 'queued', started_at = NULL, \
+                 interruptions = interruptions + 1 WHERE id = ? AND status = 'running'",
+            )
+            .bind(id)
+            .execute(&self.writes())
+            .await?
+            .rows_affected();
+        }
+        if touched > 0 {
+            self.wake.notify_one();
+        }
+        Ok(touched)
     }
 
     /// The env a unit's warm state contributes. Empty when there is no machine root, no project,
@@ -550,14 +647,30 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
         }
         _ => crate::sandbox::RunMode::RunGate,
     };
-    let outcome = crate::sandbox::gate::run_argv(
-        mode,
-        &argv,
-        Path::new(&claimed.worktree),
-        &env,
-        Duration::from_millis(timeout_ms),
+    // The ceiling is the runner's own; this hard deadline (ceiling + grace) catches a runner that
+    // hangs past it, so a row never stays `running` for ever.
+    let started = Instant::now();
+    let outcome = match tokio::time::timeout(
+        Duration::from_millis(timeout_ms).saturating_add(HARD_DEADLINE_GRACE),
+        crate::sandbox::gate::run_argv(
+            mode,
+            &argv,
+            Path::new(&claimed.worktree),
+            &env,
+            Duration::from_millis(timeout_ms),
+        ),
     )
-    .await;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => ArgvOutcome {
+            exit_code: None,
+            tail: String::new(),
+            duration: started.elapsed(),
+            timed_out: true,
+            error: None,
+        },
+    };
     let (status, exit_code) = status_of(&outcome, !executor.config.broker_prefix.is_empty());
     let tail = tail_of(&outcome);
     // The full output is still in `outcome.tail` here; `finish` keeps only 4000 characters of it. The
@@ -571,7 +684,7 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
         tracing::warn!(%error, id = claimed.id, "verify executor: cannot record the failed test ids");
     }
     let duration_ms = i64::try_from(outcome.duration.as_millis()).unwrap_or(i64::MAX);
-    if let Err(error) = verify_runs::finish(
+    if let Err(error) = crate::verify::finish_retry::finish(
         &executor.writes(),
         claimed.id,
         status,
@@ -819,6 +932,72 @@ mod tests {
         let state = wait_terminal(&ex, submitted.id).await;
         assert_eq!(state.status, verify_runs::STATUS_PASSED);
         assert_eq!(state.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn an_orphaned_running_row_is_requeued_then_errored() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        // A `running` row with no task behind it: claimed, then the task was lost.
+        let id = ex
+            .submit(request(wt.path(), &["git", "--version"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        verify_runs::claim(&ex.pool, id).await.unwrap().unwrap();
+        assert_eq!(ex.reap_orphans().await.unwrap(), 1);
+        let state = ex.get(id).await.unwrap().unwrap();
+        assert_eq!(state.status, verify_runs::STATUS_QUEUED);
+        assert_eq!(state.interruptions, 1);
+        // A row this executor owns is left alone.
+        ex.lock().live.insert(id);
+        verify_runs::claim(&ex.pool, id).await.unwrap().unwrap();
+        assert_eq!(ex.reap_orphans().await.unwrap(), 0);
+        ex.lock().live.remove(&id);
+        // Past the interruption limit it ends errored, never failed.
+        sqlx::query("UPDATE verify_runs SET interruptions = ? WHERE id = ?")
+            .bind(verify_runs::MAX_INTERRUPTIONS - 1)
+            .bind(id)
+            .execute(&ex.pool)
+            .await
+            .unwrap();
+        assert_eq!(ex.reap_orphans().await.unwrap(), 1);
+        let state = ex.get(id).await.unwrap().unwrap();
+        assert_eq!(state.status, verify_runs::STATUS_ERRORED);
+    }
+
+    #[tokio::test]
+    async fn a_long_expired_orphan_is_errored_and_a_recent_one_requeued() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let old = ex
+            .submit(request(wt.path(), &["git", "--version"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        let recent = ex
+            .submit(request(wt.path(), &["git", "--status"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        verify_runs::claim(&ex.pool, old).await.unwrap().unwrap();
+        verify_runs::claim(&ex.pool, recent).await.unwrap().unwrap();
+        let twelve_hours_ago = (chrono::Utc::now() - chrono::Duration::hours(12)).to_rfc3339();
+        sqlx::query("UPDATE verify_runs SET started_at = ? WHERE id = ?")
+            .bind(twelve_hours_ago)
+            .bind(old)
+            .execute(&ex.pool)
+            .await
+            .unwrap();
+        assert_eq!(ex.reap_orphans().await.unwrap(), 2);
+        let old = ex.get(old).await.unwrap().unwrap();
+        assert_eq!(old.status, verify_runs::STATUS_ERRORED);
+        assert!(old.duration_ms.unwrap_or(0) > 0);
+        assert!(old.output_tail.unwrap_or_default().contains("orphaned"));
+        let recent = ex.get(recent).await.unwrap().unwrap();
+        assert_eq!(recent.status, verify_runs::STATUS_QUEUED);
     }
 
     #[tokio::test]
