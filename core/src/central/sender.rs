@@ -123,10 +123,10 @@ impl Central for HttpCentral {
         }
         if status == reqwest::StatusCode::CONFLICT {
             let body: serde_json::Value = response.json().await.unwrap_or_default();
-            if body["refusal"] == "protocol_outdated" {
-                if let Ok(rules) = serde_json::from_value(body["rules"].clone()) {
-                    return Err(PushError::Outdated(rules));
-                }
+            if body["refusal"] == "protocol_outdated"
+                && let Ok(rules) = serde_json::from_value(body["rules"].clone())
+            {
+                return Err(PushError::Outdated(rules));
             }
         }
         Err(PushError::Refused(status.as_u16()))
@@ -288,10 +288,10 @@ pub async fn run_loop(state: AppState) {
             }
         };
         if last_rules.is_none_or(|at| at.elapsed() >= RULES_REFRESH) {
-            if let Ok(fresh) = central.rules().await {
-                if let Err(error) = rules::store_copy(&state.pool, &fresh).await {
-                    tracing::warn!(%error, "the central's rules could not be stored");
-                }
+            if let Ok(fresh) = central.rules().await
+                && let Err(error) = rules::store_copy(&state.pool, &fresh).await
+            {
+                tracing::warn!(%error, "the central's rules could not be stored");
             }
             last_rules = Some(tokio::time::Instant::now());
         }
@@ -337,6 +337,8 @@ mod tests {
 
     struct Fake {
         pushes: Mutex<Vec<Vec<(String, String)>>>,
+        /// Source ids the central accepted, in order: what "delivered" means.
+        delivered: Mutex<Vec<String>>,
         script: Mutex<VecDeque<Result<PushReply, PushError>>>,
         never_ack: Mutex<HashSet<String>>,
         rules: Mutex<Rules>,
@@ -347,6 +349,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 pushes: Mutex::default(),
+                delivered: Mutex::default(),
                 script: Mutex::default(),
                 never_ack: Mutex::default(),
                 rules: Mutex::new(rules_window(1, 1)),
@@ -359,7 +362,7 @@ mod tests {
         }
 
         fn seen_keys(&self) -> Vec<String> {
-            self.pushes.lock().unwrap().iter().flatten().map(|(_, id)| id.clone()).collect()
+            self.delivered.lock().unwrap().clone()
         }
     }
 
@@ -382,14 +385,13 @@ mod tests {
                 return scripted;
             }
             let never = self.never_ack.lock().unwrap().clone();
-            Ok(PushReply {
-                accepted: items
-                    .iter()
-                    .filter(|i| !never.contains(&i.source_id))
-                    .map(|i| Ack { kind: i.kind.clone(), source_id: i.source_id.clone(), seq: i.seq })
-                    .collect(),
-                refusal: None,
-            })
+            let accepted: Vec<Ack> = items
+                .iter()
+                .filter(|i| !never.contains(&i.source_id))
+                .map(|i| Ack { kind: i.kind.clone(), source_id: i.source_id.clone(), seq: i.seq })
+                .collect();
+            self.delivered.lock().unwrap().extend(accepted.iter().map(|a| a.source_id.clone()));
+            Ok(PushReply { accepted, refusal: None })
         }
 
         async fn rules(&self) -> Result<Rules, PushError> {
