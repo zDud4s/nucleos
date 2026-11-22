@@ -1179,10 +1179,10 @@ mod tests {
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
         delay: Duration,
-        /// Launches hold until this many are in flight at once (0 = no rendezvous), so a
-        /// test's overlap never rides on scheduler timing.
+        /// When non-zero, the first `rendezvous` launches wait until that many have arrived,
+        /// so overlap does not depend on scheduler timing. Gives up after a generous timeout.
         rendezvous: AtomicUsize,
-        arrivals: AtomicUsize,
+        arrived: AtomicUsize,
     }
 
     impl FakeLauncher {
@@ -1197,12 +1197,12 @@ mod tests {
                 max_in_flight: AtomicUsize::new(0),
                 delay: Duration::from_millis(40),
                 rendezvous: AtomicUsize::new(0),
-                arrivals: AtomicUsize::new(0),
+                arrived: AtomicUsize::new(0),
             }
         }
 
-        fn with_rendezvous(self, depth: usize) -> Self {
-            self.rendezvous.store(depth, Ordering::SeqCst);
+        fn with_rendezvous(self, launches: usize) -> Self {
+            self.rendezvous.store(launches, Ordering::SeqCst);
             self
         }
 
@@ -1236,19 +1236,14 @@ mod tests {
                 .push(format!("tree:{}", request.spec_id));
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
-            // One-shot rendezvous: the first `rendezvous` launches wait until that many
-            // have arrived, so overlap is guaranteed rather than left to the scheduler.
             let target = self.rendezvous.load(Ordering::SeqCst);
-            if target > 0 {
-                let arrival = self.arrivals.fetch_add(1, Ordering::SeqCst);
-                if arrival < target {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-                    while self.arrivals.load(Ordering::SeqCst) < target
-                        && tokio::time::Instant::now() < deadline
-                    {
+            if target > 0 && self.arrived.fetch_add(1, Ordering::SeqCst) < target {
+                let _ = tokio::time::timeout(Duration::from_secs(30), async {
+                    while self.arrived.load(Ordering::SeqCst) < target {
                         tokio::time::sleep(Duration::from_millis(1)).await;
                     }
-                }
+                })
+                .await;
             }
             tokio::time::sleep(self.delay).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
