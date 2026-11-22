@@ -237,6 +237,11 @@ async fn daemon_main() -> std::process::ExitCode {
         .await
         .expect("failed to open local database");
     tracing::info!("nucleos-core database ready at {}", db_path.display());
+    // The machine id must exist before any work: creating it stamps the rows written before it, and
+    // the insert triggers read it for every later row of the replicated tables.
+    machine_id::get_or_create(&pool)
+        .await
+        .expect("failed to create the machine id");
     // Devtime ingest writes in long chunks; on a pool of its own it queues on its one connection
     // instead of pinning the shared pool's, which hooks need within their budget.
     let devtime_pool = match storage::open_background(&db_path).await {
@@ -1240,6 +1245,8 @@ async fn daemon_main() -> std::process::ExitCode {
         owner_notes::embeddings::run_loop(state.clone()),
     ));
     tokio::spawn(owner_notes::review::run_weekly_loop(state.clone()));
+    // A node's sender: pushes the outbox to its central; does nothing unless the role is `node`.
+    tokio::spawn(central::sender::run_loop(state.clone()));
     // Its own loop: the cadence is file I/O over the transcripts directory, independent of runs.
     let devtime_projects_dir = if devtime_config.projects_dir.trim().is_empty() {
         commands::home().map(|home| home.join(".claude").join("projects"))

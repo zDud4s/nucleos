@@ -1,4 +1,5 @@
 import type { DevtimeToolFailures } from "../data/devtime";
+import { THIS_MACHINE_ONLY } from "../copy";
 import { percentText } from "../lib/format";
 import { plural } from "../lib/plural";
 import { ShareBar, Table, Td, Th } from "../ui";
@@ -16,7 +17,7 @@ export function ToolFailuresPanel({ failures }: { failures: DevtimeToolFailures 
   ].filter((clause) => clause !== "");
   return (
     <section aria-label="Tool failures">
-      <p className="an-dt-share-title">Tool failures</p>
+      <p className="an-dt-share-title" title={THIS_MACHINE_ONLY}>Tool failures</p>
       {failures.failures === 0 ? (
         <p className="an-note">{failures.attempts > 0 ? "No failed tool calls in this window" : "No finished tool calls in this window"}</p>
       ) : (

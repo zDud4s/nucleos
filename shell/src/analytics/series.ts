@@ -183,10 +183,11 @@ export function versus(now: number | null, before: number | null, days: number):
   return change > 0 ? `more than ${window}` : `less than ${window}`;
 }
 
-export function quotaSeries(history: QuotaHistory): StepSeries[] {
+export function quotaSeries(history: QuotaHistory, machineNames: ReadonlyMap<string, string> = new Map()): StepSeries[] {
+  const several = new Set(history.series.map((one) => one.machine_id)).size > 1;
   return history.series.map((one) => ({
-    key: `${one.provider}:${one.window}`,
-    label: `${one.provider} ${one.window}${one.fidelity === "derived" ? " (derived)" : ""}`,
+    key: `${one.machine_id}:${one.provider}:${one.window}`,
+    label: `${several ? `${machineNames.get(one.machine_id) ?? one.machine_id} ` : ""}${one.provider} ${one.window}${one.fidelity === "derived" ? " (derived)" : ""}`,
     points: one.points.map((point) => ({ at: Date.parse(point.at), value: point.used_fraction, stale: point.stale })),
   }));
 }

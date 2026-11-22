@@ -10,7 +10,7 @@ describe("AgentEffectivenessPanel", () => {
   it("leads with the runs, the failed ones and the interrupted ones", () => {
     render(<AgentEffectivenessPanel agents={devtimeAgents()} />);
     const panel = screen.getByRole("region", { name: "Agent effectiveness" });
-    expect(within(panel).getByText("Agent effectiveness")).toBeTruthy();
+    expect(within(panel).getByText("Agent effectiveness").getAttribute("title")).toBe("This machine only");
     expect(within(panel).getByText(/42 agent runs · 4 failed \(10%\)/)).toBeTruthy();
     expect(within(panel).getByText(/2 interrupted/)).toBeTruthy();
   });

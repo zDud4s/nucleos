@@ -98,6 +98,9 @@ const PROJECT_SCOPED: &[&str] = &[
     // take it, and a re-added folder must not show red streaks from a repository nobody has now.
     "postgate_transitions",
     "project_commands",
+    // What this node last told its central about the project (migration 0325): it goes with the
+    // project, and re-adding the folder sends a fresh one.
+    "project_descriptors",
     // The same species as its neighbours, and the resurrection argument below bites hardest here:
     // a row in this table is a standing grant to perform a git operation — a push, a merge — for an
     // autonomous run without asking anybody. Forgetting a project and adding the folder back must
