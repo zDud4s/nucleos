@@ -72,7 +72,6 @@
 .nav-brand-mark {
   flex: none;
   object-fit: contain;
-  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 35%, transparent));
 }
 
 .nav-brand-text {
