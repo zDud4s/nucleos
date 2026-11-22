@@ -10,7 +10,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::spec_backlog::model::DepSource;
+use crate::spec_backlog::model::{DepSource, SpecStatus};
 use crate::spec_backlog::{finish, scan, store};
 use crate::state::AppState;
 use crate::tree_job::decisions::DecisionError;
@@ -37,6 +37,18 @@ struct ScanRequest {
 #[derive(Debug, Deserialize)]
 struct DepRequest {
     depends_on: String,
+}
+
+/// `POST /specs/{id}/status`: the owner closes a spec by hand.
+#[derive(Debug, Deserialize)]
+struct StatusRequest {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    reason: String,
+    /// A git hash or ref that shows the work landed; recorded in the reason.
+    #[serde(default)]
+    commit: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,6 +90,7 @@ pub fn routes() -> Router<AppState> {
         .route("/specs/{id}/extract", post(post_extract))
         .route("/specs/{id}/audit", post(post_audit))
         .route("/specs/{id}/deps", post(post_deps))
+        .route("/specs/{id}/status", post(post_status))
         .route("/backlog", get(get_backlog))
         .route("/backlog/finish", post(post_finish))
         .route("/backlog/finish/cancel", post(post_finish_cancel))
@@ -172,6 +185,48 @@ async fn post_audit(State(state): State<AppState>, Path(spec_id): Path<String>) 
         }
     });
     (StatusCode::ACCEPTED, Json(json!({ "accepted": true })))
+}
+
+/// The owner closes a spec by hand as `done` or `abandoned`. The reason starts with `owner:`, so
+/// the scan's "file is gone" revival never touches it, and `finish` and the scan's sweep already
+/// leave a `done` or `abandoned` spec alone until its file content changes.
+async fn post_status(
+    State(state): State<AppState>,
+    Path(spec_id): Path<String>,
+    Json(request): Json<StatusRequest>,
+) -> Answer {
+    let status = match request.status.as_str() {
+        "done" => SpecStatus::Done,
+        "abandoned" => SpecStatus::Abandoned,
+        other => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                format!("status must be done or abandoned, not {other:?}"),
+            );
+        }
+    };
+    let reason = request.reason.trim();
+    if reason.is_empty() {
+        return refuse(StatusCode::BAD_REQUEST, "the reason is empty");
+    }
+    let mut stored = format!("owner: {reason}");
+    if let Some(commit) = request.commit.as_deref().map(str::trim)
+        && !commit.is_empty()
+    {
+        stored.push_str(&format!(" (commit {commit})"));
+    }
+    match store::set_status(&state.pool, &spec_id, status, Some(&stored)).await {
+        Ok(()) => {}
+        Err(store::StoreError::NotFound(_)) => {
+            return refuse(StatusCode::NOT_FOUND, format!("spec {spec_id} not found"));
+        }
+        Err(error) => return failed("could not set the status", error),
+    }
+    match store::get_spec(&state.pool, &spec_id).await {
+        Ok(Some(spec)) => (StatusCode::OK, Json(json!(spec))),
+        Ok(None) => refuse(StatusCode::NOT_FOUND, format!("spec {spec_id} not found")),
+        Err(error) => failed("could not read the spec", error),
+    }
 }
 
 /// The owner says that `id` waits on another spec. A cycle is accepted on purpose: `finish` sends
@@ -1206,5 +1261,157 @@ mod tests {
             let (status, _) = request(&app, "POST", route, body).await;
             assert_eq!(status, expected, "{route}");
         }
+    }
+
+    async fn seed_owner_spec(state: &AppState, id: &str) {
+        sqlx::query("INSERT INTO specs (id, path, title, content_sha, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(id).bind(format!("<state_dir>/specs/{id}.md")).bind("T").bind("sha").bind("now").bind("now")
+            .execute(&state.pool).await.unwrap();
+    }
+
+    async fn stored_spec(state: &AppState, id: &str) -> crate::spec_backlog::model::Spec {
+        crate::spec_backlog::store::get_spec(&state.pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_owner_can_close_a_spec_as_done_with_a_commit() {
+        let state = state().await;
+        seed_owner_spec(&state, "own-a").await;
+
+        let (status, body) = request(
+            &app(&state),
+            "POST",
+            "/specs/own-a/status",
+            json!({"status": "done", "reason": "  shipped  ", "commit": "abc1234"}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["status"], "done");
+        assert_eq!(body["status_reason"], "owner: shipped (commit abc1234)");
+        assert_eq!(
+            stored_spec(&state, "own-a").await.status,
+            crate::spec_backlog::model::SpecStatus::Done
+        );
+    }
+
+    #[tokio::test]
+    async fn the_owner_can_abandon_a_spec_without_a_commit() {
+        let state = state().await;
+        seed_owner_spec(&state, "own-b").await;
+
+        let (status, body) = request(
+            &app(&state),
+            "POST",
+            "/specs/own-b/status",
+            json!({"status": "abandoned", "reason": "superseded"}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["status"], "abandoned");
+        assert_eq!(body["status_reason"], "owner: superseded");
+    }
+
+    #[tokio::test]
+    async fn the_owner_status_route_refuses_what_it_cannot_do() {
+        let state = state().await;
+        seed_owner_spec(&state, "own-c").await;
+        let app = app(&state);
+        for (route, body, expected) in [
+            (
+                "/specs/own-c/status",
+                json!({"status": "queued", "reason": "x"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/specs/own-c/status",
+                json!({"reason": "x"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/specs/own-c/status",
+                json!({"status": "done", "reason": "   "}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/specs/nope/status",
+                json!({"status": "done", "reason": "x"}),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let (status, _) = request(&app, "POST", route, body.clone()).await;
+            assert_eq!(status, expected, "{route} {body}");
+        }
+        assert_eq!(
+            stored_spec(&state, "own-c").await.status,
+            crate::spec_backlog::model::SpecStatus::Discovered
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owner_closed_spec_sticks_across_a_rescan_until_its_file_changes() {
+        use crate::spec_backlog::model::SpecStatus;
+
+        let mut state = state().await;
+        let root = tempfile::tempdir().unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        state.machine_config_root = Some(machine.path().to_path_buf());
+        let project_state =
+            crate::project::state::dir(machine.path(), "owner-sticks-project").unwrap();
+        let specs = project_state.join("specs");
+        std::fs::create_dir_all(&specs).unwrap();
+        std::fs::write(specs.join("a.md"), "# A\n").unwrap();
+        std::fs::write(specs.join("b.md"), "# B\n").unwrap();
+        sqlx::query(
+            "INSERT INTO autopilot_state (project_id, mode, project_root) VALUES (?, 'off', ?)",
+        )
+        .bind("owner-sticks-project")
+        .bind(root.path().to_string_lossy().to_string())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let app = app(&state);
+        let scan = json!({"project_id": "owner-sticks-project"});
+        request(&app, "POST", "/specs/scan", scan.clone()).await;
+        let (_, listed) = request(&app, "GET", "/specs", Value::Null).await;
+        let id_of = |name: &str| {
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|spec| spec["path"] == format!("<state_dir>/specs/{name}.md"))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let (a, b) = (id_of("a"), id_of("b"));
+        for (id, status) in [(&a, "done"), (&b, "abandoned")] {
+            let (code, _) = request(
+                &app,
+                "POST",
+                &format!("/specs/{id}/status"),
+                json!({"status": status, "reason": "by hand"}),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK);
+        }
+
+        let (_, report) = request(&app, "POST", "/specs/scan", scan.clone()).await;
+        assert_eq!(report["unchanged"], 2, "{report:?}");
+        let spec_a = stored_spec(&state, &a).await;
+        assert_eq!(spec_a.status, SpecStatus::Done);
+        assert_eq!(spec_a.status_reason.as_deref(), Some("owner: by hand"));
+        assert_eq!(stored_spec(&state, &b).await.status, SpecStatus::Abandoned);
+
+        // Editing the file is the one thing that reopens it.
+        std::fs::write(specs.join("a.md"), "# A\n\nnew work\n").unwrap();
+        request(&app, "POST", "/specs/scan", scan).await;
+        assert_eq!(stored_spec(&state, &a).await.status, SpecStatus::Discovered);
+        assert_eq!(stored_spec(&state, &b).await.status, SpecStatus::Abandoned);
     }
 }
