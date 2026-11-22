@@ -271,7 +271,10 @@ pub async fn scan(
             continue;
         }
         let newest = newest_local(&mut tx, project_id, &c.rel).await?;
-        if newest.as_ref().is_some_and(|(_, newest_sha)| *newest_sha == sha) {
+        if newest
+            .as_ref()
+            .is_some_and(|(_, newest_sha)| *newest_sha == sha)
+        {
             // Already versioned (a lost or stale state row): nothing new.
             write_state(&mut tx, project_id, &c.rel, &sha, c.mtime_ns, size).await?;
             tx.commit().await?;
@@ -412,7 +415,10 @@ mod tests {
             .unwrap()
             .set_modified(mtime)
             .unwrap();
-        assert_eq!(scan(&pool, "app", dir.path()).await.unwrap(), ScanReport::default());
+        assert_eq!(
+            scan(&pool, "app", dir.path()).await.unwrap(),
+            ScanReport::default()
+        );
         assert_eq!(versions(&pool).await, 1);
 
         // A touched file with the same sha only refreshes the state.
@@ -500,7 +506,10 @@ mod tests {
         assert!(reason.contains("notes/n.md"));
         assert!(!reason.contains("sk-ant"));
         // The same content is not quarantined again.
-        assert_eq!(scan(&pool, "app", dir.path()).await.unwrap(), ScanReport::default());
+        assert_eq!(
+            scan(&pool, "app", dir.path()).await.unwrap(),
+            ScanReport::default()
+        );
     }
 
     #[tokio::test]
@@ -525,7 +534,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), "plans/a.md", "x");
 
-        assert_eq!(scan(&pool, "app", dir.path()).await.unwrap(), ScanReport::default());
+        assert_eq!(
+            scan(&pool, "app", dir.path()).await.unwrap(),
+            ScanReport::default()
+        );
         assert_eq!(versions(&pool).await, 0);
     }
 
@@ -535,10 +547,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         let state = dir.path().join("elsewhere");
-        put(&root, ".nucleos/workflow/project.json", &format!(
-            "{{\"state_dir\": {}}}",
-            serde_json::to_string(state.to_str().unwrap()).unwrap()
-        ));
+        put(
+            &root,
+            ".nucleos/workflow/project.json",
+            &format!(
+                "{{\"state_dir\": {}}}",
+                serde_json::to_string(state.to_str().unwrap()).unwrap()
+            ),
+        );
         put(&state, "plans/a.md", "x");
         sqlx::query(
             "INSERT INTO autopilot_state (project_id, mode, project_root) VALUES ('app', 'off', ?)",

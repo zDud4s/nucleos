@@ -166,7 +166,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_unc_path_is_refused() {
-        assert_eq!(safe_rel_path("\\\\srv\\share\\plans"), Err(PathRefusal::Unc));
+        assert_eq!(
+            safe_rel_path("\\\\srv\\share\\plans"),
+            Err(PathRefusal::Unc)
+        );
         assert_eq!(safe_rel_path("//srv/share"), Err(PathRefusal::Unc));
     }
 
@@ -202,7 +205,11 @@ pub(crate) mod tests {
     #[test]
     fn a_first_segment_outside_synced_dirs_is_refused() {
         for bad in ["memory.md", "trees/x", ".claude/x"] {
-            assert_eq!(safe_rel_path(bad), Err(PathRefusal::BadFirstSegment), "{bad}");
+            assert_eq!(
+                safe_rel_path(bad),
+                Err(PathRefusal::BadFirstSegment),
+                "{bad}"
+            );
         }
     }
 
