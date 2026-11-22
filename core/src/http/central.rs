@@ -16,6 +16,7 @@ mod join;
 mod machines;
 mod registry;
 mod rules;
+mod take;
 
 /// Role bodies are a single word.
 const ROLE_BODY_LIMIT: usize = 1024;
@@ -35,6 +36,7 @@ pub(super) fn routes() -> Router<AppState> {
         .merge(ingest::routes())
         .merge(registry::routes())
         .merge(machines::routes())
+        .merge(take::routes())
 }
 
 /// Only the control token: not an API key of any level, not a run, not a paired device. The same
@@ -48,6 +50,24 @@ fn require_control(scope: &Scope) -> Result<(), (StatusCode, Json<serde_json::Va
             "refused a caller other than the control token on /central"
         );
         Err(refusal(StatusCode::FORBIDDEN, "control_only"))
+    }
+}
+
+/// The control token, or an owner device (Ruling 10): the two routes that act only on this daemon.
+/// Never a node device (it is a machine, not the owner), an admin device without the owner flag, an
+/// API key, or a run.
+fn require_control_or_owner_device(
+    scope: &Scope,
+    device: Option<&crate::auth::RemoteDevice>,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if *scope == Scope::Control || device.is_some_and(|device| device.owner && !device.node) {
+        Ok(())
+    } else {
+        tracing::warn!(
+            ?scope,
+            "refused a caller that is neither the control token nor an owner device on /central"
+        );
+        Err(refusal(StatusCode::FORBIDDEN, "owner_only"))
     }
 }
 

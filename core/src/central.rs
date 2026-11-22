@@ -3,6 +3,7 @@
 //! the feature owns, the role of this daemon, and the rules the central publishes.
 
 pub mod context;
+pub mod clone;
 pub mod gate;
 pub mod holder;
 pub mod ingest;
@@ -17,6 +18,7 @@ pub mod role;
 pub mod rules;
 pub mod sender;
 pub mod span_days;
+pub mod take;
 
 /// The wire protocol version this build speaks. A node is accepted while the central's window
 /// (`Rules::min_protocol..=max_protocol`) contains the version it announces.

@@ -93,6 +93,17 @@ impl Central for Loopback {
             .await
             .map_err(|_| PushError::Refused(500))
     }
+
+    async fn move_holder(
+        &self,
+        _project_uid: &str,
+        _to_machine_id: &str,
+        _expected_epoch: i64,
+    ) -> Result<crate::central::holder::HolderView, crate::central::sender::MoveFailure> {
+        Err(crate::central::sender::MoveFailure::Failed(
+            PushError::Unreachable,
+        ))
+    }
 }
 
 /// A central with project `app` registered by each of `machines`; returns it and the uid.

@@ -13,6 +13,7 @@ use sqlx::SqlitePool;
 use super::PROTOCOL_VERSION;
 pub use super::context::pull::ContextPage;
 use super::context::pull::context_step;
+use super::holder::HolderView;
 use super::ingest::{Item, PushReply};
 use super::link::{NodeCredentials, NodeLink, OsNodeCredentials, node_headers};
 use super::outbox::{self, Pending};
@@ -87,6 +88,15 @@ pub enum PushError {
     Refused(u16),
 }
 
+/// Why a holder move did not happen.
+#[derive(Debug)]
+pub enum MoveFailure {
+    /// The epoch was not the current one; carries the central's current holder.
+    Stale(HolderView),
+    /// The call itself failed: no answer, or any other refusal.
+    Failed(PushError),
+}
+
 /// What the sender needs from the central.
 #[async_trait]
 pub trait Central: Send + Sync {
@@ -101,6 +111,14 @@ pub trait Central: Send + Sync {
         after: i64,
         limit: u32,
     ) -> Result<ContextPage, PushError>;
+    /// Names `to_machine_id` the holder of `project_uid` when its epoch is still `expected_epoch`
+    /// (`POST /central/holder/move`; a node may only name its own machine).
+    async fn move_holder(
+        &self,
+        project_uid: &str,
+        to_machine_id: &str,
+        expected_epoch: i64,
+    ) -> Result<HolderView, MoveFailure>;
 }
 
 /// The real central, over the node's link and the remote gateway.
@@ -217,6 +235,42 @@ impl Central for HttpCentral {
             .json()
             .await
             .map_err(|_| PushError::Refused(status.as_u16()))
+    }
+
+    async fn move_holder(
+        &self,
+        project_uid: &str,
+        to_machine_id: &str,
+        expected_epoch: i64,
+    ) -> Result<HolderView, MoveFailure> {
+        let response = self
+            .http
+            .post(format!("{}/api/central/holder/move", self.link.origin))
+            .headers(self.headers().map_err(MoveFailure::Failed)?)
+            .json(&serde_json::json!({
+                "project_uid": project_uid,
+                "to_machine_id": to_machine_id,
+                "expected_epoch": expected_epoch,
+            }))
+            .send()
+            .await
+            .map_err(|_| MoveFailure::Failed(PushError::Unreachable))?;
+        let status = response.status();
+        if status.is_success() {
+            return response
+                .json()
+                .await
+                .map_err(|_| MoveFailure::Failed(PushError::Refused(status.as_u16())));
+        }
+        if status == reqwest::StatusCode::CONFLICT {
+            let body: serde_json::Value = response.json().await.unwrap_or_default();
+            if body["refusal"] == "stale_epoch"
+                && let Ok(current) = serde_json::from_value(body["holder"].clone())
+            {
+                return Err(MoveFailure::Stale(current));
+            }
+        }
+        Err(MoveFailure::Failed(PushError::Refused(status.as_u16())))
     }
 }
 
@@ -547,6 +601,15 @@ mod tests {
             _limit: u32,
         ) -> Result<ContextPage, PushError> {
             Err(PushError::Unreachable)
+        }
+
+        async fn move_holder(
+            &self,
+            _project_uid: &str,
+            _to_machine_id: &str,
+            _expected_epoch: i64,
+        ) -> Result<HolderView, MoveFailure> {
+            Err(MoveFailure::Failed(PushError::Unreachable))
         }
     }
 

@@ -49,6 +49,16 @@ pub const NODE_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/central/context"),
 ];
 
+/// The two `/central` routes an owner device reaches (Ruling 10): taking a project over on the
+/// daemon the owner is working on ("continue elsewhere"), and the folder its first-time clone
+/// would go into. Both act only on the daemon they hit and reach no other machine. Every other
+/// `/central` route stays with the control token and a node device: `central` is not in any segment
+/// list a device may use, so this is the only way in.
+pub(super) const REMOTE_OWNER_ROUTES: &[(Method, &str)] = &[
+    (Method::POST, "/central/projects/{uid}/take"),
+    (Method::GET, "/central/clone-default"),
+];
+
 /// Routes inside admin segments that no device reaches, whatever its level. `POST
 /// /assistant/browser-agents` starts a browser on the host, the host-only surface the `browser`
 /// deny covers (listing linked browser conversations, `GET`, stays open). `/email/incoming` and
@@ -74,6 +84,9 @@ pub(super) const REMOTE_DEVICE_REFUSED_ROUTES: &[(Method, &str)] = &[
 ///    host-only live browser pixels) and any unlisted family.
 ///
 /// A few routes inside admin segments stay refused: see [`REMOTE_DEVICE_REFUSED_ROUTES`].
+///
+/// An owner device also reaches exactly [`REMOTE_OWNER_ROUTES`] under `central`, and nothing else
+/// there.
 ///
 /// `node` is a device of kind `node`: it reaches exactly [`NODE_ROUTES`], decided first and apart
 /// from every other rule here.
@@ -107,6 +120,13 @@ pub fn remote_device_permits(
     if REMOTE_SELF_ROUTES
         .iter()
         .any(|(allowed, pattern)| allowed == method && *pattern == route)
+    {
+        return true;
+    }
+    if owner
+        && REMOTE_OWNER_ROUTES
+            .iter()
+            .any(|(allowed, pattern)| allowed == method && *pattern == route)
     {
         return true;
     }
@@ -204,6 +224,72 @@ mod node_tests {
                         "{level:?} owner={owner} {method} {route}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn an_owner_device_reaches_exactly_take_and_clone_default_under_central() {
+        for (method, route) in REMOTE_OWNER_ROUTES {
+            assert!(
+                remote_device_permits(ApiTokenLevel::Admin, true, false, method, route),
+                "{method} {route}"
+            );
+        }
+        for (method, route) in [
+            (Method::GET, "/central/projects/{uid}/take"),
+            (Method::POST, "/central/clone-default"),
+            (Method::POST, "/central/holder/move"),
+            (Method::POST, "/central/ingest"),
+            (Method::POST, "/central/hello"),
+            (Method::GET, "/central/registry"),
+            (Method::GET, "/central/context"),
+            (Method::GET, "/central/rules"),
+            (Method::PUT, "/central/role"),
+            (Method::GET, "/central/role"),
+            (Method::POST, "/central/join"),
+            (Method::GET, "/central/machines"),
+        ] {
+            assert!(
+                !remote_device_permits(ApiTokenLevel::Admin, true, false, &method, route),
+                "{method} {route}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_device_still_reaches_only_node_routes() {
+        for (method, route) in REMOTE_OWNER_ROUTES {
+            for owner in [false, true] {
+                assert!(
+                    !remote_device_permits(ApiTokenLevel::Admin, owner, true, method, route),
+                    "{method} {route} owner={owner}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_owner_admin_device_is_still_refused_central() {
+        for level in [
+            ApiTokenLevel::ReadOnly,
+            ApiTokenLevel::RunCreating,
+            ApiTokenLevel::Admin,
+        ] {
+            for (method, route) in REMOTE_OWNER_ROUTES {
+                assert!(
+                    !remote_device_permits(level, false, false, method, route),
+                    "{level:?} {method} {route}"
+                );
+            }
+        }
+        // The owner flag counts only at the Admin level.
+        for level in [ApiTokenLevel::ReadOnly, ApiTokenLevel::RunCreating] {
+            for (method, route) in REMOTE_OWNER_ROUTES {
+                assert!(
+                    !remote_device_permits(level, true, false, method, route),
+                    "{level:?} owner {method} {route}"
+                );
             }
         }
     }

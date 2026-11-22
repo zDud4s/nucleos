@@ -146,7 +146,8 @@ pub async fn pull_project(
     pulled
 }
 
-async fn pull_pages(
+/// The pages only: no local settling. `take` uses it to pull before and after moving the holder.
+pub(crate) async fn pull_pages(
     pool: &SqlitePool,
     central: &dyn Central,
     project_uid: &str,
@@ -292,27 +293,40 @@ async fn sync_local_inner(pool: &SqlitePool, project_uid: &str) -> Result<(), St
     let Some(slug) = slug else {
         return Ok(());
     };
+    settle_slug(pool, &slug, None).await
+}
+
+/// Settles the local project `slug`: pending duplicates, then `view::ensure` and
+/// `files::materialize` into its state dir. The state dir is the workflow pointer's, else
+/// `fallback_state_dir` (a project cloned a moment ago has no pointer yet). No folder: nothing.
+pub(crate) async fn settle_slug(
+    pool: &SqlitePool,
+    slug: &str,
+    fallback_state_dir: Option<&Path>,
+) -> Result<(), String> {
     let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
-    files::settle_pending_duplicates(&mut conn, &slug)
+    files::settle_pending_duplicates(&mut conn, slug)
         .await
         .map_err(|e| e.to_string())?;
     drop(conn);
     let root: Option<Option<String>> =
         sqlx::query_scalar("SELECT project_root FROM autopilot_state WHERE project_id = ?")
-            .bind(&slug)
+            .bind(slug)
             .fetch_optional(pool)
             .await
             .map_err(|e| e.to_string())?;
     let Some(root) = root.flatten().filter(|r| !r.is_empty()) else {
         return Ok(());
     };
-    let Some(state_dir) = crate::agents::prefix::state_dir_for(Path::new(&root)) else {
+    let Some(state_dir) = crate::agents::prefix::state_dir_for(Path::new(&root))
+        .or_else(|| fallback_state_dir.map(Path::to_path_buf))
+    else {
         return Ok(());
     };
-    view::ensure(pool, &slug, &state_dir)
+    view::ensure(pool, slug, &state_dir)
         .await
         .map_err(|e| format!("{e:?}"))?;
-    files::materialize(pool, &slug, &state_dir)
+    files::materialize(pool, slug, &state_dir)
         .await
         .map_err(|e| format!("{e:?}"))?;
     Ok(())

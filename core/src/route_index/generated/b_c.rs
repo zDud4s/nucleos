@@ -418,6 +418,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/central/clone-default",
+        purpose: "Get clone default.",
+        body: Body::None,
+        handler: "get_clone_default",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/central/context",
         purpose: "Get context.",
         body: Body::None,
@@ -471,6 +478,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Get projects.",
         body: Body::None,
         handler: "get_projects",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/central/projects/{uid}/take",
+        purpose: "Post take.",
+        body: Body::Shapeless("TakeBody"),
+        handler: "post_take",
     },
     RouteEntry {
         method: "GET",

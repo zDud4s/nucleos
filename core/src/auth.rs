@@ -816,7 +816,7 @@ const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
     ),
     (
         "central",
-        "the central role and node replication surface, control token or a node device only",
+        "the central role and node replication surface: the control token or a node device, plus an owner device on the two routes in `REMOTE_OWNER_ROUTES`",
     ),
     (
         "chats",
@@ -873,7 +873,7 @@ const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
 
 mod remote;
 #[cfg(test)]
-use remote::REMOTE_DEVICE_REFUSED_ROUTES;
+use remote::{REMOTE_DEVICE_REFUSED_ROUTES, REMOTE_OWNER_ROUTES};
 use remote::REMOTE_GATEWAY_ROUTES;
 pub use remote::{DEVICE_SESSION_HEADER, RemoteDevice, remote_device_permits};
 mod grave;
@@ -2646,6 +2646,24 @@ mod tests {
                 "vcs",
             ]
         );
+    }
+
+    /// The owner-device exception under `central` is exactly two routes, and `central` stays a
+    /// denied segment: the exception is the only way in.
+    #[test]
+    fn remote_owner_routes_are_exactly_the_two_and_sit_in_agent_only_central() {
+        assert_eq!(
+            REMOTE_OWNER_ROUTES,
+            [
+                (Method::POST, "/central/projects/{uid}/take"),
+                (Method::GET, "/central/clone-default"),
+            ]
+        );
+        for (_, route) in REMOTE_OWNER_ROUTES {
+            assert_eq!(route.trim_start_matches('/').split('/').next(), Some("central"));
+        }
+        assert!(REMOTE_AGENT_ONLY_SEGMENTS.iter().any(|(segment, _)| *segment == "central"));
+        assert!(REMOTE_DENIED_SEGMENTS.contains(&"central"));
     }
 
     /// `vcs` is open to devices (owner's call 2026-10-28) but still graded by level: a read-only
