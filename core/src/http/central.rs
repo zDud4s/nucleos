@@ -8,6 +8,7 @@ use axum::routing::{post, put};
 
 use crate::central::role::{self, Role};
 
+mod context;
 mod hello;
 mod holder;
 mod ingest;
@@ -28,6 +29,7 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .merge(rules::routes())
         .merge(join::routes())
+        .merge(context::routes())
         .merge(hello::routes())
         .merge(holder::routes())
         .merge(ingest::routes())
@@ -117,9 +119,9 @@ mod tests {
     use std::sync::Arc;
     use tower::ServiceExt;
 
-    const CONTROL: &str = "control-token";
+    pub(super) const CONTROL: &str = "control-token";
 
-    async fn test_state() -> AppState {
+    pub(super) async fn test_state() -> AppState {
         let pool = crate::testdb::fresh_pool().await;
         AppState {
             startup_config: Default::default(),
@@ -156,7 +158,7 @@ mod tests {
     }
 
     /// This file's routes behind the real token check, as `build_router` mounts them.
-    fn router(state: AppState) -> Router {
+    pub(super) fn router(state: AppState) -> Router {
         routes()
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
@@ -165,7 +167,7 @@ mod tests {
             .with_state(state)
     }
 
-    async fn send(
+    pub(super) async fn send(
         app: &Router,
         method: &str,
         uri: &str,
@@ -199,12 +201,12 @@ mod tests {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    fn json(text: &str) -> serde_json::Value {
+    pub(super) fn json(text: &str) -> serde_json::Value {
         serde_json::from_str(text).unwrap_or(serde_json::Value::Null)
     }
 
     /// Pairs an admin device through the domain module and returns its session secret.
-    async fn pair_admin(state: &AppState) -> String {
+    pub(super) async fn pair_admin(state: &AppState) -> String {
         let created = crate::remote::create_pairing_code(
             &state.pool,
             ApiTokenLevel::Admin,
@@ -257,7 +259,7 @@ mod tests {
     }
 
     /// Pairs a node device (read-only, kind `node`) and returns its session secret.
-    async fn pair_node(state: &AppState) -> String {
+    pub(super) async fn pair_node(state: &AppState) -> String {
         let created = crate::remote::create_pairing_code_of_kind(
             &state.pool,
             ApiTokenLevel::ReadOnly,
@@ -528,7 +530,7 @@ mod tests {
 
     /// A central with project `app` registered by `node-a` then `node-b`, and a node device bound
     /// to each. Returns the state, the gateway key, the two sessions and the project uid.
-    async fn holder_fixture() -> (AppState, String, String, String, String) {
+    pub(super) async fn holder_fixture() -> (AppState, String, String, String, String) {
         let state = test_state().await;
         role::set(&state.pool, Role::Central).await.unwrap();
         let remote = Some("https://h/x/app");

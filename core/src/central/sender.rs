@@ -11,6 +11,8 @@ use async_trait::async_trait;
 use sqlx::SqlitePool;
 
 use super::PROTOCOL_VERSION;
+pub use super::context::pull::ContextPage;
+use super::context::pull::context_step;
 use super::ingest::{Item, PushReply};
 use super::link::{NodeCredentials, NodeLink, OsNodeCredentials, node_headers};
 use super::outbox::{self, Pending};
@@ -92,6 +94,13 @@ pub trait Central: Send + Sync {
     async fn rules(&self) -> Result<Rules, PushError>;
     /// The central's project registry, as this node's device may read it.
     async fn registry(&self) -> Result<RegistryView, PushError>;
+    /// One page of a project's context log after `after` (`GET /central/context`).
+    async fn context(
+        &self,
+        project_uid: &str,
+        after: i64,
+        limit: u32,
+    ) -> Result<ContextPage, PushError>;
 }
 
 /// The real central, over the node's link and the remote gateway.
@@ -180,6 +189,35 @@ impl Central for HttpCentral {
             .await
             .map_err(|_| PushError::Refused(status.as_u16()))
     }
+
+    async fn context(
+        &self,
+        project_uid: &str,
+        after: i64,
+        limit: u32,
+    ) -> Result<ContextPage, PushError> {
+        let mut url = reqwest::Url::parse(&format!("{}/api/central/context", self.link.origin))
+            .map_err(|_| PushError::Unreachable)?;
+        url.query_pairs_mut()
+            .append_pair("project_uid", project_uid)
+            .append_pair("after", &after.to_string())
+            .append_pair("limit", &limit.to_string());
+        let response = self
+            .http
+            .get(url)
+            .headers(self.headers()?)
+            .send()
+            .await
+            .map_err(|_| PushError::Unreachable)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(PushError::Refused(status.as_u16()));
+        }
+        response
+            .json()
+            .await
+            .map_err(|_| PushError::Refused(status.as_u16()))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -211,6 +249,10 @@ async fn tick_limited(
     max_bytes: usize,
 ) -> sqlx::Result<TickOutcome> {
     backoff.ticks += 1;
+
+    // Version what changed on disk, pull the followed projects and settle the local ones: every
+    // tick, whatever the outbox holds.
+    context_step(pool, central).await;
 
     // After an `Outdated` verdict nothing is pushed until the central's rules accept this protocol.
     if rules::stored_verdict(pool).await? == Some(Verdict::Outdated) {
@@ -496,6 +538,15 @@ mod tests {
                 .unwrap()
                 .clone()
                 .ok_or(PushError::Unreachable)
+        }
+
+        async fn context(
+            &self,
+            _project_uid: &str,
+            _after: i64,
+            _limit: u32,
+        ) -> Result<ContextPage, PushError> {
+            Err(PushError::Unreachable)
         }
     }
 

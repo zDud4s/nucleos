@@ -37,7 +37,8 @@ const REMOTE_SELF_ROUTES: &[(Method, &str)] = &[
 ];
 
 /// What a node daemon's device reaches, and nothing else: hello, the metric push, the rules, the
-/// registry and the holder move (a node may only name its own machine there). Not even
+/// registry, the holder move (a node may only name its own machine there) and the context pull.
+/// Not even
 /// [`REMOTE_SELF_ROUTES`]: a node is a machine, not someone logged in.
 pub const NODE_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/central/hello"),
@@ -45,6 +46,7 @@ pub const NODE_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/central/rules"),
     (Method::GET, "/central/registry"),
     (Method::POST, "/central/holder/move"),
+    (Method::GET, "/central/context"),
 ];
 
 /// Routes inside admin segments that no device reaches, whatever its level. `POST
@@ -167,6 +169,7 @@ mod node_tests {
     #[test]
     fn a_node_device_reaches_only_the_node_routes() {
         assert!(NODE_ROUTES.contains(&(Method::POST, "/central/holder/move")));
+        assert!(NODE_ROUTES.contains(&(Method::GET, "/central/context")));
         for (method, route) in NODE_ROUTES {
             assert!(
                 remote_device_permits(ApiTokenLevel::ReadOnly, false, true, method, route),

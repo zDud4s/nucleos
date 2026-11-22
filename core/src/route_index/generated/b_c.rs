@@ -417,6 +417,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "post_capture_dismiss",
     },
     RouteEntry {
+        method: "GET",
+        path: "/central/context",
+        purpose: "Get context.",
+        body: Body::None,
+        handler: "get_context",
+    },
+    RouteEntry {
         method: "POST",
         path: "/central/hello",
         purpose: "Post hello.",

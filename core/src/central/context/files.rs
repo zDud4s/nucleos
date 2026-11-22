@@ -341,6 +341,94 @@ pub async fn scan_all(pool: &SqlitePool) -> Result<u32, ScanError> {
     Ok(total)
 }
 
+/// Stores a version pulled from the central: replicated already (`central_seq`, `fork` as the
+/// central logged them), no `project_uid` (a node keys by its local project), never queued in the
+/// outbox, so it cannot echo back. Idempotent by `version_id`. Returns whether a row was added.
+pub(crate) async fn insert_pulled(
+    conn: &mut SqliteConnection,
+    v: &FileVersion,
+    central_seq: i64,
+    fork: bool,
+) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "INSERT OR IGNORE INTO context_files \
+         (version_id, project_id, rel_path, sha256, content, origin_machine_id, \
+          parent_version_id, central_seq, fork, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&v.version_id)
+    .bind(&v.project_id)
+    .bind(&v.rel_path)
+    .bind(&v.sha256)
+    .bind(&v.content)
+    .bind(&v.origin_machine_id)
+    .bind(&v.parent_version_id)
+    .bind(central_seq)
+    .bind(i64::from(fork))
+    .bind(&v.created_at)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// An own version came back in the log: its pending row gets the `central_seq` and `fork` the
+/// central gave it. An UPDATE, never an enqueue. Returns whether a pending row matched.
+pub(crate) async fn stamp_pending(
+    conn: &mut SqliteConnection,
+    version_id: &str,
+    central_seq: i64,
+    fork: bool,
+) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE context_files SET central_seq = ?, fork = ? \
+         WHERE version_id = ? AND central_seq IS NULL",
+    )
+    .bind(central_seq)
+    .bind(i64::from(fork))
+    .bind(version_id)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// R-N: the central writes no log row for a version whose sha equals its head (a `Duplicate`), so a
+/// node's pending version of that content would keep `central_seq` NULL for good, `materialize`
+/// would skip its path and a later edit would fork. A pending version whose sha equals the pulled
+/// head is settled: its children are re-parented onto the head and it is dropped (its outbox row
+/// then has no source and is acknowledged without a push). Only the oldest pending version of a
+/// path settles (its parent is not itself pending), so a revert behind an unsent edit is kept.
+/// Returns how many it settled.
+pub(crate) async fn settle_pending_duplicates(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+) -> sqlx::Result<u32> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT p.version_id, h.version_id FROM context_files p \
+         JOIN context_files h ON h.project_id = p.project_id AND h.rel_path = p.rel_path \
+          AND h.sha256 = p.sha256 AND h.fork = 0 AND h.central_seq = ( \
+              SELECT MAX(x.central_seq) FROM context_files x \
+              WHERE x.project_id = p.project_id AND x.rel_path = p.rel_path \
+                AND x.fork = 0 AND x.central_seq IS NOT NULL) \
+         WHERE p.project_id = ? AND p.central_seq IS NULL AND p.fork = 0 \
+           AND NOT EXISTS (SELECT 1 FROM context_files a \
+                           WHERE a.version_id = p.parent_version_id AND a.central_seq IS NULL)",
+    )
+    .bind(project_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (pending, head) in &rows {
+        sqlx::query("UPDATE context_files SET parent_version_id = ? WHERE parent_version_id = ?")
+            .bind(head)
+            .bind(pending)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM context_files WHERE version_id = ? AND central_seq IS NULL")
+            .bind(pending)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(u32::try_from(rows.len()).unwrap_or(u32::MAX))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

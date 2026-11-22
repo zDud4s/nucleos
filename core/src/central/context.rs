@@ -11,4 +11,5 @@ pub mod files;
 pub mod legacy;
 pub mod log;
 pub mod paths;
+pub mod pull;
 pub mod view;
