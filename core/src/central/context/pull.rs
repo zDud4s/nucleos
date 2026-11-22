@@ -254,7 +254,9 @@ fn entry_of(item: &ContextItem) -> Option<Entry> {
 /// oversize one is dropped), the sha is recomputed from the content.
 fn version_of(item: &ContextItem) -> Option<FileVersion> {
     let p = &item.payload;
-    let content = p["content"].as_str().filter(|c| c.len() <= MAX_FILE_BYTES)?;
+    let content = p["content"]
+        .as_str()
+        .filter(|c| c.len() <= MAX_FILE_BYTES)?;
     let rel_path = safe_rel_path(p["rel_path"].as_str()?).ok()?;
     Some(FileVersion {
         version_id: p["version_id"]

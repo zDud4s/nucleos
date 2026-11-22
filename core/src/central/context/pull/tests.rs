@@ -405,7 +405,10 @@ async fn a_page_is_cut_at_the_item_and_byte_limits() {
     drop(conn);
     let items = page(&central, "small", 0, 500).await.unwrap();
     assert_eq!((items.items.len(), items.head), (200, 205));
-    assert_eq!(page(&central, "small", 0, 10).await.unwrap().items.len(), 10);
+    assert_eq!(
+        page(&central, "small", 0, 10).await.unwrap().items.len(),
+        10
+    );
     let tail = page(&central, "small", 200, 500).await.unwrap();
     assert_eq!(tail.items.len(), 5);
     // Two 500 kB payloads fit under 1 MiB, the third does not.
