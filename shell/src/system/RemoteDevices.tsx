@@ -84,7 +84,7 @@ export function RemoteDevices() {
   return (
     <Panel
       title="Remote devices"
-      aside={
+      tip={
         <Tip
           name="About pairing a device"
           tip={`Pair a browser on another device. Create a code here, then enter it on that device. The ${level === "owner" ? "Owner" : level} level ${LEVEL_HINT[level]}`}
@@ -207,18 +207,19 @@ function SetupWizard({ setup }: { setup: RemoteSetup }) {
   if (setup.enabled) {
     return (
       <div className="sy-note">
-        <p>
-          Remote access is on at <strong>{setup.public_origin}</strong>.
-          {setup.serving ? " Tailscale is publishing it." : ""}
-        </p>
+        <div className="sy-remote-on">
+          <p title={setup.serving ? "Tailscale is publishing it." : undefined}>
+            Remote access is on at <strong>{setup.public_origin}</strong>
+          </p>
+          <Button
+            variant="ghost"
+            disabled={disable.isPending}
+            onClick={() => disable.mutate()}
+          >
+            Turn off remote access
+          </Button>
+        </div>
         {exposed}
-        <Button
-          variant="ghost"
-          disabled={disable.isPending}
-          onClick={() => disable.mutate()}
-        >
-          Turn off remote access
-        </Button>
         {disable.isError && <ErrorNote>remote access was not turned off</ErrorNote>}
       </div>
     );

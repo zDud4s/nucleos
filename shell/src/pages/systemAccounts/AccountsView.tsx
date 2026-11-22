@@ -13,7 +13,7 @@ import {
 import { isApiRefusal } from "../../data/client";
 import { resetsIn } from "../../chats/AccountChip";
 import { percentText } from "../../lib/format";
-import { Badge, Button, ErrorNote, Field, Quiet, RefusalNote, Select, Skeleton } from "../../ui";
+import { Badge, Button, ErrorNote, Field, RefusalNote, Select, Skeleton, StateView, Tip } from "../../ui";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -257,7 +257,10 @@ export function AccountsView() {
   return (
     <div className="ac-page">
       <div className="ac-toolbar">
-        <Field label="Default account" helper="Used when a chat's account chip is on Auto.">
+        <Field
+          label="Default account"
+          helper={<Tip name="About the default account" persist tip="Used when a chat's account chip is on Auto." />}
+        >
           <Select
             value={options.some((o) => o.value === current) ? current : "auto"}
             onChange={(event) => setDefault.mutate(event.target.value)}
@@ -272,7 +275,7 @@ export function AccountsView() {
       {setDefault.isError ? <div role="alert" className="ac-error">The default could not be saved.</div> : null}
 
       {list.length === 0 ? (
-        <Quiet says="No accounts yet">Add one to start the pool.</Quiet>
+        <StateView kind="empty" size="inline" title="No accounts yet" />
       ) : (
         <div className="ac-grid">
           {list.map((account) => (
