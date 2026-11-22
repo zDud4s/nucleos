@@ -368,7 +368,9 @@ pub async fn authenticate(
     let created = parse_stamp(&created_text).ok_or(SessionError::Invalid)?;
     let seen = seen_text.as_deref().and_then(parse_stamp);
 
-    if now >= created + SESSION_ABSOLUTE {
+    // A node device is a daemon, not a person at a browser: it has no one to re-pair it every 30
+    // days, so only the sliding idle window applies to it.
+    if kind != KIND_NODE && now >= created + SESSION_ABSOLUTE {
         return Err(SessionError::Invalid);
     }
     if now - seen.unwrap_or(created) > SESSION_IDLE {
@@ -763,6 +765,39 @@ mod tests {
         let end = t0() + SESSION_ABSOLUTE;
         assert!(matches!(
             authenticate(&pool, &busy.session, end).await,
+            Err(SessionError::Invalid)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_node_session_has_no_absolute_cap_but_still_expires_when_idle() {
+        let pool = pool().await;
+        let code = create_pairing_code_of_kind(
+            &pool,
+            ApiTokenLevel::ReadOnly,
+            false,
+            KIND_NODE,
+            "tower",
+            t0(),
+        )
+        .await
+        .unwrap();
+        let node = exchange(&pool, &code.code, t0()).await.unwrap();
+        // Used every week, it keeps authenticating well past the 30 days a browser gets.
+        for week in 1..=8 {
+            let at = t0() + Duration::days(7 * week);
+            assert!(authenticate(&pool, &node.session, at).await.is_ok(), "week {week}");
+        }
+        // Idle for longer than the idle window, it ends.
+        let idle_at = t0() + Duration::days(56) + SESSION_IDLE + Duration::seconds(1);
+        assert!(matches!(
+            authenticate(&pool, &node.session, idle_at).await,
+            Err(SessionError::Invalid)
+        ));
+        // An owner browser session still ends at 30 days (see the test above for the browser path).
+        let owner = paired_with(&pool, ApiTokenLevel::Admin, true).await;
+        assert!(matches!(
+            authenticate(&pool, &owner.session, t0() + SESSION_ABSOLUTE).await,
             Err(SessionError::Invalid)
         ));
     }

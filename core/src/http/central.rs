@@ -594,4 +594,29 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(role::get(&pool).await.unwrap(), Role::Unset);
     }
+
+    #[tokio::test]
+    async fn the_real_router_refuses_new_runs_with_409_while_the_node_is_outdated() {
+        let state = test_state().await;
+        let pool = state.pool.clone();
+        crate::central::role::set(&pool, Role::Node).await.unwrap();
+        crate::central::meta_set(&pool, crate::central::LINK_KEY, "https://central.example")
+            .await
+            .unwrap();
+        crate::central::rules::store_verdict(&pool, crate::central::rules::Verdict::Outdated)
+            .await
+            .unwrap();
+        let app = crate::http::build_router(state);
+        let (status, text) = send(
+            &app,
+            "POST",
+            "/runs",
+            CONTROL,
+            None,
+            Some(serde_json::json!({ "prompt": "hello" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert_eq!(json(&text)["error"], "protocol_outdated");
+    }
 }
