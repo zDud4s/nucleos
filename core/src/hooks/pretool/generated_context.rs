@@ -16,7 +16,7 @@ the ids with `context_list`).";
 /// A path spelled lexically: `\` read as `/`, `.` and empty parts dropped, `..` applied, and case
 /// folded on Windows only (a Unix filesystem tells `A` from `a`).
 fn lexical_key(path: &str) -> String {
-    let unified = path.replace('\', "/");
+    let unified = path.replace('\\', "/");
     let mut parts: Vec<&str> = Vec::new();
     for part in unified.split('/') {
         match part {
@@ -65,12 +65,12 @@ pub(super) fn write_decision(
     let state_dir = crate::agents::prefix::state_dir_for(
         &crate::agents::prefix::project_root_from(cwd).unwrap_or_else(|| cwd.to_path_buf()),
     )?;
-    let cwd_text = cwd.to_string_lossy().replace('\', "/");
+    let cwd_text = cwd.to_string_lossy().replace('\\', "/");
     let hit = ["file_path", "notebook_path"]
         .iter()
         .filter_map(|key| payload.tool_input.get(*key).and_then(Value::as_str))
         .any(|path| {
-            let path = path.replace('\', "/");
+            let path = path.replace('\\', "/");
             let full = if is_absolute_path(&path) {
                 path
             } else {
