@@ -3829,10 +3829,10 @@ mod tests {
             .unwrap()
     }
 
-    /// Gap 3. A start the disk alone refuses is remembered and asked about once, without parking
-    /// the caller; the agent still gets its 409.
+    /// A start the disk alone refuses is a congestion wait: remembered and answered 200 `pending`,
+    /// with no owner decision and nobody parked.
     #[tokio::test]
-    async fn branch_start_refused_for_disk_alone_records_a_pending_start_and_asks_once() {
+    async fn branch_start_refused_for_disk_alone_records_a_pending_start_without_asking() {
         let state = test_state().await;
         seed_job(
             &state.pool,
@@ -3851,7 +3851,8 @@ mod tests {
             branch_start_body("big", HUGE_LAYER),
         )
         .await;
-        assert_error(&first, StatusCode::CONFLICT);
+        assert_eq!(first.0, StatusCode::OK, "{:?}", first.1);
+        assert_eq!(first.1["pending"], json!(true), "{:?}", first.1);
 
         // The pending start is stored under the manifest, with the body to replay.
         let job = loaded(&state.pool, JOB).await;
@@ -3863,33 +3864,18 @@ mod tests {
         assert_eq!(record["prompt"], json!("Do not run."), "{record}");
         assert_eq!(record["paths"], json!([CODE_PATH]), "{record}");
 
-        // One open decision on this tree and one feed line; nobody is parked.
-        assert_eq!(
-            table_rows(&state.pool, "decisions").await,
-            decisions_before + 1
-        );
-        let open: Vec<(String, String)> =
-            sqlx::query_as("SELECT tree_id, status FROM decisions WHERE tree_id IS NOT NULL")
-                .fetch_all(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(open, vec![(JOB.to_owned(), "open".to_owned())]);
-        let lines: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM feed WHERE kind = 'work_tree_parked'")
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(lines, 1);
+        // No decision is opened and nobody is parked.
+        assert_eq!(table_rows(&state.pool, "decisions").await, decisions_before);
         assert!(job.manifest.branches.values().all(|b| b.state != "parked"));
 
-        // The same refusal again keeps one record and asks no second time.
+        // The same refusal again keeps one record.
         let again = post(
             &app,
             &branch_start_uri(JOB),
             branch_start_body("big", HUGE_LAYER),
         )
         .await;
-        assert_error(&again, StatusCode::CONFLICT);
+        assert_eq!(again.0, StatusCode::OK, "{:?}", again.1);
         let job = loaded(&state.pool, JOB).await;
         assert_eq!(
             job.manifest.extra["pending_starts"]
@@ -3898,10 +3884,7 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(
-            table_rows(&state.pool, "decisions").await,
-            decisions_before + 1
-        );
+        assert_eq!(table_rows(&state.pool, "decisions").await, decisions_before);
     }
 
     /// A refusal that is not the disk's alone stays exactly as it is today: nothing is stored.
