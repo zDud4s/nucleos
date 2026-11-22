@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Inbox } from "lucide-react";
 import {
   answerableCount,
   fenceParkFiles,
@@ -30,9 +31,23 @@ export function OwnerDecisionsInbox() {
 
   return (
     <>
-      <Button variant="ghost" onClick={() => setOpen(true)}>
-        Decisions{count === undefined ? "" : ` ${count}`}
-      </Button>
+      {/* A boxed mark like System and Notifications: the word lives in the name and the title. */}
+      <button
+        type="button"
+        className="app-notify"
+        aria-haspopup="dialog"
+        aria-label={count === undefined || count === 0 ? "Decisions" : `Decisions, ${count} waiting`}
+        title="Decisions"
+        onClick={() => setOpen(true)}
+      >
+        <Inbox className="app-notify-glyph" strokeWidth={1.5} aria-hidden="true" />
+        <span className="app-notify-label">Decisions</span>
+        {count !== undefined && count > 0 ? (
+          <span className="app-notify-count" aria-hidden="true">
+            {count}
+          </span>
+        ) : null}
+      </button>
       <Modal open={open} onOpenChange={setOpen} title="Decisions" size="lg">
         {decisions.isError ? <ErrorNote>The open decisions could not be read.</ErrorNote> : null}
         {decisions.data !== undefined && decisions.data.length === 0 ? (

@@ -21,7 +21,7 @@ Dark is the base, light the override (`prefers-color-scheme`). Only colour and s
 | Ground | `--bg` #0a0c0f, `--surface` #0f1217 (cards), `--surface-raised` #161a21 (hover, active row), `--surface-sunken` #07090c (notch, wells), `--surface-rail` #0d0f13 (sidebar) |
 | Edges | `--border` #232933 (card), `--border-strong` #2a313d (hover, top edge of a stat), `--border-row` #1b2028 (rows inside a card), `--border-field` (form controls) |
 | Text | `--text`, `--text-muted`, `--text-faint` (all AA on every ground) |
-| Brand | `--accent` only for links, focus ring, the active-nav edge. Never a state |
+| Brand | `--accent` (cyan) is the theme's identity (owner, 2026-11-22). Allowed: links, the logo and wordmark, the current location (sidebar active row's icon, edge and quiet fill, plus the existing current-row exceptions), the contacts avatar. Never a status colour (ok, error, pending have their own tones) and never loose decoration (shadows, borders, headings). `reserved-cyan.test.ts` enforces it: a new use needs an entry there with a reason |
 | State | seven tones `--tone-{active,shadow,off,pending,paused,danger,info}-{fg,bg,border}` plus `awaiting` |
 | Type | display `--font-display` (titles, empty-state headings), body `--font-body`, figures `--font-mono`. Scale `--text-xs` 11 / `sm` 13 / `base` 15 / `md` 16 / `lg` 18 / `xl` 22 / `2xl` 28 / `3xl` 36px; weights 400/500/600/700 |
 | Spacing | 4px grid `--space-1..8`. B2 aliases: `--page-pad`, `--section-gap` (18px), `--card-pad` (18x20px) |
@@ -42,9 +42,9 @@ Elevation rule: a card at rest has **no shadow**. Shadow means "this rose" or "t
 
 Kept from `src/app/QuotaNotch.tsx`; B2 only restyles it.
 
-- A rail on the right edge in a reserved gutter (`--gutter-notch`, 46px in the design board; the app still reserves `app-main-notched` 4.5rem until the geometry migrates). Ground `--surface-sunken`, hairline `--border`, rounded on the page side.
-- One two-track ring per provider: outer 7d, inner 5h. Under it the fullest live window's percent and its name.
-- Hover or focus opens a bubble to the left, tail on the ring: both windows with reset text, bar, percent, fidelity, and the two controls (refresh, keep in front). Opens after a linger, closes on leave.
+- A rail on the right edge in a reserved gutter (`--gutter-notch`, 46px; `.app-main-notched` reserves exactly that, in every host). The rail is 46px wide with a 1px `--border-strong` hairline, 12px corners on the page side, no flares, a soft shadow cast toward the page. Ground `--surface-sunken`. A hairline separates two providers.
+- One two-track ring per provider: 32px, 2.5px tracks 2px apart (`Ring` `stroke`/`gap`), outer 7d, inner 5h, a 10px provider mark in the hole. Under it the fullest live window's percent (mono 11px) over its name (9.5px).
+- Hover or focus opens a bubble to the left, tail on the ring: a 262px card on `--surface`, 10px corners, a 9px tail. Both windows with reset text, bar (5px, 2px corners, quarter ticks), percent, fidelity, and the two controls (refresh, keep in front). Opens after a linger, closes on leave.
 - Tone follows pacing: info below the pace line, pending near it, danger over. Unread is a dashed track and an em dash, never zero.
 - Moving or floating the notch must not move the page.
 
@@ -100,3 +100,17 @@ Rules (owner, not negotiable):
 ## 8. Migrating a screen to B2
 
 Use the tokens and `ui-` primitives; delete the screen's own card shadows, radii and fixed pixel gaps; replace spinners and "Loading..." text with `Skeleton` or `LogoMark`; replace bespoke empty/error blocks with `StateView`; move explanations behind `Tip`/`Term`; add `.ui-lift` to cards that are links.
+
+## 9. The sidebar
+
+`src/app/Sidebar.tsx`, styled in the rail block of `src/b2.css`. Every route in `nav.ts` stays; the keyboard model (arrows, Home/End, Enter, Ctrl+P) and the a11y names are unchanged.
+
+- **Width and ground.** 248px open, `--nav-shut` (56px) collapsed, `--surface-rail`, a hairline on the page side. Collapse is by icons only; the slide and the axis arithmetic are the old ones.
+- **Brand row.** Static `LogoMark` (34px, no glow), the wordmark `NucleOS` in `--accent` (the one text spend of it) over the daemon's name in faint text, the collapse arrow at the end. Collapsed, the mark alone is the button that expands.
+- **Project switcher.** A card under the brand: a 10px small-caps "Project" over the name, a dot for the mode (its word is the `title`), a chevron. The panel and Ctrl+P are unchanged. Not drawn when collapsed (Ctrl+P expands first).
+- **Brand band (the top row, the switcher itself).** A faint cyan-tinted gradient ground with a hairline under it; the logo (or the project's initial and mode dot, on the mode's own tone) in a 34px tile with a soft cyan halo, the wordmark `NucleOS` in `--accent` (the project's name in white), a boxed chevron at the end. Second line, muted: "N projects" outside a project, "<mode> · N projects" inside. Collapsed: the logo tile alone. The owner's choice M2, 2026-11-22.
+- **Groups.** Operate, Work, Pillars; label 11px uppercase, tracking .08em, faint. Groups sit `--space-3` apart.
+- **Rows.** 28px, 13px label, 17px lucide icon at stroke 1.7, 11px gap, 1px between rows. Hover `--surface-raised`. Active: `--surface-raised` ground, the icon and the 2px left edge in `--accent`, label at full ink.
+- **Counts.** A solid pill in the pending tone (`--tone-pending-fg`), mono 11px. A dot for an alert (System).
+- **Footer.** Pinned, never inside the scroller. System, Notifications and Decisions are one row of three boxed 34px tiles (marks only, word in the name and title; Decisions carries a pending-tone count only when above zero), then the kill switch. Collapsed, the three stack as icons.
+- **Beside the notch.** The sidebar and the notch never touch: the notch lives in the 46px gutter at the right edge of the page area, the sidebar on the left.
