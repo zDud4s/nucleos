@@ -508,6 +508,8 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         role::set(&pool, Role::Node).await.unwrap();
         join(&pool).await;
+        // The guard only applies to a machine that has an id (one that was ever registered).
+        crate::machine_id::get_or_create(&pool).await.unwrap();
         // A registry copy in which another machine holds `app`.
         let central = crate::testdb::fresh_pool().await;
         role::set(&central, Role::Central).await.unwrap();

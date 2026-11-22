@@ -216,10 +216,12 @@ pub(crate) mod tests {
     pub(crate) fn link_dir(target: &Path, link: &Path) {
         #[cfg(windows)]
         {
+            // `mklink` reads a `/` in a path as a switch, so both paths get backslashes.
+            let win = |p: &Path| std::path::PathBuf::from(p.to_string_lossy().replace('/', "\\"));
             let status = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
-                .arg(link)
-                .arg(target)
+                .arg(win(link))
+                .arg(win(target))
                 .output()
                 .unwrap()
                 .status;
