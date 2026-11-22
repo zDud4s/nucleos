@@ -109,14 +109,24 @@ function renderMail(initialPath = "/mail") {
 
 describe("Mail — panel order", () => {
   it("puts the queue first and configuration last", async () => {
+    daemon.apiFetch.mockImplementation(mailFetch(mailWorld({ queue: [queuedEmail({ id: 1 })] })));
+
+    await renderMail();
+
+    const list = await screen.findByRole("list", { name: "Mail queue" });
+    const heading = await screen.findByRole("heading", { level: 2, name: "Configuration" });
+    const headings = [...document.querySelectorAll("h2")].map((entry) => entry.textContent);
+    expect(headings).toEqual(["Configuration"]);
+    expect(list.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("says an empty queue with a way to look again", async () => {
     daemon.apiFetch.mockImplementation(mailFetch(mailWorld()));
 
     await renderMail();
 
-    await screen.findByRole("heading", { level: 2, name: "Queue" });
-    const headings = [...document.querySelectorAll("h2")].map((heading) => heading.textContent);
-    expect(headings[0]).toBe("Queue");
-    expect(headings[headings.length - 1]).toBe("Configuration");
+    expect(await screen.findByText("The inbound queue is empty", { selector: "b" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeDefined();
   });
 });
 
@@ -245,13 +255,13 @@ describe("Mail — a triage refusal", () => {
 /* ----------------------------------------------- the action and the filter -- */
 
 describe("Mail — the triage button and the class filter", () => {
-  it("keeps the triage button in the Queue heading, above the list", async () => {
+  it("keeps the triage button in the page header, above the list", async () => {
     daemon.apiFetch.mockImplementation(mailFetch(mailWorld({ queue: [queuedEmail({ id: 1 })] })));
 
     await renderMail();
 
     const button = await screen.findByRole("button", { name: "Run triage now" });
-    expect(button.closest("section")?.querySelector("h2")?.textContent).toBe("Queue");
+    expect(button.closest("header")?.querySelector("h1")?.textContent).toBe("Mail");
     expect(screen.queryByRole("heading", { level: 2, name: "Triage" })).toBeNull();
   });
 
@@ -296,11 +306,11 @@ describe("Mail — the untriaged count", () => {
 
     // The queue has not answered yet — there is nothing to have measured a
     // count from, and a badge here would be a claim nobody checked.
-    expect(screen.queryByText(/untriaged/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Not triaged/ })).toBeNull();
 
     resolveQueue([queuedEmail({ id: 1, triage_class: null })]);
 
-    expect(await screen.findByText(/untriaged/)).toBeDefined();
+    expect(await screen.findByRole("button", { name: /Not triaged/ })).toBeDefined();
   });
 });
 
