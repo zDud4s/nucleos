@@ -1,6 +1,6 @@
 -- Central and nodes, phase 1 fix: make the outbox `seq` monotonic across acks.
 --
--- 0322 started every fresh outbox row at seq 1 and the ack deletes the row, so a source row changed
+-- 0323 started every fresh outbox row at seq 1 and the ack deletes the row, so a source row changed
 -- again after an ack was queued with a seq lower than the one the central had stored, and the
 -- central (which keeps a state row only when `seq >=` its stored one) dropped the change while still
 -- acknowledging it. A new row now starts at the current unix time in milliseconds, and a change to a

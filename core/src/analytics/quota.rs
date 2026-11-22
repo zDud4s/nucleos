@@ -1,6 +1,6 @@
 //! The recorded quota history as one series per provider window (spec §6, `GET /analytics/quota`).
 //! Rows are written by `quota::record` (migration 0199); this module only reads them. On a central
-//! it reads `unified_quota_history` (0325): its own points and every node's, each machine its own
+//! it reads `unified_quota_history` (0326): its own points and every node's, each machine its own
 //! series, because two machines' windows are two different quotas.
 
 use serde::Serialize;

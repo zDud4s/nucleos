@@ -1,6 +1,6 @@
 //! The node's outbox: the queue of replicated row changes waiting to be pushed to the central.
 //!
-//! Rows are queued by triggers (migration 0322) inside the writer's own transaction; this module
+//! Rows are queued by triggers (migration 0323) inside the writer's own transaction; this module
 //! only reads and settles the queue. A row is identified by `(kind, source_id)` and carries a `seq`
 //! that grows on every change, so an ack of an older push never deletes a newer change.
 

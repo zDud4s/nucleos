@@ -98,7 +98,7 @@ const PROJECT_SCOPED: &[&str] = &[
     // take it, and a re-added folder must not show red streaks from a repository nobody has now.
     "postgate_transitions",
     "project_commands",
-    // What this node last told its central about the project (migration 0324): it goes with the
+    // What this node last told its central about the project (migration 0325): it goes with the
     // project, and re-adding the folder sends a fresh one.
     "project_descriptors",
     // The same species as its neighbours, and the resurrection argument below bites hardest here:

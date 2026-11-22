@@ -62,7 +62,7 @@ pub fn day_of(timestamp: &str) -> &str {
 
 /// Every run that completed in `[from, to)`, for one project or for all, on every machine or on
 /// the one `machine` names (an unknown id answers nothing). Replicated runs of the nodes are read
-/// through `unified_runs` (migration 0323); with no replicas that is exactly `runs`.
+/// through `unified_runs` (migration 0324); with no replicas that is exactly `runs`.
 ///
 /// `from`/`to` are `YYYY-MM-DD` day bounds: a day string sorts before every timestamp of that day
 /// and after every timestamp of the day before, so the comparison is exact whatever offset spelling

@@ -1,5 +1,5 @@
 //! The central's receiving side: applies the batches its nodes push, idempotently, into
-//! `replica_rows` (migration 0323), and sums native and replicated runs together.
+//! `replica_rows` (migration 0324), and sums native and replicated runs together.
 //!
 //! The machine a row is stored under is always the authenticated node device's, never anything the
 //! payload claims. State kinds are replaced only by an equal or newer `seq`, so a late duplicate

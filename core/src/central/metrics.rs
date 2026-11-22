@@ -1,6 +1,6 @@
 //! What the central's metric screens read beyond its own tables: the machines it can name, and the
 //! per-day devtime rows the nodes replicated (`replica_rows` kind `devtime_sessions`, migration
-//! 0323). The runs and quota figures are plain SQL over the `unified_*` views (0323, 0325); the
+//! 0324). The runs and quota figures are plain SQL over the `unified_*` views (0324, 0326); the
 //! devtime day rows need `json_each`, so they are expanded here, into the shapes the analytics
 //! assembly already sums.
 

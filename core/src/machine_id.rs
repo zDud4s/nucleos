@@ -95,7 +95,7 @@ mod tests {
         assert_eq!(get_or_create(&second_pool).await.unwrap(), first);
     }
 
-    /// One row in each replicated table, written the way a pre-0320 install wrote them.
+    /// One row in each replicated table, written the way a pre-0321 install wrote them.
     async fn insert_old_rows(pool: &SqlitePool) {
         let pool = pool.clone();
         sqlx::query("INSERT INTO runs (prompt, status, created_at) VALUES ('p', 'completed', 't')")

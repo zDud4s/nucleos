@@ -13,7 +13,7 @@
 -- `outbox::enqueue_history`.
 --
 -- The UPDATE triggers name their columns. `runs` streams stdout, stderr and thought for the whole
--- life of a run, and the machine-id stamping triggers (0320) update `machine_id` right after an
+-- life of a run, and the machine-id stamping triggers (0321) update `machine_id` right after an
 -- insert; neither may re-enqueue a row.
 
 CREATE TABLE outbox (

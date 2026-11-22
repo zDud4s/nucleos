@@ -1,8 +1,8 @@
 -- Central and nodes, phase 1: the quota and devtime figures of this machine and of every node,
--- one shape. `unified_runs` (0323) is the same idea for runs; these live apart because they need
+-- one shape. `unified_runs` (0324) is the same idea for runs; these live apart because they need
 -- kinds only the analytics screens read.
 --
--- `quota_history` is not stamped with a machine id (0320 stamps four tables only), so its native
+-- `quota_history` is not stamped with a machine id (0321 stamps four tables only), so its native
 -- rows take this daemon's id from `schema_meta`. The views only read `replica_rows`, which is empty
 -- on a node and on a central nobody joined: there every view equals its native table.
 
