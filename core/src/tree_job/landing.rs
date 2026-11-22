@@ -431,7 +431,7 @@ pub(super) fn stored_request_id(branch: &Branch, key: &str) -> Option<i64> {
     branch.extra.get(key).and_then(Value::as_i64)
 }
 
-async fn request_is_live(pool: &SqlitePool, id: i64) -> Result<bool, LandingError> {
+pub(super) async fn request_is_live(pool: &SqlitePool, id: i64) -> Result<bool, LandingError> {
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM vcs_requests WHERE id = ?")
         .bind(id)
         .fetch_optional(pool)
