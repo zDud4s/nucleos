@@ -51,7 +51,7 @@ pub fn resolve_account(
     let mut best: Option<(usize, &str)> = None;
     for account in accounts
         .iter()
-        .filter(|a| a.engine == crate::engines::EngineId::CLAUDE.as_str())
+        .filter(|a| a.engine == crate::accounts::adapters::claude::ENGINE)
     {
         let dir = match account.credential_locator.as_deref() {
             Some(locator) if !locator.trim().is_empty() => parts(locator),
