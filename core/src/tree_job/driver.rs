@@ -471,7 +471,19 @@ async fn at_work(
                 return Ok(());
             }
         }
-        _ => return Ok(()),
+        // No report and no run yet: nothing to do until the node's run starts.
+        None => return Ok(()),
+        // A result this driver has no step for must not stall the branch silently.
+        Some(other) => {
+            tracing::warn!(
+                job = %job.id,
+                branch = name,
+                node = %node,
+                state = other,
+                "tree driver has no step for this node result: the branch is left as it is"
+            );
+            return Ok(());
+        }
     }
     // Rust the branch owns is formatted before its gate, so a rustfmt red does not happen.
     let owned_ctx = super::checkpoint_ctx::for_branch(job, name, false);
