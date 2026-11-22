@@ -230,7 +230,7 @@ fn diff_touches(changed: &[String], ids: &[String]) -> bool {
             id.contains(&path)
                 || (!stem.is_empty()
                     && !GENERIC.contains(&stem.as_str())
-                    && words(&id).iter().any(|word| *word == stem))
+                    && words(&id).contains(&stem))
         })
     })
 }
