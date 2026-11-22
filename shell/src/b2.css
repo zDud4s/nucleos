@@ -103,11 +103,11 @@
 }
 
 .nav-item-active .nav-icon {
-  color: var(--text);
+  color: var(--accent);
 }
 
 .nav-item-active::before {
-  background: var(--text);
+  background: var(--accent);
 }
 
 /* A count that summons wears the pending tone, solid, as the board's pill. */
