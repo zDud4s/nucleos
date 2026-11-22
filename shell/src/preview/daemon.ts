@@ -431,6 +431,7 @@ export function previewQuotaHistory(rawDays: string | null): QuotaHistory {
     since: at(0),
     series: [
       {
+        machine_id: "",
         provider: "anthropic",
         window: "5h",
         fidelity: "official",
@@ -442,6 +443,7 @@ export function previewQuotaHistory(rawDays: string | null): QuotaHistory {
         })),
       },
       {
+        machine_id: "",
         provider: "anthropic",
         window: "7d",
         fidelity: "official",

@@ -304,6 +304,7 @@ describe("AnalyticsView, global", () => {
       since: "2026-08-20T07:12:00Z",
       series: [
         {
+          machine_id: "",
           provider: "anthropic",
           window: "5h",
           fidelity: "official",
@@ -313,6 +314,7 @@ describe("AnalyticsView, global", () => {
           ],
         },
         {
+          machine_id: "",
           provider: "anthropic",
           window: "7d",
           fidelity: "official",
