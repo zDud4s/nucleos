@@ -25,6 +25,8 @@ the contract, not a snapshot.
 | `crates/nucleos-base/src/supervise.rs` | Pure decisions of `--supervise`: which daemon exit is a failure, how long to pause, when to give up. |
 | `crates/nucleos-base/src/backup.rs` | Backup files: takes a consistent snapshot, verifies one, and stages a restore for the next startup to apply. |
 | `central.rs` | Central and nodes: the protocol version, the `schema_meta` keys the feature owns (`central.role`, `central.rules`, `central.rules_copy`, `central.verdict`, `central.link`) and the two helpers that read and write them. Parent of `central/`. |
+| `central/context.rs` | The shared context of a project across machines; module root of `central/context/`. |
+| `central/context/entries.rs` | Memory and decisions as an append-only log (migration 0329): `append` (local; refuses empty, multiline memory, secrets, unknown superseded ids), `insert_remote` (idempotent; a secret is quarantined, not stored), `live`/`superseded` ordered by `(created_at, entry_id)`, `new_entry_id`. |
 | `central/gate.rs` | The protocol gate: `refusal` (node, linked, stored verdict `Outdated`), `gated` routes, the `refuse_outdated` middleware (409 `protocol_outdated`), and `refusal_on` for `concurrency` (`NoRoom::ProtocolOutdated`). Reads the stored verdict only; no network. |
 | `central/ingest.rs` | The central's receiving side: `apply` a node batch idempotently into `replica_rows` (state kinds by `seq`, append-only kinds once; migration 0323), `PushReply`, and `totals` over the `unified_runs` view (native plus replicated runs). |
 | `central/link.rs` | The node side of the link: `join` (pairing code to session, hello, rules copy, `node` role), the `NodeCredentials` trait over the OS credential store, and the origin rule. |

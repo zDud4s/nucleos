@@ -1,0 +1,436 @@
+//! Memory and decisions as an append-only log. An entry is never edited: a correction is a new
+//! entry whose `supersedes` lists the ids it replaces. What no entry supersedes is "live".
+
+use std::fmt;
+
+use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
+
+use crate::governance::redact::redact_secrets;
+
+/// What an entry records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Memory,
+    Decision,
+}
+
+impl EntryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntryKind::Memory => "memory",
+            EntryKind::Decision => "decision",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<EntryKind> {
+        match s {
+            "memory" => Some(EntryKind::Memory),
+            "decision" => Some(EntryKind::Decision),
+            _ => None,
+        }
+    }
+}
+
+/// One row of `context_entries`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub entry_id: String,
+    pub project_id: String,
+    pub kind: EntryKind,
+    pub origin_machine_id: String,
+    pub topic: String,
+    pub body: String,
+    pub supersedes: Vec<String>,
+    pub created_at: String,
+}
+
+/// Why `append` refused.
+#[derive(Debug)]
+pub enum AppendError {
+    EmptyBody,
+    /// A memory topic or body spans more than one line.
+    Multiline,
+    /// The text changes under secret redaction.
+    Secret,
+    /// A superseded id names no entry of the project.
+    UnknownSuperseded(String),
+    Storage(sqlx::Error),
+}
+
+impl fmt::Display for AppendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AppendError::EmptyBody => write!(f, "the entry body is empty"),
+            AppendError::Multiline => write!(f, "a memory topic and body are one line each"),
+            AppendError::Secret => write!(f, "the entry holds something that looks like a secret"),
+            AppendError::UnknownSuperseded(id) => write!(f, "no entry {id} to supersede"),
+            AppendError::Storage(e) => write!(f, "storage error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for AppendError {}
+
+impl From<sqlx::Error> for AppendError {
+    fn from(e: sqlx::Error) -> Self {
+        AppendError::Storage(e)
+    }
+}
+
+/// What `insert_remote` did with an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOutcome {
+    New,
+    Duplicate,
+    Quarantined,
+}
+
+/// A time-ordered, globally unique id: 12 hex digits of `now_ms` then 12 random bytes in hex. Ids
+/// sort by creation time (to the millisecond); `machine_id` is not part of it, the random tail is
+/// what keeps two machines apart.
+pub fn new_entry_id(_machine_id: &str, now_ms: i64) -> String {
+    use rand::RngExt;
+    let tail = rand::rng().random::<[u8; 12]>();
+    let mut id = format!("{:012x}", now_ms.max(0));
+    for b in tail {
+        id.push_str(&format!("{b:02x}"));
+    }
+    id
+}
+
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn changes_under_redaction(s: &str) -> bool {
+    redact_secrets(s) != s
+}
+
+fn has_line_break(s: &str) -> bool {
+    s.contains('\n') || s.contains('\r')
+}
+
+/// Adds one entry authored on this machine. Never edits an existing row.
+pub async fn append(
+    pool: &SqlitePool,
+    project_id: &str,
+    kind: EntryKind,
+    topic: &str,
+    body: &str,
+    supersedes: &[String],
+) -> Result<Entry, AppendError> {
+    if body.trim().is_empty() {
+        return Err(AppendError::EmptyBody);
+    }
+    if kind == EntryKind::Memory && (has_line_break(topic) || has_line_break(body)) {
+        return Err(AppendError::Multiline);
+    }
+    if changes_under_redaction(topic) || changes_under_redaction(body) {
+        return Err(AppendError::Secret);
+    }
+    for id in supersedes {
+        let known: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM context_entries WHERE entry_id = ? AND project_id = ?",
+        )
+        .bind(id)
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await?;
+        if known.is_none() {
+            return Err(AppendError::UnknownSuperseded(id.clone()));
+        }
+    }
+    let machine = crate::machine_id::get_or_create(pool).await?;
+    let entry = Entry {
+        entry_id: new_entry_id(&machine, chrono::Utc::now().timestamp_millis()),
+        project_id: project_id.to_owned(),
+        kind,
+        origin_machine_id: machine,
+        topic: topic.to_owned(),
+        body: body.to_owned(),
+        supersedes: supersedes.to_vec(),
+        created_at: now_rfc3339(),
+    };
+    insert_row(pool, &entry).await?;
+    Ok(entry)
+}
+
+async fn insert_row(pool: &SqlitePool, e: &Entry) -> sqlx::Result<u64> {
+    let supersedes = serde_json::to_string(&e.supersedes).unwrap_or_else(|_| "[]".to_owned());
+    let done = sqlx::query(
+        "INSERT OR IGNORE INTO context_entries \
+         (entry_id, project_id, kind, origin_machine_id, topic, body, supersedes, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&e.entry_id)
+    .bind(&e.project_id)
+    .bind(e.kind.as_str())
+    .bind(&e.origin_machine_id)
+    .bind(&e.topic)
+    .bind(&e.body)
+    .bind(supersedes)
+    .bind(&e.created_at)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// Stores an entry that came from elsewhere (a pull, the central's ingest, a legacy import).
+/// Idempotent by `entry_id`. An entry whose topic or body changes under redaction is not stored:
+/// a `context_quarantine` row records that it was refused, without the text.
+pub async fn insert_remote(pool: &SqlitePool, e: &Entry) -> sqlx::Result<InsertOutcome> {
+    if changes_under_redaction(&e.topic) || changes_under_redaction(&e.body) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO context_quarantine \
+             (item_id, project_id, kind, source, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&e.entry_id)
+        .bind(&e.project_id)
+        .bind(e.kind.as_str())
+        .bind(&e.origin_machine_id)
+        .bind("secret detected in topic or body")
+        .bind(now_rfc3339())
+        .execute(pool)
+        .await?;
+        return Ok(InsertOutcome::Quarantined);
+    }
+    Ok(if insert_row(pool, e).await? == 0 {
+        InsertOutcome::Duplicate
+    } else {
+        InsertOutcome::New
+    })
+}
+
+const COLUMNS: &str = "e.entry_id, e.project_id, e.kind, e.origin_machine_id, e.topic, e.body, \
+                       e.supersedes, e.created_at";
+
+/// True when some entry of the same project lists `e.entry_id` in its `supersedes`.
+const IS_SUPERSEDED: &str = "EXISTS (SELECT 1 FROM context_entries s, json_each(s.supersedes) j \
+     WHERE j.value = e.entry_id AND s.project_id = e.project_id)";
+
+fn entry_of(row: &SqliteRow) -> sqlx::Result<Entry> {
+    let kind: String = row.try_get("kind")?;
+    let supersedes: String = row.try_get("supersedes")?;
+    Ok(Entry {
+        entry_id: row.try_get("entry_id")?,
+        project_id: row.try_get("project_id")?,
+        kind: EntryKind::parse(&kind)
+            .ok_or_else(|| sqlx::Error::Decode(format!("unknown kind {kind}").into()))?,
+        origin_machine_id: row.try_get("origin_machine_id")?,
+        topic: row.try_get("topic")?,
+        body: row.try_get("body")?,
+        supersedes: serde_json::from_str(&supersedes).unwrap_or_default(),
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+async fn list(
+    pool: &SqlitePool,
+    project_id: &str,
+    kind: EntryKind,
+    superseded: bool,
+) -> sqlx::Result<Vec<Entry>> {
+    let not = if superseded { "" } else { "NOT " };
+    let sql = format!(
+        "SELECT {COLUMNS} FROM context_entries e \
+         WHERE e.project_id = ? AND e.kind = ? AND {not}{IS_SUPERSEDED} \
+         ORDER BY e.created_at, e.entry_id"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(project_id)
+        .bind(kind.as_str())
+        .fetch_all(pool)
+        .await?;
+    rows.iter().map(entry_of).collect()
+}
+
+/// The entries no other entry supersedes, oldest first by `(created_at, entry_id)`.
+pub async fn live(
+    pool: &SqlitePool,
+    project_id: &str,
+    kind: EntryKind,
+) -> sqlx::Result<Vec<Entry>> {
+    list(pool, project_id, kind, false).await
+}
+
+/// The archive: entries some other entry supersedes, in the same order.
+pub async fn superseded(
+    pool: &SqlitePool,
+    project_id: &str,
+    kind: EntryKind,
+) -> sqlx::Result<Vec<Entry>> {
+    list(pool, project_id, kind, true).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
+
+    fn entry(id: &str, created_at: &str, supersedes: &[&str]) -> Entry {
+        Entry {
+            entry_id: id.to_owned(),
+            project_id: "p".to_owned(),
+            kind: EntryKind::Memory,
+            origin_machine_id: "m-remote".to_owned(),
+            topic: "topic".to_owned(),
+            body: format!("body {id}"),
+            supersedes: supersedes.iter().map(|s| (*s).to_owned()).collect(),
+            created_at: created_at.to_owned(),
+        }
+    }
+
+    async fn count(pool: &SqlitePool, table: &str) -> i64 {
+        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn append_never_edits_it_adds_a_row_with_origin_and_unique_id() {
+        let pool = crate::testdb::fresh_pool().await;
+        let a = append(&pool, "p", EntryKind::Memory, "t", "first", &[])
+            .await
+            .unwrap();
+        let b = append(&pool, "p", EntryKind::Memory, "t", "second", &[])
+            .await
+            .unwrap();
+        assert_ne!(a.entry_id, b.entry_id);
+        let machine = crate::machine_id::get_or_create(&pool).await.unwrap();
+        assert_eq!(a.origin_machine_id, machine);
+        assert_eq!(b.origin_machine_id, machine);
+        assert_eq!(count(&pool, "context_entries").await, 2);
+        let rows = live(&pool, "p", EntryKind::Memory).await.unwrap();
+        let first = rows.iter().find(|e| e.entry_id == a.entry_id).unwrap();
+        assert_eq!(first, &a);
+    }
+
+    #[tokio::test]
+    async fn a_superseding_entry_hides_the_old_one_from_live_and_lists_it_in_superseded() {
+        let pool = crate::testdb::fresh_pool().await;
+        let old = append(&pool, "p", EntryKind::Memory, "t", "old", &[])
+            .await
+            .unwrap();
+        let new = append(
+            &pool,
+            "p",
+            EntryKind::Memory,
+            "t",
+            "new",
+            std::slice::from_ref(&old.entry_id),
+        )
+        .await
+        .unwrap();
+        let live_ids: Vec<_> = live(&pool, "p", EntryKind::Memory)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.entry_id)
+            .collect();
+        assert_eq!(live_ids, vec![new.entry_id.clone()]);
+        let archived: Vec<_> = superseded(&pool, "p", EntryKind::Memory)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.entry_id)
+            .collect();
+        assert_eq!(archived, vec![old.entry_id]);
+    }
+
+    #[tokio::test]
+    async fn superseding_an_unknown_id_is_refused() {
+        let pool = crate::testdb::fresh_pool().await;
+        let err = append(&pool, "p", EntryKind::Memory, "t", "b", &["nope".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppendError::UnknownSuperseded(id) if id == "nope"));
+        assert_eq!(count(&pool, "context_entries").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_body_with_a_secret_is_refused() {
+        let pool = crate::testdb::fresh_pool().await;
+        let err = append(
+            &pool,
+            "p",
+            EntryKind::Memory,
+            "t",
+            &format!("key {TOKEN}"),
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppendError::Secret));
+        assert_eq!(count(&pool, "context_entries").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_remote_entry_with_a_secret_is_quarantined_not_inserted() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut e = entry("e1", "2026-11-22T10:00:00.000Z", &[]);
+        e.body = format!("key {TOKEN}");
+        assert_eq!(
+            insert_remote(&pool, &e).await.unwrap(),
+            InsertOutcome::Quarantined
+        );
+        assert_eq!(count(&pool, "context_entries").await, 0);
+        assert_eq!(count(&pool, "context_quarantine").await, 1);
+        let reason: String = sqlx::query_scalar("SELECT reason FROM context_quarantine")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!reason.contains(TOKEN));
+    }
+
+    #[tokio::test]
+    async fn a_memory_body_or_topic_with_a_newline_is_refused() {
+        let pool = crate::testdb::fresh_pool().await;
+        let body = append(&pool, "p", EntryKind::Memory, "t", "a\nb", &[]).await;
+        assert!(matches!(body, Err(AppendError::Multiline)));
+        let topic = append(&pool, "p", EntryKind::Memory, "a\r\nb", "body", &[]).await;
+        assert!(matches!(topic, Err(AppendError::Multiline)));
+        assert_eq!(count(&pool, "context_entries").await, 0);
+    }
+
+    #[tokio::test]
+    async fn insert_remote_twice_is_idempotent() {
+        let pool = crate::testdb::fresh_pool().await;
+        let e = entry("e1", "2026-11-22T10:00:00.000Z", &[]);
+        assert_eq!(insert_remote(&pool, &e).await.unwrap(), InsertOutcome::New);
+        assert_eq!(
+            insert_remote(&pool, &e).await.unwrap(),
+            InsertOutcome::Duplicate
+        );
+        assert_eq!(count(&pool, "context_entries").await, 1);
+    }
+
+    #[test]
+    fn ids_sort_by_creation_time() {
+        let early = new_entry_id("m", 1_000);
+        let late = new_entry_id("m", 2_000);
+        assert!(early < late);
+        assert_ne!(new_entry_id("m", 1_000), early);
+    }
+
+    #[tokio::test]
+    async fn live_orders_by_created_at_then_entry_id() {
+        let pool = crate::testdb::fresh_pool().await;
+        let t = "2026-11-22T10:00:00.000Z";
+        for e in [
+            entry("b", t, &[]),
+            entry("a", t, &[]),
+            entry("c", "2026-11-22T09:00:00.000Z", &[]),
+        ] {
+            insert_remote(&pool, &e).await.unwrap();
+        }
+        let ids: Vec<_> = live(&pool, "p", EntryKind::Memory)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.entry_id)
+            .collect();
+        assert_eq!(ids, vec!["c", "a", "b"]);
+    }
+}

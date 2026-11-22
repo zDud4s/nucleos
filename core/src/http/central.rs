@@ -293,7 +293,7 @@ mod tests {
                     "/central/hello",
                     &key,
                     Some(&session),
-                    Some(serde_json::json!({ "machine_id": id, "protocol": 1 })),
+                    Some(serde_json::json!({ "machine_id": id, "protocol": crate::central::PROTOCOL_VERSION })),
                 )
                 .await
             }
@@ -327,7 +327,7 @@ mod tests {
         // A node that has not said hello yet is not bound: refused.
         let (status, _) = send(&app, "GET", "/central/rules", &key, Some(&node), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": 1 });
+        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": crate::central::PROTOCOL_VERSION });
         let (status, _) = send(
             &app,
             "POST",
@@ -360,7 +360,7 @@ mod tests {
         let session = pair_node(&state).await;
         let app = router(state);
         let batch = serde_json::json!({
-            "protocol": 1,
+            "protocol": crate::central::PROTOCOL_VERSION,
             "items": [{ "kind": "runs", "source_id": "1", "seq": 1,
                         "payload": { "status": "done", "cost_usd": 0.5 } }],
         });
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json(&text)["refusal"], "not_bound");
 
-        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": 1 });
+        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": crate::central::PROTOCOL_VERSION });
         let (status, _) = send(
             &app,
             "POST",
@@ -488,7 +488,7 @@ mod tests {
 
         let (status, _) = send(&app, "GET", "/central/registry", &key, Some(&node), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "not bound yet");
-        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": 1 });
+        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": crate::central::PROTOCOL_VERSION });
         send(
             &app,
             "POST",

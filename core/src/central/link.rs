@@ -325,8 +325,8 @@ mod tests {
     fn rules() -> Rules {
         Rules {
             protocol: PROTOCOL_VERSION,
-            min_protocol: 1,
-            max_protocol: 1,
+            min_protocol: PROTOCOL_VERSION,
+            max_protocol: PROTOCOL_VERSION,
             workflow_bundle: "bundle".to_owned(),
             central_machine_id: "central-1".to_owned(),
         }
