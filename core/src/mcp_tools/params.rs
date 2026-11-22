@@ -593,6 +593,12 @@ pub(super) struct RecordParams {
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VerifyCancelParams {
+    /// The verify unit's id (a `verify_runs` row, as listed in a ticket's units).
+    pub(super) id: i64,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct VerifyStatusParams {
     /// The ticket `verify` gave back.
     pub(super) ticket: i64,
