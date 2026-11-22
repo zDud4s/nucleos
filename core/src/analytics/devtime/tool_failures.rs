@@ -470,6 +470,7 @@ mod tests {
             scope,
             Window::new(7, now).unwrap(),
             now,
+            None,
         )
         .await
         .unwrap()

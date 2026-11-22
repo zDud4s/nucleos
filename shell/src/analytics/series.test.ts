@@ -152,6 +152,7 @@ describe("quotaSeries", () => {
       since: "2026-10-12T10:00:00Z",
       series: [
         {
+          machine_id: "",
           provider: "anthropic",
           window: "5h",
           fidelity: "derived",
@@ -161,11 +162,33 @@ describe("quotaSeries", () => {
     };
     expect(quotaSeries(history)).toEqual([
       {
-        key: "anthropic:5h",
+        key: ":anthropic:5h",
         label: "anthropic 5h (derived)",
         points: [{ at: Date.parse("2026-10-12T10:00:00Z"), value: 0.41, stale: true }],
       },
     ]);
+  });
+});
+
+describe("quotaSeries per machine", () => {
+  it("keys by machine and names the machine when two report the same provider and window", () => {
+    const point = { at: "2026-10-12T10:00:00Z", used_fraction: 0.2, resets_at: null, stale: false };
+    const one = (machine_id: string) => ({
+      machine_id,
+      provider: "claude",
+      window: "5h" as const,
+      fidelity: "official" as const,
+      points: [point],
+    });
+    const history: QuotaHistory = {
+      days: 30,
+      timezone: "UTC",
+      since: "2026-10-12T10:00:00Z",
+      series: [one("m-central"), one("m-node")],
+    };
+    const out = quotaSeries(history, new Map([["m-central", "Desk"]]));
+    expect(out.map((s) => s.key)).toEqual(["m-central:claude:5h", "m-node:claude:5h"]);
+    expect(out.map((s) => s.label)).toEqual(["Desk claude 5h", "m-node claude 5h"]);
   });
 });
 

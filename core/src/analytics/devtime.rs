@@ -245,6 +245,10 @@ pub(crate) struct Reads {
     pub agents: agent_effectiveness::AgentReads,
 }
 
+/// `machine` narrows the figures to one machine: this one (the native tables), or a node whose
+/// per-day rows the central replicated. `None` is every machine. The tool-failure, turn-efficiency
+/// and agent blocks read tables that are not replicated, so they are this machine's own and empty
+/// for another machine's view.
 pub async fn devtime_overview(
     pool: &SqlitePool,
     models: &ModelsConfig,
@@ -252,35 +256,140 @@ pub async fn devtime_overview(
     scope: Scope<'_>,
     window: Window,
     now: DateTime<Utc>,
+    machine: Option<&str>,
 ) -> sqlx::Result<DevtimeOverview> {
     let project = scope.project();
     let since = stamp(window.previous().start());
     let current = stamp(window.start());
     let until = stamp(now.min(window.end()));
+    let (native, replicated) = match machine {
+        None => (true, true),
+        Some(machine) => {
+            let own = crate::machine_id::get_or_create(pool).await?;
+            (machine == own, machine != own)
+        }
+    };
+    let replica = if replicated {
+        crate::central::metrics::replica_day_rows(pool, machine, project, &since, &until).await?
+    } else {
+        Default::default()
+    };
     // One read per tier bucket, so the buckets are only the thresholds of models actually used in
     // the window: a first base-only read names them, and a second read runs only when one of them
     // is tiered. The price table can hold hundreds of models that never show up here.
-    let mut messages = store::message_day_rows(pool, project, &since, &until, &[]).await?;
+    let mut messages = if native {
+        store::message_day_rows(pool, project, &since, &until, &[]).await?
+    } else {
+        Vec::new()
+    };
     let thresholds = prompt_thresholds(
         models,
-        messages.iter().filter_map(|row| row.model.as_deref()),
+        messages
+            .iter()
+            .filter_map(|row| row.model.as_deref())
+            .chain(
+                replica
+                    .messages
+                    .iter()
+                    .filter_map(|row| row.model.as_deref()),
+            ),
     );
-    if !thresholds.is_empty() {
+    if native && !thresholds.is_empty() {
         messages = store::message_day_rows(pool, project, &since, &until, &thresholds).await?;
     }
+    messages.extend(replica.messages.iter().map(|row| MessageDayRow {
+        day: row.day.clone(),
+        model: row.model.clone(),
+        effort: row.effort.clone(),
+        speed: row.speed.clone(),
+        inference_geo: row.inference_geo.clone(),
+        bucket: crate::central::metrics::bucket_of(row.prompt, &thresholds),
+        input: row.input,
+        cache_read: row.cache_read,
+        cache_creation: row.cache_creation,
+        cache_creation_1h: row.cache_creation_1h,
+        cache_creation_unknown: row.cache_creation_unknown,
+        output: row.output,
+        messages: row.messages,
+    }));
+    let mut spans = if native {
+        store::span_day_rows(pool, project, &since, &until).await?
+    } else {
+        Vec::new()
+    };
+    spans.extend(replica.spans);
+    let mut turns = if native {
+        store::turn_day_rows(pool, project, &since, &until).await?
+    } else {
+        Vec::new()
+    };
+    turns.extend(replica.turns.iter().map(|row| TurnDayRow {
+        day: row.day.clone(),
+        turns: row.turns,
+        interrupted: row.interrupted,
+        corrections: row.corrections,
+        correction_known: row.correction_known,
+    }));
+    let mut sessions = if native {
+        store::session_counts(pool, project, &current, &until).await?
+    } else {
+        SessionCounts::default()
+    };
+    if replicated {
+        let extra = crate::central::metrics::replica_session_counts(
+            pool, machine, project, &current, &until,
+        )
+        .await?;
+        sessions.sessions += extra.sessions;
+        sessions.dirty += extra.dirty;
+        sessions.unruled += extra.unruled;
+    }
+    let mut findings: BTreeMap<String, i64> = BTreeMap::new();
+    if native {
+        findings.extend(store::finding_rule_counts(pool, project, &current, &until).await?);
+    }
+    let current_day = day_of_stamp(&current);
+    for row in replica
+        .findings
+        .iter()
+        .filter(|row| row.day.as_str() >= current_day)
+    {
+        *findings.entry(row.rule_id.clone()).or_default() += row.findings;
+    }
     let reads = Reads {
-        spans: store::span_day_rows(pool, project, &since, &until).await?,
+        spans,
         messages,
         thresholds,
-        turns: store::turn_day_rows(pool, project, &since, &until).await?,
-        sessions: store::session_counts(pool, project, &current, &until).await?,
-        findings_by_rule: store::finding_rule_counts(pool, project, &current, &until).await?,
-        ingest: store::read_ingest_status(pool).await?,
-        attempts: store::attempt_failure_rows(pool, project, &current, &until).await?,
-        turn_stats: turn_efficiency::read(pool, rules, project, window, now).await?,
-        agents: agent_effectiveness::read(pool, rules, project, &current, &until).await?,
+        turns,
+        sessions,
+        findings_by_rule: findings.into_iter().collect(),
+        ingest: if native {
+            store::read_ingest_status(pool).await?
+        } else {
+            None
+        },
+        attempts: if native {
+            store::attempt_failure_rows(pool, project, &current, &until).await?
+        } else {
+            Vec::new()
+        },
+        turn_stats: if native {
+            turn_efficiency::read(pool, rules, project, window, now).await?
+        } else {
+            Default::default()
+        },
+        agents: if native {
+            agent_effectiveness::read(pool, rules, project, &current, &until).await?
+        } else {
+            Default::default()
+        },
     };
     Ok(assemble(&reads, models, scope, window, now))
+}
+
+/// The `YYYY-MM-DD` a devtime stamp starts with.
+fn day_of_stamp(stamp: &str) -> &str {
+    stamp.get(..10).unwrap_or(stamp)
 }
 
 /* ------------------------------------------------------------- assembly -- */
@@ -979,9 +1088,71 @@ mod tests {
             scope,
             Window::new(days, now()).unwrap(),
             now(),
+            None,
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn devtime_overview_sums_a_replica_sessions_day_rows_and_filters_by_machine() {
+        use crate::analytics::tests::{NATIVE, NODE, name_this_machine, rules};
+        let pool = pool().await;
+        name_this_machine(&pool).await;
+        session(&pool, "s1", "alpha", "2026-10-15T10:00:00.000Z", None).await;
+        insert_span(
+            &pool,
+            span("s1", "2026-10-15T10:00:00.000Z", "2026-10-15T10:10:00.000Z"),
+        )
+        .await;
+        let item = crate::central::ingest::Item {
+            kind: "devtime_sessions".into(),
+            source_id: "r1".into(),
+            seq: 1,
+            payload: serde_json::json!({
+                "session_id": "r1", "project_id": "alpha",
+                "started_at": "2026-10-15T09:00:00.000Z", "ended_at": "2026-10-15T09:30:00.000Z",
+                "dirty": 1, "updated_at": "2026-10-15T09:30:00.000Z",
+                "day_rows": {
+                    "spans": [{ "day": "2026-10-15", "kind": "tool", "waste": null, "rule_id": null,
+                                "lever": null, "confidence": "exact", "lane_class": "main",
+                                "ms": 300000 }],
+                    "messages": [], "turns": [], "findings": [],
+                },
+            }),
+        };
+        crate::central::ingest::apply(
+            &pool,
+            &rules(),
+            NODE,
+            crate::central::PROTOCOL_VERSION,
+            &[item],
+        )
+        .await
+        .unwrap();
+
+        let active = |machine: Option<&'static str>| {
+            let pool = pool.clone();
+            async move {
+                devtime_overview(
+                    &pool,
+                    &ModelsConfig::default(),
+                    &DevtimeRulesConfig::default(),
+                    Scope::Global,
+                    Window::new(7, now()).unwrap(),
+                    now(),
+                    machine,
+                )
+                .await
+                .unwrap()
+                .totals
+                .active_ms
+            }
+        };
+        assert_eq!(active(None).await, 10 * MIN + 300_000);
+        assert_eq!(active(Some(NODE)).await, 300_000);
+        assert_eq!(active(Some(NATIVE)).await, 10 * MIN);
+        assert_eq!(active(Some("nobody")).await, 0);
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ import { useLiveJobs, useLiveRuns } from "../data/fleet";
 import { folderOf, gateOf, headline, inAttentionOrder, whereWaiting } from "../data/roster";
 import { useProjects, type ProjectSummary } from "../data/system";
 import { UI_LOCALE } from "../lib/locale";
+import { CentralProjects } from "./CentralProjects";
 import { Count } from "../ui/Count";
 import { ErrorNote } from "../ui/ErrorNote";
 import { ListFilter } from "../ui/ListFilter";
@@ -148,6 +149,7 @@ export function Roster() {
       ) : (
         <Filtered rows={rows} stale={stale} />
       )}
+      <CentralProjects />
     </>
   );
 }

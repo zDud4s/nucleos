@@ -22,7 +22,7 @@ registerPrefetcher("/analytics", (qc) =>
  * trends are its Workspace's Analytics mode, which keeps its window in local state.
  */
 export function Analytics() {
-  const { days, section } = validateAnalyticsSearch(useSearch({ strict: false }) as Record<string, unknown>);
+  const { days, section, machine } = validateAnalyticsSearch(useSearch({ strict: false }) as Record<string, unknown>);
   const navigate = useNavigate();
   return (
     <>
@@ -33,6 +33,17 @@ export function Analytics() {
           void navigate({
             to: "/analytics",
             search: (prev: Record<string, unknown>) => ({ ...validateAnalyticsSearch(prev), days: next }),
+            replace: true,
+          })
+        }
+        machine={machine}
+        onMachineChange={(next) =>
+          void navigate({
+            to: "/analytics",
+            search: (prev: Record<string, unknown>) => {
+              const { machine: _dropped, ...rest } = validateAnalyticsSearch(prev);
+              return next === undefined ? rest : { ...rest, machine: next };
+            },
             replace: true,
           })
         }

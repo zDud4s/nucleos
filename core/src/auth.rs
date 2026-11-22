@@ -740,6 +740,7 @@ const REMOTE_DENIED_SEGMENTS: &[&str] = &[
     "backups",
     "browser",
     "capture-digests",
+    "central",
     "channels",
     "chats",
     "config",
@@ -806,6 +807,10 @@ const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
     (
         "capture-digests",
         "digests an agent session writes about its own capture",
+    ),
+    (
+        "central",
+        "the central role and node replication surface, control token or a node device only",
     ),
     (
         "chats",
@@ -1367,6 +1372,9 @@ pub async fn require_token(
                 scope = Scope::ApiToken(found.level);
                 device = Some(RemoteDevice {
                     id: found.id,
+                    device_id: found.id,
+                    node: found.kind == crate::remote::KIND_NODE,
+                    machine_id: found.machine_id.clone(),
                     owner: found.owner,
                     stepped_up: found.stepped_up,
                 });
@@ -1384,15 +1392,23 @@ pub async fn require_token(
     let mut allowed = match (req.extensions().get::<MatchedPath>(), &device) {
         // A paired device is graded by its own function: the deny list sits in front of `grants`.
         (Some(matched), Some(found)) => match &scope {
-            Scope::ApiToken(level) => {
-                remote_device_permits(*level, found.owner, req.method(), matched.as_str())
-            }
+            Scope::ApiToken(level) => remote_device_permits(
+                *level,
+                found.owner,
+                found.node,
+                req.method(),
+                matched.as_str(),
+            ),
             _ => false,
         },
         (None, Some(found)) => match &scope {
-            Scope::ApiToken(level) => {
-                remote_device_permits(*level, found.owner, req.method(), req.uri().path())
-            }
+            Scope::ApiToken(level) => remote_device_permits(
+                *level,
+                found.owner,
+                found.node,
+                req.method(),
+                req.uri().path(),
+            ),
             _ => false,
         },
         (Some(matched), None) => permits_route(&scope, req.method(), matched.as_str()),
@@ -1902,11 +1918,11 @@ mod tests {
     /// The tests below this line grade an ordinary (non-owner) device unless they say otherwise;
     /// this shadows the glob-imported function with the owner flag fixed to false.
     fn remote_device_permits(level: ApiTokenLevel, method: &Method, route: &str) -> bool {
-        super::remote_device_permits(level, false, method, route)
+        super::remote_device_permits(level, false, false, method, route)
     }
 
     fn owner_permits(method: &Method, route: &str) -> bool {
-        super::remote_device_permits(ApiTokenLevel::Admin, true, method, route)
+        super::remote_device_permits(ApiTokenLevel::Admin, true, false, method, route)
     }
 
     /// Route templates under each owner segment, taken from `REMOTE_OWNER_ONLY` and the restart
@@ -1989,7 +2005,7 @@ mod tests {
             // The flag is meaningless below Admin: it never lifts a lower level.
             for level in [ApiTokenLevel::ReadOnly, ApiTokenLevel::RunCreating] {
                 assert!(
-                    !super::remote_device_permits(level, true, &method, route),
+                    !super::remote_device_permits(level, true, false, &method, route),
                     "{level:?} with the owner flag {method} {route}"
                 );
             }
@@ -2950,7 +2966,7 @@ mod tests {
                     "{level:?} {method}"
                 );
                 assert!(
-                    !super::remote_device_permits(level, true, &method, "/machine"),
+                    !super::remote_device_permits(level, true, false, &method, "/machine"),
                     "owner {level:?} {method}"
                 );
             }

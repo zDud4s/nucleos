@@ -1,4 +1,5 @@
 import type { DevtimeAgents } from "../data/devtime";
+import { THIS_MACHINE_ONLY } from "../copy";
 import { percentText } from "../lib/format";
 import { plural } from "../lib/plural";
 import { Table, Td, Th } from "../ui";
@@ -17,7 +18,7 @@ export function AgentEffectivenessPanel({ agents }: { agents: DevtimeAgents }) {
   ].filter((clause) => clause !== "");
   return (
     <section aria-label="Agent effectiveness">
-      <p className="an-dt-share-title">Agent effectiveness</p>
+      <p className="an-dt-share-title" title={THIS_MACHINE_ONLY}>Agent effectiveness</p>
       <p className="an-note">
         {`${plural(agents.attempts, "agent run")} · ${agents.outcome.failed} failed (${percentText(agents.failure_rate)})`}
       </p>
