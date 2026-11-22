@@ -2233,7 +2233,9 @@ mod tests {
         // Abstention offered first, priced out loud, and repeated where the doubt actually arises.
         // A prompt that lists forty documents and asks which one it is has already told the model
         // that one of them is the answer.
-        assert!(prompt.contains("There are two kinds of answer and they are worth exactly the same"));
+        assert!(
+            prompt.contains("There are two kinds of answer and they are worth exactly the same")
+        );
         assert!(prompt.contains("Answer \"none\" only when the file's topic matches NO document"));
         assert!(prompt.contains("a clear topical match is not a guess"));
         // The measured regression: the old "none whenever you cannot tell ... if you are not sure"
