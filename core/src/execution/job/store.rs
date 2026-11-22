@@ -1218,6 +1218,12 @@ pub async fn jobs_on_a_different_bundle(
     .await
 }
 
+// Declared here, not in `job.rs`, so the store owns its migration test; `#[path]` is relative to
+// this file's directory (`job/`).
+#[cfg(test)]
+#[path = "tests_store_migration.rs"]
+mod tests_store_migration;
+
 #[cfg(test)]
 mod tests {
     use super::*;
