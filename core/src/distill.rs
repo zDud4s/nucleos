@@ -522,12 +522,14 @@ pub(crate) async fn ask(
 /// Put a claimed row back to `pending` untouched (attempts and backoff unchanged), for a run that
 /// was preempted by an interactive local-model call and so says nothing about the row.
 async fn release(pool: &SqlitePool, row: &QueueRow) {
-    let _ = sqlx::query("UPDATE distill_queue SET status = ? WHERE id = ? AND status = ?")
-        .bind(STATUS_PENDING)
-        .bind(row.id)
-        .bind(STATUS_RUNNING)
-        .execute(pool)
-        .await;
+    crate::storage::settle_write("distill queue row", row.id, || {
+        sqlx::query("UPDATE distill_queue SET status = ? WHERE id = ? AND status = ?")
+            .bind(STATUS_PENDING)
+            .bind(row.id)
+            .bind(STATUS_RUNNING)
+            .execute(pool)
+    })
+    .await;
 }
 
 /// Record a failed attempt: back to `pending` with a backoff, or `failed` once the attempts are
