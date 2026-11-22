@@ -280,11 +280,7 @@ async fn write_views(
     written: &mut Vec<String>,
 ) -> Result<bool, ViewError> {
     let header = ViewHeader {
-        memory: header_of(
-            EntryKind::Memory,
-            &state_dir.join(MEMORY_FILE),
-            SEED_MEMORY,
-        ),
+        memory: header_of(EntryKind::Memory, &state_dir.join(MEMORY_FILE), SEED_MEMORY),
         decisions: header_of(
             EntryKind::Decision,
             &state_dir.join(DECISIONS_FILE),
@@ -493,7 +489,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 2);
-        for field in ["- Date:", "- Decision:", "- Why:", "- Consequence:", "- Revisit"] {
+        for field in [
+            "- Date:",
+            "- Decision:",
+            "- Why:",
+            "- Consequence:",
+            "- Revisit",
+        ] {
             assert!(rows[0].body.contains(field), "{field}");
         }
         assert_eq!(read(dir.path(), DECISIONS_FILE), original);
@@ -588,7 +590,13 @@ mod tests {
         assert_eq!(read(dir.path(), MEMORY_FILE), memory_file(&MEMORY_LINES));
         let leftovers = std::fs::read_dir(dir.path())
             .unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
             .count();
         assert_eq!(leftovers, 0);
     }
@@ -608,7 +616,10 @@ mod tests {
         let (pool, dir) = pool_and_dir().await;
         std::fs::write(dir.path().join(MEMORY_FILE), memory_file(&MEMORY_LINES)).unwrap();
         let first = ensure(&pool, "p", dir.path()).await.unwrap();
-        assert!(!first.written.contains(&MEMORY_FILE.to_owned()), "it already matched");
+        assert!(
+            !first.written.contains(&MEMORY_FILE.to_owned()),
+            "it already matched"
+        );
         let path = dir.path().join(MEMORY_FILE);
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let second = ensure(&pool, "p", dir.path()).await.unwrap();
@@ -617,7 +628,13 @@ mod tests {
         let fresh = tempfile::tempdir().unwrap();
         let a = ensure(&pool, "other", fresh.path()).await.unwrap();
         assert!(!a.written.is_empty());
-        assert!(ensure(&pool, "other", fresh.path()).await.unwrap().written.is_empty());
+        assert!(
+            ensure(&pool, "other", fresh.path())
+                .await
+                .unwrap()
+                .written
+                .is_empty()
+        );
     }
 
     #[tokio::test]
