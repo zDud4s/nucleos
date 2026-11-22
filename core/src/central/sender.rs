@@ -41,6 +41,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Backoff {
     failures: u32,
     ticks: u64,
+    /// The most rows the next push may carry while the central keeps refusing multi-row batches:
+    /// halved on each refusal until a single row is isolated, doubled back on each success.
+    cap: Option<i64>,
 }
 
 impl Backoff {
@@ -228,7 +231,8 @@ async fn tick_limited(
     let descriptors = registry::local_descriptors(pool).await?;
     outbox::enqueue_projects(pool, &descriptors).await?;
 
-    let pending = outbox::next_batch_due(pool, max_rows, backoff.ticks).await?;
+    let rows = backoff.cap.map_or(max_rows, |cap| cap.clamp(1, max_rows));
+    let pending = outbox::next_batch_due(pool, rows, backoff.ticks).await?;
     if pending.is_empty() {
         return Ok(TickOutcome::Idle);
     }
@@ -288,12 +292,13 @@ async fn tick_limited(
             outbox::fail(pool, &unacked, "not acknowledged by the central").await?;
             rules::store_verdict(pool, Verdict::Ok).await?;
             backoff.reset();
+            backoff.cap = backoff
+                .cap
+                .map(|cap| cap.saturating_mul(2))
+                .filter(|cap| *cap < max_rows);
             // The central answered: refresh this node's copy of the registry. A failure here
             // leaves the previous copy (and its time) in place.
-            if let Ok(view) = central.registry().await {
-                let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                registry::store_copy(pool, &view, &stamp).await?;
-            }
+            refresh_registry(pool, central).await?;
             Ok(TickOutcome::Sent {
                 acked: removed as usize,
             })
@@ -303,11 +308,32 @@ async fn tick_limited(
             rules::store_verdict(pool, Verdict::Outdated).await?;
             Ok(TickOutcome::Outdated)
         }
-        Err(PushError::Unreachable | PushError::Refused(_)) => {
+        Err(PushError::Unreachable) => {
             // The whole batch is untouched: the fault is not any one row's, so no attempt is counted.
             Ok(TickOutcome::Waiting(backoff.next_delay(jitter())))
         }
+        Err(PushError::Refused(status)) => {
+            // One bad row (too large, malformed) makes the central refuse the whole batch. Retry with
+            // smaller batches until it is alone, then count the attempt on that row so its own
+            // backoff sinks it behind the rest; the other rows keep flowing.
+            if sent.len() > 1 {
+                backoff.cap = Some((sent.len() as i64 / 2).max(1));
+            } else {
+                outbox::fail(pool, &sent, &format!("refused by the central ({status})")).await?;
+            }
+            Ok(TickOutcome::Waiting(backoff.next_delay(jitter())))
+        }
     }
+}
+
+/// Re-reads the central's project registry into this node's copy. An unreadable registry leaves the
+/// previous copy (and its time) in place.
+async fn refresh_registry(pool: &SqlitePool, central: &dyn Central) -> sqlx::Result<()> {
+    if let Ok(view) = central.registry().await {
+        let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        registry::store_copy(pool, &view, &stamp).await?;
+    }
+    Ok(())
 }
 
 /// Runs for the life of the daemon: while the role is `node` and a link exists, pushes the outbox
@@ -339,6 +365,11 @@ pub async fn run_loop(state: AppState) {
                 && let Err(error) = rules::store_copy(&state.pool, &fresh).await
             {
                 tracing::warn!(%error, "the central's rules could not be stored");
+            }
+            // The registry copy follows the same schedule, so an idle node (nothing to push) still
+            // learns of the other nodes' projects.
+            if let Err(error) = refresh_registry(&state.pool, &central).await {
+                tracing::warn!(%error, "the central's registry could not be stored");
             }
             last_rules = Some(tokio::time::Instant::now());
         }
@@ -489,6 +520,15 @@ mod tests {
             .unwrap()
     }
 
+    /// `(source_id, attempts)` of every queued row, oldest first.
+    async fn outbox_attempts(pool: &SqlitePool) -> Vec<(String, i64)> {
+        outbox_rows(pool)
+            .await
+            .into_iter()
+            .map(|(id, _, attempts)| (id, attempts))
+            .collect()
+    }
+
     #[tokio::test]
     async fn a_batch_is_sent_and_only_the_acked_rows_leave_the_outbox() {
         let pool = joined_pool().await;
@@ -501,7 +541,7 @@ mod tests {
         fake.never_ack.lock().unwrap().insert(ids[2].to_string());
         let outcome = tick(&pool, &fake, &mut Backoff::default()).await.unwrap();
         assert_eq!(outcome, TickOutcome::Sent { acked: 2 });
-        assert_eq!(outbox_rows(&pool).await, vec![(ids[2].to_string(), 1, 1)]);
+        assert_eq!(outbox_attempts(&pool).await, vec![(ids[2].to_string(), 1)]);
     }
 
     #[tokio::test]
@@ -662,8 +702,15 @@ mod tests {
         let fake = Fake::new();
         *fake.touch_run.lock().unwrap() = Some((pool.clone(), id));
         let mut backoff = Backoff::default();
+        let first_seq = outbox_rows(&pool).await[0].1;
         tick(&pool, &fake, &mut backoff).await.unwrap();
-        assert_eq!(outbox_rows(&pool).await, vec![(id.to_string(), 2, 0)]);
+        let left = outbox_rows(&pool).await;
+        assert_eq!(left.len(), 1);
+        assert!(
+            left[0].1 > first_seq,
+            "the change made during the push has a newer seq"
+        );
+        assert_eq!(left[0].2, 0);
         tick(&pool, &fake, &mut backoff).await.unwrap();
         assert!(outbox_rows(&pool).await.is_empty());
         assert_eq!(fake.push_count(), 2);
@@ -753,7 +800,7 @@ mod tests {
         fake.never_ack.lock().unwrap().insert(poison.to_string());
         let mut backoff = Backoff::default();
         tick(&pool, &fake, &mut backoff).await.unwrap();
-        assert_eq!(outbox_rows(&pool).await, vec![(poison.to_string(), 1, 1)]);
+        assert_eq!(outbox_attempts(&pool).await, vec![(poison.to_string(), 1)]);
 
         // More than one batch of newer rows arrives behind it.
         for _ in 0..(MAX_BATCH_ROWS + 50) {
@@ -776,5 +823,64 @@ mod tests {
             retries < 10,
             "{retries} retries in 30 ticks is not a backoff"
         );
+    }
+
+    #[tokio::test]
+    async fn an_idle_tick_leaves_the_registry_copy_to_the_scheduled_refresh() {
+        let pool = joined_pool().await;
+        let fake = Fake::new();
+        *fake.registry.lock().unwrap() = Some(RegistryView {
+            projects: vec![registry::RegistryProject {
+                project_uid: "u1".into(),
+                slug: "app".into(),
+                remote: None,
+                machines: Vec::new(),
+            }],
+            synced_at: None,
+        });
+        // Nothing queued: a tick is idle and does not touch the copy ...
+        let outcome = tick(&pool, &fake, &mut Backoff::default()).await.unwrap();
+        assert_eq!(outcome, TickOutcome::Idle);
+        assert_eq!(registry::read_copy(&pool).await.unwrap().synced_at, None);
+        // ... which is what the loop's own refresh is for.
+        refresh_registry(&pool, &fake).await.unwrap();
+        let copy = registry::read_copy(&pool).await.unwrap();
+        assert_eq!(copy.projects.len(), 1);
+        assert!(copy.synced_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn one_refused_row_is_isolated_and_the_good_rows_are_delivered() {
+        let pool = joined_pool().await;
+        let mut ids = Vec::new();
+        for _ in 0..8 {
+            ids.push(insert_run(&pool).await.to_string());
+        }
+        let bad = ids[3].clone();
+        let fake = Fake::new();
+        let mut backoff = Backoff::default();
+        for _ in 0..40 {
+            // The central refuses (413) any batch that carries the bad row.
+            let rows = backoff.cap.unwrap_or(MAX_BATCH_ROWS);
+            let next = outbox::next_batch_due(&pool, rows, backoff.ticks + 1)
+                .await
+                .unwrap();
+            if next.iter().any(|row| row.source_id == bad) {
+                fake.script
+                    .lock()
+                    .unwrap()
+                    .push_back(Err(PushError::Refused(413)));
+            }
+            tick(&pool, &fake, &mut backoff).await.unwrap();
+        }
+        let delivered = fake.seen_keys();
+        for id in ids.iter().filter(|id| **id != bad) {
+            assert!(delivered.contains(id), "run {id} was never delivered");
+        }
+        assert!(!delivered.contains(&bad));
+        let left = outbox_attempts(&pool).await;
+        assert_eq!(left.len(), 1, "only the bad row remains: {left:?}");
+        assert_eq!(left[0].0, bad);
+        assert!(left[0].1 >= 1, "its attempts grow so it sinks");
     }
 }
