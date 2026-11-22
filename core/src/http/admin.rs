@@ -41,6 +41,8 @@ pub(super) fn routes() -> Router<AppState> {
             get(crate::embed::model::get_embedding_config)
                 .post(crate::embed::model::post_embedding_config),
         )
+        // In no `auth.rs` table on purpose, like `/config/distiller`.
+        .route("/config/local-models", get(get_local_models))
         .route("/config/secrets", get(get_machine_secrets))
         .route(
             "/config/secrets/{key}",
@@ -569,6 +571,18 @@ pub(super) async fn delete_machine_secret(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /config/local-models`: the model names Ollama reports as pulled on this machine, for the
+/// Machine settings pickers of the three generative local-model keys. Empty when Ollama is
+/// unreachable, so the shell falls back to a typed name.
+pub(super) async fn get_local_models() -> Json<serde_json::Value> {
+    let installed = crate::capabilities::installed_local_models(
+        super::common::ollama_tags_client(),
+        crate::execution::runner::OLLAMA_BASE_URL,
+    )
+    .await;
+    Json(serde_json::json!({ "installed": installed }))
 }
 
 pub(super) async fn get_email_config(State(state): State<AppState>) -> Json<EmailConfigView> {

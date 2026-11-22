@@ -12,7 +12,13 @@ mod tests {
     use crate::settings::{doc_type, documents};
 
     /// The closed set of widget hints (spec §8).
-    const WIDGETS: [&str; 4] = ["model-picker", "cron", "command", "secret-ref"];
+    const WIDGETS: [&str; 5] = [
+        "model-picker",
+        "local-model",
+        "cron",
+        "command",
+        "secret-ref",
+    ];
 
     fn snapshot_path(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))

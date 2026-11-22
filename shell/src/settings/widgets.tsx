@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { useModelGroups } from "../data/chats";
+import { useInstalledLocalModels } from "../data/localModels";
 import { splitByRoute } from "../chats/model-routes";
 import { useMachineSecrets, type MachineSecret } from "../data/secrets";
 import { Select } from "../ui";
@@ -75,6 +76,36 @@ function ModelPicker(props: WidgetProps) {
             </option>
           ))}
         </optgroup>
+      ))}
+    </Select>
+  );
+}
+
+/**
+ * A generative local model, picked from what Ollama has installed. A failed request or an empty list
+ * (Ollama down, nothing pulled) leaves a plain text box, so a typed name still works.
+ */
+function LocalModelPicker(props: WidgetProps) {
+  const { value, onChange, nullable } = props;
+  const installed = useInstalledLocalModels();
+  if (installed.isError || (installed.isSuccess && installed.data.length === 0)) {
+    return <CommandBox {...props} />;
+  }
+  const names = installed.data ?? [];
+  return (
+    <Select
+      value={value}
+      onChange={(event) => { onChange(event.target.value); }}
+      {...domProps(props)}
+    >
+      {nullable || value === "" ? <option value="">{nullable ? "(none)" : "Choose a model"}</option> : null}
+      {value !== "" && !names.includes(value) ? (
+        <option value={value} title="Not installed">{value}</option>
+      ) : null}
+      {names.map((name) => (
+        <option key={name} value={name}>
+          {name}
+        </option>
       ))}
     </Select>
   );
@@ -174,6 +205,7 @@ const isString = (node: SchemaNode) => node.type === "string" && enumOptions(nod
 
 const WIDGETS = new Map<string, Widget>([
   ["model-picker", { accepts: isString, Control: ModelPicker }],
+  ["local-model", { accepts: isString, Control: LocalModelPicker }],
   ["cron", { accepts: isString, Control: CronBox }],
   ["command", { accepts: isString, Control: CommandBox }],
   ["secret-ref", { accepts: isString, Control: SecretRef }],
