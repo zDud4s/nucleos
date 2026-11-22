@@ -446,4 +446,17 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn replica_rows_has_indexes_on_kind_with_completed_at_and_machine() {
+        let pool = crate::testdb::fresh_pool().await;
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'replica_rows'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(names.contains(&"replica_rows_kind_completed".to_string()));
+        assert!(names.contains(&"replica_rows_kind_machine".to_string()));
+    }
 }

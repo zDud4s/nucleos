@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const daemon = vi.hoisted(() => ({ apiFetch: vi.fn() }));
@@ -57,11 +57,13 @@ describe("CentralProjects", () => {
     expect(container.textContent).toBe("");
   });
 
-  it("an_outdated_node_shows_a_label_and_the_reason_in_a_title", async () => {
+  it("an_outdated_node_shows_a_label_and_the_reason_in_a_keyboard_reachable_tip", async () => {
     daemon.apiFetch.mockResolvedValue(answer({ outdated: true, outdated_reason: "protocol 1 is outside 2..=3" }));
     renderWithQuery(<CentralProjects />);
     const label = await screen.findByText("Outdated");
-    expect(label.getAttribute("title")).toBe("protocol 1 is outside 2..=3");
+    expect(label.getAttribute("title")).toBeNull();
+    act(() => label.parentElement!.focus());
+    expect(await screen.findByText("protocol 1 is outside 2..=3")).toBeTruthy();
   });
 
   it("keeps_the_last_list_while_a_refetch_fails", async () => {

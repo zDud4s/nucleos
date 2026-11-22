@@ -12,7 +12,7 @@ function syncedAt(at: string | null): string {
 /**
  * Every project of every node, once each, with the machines that hold it. Labels only: the sync
  * time and the number of rows still waiting to be sent are behind a tip, and an outdated verdict is
- * a short label whose reason is its title. Nothing at all for a node that never joined a central.
+ * a short label whose reason is in a tip. Nothing at all for a node that never joined a central.
  */
 export function CentralProjects() {
   const { data } = useCentralProjects();
@@ -26,9 +26,11 @@ export function CentralProjects() {
         <SectionTitle level={2}>All projects</SectionTitle>
         <Tip name="Sync state" tip={`Synced ${syncedAt(data.synced_at)} · ${data.pending} pending`} />
         {data.outdated && (
-          <span data-tone="danger" className="text-xs text-tone-danger-fg" title={data.outdated_reason ?? undefined}>
-            Outdated
-          </span>
+          <Tip name="Outdated" tip={data.outdated_reason ?? "Outdated"}>
+            <span data-tone="danger" className="text-xs text-tone-danger-fg">
+              Outdated
+            </span>
+          </Tip>
         )}
       </div>
       <ul className="m-0 list-none p-0">

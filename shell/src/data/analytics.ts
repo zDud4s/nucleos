@@ -203,6 +203,8 @@ export interface QuotaHistoryPoint {
 }
 
 export interface QuotaHistorySeries {
+  /** The machine the readings come from; empty for a pre-central row. */
+  machine_id: string;
   provider: string;
   window: "5h" | "7d";
   fidelity: "official" | "derived";

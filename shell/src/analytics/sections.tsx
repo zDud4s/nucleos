@@ -2,6 +2,7 @@ import { useId, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { TriangleAlert } from "lucide-react";
 import type { AnalyticsReport, QuotaHistory } from "../data/analytics";
+import { useCentralMachines } from "../data/central";
 import { compactTokens, humanMinutes } from "../data/project-readings";
 import { DAEMON_NAME, THIS_MACHINE_ONLY } from "../copy";
 import { percentText } from "../lib/format";
@@ -508,6 +509,7 @@ export function QuotaSection({ report, history, failed, staleSince, onRetry }: Q
 }
 
 function QuotaBody({ report, history, failed, staleSince, onRetry }: QuotaSectionProps) {
+  const machines = useCentralMachines().data?.machines;
   if (history === undefined) {
     return failed ? (
       <ErrorNote onRetry={onRetry}>{unreachable("the quota history")}</ErrorNote>
@@ -528,7 +530,7 @@ function QuotaBody({ report, history, failed, staleSince, onRetry }: QuotaSectio
           : `Recorded since ${since}, only while the app is open. Each reading holds until the next.`}
       </p>
       <StepLine
-        series={quotaSeries(history)}
+        series={quotaSeries(history, new Map((machines ?? []).map((one) => [one.machine_id, one.name])))}
         from={from}
         to={Date.parse(report.now)}
         label={`Quota used, 5h and 7d windows, last ${report.days} days`}
