@@ -1405,7 +1405,7 @@ describe("the workspace shell", () => {
     await openState(daemonState({ projects: [project({ project_id: "nucleos", mode: "shadow" })] }), "/projects/ghost/state");
 
     const missing = await screen.findByRole("region", { name: "Project not found" });
-    expect(within(missing).getByText("ghost")).toBeTruthy();
+    expect(within(missing).getByText("No project called ghost")).toBeTruthy();
     expect(within(missing).getByRole("link", { name: "Back to Projects" })).toBeTruthy();
     expect(screen.queryByRole("navigation", { name: "Project modes" })).toBeNull();
   });

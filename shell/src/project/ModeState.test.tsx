@@ -438,7 +438,7 @@ describe("the readings", () => {
     ).toBeTruthy();
 
     // Read once and not polled, so it says when.
-    expect(within(readingsSection).getByText(/^Last 30 days, read at \d\d:\d\d\.$/)).toBeTruthy();
+    expect(within(readingsSection).getByTitle(/^Last 30 days, read at \d\d:\d\d\.$/)).toBeTruthy();
   });
 
   it("puts the reading time and the trends link on the Readings title line", async () => {
@@ -450,7 +450,7 @@ describe("the readings", () => {
     expect(head).not.toBeNull();
     expect(within(head as HTMLElement).getByRole("link", { name: "See trends" })).toBeTruthy();
     expect(
-      await within(head as HTMLElement).findByText(/^Last 30 days, read at \d\d:\d\d\.$/),
+      await within(head as HTMLElement).findByTitle(/^Last 30 days, read at \d\d:\d\d\.$/),
     ).toBeTruthy();
   });
 

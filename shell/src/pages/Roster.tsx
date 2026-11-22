@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { ArrowRight } from "lucide-react";
 
@@ -11,13 +11,12 @@ import { folderOf, gateOf, headline, inAttentionOrder, whereWaiting } from "../d
 import { useProjects, type ProjectSummary } from "../data/system";
 import { UI_LOCALE } from "../lib/locale";
 import { Count } from "../ui/Count";
-import { ErrorNote } from "../ui/ErrorNote";
 import { ListFilter } from "../ui/ListFilter";
 import { PageHeader } from "../ui/PageHeader";
 import { Quiet } from "../ui/Quiet";
 import { RefusalNote } from "../ui/RefusalNote";
 import { SectionTitle } from "../ui/SectionTitle";
-import { Tip, usePaletteGroup } from "../ui";
+import { Button, StateView, Tip, useDelayedLoading, usePaletteGroup } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
 import { StaleNote } from "../ui/StaleNote";
 import { readState } from "../ui/state-map";
@@ -139,12 +138,16 @@ export function Roster() {
           <RosterSkeleton />
         )
       ) : rows.length === 0 ? (
-        <Quiet
-          says={`No project has been registered with the ${DAEMON_NAME}`}
-          action={<Link to="/projects/new">Add a project</Link>}
-        >
-          Adding one takes a folder and three questions.
-        </Quiet>
+        <StateView
+          kind="empty"
+          title="No projects yet"
+          detail="Adding one takes a folder and three questions"
+          action={
+            <Link className="ui-button ui-button-go" to="/projects/new">
+              Add a project
+            </Link>
+          }
+        />
       ) : (
         <Filtered rows={rows} stale={stale} />
       )}
@@ -166,10 +169,12 @@ function asOf(dataUpdatedAt: number): string {
 function RosterError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote onRetry={onRetry}>
-      Could not load the projects: the {DAEMON_NAME} is not responding, so nothing is known about the
-      roster.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      title="Could not load the projects"
+      detail={`The ${DAEMON_NAME} is not responding`}
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 
@@ -212,13 +217,12 @@ function Filtered({ rows, stale }: { rows: ProjectSummary[]; stale: boolean }) {
         />
       </div>
       {shown.length === 0 ? (
-        <Quiet
-          says={`No project is named like "${q.trim()}".`}
+        <StateView
+          kind="empty"
+          title={`No project is named like "${q.trim()}"`}
           action={
             <>
-              <button type="button" className="ui-quiet-ask" onClick={() => setQ("")}>
-                Clear the search
-              </button>
+              <Button onClick={() => setQ("")}>Clear the search</Button>{" "}
               <Link to="/projects/new">add a project</Link>
             </>
           }
@@ -365,14 +369,15 @@ function Groups({ rows, stale }: { rows: ProjectSummary[]; stale: boolean }) {
     failed gate.
   */
   return (
-    <div className={`@container flex flex-col gap-8${stale ? " text-text-muted" : ""}`}>
+    <div className={`@container flex flex-col gap-10${stale ? " text-text-muted" : ""}`}>
       {groups
         .filter((group) => group.projects.length > 0)
         .map((group, i) => (
           <Group key={group.label} label={group.label} n={group.projects.length} tier={group.tier} labelled={i === 0}>
-            {group.projects.map((project) => (
+            {group.projects.map((project, n) => (
               <Row
                 key={project.project_id}
+                i={n}
                 project={project}
                 tier={group.tier}
                 flight={flightOf(project.project_id)}
@@ -391,6 +396,8 @@ function Groups({ rows, stale }: { rows: ProjectSummary[]; stale: boolean }) {
  * so the page keeps its height when the rows land.
  */
 function RosterSkeleton() {
+  // M1: nothing drawn for a read under 150ms, and a drawn skeleton stays at least 300ms.
+  const show = useDelayedLoading(true);
   const bar = (width: string, height = "0.75rem") => (
     <span className="ui-skeleton-bar" style={{ width, height }} />
   );
@@ -406,7 +413,7 @@ function RosterSkeleton() {
           : "border-t border-border first:rounded-t-lg first:border-t-0 last:rounded-b-lg"
       }
     >
-      <div className={`grid items-center gap-x-3 gap-y-1 px-3 py-3 ${NARROW_COLUMNS} ${WIDE_COLUMNS}`}>
+      <div className={`grid items-center gap-x-3 gap-y-1 px-4 py-4 ${NARROW_COLUMNS} ${WIDE_COLUMNS}`}>
         <span className="col-start-2 row-start-1 flex items-center gap-2 @min-[52rem]:col-auto @min-[52rem]:row-auto">
           <span className="ui-skeleton-avatar" style={{ width: "0.5rem", height: "0.5rem" }} />
           {bar("3rem")}
@@ -429,7 +436,7 @@ function RosterSkeleton() {
   );
   const group = (label: string, count: number, tier: Tier, labelled: boolean) => (
     <section aria-hidden="true" className="flex flex-col gap-2">
-      <div className={`grid items-center gap-x-3 px-3 ${WIDE_COLUMNS}`}>
+      <div className={`grid items-center gap-x-3 px-4 ${WIDE_COLUMNS}`}>
         <div className="flex min-h-[1lh] items-center text-xs @min-[52rem]:col-span-2">{bar("7rem", "0.875rem")}</div>
         {labelled &&
           COLUMN_HEADS.map((head) => (
@@ -444,6 +451,7 @@ function RosterSkeleton() {
       <span className="sr-only">{label}</span>
     </section>
   );
+  if (!show) return null;
   return (
     <div role="status" aria-busy="true">
       <span className="sr-only">Loading the projects</span>
@@ -456,7 +464,7 @@ function RosterSkeleton() {
           <span className="font-mono text-xs">{bar("4.5rem")}</span>
         </div>
       </div>
-      <div className="@container flex flex-col gap-8">
+      <div className="@container flex flex-col gap-10">
         {group("Needs you", 2, "needs", true)}
         {group("Quiet", 2, "quiet", false)}
       </div>
@@ -492,8 +500,8 @@ function Group({
   children: ReactNode;
 }) {
   return (
-    <section aria-label={label} className="flex flex-col gap-2">
-      <div className={`grid items-baseline gap-x-3 px-3 ${WIDE_COLUMNS}`}>
+    <section aria-label={label} className="flex flex-col gap-3">
+      <div className={`grid items-baseline gap-x-3 px-4 ${WIDE_COLUMNS}`}>
         <div className="@min-[52rem]:col-span-2">
           <SectionTitle level={2}>
             {label} <Count n={n} />
@@ -615,7 +623,7 @@ function FolderLine({ project }: { project: ProjectSummary }) {
  * like "Review" or "See the gate" would promise a destination the link does not reach. The facts
  * say what is wrong; the verb only says what the click does.
  */
-function Row({ project, tier, flight }: { project: ProjectSummary; tier: Tier; flight: string | null }) {
+function Row({ project, tier, flight, i }: { project: ProjectSummary; tier: Tier; flight: string | null; i: number }) {
   const gate = gateOf(project);
   const lastGate = project.last_gate_at ?? null;
   const split = whereWaiting(project);
@@ -624,12 +632,13 @@ function Row({ project, tier, flight }: { project: ProjectSummary; tier: Tier; f
 
   return (
     <li
-      className={
+      style={{ "--i": i } as CSSProperties}
+      className={`ui-enter ${
         quiet ? "border-t border-border" : "border-t border-border first:rounded-t-lg first:border-t-0 last:rounded-b-lg"
-      }
+      }`}
     >
       <Link
-        className={`group grid items-baseline gap-x-3 gap-y-1 px-3 py-3 text-[color:inherit] no-underline transition-colors hover:no-underline ${NARROW_COLUMNS} ${WIDE_COLUMNS} ${
+        className={`group grid items-baseline gap-x-3 gap-y-1 px-4 py-4 text-[color:inherit] no-underline transition-colors hover:no-underline ${NARROW_COLUMNS} ${WIDE_COLUMNS} ${
           quiet ? "rounded-md hover:bg-surface" : "rounded-[inherit] hover:bg-surface-raised"
         }`}
         to="/projects/$projectId/$view"
