@@ -157,6 +157,45 @@ impl DaemonClient {
         let status = response.status();
         Ok(serde_json::json!({ "closed": status.is_success(), "status": status.as_u16() }))
     }
+
+    /// The tabs of the person's own browser that are bound to the caller (`GET /browser/tabs`).
+    pub async fn browser_tabs(&self) -> Result<Value, String> {
+        let response = self
+            .request(reqwest::Method::GET, "/browser/tabs")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        browser_answer(response, "the browser tabs").await
+    }
+
+    /// One verb (`snapshot`, `act`, `look`, `handoff` or `close`) against an owner tab. The daemon
+    /// leases the tab on demand; `body` is the verb's own JSON without a `session_id`.
+    pub async fn browser_tab_verb(
+        &self,
+        tab: &str,
+        verb: &str,
+        body: Value,
+    ) -> Result<Value, String> {
+        // The id is spliced into a path, so a stray `/` or `..` must not reach another route.
+        if tab.is_empty()
+            || tab.len() > 64
+            || !tab
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!("`{tab}` is not a tab id browser_tabs gave"));
+        }
+        let response = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/browser/tabs/{tab}/{verb}"),
+            )
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        browser_answer(response, "the owner tab").await
+    }
 }
 
 #[cfg(test)]

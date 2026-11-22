@@ -12,7 +12,9 @@
 //!
 //! Known limit: only the file-writing tools (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`) are
 //! seen here. An edit made through a shell command (Bash or PowerShell, e.g. `sed -i` or a
-//! redirect) is not; the land gate and the node containment checks still apply to it.
+//! redirect) is not; the land gate and the node containment checks still apply to it. Shell `git`
+//! is fenced separately by the classifier (`git_escapes_the_worktree`, ticket #53): no `-C` /
+//! `--git-dir` / `--work-tree` write, and no `git commit` while HEAD is `master`/`main`.
 
 use serde_json::Value;
 use sqlx::SqlitePool;
