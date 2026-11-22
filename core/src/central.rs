@@ -5,8 +5,10 @@
 pub mod gate;
 pub mod ingest;
 pub mod link;
+pub mod origin;
 pub mod outbox;
 pub mod payload;
+pub mod registry;
 pub mod role;
 pub mod rules;
 pub mod sender;

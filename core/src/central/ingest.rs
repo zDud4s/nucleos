@@ -70,7 +70,8 @@ impl std::error::Error for IngestError {}
 
 /// Kinds whose row is replaced by a newer state of the same source row.
 const STATE_KINDS: &[&str] = &["runs", "devtime_sessions", "quota_readings"];
-/// Kinds that are written once and never change.
+/// Kinds that are written once and never change. (`project` is the third accepted kind: it feeds
+/// `central::registry`, not `replica_rows`.)
 const APPEND_ONLY_KINDS: &[&str] = &["workflow_records", "quota_history"];
 
 /// Applies one batch from the node authenticated as `authed_machine_id`. Returns the acks of the
@@ -122,6 +123,12 @@ pub async fn apply(
             .bind(item.seq)
             .execute(&mut *tx)
             .await?;
+        } else if item.kind == "project" {
+            // The project registry, not a replica row: the uid is the central's to mint.
+            let Some(slug) = item.payload["slug"].as_str() else { continue };
+            let remote = item.payload["remote"].as_str();
+            let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            super::registry::assign_in(&mut tx, slug, remote, authed_machine_id, &stamp).await?;
         } else {
             continue;
         }
@@ -280,6 +287,27 @@ mod tests {
         let result = apply(&pool, &rules(), "node-a", PROTOCOL_VERSION + 1, &[run_item("1", 1, 1.0)]).await;
         assert!(matches!(result, Err(IngestError::Outdated)));
         assert_eq!(rows(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_project_item_registers_the_project_under_the_authenticated_machine() {
+        let pool = crate::testdb::fresh_pool().await;
+        let item = |remote: &str| Item {
+            kind: "project".into(),
+            source_id: "app".into(),
+            seq: 1,
+            payload: json!({ "slug": "app", "remote": remote, "machine_id": "someone-else" }),
+        };
+        let acks = apply(&pool, &rules(), "node-a", PROTOCOL_VERSION, &[item("https://h/x/app.git")])
+            .await
+            .unwrap();
+        assert_eq!(acks.len(), 1);
+        apply(&pool, &rules(), "node-b", PROTOCOL_VERSION, &[item("https://H/x/app")]).await.unwrap();
+        let view = crate::central::registry::snapshot(&pool).await.unwrap();
+        assert_eq!(view.projects.len(), 1);
+        let machines: Vec<&str> = view.projects[0].machines.iter().map(|m| m.machine_id.as_str()).collect();
+        assert_eq!(machines, ["node-a", "node-b"]);
+        assert_eq!(rows(&pool).await, 0, "the registry is not a replica row");
     }
 
     #[tokio::test]

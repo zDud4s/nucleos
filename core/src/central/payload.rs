@@ -35,6 +35,7 @@ pub async fn build(pool: &SqlitePool, p: &Pending) -> sqlx::Result<Option<Value>
             }
         }
         "workflow_records" => workflow_record(pool, &p.source_id).await,
+        "project" => super::registry::descriptor_payload(pool, &p.source_id).await,
         _ => Ok(None),
     }
 }

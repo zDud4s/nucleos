@@ -11,6 +11,7 @@ use crate::central::role::{self, Role};
 mod hello;
 mod ingest;
 mod join;
+mod registry;
 mod rules;
 
 /// Role bodies are a single word.
@@ -27,6 +28,7 @@ pub(super) fn routes() -> Router<AppState> {
         .merge(join::routes())
         .merge(hello::routes())
         .merge(ingest::routes())
+        .merge(registry::routes())
 }
 
 /// Only the control token: not an API key of any level, not a run, not a paired device. The same
@@ -363,6 +365,83 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(json(&text)["refusal"], "protocol_outdated");
         assert!(json(&text)["rules"]["max_protocol"].is_number());
+    }
+
+    #[tokio::test]
+    async fn a_node_lists_projects_from_its_copy_with_pending_and_the_verdict() {
+        let state = test_state().await;
+        role::set(&state.pool, Role::Node).await.unwrap();
+        let view = crate::central::registry::RegistryView {
+            projects: vec![crate::central::registry::RegistryProject {
+                project_uid: "u1".into(),
+                slug: "app".into(),
+                remote: None,
+                machines: Vec::new(),
+            }],
+            synced_at: None,
+        };
+        crate::central::registry::store_copy(&state.pool, &view, "2026-11-21T10:00:00.000Z")
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO outbox (kind, source_id, seq, enqueued_at) VALUES ('runs', '1', 1, 't')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let pool = state.pool.clone();
+        let app = router(state);
+        let (status, text) = send(&app, "GET", "/central/projects", CONTROL, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let body = json(&text);
+        assert_eq!(body["projects"][0]["slug"], "app");
+        assert_eq!(body["synced_at"], "2026-11-21T10:00:00.000Z");
+        assert_eq!(body["pending"], 1);
+        assert_eq!(body["outdated"], false);
+
+        crate::central::rules::store_verdict(&pool, crate::central::rules::Verdict::Outdated)
+            .await
+            .unwrap();
+        let (_, text) = send(&app, "GET", "/central/projects", CONTROL, None, None).await;
+        let body = json(&text);
+        assert_eq!(body["outdated"], true);
+        assert!(body["outdated_reason"].is_string());
+    }
+
+    #[tokio::test]
+    async fn the_central_lists_its_registry_and_serves_it_to_a_bound_node_only() {
+        let state = test_state().await;
+        role::set(&state.pool, Role::Central).await.unwrap();
+        crate::central::registry::assign(
+            &state.pool,
+            "app",
+            Some("https://h/x/app"),
+            "node-a",
+            "2026-11-21T10:00:00.000Z",
+        )
+        .await
+        .unwrap();
+        let key = mint_service_token(&state.pool, Service::Remote).await.unwrap();
+        let node = pair_node(&state).await;
+        let admin = pair_admin(&state).await;
+        let app = router(state);
+
+        let (status, text) = send(&app, "GET", "/central/projects", CONTROL, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let body = json(&text);
+        assert_eq!(body["projects"][0]["machines"][0]["machine_id"], "node-a");
+        assert_eq!(body["pending"], 0);
+        assert!(body["synced_at"].is_string());
+
+        let (status, _) = send(&app, "GET", "/central/registry", &key, Some(&node), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "not bound yet");
+        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": 1 });
+        send(&app, "POST", "/central/hello", &key, Some(&node), Some(hello)).await;
+        let (status, text) = send(&app, "GET", "/central/registry", &key, Some(&node), None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(json(&text)["projects"][0]["slug"], "app");
+        let (status, _) = send(&app, "GET", "/central/registry", &key, Some(&admin), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(&app, "GET", "/central/projects", &key, Some(&node), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

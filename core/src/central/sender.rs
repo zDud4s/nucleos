@@ -15,6 +15,7 @@ use super::ingest::{Item, PushReply};
 use super::link::{NodeCredentials, NodeLink, OsNodeCredentials, node_headers};
 use super::outbox::{self, Pending};
 use super::payload;
+use super::registry::{self, RegistryView};
 use super::role::{self, Role};
 use super::rules::{self, Rules, Verdict};
 use crate::state::AppState;
@@ -82,6 +83,8 @@ pub enum PushError {
 pub trait Central: Send + Sync {
     async fn push(&self, protocol: u32, items: &[Item]) -> Result<PushReply, PushError>;
     async fn rules(&self) -> Result<Rules, PushError>;
+    /// The central's project registry, as this node's device may read it.
+    async fn registry(&self) -> Result<RegistryView, PushError>;
 }
 
 /// The real central, over the node's link and the remote gateway.
@@ -146,6 +149,21 @@ impl Central for HttpCentral {
         }
         response.json().await.map_err(|_| PushError::Refused(status.as_u16()))
     }
+
+    async fn registry(&self) -> Result<RegistryView, PushError> {
+        let response = self
+            .http
+            .get(format!("{}/api/central/registry", self.link.origin))
+            .headers(self.headers()?)
+            .send()
+            .await
+            .map_err(|_| PushError::Unreachable)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(PushError::Refused(status.as_u16()));
+        }
+        response.json().await.map_err(|_| PushError::Refused(status.as_u16()))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -191,6 +209,11 @@ async fn tick_limited(
             Err(_) => return Ok(TickOutcome::Waiting(backoff.next_delay(jitter()))),
         }
     }
+
+    // Queue the projects whose slug or remote changed since the last tick; an unchanged roster
+    // queues nothing.
+    let descriptors = registry::local_descriptors(pool).await?;
+    outbox::enqueue_projects(pool, &descriptors).await?;
 
     let pending = outbox::next_batch_due(pool, max_rows, backoff.ticks).await?;
     if pending.is_empty() {
@@ -249,6 +272,12 @@ async fn tick_limited(
             outbox::fail(pool, &unacked, "not acknowledged by the central").await?;
             rules::store_verdict(pool, Verdict::Ok).await?;
             backoff.reset();
+            // The central answered: refresh this node's copy of the registry. A failure here
+            // leaves the previous copy (and its time) in place.
+            if let Ok(view) = central.registry().await {
+                let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                registry::store_copy(pool, &view, &stamp).await?;
+            }
             Ok(TickOutcome::Sent { acked: removed as usize })
         }
         Err(PushError::Outdated(fresh)) => {
@@ -343,6 +372,7 @@ mod tests {
         never_ack: Mutex<HashSet<String>>,
         rules: Mutex<Rules>,
         touch_run: Mutex<Option<(SqlitePool, i64)>>,
+        registry: Mutex<Option<RegistryView>>,
     }
 
     impl Fake {
@@ -354,6 +384,7 @@ mod tests {
                 never_ack: Mutex::default(),
                 rules: Mutex::new(rules_window(1, 1)),
                 touch_run: Mutex::default(),
+                registry: Mutex::default(),
             }
         }
 
@@ -397,6 +428,10 @@ mod tests {
         async fn rules(&self) -> Result<Rules, PushError> {
             Ok(self.rules.lock().unwrap().clone())
         }
+
+        async fn registry(&self) -> Result<RegistryView, PushError> {
+            self.registry.lock().unwrap().clone().ok_or(PushError::Unreachable)
+        }
     }
 
     async fn joined_pool() -> SqlitePool {
@@ -429,6 +464,38 @@ mod tests {
         let outcome = tick(&pool, &fake, &mut Backoff::default()).await.unwrap();
         assert_eq!(outcome, TickOutcome::Sent { acked: 2 });
         assert_eq!(outbox_rows(&pool).await, vec![(ids[2].to_string(), 1, 1)]);
+    }
+
+    #[tokio::test]
+    async fn a_push_refreshes_the_registry_copy_and_an_unreachable_registry_keeps_the_old_one() {
+        let pool = joined_pool().await;
+        insert_run(&pool).await;
+        let fake = Fake::new();
+        // The central cannot be read for its registry: the copy stays empty, the push still lands.
+        let outcome = tick(&pool, &fake, &mut Backoff::default()).await.unwrap();
+        assert_eq!(outcome, TickOutcome::Sent { acked: 1 });
+        assert_eq!(registry::read_copy(&pool).await.unwrap().synced_at, None);
+
+        insert_run(&pool).await;
+        *fake.registry.lock().unwrap() = Some(RegistryView {
+            projects: vec![registry::RegistryProject {
+                project_uid: "u1".into(),
+                slug: "app".into(),
+                remote: None,
+                machines: Vec::new(),
+            }],
+            synced_at: None,
+        });
+        tick(&pool, &fake, &mut Backoff::default()).await.unwrap();
+        let copy = registry::read_copy(&pool).await.unwrap();
+        assert_eq!(copy.projects.len(), 1);
+        assert!(copy.synced_at.is_some());
+
+        let kept = copy.synced_at.clone();
+        *fake.registry.lock().unwrap() = None;
+        insert_run(&pool).await;
+        tick(&pool, &fake, &mut Backoff::default()).await.unwrap();
+        assert_eq!(registry::read_copy(&pool).await.unwrap().synced_at, kept);
     }
 
     #[tokio::test]

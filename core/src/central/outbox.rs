@@ -6,6 +6,9 @@
 
 use sqlx::SqlitePool;
 
+/// Queues changed project descriptors (kind `project`); the logic lives with the registry.
+pub use super::registry::enqueue_projects;
+
 /// One queued change: which source row, and the change counter it had when it was read.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct Pending {
