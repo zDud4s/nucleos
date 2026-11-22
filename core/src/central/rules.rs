@@ -96,15 +96,22 @@ pub async fn store_verdict(pool: &SqlitePool, verdict: Verdict) -> sqlx::Result<
     meta_set(pool, VERDICT_KEY, verdict.as_str()).await
 }
 
+impl Verdict {
+    /// Parses the text stored under `central.verdict`; `None` for anything unknown.
+    pub(super) fn from_stored(text: &str) -> Option<Verdict> {
+        match text {
+            "ok" => Some(Verdict::Ok),
+            "outdated" => Some(Verdict::Outdated),
+            _ => None,
+        }
+    }
+}
+
 /// The stored verdict, `None` before the first push got an answer.
 pub async fn stored_verdict(pool: &SqlitePool) -> sqlx::Result<Option<Verdict>> {
     Ok(meta_get(pool, VERDICT_KEY)
         .await?
-        .and_then(|text| match text.as_str() {
-            "ok" => Some(Verdict::Ok),
-            "outdated" => Some(Verdict::Outdated),
-            _ => None,
-        }))
+        .and_then(|text| Verdict::from_stored(&text)))
 }
 
 #[cfg(test)]

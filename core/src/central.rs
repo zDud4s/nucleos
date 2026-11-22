@@ -2,6 +2,7 @@
 //! it. This module holds what both sides share: the wire protocol version, the `schema_meta` keys
 //! the feature owns, the role of this daemon, and the rules the central publishes.
 
+pub mod gate;
 pub mod ingest;
 pub mod link;
 pub mod outbox;

@@ -183,6 +183,11 @@ pub fn build_router(state: AppState) -> Router {
         // (`shutdown.rs`). Added before the token check, so it runs inside it: only a caller that
         // authenticated learns the daemon is draining.
         .layer(axum::middleware::from_fn(crate::shutdown::refuse_new_work))
+        // A node whose central called its protocol outdated starts no new run (`central/gate.rs`).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::central::gate::refuse_outdated,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_token,

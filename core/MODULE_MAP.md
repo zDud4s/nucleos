@@ -25,6 +25,7 @@ the contract, not a snapshot.
 | `crates/nucleos-base/src/supervise.rs` | Pure decisions of `--supervise`: which daemon exit is a failure, how long to pause, when to give up. |
 | `crates/nucleos-base/src/backup.rs` | Backup files: takes a consistent snapshot, verifies one, and stages a restore for the next startup to apply. |
 | `central.rs` | Central and nodes: the protocol version, the `schema_meta` keys the feature owns (`central.role`, `central.rules`, `central.rules_copy`, `central.verdict`, `central.link`) and the two helpers that read and write them. Parent of `central/`. |
+| `central/gate.rs` | The protocol gate: `refusal` (node, linked, stored verdict `Outdated`), `gated` routes, the `refuse_outdated` middleware (409 `protocol_outdated`), and `refusal_on` for `concurrency` (`NoRoom::ProtocolOutdated`). Reads the stored verdict only; no network. |
 | `central/ingest.rs` | The central's receiving side: `apply` a node batch idempotently into `replica_rows` (state kinds by `seq`, append-only kinds once; migration 0323), `PushReply`, and `totals` over the `unified_runs` view (native plus replicated runs). |
 | `central/link.rs` | The node side of the link: `join` (pairing code to session, hello, rules copy, `node` role), the `NodeCredentials` trait over the OS credential store, and the origin rule. |
 | `central/outbox.rs` | The node's outbox (migration 0322 queues every replicated row change by trigger, inside the writer's transaction): `next_batch`, `ack` by `(kind, source_id, seq)`, `fail`, and `enqueue_history` for the rows that exist at join. |
