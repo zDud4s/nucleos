@@ -484,6 +484,9 @@ mod tests {
         push_outbox(&pool).await;
         let (payload, second_seq) = stored(pool.clone()).await;
         assert!(second_seq > first_seq);
-        assert!(payload.contains("completed"), "the central kept a stale row: {payload}");
+        assert!(
+            payload.contains("completed"),
+            "the central kept a stale row: {payload}"
+        );
     }
 }

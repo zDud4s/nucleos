@@ -786,7 +786,10 @@ mod tests {
         // Used every week, it keeps authenticating well past the 30 days a browser gets.
         for week in 1..=8 {
             let at = t0() + Duration::days(7 * week);
-            assert!(authenticate(&pool, &node.session, at).await.is_ok(), "week {week}");
+            assert!(
+                authenticate(&pool, &node.session, at).await.is_ok(),
+                "week {week}"
+            );
         }
         // Idle for longer than the idle window, it ends.
         let idle_at = t0() + Duration::days(56) + SESSION_IDLE + Duration::seconds(1);

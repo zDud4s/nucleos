@@ -247,7 +247,10 @@ mod tests {
         assert_eq!(outbox_count(&pool).await, 1);
         let batch = next_batch(&pool, 10).await.unwrap();
         assert_eq!(batch[0].kind, "runs");
-        assert!(batch[0].seq > 1_700_000_000_000, "seq is a unix-millis value");
+        assert!(
+            batch[0].seq > 1_700_000_000_000,
+            "seq is a unix-millis value"
+        );
     }
 
     #[tokio::test]

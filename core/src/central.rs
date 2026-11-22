@@ -39,7 +39,7 @@ pub(crate) async fn meta_get(pool: &sqlx::SqlitePool, key: &str) -> sqlx::Result
 }
 
 /// Writes one `schema_meta` value, replacing any earlier one.
-pub(crate) async fn meta_set(pool: &sqlx::SqlitePool, key: &str, value: &str) -> sqlx::Result<()> {
+pub async fn meta_set(pool: &sqlx::SqlitePool, key: &str, value: &str) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO schema_meta (key, value) VALUES (?, ?) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",

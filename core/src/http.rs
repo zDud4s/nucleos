@@ -26171,7 +26171,11 @@ mod tests {
             .execute(&state.pool)
             .await
             .unwrap();
-        for uri in ["/analytics", "/analytics?machine=", "/analytics?machine=%20%20"] {
+        for uri in [
+            "/analytics",
+            "/analytics?machine=",
+            "/analytics?machine=%20%20",
+        ] {
             let report = get_json(&state, uri).await;
             assert_eq!(report["throughput"]["in_flight"], 2, "{uri}: {report}");
         }
