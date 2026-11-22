@@ -580,7 +580,12 @@ pub async fn reconcile_stranded_approvals(pool: &sqlx::SqlitePool) -> Result<u64
 /// and that is a couple of hundred bytes a run. So a finished run keeps its history forever and
 /// loses its transcript on a window, rather than the row disappearing out from under a feed entry,
 /// a job item or a proposal that still points at it.
-pub const DEFAULT_TRANSCRIPT_RETENTION_DAYS: i64 = 30;
+///
+/// Fourteen days, down from thirty: on the owner's machine (2026-11-22) transcripts were ~2.6 GB
+/// of a 3.3 GB database after only 24 days, and two weeks still covers debugging a recent run by
+/// hand. `runs.stdout` is not cleared earlier than this, because more than twenty readers (chat
+/// history, job landing, tree quota resume, council) read it after the run ends.
+pub const DEFAULT_TRANSCRIPT_RETENTION_DAYS: i64 = 14;
 
 /// The window, overridable for an operator who wants a different one.
 ///
