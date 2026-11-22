@@ -203,6 +203,11 @@ const VERIFY_STATUS_ROUTE: &str = "/verify/status";
 /// fences exactly as it does for verification — this table only lets the request in.
 const WORKFLOW_RECORD_ROUTE: &str = "/workflow/records";
 
+/// Append to the project's memory or decisions, or list them (`memory_append`, `decision_append`,
+/// `context_list`). Reached by a run for the reason it reaches `/workflow/records`: the daemon
+/// resolves the project from the run's own worktree.
+const CONTEXT_ROUTE: &str = crate::central::context::api::CONTEXT_ROUTE;
+
 /// The task-claim routes (`task_list`, `task_claim`, `task_release`, `task_done`, `task_report`,
 /// `task_decline`). A run reaches them for the reason it reaches `/verify`: the holder is the run
 /// itself, taken from this key's
@@ -603,6 +608,7 @@ fn grants(scope: &Scope, method: &Method, path: &str, target: Target) -> bool {
                     || path == VERIFY_ROUTE
                     || path == VERIFY_STATUS_ROUTE
                     || path == WORKFLOW_RECORD_ROUTE
+                    || path == CONTEXT_ROUTE
                     || TASK_ROUTES.contains(&path))
         }
         Scope::Service(Service::Email) => listed(EMAIL_ROUTES),

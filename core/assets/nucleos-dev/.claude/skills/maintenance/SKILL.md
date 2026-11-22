@@ -1,6 +1,6 @@
 ---
 name: maintenance
-description: Maintain project-specific workflow metadata (project.yaml, memory.md, decisions.md) after bootstrap, CI changes, restructuring, or refresh requests—never alter the immutable core; also use when asked to consolidate, compact, or tighten memory/tokens.
+description: Maintain project-specific workflow metadata (project.yaml, plus memory and decisions through the `memory_append` and `decision_append` tools) after bootstrap, CI changes, restructuring, or refresh requests—never alter the immutable core; also use when asked to consolidate, compact, or tighten memory/tokens.
 ---
 
 <!-- Cockpit: `.claude/agents/wf-maintenance.md`. Its `tools:` line is the wall the harness
@@ -34,8 +34,8 @@ Mutable layer, all in `<state_dir>` (read from `.nucleos/workflow/project.json`;
 1. Re-scan repo structure when relevant.
 2. Refresh detected commands when scripts/PM/entrypoints changed.
 3. Update ownership, important dirs, risky areas, do-not-touch zones in `<state_dir>/project.yaml`.
-4. Append operational discoveries to `<state_dir>/memory.md`.
-5. Record stable architectural decisions in `<state_dir>/decisions.md` only with strong evidence.
+4. Record operational discoveries with the `memory_append` tool (never by editing the generated `<state_dir>/memory.md`).
+5. Record stable architectural decisions with the `decision_append` tool only with strong evidence.
 6. Scan TODOs — search the diffs since the last maintenance pass for `TODO|FIXME|XXX`, and capture `[next]` lines in memory and `## Follow-ups` from the latest plan Handoff. Only SUGGEST resolving one; never close an item on your own authority. There is no separate TODO file or ledger.
 7. Tighten local subdirectory AGENTS.md when structure clearly changed.
 8. Remove disproven assumptions.
@@ -60,14 +60,14 @@ Mutable layer, all in `<state_dir>` (read from `.nucleos/workflow/project.json`;
 
 `<state_dir>/project.yaml`: structured + compact; evidence-backed; assumptions explicit. **Budget ~800 tokens (~3200 chars).** Leaves ≤30 chars; no prose, decoration, or empty/null placeholders.
 
-`<state_dir>/memory.md`: format `- YYYY-MM-DD [topic] fact`. **`[topic]` comes from the closed
+`<state_dir>/memory.md` is generated from the entries store; `memory_append` (topic, one-line body, optional `supersedes`) is the only writer and `context_list` reads entries with their ids. Format `- YYYY-MM-DD [topic] fact`. **`[topic]` comes from the closed
 `## Topic vocabulary` block at the top of that file, never from your own judgement** — the
 orchestrator greps the file by tag to build each dispatched phase's memory slice, so a tag
 nobody listed matches nothing and silently starves the phase that needed it. Writing a new
 canonical topic means editing that block first, in the same pass, with a reason. Drop stale
 when disproven. Not a changelog. Consolidate on trigger. **Budget ~2000 tokens (~8000 chars, ~150 dense lines).** ≤15 words/entry; one fact/line; paths/commands in backticks.
 
-`<state_dir>/decisions.md`: only stable decisions, each with a why. No temporary choices.
+`<state_dir>/decisions.md` is generated too; `decision_append` (decision, why, consequence, revisit, optional `supersedes`) is the only writer. Only stable decisions, each with a why. No temporary choices. A correction is a new append whose `supersedes` names the old entry id.
 
 Local subdirectory AGENTS.md: narrower than root; only local constraints that truly help execution.
 
@@ -81,6 +81,8 @@ Append-only memory accumulates duplicates, contradictions, stale facts. Trigger 
 
 ### Procedure
 
+Consolidation is `context_list` (kind `memory`) to read entries and ids, then one `memory_append` per merged fact whose `supersedes` lists the ids it replaces. Nothing is rewritten in place.
+
 1. Parse entries; anything not matching `- YYYY-MM-DD [topic] fact` is "undated".
 2. **Deduplicate.** Same fact → keep newer date + clearer wording; merge detail into one line.
 3. **Merge related.** Group by `[topic]`; collapse closely-related lines when no operational value is lost.
@@ -92,7 +94,7 @@ Append-only memory accumulates duplicates, contradictions, stale facts. Trigger 
    - dated vs undated → keep dated, drop undated
    - both dated → keep newer; surface in output
    - both undated → surface for human; don't silently pick
-5. **Archive obsolete.** Subject gone from repo, or point-in-time claim now stale → MOVE to `<state_dir>/memory-archive.md` (append ` (archived: <today> <reason>)`), NOT delete. List each.
+5. **Archive obsolete.** Subject gone from repo, or point-in-time claim now stale → supersede it (ids listed in the `supersedes` of a `memory_append` call leave the live file and are archived by the generator), NOT delete. List each.
 6. **Re-sort.** By topic alphabetically, then date within topic.
 7. **Cap.** If still > threshold, trim oldest **non-pinned** entries within each topic first — never a pinned entry for size alone, never conflict markers. **Pinned** = cross-cutting governance topics, exempt from this size-cap and removable only via step 5 (genuinely disproven/obsolete): `[git]`, `[boundaries]`, `[process]`, `[security]`, `[workflow]`, `[memory]`, `[dispatch]`.
 
@@ -141,7 +143,7 @@ Trigger ANY of:
 2. **Phrasing** — memory entry > 25 words; yaml leaf with prose narrative (>30 chars non-name) or `null` / `~` / `""` / `TODO`.
 3. **Explicit** — user asks "compact" / "optimize tokens" / "tighten memory" / similar.
 
-### Rewrite rules — memory.md
+### Phrasing rules — memory entries
 
 - Keep format `- YYYY-MM-DD [topic] fact`. Preserve date + topic; rewrite only the fact.
 - Drop filler ("we discovered that", "it turns out"), narrative tense ("when X ran, Y happened" → "X → Y"), and redundant subjects ("db configured to use pooling" → "db: pooled").

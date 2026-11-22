@@ -312,6 +312,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "post_extract",
     },
     RouteEntry {
+        method: "POST",
+        path: "/specs/{id}/status",
+        purpose: "Post status.",
+        body: Body::Shapeless("StatusRequest"),
+        handler: "post_status",
+    },
+    RouteEntry {
         method: "GET",
         path: "/status",
         purpose: "Status.",

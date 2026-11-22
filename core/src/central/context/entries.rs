@@ -52,6 +52,8 @@ pub enum AppendError {
     Multiline,
     /// A memory topic holds `[`, `]` or whitespace, so its line would not parse back.
     BadTopic,
+    /// A memory entry without a topic: its line `[] fact` would not parse back either.
+    EmptyTopic,
     /// The text changes under secret redaction.
     Secret,
     /// A superseded id names no entry of the project.
@@ -67,6 +69,7 @@ impl fmt::Display for AppendError {
             AppendError::BadTopic => {
                 write!(f, "a memory topic has no brackets or whitespace")
             }
+            AppendError::EmptyTopic => write!(f, "a memory entry needs a topic"),
             AppendError::Secret => write!(f, "the entry holds something that looks like a secret"),
             AppendError::UnknownSuperseded(id) => write!(f, "no entry {id} to supersede"),
             AppendError::Storage(e) => write!(f, "storage error: {e}"),
@@ -129,6 +132,9 @@ pub async fn append(
     }
     if kind == EntryKind::Memory && (has_line_break(topic) || has_line_break(body)) {
         return Err(AppendError::Multiline);
+    }
+    if kind == EntryKind::Memory && topic.is_empty() {
+        return Err(AppendError::EmptyTopic);
     }
     if kind == EntryKind::Memory
         && topic
@@ -425,6 +431,18 @@ mod tests {
         }
         assert_eq!(count(&pool, "context_entries").await, 0);
         append(&pool, "p", EntryKind::Memory, "storage", "body", &[])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_empty_memory_topic_is_refused() {
+        let pool = crate::testdb::fresh_pool().await;
+        let r = append(&pool, "p", EntryKind::Memory, "", "body", &[]).await;
+        assert!(matches!(r, Err(AppendError::EmptyTopic)));
+        assert_eq!(count(&pool, "context_entries").await, 0);
+        // A decision has no topic, and an empty one stays legal.
+        append(&pool, "p", EntryKind::Decision, "", "- Date: 2026-07-17", &[])
             .await
             .unwrap();
     }

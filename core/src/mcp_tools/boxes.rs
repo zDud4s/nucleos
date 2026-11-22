@@ -231,13 +231,16 @@ pub const TASK_TOOL_NAMES: [&str; 6] = [
 /// not bar a later `create_run` here; `call_tool` refuses that call instead, through
 /// `effect_of_call_via_daemon`. The launch tools take no worktree: they are not fenced to this one.
 pub const WORKTREE_BOX_TOOLS: &[&str] = &[
+    "context_list",
     "create_job",
     "create_run",
     "decision_answer",
+    "decision_append",
     "decision_list",
     "get_job",
     "get_run",
     "list_jobs",
+    "memory_append",
     "node_active",
     "node_close",
     "node_open",

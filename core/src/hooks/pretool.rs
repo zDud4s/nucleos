@@ -3,6 +3,7 @@
 use super::*;
 
 mod filter_rewrite;
+mod generated_context;
 mod job_tools;
 mod leaf_self_check;
 mod node_context;
@@ -11,6 +12,7 @@ mod run_cache;
 mod web_builtin;
 
 use filter_rewrite::filter_rewrite;
+pub use generated_context::is_generated_context_file;
 use job_tools::{job_id_of, job_node_web_builtin};
 use leaf_self_check::leaf_self_check_admitted;
 
@@ -332,6 +334,15 @@ pub(super) async fn pretooluse_decision_from(
     // `<state_dir>` now. Before the docs rule, so a docs run is told where to write instead.
     if let Some(decision) =
         node_context::legacy_ai_write_decision(&payload, cwd.as_deref().map(Path::new))
+    {
+        return decision;
+    }
+
+    // The generated context files take no direct edit from any run: entries go through the
+    // `memory_append` / `decision_append` tools. Before the docs rule, so a docs run is told the
+    // same thing and not just "outside your paths".
+    if let Some(decision) =
+        generated_context::write_decision(&payload, cwd.as_deref().map(Path::new))
     {
         return decision;
     }
@@ -2258,6 +2269,64 @@ mod tests {
         .await;
 
         assert_eq!(decision.decision, "deny", "got {:?}", decision.reason);
+    }
+
+    /// The generated context files take no direct edit from any run, a docs run or an ordinary
+    /// worktree run, and the reason names the tools and the `supersedes` way to correct.
+    #[tokio::test]
+    async fn a_write_or_edit_of_memory_md_or_decisions_md_is_denied_for_every_run() {
+        let state = test_state().await;
+        let (docs_run, _tmp, _root, state_dir) =
+            seed_docs_run_in_state_dir(&state, &["<state_dir>/**"]).await;
+        let (_tmp2, plain_root, plain_state_dir) = state_dir_project();
+        let plain_run = seed_run(&state, "worktree", None).await;
+        sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+            .bind(plain_root.to_str().unwrap())
+            .bind(plain_run)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        for (run_id, dir) in [(docs_run, &state_dir), (plain_run, &plain_state_dir)] {
+            for file in ["memory.md", "decisions.md", "memory-archive.md"] {
+                for tool in ["Write", "Edit"] {
+                    let decision = decide(&state, run_id, tool, write_input(&dir.join(file))).await;
+                    assert_eq!(decision.decision, "deny", "{tool} {file}: {}", decision.reason);
+                    for word in ["memory_append", "decision_append", "supersedes"] {
+                        assert!(
+                            decision.reason.contains(word),
+                            "{tool} {file}: {word} missing from {:?}",
+                            decision.reason
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reading_memory_md_is_still_allowed() {
+        let state = test_state().await;
+        let (_tmp, root, state_dir) = state_dir_project();
+        let run_id = seed_run(&state, "worktree", None).await;
+        sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+            .bind(root.to_str().unwrap())
+            .bind(run_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let decision = decide(
+            &state,
+            run_id,
+            "Read",
+            json!({"file_path": state_dir.join("memory.md").to_str().unwrap()}),
+        )
+        .await;
+        assert!(
+            !decision.reason.contains("memory_append"),
+            "a read is not refused by the generated-file rule: {:?}",
+            decision.reason
+        );
     }
 
     #[tokio::test]

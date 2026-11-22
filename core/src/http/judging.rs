@@ -14,6 +14,12 @@ pub(super) fn routes() -> Router<AppState> {
             "/workflow/records",
             post(crate::workflow_records::post_record),
         )
+        // The memory and decision tools' route: appends an entry for the caller's own project and
+        // regenerates its files; POST for the same literal-path reason.
+        .route(
+            "/context/entries",
+            post(crate::central::context::api::post_context),
+        )
         // Control/admin only, on purpose: absent from the `auth.rs` scope tables, so a run key
         // cannot keep a worktree's verify box alive.
         .route(

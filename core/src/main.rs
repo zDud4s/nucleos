@@ -40,6 +40,11 @@ mod engine_names;
 #[path = "../tests/migration_numbers.rs"]
 mod migration_numbers;
 
+// memory.md and decisions.md are generated: no skill may tell an agent to edit them.
+#[cfg(test)]
+#[path = "../tests/context_files_are_generated.rs"]
+mod context_files_are_generated;
+
 use nucleos_app::*;
 use nucleos_core::*;
 // Both crates have a `channels`; the app's is the lib's plus ingest, media and commands, so name it

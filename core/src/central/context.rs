@@ -2,6 +2,7 @@
 //! entries (`entries`), the files generated from them (`view`), the hand edits and the one-time
 //! import of the files that predate the log (`drift`, `legacy`).
 
+pub mod api;
 pub mod drift;
 pub mod entries;
 pub mod legacy;

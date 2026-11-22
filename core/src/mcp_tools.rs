@@ -5,6 +5,7 @@ use serde::Serialize;
 mod backlog_view;
 mod boxes;
 mod compact;
+mod context_tools;
 mod effects;
 mod fence;
 mod local_box;
@@ -1046,9 +1047,11 @@ mod tests {
                 "browser_tabs",
                 "cancel_job",
                 "cancel_run",
+                "context_list",
                 "create_job",
                 "create_run",
                 "decision_answer",
+                "decision_append",
                 "decision_list",
                 "declare_refinement",
                 "get_budget",
@@ -1070,6 +1073,7 @@ mod tests {
                 "list_projects",
                 "list_proposals",
                 "list_teams",
+                "memory_append",
                 "node_active",
                 "node_close",
                 "node_open",
@@ -1123,6 +1127,26 @@ mod tests {
                 "web_search",
             ]
         );
+    }
+
+    /// The context tools are registered, classified and served in the worktree box, and a
+    /// correction is a `supersedes` field on an append: there is no `context_supersede`.
+    #[test]
+    fn the_tool_set_is_registered_everywhere() {
+        let registered = every_tool_name();
+        for name in ["memory_append", "decision_append", "context_list"] {
+            assert!(registered.iter().any(|r| r == name), "{name} is not registered");
+            assert!(
+                TOOL_EFFECTS.iter().any(|(n, _)| *n == name),
+                "{name} is missing from TOOL_EFFECTS"
+            );
+            assert!(WORKTREE_BOX_TOOLS.contains(&name), "{name} left the worktree box");
+            assert!(served_in_box(&McpBox::All, name), "the unboxed server lost {name}");
+        }
+        assert_eq!(tool_effect("memory_append"), ToolEffect::Acts);
+        assert_eq!(tool_effect("decision_append"), ToolEffect::Acts);
+        assert_eq!(tool_effect("context_list"), ToolEffect::ReadsOwn);
+        assert!(!registered.iter().any(|r| r == "context_supersede"));
     }
 
     /// `vcs_request` publishes to a branch other people build on. It is the most consequential thing on
@@ -2797,13 +2821,16 @@ mod tests {
         assert_eq!(
             advertised(&listed),
             [
+                "context_list",
                 "create_job",
                 "create_run",
                 "decision_answer",
+                "decision_append",
                 "decision_list",
                 "get_job",
                 "get_run",
                 "list_jobs",
+                "memory_append",
                 "node_active",
                 "node_close",
                 "node_open",
@@ -3051,6 +3078,8 @@ mod tests {
                 "create_job",
                 "create_run",
                 "decision_answer",
+                "decision_append",
+                "memory_append",
                 "spec_finish",
                 "spec_finish_cancel",
                 "tree_abandon",
@@ -3070,13 +3099,16 @@ mod tests {
         assert_eq!(
             worktree,
             [
+                "context_list",
                 "create_job",
                 "create_run",
                 "decision_answer",
+                "decision_append",
                 "decision_list",
                 "get_job",
                 "get_run",
                 "list_jobs",
+                "memory_append",
                 "node_active",
                 "node_close",
                 "node_open",
