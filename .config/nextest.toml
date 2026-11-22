@@ -1,5 +1,11 @@
 # cargo-nextest settings for the workspace (`scripts/gates.sh core` runs the suite with nextest).
 [profile.default]
+# One retry for a failing test: red-then-green reruns with no source change were load flakes
+# (`judge::*` deadline tests, 31 h in 24 days). The retry is never silent: nextest prints
+# `TRY 1 FAIL` then `FLAKY 2/2`, the heavy broker counts it as `tests_flaky` in its log and prints
+# a `heavy: FLAKY:` line, and failed-first does not record a test that passed its retry.
+# No `--retries` flag is passed anywhere (scripts/gates.sh, scripts/heavy.py), so this is the one place.
+retries = 1
 # A test that hangs is terminated instead of holding the gate open. Neither the gate nor the
 # selector has a timeout of its own, and a hung `core: test` once kept a gate running for 5.6 hours.
 # The slowest test on master took 59 s, so ten minutes leaves room for a loaded machine.
