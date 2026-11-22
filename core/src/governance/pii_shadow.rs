@@ -513,6 +513,20 @@ async fn observe_column(
         let observations = match answer {
             Ok(answer) => parse_observations(&answer, &summary),
 
+            // An interactive call took the model and this field was dropped mid-flight. It is not
+            // a timeout (must not feed `MAX_CONSECUTIVE_TIMEOUTS`), not an endpoint failure and
+            // not a result: nothing is recorded for it or for the fields deferred behind a
+            // timeout, so the next sweep reads them again. The sweep ends here rather than
+            // queueing more work behind the person who preempted it.
+            Err(error) if crate::models::local_gate::is_preempted(&error) => {
+                tracing::info!(
+                    email_id = id,
+                    column,
+                    "pii shadow: preempted by an interactive call, retrying next sweep"
+                );
+                return Ok((written, spent - 1, true));
+            }
+
             // A timeout is about THIS field and not about the endpoint, and telling the two apart
             // is what stops one field from stopping everything. A subject the model chews on past
             // the deadline used to abort the sweep with nothing recorded — and since the query is
@@ -1284,6 +1298,42 @@ mod tests {
             vec![],
             "a hung endpoint was recorded as though the model had looked and failed"
         );
+    }
+
+    /// A field dropped because an interactive call took the model is neither a timeout nor a result.
+    #[tokio::test]
+    async fn a_preempted_field_records_nothing_and_ends_the_sweep_early() {
+        crate::models::local_gate::gated_in_test(async {
+            let pool = test_pool().await;
+            triaged_email(&pool, 1, "o mais antigo").await;
+            triaged_email(&pool, 2, "o mais recente").await;
+            let hung = stub_ollama_hanging_first(usize::MAX, "[]").await;
+            // Far longer than the test lasts: only preemption can end the call early.
+            let patient = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .unwrap();
+            let started = std::time::Instant::now();
+            let sweep = crate::models::local_gate::background(observe_pending(
+                &pool,
+                &patient,
+                &hung,
+                "m",
+                "2026-08-09T00:00:00Z",
+            ));
+            let interrupt = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                crate::models::local_gate::run(async { Ok(()) })
+                    .await
+                    .unwrap();
+            };
+            let (swept, ()) = tokio::join!(sweep, interrupt);
+            swept.unwrap();
+
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            assert_eq!(tally(&pool).await.unwrap(), vec![]);
+        })
+        .await;
     }
 
     /// And the stall stays fixed: one slow field must still be counted, not retried for ever.
