@@ -539,7 +539,7 @@ mod tests {
         judge_verdict(&pool, other, "2026-10-05T09:00:00Z", 0.75).await;
 
         let window = Window::new(30, now()).unwrap();
-        let alpha = report(&pool, Scope::Project("alpha"), window, now())
+        let alpha = report(&pool, Scope::Project("alpha"), window, now(), None)
             .await
             .unwrap();
 
@@ -574,7 +574,7 @@ mod tests {
         // 1.5 measured + 3.0 estimated + 0.75 judge, worked out by hand.
         assert!(close(spend.usd, 5.25));
 
-        let global = report(&pool, Scope::Global, window, now()).await.unwrap();
+        let global = report(&pool, Scope::Global, window, now(), None).await.unwrap();
         let all = crate::governance::budget::judge_spend(
             &pool,
             Some(window.start()),

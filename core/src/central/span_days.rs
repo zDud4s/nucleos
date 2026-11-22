@@ -121,3 +121,27 @@ pub async fn session_span_day_rows(
         .fetch_all(pool)
         .await
 }
+
+/// The price bucket of one request: how many of `thresholds` (ascending) its prompt reaches, a
+/// prompt being input + cache reads + cache writes. The local read's SQL arms compute the same
+/// number (`devtime/store/reads.rs`); a node's payload carries `prompt` instead, so the central
+/// buckets it here.
+pub fn bucket_of(prompt: i64, thresholds: &[u64]) -> i64 {
+    thresholds
+        .iter()
+        .filter(|threshold| u64::try_from(prompt).is_ok_and(|prompt| prompt >= **threshold))
+        .count() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bucket_of;
+
+    #[test]
+    fn a_prompt_reaches_every_threshold_at_or_below_it() {
+        assert_eq!(bucket_of(500, &[]), 0);
+        assert_eq!(bucket_of(999, &[1000]), 0);
+        assert_eq!(bucket_of(1000, &[1000]), 1);
+        assert_eq!(bucket_of(5000, &[1000, 2000, 9000]), 2);
+    }
+}

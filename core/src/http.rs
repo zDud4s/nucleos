@@ -26136,6 +26136,26 @@ mod tests {
         db.close().await;
     }
 
+    #[tokio::test]
+    async fn analytics_routes_accept_a_machine_filter() {
+        let state = test_state().await;
+        sqlx::query("INSERT INTO autopilot_state (project_id, mode) VALUES ('alpha', 'off')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        for uri in [
+            "/analytics?machine=nobody",
+            "/analytics?days=30&machine=nobody",
+            "/analytics/quota?machine=nobody",
+            "/analytics/devtime?machine=nobody",
+            "/projects/alpha/analytics?machine=nobody",
+        ] {
+            assert_eq!(get_status(&state, uri).await, StatusCode::OK, "{uri}");
+        }
+        let other = get_json(&state, "/analytics?machine=nobody").await;
+        assert_eq!(other["top_runs"].as_array().map(Vec::len), Some(0), "{other}");
+    }
+
     /// Spec §5.2 and §7.1: the envelope and the MVP blocks, globally and per project.
     #[tokio::test]
     async fn analytics_pipeline_answers_the_envelope_globally_and_per_project() {

@@ -50,6 +50,8 @@ pub(super) fn routes() -> Router<AppState> {
 #[derive(Debug, Deserialize)]
 pub(super) struct DaysQuery {
     days: Option<String>,
+    /// One machine's id: narrows the figures to it. Absent is every machine.
+    machine: Option<String>,
 }
 
 pub(super) type Refusal = (StatusCode, &'static str);
@@ -101,8 +103,14 @@ pub(super) async fn get_analytics(
 ) -> Result<Json<crate::analytics::Analytics>, Refusal> {
     let now = chrono::Utc::now();
     let window = window_of(&query, now)?;
-    crate::analytics::report(&state.pool, crate::analytics::Scope::Global, window, now)
-        .await
+    crate::analytics::report(
+        &state.pool,
+        crate::analytics::Scope::Global,
+        window,
+        now,
+        query.machine.as_deref(),
+    )
+    .await
         .map(Json)
         .map_err(|error| failed(error, "analytics"))
 }
@@ -120,6 +128,7 @@ pub(super) async fn get_project_analytics(
         crate::analytics::Scope::Project(&id),
         window,
         now,
+        query.machine.as_deref(),
     )
     .await
     .map(Json)
@@ -131,7 +140,7 @@ pub(super) async fn get_analytics_quota(
     Query(query): Query<DaysQuery>,
 ) -> Result<Json<crate::analytics::QuotaAnalytics>, Refusal> {
     let window = window_of(&query, chrono::Utc::now())?;
-    crate::analytics::quota_history(&state.pool, window)
+    crate::analytics::quota_history(&state.pool, window, query.machine.as_deref())
         .await
         .map(Json)
         .map_err(|error| failed(error, "quota analytics"))
@@ -169,6 +178,7 @@ async fn devtime(
         scope,
         window,
         now,
+        query.machine.as_deref(),
     )
     .await
     .map_err(|error| failed(error, "devtime analytics"))?;
@@ -216,7 +226,10 @@ async fn devtime_findings(
     use crate::devtime::store::FindingOrder;
     let now = chrono::Utc::now();
     let window =
-        window_of(&DaysQuery { days: params.days }, now).map_err(IntoResponse::into_response)?;
+        window_of(&DaysQuery {
+            days: params.days,
+            machine: None,
+        }, now).map_err(IntoResponse::into_response)?;
     let order = match params.order.as_deref() {
         None | Some("cost") => FindingOrder::Cost,
         Some("recent") => FindingOrder::Recent,

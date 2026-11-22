@@ -33,3 +33,16 @@ export function useCentralProjects() {
     placeholderData: keepPreviousData,
   });
 }
+
+/** `GET /central/machines`: this machine first, then every bound node, each by its own name. */
+export interface CentralMachines {
+  machines: { machine_id: string; name: string }[];
+}
+
+export function useCentralMachines() {
+  return useQuery({
+    queryKey: keys.central.machines,
+    queryFn: () => apiFetch<CentralMachines>("/central/machines"),
+    placeholderData: keepPreviousData,
+  });
+}

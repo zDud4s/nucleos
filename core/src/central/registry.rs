@@ -157,7 +157,7 @@ pub(crate) async fn assign_in(
 }
 
 /// This machine's name when it is the central: the configured name, else the host name.
-fn host_name() -> String {
+pub(crate) fn host_name() -> String {
     crate::config::MachineConfig::default().name()
 }
 

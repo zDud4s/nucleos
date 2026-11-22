@@ -11,6 +11,7 @@ use crate::central::role::{self, Role};
 mod hello;
 mod ingest;
 mod join;
+mod machines;
 mod registry;
 mod rules;
 
@@ -29,6 +30,7 @@ pub(super) fn routes() -> Router<AppState> {
         .merge(hello::routes())
         .merge(ingest::routes())
         .merge(registry::routes())
+        .merge(machines::routes())
 }
 
 /// Only the control token: not an API key of any level, not a run, not a paired device. The same
@@ -456,6 +458,18 @@ mod tests {
         let (status, text) = send(&app, "GET", "/central/registry", CONTROL, None, None).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(json(&text)["projects"][0]["slug"], "own-app");
+    }
+
+    #[tokio::test]
+    async fn the_machines_route_lists_this_machine_first_for_the_control_token_only() {
+        let state = test_state().await;
+        let own = crate::machine_id::get_or_create(&state.pool).await.unwrap();
+        let app = router(state);
+        let (status, text) = send(&app, "GET", "/central/machines", CONTROL, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(json(&text)["machines"][0]["machine_id"], own);
+        let (status, _) = send(&app, "GET", "/central/machines", "not-the-token", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

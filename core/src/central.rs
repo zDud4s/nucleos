@@ -5,6 +5,7 @@
 pub mod gate;
 pub mod ingest;
 pub mod link;
+pub mod metrics;
 pub mod origin;
 pub mod outbox;
 pub mod payload;

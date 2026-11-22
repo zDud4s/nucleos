@@ -425,10 +425,8 @@ export function TopRunsSection({ report }: SectionProps) {
               const day = run.completed_at.slice(0, 10);
               // A share of the costliest, as an svg attribute: a bar width in CSS would be inline style.
               const share = top > 0 ? Math.round((run.cost_usd / top) * 1000) / 10 : 0;
-              return (
-                <li key={run.run_id}>
-                  {/* `run_id` is the session's last run, an integer: `/runs/$runId` as the rest of the shell links it. */}
-                  <Link to={`/runs/${run.run_id}`} className="an-top-link">
+              const inner = (
+                <>
                     <span className="an-top-name">{global ? (run.project_id ?? "No project") : run.mode}</span>
                     <span className="an-top-meta">{global ? `${run.mode} · ${day}` : day}</span>
                     <svg
@@ -447,8 +445,20 @@ export function TopRunsSection({ report }: SectionProps) {
                         <span aria-hidden="true">est.</span>
                         <span className="sr-only"> (estimated)</span>
                       </span>
-                    ) : null}
-                  </Link>
+    ) : null}
+                </>
+              );
+              return (
+                <li key={`${run.machine_id}:${run.run_id}`}>
+                  {/* `run_id` is the session's last run, an integer: `/runs/$runId` as the rest of the shell links it. */}
+                  {/* A run of another machine has no page here: the row is plain. */}
+                  {run.local ? (
+                    <Link to={`/runs/${run.run_id}`} className="an-top-link">
+                      {inner}
+                    </Link>
+                  ) : (
+                    <div className="an-top-link">{inner}</div>
+                  )}
                 </li>
               );
             })}

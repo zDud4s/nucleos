@@ -96,6 +96,8 @@ function busy(scope: "global" | "project" = "global"): DaemonState {
       top_runs: [
         {
           run_id: 412,
+          machine_id: "m-here",
+          local: true,
           project_id: "nucleos",
           mode: "worktree",
           completed_at: "2026-08-23T10:00:00Z",
@@ -105,6 +107,8 @@ function busy(scope: "global" | "project" = "global"): DaemonState {
         // A run with no project (`project_id: null`, the daemon's `__none__`).
         {
           run_id: 398,
+          machine_id: "m-here",
+          local: true,
           project_id: null,
           mode: "worktree",
           completed_at: "2026-08-22T10:00:00Z",
@@ -336,6 +340,8 @@ describe("AnalyticsView, global", () => {
       ...state.analytics,
       top_runs: Array.from({ length: 7 }, (_, index) => ({
         run_id: 500 + index,
+        machine_id: "m-here",
+        local: true,
         project_id: "nucleos",
         mode: "worktree",
         completed_at: `2026-08-${String(10 + index).padStart(2, "0")}T10:00:00Z`,
@@ -361,6 +367,21 @@ describe("AnalyticsView, global", () => {
     expect(fewer.getAttribute("aria-expanded")).toBe("true");
     fireEvent.click(fewer);
     expect(within(top).getAllByRole("link")).toHaveLength(5);
+  });
+
+  it("links_a_top_run_only_when_it_ran_on_this_machine", async () => {
+    const state = busy();
+    state.analytics = {
+      ...state.analytics,
+      top_runs: [
+        { run_id: 7, machine_id: "m-here", local: true, project_id: "nucleos", mode: "worktree", completed_at: "2026-08-23T10:00:00Z", cost_usd: 2, cost_is_estimated: false },
+        { run_id: 7, machine_id: "m-tower", local: false, project_id: "alpha", mode: "worktree", completed_at: "2026-08-22T10:00:00Z", cost_usd: 1, cost_is_estimated: false },
+      ],
+    };
+    await mount(state);
+    const top = await screen.findByRole("region", { name: "Most expensive sessions" });
+    expect(within(top).getAllByRole("link")).toHaveLength(1);
+    expect(within(top).getAllByRole("listitem")).toHaveLength(2);
   });
 
   it("writes no inline style, whichever chart is open", async () => {

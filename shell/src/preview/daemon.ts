@@ -238,6 +238,8 @@ export function previewAnalytics(projectId: string | null, rawDays: string | nul
     },
     top_runs: Array.from({ length: 10 }, (_, n) => ({
       run_id: 4100 + n,
+      machine_id: "m-here",
+      local: true,
       // Globally, one run with no project: `project_id` is nullable in the núcleo's shape.
       project_id: projectId ?? (n === 7 ? null : n % 2 === 0 ? "nucleos" : "alpha"),
       mode: n % 3 === 0 ? "shadow" : "worktree",
