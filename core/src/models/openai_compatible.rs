@@ -302,13 +302,22 @@ impl crate::models::local_agent::LocalChat for OpenAiCompatibleChat {
             request = request.bearer_auth(key);
         }
 
-        let response = request
-            .send()
-            .await
-            .map_err(classify)?
-            .json::<Value>()
-            .await
-            .map_err(classify)?;
+        let send = async {
+            request
+                .send()
+                .await
+                .map_err(classify)?
+                .json::<Value>()
+                .await
+                .map_err(classify)
+        };
+        // Only a keyless endpoint is a local server; the hosted routes always carry a key and have
+        // no GPU to share, so they bypass the gate.
+        let response = if self.key.is_none() {
+            crate::models::local_gate::run(send).await?
+        } else {
+            send.await?
+        };
 
         assistant_message_of(&response, self.provider)
     }

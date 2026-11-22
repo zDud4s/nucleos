@@ -744,7 +744,7 @@ fn opening_comment(source: &str) -> String {
 /// question is a second constant below rather than a bump of this one, because the first pass's
 /// question did not move by a byte — which is the only reason a run can say what the neighbourhood
 /// was worth.
-pub const ANCHOR_PROMPT_VERSION: u32 = 1;
+pub const ANCHOR_PROMPT_VERSION: u32 = 2;
 
 /// Which SECOND question this module asks, of the files a first pass left worth asking again.
 ///
@@ -842,14 +842,12 @@ pub fn anchor_prompt(question: &Question, specs: &[Spec], around: &Neighbourhood
          - The slug of one document from the list below, copied EXACTLY as it is written there.\n\
          - \"none\".\n\
          \n\
-         Answer \"none\" whenever you cannot tell, whenever two documents fit as well as each \
-         other, or whenever the file's section numbers plainly come from more than one document. \
-         \"none\" is a complete answer and it is not a failure: the file stays exactly as it is \
-         today, which is where every file in this project already is, and somebody decides it later \
-         with more in front of them than you have. A guess is the one answer that cannot be used — \
-         a file put under the wrong document is then presented to its owner as CONFIRMED, and this \
-         map exists because a plan once looked right and was not. If you are not sure, the answer \
-         is \"none\".\n\
+         Pick the document whose topic matches what the file is about and what the text around \
+         its `§` marks talks about. Answer \"none\" only when the file's topic matches NO \
+         document, when two documents fit equally well, or when its section numbers plainly come \
+         from more than one document. A file that merely mentions a number such as `§2` with no \
+         topical link to any document is \"none\". A wrong slug is worse than \"none\", but a \
+         clear topical match is not a guess.\n\
          \n\
          ----- BEGIN FILE -----\n\
          Path: {path}\n\
@@ -2235,8 +2233,13 @@ mod tests {
         // Abstention offered first, priced out loud, and repeated where the doubt actually arises.
         // A prompt that lists forty documents and asks which one it is has already told the model
         // that one of them is the answer.
-        assert!(prompt.contains("\"none\" is a complete answer and it is not a failure"));
-        assert!(prompt.contains("If you are not sure, the answer is \"none\""));
+        assert!(prompt.contains("There are two kinds of answer and they are worth exactly the same"));
+        assert!(prompt.contains("Answer \"none\" only when the file's topic matches NO document"));
+        assert!(prompt.contains("a clear topical match is not a guess"));
+        // The measured regression: the old "none whenever you cannot tell ... if you are not sure"
+        // paragraph made qwen3:14b abstain on answerable files (4/16 vs 13/16).
+        assert!(!prompt.contains("If you are not sure"));
+        assert!(!prompt.contains("whenever you cannot tell"));
 
         // §4.1 is a section of the map document that this file does not cite. If the prompt ever
         // starts listing what each document contains, this is the assertion that says so — and that
@@ -2339,8 +2342,8 @@ mod tests {
         // And everything the first pass said is still said, abstention included: a prompt that
         // added evidence and quietly dropped the paragraph pricing `none` would be the trade this
         // slice already made once by accident — unreadable answers fell and wrong slugs doubled.
-        assert!(told.contains("If you are not sure, the answer is \"none\""));
-        assert!(told.contains("\"none\" is a complete answer and it is not a failure"));
+        assert!(told.contains("Answer \"none\" only when the file's topic matches NO document"));
+        assert!(told.contains("a clear topical match is not a guess"));
     }
 
     #[test]
@@ -3110,7 +3113,7 @@ mod tests {
         // message rather than in the 209 headers themselves. See [`ANCHOR_PROMPT_VERSION`] for why
         // that is the right place for it.
 
-        assert_eq!(ANCHOR_PROMPT_VERSION, 1);
+        assert_eq!(ANCHOR_PROMPT_VERSION, 2);
 
         // And it is STILL 1 with the import signal in the tree, which is the assertion the
         // measurement rests on: the second question is versioned separately because the first one

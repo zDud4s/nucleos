@@ -103,11 +103,24 @@ function run(overrides: Partial<TeamRunView> = {}): TeamRunView {
 }
 
 /** The structure alone: a real department with a real roster and nothing running. */
-const IDLE = { team: team(), agents: CATALOGUE, teams: [team()], runs: [] };
+const IDLE: Input = { team: team(), agents: CATALOGUE, teams: [team()], runs: [] };
+
+interface Input {
+  team: TeamView;
+  agents: Agent[];
+  teams: TeamView[];
+  runs: TeamRunView[];
+  pending?: string[];
+}
+
+/** The positional `buildRoster(team, agents, teams, liveRuns)` over a named bag, for readability. */
+function build(input: Input) {
+  return buildRoster(input.team, input.agents, input.teams, input.runs, input.pending);
+}
 
 describe("buildRoster", () => {
   it("puts the department on top, its director under it and the roster under that", () => {
-    const model = buildRoster(IDLE);
+    const model = build(IDLE);
     const rank = (layer: number) =>
       model.nodes.filter((node) => node.layer === layer).map((node) => node.label);
 
@@ -121,7 +134,7 @@ describe("buildRoster", () => {
    * somebody can only see by opening the form that edits it is a number nobody checks.
    */
   it("says the limits the department runs under, whether or not anything is running", () => {
-    const model = buildRoster(IDLE);
+    const model = build(IDLE);
     const department = model.nodes.find((node) => node.layer === 0)!;
 
     expect(department.said).toBe("2 on the roster");
@@ -130,19 +143,19 @@ describe("buildRoster", () => {
 
   /** `budget_usd` is null for a department with no ceiling of its own, and null is not zero. */
   it("says a department has no ceiling of its own rather than printing zero", () => {
-    const model = buildRoster({ ...IDLE, team: team({ budget_usd: null }) });
+    const model = build({ ...IDLE, team: team({ budget_usd: null }) });
 
     expect(model.nodes[0].facts[1]).toBe("no ceiling of its own · 5 open actions");
   });
 
   it("counts one on the roster in the singular", () => {
-    const model = buildRoster({ ...IDLE, team: team({ members: ["controller", "auditor"] }) });
+    const model = build({ ...IDLE, team: team({ members: ["controller", "auditor"] }) });
 
     expect(model.nodes[0].said).toBe("1 on the roster");
   });
 
   it("says what the director is doing rather than only that it directs", () => {
-    const model = buildRoster({ ...IDLE, runs: [run({ director_node: "replanning" })] });
+    const model = build({ ...IDLE, runs: [run({ director_node: "replanning" })] });
 
     const director = model.nodes.find((node) => node.layer === 1)!;
     expect(director.state).toBe("directs");
@@ -155,7 +168,7 @@ describe("buildRoster", () => {
    * been put in charge of.
    */
   it("draws no director rank at all when nobody has been put in charge", () => {
-    const model = buildRoster({
+    const model = build({
       ...IDLE,
       team: team({ director_agent_id: "", members: ["auditor"] }),
     });
@@ -165,7 +178,7 @@ describe("buildRoster", () => {
   });
 
   it("hangs an item under the specialist who holds it", () => {
-    const model = buildRoster({ ...IDLE, runs: [run()] });
+    const model = build({ ...IDLE, runs: [run()] });
     const work = model.nodes.filter((node) => node.layer === 3);
 
     expect(work).toHaveLength(1);
@@ -179,7 +192,7 @@ describe("buildRoster", () => {
 
   it("keeps a director's own item on the work rank and marks it as crossing", () => {
     // Finanças as it really is: `controller` directs AND holds round 2's item.
-    const model = buildRoster({
+    const model = build({
       ...IDLE,
       runs: [
         run({
@@ -205,7 +218,7 @@ describe("buildRoster", () => {
   });
 
   it("marks a member whose agent no longer exists", () => {
-    const model = buildRoster({ ...IDLE, team: team({ members: ["controller", "ghost"] }) });
+    const model = build({ ...IDLE, team: team({ members: ["controller", "ghost"] }) });
 
     const ghost = model.nodes.find((node) => node.id === "member:ghost")!;
     expect(ghost.missing).toBe(true);
@@ -220,7 +233,7 @@ describe("buildRoster", () => {
       director_agent_id: "editor",
       members: ["editor", "researcher"],
     });
-    const model = buildRoster({ ...IDLE, teams: [team(), marketing] });
+    const model = build({ ...IDLE, teams: [team(), marketing] });
 
     expect(model.nodes.find((node) => node.id === "member:researcher")!.said).toBe(
       "also in Marketing",
@@ -230,12 +243,12 @@ describe("buildRoster", () => {
 
   it("gives the same order whatever order the members and runs arrive in", () => {
     const ledger = item({ agent_id: "researcher", description: "pull the ledger", run_id: 12 });
-    const forwards = buildRoster({
+    const forwards = build({
       ...IDLE,
       team: team({ members: ["controller", "auditor", "researcher"] }),
       runs: [run({ id: "run-a" }), run({ id: "run-b", items: [ledger] })],
     });
-    const backwards = buildRoster({
+    const backwards = build({
       ...IDLE,
       team: team({ members: ["researcher", "auditor", "controller"] }),
       runs: [run({ id: "run-b", items: [ledger] }), run({ id: "run-a" })],
@@ -245,7 +258,7 @@ describe("buildRoster", () => {
   });
 
   it("draws the structure whole when nothing is in flight, and only omits the work", () => {
-    const model = buildRoster(IDLE);
+    const model = build(IDLE);
 
     expect(model.nodes.some((node) => node.layer === 3)).toBe(false);
     expect(model.nodes.map((node) => node.id)).toEqual([
@@ -253,6 +266,41 @@ describe("buildRoster", () => {
       "director:controller",
       "member:auditor",
       "member:researcher",
+    ]);
+  });
+
+  it("takes (team, agents, teams, liveRuns) positionally and puts the director first", () => {
+    const model = buildRoster(team(), CATALOGUE, [team()], [run()]);
+
+    expect(model.nodes[0].layer).toBe(0);
+    expect(model.nodes[1].id).toBe("director:controller");
+  });
+
+  /** A live run whose GET has not returned: the upper ranks draw, the work rank says it is reading. */
+  it("stands a 'reading the work…' box on the work rank for a run still being fetched", () => {
+    const model = build({ ...IDLE, pending: ["run-live-1"] });
+
+    expect(model.nodes.filter((node) => node.layer < 3)).toHaveLength(4);
+    const waiting = model.nodes.filter((node) => node.layer === 3);
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0].label).toBe("reading the work…");
+    expect(waiting[0].href).toBeNull();
+    expect(waiting[0].parent).toBe("director:controller");
+  });
+
+  it("orders items by run id and then ordinal", () => {
+    const model = build({
+      ...IDLE,
+      runs: [
+        run({ id: "run-b", items: [item({ ordinal: 2, description: "b2" }), item({ description: "b1" })] }),
+        run({ id: "run-a", items: [item({ description: "a1" })] }),
+      ],
+    });
+
+    expect(model.nodes.filter((node) => node.layer === 3).map((node) => node.label)).toEqual([
+      "a1",
+      "b1",
+      "b2",
     ]);
   });
 });
@@ -265,7 +313,7 @@ function full() {
     director_agent_id: "editor",
     members: ["editor", "researcher"],
   });
-  return buildRoster({
+  return build({
     ...IDLE,
     teams: [team(), marketing],
     runs: [
@@ -289,13 +337,13 @@ function full() {
 
 describe("placeRoster", () => {
   it("centres a parent over its children", () => {
-    const nodes = buildRoster({
+    const nodes = build({
       ...IDLE,
       runs: [
         run({ items: [item(), item({ ordinal: 2, description: "reconcile the two", run_id: 12 })] }),
       ],
     }).nodes;
-    const placed = placeRoster(nodes);
+    const placed = placeRoster({ nodes });
 
     const parent = placed.boxes.find((box) => box.id === "member:auditor")!;
     const kids = placed.boxes.filter((box) => box.parent === "member:auditor");
@@ -306,27 +354,27 @@ describe("placeRoster", () => {
   });
 
   it("gives a box the width its own label needs", () => {
-    const nodes = buildRoster({
+    const nodes = build({
       ...IDLE,
       runs: [
         run({ items: [item({ description: "reconcile every line of the August bank export" })] }),
       ],
     }).nodes;
-    const placed = placeRoster(nodes);
+    const placed = placeRoster({ nodes });
 
     expect(placed.boxes.find((box) => box.id.startsWith("item:"))!.width).toBeGreaterThan(MIN_W);
   });
 
   /** The department box is as wide as its limits line, not as wide as its name. */
   it("gives the department the width its limits need", () => {
-    const placed = placeRoster(buildRoster(IDLE).nodes);
+    const placed = placeRoster(build(IDLE));
     const department = placed.boxes.find((box) => box.id === "team:financas")!;
 
     expect(department.width).toBeGreaterThan("Finanças".length * 10);
   });
 
   it("widens a subtree rather than overlapping three items under one specialist", () => {
-    const nodes = buildRoster({
+    const nodes = build({
       ...IDLE,
       runs: [
         run({
@@ -338,7 +386,7 @@ describe("placeRoster", () => {
         }),
       ],
     }).nodes;
-    const kids = placeRoster(nodes).boxes.filter((box) => box.parent === "member:auditor");
+    const kids = placeRoster({ nodes }).boxes.filter((box) => box.parent === "member:auditor");
 
     expect(kids).toHaveLength(3);
     for (let i = 1; i < kids.length; i += 1) {
@@ -346,8 +394,44 @@ describe("placeRoster", () => {
     }
   });
 
+  it("keeps the parent centred and the next specialist clear of a widened subtree", () => {
+    const placed = placeRoster({
+      nodes: build({
+        ...IDLE,
+        runs: [
+          run({
+            items: [
+              item(),
+              item({ ordinal: 2, description: "reconcile the two", run_id: 12 }),
+              item({ ordinal: 3, description: "write the exceptions up", run_id: 13 }),
+            ],
+          }),
+        ],
+      }).nodes,
+    });
+    const auditor = placed.boxes.find((box) => box.id === "member:auditor")!;
+    const researcher = placed.boxes.find((box) => box.id === "member:researcher")!;
+    const kids = placed.boxes.filter((box) => box.parent === "member:auditor");
+    const right = Math.max(...kids.map((kid) => kid.x + kid.width));
+
+    expect(auditor.x + auditor.width / 2).toBeCloseTo(
+      (Math.min(...kids.map((kid) => kid.x)) + right) / 2,
+      0,
+    );
+    expect(researcher.x).toBeGreaterThanOrEqual(right);
+  });
+
+  it("draws a pending placeholder on the work rank under the director", () => {
+    const placed = placeRoster(build({ ...IDLE, pending: ["run-live-1"] }));
+    const waiting = placed.boxes.find((box) => box.id === "pending:run-live-1")!;
+    const roster = placed.boxes.find((box) => box.id === "member:auditor")!;
+
+    expect(waiting.y).toBeGreaterThan(roster.y);
+    expect(placed.edges.find((edge) => edge.to === waiting.id)?.crosses).toBe(true);
+  });
+
   it("gives each rank one row, at that rank's own height", () => {
-    const placed = placeRoster(full());
+    const placed = placeRoster({ nodes: full() });
     const rows = [...new Set(placed.boxes.map((box) => box.y))].sort((a, b) => a - b);
 
     expect(rows).toHaveLength(4);
@@ -361,7 +445,7 @@ describe("placeRoster", () => {
 
   /** Three ranks and not two: a department with nothing running still has a shape. */
   it("still draws three ranks when nothing is in flight", () => {
-    const placed = placeRoster(buildRoster(IDLE).nodes);
+    const placed = placeRoster(build(IDLE));
     const rows = [...new Set(placed.boxes.map((box) => box.y))];
 
     expect(rows).toHaveLength(3);
@@ -369,7 +453,7 @@ describe("placeRoster", () => {
   });
 
   it("marks the director's own item as the one crossing edge", () => {
-    const placed = placeRoster(full());
+    const placed = placeRoster({ nodes: full() });
     const crossing = placed.edges.filter((edge) => edge.crosses);
 
     expect(crossing).toHaveLength(1);
@@ -378,7 +462,7 @@ describe("placeRoster", () => {
   });
 
   it("reports a width and a height that hold every box drawn", () => {
-    const placed = placeRoster(full());
+    const placed = placeRoster({ nodes: full() });
 
     for (const box of placed.boxes) {
       expect(box.x).toBeGreaterThanOrEqual(0);
@@ -388,7 +472,7 @@ describe("placeRoster", () => {
   });
 
   it("places nothing and reports nothing for an empty roster", () => {
-    const placed = placeRoster([]);
+    const placed = placeRoster({ nodes: [] });
 
     expect(placed.boxes).toEqual([]);
     expect(placed.width).toBe(0);

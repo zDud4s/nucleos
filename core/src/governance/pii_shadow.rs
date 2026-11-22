@@ -91,9 +91,48 @@ pub fn prompt_for(field: &str, text: &str) -> String {
         "Find personal data in the text below. Answer with a JSON array and nothing else. \
 Each entry: {{\"class\": one of name|address|health|financial, \"excerpt\": the exact substring \
 from the text, \"confidence\": 0.0 to 1.0}}. Copy each excerpt character for character from the \
-text; do not paraphrase, translate or shorten it. If there is no personal data, answer [].\n\n\
+text; do not paraphrase or translate it. The excerpt is the shortest span that is the personal \
+data (a name, an address, one number), never the whole text.\n\
+Report: any first name or full name of a person, even a bare \"Rafael\" (name); street addresses \
+(address); diseases, diagnoses, medical specialties, exams, sick leave and medication names \
+(health); IBANs, bank account numbers, payment card numbers and tax ids (financial).\n\
+Never report: company, product, service or newsletter names (Microsoft, Amazon, Newsletter Tech); \
+invoice, order, ticket or tracking numbers (Fatura 2026-0034, Order #88231); one-time verification \
+codes; error codes; percentages, dates, times and amounts. None of these is financial data.\n\
+If there is no personal data, answer [].\n\n\
 Field: {field}\nText:\n{capped}"
     )
+}
+
+/// PURE: whether a `financial` excerpt could be an IBAN, a card number, a tax id or an account
+/// number, judged by shape alone.
+///
+/// The local model reports invoice numbers ("2026-0034"), six-digit codes, hex error codes
+/// ("0x80070005"), percentages and amounts as financial. Every real financial identifier in the
+/// bench set carries at least nine digits (a NIF has nine; IBANs and cards have far more), and none
+/// of those false positives is both that long and free of the shapes rejected here. Checksums
+/// (mod-97, Luhn) are deliberately not required: the bench's own sample IBANs and card-like numbers
+/// do not all validate, and a failed checksum would cost recall on real, mistyped data.
+fn plausible_financial(excerpt: &str) -> bool {
+    let text = excerpt.trim();
+    let lower = text.to_lowercase();
+    let is_hex = lower
+        .strip_prefix("0x")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()));
+    let is_amount = ["%", "eur", "€", "usd", "$"]
+        .iter()
+        .any(|unit| lower.ends_with(unit))
+        || ["eur", "€", "$"].iter().any(|unit| lower.starts_with(unit));
+    let b = text.as_bytes();
+    let is_date = b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        });
+    !is_hex && !is_amount && !is_date && text.chars().filter(char::is_ascii_digit).count() >= 9
 }
 
 /// PURE: the observations in a model's answer that are actually supported by the text.
@@ -122,6 +161,7 @@ pub fn parse_observations(answer: &str, source: &str) -> Option<Vec<Observation>
         .into_iter()
         .filter(|entry| !entry.excerpt.trim().is_empty())
         .filter(|entry| source.contains(entry.excerpt.trim()))
+        .filter(|entry| entry.class != "financial" || plausible_financial(&entry.excerpt))
         .filter(|entry| seen.insert((entry.class.clone(), entry.excerpt.trim().to_string())))
         .map(|entry| Observation {
             class: if KNOWN_CLASSES.contains(&entry.class.as_str()) {
@@ -134,6 +174,94 @@ pub fn parse_observations(answer: &str, source: &str) -> Option<Vec<Observation>
         })
         .collect();
     Some(observations)
+}
+
+/// Specific medical terms (European Portuguese, a few English) the model is known to miss.
+///
+/// Deterministic and kept OUT of the prompt: putting terms into the prompt was measured and made the
+/// bench worse (the model then reported "análises" instead of "colesterol"). Generic words such as
+/// "consulta", "análise", "exame", "diagnóstico" or "depressão" are deliberately absent: they appear
+/// as "consulta jurídica", "análise de dados", "diagnóstico de rede" or "depressão tropical". Matched case-insensitively, on word boundaries, so "tumor" does not match
+/// "tumores" (add the plural as its own entry if wanted).
+const HEALTH_TERMS: &[&str] = &[
+    "baixa médica",
+    "atestado médico",
+    "receita médica",
+    "biópsia",
+    "quimioterapia",
+    "radioterapia",
+    "oncologista",
+    "cardiologia",
+    "psiquiatra",
+    "diabetes",
+    "colesterol",
+    "hipertensão",
+    "asma",
+    "cancro",
+    "tumor",
+    "internamento",
+    "gravidez",
+    "metformina",
+    "metformin",
+    "VIH",
+    "HIV",
+    "chemotherapy",
+    "sick leave",
+];
+
+/// PURE: `health` findings from the dictionary, each excerpt the exact slice of `source` (so it
+/// passes the verbatim rule, case included). Confidence is `None`: a dictionary hit has no score.
+fn lexicon_health(source: &str) -> Vec<Observation> {
+    let chars: Vec<(usize, char)> = source.char_indices().collect();
+    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    let mut found: Vec<Observation> = Vec::new();
+    for term in HEALTH_TERMS {
+        let term: Vec<char> = term.chars().collect();
+        if chars.len() < term.len() {
+            continue;
+        }
+        for start in 0..=chars.len() - term.len() {
+            if start > 0 && chars[start - 1].1.is_alphanumeric() {
+                continue;
+            }
+            let end = start + term.len();
+            if end < chars.len() && chars[end].1.is_alphanumeric() {
+                continue;
+            }
+            if !term
+                .iter()
+                .enumerate()
+                .all(|(k, t)| same(chars[start + k].1, *t))
+            {
+                continue;
+            }
+            let from = chars[start].0;
+            let to = chars.get(end).map_or(source.len(), |c| c.0);
+            let excerpt = source[from..to].to_string();
+            if !found.iter().any(|o| o.excerpt == excerpt) {
+                found.push(Observation {
+                    class: "health".to_string(),
+                    excerpt,
+                    confidence: None,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// PURE: the model's findings plus the dictionary's, deduplicated on (class, excerpt) with the
+/// model's entry winning (it may carry a confidence).
+fn merge_lexicon(mut model: Vec<Observation>, source: &str) -> Vec<Observation> {
+    for extra in lexicon_health(source) {
+        if !model
+            .iter()
+            .any(|o| o.class == extra.class && o.excerpt == extra.excerpt)
+        {
+            model.push(extra);
+        }
+    }
+    model
 }
 
 /// Records observations, ignoring ones already recorded for the same source.
@@ -234,6 +362,20 @@ const SWEEP_BATCH: i64 = 6;
 /// schema, qwen3.5:4b answers `[]` without thinking and
 /// `[{"class":"name","excerpt":"Rafael","confidence":1.0}]` with it.
 ///
+/// Re-measured on qwen3:14b in 2026-11 (42 synthetic fields, the current prompt, `num_ctx` 8192):
+///
+/// | mode                     | recall | precision | p50    | max     |
+/// |--------------------------|--------|-----------|--------|---------|
+/// | think on                 | 0.97   | 0.79      | 32.5 s | 220.8 s |
+/// | think off                | 0.74   | 1.00      |  4.0 s |  46.7 s |
+/// | off, think on if `[]`    | 0.86   | 0.77      | 19.6 s |  74.2 s |
+///
+/// Think off still misses bare first names ("Marta", "Paulo Gil"), "oncologista", "colesterol" and
+/// "metformin". Escalating only the empty answers recovers some of that, but not the fields where
+/// it found one span and missed another, so it does not reach think-on recall. Recall is what this
+/// pass exists for (a miss is a clean row nobody revisits) and the think-on false positives are
+/// cheap to read off the table, so thinking stays on.
+///
 /// The two settings are not the same trade in the two places. Triage is on the path of mail a
 /// person is waiting for, and a verdict that is a little worse but arrives is the right call. This
 /// is a background sweep nobody waits for, where a fast answer that finds nothing is not cheaper
@@ -273,12 +415,14 @@ const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(900);
 
 /// How long one whole sweep may run before it stops and waits for the next tick.
 ///
-/// The batch count alone bounds nothing: six fields at the per-request timeout is eighteen minutes
-/// against a fifteen-minute period, because the batch was sized from the forty seconds a call
-/// typically takes rather than from the ceiling the code actually enforces. Two thirds of the
-/// period leaves the local model free for triage and the chat even when every field is slow, and
-/// what does not get looked at simply waits — this is a measurement, and nothing is behind it.
-const SWEEP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+/// The batch count alone bounds nothing, and the deadline is sized from measurements rather than
+/// from the ceiling: on qwen3:14b a reasoning call averages 45 s with a p95 of about 104 s (2026-11
+/// bench), so a batch of six is about 270 s typically and about 620 s at p95 — the old 600 s
+/// deadline cut a slow batch short. 720 s fits six calls at p95 and stays under the 900 s period. A
+/// field is only started before the deadline, so one slow call that starts just inside it can
+/// overrun it by up to `SWEEP_REQUEST_TIMEOUT`, which `MissedTickBehavior::Delay` absorbs. What does
+/// not get looked at simply waits — this is a measurement, and nothing is behind it.
+const SWEEP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(720);
 
 /// How long one field may occupy the model before the sweep gives up on it.
 ///
@@ -288,9 +432,12 @@ const SWEEP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
 /// failed request stops the whole sweep, the sweep simply never completed. A timeout added to stop
 /// the table silently not filling was what stopped it filling.
 ///
-/// Three minutes is far above anything observed and still finite, which is all it needs to be: the
-/// thing it exists to catch is a generation that has stalled, not one that is slow.
-const SWEEP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Six minutes, because three was no longer above everything observed: on qwen3:14b the slowest of
+/// 42 reasoning calls took 220 s (2026-11 bench), and a 180 s limit would have recorded it as a
+/// timeout and counted it against `MAX_UNREADABLE_ATTEMPTS`. 360 s is 1.6x that. Still finite,
+/// which is all it needs to be: the thing it exists to catch is a generation that has stalled, not
+/// one that is slow.
+const SWEEP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(360);
 
 /// Observes the summaries triage has written and not yet been looked at.
 ///
@@ -452,7 +599,24 @@ async fn observe_column(
         .await;
 
         let observations = match answer {
-            Ok(answer) => parse_observations(&answer, &summary),
+            // Only a parsed answer is merged: a garbled reply stays unrecorded, never a clean verdict.
+            Ok(answer) => {
+                parse_observations(&answer, &summary).map(|found| merge_lexicon(found, &summary))
+            }
+
+            // An interactive call took the model and this field was dropped mid-flight. It is not
+            // a timeout (must not feed `MAX_CONSECUTIVE_TIMEOUTS`), not an endpoint failure and
+            // not a result: nothing is recorded for it or for the fields deferred behind a
+            // timeout, so the next sweep reads them again. The sweep ends here rather than
+            // queueing more work behind the person who preempted it.
+            Err(error) if crate::models::local_gate::is_preempted(&error) => {
+                tracing::info!(
+                    email_id = id,
+                    column,
+                    "pii shadow: preempted by an interactive call, retrying next sweep"
+                );
+                return Ok((written, spent - 1, true));
+            }
 
             // A timeout is about THIS field and not about the endpoint, and telling the two apart
             // is what stops one field from stopping everything. A subject the model chews on past
@@ -651,6 +815,43 @@ pub async fn tally(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec<(String, String,
 mod tests {
     use super::*;
 
+    #[test]
+    fn lexicon_finds_exact_span_and_case() {
+        let found = lexicon_health("Resultado da Biópsia da Ana; a baixa médica termina");
+        let excerpts: Vec<&str> = found.iter().map(|o| o.excerpt.as_str()).collect();
+        assert!(excerpts.contains(&"Biópsia"), "{excerpts:?}");
+        assert!(excerpts.contains(&"baixa médica"), "{excerpts:?}");
+        assert!(
+            found
+                .iter()
+                .all(|o| o.class == "health" && o.confidence.is_none())
+        );
+    }
+
+    #[test]
+    fn lexicon_ignores_generic_words() {
+        assert!(lexicon_health("consulta jurídica").is_empty());
+        assert!(lexicon_health("análise de dados").is_empty());
+    }
+
+    #[test]
+    fn lexicon_respects_word_boundaries() {
+        assert!(lexicon_health("os tumores e o subtumor").is_empty());
+        assert_eq!(lexicon_health("um tumor.").len(), 1);
+    }
+
+    #[test]
+    fn merge_dedups_against_the_model() {
+        let model = vec![Observation {
+            class: "health".to_string(),
+            excerpt: "diabetes".to_string(),
+            confidence: Some(0.9),
+        }];
+        let merged = merge_lexicon(model, "exame de diabetes e colesterol");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].confidence, Some(0.9));
+    }
+
     async fn test_pool() -> sqlx::SqlitePool {
         crate::testdb::fresh_shared_pool().await
     }
@@ -669,6 +870,40 @@ mod tests {
         let found = parse_observations(answer, source).expect("a JSON array parses");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].excerpt, "Rita");
+    }
+
+    #[test]
+    fn financial_findings_without_a_financial_shape_are_dropped() {
+        let source = "Fatura 2026-0034, code 482913, erro 0x80070005, ref 774201, desconto 30%,                       conta PT50 0018 0003 1234 5678 9015 8, NIF 123 456 789, cartao 4111 1111 1111 1111,                       ligar 912 345 678, 12345678 9 ZZ1, 4411-9087-2233, IBAN: DE89370400440532013000";
+        let fake = ["2026-0034", "482913", "0x80070005", "774201", "30%"];
+        let real = [
+            "PT50 0018 0003 1234 5678 9015 8",
+            "NIF 123 456 789",
+            "4111 1111 1111 1111",
+            "912 345 678",
+            "12345678 9 ZZ1",
+            "4411-9087-2233",
+            "IBAN: DE89370400440532013000",
+        ];
+        let entries: Vec<String> = fake
+            .iter()
+            .chain(real.iter())
+            .map(|e| format!(r#"{{"class":"financial","excerpt":"{e}"}}"#))
+            .collect();
+        let answer = format!("[{}]", entries.join(","));
+        let found = parse_observations(&answer, source).expect("readable");
+        let kept: Vec<&str> = found.iter().map(|o| o.excerpt.as_str()).collect();
+        assert_eq!(kept, real);
+    }
+
+    #[test]
+    fn the_financial_filter_leaves_other_classes_alone() {
+        let source = "Rita 30%";
+        let answer = r#"[{"class":"name","excerpt":"Rita"},{"class":"health","excerpt":"30%"}]"#;
+        assert_eq!(
+            parse_observations(answer, source).expect("readable").len(),
+            2
+        );
     }
 
     #[test]
@@ -1193,6 +1428,42 @@ mod tests {
         );
     }
 
+    /// A field dropped because an interactive call took the model is neither a timeout nor a result.
+    #[tokio::test]
+    async fn a_preempted_field_records_nothing_and_ends_the_sweep_early() {
+        crate::models::local_gate::gated_in_test(async {
+            let pool = test_pool().await;
+            triaged_email(&pool, 1, "o mais antigo").await;
+            triaged_email(&pool, 2, "o mais recente").await;
+            let hung = stub_ollama_hanging_first(usize::MAX, "[]").await;
+            // Far longer than the test lasts: only preemption can end the call early.
+            let patient = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .unwrap();
+            let started = std::time::Instant::now();
+            let sweep = crate::models::local_gate::background(observe_pending(
+                &pool,
+                &patient,
+                &hung,
+                "m",
+                "2026-08-09T00:00:00Z",
+            ));
+            let interrupt = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                crate::models::local_gate::run(async { Ok(()) })
+                    .await
+                    .unwrap();
+            };
+            let (swept, ()) = tokio::join!(sweep, interrupt);
+            swept.unwrap();
+
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            assert_eq!(tally(&pool).await.unwrap(), vec![]);
+        })
+        .await;
+    }
+
     /// And the stall stays fixed: one slow field must still be counted, not retried for ever.
     ///
     /// The two tests are a pair and neither is meaningful alone — the first says a timeout is not
@@ -1300,6 +1571,27 @@ mod tests {
                 "{column} is allowed in Rust and not in SQL"
             );
         }
+    }
+
+    /// The rules that cut the think-on false positives measured on qwen3:14b (2026-11), and the
+    /// timing the sweep was sized from. Neither is checkable from an outcome against a stub.
+    #[test]
+    fn the_prompt_carries_the_exclusions_and_the_timing_fits_the_measured_worst_case() {
+        let prompt = prompt_for("subject", "x");
+        for rule in [
+            "shortest span",
+            "bare \"Rafael\"",
+            "Never report",
+            "one-time verification codes",
+            "medication names",
+        ] {
+            assert!(prompt.contains(rule), "the prompt lost its rule: {rule}");
+        }
+        // Slowest reasoning call observed was 220.8 s; the timeout keeps 1.5x headroom over it.
+        assert!(SWEEP_REQUEST_TIMEOUT.as_secs_f64() >= 220.8 * 1.5);
+        // Six calls at the measured p95 (~104 s) fit inside one sweep.
+        assert!(SWEEP_DEADLINE.as_secs() as i64 >= SWEEP_BATCH * 104);
+        assert!(SWEEP_DEADLINE < SWEEP_INTERVAL);
     }
 
     /// A subject is third-party text, so its length is chosen by whoever sent the mail. Counting a
