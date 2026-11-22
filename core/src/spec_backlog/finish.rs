@@ -3108,7 +3108,7 @@ mod tests {
             .await
             .unwrap();
         let log = Log::default();
-        let launcher = FakeLauncher::new(&log);
+        let launcher = FakeLauncher::new(&log).with_rendezvous(2);
         let prep = FakePreparer::new(&pool, &log, &[&first, &second, &dependent]);
         let mut config = cfg();
         config.max_parallel = 2;
