@@ -91,21 +91,36 @@
   sidebar and the header with it.
 */
 .agents-scroller {
-  overflow-x: auto;
+  margin-top: var(--space-3);
 }
 
+.agents-scroller .ui-table {
+  width: 100%;
+}
+
+/* The key is a tip's body: it reads as a sentence, not as a column head. */
 .agents-key {
-  margin: var(--space-2) 0 0;
+  display: block;
+  max-width: 28rem;
+  text-transform: none;
+  letter-spacing: normal;
+  font-weight: var(--weight-regular);
   font-size: var(--text-xs);
-  color: var(--text-faint);
+  line-height: var(--leading-snug);
+}
+
+.agents-scroller .ui-tip {
+  margin-left: var(--space-1);
+  vertical-align: middle;
 }
 
 /* The shared `.ui-table` draws the rules and the heads; the catalogue's rows are roomier, top-aligned,
    and their leading cell is a name rather than a head, so it undoes the head's small caps. */
 .ui-table .agents-row > th,
 .ui-table .agents-row > td {
-  padding: var(--space-3);
-  vertical-align: top;
+  padding: var(--space-2) var(--space-3);
+  vertical-align: middle;
+  white-space: nowrap;
 }
 
 .ui-table .agents-who {
@@ -113,7 +128,6 @@
   font-weight: var(--weight-regular);
   letter-spacing: normal;
   text-transform: none;
-  white-space: normal;
   color: inherit;
 }
 
@@ -137,8 +151,10 @@
   but a picture was ever going to say so.
 */
 .agents-who {
-  min-width: 16rem;
-  max-width: 40rem;
+  min-width: 12rem;
+  max-width: 20rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-weight: var(--weight-regular);
 }
 
@@ -190,11 +206,14 @@
   content: "≠ ";
 }
 
-.agents-speciality {
-  display: block;
-  margin-top: var(--space-1);
+/* One line, ellipsis, the whole sentence in the cell's title: this column takes the width the others leave. */
+.ui-table .agents-row > .agents-speciality {
+  width: 100%;
+  min-width: 8rem;
+  max-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: var(--text-sm);
-  line-height: var(--leading-snug);
   color: var(--text-muted);
 }
 

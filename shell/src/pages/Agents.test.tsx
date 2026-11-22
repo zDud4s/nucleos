@@ -251,14 +251,14 @@ describe("Agents - how much of an agent is spoken for", () => {
     expect(screen.getByText(/on the roster of Informática/)).toBeDefined();
   });
 
-  it("marks an agent no team names, and says so in the headline", async () => {
+  it("marks an agent no team names, and counts it in a filter chip", async () => {
     daemon.apiFetch.mockImplementation(
       agentsFetch([agent({ id: "spare", name: "spare", model: "sonnet" })], { teams: departments }),
     );
     await renderAgents();
 
     expect(await screen.findByText("no team names this one")).toBeDefined();
-    expect(screen.getByText(/1 nobody uses/)).toBeDefined();
+    expect(screen.getByRole("button", { name: /Nobody uses 1/ })).toBeDefined();
   });
 
   it("never says nobody uses an agent while the team list has not answered", async () => {
@@ -271,7 +271,7 @@ describe("Agents - how much of an agent is spoken for", () => {
 
     expect(await screen.findByText(/the team list has not answered/)).toBeDefined();
     expect(screen.queryByText("no team names this one")).toBeNull();
-    expect(screen.queryByText(/nobody uses/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Nobody uses/ })).toBeNull();
   });
 });
 
@@ -392,8 +392,7 @@ describe("Agents - an empty catalogue", () => {
     daemon.apiFetch.mockImplementation(agentsFetch([]));
     await renderAgents();
 
-    expect(await screen.findByText("No agent has been hired yet")).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: "Why?" }));
+    expect(await screen.findByText("No agents yet")).toBeDefined();
     expect(screen.getByText(/a name, a speciality/i)).toBeDefined();
     // The call to action sits beside the line as well as in the header.
     expect(screen.getAllByRole("button", { name: "New agent" })).toHaveLength(2);
@@ -448,6 +447,7 @@ describe("Agents - filtering the catalogue", () => {
 
     await screen.findByRole("link", { name: "copywriter" });
     fireEvent.change(screen.getByRole("searchbox", { name: "Search agents" }), { target: { value: "zzz" } });
-    expect(screen.getByText("No agent matches that filter.")).toBeDefined();
+    expect(screen.getByText("No agent matches that filter")).toBeDefined();
+    expect(screen.queryByRole("table")).toBeNull();
   });
 });

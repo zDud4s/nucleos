@@ -6,7 +6,16 @@ import { useTeams } from "../data/teams";
 import { ContextRefs } from "../context/ContextRefs";
 import { ScopedMemory } from "../brain/knowledge/ScopedMemory";
 import { ScopedTools } from "../brain/knowledge/ScopedTools";
-import { Button, ConfirmButton, ErrorNote, Panel, Quiet, RefusalNote, Skeleton, Tip, toastManager } from "../ui";
+import {
+  Button,
+  ConfirmButton,
+  RefusalNote,
+  Skeleton,
+  StateView,
+  Tip,
+  toastManager,
+  useDelayedLoading,
+} from "../ui";
 import { DAEMON_NAME } from "../copy";
 import {
   AgentFields,
@@ -28,32 +37,36 @@ import "./agent-detail.css";
  *
  * It replaced a modal with four tabs. The definition sits on the left in one panel and what
  * hangs off the agent (memory, tools, context, loadout) is four compact sections of one panel on
- * the right. The columns end at the same height and the left one spends the extra on its prompt.
+ * the right. No boxes: the definition is the page, and the sections hang off it behind one hairline.
  */
 export function AgentDetail() {
   const params = useParams({ strict: false }) as { agentId?: string };
   const agentId = params.agentId ?? "";
   const agents = useAgents();
   const agent = agents.data?.find((row) => row.id === agentId);
+  const showSkeleton = useDelayedLoading(agents.data === undefined && !agents.isError);
 
   if (agent !== undefined) return <AgentPage key={agent.id} agent={agent} />;
 
   return (
     <>
       <DetailHeader title="Agent" />
-      {agents.data === undefined && !agents.isError && <Skeleton label="Reading the agent" variant="row" count={3} />}
+      {showSkeleton && <Skeleton label="Reading the agent" variant="row" count={3} />}
       {agents.data === undefined && agents.isError && (
         <>
           {isApiRefusal(agents.error) ? (
             <RefusalNote refusal={agents.error} />
           ) : (
-            <ErrorNote onRetry={() => void agents.refetch()}>
-              the {DAEMON_NAME} is not responding: nothing is known about this agent
-            </ErrorNote>
+            <StateView
+              kind="error"
+              title={`Could not reach the ${DAEMON_NAME}`}
+              detail="Nothing is known about this agent"
+              action={<Button onClick={() => void agents.refetch()}>Retry</Button>}
+            />
           )}
         </>
       )}
-      {agents.data !== undefined && <Quiet says="Not found" />}
+      {agents.data !== undefined && <StateView kind="empty" title="Not found" detail="No agent has that id" />}
     </>
   );
 }
@@ -104,11 +117,12 @@ function AgentPage({ agent }: { agent: Agent }) {
               {status}
             </span>
           )}
-          <Button variant="ghost" disabled={!dirty || update.isPending} onClick={() => setDraft(saved)}>
+          <Button disabled={!dirty || update.isPending} onClick={() => setDraft(saved)}>
             Revert
           </Button>
           <Button
             type="submit"
+            intent="go"
             form={formId}
             disabled={!valid || update.isPending}
             title="Saving reaches work that is already queued: an item reads its agent's prompt when it is dispatched, not when it was planned."
@@ -133,7 +147,7 @@ function AgentPage({ agent }: { agent: Agent }) {
       {update.isError && <SaveRefusal error={update.error} />}
 
       <div className="agent-detail-grid">
-        <Panel>
+        <section className="agent-detail-definition" aria-label="Definition">
           <form
             id={formId}
             className="agents-form agents-form-page"
@@ -155,15 +169,13 @@ function AgentPage({ agent }: { agent: Agent }) {
           >
             <AgentFields draft={draft} onChange={patch} compact />
           </form>
-        </Panel>
-        <Panel>
-          <div className="agent-detail-sections">
-            <ScopedMemory scopeKind="agent" scopeId={agent.id} variant="section" />
-            <ScopedTools ownerKind="agent" ownerId={agent.id} variant="section" />
-            <ContextRefs ownerKind="agent" ownerId={agent.id} variant="section" />
-            <LoadoutPreview agentId={agent.id} variant="section" />
-          </div>
-        </Panel>
+        </section>
+        <aside className="agent-detail-sections" aria-label="Attached to this agent">
+          <ScopedMemory scopeKind="agent" scopeId={agent.id} variant="section" />
+          <ScopedTools ownerKind="agent" ownerId={agent.id} variant="section" />
+          <ContextRefs ownerKind="agent" ownerId={agent.id} variant="section" />
+          <LoadoutPreview agentId={agent.id} variant="section" />
+        </aside>
       </div>
     </>
   );

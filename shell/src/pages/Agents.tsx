@@ -22,24 +22,23 @@ import {
   ErrorNote,
   ListFilter,
   PageHeader,
-  Quiet,
   Modal,
-  Panel,
   RefusalNote,
   RelativeTime,
   Select,
   Skeleton,
+  StateView,
   StaleNote,
   Table,
   Td,
   Th,
   Tip,
+  useDelayedLoading,
   usePaletteGroup,
   Checkbox,
 } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
 import { DAEMON_NAME } from "../copy";
-import { plural } from "../lib/plural";
 import "./agents.css";
 
 // Ids of the two filter chips: the headline's own counts, made clickable.
@@ -99,6 +98,7 @@ export function Agents() {
 
   const rows = agents.data ?? [];
   const answered = agents.data !== undefined;
+  const showSkeleton = useDelayedLoading(!answered && !agents.isError);
   const stale = agents.isError && answered;
 
   /*
@@ -138,7 +138,6 @@ export function Agents() {
     <>
       <PageHeader
         title="Agents"
-        headline={headlineFor(rows, departments, answered, employmentKnown)}
         actions={
           <Tip tip="Add an agent to the catalogue" shortcut="N">
             {({ tipId }) => (
@@ -157,24 +156,23 @@ export function Agents() {
           nobody had read yet — the very thing the console rewrite undid. */}
       {creating && <NewAgentForm onDone={() => setCreating(false)} />}
 
-      {!answered && !agents.isError && <Skeleton label="Reading the catalogue" variant="row" count={4} />}
+      {showSkeleton && <Skeleton label="Reading the catalogue" variant="row" count={6} />}
 
       {answered && rows.length === 0 && (
-        <Quiet
-          says="No agent has been hired yet"
+        <StateView
+          kind="empty"
+          title="No agents yet"
+          detail="A name, a speciality, a prompt, an engine and tools"
           action={
             <Button intent="go" onClick={() => setCreating(true)} aria-haspopup="dialog">
               New agent
             </Button>
           }
-        >
-          An agent is a name, a speciality a director reads to delegate, a prompt, an engine and a
-          tool policy. Add one to start the catalogue.
-        </Quiet>
+        />
       )}
 
       {rows.length > 0 && (
-        <Panel title="Catalogue">
+        <>
           <ListFilter
             noun="agents"
             query={query}
@@ -194,50 +192,39 @@ export function Agents() {
               setChipsOn([]);
             }}
           />
-          {shown.length === 0 && <Quiet says="No agent matches that filter." />}
-          <Catalogue
-            rows={shown}
-            departments={departments}
-            employmentKnown={employmentKnown}
-          />
-        </Panel>
+          {shown.length === 0 ? (
+            <StateView
+              kind="empty"
+              title="No agent matches that filter"
+              action={
+                <Button
+                  onClick={() => {
+                    setQuery("");
+                    setChipsOn([]);
+                  }}
+                >
+                  Clear filters
+                </Button>
+              }
+            />
+          ) : (
+            <Catalogue rows={shown} departments={departments} employmentKnown={employmentKnown} />
+          )}
+        </>
       )}
     </>
   );
 }
 
-/* -------------------------------------------------------------- readings -- */
-
-/** One derived sentence about the whole catalogue. */
-function headlineFor(
-  rows: Agent[],
-  departments: Employer[],
-  answered: boolean,
-  employmentKnown: boolean,
-): string | undefined {
-  if (!answered) return undefined;
-  if (rows.length === 0) return "no agent in the catalogue";
-
-  const parts = [plural(rows.length, "agent")];
-
-  const seatless = rows.filter((row) => !canTakeASeat(row)).length;
-  if (seatless > 0) parts.push(`${seatless} without a model`);
-
-  // Only once the departments have answered. An empty list before the call
-  // returns would say every agent is unused, which is the loudest wrong thing
-  // this page could say.
-  if (employmentKnown) {
-    const idle = rows.filter((row) => unemployed(employmentOf(row.id, departments))).length;
-    if (idle > 0) parts.push(`${idle} nobody uses`);
-  }
-
-  return parts.join(" · ");
-}
-
 function ListError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote onRetry={onRetry}>the {DAEMON_NAME} is not responding: nothing is known about the catalogue</ErrorNote>
+    <StateView
+      kind="error"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about the catalogue"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 
@@ -322,7 +309,20 @@ function Catalogue({
       <Table label="Every agent in the catalogue, what it runs on and how much of it is spoken for">
         <thead>
           <tr>
-            <Th>Agent</Th>
+            <Th>
+              Agent
+              <Tip
+                name="What the marks mean"
+                persist
+                tip={
+                  <span className="agents-key">
+                    ◉ directs a team · ● on a team&rsquo;s roster · ■ has tools · □ no tools · ? this shell has
+                    no reading for that policy · ≠ renamed since the {DAEMON_NAME} learned its id
+                  </span>
+                }
+              />
+            </Th>
+            <Th>Speciality</Th>
             <Th>Engine</Th>
             <Th>Model</Th>
             <Th>Tools</Th>
@@ -341,10 +341,6 @@ function Catalogue({
           ))}
         </tbody>
       </Table>
-      <p className="agents-key">
-        ◉ directs a team · ● on a team&rsquo;s roster · ■ has tools · □ no tools · ? this shell has no
-        reading for that policy · ≠ renamed since the {DAEMON_NAME} learned its id
-      </p>
     </div>
   );
 }
@@ -362,14 +358,14 @@ function CatalogueRow({
     <tr className="agents-row">
       <th scope="row" className="agents-who">
         {/* The name is the way in: it opens the agent's own page. */}
-        <Link to="/agents/$agentId" params={{ agentId: agent.id }} className="agents-name">
+        <Link to="/agents/$agentId" params={{ agentId: agent.id }} className="agents-name" title={agent.name}>
           {agent.name}
         </Link>
         <Called agent={agent} />
-        {/* Prose, so it goes under the name rather than into a column of its
-            own — the treatment a department's remit gets on the console. */}
-        <span className="agents-speciality">{agent.speciality}</span>
       </th>
+      <td className="agents-speciality" title={agent.speciality}>
+        {agent.speciality}
+      </td>
       <td className="agents-engine">{agent.engine}</td>
       <td>
         <Model agent={agent} />

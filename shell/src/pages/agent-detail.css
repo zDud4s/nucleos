@@ -1,9 +1,7 @@
 /**
  * `/agents/$agentId`, `agent-detail-` throughout.
  *
- * One header row, then two panels that end at the same height: the grid stretches both, the
- * left panel's form is a flex column whose prompt takes the height left over, and the right
- * panel's sections stack at their natural size.
+ * One header row, then the definition and, behind a hairline, what hangs off the agent.
  */
 
 .agent-detail-head {
@@ -41,48 +39,47 @@
 .agent-detail-delete {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: 0;
 }
 
 .agent-detail-grid {
   display: grid;
   grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
   align-items: stretch;
-  gap: var(--space-3);
+  gap: var(--space-6);
   max-width: 90rem;
 }
 
-/* Each panel fills its cell; its body is a column so the form (or the sections) can fill it. */
-.agent-detail-grid > .ui-panel {
+/* The definition is the page: no box, its form a column whose prompt takes the height left. */
+.agent-detail-definition {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  margin: 0;
 }
 
-.agent-detail-grid > .ui-panel > .ui-panel-body {
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 auto;
-  min-height: 0;
-  padding: var(--space-4);
-}
-
+/* What hangs off the agent: four sections behind one hairline, parted by hairlines of their own. */
 .agent-detail-sections {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-4);
+  min-width: 0;
+  padding-left: var(--space-6);
+  border-left: 1px solid var(--border);
 }
 
-/* A hairline between sections, so four headers read as four parts of one panel. */
 .agent-detail-sections > * + * {
-  padding-top: var(--space-3);
+  padding-top: var(--space-4);
   border-top: 1px solid var(--border);
 }
 
 @media (max-width: 64rem) {
   .agent-detail-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .agent-detail-sections {
+    padding-left: 0;
+    border-left: 0;
   }
 }
 
