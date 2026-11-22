@@ -11,6 +11,7 @@ pub mod metrics;
 pub mod origin;
 pub mod outbox;
 pub mod payload;
+pub mod readonly;
 pub mod registry;
 pub mod role;
 pub mod rules;

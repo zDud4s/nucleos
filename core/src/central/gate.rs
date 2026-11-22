@@ -61,7 +61,12 @@ pub fn gated(method: &Method, path: &str) -> bool {
 /// gated routes carry it in the body, which the middleware does not parse: `POST /runs` checks
 /// `readonly::refusal` in its handler and the rest reach `concurrency::room_for_on`.
 fn project_in_path(path: &str) -> Option<&str> {
-    match path.trim_matches('/').split('/').collect::<Vec<_>>().as_slice() {
+    match path
+        .trim_matches('/')
+        .split('/')
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         ["projects", project, "commands", _, "run"] => Some(project),
         _ => None,
     }

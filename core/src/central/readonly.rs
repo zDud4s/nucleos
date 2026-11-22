@@ -302,10 +302,7 @@ mod tests {
         let claim = concurrency::claim(&pool, "app", crate::execution::worktree::Owner::Job(1))
             .await
             .unwrap();
-        assert_eq!(
-            claim,
-            concurrency::ClaimOutcome::Full(NoRoom::ReadOnlyNode)
-        );
+        assert_eq!(claim, concurrency::ClaimOutcome::Full(NoRoom::ReadOnlyNode));
         assert!(NoRoom::ReadOnlyNode.reason().contains("read-only"));
     }
 
@@ -333,6 +330,10 @@ mod tests {
             .unwrap();
         assert_eq!(reason, "read_only");
         // The render restored the file from the entries.
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("hand edit"));
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("hand edit")
+        );
     }
 }

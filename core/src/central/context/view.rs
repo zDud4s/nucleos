@@ -258,8 +258,7 @@ async fn ensure_with(
         } else {
             drift::HandEdits::Accept
         };
-        let (more, mut snapshot) =
-            drift::import_with(pool, project_id, state_dir, policy).await?;
+        let (more, mut snapshot) = drift::import_with(pool, project_id, state_dir, policy).await?;
         imported.imported += more.imported;
         imported.skipped += more.skipped;
         imported.quarantined += more.quarantined;
