@@ -130,10 +130,11 @@ pub async fn append(
     }
     for id in supersedes {
         let known: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM context_entries WHERE entry_id = ? AND project_id = ?",
+            "SELECT 1 FROM context_entries WHERE entry_id = ? AND project_id = ? AND kind = ?",
         )
         .bind(id)
         .bind(project_id)
+        .bind(kind.as_str())
         .fetch_optional(pool)
         .await?;
         if known.is_none() {
@@ -441,5 +442,47 @@ mod tests {
             .map(|e| e.entry_id)
             .collect();
         assert_eq!(ids, vec!["c", "a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn a_memory_entry_cannot_supersede_a_decision_id() {
+        let pool = crate::testdb::fresh_pool().await;
+        let decision = append(&pool, "p", EntryKind::Decision, "t", "- Date: x", &[])
+            .await
+            .unwrap();
+        let err = append(
+            &pool,
+            "p",
+            EntryKind::Memory,
+            "t",
+            "b",
+            std::slice::from_ref(&decision.entry_id),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppendError::UnknownSuperseded(_)));
+    }
+
+    #[tokio::test]
+    async fn a_secret_in_the_topic_is_refused_by_append() {
+        let pool = crate::testdb::fresh_pool().await;
+        let err = append(&pool, "p", EntryKind::Memory, TOKEN, "body", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppendError::Secret));
+        assert_eq!(count(&pool, "context_entries").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_secret_in_the_topic_is_quarantined_by_insert_remote() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut e = entry("e1", "2026-11-22T10:00:00.000Z", &[]);
+        e.topic = TOKEN.to_owned();
+        assert_eq!(
+            insert_remote(&pool, &e).await.unwrap(),
+            InsertOutcome::Quarantined
+        );
+        assert_eq!(count(&pool, "context_entries").await, 0);
+        assert_eq!(count(&pool, "context_quarantine").await, 1);
     }
 }
