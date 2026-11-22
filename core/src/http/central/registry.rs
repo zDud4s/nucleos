@@ -31,6 +31,10 @@ async fn get_registry(
         Ok(_) => return refusal(StatusCode::CONFLICT, "not_central").into_response(),
         Err(error) => return storage_failure(error).into_response(),
     }
+    // The central's own projects are part of the registry its nodes copy.
+    if let Err(error) = domain::register_local(&state.pool).await {
+        return storage_failure(error).into_response();
+    }
     match domain::snapshot_now(&state.pool).await {
         Ok(view) => Json(view).into_response(),
         Err(error) => storage_failure(error).into_response(),

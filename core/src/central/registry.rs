@@ -333,6 +333,15 @@ pub async fn enqueue_projects(
     Ok(queued)
 }
 
+/// Forgets which descriptors were already queued, so the next `enqueue_projects` queues them all
+/// again. Called when the node joins a central: a new or restored one has none of them.
+pub async fn reset_descriptors(pool: &SqlitePool) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM project_descriptors")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// The wire payload of outbox kind `project`: `{slug, remote}`, `None` once the project left the
 /// roster.
 pub(crate) async fn descriptor_payload(
@@ -441,6 +450,16 @@ mod tests {
         d[0].remote = Some("https://h/b".into());
         assert_eq!(enqueue_projects(&pool, &d).await.unwrap(), 1);
         assert_eq!(seq(pool.clone()).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_join_reset_makes_the_next_tick_announce_every_project_again() {
+        let pool = crate::testdb::fresh_pool().await;
+        let d = vec![ProjectDescriptor { slug: "app".into(), remote: Some("https://h/a".into()) }];
+        assert_eq!(enqueue_projects(&pool, &d).await.unwrap(), 1);
+        assert_eq!(enqueue_projects(&pool, &d).await.unwrap(), 0);
+        reset_descriptors(&pool).await.unwrap();
+        assert_eq!(enqueue_projects(&pool, &d).await.unwrap(), 1);
     }
 
     fn view(slug: &str) -> RegistryView {

@@ -271,6 +271,8 @@ pub async fn join(
             rules::store_copy(pool, &received).await?;
             meta_set(pool, LINK_KEY, &origin).await?;
             role::set(pool, Role::Node).await?;
+            // A new or restored central knows none of this node's projects: announce them again.
+            super::registry::reset_descriptors(pool).await?;
             Ok(JoinOutcome {
                 origin,
                 rules: received,

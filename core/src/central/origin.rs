@@ -28,23 +28,6 @@ pub(crate) fn strip_credentials(remote: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::strip_credentials;
-
-    #[test]
-    fn credentials_leave_only_the_authority_of_a_scheme_url() {
-        for (given, wanted) in [
-            ("https://user:tok@host/a/b", "https://host/a/b"),
-            ("ssh://git@host/a/b", "ssh://host/a/b"),
-            ("git@host:a/b", "git@host:a/b"),
-            ("https://host/a@b", "https://host/a@b"),
-        ] {
-            assert_eq!(strip_credentials(given), wanted);
-        }
-    }
-}
-
 /// A project folder's `origin` URL, through the same read `GET /projects/detect` uses
 /// (`git_exec::origin_url`), cached per folder. A folder with no `.git` costs a `stat`, not a spawn;
 /// a repository costs one `git` spawn per minute.
@@ -72,4 +55,21 @@ pub async fn roster_origin(root: &str) -> Option<String> {
         cache.insert(root.to_owned(), (std::time::Instant::now(), found.clone()));
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_credentials;
+
+    #[test]
+    fn credentials_leave_only_the_authority_of_a_scheme_url() {
+        for (given, wanted) in [
+            ("https://user:tok@host/a/b", "https://host/a/b"),
+            ("ssh://git@host/a/b", "ssh://host/a/b"),
+            ("git@host:a/b", "git@host:a/b"),
+            ("https://host/a@b", "https://host/a@b"),
+        ] {
+            assert_eq!(strip_credentials(given), wanted);
+        }
+    }
 }

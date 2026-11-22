@@ -445,6 +445,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_registry_route_includes_the_central_s_own_projects() {
+        let state = test_state().await;
+        role::set(&state.pool, Role::Central).await.unwrap();
+        sqlx::query("INSERT INTO autopilot_state (project_id, mode) VALUES ('own-app', 'off')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let app = router(state);
+        let (status, text) = send(&app, "GET", "/central/registry", CONTROL, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(json(&text)["projects"][0]["slug"], "own-app");
+    }
+
+    #[tokio::test]
     async fn the_control_token_sets_and_reads_the_role() {
         let state = test_state().await;
         let app = router(state);
