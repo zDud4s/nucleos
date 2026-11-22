@@ -344,9 +344,16 @@ mod tests {
     #[tokio::test]
     async fn superseding_an_unknown_id_is_refused() {
         let pool = crate::testdb::fresh_pool().await;
-        let err = append(&pool, "p", EntryKind::Memory, "t", "b", &["nope".to_owned()])
-            .await
-            .unwrap_err();
+        let err = append(
+            &pool,
+            "p",
+            EntryKind::Memory,
+            "t",
+            "b",
+            &["nope".to_owned()],
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, AppendError::UnknownSuperseded(id) if id == "nope"));
         assert_eq!(count(&pool, "context_entries").await, 0);
     }

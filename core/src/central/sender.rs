@@ -721,11 +721,11 @@ mod tests {
         let pool = joined_pool().await;
         insert_run(&pool).await;
         let fake = Fake::new();
-        *fake.rules.lock().unwrap() = rules_window(2, 2);
+        *fake.rules.lock().unwrap() = rules_window(3, 3);
         fake.script
             .lock()
             .unwrap()
-            .push_back(Err(PushError::Outdated(rules_window(2, 2))));
+            .push_back(Err(PushError::Outdated(rules_window(3, 3))));
         let mut backoff = Backoff::default();
         assert_eq!(
             tick(&pool, &fake, &mut backoff).await.unwrap(),
@@ -735,7 +735,7 @@ mod tests {
             rules::stored_verdict(&pool).await.unwrap(),
             Some(Verdict::Outdated)
         );
-        assert_eq!(rules::stored_copy(&pool).await, Some(rules_window(2, 2)));
+        assert_eq!(rules::stored_copy(&pool).await, Some(rules_window(3, 3)));
 
         assert_eq!(
             tick(&pool, &fake, &mut backoff).await.unwrap(),
@@ -748,7 +748,7 @@ mod tests {
         );
         assert_eq!(outbox_rows(&pool).await.len(), 1);
 
-        *fake.rules.lock().unwrap() = rules_window(1, 2);
+        *fake.rules.lock().unwrap() = rules_window(2, 3);
         assert_eq!(
             tick(&pool, &fake, &mut backoff).await.unwrap(),
             TickOutcome::Sent { acked: 1 }
