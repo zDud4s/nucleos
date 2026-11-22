@@ -37,10 +37,8 @@ async fn get_rules(
     device: Option<Extension<RemoteDevice>>,
 ) -> impl IntoResponse {
     let bound_node = device.is_some_and(|Extension(d)| d.node && d.machine_id.is_some());
-    if !bound_node {
-        if let Err(denied) = require_control(&scope) {
-            return denied.into_response();
-        }
+    if !bound_node && let Err(denied) = require_control(&scope) {
+        return denied.into_response();
     }
     if let Err(refused) = ensure_central(&state).await {
         return refused.into_response();

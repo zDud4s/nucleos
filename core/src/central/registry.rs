@@ -93,7 +93,7 @@ pub async fn assign(
     now: &str,
 ) -> sqlx::Result<String> {
     let mut tx = pool.begin().await?;
-    let uid = assign_in(&mut *tx, slug, remote, machine_id, now).await?;
+    let uid = assign_in(&mut tx, slug, remote, machine_id, now).await?;
     tx.commit().await?;
     Ok(uid)
 }
