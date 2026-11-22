@@ -285,7 +285,7 @@ mod tests {
         let app = router(state);
         let chosen = std::env::temp_dir().join("clone-default-code");
         let _setting = testing::scope(Settings::from_snapshot(Snapshot::default().with_document(
-            &Scope::Machine,
+            &crate::settings::Scope::Machine,
             crate::config::CentralConfig {
                 clone_parent_dir: chosen.to_string_lossy().into_owned(),
             },
