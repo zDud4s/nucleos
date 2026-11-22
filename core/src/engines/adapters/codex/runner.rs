@@ -687,17 +687,27 @@ impl CommandRunner for CodexCliRunner {
         let mut turns = TurnCounter::default();
         let mut turns_exceeded: Option<i64> = None;
         let mut thread_id = None;
+        // The same open-tool exemption and terminal-event rule as the Claude body, read from the
+        // normalised events, so a long `cargo test` is not mistaken for a hang and a stream that
+        // stops before `turn.completed` is not a success.
+        let mut open_tools = std::collections::HashSet::<String>::new();
+        let mut turn_ended = false;
+        let account = crate::accounts::account_of(&request.env).map(str::to_owned);
 
         loop {
-            let next_line = match request.progress_timeout {
-                Some(deadline) => match tokio::time::timeout(deadline, lines.next_line()).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        progress_timeout_elapsed = Some(deadline);
-                        break;
-                    }
-                },
-                None => lines.next_line().await,
+            let next_line = match crate::execution::runner::claude::unless_silent(
+                lines.next_line(),
+                request.progress_timeout,
+                &open_tools,
+                crate::execution::runner::claude::OPEN_TOOL_SILENCE,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(deadline) => {
+                    progress_timeout_elapsed = Some(deadline);
+                    break;
+                }
             };
             let line = match next_line {
                 Ok(Some(line)) => line,
@@ -725,6 +735,18 @@ impl CommandRunner for CodexCliRunner {
             // `assistant` — `TurnCounter` knows both, so this path cannot drift out of step
             // with the other by being edited on its own.
             turns.line(&line);
+            let events = crate::execution::runner::fold::events_of(&line).1;
+            crate::execution::runner::fold::fold_open_tools(&events, &mut open_tools);
+            if crate::execution::runner::fold::ends_the_turn(&events) {
+                // A turn that ended has no tool call left running, whatever it opened.
+                open_tools.clear();
+                turn_ended = true;
+            }
+            crate::execution::runner::auth_watch::report_stream(
+                crate::engines::CODEX,
+                account.as_deref(),
+                &events,
+            );
             if over_turn_ceiling(turns.count(), request.max_turns) {
                 turns_exceeded = Some(turns.count());
                 break;
@@ -784,7 +806,19 @@ impl CommandRunner for CodexCliRunner {
                 stderr_str.push_str(&format!("\nnucleos: stream failed after launch: {error}\n"));
                 -1
             }
-            (None, None, None) => status.and_then(|status| status.code()).unwrap_or(-1),
+            (None, None, None) => {
+                let code = status.and_then(|status| status.code());
+                if crate::execution::runner::fold::exits_zero_without_a_result(
+                    code,
+                    turn_ended,
+                    request.steerable,
+                ) {
+                    stderr_str.push_str(crate::execution::runner::fold::NO_RESULT_NOTE);
+                    -1
+                } else {
+                    code.unwrap_or(-1)
+                }
+            }
         };
 
         let usage = codex_extract_usage(&stdout_acc);
