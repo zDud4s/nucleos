@@ -36,7 +36,7 @@ impl From<sqlx::Error> for MoveError {
 }
 
 /// The central's holder row for `project_uid`.
-pub(crate) async fn central_holder(
+pub async fn central_holder(
     pool: &SqlitePool,
     project_uid: &str,
 ) -> sqlx::Result<Option<HolderView>> {
@@ -303,10 +303,7 @@ mod tests {
         );
         // The central's own machine is always a valid target.
         let own = crate::machine_id::get_or_create(&pool).await.unwrap();
-        assert_eq!(
-            move_to(&pool, &uid, &own, 1).await.unwrap(),
-            held(&own, 2)
-        );
+        assert_eq!(move_to(&pool, &uid, &own, 1).await.unwrap(), held(&own, 2));
     }
 
     #[tokio::test]
