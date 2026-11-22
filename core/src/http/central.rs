@@ -9,6 +9,7 @@ use axum::routing::{post, put};
 use crate::central::role::{self, Role};
 
 mod hello;
+mod ingest;
 mod join;
 mod rules;
 
@@ -25,6 +26,7 @@ pub(super) fn routes() -> Router<AppState> {
         .merge(rules::routes())
         .merge(join::routes())
         .merge(hello::routes())
+        .merge(ingest::routes())
 }
 
 /// Only the control token: not an API key of any level, not a run, not a paired device. The same
@@ -294,6 +296,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bound.as_deref(), Some("machine-a"));
+    }
+
+    #[tokio::test]
+    async fn ingest_needs_a_bound_node_and_applies_idempotently() {
+        let state = test_state().await;
+        role::set(&state.pool, Role::Central).await.unwrap();
+        let key = mint_service_token(&state.pool, Service::Remote).await.unwrap();
+        let session = pair_node(&state).await;
+        let app = router(state);
+        let batch = serde_json::json!({
+            "protocol": 1,
+            "items": [{ "kind": "runs", "source_id": "1", "seq": 1,
+                        "payload": { "status": "done", "cost_usd": 0.5 } }],
+        });
+        let ingest = |body: serde_json::Value| {
+            let (app, key, session) = (app.clone(), key.clone(), session.clone());
+            async move { send(&app, "POST", "/central/ingest", &key, Some(&session), Some(body)).await }
+        };
+        let (status, text) = ingest(batch.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&text)["refusal"], "not_bound");
+
+        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": 1 });
+        let (status, _) = send(&app, "POST", "/central/hello", &key, Some(&session), Some(hello)).await;
+        assert_eq!(status, StatusCode::OK);
+        for _ in 0..2 {
+            let (status, text) = ingest(batch.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            assert_eq!(json(&text)["accepted"].as_array().unwrap().len(), 1);
+        }
+        let (status, text) = send(&app, "GET", "/central/totals?machine_id=node-a", CONTROL, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&text)["runs"], 1);
+
+        let mut old = batch.clone();
+        old["protocol"] = serde_json::json!(9);
+        let (status, text) = ingest(old).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json(&text)["refusal"], "protocol_outdated");
+        assert!(json(&text)["rules"]["max_protocol"].is_number());
     }
 
     #[tokio::test]

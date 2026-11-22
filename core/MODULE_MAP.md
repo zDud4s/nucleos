@@ -25,6 +25,7 @@ the contract, not a snapshot.
 | `crates/nucleos-base/src/supervise.rs` | Pure decisions of `--supervise`: which daemon exit is a failure, how long to pause, when to give up. |
 | `crates/nucleos-base/src/backup.rs` | Backup files: takes a consistent snapshot, verifies one, and stages a restore for the next startup to apply. |
 | `central.rs` | Central and nodes: the protocol version, the `schema_meta` keys the feature owns (`central.role`, `central.rules`, `central.rules_copy`, `central.verdict`, `central.link`) and the two helpers that read and write them. Parent of `central/`. |
+| `central/ingest.rs` | The central's receiving side: `apply` a node batch idempotently into `replica_rows` (state kinds by `seq`, append-only kinds once; migration 0323), `PushReply`, and `totals` over the `unified_runs` view (native plus replicated runs). |
 | `central/link.rs` | The node side of the link: `join` (pairing code to session, hello, rules copy, `node` role), the `NodeCredentials` trait over the OS credential store, and the origin rule. |
 | `central/outbox.rs` | The node's outbox (migration 0322 queues every replicated row change by trigger, inside the writer's transaction): `next_batch`, `ack` by `(kind, source_id, seq)`, `fail`, and `enqueue_history` for the rows that exist at join. |
 | `central/payload.rs` | The slim projection a node pushes for one outbox row (`build`): an allow-list per kind, never a prompt, stream or local path; a devtime session also carries its day-bucketed `day_rows`. |
@@ -212,6 +213,7 @@ the contract, not a snapshot.
 | `http/relay.rs` | Notifications, PII, voice, web and browser seats (`/notifications/*`, `/pii`, `/voice/*`, `/web/*`, `/browser/*`). |
 | `http/restart.rs` | `POST /system/restart`: starts the drain and, when running work has settled (or `force`), stops the daemon for a relaunch; a timed-out wait keeps it up. |
 | `http/central.rs` | Central and nodes (`/central/state`, `/central/role`): this daemon's role, control token only; module root of the `/central/*` routes, thin over `central.rs`. |
+| `http/central/ingest.rs` | `POST /central/ingest` (a bound node device pushes a batch, 2 MiB cap; 409 `protocol_outdated` with the rules) and `GET /central/totals?machine_id=` (control token). |
 | `http/central/join.rs` | `POST`/`DELETE /central/join`: this daemon joins a central as a node with a pairing code, or leaves it; control token only. |
 | `http/central/hello.rs` | `POST /central/hello`: a node device introduces itself; binds `remote_devices.machine_id` once (409 `machine_mismatch` after). |
 | `http/central/rules.rs` | `GET`/`PUT /central/rules`: the rules the central publishes (protocol window, workflow bundle); control token only, and `PUT` is refused with `not_central` unless the role is `central`. |
