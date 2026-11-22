@@ -171,7 +171,7 @@ pub async fn clone_project_in(
 }
 
 async fn clone_into(parent_dir: &Path, url: &str, slug: &str) -> Result<(), TakeError> {
-    let args: Vec<&OsStr> = [
+    let raw = [
         "-c",
         "protocol.ext.allow=never",
         "-c",
@@ -180,10 +180,8 @@ async fn clone_into(parent_dir: &Path, url: &str, slug: &str) -> Result<(), Take
         "--",
         url,
         slug,
-    ]
-    .iter()
-    .map(OsStr::new)
-    .collect();
+    ];
+    let args: Vec<&OsStr> = raw.iter().map(OsStr::new).collect();
     let result = run_git(parent_dir, &args, OPERATION_TIMEOUT)
         .await
         .map_err(TakeError::CloneFailed)?;

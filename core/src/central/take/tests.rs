@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 
 use super::*;
+use crate::central::PROTOCOL_VERSION;
 use crate::central::clone::tests::bare_remote;
 use crate::central::context::entries::{self, Entry, EntryKind};
 use crate::central::context::file_sync;
@@ -13,7 +14,6 @@ use crate::central::ingest::{Item, PushReply};
 use crate::central::meta_set;
 use crate::central::registry::RegistryView;
 use crate::central::rules::Rules;
-use crate::central::PROTOCOL_VERSION;
 
 const STAMP: &str = "2026-11-22T10:00:00.000Z";
 const OTHER_REMOTE: &str = "https://example.com/other/app";
@@ -298,7 +298,12 @@ async fn taking_moves_the_holder_pulls_to_the_head_and_returns_the_epoch() {
     central_entry(&central, &uid, "e1").await;
     central_entry(&central, &uid, "e2").await;
     let b = node("node-b", &central).await;
-    local_folder(&b, &ctx.temp.path().join("app"), &ctx.temp.path().join("state")).await;
+    local_folder(
+        &b,
+        &ctx.temp.path().join("app"),
+        &ctx.temp.path().join("state"),
+    )
+    .await;
     let fake = Fake::new(&central);
     let report = take_in(&b, Some(&fake), &uid, None, &ctx.env())
         .await
@@ -314,7 +319,10 @@ async fn taking_moves_the_holder_pulls_to_the_head_and_returns_the_epoch() {
     );
     let held = holder_copy(&b, &uid).await.unwrap();
     assert_eq!((held.machine_id.as_str(), held.epoch), ("node-b", 2));
-    let central_holder = holder::central_holder(&central, &uid).await.unwrap().unwrap();
+    let central_holder = holder::central_holder(&central, &uid)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(central_holder.machine_id, "node-b");
     assert_eq!(count(&b, "SELECT COUNT(*) FROM context_entries").await, 2);
 }
@@ -324,7 +332,12 @@ async fn take_refreshes_the_registry_first_so_expected_epoch_is_current() {
     let ctx = Ctx::new();
     let (central, uid) = central_with(Some(OTHER_REMOTE), &["node-a", "node-b"]).await;
     let b = node("node-b", &central).await;
-    local_folder(&b, &ctx.temp.path().join("app"), &ctx.temp.path().join("state")).await;
+    local_folder(
+        &b,
+        &ctx.temp.path().join("app"),
+        &ctx.temp.path().join("state"),
+    )
+    .await;
     // The copy says epoch 1; the central has moved on to 2 since.
     sqlx::query("UPDATE project_holders SET epoch = 2")
         .execute(&central)
@@ -344,7 +357,12 @@ async fn taking_with_the_central_unreachable_changes_nothing_and_says_so() {
     let (central, uid) = central_with(Some(OTHER_REMOTE), &["node-a", "node-b"]).await;
     central_entry(&central, &uid, "e1").await;
     let b = node("node-b", &central).await;
-    local_folder(&b, &ctx.temp.path().join("app"), &ctx.temp.path().join("state")).await;
+    local_folder(
+        &b,
+        &ctx.temp.path().join("app"),
+        &ctx.temp.path().join("state"),
+    )
+    .await;
     let fake = Fake::new(&central);
     fake.down.store(true, Ordering::SeqCst);
     let error = take_in(&b, Some(&fake), &uid, None, &ctx.env())
@@ -393,7 +411,12 @@ async fn slug_taken_leaves_the_holder_unmoved() {
     let (central, uid) = central_with(Some(&remote), &["node-a"]).await;
     let b = node("node-b", &central).await;
     // An unrelated folder (no repository, so no remote) already answers to `app` here.
-    local_folder(&b, &ctx.temp.path().join("mine"), &ctx.temp.path().join("state")).await;
+    local_folder(
+        &b,
+        &ctx.temp.path().join("mine"),
+        &ctx.temp.path().join("state"),
+    )
+    .await;
     let fake = Fake::new(&central);
     let error = take_in(&b, Some(&fake), &uid, ctx.request(), &ctx.env())
         .await
@@ -532,7 +555,12 @@ async fn a_stale_epoch_leaves_this_node_without_the_project_work() {
     let ctx = Ctx::new();
     let (central, uid) = central_with(Some(OTHER_REMOTE), &["node-a", "node-b"]).await;
     let b = node("node-b", &central).await;
-    local_folder(&b, &ctx.temp.path().join("app"), &ctx.temp.path().join("state")).await;
+    local_folder(
+        &b,
+        &ctx.temp.path().join("app"),
+        &ctx.temp.path().join("state"),
+    )
+    .await;
     let fake = Fake::new(&central);
     fake.race.store(true, Ordering::SeqCst);
     let error = take_in(&b, Some(&fake), &uid, None, &ctx.env())
@@ -555,7 +583,12 @@ async fn taking_twice_is_idempotent() {
     let (central, uid) = central_with(Some(OTHER_REMOTE), &["node-a", "node-b"]).await;
     central_entry(&central, &uid, "e1").await;
     let b = node("node-b", &central).await;
-    local_folder(&b, &ctx.temp.path().join("app"), &ctx.temp.path().join("state")).await;
+    local_folder(
+        &b,
+        &ctx.temp.path().join("app"),
+        &ctx.temp.path().join("state"),
+    )
+    .await;
     let fake = Fake::new(&central);
     let first = take_in(&b, Some(&fake), &uid, None, &ctx.env())
         .await
@@ -573,7 +606,12 @@ async fn an_unbound_node_cannot_take_and_pulls_nothing() {
     let ctx = Ctx::new();
     let (central, uid) = central_with(Some(OTHER_REMOTE), &["node-a", "node-b"]).await;
     let b = node("node-b", &central).await;
-    local_folder(&b, &ctx.temp.path().join("app"), &ctx.temp.path().join("state")).await;
+    local_folder(
+        &b,
+        &ctx.temp.path().join("app"),
+        &ctx.temp.path().join("state"),
+    )
+    .await;
     // No link at all: not one call.
     sqlx::query("DELETE FROM schema_meta WHERE key = ?")
         .bind(LINK_KEY)
@@ -637,7 +675,10 @@ async fn taking_on_the_central_moves_the_holder_directly_without_a_client() {
         .unwrap();
     assert_eq!(report.epoch, 2);
     assert!(unused.calls().is_empty());
-    let held = holder::central_holder(&central, &uid).await.unwrap().unwrap();
+    let held = holder::central_holder(&central, &uid)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(held.machine_id, own);
     assert!(state.join("memory.md").is_file());
 }
@@ -647,7 +688,12 @@ async fn a_project_without_a_remote_cannot_be_cloned_but_can_be_taken_where_it_l
     let ctx = Ctx::new();
     let (central, uid) = central_with(None, &["node-a"]).await;
     let a = node("node-a", &central).await;
-    local_folder(&a, &ctx.temp.path().join("app"), &ctx.temp.path().join("state")).await;
+    local_folder(
+        &a,
+        &ctx.temp.path().join("app"),
+        &ctx.temp.path().join("state"),
+    )
+    .await;
     let fake = Fake::new(&central);
     let report = take_in(&a, Some(&fake), &uid, None, &ctx.env())
         .await

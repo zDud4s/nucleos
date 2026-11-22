@@ -290,8 +290,7 @@ mod tests {
                 clone_parent_dir: chosen.to_string_lossy().into_owned(),
             },
         )));
-        let (status, text) =
-            send(&app, "GET", "/central/clone-default", CONTROL, None, None).await;
+        let (status, text) = send(&app, "GET", "/central/clone-default", CONTROL, None, None).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(
             json(&text)["parent_dir"],

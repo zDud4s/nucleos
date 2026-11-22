@@ -4,7 +4,9 @@
 use serde::Deserialize;
 
 /// `~/.nucleos/central.yaml`: this machine's choices about the central and its projects.
-#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Default, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq, Eq,
+)]
 #[serde(default, deny_unknown_fields)]
 pub struct CentralConfig {
     /// The folder a project taken for the first time is cloned into, as `<folder>/<project>`. Empty

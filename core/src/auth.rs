@@ -872,10 +872,10 @@ const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
 ];
 
 mod remote;
-#[cfg(test)]
-use remote::{REMOTE_DEVICE_REFUSED_ROUTES, REMOTE_OWNER_ROUTES};
 use remote::REMOTE_GATEWAY_ROUTES;
 pub use remote::{DEVICE_SESSION_HEADER, RemoteDevice, remote_device_permits};
+#[cfg(test)]
+use remote::{REMOTE_DEVICE_REFUSED_ROUTES, REMOTE_OWNER_ROUTES};
 mod grave;
 pub use grave::{GRAVE_ROUTES, is_grave};
 mod chat_door;
@@ -2660,9 +2660,16 @@ mod tests {
             ]
         );
         for (_, route) in REMOTE_OWNER_ROUTES {
-            assert_eq!(route.trim_start_matches('/').split('/').next(), Some("central"));
+            assert_eq!(
+                route.trim_start_matches('/').split('/').next(),
+                Some("central")
+            );
         }
-        assert!(REMOTE_AGENT_ONLY_SEGMENTS.iter().any(|(segment, _)| *segment == "central"));
+        assert!(
+            REMOTE_AGENT_ONLY_SEGMENTS
+                .iter()
+                .any(|(segment, _)| *segment == "central")
+        );
         assert!(REMOTE_DENIED_SEGMENTS.contains(&"central"));
     }
 

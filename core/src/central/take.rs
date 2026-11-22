@@ -126,7 +126,10 @@ pub async fn take_in(
 
     // 1. Pre-flight: nothing below this block changes anything until the plan is made.
     let project = current_project(pool, central, on_central, project_uid).await?;
-    let holder = project.holder.clone().ok_or(TakeError::CentralUnreachable)?;
+    let holder = project
+        .holder
+        .clone()
+        .ok_or(TakeError::CentralUnreachable)?;
     let plan = plan(pool, &own, &project, request.as_ref(), env).await?;
 
     // 2. Clone, when the project has no folder here.
@@ -228,7 +231,10 @@ async fn plan(
             Some(root) => super::origin::roster_origin(root).await,
             None => None,
         };
-        let same = project.machines.iter().any(|machine| machine.machine_id == own)
+        let same = project
+            .machines
+            .iter()
+            .any(|machine| machine.machine_id == own)
             || matches!(
                 (&project.remote, &local_remote),
                 (Some(a), Some(b)) if clone::same_remote(a, b)
@@ -246,7 +252,11 @@ async fn plan(
     let setting = crate::settings::get::<CentralConfig>(&Scope::Machine);
     let chosen = request.and_then(|request| request.parent_dir.as_deref());
     let parent = clone::resolve_parent(chosen, &setting.clone_parent_dir, env.home)?;
-    if project.remote.as_deref().is_none_or(|r| r.trim().is_empty()) {
+    if project
+        .remote
+        .as_deref()
+        .is_none_or(|r| r.trim().is_empty())
+    {
         return Err(TakeError::NoRemote);
     }
     clone::target_dir(&parent, &project.slug)?;
@@ -264,12 +274,13 @@ async fn pull_to_head(
 ) -> Result<u32, TakeError> {
     let mut applied = 0;
     for _ in 0..MAX_PULL_ROUNDS {
-        let report = pull::pull_pages(pool, central, project_uid)
-            .await
-            .map_err(|error| match error {
-                PushError::Refused(403) => TakeError::NotLinked,
-                _ => TakeError::CentralUnreachable,
-            })?;
+        let report =
+            pull::pull_pages(pool, central, project_uid)
+                .await
+                .map_err(|error| match error {
+                    PushError::Refused(403) => TakeError::NotLinked,
+                    _ => TakeError::CentralUnreachable,
+                })?;
         applied += report.applied;
         if !report.behind {
             return Ok(applied);
