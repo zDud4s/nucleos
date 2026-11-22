@@ -50,6 +50,8 @@ pub enum AppendError {
     EmptyBody,
     /// A memory topic or body spans more than one line.
     Multiline,
+    /// A memory topic holds `[`, `]` or whitespace, so its line would not parse back.
+    BadTopic,
     /// The text changes under secret redaction.
     Secret,
     /// A superseded id names no entry of the project.
@@ -62,6 +64,9 @@ impl fmt::Display for AppendError {
         match self {
             AppendError::EmptyBody => write!(f, "the entry body is empty"),
             AppendError::Multiline => write!(f, "a memory topic and body are one line each"),
+            AppendError::BadTopic => {
+                write!(f, "a memory topic has no brackets or whitespace")
+            }
             AppendError::Secret => write!(f, "the entry holds something that looks like a secret"),
             AppendError::UnknownSuperseded(id) => write!(f, "no entry {id} to supersede"),
             AppendError::Storage(e) => write!(f, "storage error: {e}"),
@@ -124,6 +129,13 @@ pub async fn append(
     }
     if kind == EntryKind::Memory && (has_line_break(topic) || has_line_break(body)) {
         return Err(AppendError::Multiline);
+    }
+    if kind == EntryKind::Memory
+        && topic
+            .chars()
+            .any(|c| c == '[' || c == ']' || c.is_whitespace())
+    {
+        return Err(AppendError::BadTopic);
     }
     if changes_under_redaction(topic) || changes_under_redaction(body) {
         return Err(AppendError::Secret);
@@ -402,6 +414,19 @@ mod tests {
         let topic = append(&pool, "p", EntryKind::Memory, "a\r\nb", "body", &[]).await;
         assert!(matches!(topic, Err(AppendError::Multiline)));
         assert_eq!(count(&pool, "context_entries").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_memory_topic_with_brackets_or_whitespace_is_refused() {
+        let pool = crate::testdb::fresh_pool().await;
+        for topic in ["a b", "a[b", "a]b", "a\tb", " a"] {
+            let r = append(&pool, "p", EntryKind::Memory, topic, "body", &[]).await;
+            assert!(matches!(r, Err(AppendError::BadTopic)), "{topic:?}");
+        }
+        assert_eq!(count(&pool, "context_entries").await, 0);
+        append(&pool, "p", EntryKind::Memory, "storage", "body", &[])
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

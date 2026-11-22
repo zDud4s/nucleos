@@ -1,7 +1,12 @@
 //! Hand edits of the generated files. When a file's hash differs from the hash `view::ensure` last
 //! wrote, the file is parsed and the lines that are not yet a live entry become entries, so a hand
 //! edit survives the next render. A first run with no stored hash is the legacy import of the file.
-//! A line edited in place counts as a new line (the old one is restored by the render).
+//!
+//! A line edited in place counts as a new line: the edit is added as a new entry beside the old
+//! one, which the render restores (there is no auto-supersede; superseding is an explicit append).
+//! Superseded decisions live only in the database, since `decisions.md` shows live ones only.
+//! A file that exists but cannot be read (or is not UTF-8) is an error, never "nothing to import",
+//! so the render does not overwrite what could not be read.
 
 use std::path::Path;
 
@@ -9,7 +14,11 @@ use sqlx::SqlitePool;
 
 use super::entries::EntryKind;
 use super::legacy::{self, ImportReport};
-use super::view;
+use super::view::{self, ViewError};
+
+/// The bytes of each source file as drift read them (`None` when the file did not exist), so
+/// `ensure` can tell a hand edit that landed after the read.
+pub type Snapshot = Vec<(&'static str, Option<Vec<u8>>)>;
 
 /// Whether hand edits become entries. Only `Accept` exists; the read-only guard adds its own case
 /// here when a node refuses edits.
@@ -23,7 +32,7 @@ pub async fn import(
     pool: &SqlitePool,
     project_id: &str,
     state_dir: &Path,
-) -> sqlx::Result<ImportReport> {
+) -> Result<(ImportReport, Snapshot), ViewError> {
     import_with(pool, project_id, state_dir, HandEdits::Accept).await
 }
 
@@ -33,16 +42,29 @@ pub async fn import_with(
     project_id: &str,
     state_dir: &Path,
     policy: HandEdits,
-) -> sqlx::Result<ImportReport> {
+) -> Result<(ImportReport, Snapshot), ViewError> {
     let HandEdits::Accept = policy;
     let mut total = ImportReport::default();
+    let mut snapshot: Snapshot = Vec::new();
     for (kind, file) in [
         (EntryKind::Memory, view::MEMORY_FILE),
         (EntryKind::Decision, view::DECISIONS_FILE),
     ] {
-        let Ok(text) = std::fs::read_to_string(state_dir.join(file)) else {
-            continue;
+        let bytes = match std::fs::read(state_dir.join(file)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                snapshot.push((file, None));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
         };
+        let text = String::from_utf8(bytes.clone()).map_err(|e| {
+            ViewError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{file} is not valid UTF-8: {e}"),
+            ))
+        })?;
+        snapshot.push((file, Some(bytes)));
         let hash = view::hash_text(&text);
         if view::stored_hash(pool, project_id, file).await?.as_deref() == Some(hash.as_str()) {
             continue;
@@ -53,5 +75,5 @@ pub async fn import_with(
         total.skipped += r.skipped;
         total.quarantined += r.quarantined;
     }
-    Ok(total)
+    Ok((total, snapshot))
 }

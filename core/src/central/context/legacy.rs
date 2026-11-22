@@ -4,6 +4,9 @@
 //! A memory line is `- YYYY-MM-DD [topic] fact`; a decision is a block that starts at a
 //! `- Date: <value>` line (an empty value is the template, not a block) and runs to the next such
 //! line. A non-empty memory line that does not parse becomes a `legacy` topic entry, verbatim.
+//!
+//! The round trip (file to entries to file) preserves the content of every line but not the layout:
+//! entries come back ordered by `(date, index)` and blank lines between memory lines are dropped.
 
 use std::collections::HashSet;
 
@@ -56,12 +59,19 @@ impl ParsedLine {
 
     /// What makes two lines "the same fact": date, topic and body, normalized.
     pub fn key(&self) -> FactKey {
-        (
-            self.date.clone(),
-            normalize(&self.topic),
-            normalize(&self.body),
-        )
+        fact_key(self.kind, &self.date, &self.topic, &self.body)
     }
+}
+
+/// A decision renders without its topic and parses back as `DECISION_TOPIC`, so the topic is not
+/// part of a decision's key.
+fn fact_key(kind: EntryKind, date: &str, topic: &str, body: &str) -> FactKey {
+    let topic = if kind == EntryKind::Decision {
+        String::new()
+    } else {
+        normalize(topic)
+    };
+    (date.to_owned(), topic, normalize(body))
 }
 
 /// What an import did.
@@ -225,7 +235,7 @@ pub async fn import_text(
     let known: HashSet<FactKey> = entries::live(pool, project_id, kind)
         .await?
         .iter()
-        .map(|e| (entry_date(e), normalize(&e.topic), normalize(&e.body)))
+        .map(|e| fact_key(kind, &entry_date(e), &e.topic, &e.body))
         .collect();
     let mut report = ImportReport::default();
     for p in parse_lines(kind, text) {

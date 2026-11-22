@@ -8,10 +8,17 @@
 //! A hand-deleted line is not an edit the log honours: the entry still exists, so the next render
 //! restores the line (Ruling 12). Superseding is what removes a line. `memory-archive.md` is
 //! generated only (a hand edit of it is overwritten); a legacy archive that predates generation is
-//! kept as `memory-archive.legacy.md` the first time a generated one replaces it.
+//! kept as `memory-archive.legacy.md` (or the first free `.legacy.N.md`) the first time a generated
+//! one replaces it.
+//!
+//! The round trip (file to entries to file) preserves the content of every line but not the layout:
+//! entries come back ordered by `(date, index)` and blank lines between memory lines are dropped.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -181,19 +188,83 @@ fn header_of(kind: EntryKind, path: &Path, seed: &str) -> String {
 }
 
 fn write_atomic(dir: &Path, file: &str, content: &str) -> std::io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".{file}.tmp"));
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{file}.{}.{n}.tmp", std::process::id()));
     std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, dir.join(file))
+    std::fs::rename(&tmp, dir.join(file)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
+/// The first of `memory-archive.legacy.md`, `memory-archive.legacy.1.md`, ... that does not exist.
+fn free_legacy_name(dir: &Path) -> std::path::PathBuf {
+    let first = dir.join(LEGACY_ARCHIVE_FILE);
+    if !first.exists() {
+        return first;
+    }
+    (1u32..)
+        .map(|n| dir.join(format!("memory-archive.legacy.{n}.md")))
+        .find(|p| !p.exists())
+        .expect("an unused legacy archive name")
+}
+
+type Gates = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+
+/// One async mutex per (project, state dir), so two `ensure` calls on the same files take turns.
+fn gate_for(project_id: &str, state_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static GATES: LazyLock<Gates> = LazyLock::new(Default::default);
+    let key = format!("{project_id}\0{}", state_dir.display());
+    let mut gates = GATES.lock().unwrap_or_else(|p| p.into_inner());
+    gates.entry(key).or_default().clone()
+}
+
+/// How many times `ensure` re-imports when a hand edit lands between its read and its write.
+const MAX_ATTEMPTS: usize = 3;
+
 /// Imports hand edits, renders, and writes the files whose content differs from what is on disk.
+/// Calls on the same project and state dir are serialized; if a source file changes after the drift
+/// read and before the write, the import and render run again (up to `MAX_ATTEMPTS`).
 pub async fn ensure(
     pool: &SqlitePool,
     project_id: &str,
     state_dir: &Path,
 ) -> Result<ViewReport, ViewError> {
-    let imported = drift::import(pool, project_id, state_dir).await?;
+    let gate = gate_for(project_id, state_dir);
+    let _turn = gate.lock().await;
+    let mut imported = ImportReport::default();
+    let mut written: Vec<String> = Vec::new();
+    for _ in 0..MAX_ATTEMPTS {
+        let (more, snapshot) = drift::import(pool, project_id, state_dir).await?;
+        imported.imported += more.imported;
+        imported.skipped += more.skipped;
+        imported.quarantined += more.quarantined;
+        if write_views(pool, project_id, state_dir, &snapshot, &mut written).await? {
+            return Ok(ViewReport { written, imported });
+        }
+    }
+    Err(ViewError::Io(std::io::Error::other(
+        "the context files kept changing while they were being written",
+    )))
+}
+
+/// Whether a source file still holds the bytes drift imported.
+fn unchanged_since(state_dir: &Path, snapshot: &drift::Snapshot) -> bool {
+    snapshot
+        .iter()
+        .all(|(file, bytes)| std::fs::read(state_dir.join(file)).ok() == *bytes)
+}
+
+/// Renders and writes. `Ok(false)` means a source file changed after the drift read: nothing more
+/// was written and the caller imports again.
+async fn write_views(
+    pool: &SqlitePool,
+    project_id: &str,
+    state_dir: &Path,
+    snapshot: &drift::Snapshot,
+    written: &mut Vec<String>,
+) -> Result<bool, ViewError> {
     let header = ViewHeader {
         memory: header_of(
             EntryKind::Memory,
@@ -207,10 +278,6 @@ pub async fn ensure(
         ),
     };
     let views = render(pool, project_id, &header).await?;
-    let mut report = ViewReport {
-        written: Vec::new(),
-        imported,
-    };
     for (file, content) in [
         (MEMORY_FILE, &views.memory),
         (DECISIONS_FILE, &views.decisions),
@@ -223,21 +290,21 @@ pub async fn ensure(
         let path = state_dir.join(file);
         let on_disk = std::fs::read_to_string(&path).ok();
         if on_disk.as_deref().map(hash_text).as_deref() != Some(hash.as_str()) {
+            if !unchanged_since(state_dir, snapshot) {
+                return Ok(false);
+            }
             let first_generation = stored_hash(pool, project_id, file).await?.is_none();
             if file == ARCHIVE_FILE && first_generation && on_disk.is_some() {
-                let kept = state_dir.join(LEGACY_ARCHIVE_FILE);
-                if !kept.exists() {
-                    std::fs::rename(&path, kept)?;
-                }
+                std::fs::rename(&path, free_legacy_name(state_dir))?;
             }
             write_atomic(state_dir, file, content)?;
-            report.written.push(file.to_owned());
+            written.push(file.to_owned());
         }
         if stored_hash(pool, project_id, file).await?.as_deref() != Some(hash.as_str()) {
             store_hash(pool, project_id, file, &hash).await?;
         }
     }
-    Ok(report)
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -435,6 +502,87 @@ mod tests {
         assert!(memory.contains("new fact") && !memory.contains("old fact"));
         let archive = read(dir.path(), ARCHIVE_FILE);
         assert!(archive.contains("[core] old fact") && !archive.contains("new fact"));
+    }
+
+    #[tokio::test]
+    async fn an_existing_legacy_archive_name_is_not_overwritten() {
+        let (pool, dir) = pool_and_dir().await;
+        std::fs::write(dir.path().join(ARCHIVE_FILE), "second archive\n").unwrap();
+        std::fs::write(dir.path().join(LEGACY_ARCHIVE_FILE), "first archive\n").unwrap();
+        let old = entries::append(&pool, "p", EntryKind::Memory, "core", "old fact", &[])
+            .await
+            .unwrap();
+        entries::append(
+            &pool,
+            "p",
+            EntryKind::Memory,
+            "core",
+            "new fact",
+            std::slice::from_ref(&old.entry_id),
+        )
+        .await
+        .unwrap();
+        ensure(&pool, "p", dir.path()).await.unwrap();
+        assert_eq!(read(dir.path(), LEGACY_ARCHIVE_FILE), "first archive\n");
+        assert_eq!(
+            read(dir.path(), "memory-archive.legacy.1.md"),
+            "second archive\n"
+        );
+        assert!(read(dir.path(), ARCHIVE_FILE).contains("old fact"));
+    }
+
+    #[tokio::test]
+    async fn a_decision_with_another_topic_is_not_reimported_on_drift() {
+        let (pool, dir) = pool_and_dir().await;
+        let body = "- Date: 2026-07-17\n- Decision: pick sqlite\n- Why: simple\n\
+            - Consequence: none\n- Revisit conditions: never";
+        entries::append(&pool, "p", EntryKind::Decision, "storage", body, &[])
+            .await
+            .unwrap();
+        ensure(&pool, "p", dir.path()).await.unwrap();
+        let path = dir.path().join(MEMORY_FILE);
+        let mut text = read(dir.path(), MEMORY_FILE);
+        text.push_str("- 2026-10-01 [core] unrelated hand line\n");
+        std::fs::write(&path, text).unwrap();
+        let decisions = dir.path().join(DECISIONS_FILE);
+        let mut text = read(dir.path(), DECISIONS_FILE);
+        text.push('\n');
+        std::fs::write(&decisions, text).unwrap();
+        ensure(&pool, "p", dir.path()).await.unwrap();
+        ensure(&pool, "p", dir.path()).await.unwrap();
+        let rows = entries::live(&pool, "p", EntryKind::Decision)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_ensures_leave_a_valid_file_and_the_right_entry_count() {
+        let (pool, dir) = pool_and_dir().await;
+        std::fs::write(dir.path().join(MEMORY_FILE), memory_file(&MEMORY_LINES)).unwrap();
+        let (a, b) = tokio::join!(
+            ensure(&pool, "p", dir.path()),
+            ensure(&pool, "p", dir.path())
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(live_memory(&pool).await.len(), 5);
+        assert_eq!(read(dir.path(), MEMORY_FILE), memory_file(&MEMORY_LINES));
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_source_file_is_an_error_and_is_left_untouched() {
+        let (pool, dir) = pool_and_dir().await;
+        let bytes: &[u8] = b"- 2026-08-25 [core] \xff\xfe broken\n";
+        let path = dir.path().join(MEMORY_FILE);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(ensure(&pool, "p", dir.path()).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[tokio::test]
