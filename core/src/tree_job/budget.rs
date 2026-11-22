@@ -52,6 +52,9 @@ pub struct Admission {
     pub reasons: Vec<String>,
     /// True when the disk is the only reason of a refusal: the one a freed disk can undo.
     pub disk_only: bool,
+    /// True when the refusal is transient: every reason is a missing slot and/or short disk, both
+    /// of which free up on their own, so the start may wait in the queue instead of failing.
+    pub waitable: bool,
 }
 
 /// Whether a new branch of `layer` may start: the book needs a free slot and the disk must keep
@@ -73,6 +76,7 @@ pub fn check_admission(
             cost_gb,
             reasons: Vec::new(),
             disk_only: false,
+            waitable: false,
         };
     }
     let mut reasons = Vec::new();
@@ -92,6 +96,8 @@ pub fn check_admission(
     Admission {
         admit: reasons.is_empty(),
         cost_gb,
+        // Slot and disk are the only reasons raised here, so any refusal is waitable.
+        waitable: !reasons.is_empty(),
         reasons,
         disk_only: short_disk && !no_slot,
     }
@@ -241,6 +247,7 @@ mod tests {
             cost_gb: SEED_COST_GB,
             reasons: Vec::new(),
             disk_only: false,
+            waitable: false,
         };
         assert_eq!(admission, expected);
     }
@@ -308,6 +315,7 @@ mod tests {
             cost_gb: 0.0,
             reasons: Vec::new(),
             disk_only: false,
+            waitable: false,
         };
         assert_eq!(admission, expected);
     }
@@ -346,6 +354,22 @@ mod tests {
         assert!(!admitted.disk_only);
         let docs = check_admission(&full_book(2), &manifest(), "docs", 1.0, FLOOR_GB);
         assert!(!docs.disk_only);
+    }
+
+    #[test]
+    fn admission_marks_slot_and_disk_refusals_waitable() {
+        let slots = check_admission(&full_book(2), &manifest(), LAYER, PLENTY_GB, FLOOR_GB);
+        assert!(slots.waitable);
+        let disk = check_admission(&free_book(2), &manifest(), LAYER, 10.0, FLOOR_GB);
+        assert!(disk.waitable);
+        let both = check_admission(&full_book(2), &manifest(), LAYER, 10.0, FLOOR_GB);
+        assert!(both.waitable);
+
+        // An admission and docs are never waitable: nothing was refused.
+        let admitted = check_admission(&free_book(2), &manifest(), LAYER, PLENTY_GB, FLOOR_GB);
+        assert!(!admitted.waitable);
+        let docs = check_admission(&full_book(2), &manifest(), "docs", 1.0, FLOOR_GB);
+        assert!(!docs.waitable);
     }
 
     #[test]
