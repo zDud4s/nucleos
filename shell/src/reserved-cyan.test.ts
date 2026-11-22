@@ -36,6 +36,10 @@ const ALLOWED = new Map<string, { reason: string; only?: string }>([
   // current row (icon and edge) wear it. Still never a status colour.
   ["b2.css:.nav-item-active .nav-icon", { reason: "the rail's current row: identity", only: "var(--accent)" }],
   ["b2.css:.nav-item-active::before", { reason: "the rail's current-row edge: identity", only: "var(--accent)" }],
+  [
+    "b2.css:.nav-switch-wordmark",
+    { reason: "the brand band: identity, the owner's choice M2 on 2026-11-22", only: "var(--accent)" },
+  ],
 ]);
 
 function tsxFiles(dir: string): string[] {

@@ -219,6 +219,27 @@ describe("Sidebar", () => {
       expect(button.querySelector(".nav-switch-initial")?.textContent).toBe("B");
     });
 
+    it("carries the project count on the band's second line", async () => {
+      const note = () => document.querySelector(".nav-switch-note")?.textContent;
+
+      const away = await renderWithRouter(<Sidebar projects={roster} />, { initialPath: "/feed" });
+      expect(note()).toBe("3 projects");
+      away.unmount();
+
+      const inside = await renderWithRouter(<Sidebar projects={roster} />, {
+        initialPath: "/projects/bravo/workflows",
+      });
+      expect(note()).toBe("active · 3 projects");
+      inside.unmount();
+
+      const one = await renderWithRouter(<Sidebar projects={[roster[0]]} />, { initialPath: "/feed" });
+      expect(note()).toBe("1 project");
+      one.unmount();
+
+      await renderWithRouter(<Sidebar />, { initialPath: "/feed" });
+      expect(note()).toBeUndefined();
+    });
+
     it("does not take the wizard for a project called new", async () => {
       await renderWithRouter(<Sidebar projects={roster} />, { initialPath: "/projects/new" });
       expect(screen.getByRole("button", { name: /^NucleOS/ })).toBeTruthy();

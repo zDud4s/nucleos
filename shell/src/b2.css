@@ -153,6 +153,62 @@
   object-fit: contain;
 }
 
+/*
+  The brand band (the owner's choice M2, 2026-11-22): the switcher is a faint cyan-tinted band
+  with a hairline under it. The halo and the tint are literal rgba at about half the strength of
+  the first draft, so only the wordmark spends `--accent`.
+*/
+.nav-switch-button {
+  gap: var(--space-3);
+  padding: 8px 8px 8px calc(var(--nav-mark-inset) - 1px);
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(90deg, rgba(79, 209, 224, 0.045), transparent 85%);
+}
+
+.nav-switch-button:hover,
+.nav-switch-button[aria-expanded="true"] {
+  background:
+    linear-gradient(90deg, rgba(79, 209, 224, 0.045), transparent 85%), var(--surface-raised);
+}
+
+.nav-switch-lead {
+  width: 34px;
+  height: 34px;
+  border-color: rgba(79, 209, 224, 0.18);
+  box-shadow: 0 0 0 3px rgba(79, 209, 224, 0.05);
+}
+
+.nav-switch-corner {
+  box-shadow: 0 0 0 2px var(--surface-rail);
+}
+
+.nav-switch-corner[data-mode="off"] {
+  background: var(--surface-rail);
+  box-shadow:
+    inset 0 0 0 1.5px var(--tone-off-fg),
+    0 0 0 2px var(--surface-rail);
+}
+
+.nav-switch-wordmark {
+  color: var(--accent);
+  font-weight: var(--weight-bold);
+}
+
+.nav-switch-cbox {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.nav-collapsed .nav-switch-cbox {
+  display: none;
+}
+
 /* ------------------------------------------------------------ the notch -- */
 
 /*

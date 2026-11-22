@@ -439,7 +439,10 @@ function ProjectSwitcher({
   const hereMode = projects?.find((project) => project.id === here)?.mode;
   const name = here ?? "NucleOS";
   // The mode in words where the menu only draws a dot — the button is the workspace's own line.
-  const note = here === undefined ? undefined : hereMode === undefined ? "project" : modeWord(hereMode);
+  const modeNote = here === undefined ? undefined : hereMode === undefined ? "project" : modeWord(hereMode);
+  const count =
+    projects === undefined ? undefined : `${projects.length} ${projects.length === 1 ? "project" : "projects"}`;
+  const note = [modeNote, count].filter((part): part is string => part !== undefined).join(" · ");
 
   /*
     Closing on a press anywhere else, without a full-screen invisible overlay.
@@ -494,7 +497,7 @@ function ProjectSwitcher({
         */}
         <span className="nav-switch-lead">
           {here === undefined ? (
-            <LogoMark mode="static" size={22} label="" className="nav-switch-mark" />
+            <LogoMark mode="static" size={24} label="" className="nav-switch-mark" />
           ) : (
             <>
               <span className="nav-switch-initial">{here.charAt(0).toUpperCase()}</span>
@@ -505,10 +508,12 @@ function ProjectSwitcher({
           )}
         </span>
         <span className="nav-switch-text">
-          <span className="nav-switch-name">{name}</span>
-          {note === undefined ? null : <span className="nav-switch-note">{note}</span>}
+          <span className={here === undefined ? "nav-switch-name nav-switch-wordmark" : "nav-switch-name"}>{name}</span>
+          {note === "" ? null : <span className="nav-switch-note">{note}</span>}
         </span>
-        <ChevronsUpDown className="nav-switch-chevron" strokeWidth={1.5} aria-hidden="true" />
+        <span className="nav-switch-cbox">
+          <ChevronsUpDown className="nav-switch-chevron" strokeWidth={1.5} aria-hidden="true" />
+        </span>
       </button>
 
       {showing ? <SwitcherPanel id={panelId} projects={projects} here={here} onClose={close} /> : null}
