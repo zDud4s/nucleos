@@ -519,6 +519,17 @@ pub(crate) async fn ask(
     }
 }
 
+/// Put a claimed row back to `pending` untouched (attempts and backoff unchanged), for a run that
+/// was preempted by an interactive local-model call and so says nothing about the row.
+async fn release(pool: &SqlitePool, row: &QueueRow) {
+    let _ = sqlx::query("UPDATE distill_queue SET status = ? WHERE id = ? AND status = ?")
+        .bind(STATUS_PENDING)
+        .bind(row.id)
+        .bind(STATUS_RUNNING)
+        .execute(pool)
+        .await;
+}
+
 /// Record a failed attempt: back to `pending` with a backoff, or `failed` once the attempts are
 /// spent. `message` is a category word or an error kind, never dossier or answer text.
 async fn fail(
@@ -966,6 +977,11 @@ pub async fn process_one_with(
     {
         Ok(answer) => answer,
         Err(error) => {
+            if crate::models::local_gate::is_preempted(&error) {
+                // An interactive call took the model: not a failure, so no attempt is spent.
+                release(pool, &row).await;
+                return;
+            }
             fail(pool, &row, "model", &format!("{:?}", error.kind()), now).await;
             return;
         }
