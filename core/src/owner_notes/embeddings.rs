@@ -227,49 +227,64 @@ pub async fn backfill(
     )
     .fetch_all(pool)
     .await?;
-    let mut done = 0;
-    let mut errors_in_a_row = 0;
-    let mut warned = false;
+    let mut pending: Vec<(i64, String, String)> = Vec::new();
     for row in rows {
-        if done as i64 >= limit {
-            break;
-        }
         let id: i64 = row.get("id");
         let text: String = row.get("note_text");
         let stored_model: Option<String> = row.get("stored_model");
         let stored_hash: Option<String> = row.get("stored_hash");
         let hash = text_hash(&text);
         let stored = stored_model.as_deref().zip(stored_hash.as_deref());
-        if is_current(stored, embedder.model(), &hash) {
+        if is_current(stored, embedder.model(), &hash) || failures.is_parked(id, &hash) {
             continue;
         }
-        if failures.is_parked(id, &hash) {
-            continue;
-        }
-        let outcome = match embedder.embed(&text).await {
-            Ok(vector) if !vector.is_empty() => Ok(vector),
-            Ok(_) => Err("empty vector".to_string()),
-            Err(error) => Err(error_kind(&error)),
-        };
-        match outcome {
-            Ok(vector) => {
-                errors_in_a_row = 0;
-                store(pool, id, embedder.model(), &vector, &hash).await?;
-                failures.clear_failure(id);
-                done += 1;
-            }
-            Err(kind) => {
-                failures.record_failure(id, &hash);
-                if !warned {
-                    warned = true;
-                    tracing::warn!("owner note embeddings: note {id} not embedded ({kind})");
+        pending.push((id, text, hash));
+    }
+    let mut done = 0;
+    let mut errors_in_a_row = 0;
+    let mut warned = false;
+    let mut next = 0;
+    'pass: while next < pending.len() && (done as i64) < limit {
+        // A chunk never holds more notes than the pass may still embed.
+        let room = (limit - done as i64) as usize;
+        let end = (next + crate::embed::EMBED_BATCH.min(room)).min(pending.len());
+        let chunk = &pending[next..end];
+        next = end;
+        // One batched request per chunk; if it fails, the notes go one by one so the bad one is
+        // found and the rest still embed.
+        let texts: Vec<String> = chunk.iter().map(|(_, text, _)| text.clone()).collect();
+        let mut batched = embedder.embed_many(&texts).await.ok().map(Vec::into_iter);
+        for (id, text, hash) in chunk {
+            let id = *id;
+            let embedded = match batched.as_mut().and_then(Iterator::next) {
+                Some(vector) => Ok(vector),
+                None => embedder.embed(text).await,
+            };
+            let outcome = match embedded {
+                Ok(vector) if !vector.is_empty() => Ok(vector),
+                Ok(_) => Err("empty vector".to_string()),
+                Err(error) => Err(error_kind(&error)),
+            };
+            match outcome {
+                Ok(vector) => {
+                    errors_in_a_row = 0;
+                    store(pool, id, embedder.model(), &vector, hash).await?;
+                    failures.clear_failure(id);
+                    done += 1;
                 }
-                errors_in_a_row += 1;
-                if errors_in_a_row >= DOWN_AFTER {
-                    tracing::warn!(
-                        "owner note embeddings: {DOWN_AFTER} errors in a row, ending the pass"
-                    );
-                    break;
+                Err(kind) => {
+                    failures.record_failure(id, hash);
+                    if !warned {
+                        warned = true;
+                        tracing::warn!("owner note embeddings: note {id} not embedded ({kind})");
+                    }
+                    errors_in_a_row += 1;
+                    if errors_in_a_row >= DOWN_AFTER {
+                        tracing::warn!(
+                            "owner note embeddings: {DOWN_AFTER} errors in a row, ending the pass"
+                        );
+                        break 'pass;
+                    }
                 }
             }
         }
@@ -515,6 +530,31 @@ mod tests {
             .unwrap();
         assert_eq!(backfill(&pool, &embedder, 10, &log).await.unwrap(), 1);
         assert_eq!(calls(&embedder), 11);
+    }
+
+    #[tokio::test]
+    async fn a_failed_batch_falls_back_to_singles_and_parks_only_the_bad_note() {
+        let pool = test_pool().await;
+        let log = FailureLog::new();
+        let first = note(&pool, "batch-good one").await;
+        let bad = note(&pool, "batch-bad").await;
+        let last = note(&pool, "batch-good two").await;
+        let embedder = FakeEmbedder::new(
+            "fake",
+            vec![("batch-good".to_string(), vec![1.0, 0.0])],
+            None,
+        );
+
+        assert_eq!(backfill(&pool, &embedder, 10, &log).await.unwrap(), 2);
+
+        let ids: Vec<i64> = rows(&pool).await.iter().map(|r| r.0).collect();
+        assert_eq!(ids, vec![first, last]);
+        // The failed batch recorded no call; the fallback asked for each note once.
+        assert_eq!(calls(&embedder), 3);
+        assert!(
+            !log.is_parked(bad, &text_hash("batch-bad")),
+            "one failure does not park yet"
+        );
     }
 
     #[test]
