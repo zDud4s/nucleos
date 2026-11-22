@@ -36,6 +36,7 @@ Elevation rule: a card at rest has **no shadow**. Shadow means "this rose" or "t
 - Reading row: 4 cards in one row (`auto-fit`, min 13rem), each label over figure over one detail line. Below 62rem the body goes to one column.
 - Body: main list left (about 1.8fr), standing readings right (1fr), as cards.
 - A card holds one subject. Heading, aside link right ("Inspect", "All"), body. Rows inside use `--border-row`.
+- Info icon: sits immediately after the label it explains, on the same line, vertically centred, one small gap away; never at the end of a value, on its own line or floating.
 - Row height at least 2rem (`--hit-min`). Never put two columns of prose side by side.
 
 ## 4. The quota notch

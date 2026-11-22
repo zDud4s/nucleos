@@ -86,7 +86,7 @@ function FeedLine({ entry }: { entry: FeedEntry }) {
   return (
     <li className="ap-feed-line">
       <span className="ap-feed-kind">
-        <KindBadge kind={entry.kind} />
+        <KindBadge kind={entry.kind} short />
       </span>
       <span className="ap-feed-summary" title={summary}>
         {/* The same door the Feed page gives these rows: `/runs/{id}` exists. */}

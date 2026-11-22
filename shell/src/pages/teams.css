@@ -1618,17 +1618,64 @@
   container: teams-strip / inline-size;
 }
 
+/*
+  One hairline-divided instrument strip, the pattern of the project readings and the run detail's
+  overview: small-caps xs label, mono figure, one muted line. No box per reading.
+*/
 .teams-strip,
 .ui-skeleton-grid.teams-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-3);
-  margin-bottom: var(--space-4);
+  gap: 0;
+  margin-bottom: var(--section-gap);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.teams-strip .ui-stat {
+  gap: var(--space-2);
+  padding: var(--card-pad);
+  border: 0;
+  border-radius: 0;
+  box-shadow: inset 1px 0 0 var(--border-row);
+  margin-left: -1px;
+  background: none;
+}
+
+.teams-strip .ui-stat-label {
+  order: -1;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.teams-strip .ui-stat-value {
+  display: flex;
+  align-items: center;
+  min-height: 2rem;
+  font-family: var(--font-mono);
+  font-size: var(--text-xl);
+  font-weight: var(--weight-medium);
+  letter-spacing: -0.02em;
+}
+
+.teams-strip .ui-stat-detail {
+  font-size: var(--text-sm);
+  line-height: var(--leading-snug);
+  color: var(--text-muted);
 }
 
 @container teams-strip (max-width: 46.25rem) {
   .teams-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .teams-strip .ui-stat:nth-child(n + 3) {
+    box-shadow: inset 1px 0 0 var(--border-row), inset 0 1px 0 var(--border-row);
   }
 }
 

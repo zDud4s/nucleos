@@ -26,7 +26,6 @@ import {
   RelativeTime,
   Row,
   Rows,
-  Section,
   Skeleton,
   StaleNote,
   StatCard,
@@ -191,7 +190,7 @@ export function TeamRunDetail() {
           about, and it is reached by scrolling past the run rather than by aiming at
           the same corner as Cancel. `DeleteNote` stays with the control that produced
           it. */}
-      <Section label="Ending this run">
+      <Panel title="Ending this run">
         <ConfirmButton
           label="Delete run"
           confirmLabel="Delete it, and its folder"
@@ -201,7 +200,7 @@ export function TeamRunDetail() {
           onConfirm={() => del.mutate(id, { onSuccess: () => void navigate({ to: "/teams" }) })}
         />
         {del.isError && <DeleteNote error={del.error} />}
-      </Section>
+      </Panel>
       </div>
     </>
   );

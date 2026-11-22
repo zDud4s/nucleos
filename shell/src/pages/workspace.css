@@ -453,6 +453,46 @@
   min-width: 0;
 }
 
+/*
+  Info icon rule: right after the label it explains, same line, centred. A quiet row's mark is
+  lifted out of the value and ordered straight after the title; the value follows it.
+*/
+.ws-setup > .ui-section > .ui-section-title {
+  order: 0;
+  min-width: 0;
+  flex: none;
+  width: 6.75rem;
+}
+
+/* Values share one start whether or not the row has a mark: the mark's slot is 1.25rem. */
+.ws-setup > .ui-section > :not(.ui-section-title):not(.ui-quiet),
+.ws-setup > .ui-section > .ui-quiet:not(:has(> .ui-quiet-anchor)) > p {
+  margin-inline-start: 1.25rem;
+}
+
+.ws-setup > .ui-section > .ui-quiet {
+  display: contents;
+}
+
+.ws-setup .ui-quiet > .ui-quiet-anchor {
+  order: 1;
+  flex: none;
+  align-self: center;
+  width: 1rem;
+  margin-inline-start: calc(var(--space-2) * -1);
+}
+
+.ws-setup .ui-quiet > p {
+  order: 2;
+  flex: 1 1 8rem;
+  min-width: 0;
+  margin: 0;
+}
+
+.ws-setup .ui-quiet > .ui-quiet-action {
+  order: 3;
+}
+
 /**
  * The leading concern: one sentence, not a band.
  *

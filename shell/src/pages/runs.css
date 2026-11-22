@@ -1361,9 +1361,15 @@
   gap: var(--space-1) var(--space-4);
 }
 
-.runs-kv dd .ui-tip,
-.runs-kv dd > .ui-cost + * {
-  margin-left: var(--space-2);
+/* The info mark sits right after its label, same line, centred. */
+.runs-kv dt {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.runs-kv dt .ui-tip {
+  flex: none;
 }
 
 .runs-kv-quiet {

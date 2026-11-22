@@ -313,7 +313,21 @@ function FactsPanel({ run }: { run: Run }) {
         <Fact label="Turns">{run.num_turns === null ? "none recorded" : String(run.num_turns)}</Fact>
         <Fact label="Steerable">{run.steerable ? "yes" : "no"}</Fact>
         <RouteRows route={route} />
-        <Fact label="Prompt">
+        <Fact
+          label="Prompt"
+          hint={
+            run.authored_prompt_estimate === null ? undefined : (
+              <Tip
+                name="About this estimate"
+                tip={
+                  run.cli_own_estimate === null
+                    ? "This run reported no token usage, so there is nothing to subtract our share from."
+                    : "Tool schemas, standing instructions, helpers and the prompt, against everything else the CLI sent: undivided, because nothing here can tell its parts apart."
+                }
+              />
+            )
+          }
+        >
           <PromptBudget authored={run.authored_prompt_estimate} cliOwn={run.cli_own_estimate} />
         </Fact>
       </dl>
@@ -456,22 +470,26 @@ function PromptBudget({ authored, cliOwn }: { authored: number | null; cliOwn: n
           {cliOwn === null ? "the rest is unknown" : `≈ ${grouped(cliOwn)} estimate: the CLI's own`}
         </span>
       </p>
-      <Tip
-        name="About this estimate"
-        tip={
-          cliOwn === null
-            ? "This run reported no token usage, so there is nothing to subtract our share from."
-            : "Tool schemas, standing instructions, helpers and the prompt, against everything else the CLI sent: undivided, because nothing here can tell its parts apart."
-        }
-      />
     </>
   );
 }
 
-function Fact({ label, children }: { label: string; children: ReactNode }) {
+function Fact({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  /** The info mark for this row, drawn right after the label (DESIGN.md, info icon placement). */
+  hint?: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <div className="runs-fact">
-      <dt>{label}</dt>
+      <dt>
+        {label}
+        {hint}
+      </dt>
       <dd>{children}</dd>
     </div>
   );

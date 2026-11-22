@@ -340,7 +340,7 @@ describe("TeamRunDetail - what the page is about", () => {
     // page, under a heading that says what it is for.
     expect(remove.closest("header.ui-page-header")).toBeNull();
     const ending = remove.closest("section");
-    expect(ending?.getAttribute("aria-label")).toBe("Ending this run");
+    expect(ending?.textContent).toContain("Ending this run");
     expect(ending?.contains(cancel)).toBe(false);
   });
 });

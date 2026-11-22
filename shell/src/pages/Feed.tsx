@@ -1317,6 +1317,23 @@ function LineLink({ entry }: { entry: FeedEntry }) {
   return null;
 }
 
+const FAMILY_WORD: Record<string, string> = { vcs: "git", email: "mail", worktree: "tree" };
+const OUTCOME_WORD: Record<string, string> = {
+  finished: "done",
+  settled: "done",
+  completed: "done",
+  final: "failed",
+};
+
+/** Two short words, family and outcome ("job done", "git done"), for the narrow embedded pill. */
+function shortKindLabel(kind: string): string {
+  const parts = kind.split(/[_.]/);
+  const family = parts[0] ?? kind;
+  const last = parts[parts.length - 1] ?? kind;
+  if (parts.length < 2) return family;
+  return `${FAMILY_WORD[family] ?? family} ${OUTCOME_WORD[last] ?? last}`;
+}
+
 /**
  * The kind, or the kind's own literal.
  *
@@ -1339,8 +1356,15 @@ function LineLink({ entry }: { entry: FeedEntry }) {
  * the tone that separates "went wrong" from "happened". `preview/fixtures.test.ts` holds the rule
  * as a property: no fixture row's summary may equal its badge's label.
  */
-export function KindBadge({ kind }: { kind: string }) {
+export function KindBadge({ kind, short }: { kind: string; short?: boolean }) {
   const reading = readFeedKind(kind);
+  if (reading !== null && short === true) {
+    return (
+      <Badge tone={reading.tone} title={reading.label}>
+        {shortKindLabel(kind)}
+      </Badge>
+    );
+  }
   if (reading !== null) {
     return (
       <Badge tone={reading.tone} title={kind}>
