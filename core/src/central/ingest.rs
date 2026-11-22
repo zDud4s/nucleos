@@ -753,12 +753,11 @@ mod tests {
                 ];
                 assert_eq!(push(&pool, machine, &batch).await.len(), 2);
             }
-            let uids: Vec<String> = sqlx::query_scalar(
-                "SELECT project_uid FROM context_log ORDER BY item_id",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+            let uids: Vec<String> =
+                sqlx::query_scalar("SELECT project_uid FROM context_log ORDER BY item_id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
             assert_eq!(uids.len(), 2);
             assert_ne!(uids[0], uids[1]);
             for (uid, body) in uids.iter().zip(["from a", "from b"]) {

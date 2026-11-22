@@ -42,11 +42,7 @@ pub async fn build(pool: &SqlitePool, p: &Pending) -> sqlx::Result<Option<Value>
 /// The wire form of a context entry: `{entry_id, slug, remote, kind, topic, body, supersedes,
 /// created_at}`. The project is named by slug and normalized remote, never by a path; the origin
 /// machine is not in it, the central takes that from the authenticated device.
-pub fn entry_json(
-    e: &super::context::entries::Entry,
-    slug: &str,
-    remote: Option<&str>,
-) -> Value {
+pub fn entry_json(e: &super::context::entries::Entry, slug: &str, remote: Option<&str>) -> Value {
     serde_json::json!({
         "entry_id": e.entry_id,
         "slug": slug,

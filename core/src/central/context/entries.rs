@@ -711,7 +711,10 @@ mod tests {
         for kind in [EntryKind::Memory, EntryKind::Decision] {
             for body in ["", "   ", "\t"] {
                 let r = append(&pool, "p", kind, "t", body, &[]).await;
-                assert!(matches!(r, Err(AppendError::EmptyBody)), "{kind:?} {body:?}");
+                assert!(
+                    matches!(r, Err(AppendError::EmptyBody)),
+                    "{kind:?} {body:?}"
+                );
             }
         }
         assert_eq!(count(&pool, "context_entries").await, 0);
@@ -754,11 +757,10 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!((log_uid, origin), (uid.clone(), own));
-        let stored: Option<String> =
-            sqlx::query_scalar("SELECT project_uid FROM context_entries")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let stored: Option<String> = sqlx::query_scalar("SELECT project_uid FROM context_entries")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(stored, Some(uid));
     }
 
@@ -792,7 +794,10 @@ mod tests {
             .collect();
         assert_eq!(live_ids, vec![second.entry_id]);
         assert_eq!(
-            live_by_uid(&pool, &uid, EntryKind::Memory).await.unwrap().len(),
+            live_by_uid(&pool, &uid, EntryKind::Memory)
+                .await
+                .unwrap()
+                .len(),
             1
         );
     }

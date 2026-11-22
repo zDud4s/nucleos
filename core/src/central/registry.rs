@@ -624,7 +624,10 @@ mod tests {
 
         // A remote-less one: minted for the central's own machine once, apart from a node's.
         let theirs = assign(&pool, "notes", None, "node-a", T).await.unwrap();
-        let mine = uid_for_local_project(&pool, "notes").await.unwrap().unwrap();
+        let mine = uid_for_local_project(&pool, "notes")
+            .await
+            .unwrap()
+            .unwrap();
         assert_ne!(mine, theirs);
         assert_eq!(
             uid_for_local_project(&pool, "notes").await.unwrap(),
