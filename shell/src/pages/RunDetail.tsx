@@ -33,7 +33,10 @@ import {
   RunPipeline,
   partOfText,
   Section,
+  Skeleton,
+  StateView,
   Tip,
+  useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
@@ -72,7 +75,7 @@ export function RunDetail() {
  */
 function Crumb() {
   return (
-    <p className="mb-2 text-xs">
+    <p className="runs-crumb">
       <Link to="/runs">Runs</Link>
     </p>
   );
@@ -95,6 +98,7 @@ function KnownRun({ id }: { id: number }) {
   const cancel = useCancelRun();
   const release = useReleaseWorktree(id);
   const detail = run.data;
+  const showSkeleton = useDelayedLoading(detail === undefined && !run.isError);
   // #3/#4: the way out of a run, by key. Cancelling is deliberately not offered here: it is the
   // hold-to-confirm button in the header, and a palette row or a bare key must not stop a run.
   const navigate = useNavigate();
@@ -117,9 +121,9 @@ function KnownRun({ id }: { id: number }) {
         <PageHeader title={`Run ${id}`} />
         {run.isError ? (
           <DetailError error={run.error} onRetry={() => void run.refetch()} />
-        ) : (
-          <Quiet says={`reading run ${id}…`} />
-        )}
+        ) : showSkeleton ? (
+          <Skeleton label={`Loading run ${id}`} variant="cards" count={3} />
+        ) : null}
       </>
     );
   }
@@ -199,12 +203,14 @@ function KnownRun({ id }: { id: number }) {
 
       <Instruments run={detail} />
 
+      <div className="runs-blocks">
       {blocks}
 
       {/* Absent, not disabled. `steerable` was decided when the run was created
           and cannot change, so nothing a person could do here would make this
           run listen — a greyed-out box would be an invitation to try. */}
       {detail.steerable && <SteeringBox id={id} running={detail.status === "running"} />}
+      </div>
     </>
   );
 }
@@ -238,15 +244,13 @@ function Outcome({ run }: { run: Run }) {
         {run.exit_code === null ? "No exit code recorded" : `Exit code ${run.exit_code}`}
       </span>
       {run.successor_run_id !== null && (
-        <span className="runs-outcome-link">
-          This run handed its context on.{" "}
-          <Link to={`/runs/${run.successor_run_id}`}>Run {run.successor_run_id} continued it</Link>.
+        <span className="runs-outcome-link" title="This run handed its context on">
+          <Link to={`/runs/${run.successor_run_id}`}>Run {run.successor_run_id} continued it</Link>
         </span>
       )}
       {run.chat_id != null && (
-        <span className="runs-outcome-link">
-          This run is one turn of a conversation.{" "}
-          <Link to={`/chats/${run.chat_id}`}>See the conversation</Link>.
+        <span className="runs-outcome-link" title="This run is one turn of a conversation">
+          <Link to={`/chats/${run.chat_id}`}>See the conversation</Link>
         </span>
       )}
     </section>
@@ -274,7 +278,7 @@ function Outcome({ run }: { run: Run }) {
  */
 function Instruments({ run }: { run: Run }) {
   return (
-    <div className="mb-4">
+    <div className="runs-instruments">
       <div className="runs-gate-line">
         <CostLine
           costUsd={run.cost_usd}
@@ -1110,9 +1114,12 @@ function DetailError({ error, onRetry }: { error: unknown; onRetry?: () => void 
     );
   }
   return (
-    <ErrorNote onRetry={onRetry}>
-      Could not reach the {DAEMON_NAME}: nothing is known about this run.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about this run"
+      action={onRetry !== undefined ? <Button onClick={onRetry}>Retry</Button> : undefined}
+    />
   );
 }
 

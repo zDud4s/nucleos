@@ -1150,3 +1150,109 @@
 .runs-event-meta {
   font-variant-numeric: tabular-nums;
 }
+
+/* ===================================================== B2 (DESIGN.md) == */
+
+/* The way back: a quiet label above the title, a link by colour only. */
+.runs-crumb {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-xs);
+}
+
+/* ---- the index: air between sections, hairline rows, one lead per row. */
+.runs-bar {
+  margin-bottom: var(--section-gap);
+}
+
+.runs-index {
+  gap: calc(var(--section-gap) + var(--space-3));
+}
+
+.runs-index .ui-rows {
+  border-radius: var(--radius-lg);
+  background: var(--border-row);
+}
+
+.runs-row {
+  padding: var(--space-4) var(--space-5);
+  transition: background var(--t3-fast) var(--t3-ease-out);
+}
+
+.runs-row-attn {
+  padding-block: var(--space-5);
+}
+
+.runs-row-name {
+  font-size: var(--text-base);
+}
+
+.runs-row-attn .runs-row-name {
+  font-size: var(--text-lg);
+}
+
+/* The day: a small-caps label with the date and the count receding beside it. */
+.runs-day + .runs-day {
+  margin-top: calc(var(--section-gap) + var(--space-3));
+}
+
+.runs-day-head {
+  margin-bottom: var(--space-3);
+  padding-inline: var(--space-2);
+}
+
+.runs-day-title {
+  font-family: var(--font-body);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.runs-day-date {
+  color: var(--text-faint);
+}
+
+.runs-head {
+  margin-bottom: var(--space-3);
+  border-bottom-color: var(--border-row);
+}
+
+.runs-head-grid {
+  padding-inline: calc(var(--space-5) + var(--hairline));
+}
+
+.runs-older {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+/* ---- the detail: one column of cards, a section-gap apart. */
+.runs-blocks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--section-gap);
+}
+
+.runs-outcome {
+  gap: var(--space-2) var(--space-6);
+  margin-bottom: var(--section-gap);
+}
+
+.runs-outcome-exit {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.runs-facts {
+  gap: var(--space-5) var(--space-6);
+}
+
+.runs-fact dd {
+  font-size: var(--text-sm);
+}
+
+.runs-instruments {
+  margin-bottom: var(--section-gap);
+}
