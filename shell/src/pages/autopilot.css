@@ -953,10 +953,10 @@
 }
 
 .ap-feed-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--space-2);
+  display: grid;
+  grid-template-columns: 10.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
   padding-bottom: var(--space-2);
   border-bottom: 1px solid var(--border);
 }
@@ -966,14 +966,37 @@
   padding-bottom: 0;
 }
 
-/* The line itself takes the room, so the badge and the time stay at the edges
-   and every row's summary starts in the same place. */
-.ap-feed-summary {
-  flex: 1 1 20rem;
+/* One column for the class, so every pill is the same width and the summaries start together. */
+.ap-feed-kind {
+  display: flex;
   min-width: 0;
+}
+
+.ap-feed-kind > * {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* One line, always: a long summary is cut with an ellipsis and whole in its title. */
+.ap-feed-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--text-sm);
   line-height: var(--leading-snug);
   color: var(--text);
+}
+
+.ap-feed-summary > a {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ----------------------------------------------- a switch that never changes shape -- */

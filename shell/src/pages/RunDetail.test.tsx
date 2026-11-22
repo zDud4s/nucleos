@@ -361,7 +361,7 @@ describe("RunDetail — the gate", () => {
   it("renders no router section when every field is null", async () => {
     daemon.apiFetch.mockImplementation(detailFetch(detail(), NO_TAIL, []));
     await renderApp({ initialPath: "/runs/5" });
-    await screen.findByText("This run");
+    await screen.findByText("Details");
     expect(screen.queryByText("Ran with")).toBeNull();
     expect(screen.queryByText("Router advised")).toBeNull();
   });
@@ -445,7 +445,7 @@ describe("RunDetail — the gate", () => {
     daemon.apiFetch.mockImplementation(detailFetch(detail({ part_of: null }), NO_TAIL, []));
 
     await renderApp({ initialPath: "/runs/5" });
-    await screen.findByText("This run");
+    await screen.findByText("Details");
 
     expect(screen.queryByText(/^Part of /)).toBeNull();
   });
@@ -520,7 +520,7 @@ describe("RunDetail — why it stopped", () => {
     // `RunDetail.tsx` lifts block 3 (the tail) to the top of a live run; the judge's block,
     // appended last, must not have shifted which block that is.
     const tail = (await screen.findByText("Live output")).closest("section") as HTMLElement;
-    const facts = screen.getByText("This run").closest("section") as HTMLElement;
+    const facts = screen.getByText("Details").closest("section") as HTMLElement;
     expect(tail.compareDocumentPosition(facts) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
@@ -902,7 +902,7 @@ describe("RunDetail - a chat turn", () => {
 
     await renderApp({ initialPath: "/runs/5" });
 
-    await screen.findByText("This run");
+    await screen.findByText("Details");
     expect(screen.queryByRole("link", { name: "See the conversation" })).toBeNull();
   });
 });

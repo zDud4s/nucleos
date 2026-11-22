@@ -2002,3 +2002,14 @@
 .teams-figure {
   font-variant-numeric: tabular-nums;
 }
+
+/* The details list reuses the run detail's grammar (runs.css `.runs-kv`); only the prose-ish values drop the mono face. */
+.teams-kv-plain {
+  font-family: var(--font-body);
+}
+
+.teams-run-blocks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--section-gap);
+}

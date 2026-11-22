@@ -1281,3 +1281,165 @@
 .runs-row-attn .runs-row-main > .runs-row-name {
   grid-column: 1 / -1;
 }
+
+/* ---- run detail, round 2: one overview card, then label/value lists in one grammar. */
+.runs-overview {
+  margin-bottom: var(--section-gap);
+  padding: var(--card-pad);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.runs-overview .ui-runpipe {
+  margin-bottom: var(--space-5);
+}
+
+/* Exit code on the left, cost and context on the right, under a hairline. */
+.runs-overview-readings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-6);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border-row);
+}
+
+.runs-overview-readings .runs-outcome,
+.runs-overview-readings .runs-instruments {
+  margin: 0;
+}
+
+.runs-overview-readings .runs-instruments {
+  flex: 1 1 28rem;
+}
+
+.runs-overview-readings .ui-meter {
+  margin-top: 0;
+}
+
+/* The details list: a muted label column, values aligned beside it, hairlines between rows. */
+.runs-kv {
+  display: grid;
+  grid-template-columns: 9rem minmax(0, 1fr);
+  margin: 0;
+}
+
+.runs-kv > .runs-fact {
+  display: contents;
+}
+
+.runs-kv dt,
+.runs-kv dd {
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--border-row);
+}
+
+.runs-kv > .runs-fact:last-of-type dt,
+.runs-kv > .runs-fact:last-of-type dd {
+  border-bottom: 0;
+}
+
+.runs-kv dt {
+  font-size: var(--text-xs);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-muted);
+  align-self: center;
+}
+
+.runs-kv dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.runs-kv dd .ui-cost {
+  gap: var(--space-1) var(--space-4);
+}
+
+.runs-kv dd .ui-tip,
+.runs-kv dd > .ui-cost + * {
+  margin-left: var(--space-2);
+}
+
+.runs-kv-quiet {
+  margin: 0;
+  color: var(--text-muted);
+  font-family: var(--font-body);
+}
+
+.runs-kv-notes {
+  margin-top: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.runs-kv-notes p {
+  margin: var(--space-1) 0 0;
+}
+
+/* How it ended: each section is a row of the same grammar, label left, account right. */
+.runs-end {
+  gap: 0;
+}
+
+.runs-end .ui-section {
+  display: block;
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--border-row);
+}
+
+.runs-end .ui-section:first-child {
+  padding-top: 0;
+}
+
+.runs-end .ui-section:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.runs-end .ui-section-title {
+  float: left;
+  width: 9rem;
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-regular);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.runs-end .ui-section > :not(.ui-section-title) {
+  margin-left: 9rem;
+}
+
+.runs-end .ui-section::after {
+  content: "";
+  display: block;
+  clear: both;
+}
+
+.runs-end .runs-gate-note {
+  margin-top: var(--space-1);
+}
+
+.runs-end .runs-gate-line {
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.runs-end .runs-gate-exit {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+/* The crumb and the title read as one block; the actions sit on the title's line. */
+.runs-crumb + .ui-pageheader,
+.runs-crumb {
+  margin-bottom: var(--space-1);
+}

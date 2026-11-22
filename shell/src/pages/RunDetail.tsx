@@ -191,17 +191,19 @@ function KnownRun({ id }: { id: number }) {
           opens the page to see, and it was previously assembled by reading a badge here, a
           second badge beside it and an exit code four blocks down. */}
       <PartOfLine partOf={detail.part_of} />
-      <RunPipeline
-        run={detail}
-        alive={alive}
-        onOpenRun={(runId) =>
-          void navigate({ to: "/runs/$runId", params: { runId: String(runId) } })
-        }
-      />
-
-      <Outcome run={detail} />
-
-      <Instruments run={detail} />
+      <section className="runs-overview" aria-label="Overview">
+        <RunPipeline
+          run={detail}
+          alive={alive}
+          onOpenRun={(runId) =>
+            void navigate({ to: "/runs/$runId", params: { runId: String(runId) } })
+          }
+        />
+        <div className="runs-overview-readings">
+          <Outcome run={detail} />
+          <Instruments run={detail} />
+        </div>
+      </section>
 
       <div className="runs-blocks">
       {blocks}
@@ -240,7 +242,7 @@ function PartOfLine({ partOf }: { partOf: Run["part_of"] }) {
 function Outcome({ run }: { run: Run }) {
   return (
     <section className="runs-outcome" aria-label="Outcome">
-      <span className="runs-outcome-exit">
+      <span className="runs-outcome-exit" title="How the run process ended">
         {run.exit_code === null ? "No exit code recorded" : `Exit code ${run.exit_code}`}
       </span>
       {run.successor_run_id !== null && (
@@ -300,25 +302,22 @@ function Instruments({ run }: { run: Run }) {
 /* ---------------------------------------------------------------- facts -- */
 
 function FactsPanel({ run }: { run: Run }) {
+  const route = routeInfo(run);
   return (
-    <Panel title="This run">
-      {/* Status, cost and context fill were here and are now the strip under the header:
-          they are the readings somebody arrives asking for, and they were four scrolls
-          into a definition list. What is left is what a definition list is for — the
-          fixed facts of a run, read once. */}
-      <dl className="runs-facts">
+    <Panel title="Details">
+      {/* Status, cost and context fill are the overview above. What is left is a definition
+          list read once: what the run is, how it was routed, what went into its prompt. */}
+      <dl className="runs-kv">
         <Fact label="Project">{run.project_id ?? "no project"}</Fact>
         <Fact label="Session">{run.session_id ?? "none recorded"}</Fact>
         <Fact label="Turns">{run.num_turns === null ? "none recorded" : String(run.num_turns)}</Fact>
         <Fact label="Steerable">{run.steerable ? "yes" : "no"}</Fact>
+        <RouteRows route={route} />
+        <Fact label="Prompt">
+          <PromptBudget authored={run.authored_prompt_estimate} cliOwn={run.cli_own_estimate} />
+        </Fact>
       </dl>
-
-      <RouteBlock run={run} />
-
-      {/* What went into the prompt stays here and not in the strip above: it is read once, as a
-          fact of how the run was built, not watched like the cost and the context fill. */}
-      <PromptBudget authored={run.authored_prompt_estimate} cliOwn={run.cli_own_estimate} />
-
+      <RouteNotes route={route} />
     </Panel>
   );
 }
@@ -344,7 +343,16 @@ function failedAttempts(raw: string | null | undefined): string | null {
  * In `shadow` the advice is only a comparison, so it says whether it matched;
  * in `apply` the advice is what ran, and no comparison is drawn.
  */
-function RouteBlock({ run }: { run: Run }) {
+interface RouteInfo {
+  ran: string | null;
+  advised: string | null;
+  mode: "shadow" | "apply" | null;
+  failed: string | null;
+  unadvised: boolean;
+  matched: boolean;
+}
+
+function routeInfo(run: Run): RouteInfo {
   const ran = routeTriple([run.runner, run.model, run.effort]);
   const advised = routeTriple([run.advised_runner, run.advised_model, run.advised_effort]);
   const mode = run.route_mode === "shadow" || run.route_mode === "apply" ? run.route_mode : null;
@@ -352,26 +360,28 @@ function RouteBlock({ run }: { run: Run }) {
   // A mode with no decision is the router having given nothing usable: down, slow, refused, or an
   // answer outside what was asked. The run launched as it would have without it.
   const unadvised = mode !== null && !run.route_decision_id && advised === null;
-  if (ran === null && advised === null && failed === null && !unadvised) return null;
-
   const matched =
     mode === "shadow" &&
     advised !== null &&
     run.advised_runner === run.runner &&
     run.advised_model === run.model &&
     run.advised_effort === run.effort;
+  return { ran, advised, mode, failed, unadvised, matched };
+}
 
+/**
+ * What ran, and what the local router would have had it run, as rows of the details list.
+ * Nothing when the run carries none of it: a run from before the router has no trail.
+ * In `shadow` the advice is only a comparison, so it says whether it matched.
+ */
+function RouteRows({ route }: { route: RouteInfo }) {
+  const { ran, advised, mode, matched } = route;
   return (
-    <div className="runs-route">
-      {ran !== null && (
-        <p className="runs-route-row">
-          <span className="runs-route-label">Ran with</span> {ran}
-        </p>
-      )}
+    <>
+      {ran !== null && <Fact label="Ran with">{ran}</Fact>}
       {mode !== null && advised !== null && (
-        <p className="runs-route-row">
-          <span className="runs-route-label">Router advised</span> {advised}{" "}
-          <Badge tone={mode === "apply" ? "active" : "shadow"}>{mode}</Badge>
+        <Fact label="Router advised">
+          {advised} <Badge tone={mode === "apply" ? "active" : "shadow"}>{mode}</Badge>
           {mode === "shadow" && (
             <span
               className="runs-route-match"
@@ -380,16 +390,19 @@ function RouteBlock({ run }: { run: Run }) {
               {matched ? "matches" : "differs"}
             </span>
           )}
-        </p>
+        </Fact>
       )}
-      {unadvised && (
-        <p className="runs-successor" title="No usable advice; ran as configured">
-          No advice
-        </p>
-      )}
-      {failed !== null && (
-        <p className="runs-successor" title="Already failed on this item">{`Failed before: ${failed}`}</p>
-      )}
+    </>
+  );
+}
+
+function RouteNotes({ route }: { route: RouteInfo }) {
+  const { unadvised, failed } = route;
+  if (!unadvised && failed === null) return null;
+  return (
+    <div className="runs-kv-notes">
+      {unadvised && <p title="No usable advice; ran as configured">No advice</p>}
+      {failed !== null && <p title="Already failed on this item">{`Failed before: ${failed}`}</p>}
     </div>
   );
 }
@@ -426,7 +439,7 @@ function PromptBudget({ authored, cliOwn }: { authored: number | null; cliOwn: n
   const grouped = (value: number) => value.toLocaleString("en-US");
   if (authored === null) {
     return (
-      <p className="runs-successor" title="This run did not record what went into its prompt">
+      <p className="runs-kv-quiet" title="This run did not record what went into its prompt">
         Prompt not recorded
       </p>
     );

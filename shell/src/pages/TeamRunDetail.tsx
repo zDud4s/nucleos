@@ -15,6 +15,7 @@ import {
   type TeamRunView,
 } from "../data/teams";
 import {
+  Button,
   ConfirmButton,
   Crumb,
   ErrorNote,
@@ -30,10 +31,13 @@ import {
   StaleNote,
   StatCard,
   StateBadge,
+  StateView,
   money,
+  useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
+import "./runs.css";
 import "./teams.css";
 
 /**
@@ -53,6 +57,7 @@ export function TeamRunDetail() {
 
   const run = useTeamRun(id);
   const detail = run.data;
+  const showSkeleton = useDelayedLoading(detail === undefined && !run.isError);
   const alive = detail !== undefined && teamRunIsAlive(detail.state);
   const actions = useTeamRunActions(id, alive);
   const cancel = useCancelTeamRun();
@@ -78,7 +83,7 @@ export function TeamRunDetail() {
         <PageHeader title="Team run" />
         {run.isError ? (
           <DetailError error={run.error} onRetry={() => void run.refetch()} />
-        ) : (
+        ) : showSkeleton ? (
           // The strip's own frame and tracks, then the panel under it: the run lands in place.
           <>
             <div className="teams-strip-frame">
@@ -92,7 +97,7 @@ export function TeamRunDetail() {
             </div>
             <Skeleton label="Loading the rounds" variant="block" height="12rem" />
           </>
-        )}
+        ) : null}
       </>
     );
   }
@@ -170,9 +175,8 @@ export function TeamRunDetail() {
 
       <Instruments run={detail} alive={alive} />
 
-      <div className="teams-summary">
-        <OriginLine run={detail} />
-      </div>
+      <div className="teams-run-blocks">
+      <OriginPanel run={detail} />
 
       <RoundsPanel items={detail.items} />
 
@@ -198,6 +202,7 @@ export function TeamRunDetail() {
         />
         {del.isError && <DeleteNote error={del.error} />}
       </Section>
+      </div>
     </>
   );
 }
@@ -236,11 +241,7 @@ function Instruments({ run, alive }: { run: TeamRunView; alive: boolean }) {
         <StatCard
           label="Round"
           value={run.round}
-          detail={
-            alive
-              ? `${itemCount(run.items.length)} so far, across all rounds`
-              : `${itemCount(run.items.length)} across ${run.round === 1 ? "1 round" : `${run.round} rounds`}`
-          }
+          detail={itemCount(run.items.length)}
         />
         {/* `money` and never a raw `toFixed`: every figure in this app that is a spend is
             written by the one formatter, so `$1.25` and `$0.004` are the same reading at
@@ -248,7 +249,7 @@ function Instruments({ run, alive }: { run: TeamRunView; alive: boolean }) {
         <StatCard
           label="Cost"
           value={money(run.cost_usd)}
-          detail={run.root_id === run.id ? "this run's own spend" : "this run's own spend: it is part of a chain"}
+          detail={run.root_id === run.id ? "this run only" : "this run only, in a chain"}
         />
         {/* A word and not a figure, so it is set at the rank a word can be read at: the
             display face at `--text-3xl` turned "between rounds" into two lines of headline
@@ -261,7 +262,6 @@ function Instruments({ run, alive }: { run: TeamRunView; alive: boolean }) {
               {directorNodeText(run.director_node)}
             </span>
           }
-          detail={alive ? "what it is doing now" : "what it was doing when it stopped"}
         />
       </div>
     </div>
@@ -289,9 +289,12 @@ function DetailError({ error, onRetry }: { error: unknown; onRetry: () => void }
     return <RefusalNote refusal={error} sentences={{ not_found: "There is no run with that id.", ...daemonProse(error) }} />;
   }
   return (
-    <ErrorNote onRetry={onRetry}>
-      The {DAEMON_NAME} is not responding, so nothing is known about this run.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      title={`The ${DAEMON_NAME} is not responding`}
+      detail="Nothing is known about this run"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 
@@ -319,32 +322,47 @@ function DeleteNote({ error }: { error: unknown }) {
 
 /* ------------------------------------------------------------------ origin -- */
 
-function OriginLine({ run }: { run: TeamRunView }) {
+function OriginPanel({ run }: { run: TeamRunView }) {
   return (
-    <p className="teams-note">
-      <OriginText run={run} />
-      {run.root_id !== run.id && (
-        <>
-          {" "}
-          This run is part of a chain: <Link to={`/team-runs/${run.root_id}`}>see the root</Link>.
-        </>
-      )}
-    </p>
+    <Panel title="Details">
+      <dl className="runs-kv">
+        <div className="runs-fact">
+          <dt>Team</dt>
+          <dd>
+            <Link to={`/teams/${run.team_id}`}>{run.team_id}</Link>
+          </dd>
+        </div>
+        <div className="runs-fact">
+          <dt>Origin</dt>
+          <dd className="teams-kv-plain">
+            <OriginText run={run} />
+          </dd>
+        </div>
+        {run.root_id !== run.id && (
+          <div className="runs-fact">
+            <dt>Chain</dt>
+            <dd className="teams-kv-plain">
+              Part of a chain: <Link to={`/team-runs/${run.root_id}`}>see the root</Link>
+            </dd>
+          </div>
+        )}
+      </dl>
+    </Panel>
   );
 }
 
 function OriginText({ run }: { run: TeamRunView }) {
-  if (run.parent_id === null && run.trigger_id === null) return <>Somebody asked for this run.</>;
+  if (run.parent_id === null && run.trigger_id === null) return <>Asked by you</>;
   if (run.trigger_id !== null) {
     return (
       <>
-        A <Link to={`/teams/${run.team_id}`} search={{ tab: "routines" } as never}>routine</Link> started this run.
+        A <Link to={`/teams/${run.team_id}`} search={{ tab: "routines" } as never}>routine</Link>
       </>
     );
   }
   return (
     <>
-      Another run started this one: <Link to={`/team-runs/${run.parent_id}`}>the run it came from</Link>.
+      Another run: <Link to={`/team-runs/${run.parent_id}`}>the run it came from</Link>
     </>
   );
 }
@@ -355,7 +373,7 @@ function RoundsPanel({ items }: { items: TeamItem[] }) {
   const rounds = groupByRound(items);
   return (
     <Panel title="Rounds">
-      {rounds.length === 0 && <Quiet says="No items yet." />}
+      {rounds.length === 0 && <StateView kind="empty" size="inline" title="No items yet" />}
       {rounds.map(([round, rows]) => (
         <div className="teams-round" key={round}>
           <p className="teams-round-head">Round {round}</p>
