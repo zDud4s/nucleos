@@ -37,7 +37,8 @@ TTL_S = 6 * 3600  # a record older than this is ignored: the failure it names is
 MAX_IDS = 200  # past this the failure is not "one test", and a filter this long is not safe
 MAX_KEPT_LINES = 20000  # bound on the output lines the collector holds
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-_INTEREST = (b"FAIL", b"TIMEOUT", b"SIGABRT", b"SIGSEGV", b"LEAK")
+# FLAKY: a test that failed a `TRY` and then passed must not stay recorded as a failure.
+_INTEREST = (b"FAIL", b"TIMEOUT", b"SIGABRT", b"SIGSEGV", b"LEAK", b"FLAKY")
 
 _CARGO_VALUE_FLAGS = {
     "-p", "--package", "--test", "--bench", "--example", "--bin", "--features", "-F",
@@ -53,8 +54,16 @@ _LIBTEST_VALUE_FLAGS = {
     "--report-time", "--ensure-time", "--test-timeout",
 }
 _NX_FAIL = re.compile(
-    r"^\s*(?:FAIL|TIMEOUT|LEAK-FAIL|EXEC-FAIL|SIGABRT|SIGSEGV|SIGBUS|SIGILL|"
-    r"SIGFPE|SIGTRAP|SIGKILL|SIGTERM|ABORT)\s+\[[^\]]*\]\s+(?:\(\s*\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$")
+    r"^\s*(?:TRY \d+ )?(?:FAIL|TIMEOUT|LEAK-FAIL|EXEC-FAIL|SIGABRT|SIGSEGV|SIGBUS|SIGILL|"
+    r"SIGFPE|SIGTRAP|SIGKILL|SIGTERM|ABORT)(?:\s+\d+/\d+)?\s+\[[^\]]*\]\s+"
+    r"(?:\(\s*\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$")
+# With `retries` set, nextest prints `TRY 1 FAIL [..] (3/9) bin test` for an attempt that will be
+# retried, then `FLAKY 2/2 [..] (3/9) bin test` when a later attempt passes. A test that fails its
+# last attempt ends on a FAIL line (a `TRY n ` prefix may precede it): either way the name is a
+# failure until a FLAKY / PASS line for it follows.
+_NX_OK = re.compile(
+    r"^\s*(?:TRY \d+ )?(FLAKY|PASS)(?:\s+\d+/\d+)?\s+\[[^\]]*\]\s+"
+    r"(?:\(\s*\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$")
 _CARGO_FAIL = re.compile(r"^test (\S.*?) \.\.\. FAILED\b")
 _GO_FAIL = re.compile(r"^\s*--- FAIL: (\S+)")
 _JS_FAIL = re.compile(r"^\s*FAIL\s+(?:\|[^|]*\|\s+)?(\S+?\.(?:test|spec)\.[cm]?[jt]sx?)\b")
@@ -155,34 +164,51 @@ def detect(argv: list[str]) -> str | None:
 # ------------------------------------------------------------------ parsing
 
 
+def line_event(runner: str, line: str) -> tuple[str, str] | None:
+    """One output line as ("fail" | "flaky" | "pass", test id), or None. `line` has no ANSI.
+    Only nextest reports "flaky" and "pass": the other runners have no retry, and a pass line
+    is not needed to read their failures."""
+    if runner == "nextest":
+        m = _NX_FAIL.match(line)
+        if m:
+            return "fail", m.group(2)
+        m = _NX_OK.match(line)
+        if m:
+            return ("flaky" if m.group(1) == "FLAKY" else "pass"), m.group(3)
+    elif runner == "cargo-test":
+        m = _CARGO_FAIL.match(line)
+        if m:
+            return "fail", m.group(1)
+    elif runner == "go":
+        m = _GO_FAIL.match(line)
+        if m:
+            return "fail", m.group(1).split("/")[0]  # a failing subtest re-runs through its parent
+    elif runner == "js":
+        m = _JS_FAIL.match(line)
+        if m:
+            return "fail", m.group(1).replace("\\", "/")
+    return None
+
+
 def parse_failures(runner: str, lines) -> list[str] | None:
-    """Failing test ids read from the output lines; None when none could be read."""
+    """Failing test ids read from the output lines; None when none could be read. A nextest test
+    that failed an attempt and then passed (FLAKY) is not a failure."""
     ids: list[str] = []
     seen = set()
-
-    def add(x: str) -> None:
-        if x not in seen:
-            seen.add(x)
-            ids.append(x)
-
+    recovered: set[str] = set()
     for raw in lines:
-        line = _ANSI.sub("", raw).rstrip("\r\n")
-        if runner == "nextest":
-            m = _NX_FAIL.match(line)
-            if m:
-                add(m.group(2))
-        elif runner == "cargo-test":
-            m = _CARGO_FAIL.match(line)
-            if m:
-                add(m.group(1))
-        elif runner == "go":
-            m = _GO_FAIL.match(line)
-            if m:
-                add(m.group(1).split("/")[0])  # a failing subtest re-runs through its parent
-        elif runner == "js":
-            m = _JS_FAIL.match(line)
-            if m:
-                add(m.group(1).replace("\\", "/"))
+        ev = line_event(runner, _ANSI.sub("", raw).rstrip("\r\n"))
+        if ev is None:
+            continue
+        kind, name = ev
+        if kind == "fail":
+            recovered.discard(name)
+            if name not in seen:
+                seen.add(name)
+                ids.append(name)
+        else:
+            recovered.add(name)
+    ids = [i for i in ids if i not in recovered]
     return ids or None
 
 
