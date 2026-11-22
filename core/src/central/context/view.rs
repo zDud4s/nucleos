@@ -231,17 +231,31 @@ pub async fn ensure(
     project_id: &str,
     state_dir: &Path,
 ) -> Result<ViewReport, ViewError> {
+    ensure_with(pool, project_id, state_dir, &mut |_| {})
+        .await
+        .map(|(report, _)| report)
+}
+
+/// `ensure`, also returning how many attempts it took. `between` runs after each drift read and
+/// before the write, with the attempt index: a test seam for a foreign change landing there.
+async fn ensure_with(
+    pool: &SqlitePool,
+    project_id: &str,
+    state_dir: &Path,
+    between: &mut dyn FnMut(usize),
+) -> Result<(ViewReport, usize), ViewError> {
     let gate = gate_for(project_id, state_dir);
     let _turn = gate.lock().await;
     let mut imported = ImportReport::default();
     let mut written: Vec<String> = Vec::new();
-    for _ in 0..MAX_ATTEMPTS {
-        let (more, snapshot) = drift::import(pool, project_id, state_dir).await?;
+    for attempt in 0..MAX_ATTEMPTS {
+        let (more, mut snapshot) = drift::import(pool, project_id, state_dir).await?;
         imported.imported += more.imported;
         imported.skipped += more.skipped;
         imported.quarantined += more.quarantined;
-        if write_views(pool, project_id, state_dir, &snapshot, &mut written).await? {
-            return Ok(ViewReport { written, imported });
+        between(attempt);
+        if write_views(pool, project_id, state_dir, &mut snapshot, &mut written).await? {
+            return Ok((ViewReport { written, imported }, attempt + 1));
         }
     }
     Err(ViewError::Io(std::io::Error::other(
@@ -262,7 +276,7 @@ async fn write_views(
     pool: &SqlitePool,
     project_id: &str,
     state_dir: &Path,
-    snapshot: &drift::Snapshot,
+    snapshot: &mut drift::Snapshot,
     written: &mut Vec<String>,
 ) -> Result<bool, ViewError> {
     let header = ViewHeader {
@@ -298,6 +312,10 @@ async fn write_views(
                 std::fs::rename(&path, free_legacy_name(state_dir))?;
             }
             write_atomic(state_dir, file, content)?;
+            // Our own write is not a foreign change: record it so later checks only see others'.
+            if let Some(entry) = snapshot.iter_mut().find(|(name, _)| *name == file) {
+                entry.1 = Some(content.as_bytes().to_vec());
+            }
             written.push(file.to_owned());
         }
         if stored_hash(pool, project_id, file).await?.as_deref() != Some(hash.as_str()) {
@@ -600,6 +618,38 @@ mod tests {
         let a = ensure(&pool, "other", fresh.path()).await.unwrap();
         assert!(!a.written.is_empty());
         assert!(ensure(&pool, "other", fresh.path()).await.unwrap().written.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_fresh_project_ensure_completes_in_one_attempt() {
+        let (pool, dir) = pool_and_dir().await;
+        let (report, attempts) = ensure_with(&pool, "p", dir.path(), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(report.written.contains(&MEMORY_FILE.to_owned()));
+        assert!(report.written.contains(&DECISIONS_FILE.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_foreign_change_before_the_write_is_retried_and_imported() {
+        let (pool, dir) = pool_and_dir().await;
+        std::fs::write(dir.path().join(MEMORY_FILE), memory_file(&MEMORY_LINES)).unwrap();
+        let hand = "- 2026-09-09 [core] hand line added mid-ensure";
+        let path = dir.path().join(MEMORY_FILE);
+        let (_, attempts) = ensure_with(&pool, "p", dir.path(), &mut |attempt| {
+            if attempt == 0 {
+                let mut text = std::fs::read_to_string(&path).unwrap();
+                text.push_str(hand);
+                text.push('\n');
+                std::fs::write(&path, text).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(live_memory(&pool).await.len(), 6);
+        assert!(read(dir.path(), MEMORY_FILE).contains(hand));
     }
 
     #[tokio::test]
