@@ -3,7 +3,12 @@
 Agents re-run a whole suite after one test failed. When a brokered TEST command fails, the
 failing test ids are recorded, keyed by (worktree, normalized command); the next run of the same
 command in that worktree runs only those tests. A pass clears the record, so the run after that
-is full again unless a new failure is recorded.
+is full again unless a new failure is recorded. A record expires after 24 hours (TTL_S).
+
+A run that fails while BUILDING (`error: could not compile`, or, for cargo/nextest, a non-zero
+exit with no test-phase header such as `running N tests` / `Starting N tests`) never ran a test:
+it neither creates a record nor touches an existing one, so the next run after the build is
+fixed is still narrowed. Without a prior record there is nothing to keep, and that run is full.
 
 Supported runners: `cargo nextest run`, `cargo test`, `go test`, vitest/jest through `npm test`,
 `npm run test`, `npx vitest`, `vitest`. A runner or an argv that cannot be narrowed safely
@@ -33,10 +38,18 @@ import threading
 import time
 from pathlib import Path
 
-TTL_S = 6 * 3600  # a record older than this is ignored: the failure it names is history
+# A record older than this is ignored: the failure it names is history. 24 h, not 6: the broker log
+# showed 8 long full runs (6.4 h of suite time) that were full only because the record had
+# expired overnight. A narrowed run still says it is narrowed and a pass clears the record.
+TTL_S = 24 * 3600
 MAX_IDS = 200  # past this the failure is not "one test", and a filter this long is not safe
 MAX_KEPT_LINES = 20000  # bound on the output lines the collector holds
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# The header a test run prints once the build is done and tests start: libtest's
+# `running N tests`, nextest's `Starting N tests`, and libtest's `test result:` summary. A failed
+# run that never printed one died while building, so it has no verdict on any test.
+_TEST_PHASE = re.compile(r"^\s*(?:running \d+ tests?\b|Starting \d+ tests?\b|test result:)", re.M)
+_BUILD_RUNNERS = ("nextest", "cargo-test")
 # FLAKY: a test that failed a `TRY` and then passed must not stay recorded as a failure.
 _INTEREST = (b"FAIL", b"TIMEOUT", b"SIGABRT", b"SIGSEGV", b"LEAK", b"FLAKY")
 
@@ -384,9 +397,13 @@ class Collector:
 
     def __init__(self) -> None:
         self.lines: list[str] = []
+        self.saw_tests = False  # a test-phase header went by (see _TEST_PHASE)
         self._lock = threading.Lock()
 
     def feed(self, seg: bytes) -> None:
+        if not self.saw_tests and (b"running " in seg or b"Starting " in seg or b"test result" in seg):
+            if _TEST_PHASE.search(_ANSI.sub("", seg.decode("utf-8", "replace"))):
+                self.saw_tests = True
         if any(k in seg for k in _INTEREST):
             with self._lock:
                 if len(self.lines) < MAX_KEPT_LINES:
@@ -418,6 +435,11 @@ class Plan:
     def finish(self, code: int, compile_error: bool = False, interrupted: bool = False) -> None:
         if not self.active or interrupted or compile_error:
             return  # nothing ran to a verdict: the record stays as it was
+        if (code != 0 and self.runner in _BUILD_RUNNERS and self.collector is not None
+                and not self.collector.saw_tests):
+            # The build failed without the `could not compile` line (a manifest, resolver or
+            # build-script error): no test ran, so the run says nothing about the recorded tests.
+            return
         try:
             if code == 0:
                 clear(self.directory, self.cwd, self.argv)
