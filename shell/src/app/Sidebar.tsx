@@ -3,6 +3,7 @@ import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { Check, ChevronsUpDown, LayoutList, PanelLeftClose, Plus, Search } from "lucide-react";
 import { NAV, SYSTEM_ITEM, type NavBadge, type NavItem } from "./nav";
 import type { AutopilotMode } from "../data/system";
+import { LogoMark } from "../ui/LogoMark";
 import { Quiet } from "../ui/Quiet";
 import { readState } from "../ui/state-map";
 import { DAEMON_NAME } from "../copy";
@@ -494,7 +495,7 @@ function ProjectSwitcher({
         */}
         <span className="nav-switch-lead">
           {here === undefined ? (
-            <img className="nav-switch-mark" src={mark} alt="" />
+            <LogoMark mode="static" size={22} label="" className="nav-switch-mark" />
           ) : (
             <>
               <span className="nav-switch-initial">{here.charAt(0).toUpperCase()}</span>

@@ -4383,7 +4383,7 @@ span.ui-skeleton-card {
     )
     0 0 / 200% 100% no-repeat,
     var(--skeleton-fill, color-mix(in oklab, var(--text) 8%, var(--surface)));
-  animation: ui-skeleton-shimmer 1.4s linear infinite;
+  animation: ui-skeleton-shimmer var(--t3-shimmer) linear infinite;
 }
 .ui-skeleton-bar {
   height: 0.75rem;
@@ -5132,4 +5132,145 @@ table,
 
 .ui-clamped-toggle:hover {
   color: var(--text);
+}
+
+/* ------------------------------------------------------------------ logo -- */
+
+/*
+ * The mark's colours are baked into the inlined SVG as presentation attributes (see LogoMark.tsx):
+ * the packaged app's CSP has no `style-src 'unsafe-inline'`, which refuses both an inline <style>
+ * element and style="" attributes in injected markup. Only the big/small vertex variants need CSS.
+ */
+.ui-logo {
+  display: inline-block;
+  flex: none;
+  line-height: 0;
+  vertical-align: middle;
+}
+
+.ui-logo-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.ui-logo-s {
+  display: none;
+}
+
+.ui-logo-small .ui-logo-s {
+  display: inline;
+}
+
+.ui-logo-small .ui-logo-b {
+  display: none;
+}
+
+/* ------------------------------------------------------------ stateview -- */
+/* M4: empty, error, success. The glyph's stroke carries the kind; the words carry it too. */
+
+.ui-stateview {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  text-align: center;
+  color: var(--text-muted);
+}
+.ui-stateview-block {
+  padding: var(--space-7) var(--space-5);
+}
+.ui-stateview-inline {
+  flex-direction: row;
+  justify-content: center;
+  padding: var(--space-3);
+}
+.ui-stateview-glyph {
+  width: 3.375rem;
+  height: 3.375rem;
+  stroke: var(--text-faint);
+  animation: ui-pop var(--t3-base) var(--t3-ease) backwards;
+}
+.ui-stateview-inline .ui-stateview-glyph {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+.ui-stateview-error .ui-stateview-glyph {
+  stroke: var(--tone-danger-fg);
+  animation: ui-pop var(--t3-base) var(--t3-ease) backwards, ui-shake 400ms 120ms;
+}
+.ui-stateview-success .ui-stateview-glyph {
+  stroke: var(--tone-active-fg);
+}
+.ui-stateview-title {
+  font-family: var(--font-display);
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+.ui-stateview-detail {
+  font-size: var(--text-sm);
+  color: var(--text-faint);
+}
+.ui-stateview-action {
+  margin-top: var(--space-2);
+}
+
+@keyframes ui-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.8) translateY(6px);
+  }
+}
+@keyframes ui-shake {
+  20%,
+  60% {
+    transform: translateX(-4px);
+  }
+  40%,
+  80% {
+    transform: translateX(4px);
+  }
+}
+
+/* ------------------------------------------------------ page transition -- */
+/* T3 enter: slide in from the side and settle; exits are not animated (see PageTransition). */
+
+.ui-page-transition {
+  animation: ui-page-in var(--t3-base) var(--t3-ease-out) backwards;
+}
+@keyframes ui-page-in {
+  from {
+    opacity: 0;
+    transform: translateX(var(--t3-slide));
+  }
+}
+
+/* A list entering: each child waits its turn by `--i`, set inline by the caller. */
+.ui-enter {
+  animation: ui-enter var(--t3-base) var(--t3-ease) backwards;
+  animation-delay: calc(var(--i, 0) * var(--t3-stagger));
+}
+@keyframes ui-enter {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.98);
+  }
+}
+
+/* A card that answers the pointer: rises on hover, presses on click. */
+.ui-lift {
+  transition:
+    transform var(--t3-fast) var(--t3-ease),
+    box-shadow var(--t3-fast) var(--t3-ease),
+    border-color var(--t3-fast) var(--t3-ease);
+}
+.ui-lift:hover {
+  transform: translateY(var(--t3-lift));
+  box-shadow: var(--shadow-lift);
+  border-color: var(--border-strong);
+}
+.ui-lift:active {
+  transform: scale(var(--t3-press));
 }
