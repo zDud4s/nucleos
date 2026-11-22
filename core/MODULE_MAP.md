@@ -390,6 +390,7 @@ the contract, not a snapshot.
 | `tree_job/after.rs` | A tree job that waits for another tree to land (`after` in `POST /trees`): the mark in `manifest.extra`, the pure evaluation of a predecessor, the D5 launch rules and `release`, called by the driver before `root_pending::retry`. |
 | `tree_job/ghosts.rs` | The branches a refused start left behind: `is_ghost_of` (PURE), `same_shape`, and `clear_ghosts`, which takes them out of the way of a later start by the same caller. |
 | `tree_job/driver.rs` | The tree-job driver tick: advances every unfinished job one step per pass (gate a reported branch, fix a red one, queue or settle a merge, close finished nodes, land). |
+| `tree_job/ticket_end.rs` | The end of a ticket's tree: closes the ticket (fixed by <tree id>) when its tree lands, reopens it when the tree is abandoned or its landing is held. Fail-open. |
 | `tree_job/no_change_auto_tests.rs` | Tests for dropping a branch whose work is already on its merge target (`present_on_base`). |
 | `tree_job/wrap_auto_tests.rs` | Tests for closing a node that kept ending as done when its branch has commits and a report (`finished_despite_ending`). |
 | `tree_job/no_change.rs` | A code branch that changed nothing: why (`no_change_reason`), the `no_change` record beside its park, and `parked_as_no_change`, which the driver runs before it gates or merges a branch. |
