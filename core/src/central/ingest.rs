@@ -420,4 +420,70 @@ mod tests {
         assert_eq!(acks[0].kind, "runs");
         assert_eq!(rows(&pool).await, 1);
     }
+
+    /// Pushes everything due in `pool`'s outbox into the same pool as if it were the central, then
+    /// acknowledges it, like one sender tick.
+    async fn push_outbox(pool: &SqlitePool) {
+        let batch = crate::central::outbox::next_batch(pool, 100).await.unwrap();
+        let mut items = Vec::new();
+        for row in &batch {
+            let payload = crate::central::payload::build(pool, row)
+                .await
+                .unwrap()
+                .unwrap();
+            items.push(Item {
+                kind: row.kind.clone(),
+                source_id: row.source_id.clone(),
+                seq: row.seq,
+                payload,
+            });
+        }
+        apply(pool, &rules(), "node-a", PROTOCOL_VERSION, &items)
+            .await
+            .unwrap();
+        crate::central::outbox::ack(pool, &batch).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_change_after_an_ack_still_reaches_the_central() {
+        let pool = crate::testdb::fresh_pool().await;
+        crate::central::meta_set(&pool, crate::central::LINK_KEY, "{}")
+            .await
+            .unwrap();
+        let id = sqlx::query(
+            "INSERT INTO runs (prompt, status, created_at) VALUES ('p', 'running', 't')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        // Several changes inside one poll, then the push and its ack deletes the outbox row.
+        for _ in 0..3 {
+            sqlx::query("UPDATE runs SET cost_usd = COALESCE(cost_usd, 0) + 1 WHERE id = ?")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        push_outbox(&pool).await;
+        let stored = |pool: SqlitePool| async move {
+            sqlx::query_as::<_, (String, i64)>(
+                "SELECT payload, source_seq FROM replica_rows WHERE kind = 'runs'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let (_, first_seq) = stored(pool.clone()).await;
+
+        sqlx::query("UPDATE runs SET status = 'completed' WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        push_outbox(&pool).await;
+        let (payload, second_seq) = stored(pool.clone()).await;
+        assert!(second_seq > first_seq);
+        assert!(payload.contains("completed"), "the central kept a stale row: {payload}");
+    }
 }

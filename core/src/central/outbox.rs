@@ -95,14 +95,16 @@ pub async fn enqueue_history(pool: &SqlitePool) -> sqlx::Result<u64> {
     let mut queued = 0;
     queued += sqlx::query(
         "INSERT OR IGNORE INTO outbox (kind, source_id, seq, enqueued_at)
-         SELECT 'runs', CAST(id AS TEXT), 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now') FROM runs",
+         SELECT 'runs', CAST(id AS TEXT), CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER),
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now') FROM runs",
     )
     .execute(&mut *tx)
     .await?
     .rows_affected();
     queued += sqlx::query(
         "INSERT OR IGNORE INTO outbox (kind, source_id, seq, enqueued_at)
-         SELECT 'devtime_sessions', session_id, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         SELECT 'devtime_sessions', session_id, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER),
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          FROM devtime_sessions",
     )
     .execute(&mut *tx)
@@ -110,7 +112,7 @@ pub async fn enqueue_history(pool: &SqlitePool) -> sqlx::Result<u64> {
     .rows_affected();
     queued += sqlx::query(
         "INSERT OR IGNORE INTO outbox (kind, source_id, seq, enqueued_at)
-         SELECT 'quota_readings', provider || '|' || window_name, 1,
+         SELECT 'quota_readings', provider || '|' || window_name, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER),
                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          FROM quota_readings",
     )
@@ -119,7 +121,8 @@ pub async fn enqueue_history(pool: &SqlitePool) -> sqlx::Result<u64> {
     .rows_affected();
     queued += sqlx::query(
         "INSERT OR IGNORE INTO outbox (kind, source_id, seq, enqueued_at)
-         SELECT 'workflow_records', CAST(id AS TEXT), 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         SELECT 'workflow_records', CAST(id AS TEXT), CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER),
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          FROM workflow_records",
     )
     .execute(&mut *tx)
@@ -127,7 +130,7 @@ pub async fn enqueue_history(pool: &SqlitePool) -> sqlx::Result<u64> {
     .rows_affected();
     queued += sqlx::query(
         "INSERT OR IGNORE INTO outbox (kind, source_id, seq, enqueued_at)
-         SELECT 'quota_history', provider || '|' || window_name || '|' || recorded_at, 1,
+         SELECT 'quota_history', provider || '|' || window_name || '|' || recorded_at, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER),
                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          FROM quota_history",
     )
@@ -244,7 +247,7 @@ mod tests {
         assert_eq!(outbox_count(&pool).await, 1);
         let batch = next_batch(&pool, 10).await.unwrap();
         assert_eq!(batch[0].kind, "runs");
-        assert_eq!(batch[0].seq, 1);
+        assert!(batch[0].seq > 1_700_000_000_000, "seq is a unix-millis value");
     }
 
     #[tokio::test]
@@ -255,7 +258,6 @@ mod tests {
 
         let first = next_batch(&pool, 10).await.unwrap();
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].seq, 1);
 
         sqlx::query("UPDATE runs SET status = 'completed' WHERE id = ?")
             .bind(id)
@@ -263,11 +265,11 @@ mod tests {
             .await
             .unwrap();
 
-        // The ack of the push that carried seq 1 must not delete the newer change.
+        // The ack of the push that carried the first seq must not delete the newer change.
         assert_eq!(ack(&pool, &first).await.unwrap(), 0);
         let second = next_batch(&pool, 10).await.unwrap();
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].seq, 2);
+        assert!(second[0].seq > first[0].seq);
         assert_eq!(ack(&pool, &second).await.unwrap(), 1);
         assert_eq!(outbox_count(&pool).await, 0);
     }
@@ -298,14 +300,14 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         join(&pool).await;
         let id = insert_run(&pool).await;
+        let before = next_batch(&pool, 10).await.unwrap();
         sqlx::query("UPDATE runs SET stdout = 'out', stderr = 'err', thought = 'hm' WHERE id = ?")
             .bind(id)
             .execute(&pool)
             .await
             .unwrap();
         let batch = next_batch(&pool, 10).await.unwrap();
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].seq, 1);
+        assert_eq!(batch, before);
     }
 
     #[tokio::test]
@@ -374,7 +376,6 @@ mod tests {
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].kind, "quota_history");
         assert_eq!(batch[0].source_id, "anthropic|5h|2026-11-21T10:00:00.000Z");
-        assert_eq!(batch[0].seq, 1);
         let json = payload::build(&pool, &batch[0]).await.unwrap().unwrap();
         assert_eq!(json["used_fraction"], 0.9);
     }
@@ -386,12 +387,11 @@ mod tests {
         insert_quota_reading(&pool, 0.1).await;
         let first = next_batch(&pool, 10).await.unwrap();
         assert_eq!(first[0].source_id, "anthropic|5h");
-        assert_eq!(first[0].seq, 1);
         // The way `quota::record` writes the next reading: an upsert on the same window.
         insert_quota_reading(&pool, 0.4).await;
         let second = next_batch(&pool, 10).await.unwrap();
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].seq, 2);
+        assert!(second[0].seq > first[0].seq);
     }
 
     #[tokio::test]

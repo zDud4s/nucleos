@@ -334,8 +334,10 @@ pub async fn enqueue_projects(
         .await?;
         sqlx::query(
             "INSERT INTO outbox (kind, source_id, seq, enqueued_at)
-             VALUES ('project', ?, 1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-             ON CONFLICT (kind, source_id) DO UPDATE SET seq = seq + 1, attempts = 0",
+             VALUES ('project', ?, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER),
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT (kind, source_id) DO UPDATE SET
+                 seq = MAX(seq + 1, excluded.seq), attempts = 0",
         )
         .bind(&d.slug)
         .execute(&mut *tx)
@@ -497,10 +499,10 @@ mod tests {
                 .await
                 .unwrap()
         };
-        assert_eq!(seq(pool.clone()).await, 1);
+        let first = seq(pool.clone()).await;
         d[0].remote = Some("https://h/b".into());
         assert_eq!(enqueue_projects(&pool, &d).await.unwrap(), 1);
-        assert_eq!(seq(pool.clone()).await, 2);
+        assert!(seq(pool.clone()).await > first);
     }
 
     #[tokio::test]

@@ -274,6 +274,9 @@ pub async fn join(
             role::set(pool, Role::Node).await?;
             // A new or restored central knows none of this node's projects: announce them again.
             super::registry::reset_descriptors(pool).await?;
+            // What this machine already holds (runs, devtime, quota, workflow records) is replicated
+            // once now; the triggers only see the changes from here on.
+            super::outbox::enqueue_history(pool).await?;
             Ok(JoinOutcome {
                 origin,
                 rules: received,
@@ -398,6 +401,30 @@ mod tests {
             super::super::meta_get(&pool, LINK_KEY).await.unwrap(),
             Some(origin)
         );
+    }
+
+    #[tokio::test]
+    async fn joining_queues_the_history_the_node_already_holds() {
+        let pool = crate::testdb::fresh_pool().await;
+        sqlx::query("INSERT INTO runs (prompt, status, created_at) VALUES ('p', 'done', 't')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(before, 0, "nothing is queued before the join");
+        let origin = gateway(StatusCode::OK).await;
+        let creds = InMemoryNodeCredentials::default();
+        join(&pool, &creds, &client().unwrap(), &origin, "ABCDE-FGHIJ")
+            .await
+            .unwrap();
+        let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM outbox WHERE kind = 'runs'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kinds.len(), 1);
     }
 
     #[tokio::test]
