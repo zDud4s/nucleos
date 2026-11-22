@@ -232,7 +232,7 @@ function RunCrumb() {
  * A strip says the same four things in the space one of those panels took, and puts them
  * where an instrument belongs: beside each other, in a row that is read in one movement.
  */
-function Instruments({ run, alive }: { run: TeamRunView; alive: boolean }) {
+function Instruments({ run }: { run: TeamRunView; alive: boolean }) {
   return (
     // The frame is the strip's query container: a grid cannot query its own width.
     <div className="teams-strip-frame">
