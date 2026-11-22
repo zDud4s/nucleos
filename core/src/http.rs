@@ -26160,6 +26160,25 @@ mod tests {
         );
     }
 
+    /// An empty or blank `machine` is no filter at all, not "the machine with an empty id".
+    #[tokio::test]
+    async fn an_empty_machine_filter_is_no_filter() {
+        let state = test_state().await;
+        seed_run_row(&state.pool, "alpha", "running", "2026-10-01T00:00:00Z").await;
+        let other = seed_run_row(&state.pool, "alpha", "running", "2026-10-01T00:00:00Z").await;
+        sqlx::query("UPDATE runs SET machine_id = 'other' WHERE id = ?")
+            .bind(other)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        for uri in ["/analytics", "/analytics?machine=", "/analytics?machine=%20%20"] {
+            let report = get_json(&state, uri).await;
+            assert_eq!(report["throughput"]["in_flight"], 2, "{uri}: {report}");
+        }
+        let named = get_json(&state, "/analytics?machine=other").await;
+        assert_eq!(named["throughput"]["in_flight"], 1, "{named}");
+    }
+
     /// Spec §5.2 and §7.1: the envelope and the MVP blocks, globally and per project.
     #[tokio::test]
     async fn analytics_pipeline_answers_the_envelope_globally_and_per_project() {

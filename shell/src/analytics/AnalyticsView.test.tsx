@@ -277,6 +277,7 @@ describe("AnalyticsView, global", () => {
     await mount(busy());
     await screen.findByRole("region", { name: "Spend per day" });
 
+    expect(within(card("Delivered")).getByText("Delivered").getAttribute("title")).toBe("This machine only");
     fireEvent.click(card("Delivered"));
     const panel = screen.getByRole("region", { name: "Delivered, running total" });
     expect(within(panel).getByText("3 landed")).toBeTruthy();

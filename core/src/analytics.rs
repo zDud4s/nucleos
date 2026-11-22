@@ -263,7 +263,8 @@ pub struct TopRun {
 ///
 /// `now` is a parameter so a test can state its own clock. `machine` narrows the runs, tokens and
 /// accounts to one machine's (this one or a node's, whose runs the central replicated); `None` is
-/// every machine. The judge and merge lines are not replicated and stay this machine's own.
+/// every machine. The judge and merge lines are not replicated: they belong to this machine alone,
+/// so a filter naming another machine leaves them out.
 pub async fn report(
     pool: &SqlitePool,
     scope: Scope<'_>,
@@ -300,8 +301,14 @@ pub async fn report(
     for top in &mut top_runs {
         top.local = top.machine_id == own;
     }
-    let judge = cost::judge_lines(pool, project, &from, &to).await?;
-    let merges = delivered::merge_lines(pool, project, &from, &to).await?;
+    let (judge, merges) = if machine.is_none_or(|machine| machine == own) {
+        (
+            cost::judge_lines(pool, project, &from, &to).await?,
+            delivered::merge_lines(pool, project, &from, &to).await?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     Ok(Analytics {
         scope: if project.is_some() {
@@ -1085,6 +1092,50 @@ pub(crate) mod tests {
         assert!((cost(Some(NODE)).await - 2.5).abs() < 1e-9);
         assert!((cost(Some(NATIVE)).await - 1.0).abs() < 1e-9);
         assert_eq!(cost(Some("nobody")).await, 0.0);
+    }
+
+    #[tokio::test]
+    async fn another_machines_filter_leaves_out_this_machines_judge_cost_and_merges() {
+        let pool = two_machines().await;
+        let run_id: i64 = sqlx::query_scalar("SELECT MIN(id) FROM runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO judge_verdicts
+             (run_id, tool_name, tool_input_digest, action_class, classifier_decision, judge,
+              model, questions_version, final_decision, cost_usd, created_at)
+             VALUES (?, 'Bash', 'd', 'unrecognized', 'pending_approval', 'observe', 'jev-latest',
+                     1, 'pending_approval', 0.75, '2026-10-15T08:00:00Z')",
+        )
+        .bind(run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vcs_requests (op, args, project_id, project_root, repo_key, origin,
+                                       run_id, status, created_at, finished_at)
+             VALUES ('merge', '{}', 'alpha', 'C:/repo', 'k', 'run', ?, 'succeeded',
+                     '2026-10-15T09:00:00Z', '2026-10-15T09:00:00Z')",
+        )
+        .bind(run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let window = Window::new(30, now()).unwrap();
+        let seen = |machine: Option<&'static str>| {
+            let pool = pool.clone();
+            async move {
+                let report = report(&pool, Scope::Global, window, now(), machine)
+                    .await
+                    .unwrap();
+                (report.cost.total.judge_usd, report.delivered.total.landed)
+            }
+        };
+        assert_eq!(seen(None).await, (0.75, 1));
+        assert_eq!(seen(Some(NATIVE)).await, (0.75, 1));
+        assert_eq!(seen(Some(NODE)).await, (0.0, 0));
+        assert_eq!(seen(Some("nobody")).await, (0.0, 0));
     }
 
     #[tokio::test]

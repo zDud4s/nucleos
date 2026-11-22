@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { TriangleAlert } from "lucide-react";
 import type { AnalyticsReport, QuotaHistory } from "../data/analytics";
 import { compactTokens, humanMinutes } from "../data/project-readings";
-import { DAEMON_NAME } from "../copy";
+import { DAEMON_NAME, THIS_MACHINE_ONLY } from "../copy";
 import { percentText } from "../lib/format";
 import { plural } from "../lib/plural";
 import { AreaChart, ErrorNote, ShareBar, Skeleton, StaleNote, StepLine, usd, type ChartDatum, type ChartKey } from "../ui";
@@ -177,7 +177,9 @@ export function MetricCard({ metric, open, controls, onOpen }: MetricCardProps) 
     <div className={classes.filter((name) => name !== "").join(" ")}>
       <button type="button" className="an-metric-button" aria-pressed={open} aria-controls={controls} onClick={onOpen}>
         <span className="an-metric-top">
-          <span className="an-metric-label">{metric.label}</span>
+          <span className="an-metric-label" title={metric.key === "delivered" ? THIS_MACHINE_ONLY : undefined}>
+            {metric.label}
+          </span>
           <span className="an-metric-hint" aria-hidden="true">
             {open ? "showing" : "show chart"}
           </span>

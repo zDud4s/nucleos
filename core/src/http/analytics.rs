@@ -54,6 +54,16 @@ pub(super) struct DaysQuery {
     machine: Option<String>,
 }
 
+impl DaysQuery {
+    /// The machine to narrow to; an empty or blank value is no filter, never an id of `""`.
+    fn machine(&self) -> Option<&str> {
+        self.machine
+            .as_deref()
+            .map(str::trim)
+            .filter(|machine| !machine.is_empty())
+    }
+}
+
 pub(super) type Refusal = (StatusCode, &'static str);
 
 const BAD_DAYS: Refusal = (StatusCode::BAD_REQUEST, "days must be 7, 30 or 90");
@@ -108,7 +118,7 @@ pub(super) async fn get_analytics(
         crate::analytics::Scope::Global,
         window,
         now,
-        query.machine.as_deref(),
+        query.machine(),
     )
     .await
     .map(Json)
@@ -128,7 +138,7 @@ pub(super) async fn get_project_analytics(
         crate::analytics::Scope::Project(&id),
         window,
         now,
-        query.machine.as_deref(),
+        query.machine(),
     )
     .await
     .map(Json)
@@ -140,7 +150,7 @@ pub(super) async fn get_analytics_quota(
     Query(query): Query<DaysQuery>,
 ) -> Result<Json<crate::analytics::QuotaAnalytics>, Refusal> {
     let window = window_of(&query, chrono::Utc::now())?;
-    crate::analytics::quota_history(&state.pool, window, query.machine.as_deref())
+    crate::analytics::quota_history(&state.pool, window, query.machine())
         .await
         .map(Json)
         .map_err(|error| failed(error, "quota analytics"))
@@ -178,7 +188,7 @@ async fn devtime(
         scope,
         window,
         now,
-        query.machine.as_deref(),
+        query.machine(),
     )
     .await
     .map_err(|error| failed(error, "devtime analytics"))?;
