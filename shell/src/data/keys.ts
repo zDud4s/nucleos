@@ -173,6 +173,10 @@ export const keys = {
     seen: ["feed", "seen"] as const,
   },
 
+  central: {
+    projects: ["central", "projects"] as const,
+  },
+
   notifications: {
     pending: ["notifications", "pending"] as const,
   },
