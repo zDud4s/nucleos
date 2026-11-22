@@ -12,7 +12,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "screens": "node scripts/screens.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.101.4",
