@@ -141,6 +141,8 @@ pub struct Executor {
     warm_home: Option<PathBuf>,
     pub wake: Arc<Notify>,
     in_flight: Mutex<InFlight>,
+    /// Cancel handles of the units this executor drives (`verify/cancel.rs`).
+    pub(super) cancels: crate::verify::cancel::Handles,
     /// A warm sweep is running; the next tick skips rather than overlap it.
     sweeping: AtomicBool,
     /// The runs' heavy-command budget, shared once at startup ([`Self::share_budget`]).
@@ -152,6 +154,8 @@ struct Reservation {
     executor: Arc<Executor>,
     /// The row this reservation runs; leaves `InFlight::live` when it drops.
     id: i64,
+    /// Signalled by `POST /verify/cancel`; `run_unit` stops the runner when it fires.
+    cancel: Arc<Notify>,
     weight: i64,
     dirs: Vec<PathBuf>,
     /// The unit's share of the runs' budget; returned when the reservation drops.
@@ -181,6 +185,7 @@ impl Drop for Reservation {
             let mut state = self.executor.lock();
             state.used -= self.weight;
             state.live.remove(&self.id);
+            self.executor.cancels.remove(self.id);
             for dir in self.dirs.drain(..) {
                 if let Some(count) = state.in_use.get_mut(&dir) {
                     *count -= 1;
@@ -249,14 +254,21 @@ impl Executor {
             warm_home,
             wake: Arc::new(Notify::new()),
             in_flight: Mutex::new(InFlight::default()),
+            cancels: crate::verify::cancel::Handles::default(),
             sweeping: AtomicBool::new(false),
             admission: OnceLock::new(),
         })
     }
 
     /// The pool this executor's writes go through: the daemon's write queue, else its own pool.
-    fn writes(&self) -> SqlitePool {
+    pub(super) fn writes(&self) -> SqlitePool {
         crate::write_pool::for_writes(&self.pool)
+    }
+
+    /// Weight held by the units in flight.
+    #[cfg(test)]
+    pub(super) fn used_weight(&self) -> i64 {
+        self.lock().used
     }
 
     /// Draw units from the runs' heavy-command budget too, and get woken when it frees up.
@@ -430,8 +442,10 @@ impl Executor {
             };
             // Live BEFORE the claim makes the row `running`, so the reaper never sees it orphaned.
             self.lock().live.insert(id);
+            let cancel = self.cancels.register(id);
             let reservation = Reservation {
                 executor: Arc::clone(self),
+                cancel,
                 id,
                 weight,
                 dirs: Vec::new(),
@@ -650,7 +664,7 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     // The ceiling is the runner's own; this hard deadline (ceiling + grace) catches a runner that
     // hangs past it, so a row never stays `running` for ever.
     let started = Instant::now();
-    let outcome = match tokio::time::timeout(
+    let run = tokio::time::timeout(
         Duration::from_millis(timeout_ms).saturating_add(HARD_DEADLINE_GRACE),
         crate::sandbox::gate::run_argv(
             mode,
@@ -659,9 +673,19 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             &env,
             Duration::from_millis(timeout_ms),
         ),
-    )
-    .await
-    {
+    );
+    // A cancel drops the runner future, which kills the process tree like the timeout does. The
+    // canceller has already closed the row (`verify/cancel.rs`), so nothing is written here.
+    let cancel = Arc::clone(&reservation.cancel);
+    let ran = tokio::select! {
+        ran = run => Some(ran),
+        () = cancel.notified() => None,
+    };
+    let Some(ran) = ran else {
+        drop(reservation);
+        return;
+    };
+    let outcome = match ran {
         Ok(outcome) => outcome,
         Err(_) => ArgvOutcome {
             exit_code: None,
