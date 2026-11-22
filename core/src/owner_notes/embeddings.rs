@@ -253,7 +253,13 @@ pub async fn backfill(
         // One batched request per chunk; if it fails, the notes go one by one so the bad one is
         // found and the rest still embed.
         let texts: Vec<String> = chunk.iter().map(|(_, text, _)| text.clone()).collect();
-        let mut batched = embedder.embed_many(&texts).await.ok().map(Vec::into_iter);
+        let mut batched = match embedder.embed_many(&texts).await {
+            Ok(vectors) => Some(vectors.into_iter()),
+            // An interactive call took the model: not a note's fault, so the pass ends with no
+            // fallback and no failure record; the next pass picks the notes up.
+            Err(error) if crate::models::local_gate::is_preempted(&error) => break 'pass,
+            Err(_) => None,
+        };
         for (id, text, hash) in chunk {
             let id = *id;
             let embedded = match batched.as_mut().and_then(Iterator::next) {
@@ -263,6 +269,7 @@ pub async fn backfill(
             let outcome = match embedded {
                 Ok(vector) if !vector.is_empty() => Ok(vector),
                 Ok(_) => Err("empty vector".to_string()),
+                Err(error) if crate::models::local_gate::is_preempted(&error) => break 'pass,
                 Err(error) => Err(error_kind(&error)),
             };
             match outcome {
