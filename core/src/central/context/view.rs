@@ -242,7 +242,7 @@ async fn ensure_with(
     pool: &SqlitePool,
     project_id: &str,
     state_dir: &Path,
-    between: &mut dyn FnMut(usize),
+    between: &mut (dyn FnMut(usize) + Send),
 ) -> Result<(ViewReport, usize), ViewError> {
     let gate = gate_for(project_id, state_dir);
     let _turn = gate.lock().await;
