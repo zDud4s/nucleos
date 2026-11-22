@@ -132,7 +132,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "GET",
         path: "/agents/route-report",
-        purpose: "Get agent report.",
+        purpose: "Cost per completed task and the shadow -> apply gate for subagent spawns.",
         body: Body::None,
         handler: "get_agent_report",
     },

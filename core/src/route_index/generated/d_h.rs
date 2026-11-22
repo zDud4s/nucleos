@@ -335,14 +335,14 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "POST",
         path: "/hooks/agent-model",
-        purpose: "Asks which model an agent spawn gets (PreToolUse on Agent), records the spawn, and answers with the alias to write or null.",
+        purpose: "Which model an Agent tool call gets, asked by the PreToolUse hook.",
         body: Body::Shapeless("AgentModelRequest"),
         handler: "agent_model",
     },
     RouteEntry {
         method: "POST",
         path: "/hooks/agent-outcome",
-        purpose: "Records how a subagent ended (SubagentStop), so the next request for the same work can climb the ladder.",
+        purpose: "How a subagent ended, forwarded by the same script on `SubagentStop`.",
         body: Body::Shapeless("AgentOutcomeRequest"),
         handler: "agent_outcome",
     },

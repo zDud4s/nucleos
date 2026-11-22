@@ -8,6 +8,8 @@
 
 /** What the interface calls the local daemon. Never the internal name. */
 export const DAEMON_NAME = "background service";
+/** The hover text of a metric that only this machine reports, even in the all-machines view. */
+export const THIS_MACHINE_ONLY = "This machine only";
 
 /** The internal name of the daemon, which must not reach visible UI text. */
 export const FORBIDDEN_DAEMON_WORD = "núcleo";

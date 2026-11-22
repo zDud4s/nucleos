@@ -48,6 +48,8 @@ import { Card, MetricCard, joined, summary, unreachable, type Metric } from "./s
  */
 
 export interface DevtimeSectionProps {
+  /** One machine's id; absent is every machine. */
+  machine?: string;
   projectId?: string;
   days: AnalyticsDays;
   /** The section's id, for the page's section links. */
@@ -61,8 +63,8 @@ const minutes = (ms: number) => duration(ms, humanMinutes);
 const count = (value: number) => String(Math.round(value));
 const safeId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/g, "");
 
-export function DevtimeSection({ projectId, days, anchor }: DevtimeSectionProps) {
-  const report = useDevtime(projectId, days);
+export function DevtimeSection({ projectId, days, anchor, machine }: DevtimeSectionProps) {
+  const report = useDevtime(projectId, days, machine);
   const [open, setOpen] = useState<DevtimeMetric>("active");
   return (
     <Card id={anchor} label="Development time" className="an-dt">

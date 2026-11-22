@@ -36,6 +36,7 @@ mod agents;
 mod analytics;
 mod analytics_pipeline;
 mod brains;
+mod central;
 mod chat_edit;
 mod chat_transfer;
 mod chat_turns;
@@ -161,6 +162,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(proposals::routes())
         .merge(relay::routes())
         .merge(remote::routes())
+        .merge(central::routes())
         .merge(stepup::routes())
         .merge(repo::routes())
         .merge(run_queue::routes())
@@ -181,6 +183,11 @@ pub fn build_router(state: AppState) -> Router {
         // (`shutdown.rs`). Added before the token check, so it runs inside it: only a caller that
         // authenticated learns the daemon is draining.
         .layer(axum::middleware::from_fn(crate::shutdown::refuse_new_work))
+        // A node whose central called its protocol outdated starts no new run (`central/gate.rs`).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::central::gate::refuse_outdated,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_token,
@@ -26127,6 +26134,53 @@ mod tests {
             assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{uri}");
         }
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn analytics_routes_accept_a_machine_filter() {
+        let state = test_state().await;
+        sqlx::query("INSERT INTO autopilot_state (project_id, mode) VALUES ('alpha', 'off')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        for uri in [
+            "/analytics?machine=nobody",
+            "/analytics?days=30&machine=nobody",
+            "/analytics/quota?machine=nobody",
+            "/analytics/devtime?machine=nobody",
+            "/projects/alpha/analytics?machine=nobody",
+        ] {
+            assert_eq!(get_status(&state, uri).await, StatusCode::OK, "{uri}");
+        }
+        let other = get_json(&state, "/analytics?machine=nobody").await;
+        assert_eq!(
+            other["top_runs"].as_array().map(Vec::len),
+            Some(0),
+            "{other}"
+        );
+    }
+
+    /// An empty or blank `machine` is no filter at all, not "the machine with an empty id".
+    #[tokio::test]
+    async fn an_empty_machine_filter_is_no_filter() {
+        let state = test_state().await;
+        seed_run_row(&state.pool, "alpha", "running", "2026-10-01T00:00:00Z").await;
+        let other = seed_run_row(&state.pool, "alpha", "running", "2026-10-01T00:00:00Z").await;
+        sqlx::query("UPDATE runs SET machine_id = 'other' WHERE id = ?")
+            .bind(other)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        for uri in [
+            "/analytics",
+            "/analytics?machine=",
+            "/analytics?machine=%20%20",
+        ] {
+            let report = get_json(&state, uri).await;
+            assert_eq!(report["throughput"]["in_flight"], 2, "{uri}: {report}");
+        }
+        let named = get_json(&state, "/analytics?machine=other").await;
+        assert_eq!(named["throughput"]["in_flight"], 1, "{named}");
     }
 
     /// Spec §5.2 and §7.1: the envelope and the MVP blocks, globally and per project.
