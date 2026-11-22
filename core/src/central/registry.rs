@@ -158,7 +158,7 @@ pub(crate) async fn assign_in(
 
 /// This machine's name when it is the central: the configured name, else the host name.
 fn host_name() -> String {
-    crate::config::machine::MachineConfig::default().name()
+    crate::config::MachineConfig::default().name()
 }
 
 /// The central's registry, from its tables. `synced_at` is left empty: the caller stamps it.

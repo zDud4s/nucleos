@@ -48,7 +48,7 @@ mod tests {
 /// A project folder's `origin` URL, through the same read `GET /projects/detect` uses
 /// (`git_exec::origin_url`), cached per folder. A folder with no `.git` costs a `stat`, not a spawn;
 /// a repository costs one `git` spawn per minute.
-pub(crate) async fn roster_origin(root: &str) -> Option<String> {
+pub async fn roster_origin(root: &str) -> Option<String> {
     if let Some((_, found)) = ROSTER_ORIGINS
         .lock()
         .ok()
