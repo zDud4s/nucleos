@@ -598,6 +598,8 @@ mod tests {
         };
         let (_, first_seq) = stored(pool.clone()).await;
 
+        // `seq` is a unix-millis clock: let it tick so the second change cannot share the first's value.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         sqlx::query("UPDATE runs SET status = 'completed' WHERE id = ?")
             .bind(id)
             .execute(&pool)

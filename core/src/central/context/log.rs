@@ -6,7 +6,7 @@ use sqlx::SqliteConnection;
 /// Appends one item to the log, in the caller's transaction. `item_id` is unique: a replay of an
 /// item already logged is a no-op and returns `false`. `origin_machine_id` is the authenticated
 /// machine (or the central's own), never a payload claim.
-pub(crate) async fn log_insert(
+pub async fn log_insert(
     conn: &mut SqliteConnection,
     project_uid: &str,
     kind: &str,
