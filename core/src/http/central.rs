@@ -299,6 +299,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bound_node_device_reads_the_rules_but_others_cannot() {
+        let state = test_state().await;
+        role::set(&state.pool, Role::Central).await.unwrap();
+        let key = mint_service_token(&state.pool, Service::Remote).await.unwrap();
+        let node = pair_node(&state).await;
+        let admin = pair_admin(&state).await;
+        let app = router(state);
+
+        // A node that has not said hello yet is not bound: refused.
+        let (status, _) = send(&app, "GET", "/central/rules", &key, Some(&node), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let hello = serde_json::json!({ "machine_id": "node-a", "protocol": 1 });
+        let (status, _) = send(&app, "POST", "/central/hello", &key, Some(&node), Some(hello)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, text) = send(&app, "GET", "/central/rules", &key, Some(&node), None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(json(&text)["protocol"], crate::central::PROTOCOL_VERSION);
+        // A node never writes the rules, and a browser device never reads them.
+        let body = serde_json::json!({ "min_protocol": 1, "max_protocol": 1 });
+        let (status, _) = send(&app, "PUT", "/central/rules", &key, Some(&node), Some(body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(&app, "GET", "/central/rules", &key, Some(&admin), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn ingest_needs_a_bound_node_and_applies_idempotently() {
         let state = test_state().await;
         role::set(&state.pool, Role::Central).await.unwrap();

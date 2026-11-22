@@ -31,6 +31,7 @@ the contract, not a snapshot.
 | `central/payload.rs` | The slim projection a node pushes for one outbox row (`build`): an allow-list per kind, never a prompt, stream or local path; a devtime session also carries its day-bucketed `day_rows`. |
 | `central/role.rs` | This daemon's role (`central`, `node`, `unset`) in `schema_meta`. |
 | `central/rules.rs` | The rules the central publishes to its nodes (protocol window, workflow bundle, the central's machine id), the window check, and the node's stored copy of them. Only meaningful on the central. |
+| `central/sender.rs` | The node's sender: `tick` pushes the outbox in batches (`MAX_BATCH_ROWS`, `MAX_BATCH_BYTES`) through the `Central` trait (`HttpCentral` over the gateway, no `Origin`), `Backoff` (5 s doubling to 15 min), per-row retry pacing of unacknowledged rows, the stored verdict, and `run_loop` (timer; refreshes the rules copy every 10 min). |
 | `central/span_days.rs` | The span-time-per-UTC-day SQL (`SPAN_DAY_SQL` and its project and session forms), `SpanDayRow` and `session_span_day_rows`; `devtime/store/reads.rs` re-exports them, so the local read and the node payload share one query. |
 | `machine_id.rs` | This install's stable machine id: a UUID generated at first start and kept in `schema_meta` (`machine.id` in `nucleos.db`). Unlike the pairing alias, which differs per paired machine, it is the same for every peer that asks, so a move history entry can name its destination unambiguously. |
 | `auth.rs` | Local token generation + the bearer-token middleware on protected routes. |

@@ -8,6 +8,7 @@ pub mod outbox;
 pub mod payload;
 pub mod role;
 pub mod rules;
+pub mod sender;
 pub mod span_days;
 
 /// The wire protocol version this build speaks. A node is accepted while the central's window

@@ -14,11 +14,33 @@ pub struct Pending {
     pub seq: i64,
 }
 
-/// The oldest queued rows, at most `max_rows`.
+/// The next queued rows, at most `max_rows`: rows never attempted (or changed since) first, then by
+/// age. A row the central keeps not acknowledging (`attempts` grows) therefore sinks behind newer
+/// ones instead of starving them. With no failed row this is plain oldest-first.
 pub async fn next_batch(pool: &SqlitePool, max_rows: i64) -> sqlx::Result<Vec<Pending>> {
     sqlx::query_as::<_, Pending>(
-        "SELECT kind, source_id, seq FROM outbox ORDER BY enqueued_at, rowid LIMIT ?",
+        "SELECT kind, source_id, seq FROM outbox ORDER BY attempts, enqueued_at, rowid LIMIT ?",
     )
+    .bind(max_rows)
+    .fetch_all(pool)
+    .await
+}
+
+/// Like [`next_batch`], but a row with failed attempts is only offered on the ticks its own backoff
+/// allows: after `n` failures it is due every `2^min(n, 10)`-th tick of the sender (`tick` counts
+/// from 1). A row that was never attempted, or changed since, is always due. This is the per-row
+/// backoff: a row the central never acknowledges is retried ever more rarely and never blocks others.
+pub async fn next_batch_due(
+    pool: &SqlitePool,
+    max_rows: i64,
+    tick: u64,
+) -> sqlx::Result<Vec<Pending>> {
+    sqlx::query_as::<_, Pending>(
+        "SELECT kind, source_id, seq FROM outbox
+         WHERE attempts = 0 OR (? % (1 << MIN(attempts, 10))) = 0
+         ORDER BY attempts, enqueued_at, rowid LIMIT ?",
+    )
+    .bind(i64::try_from(tick).unwrap_or(i64::MAX))
     .bind(max_rows)
     .fetch_all(pool)
     .await

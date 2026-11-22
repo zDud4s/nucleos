@@ -1,7 +1,10 @@
-//! `/central/rules`: the rules the central publishes. Control token only here; node devices read
-//! them through their own route (the link task). Only meaningful while this daemon is the central.
+//! `/central/rules`: the rules the central publishes. `PUT` is the control token only; `GET` is also
+//! open to a bound node device (kind `node`), which is how a node refreshes its copy. Only
+//! meaningful while this daemon is the central.
 
 use super::*;
+
+use crate::auth::RemoteDevice;
 
 use crate::central::rules::{self as domain, Authored};
 
@@ -26,13 +29,18 @@ async fn ensure_central(state: &AppState) -> Result<(), (StatusCode, Json<serde_
     }
 }
 
-/// `GET /central/rules`: what this central publishes.
+/// `GET /central/rules`: what this central publishes. The control token, or a node device already
+/// bound to a machine by its hello; a browser or any other device is refused as before.
 async fn get_rules(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
+    device: Option<Extension<RemoteDevice>>,
 ) -> impl IntoResponse {
-    if let Err(denied) = require_control(&scope) {
-        return denied.into_response();
+    let bound_node = device.is_some_and(|Extension(d)| d.node && d.machine_id.is_some());
+    if !bound_node {
+        if let Err(denied) = require_control(&scope) {
+            return denied.into_response();
+        }
     }
     if let Err(refused) = ensure_central(&state).await {
         return refused.into_response();

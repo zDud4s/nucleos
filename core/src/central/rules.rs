@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use super::{PROTOCOL_VERSION, RULES_COPY_KEY, RULES_KEY, meta_get, meta_set};
+use super::{PROTOCOL_VERSION, RULES_COPY_KEY, RULES_KEY, VERDICT_KEY, meta_get, meta_set};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rules {
@@ -75,6 +75,38 @@ pub async fn stored_copy(pool: &SqlitePool) -> Option<Rules> {
     serde_json::from_str(&text).ok()
 }
 
+/// What the central last said about this node's protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Ok,
+    Outdated,
+}
+
+impl Verdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Ok => "ok",
+            Verdict::Outdated => "outdated",
+        }
+    }
+}
+
+/// Records the node's last verdict from the central (`schema_meta` `central.verdict`).
+pub async fn store_verdict(pool: &SqlitePool, verdict: Verdict) -> sqlx::Result<()> {
+    meta_set(pool, VERDICT_KEY, verdict.as_str()).await
+}
+
+/// The stored verdict, `None` before the first push got an answer.
+pub async fn stored_verdict(pool: &SqlitePool) -> sqlx::Result<Option<Verdict>> {
+    Ok(meta_get(pool, VERDICT_KEY)
+        .await?
+        .and_then(|text| match text.as_str() {
+            "ok" => Some(Verdict::Ok),
+            "outdated" => Some(Verdict::Outdated),
+            _ => None,
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +170,15 @@ mod tests {
         let rules = current(&pool).await.unwrap();
         assert_eq!((rules.min_protocol, rules.max_protocol), (1, 4));
         assert_eq!(rules.workflow_bundle, "b1");
+    }
+
+    #[tokio::test]
+    async fn the_verdict_round_trips() {
+        let pool = crate::testdb::fresh_pool().await;
+        assert_eq!(stored_verdict(&pool).await.unwrap(), None);
+        store_verdict(&pool, Verdict::Outdated).await.unwrap();
+        assert_eq!(stored_verdict(&pool).await.unwrap(), Some(Verdict::Outdated));
+        store_verdict(&pool, Verdict::Ok).await.unwrap();
+        assert_eq!(stored_verdict(&pool).await.unwrap(), Some(Verdict::Ok));
     }
 }

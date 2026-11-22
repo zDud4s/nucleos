@@ -221,6 +221,19 @@ fn gateway_headers(origin: &str, session: Option<&str>) -> Result<HeaderMap, Joi
     Ok(headers)
 }
 
+/// The headers of a node's steady-state calls through the gateway: the CSRF marker and the session
+/// cookie, and deliberately NO `Origin`. The remote gateway (`sidecars/remote/serve/security.go`)
+/// rejects only an `Origin` that is present and wrong, and a native client has no page origin to
+/// state, so sending none is the correct form.
+pub(super) fn node_headers(session: &str) -> Result<HeaderMap, ()> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CSRF_HEADER, HeaderValue::from_static("1"));
+    let mut cookie = HeaderValue::from_str(&format!("{SESSION_COOKIE}={session}")).map_err(|_| ())?;
+    cookie.set_sensitive(true);
+    headers.insert(COOKIE, cookie);
+    Ok(headers)
+}
+
 /// Joins a central: exchanges the pairing `code` for a session, keeps the session in `creds`, says
 /// hello with this machine's id and protocol, then records the rules it got back (as a copy, never
 /// as authored rules), the origin and the `node` role. Nothing is left behind when a step fails:

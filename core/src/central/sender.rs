@@ -1,0 +1,615 @@
+//! The node's sender: pushes the outbox to the central in bounded batches, backs off when the
+//! central is unreachable or does not acknowledge a row, and keeps a copy of the central's rules.
+//!
+//! One `tick` is one attempt: build a batch from the oldest due rows, push it, settle the outbox by
+//! the central's acknowledgements. A row is only ever deleted by an ack of the `seq` it was read
+//! with (`outbox::ack`), so a change made during the push is sent again.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sqlx::SqlitePool;
+
+use super::PROTOCOL_VERSION;
+use super::ingest::{Item, PushReply};
+use super::link::{NodeCredentials, NodeLink, OsNodeCredentials, node_headers};
+use super::outbox::{self, Pending};
+use super::payload;
+use super::role::{self, Role};
+use super::rules::{self, Rules, Verdict};
+use crate::state::AppState;
+
+/// The most rows one push carries.
+pub const MAX_BATCH_ROWS: i64 = 200;
+/// The most serialized payload bytes one push carries (the gateway's default body cap is 64 MiB,
+/// `sidecars/remote/config/config.go`; the central's ingest route caps at 2 MiB).
+pub const MAX_BATCH_BYTES: usize = 1 << 20;
+
+const BACKOFF_BASE: Duration = Duration::from_secs(5);
+const BACKOFF_CEILING: Duration = Duration::from_secs(15 * 60);
+/// How often the loop looks at the outbox.
+const POLL: Duration = Duration::from_secs(15);
+/// How often the loop re-reads the central's rules.
+const RULES_REFRESH: Duration = Duration::from_secs(10 * 60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Exponential delay between attempts while the central cannot be reached, plus the sender's tick
+/// counter that paces rows the central did not acknowledge (`outbox::next_batch_due`).
+#[derive(Debug, Default)]
+pub struct Backoff {
+    failures: u32,
+    ticks: u64,
+}
+
+impl Backoff {
+    /// The delay before the next attempt: 5 s doubling up to 15 min, with up to 20 % added by
+    /// `jitter` (in `[0, 1)`); never above the ceiling. Counts as one more failure.
+    pub fn next_delay(&mut self, jitter: f64) -> Duration {
+        let doubled = BACKOFF_BASE.saturating_mul(1u32 << self.failures.min(20));
+        let base = doubled.min(BACKOFF_CEILING);
+        self.failures = self.failures.saturating_add(1);
+        let jitter = if jitter.is_finite() { jitter.clamp(0.0, 1.0) } else { 0.0 };
+        base.mul_f64(1.0 + 0.2 * jitter).min(BACKOFF_CEILING)
+    }
+
+    /// Forgets the failures: the central answered.
+    pub fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
+
+/// A cheap jitter in `[0, 1)`: the clock's sub-second part is enough to de-synchronise nodes.
+fn jitter() -> f64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    f64::from(nanos % 1_000_000) / 1_000_000.0
+}
+
+#[derive(Debug)]
+pub enum PushError {
+    /// No answer: the network, the gateway or the central's daemon is down.
+    Unreachable,
+    /// The central refused this node's protocol and published its rules.
+    Outdated(Rules),
+    /// Any other refusal (the HTTP status).
+    Refused(u16),
+}
+
+/// What the sender needs from the central.
+#[async_trait]
+pub trait Central: Send + Sync {
+    async fn push(&self, protocol: u32, items: &[Item]) -> Result<PushReply, PushError>;
+    async fn rules(&self) -> Result<Rules, PushError>;
+}
+
+/// The real central, over the node's link and the remote gateway.
+pub struct HttpCentral {
+    link: NodeLink,
+    http: reqwest::Client,
+}
+
+impl HttpCentral {
+    pub fn new(link: NodeLink) -> Result<Self, String> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|error| format!("could not start the network client: {error}"))?;
+        Ok(Self { link, http })
+    }
+
+    fn headers(&self) -> Result<reqwest::header::HeaderMap, PushError> {
+        node_headers(&self.link.session).map_err(|()| PushError::Unreachable)
+    }
+}
+
+#[async_trait]
+impl Central for HttpCentral {
+    async fn push(&self, protocol: u32, items: &[Item]) -> Result<PushReply, PushError> {
+        let response = self
+            .http
+            .post(format!("{}/api/central/ingest", self.link.origin))
+            .headers(self.headers()?)
+            .json(&serde_json::json!({ "protocol": protocol, "items": items }))
+            .send()
+            .await
+            .map_err(|_| PushError::Unreachable)?;
+        let status = response.status();
+        if status.is_success() {
+            return response.json().await.map_err(|_| PushError::Refused(status.as_u16()));
+        }
+        if status == reqwest::StatusCode::CONFLICT {
+            let body: serde_json::Value = response.json().await.unwrap_or_default();
+            if body["refusal"] == "protocol_outdated" {
+                if let Ok(rules) = serde_json::from_value(body["rules"].clone()) {
+                    return Err(PushError::Outdated(rules));
+                }
+            }
+        }
+        Err(PushError::Refused(status.as_u16()))
+    }
+
+    async fn rules(&self) -> Result<Rules, PushError> {
+        let response = self
+            .http
+            .get(format!("{}/api/central/rules", self.link.origin))
+            .headers(self.headers()?)
+            .send()
+            .await
+            .map_err(|_| PushError::Unreachable)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(PushError::Refused(status.as_u16()));
+        }
+        response.json().await.map_err(|_| PushError::Refused(status.as_u16()))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TickOutcome {
+    /// Nothing due to send.
+    Idle,
+    /// A push went through (or only dropped rows whose source is gone); `acked` rows left the outbox.
+    Sent { acked: usize },
+    /// The central could not take a push now: try again after this long.
+    Waiting(Duration),
+    /// The central's rules do not accept this node's protocol: nothing is sent until they change.
+    Outdated,
+}
+
+/// One attempt, with the production batch limits.
+pub async fn tick(
+    pool: &SqlitePool,
+    central: &dyn Central,
+    backoff: &mut Backoff,
+) -> sqlx::Result<TickOutcome> {
+    tick_limited(pool, central, backoff, MAX_BATCH_ROWS, MAX_BATCH_BYTES).await
+}
+
+async fn tick_limited(
+    pool: &SqlitePool,
+    central: &dyn Central,
+    backoff: &mut Backoff,
+    max_rows: i64,
+    max_bytes: usize,
+) -> sqlx::Result<TickOutcome> {
+    backoff.ticks += 1;
+
+    // After an `Outdated` verdict nothing is pushed until the central's rules accept this protocol.
+    if rules::stored_verdict(pool).await? == Some(Verdict::Outdated) {
+        match central.rules().await {
+            Ok(fresh) => {
+                rules::store_copy(pool, &fresh).await?;
+                if !rules::accepts(&fresh, PROTOCOL_VERSION) {
+                    return Ok(TickOutcome::Outdated);
+                }
+                rules::store_verdict(pool, Verdict::Ok).await?;
+            }
+            Err(_) => return Ok(TickOutcome::Waiting(backoff.next_delay(jitter()))),
+        }
+    }
+
+    let pending = outbox::next_batch_due(pool, max_rows, backoff.ticks).await?;
+    if pending.is_empty() {
+        return Ok(TickOutcome::Idle);
+    }
+
+    let mut dropped: Vec<Pending> = Vec::new();
+    let mut sent: Vec<Pending> = Vec::new();
+    let mut items: Vec<Item> = Vec::new();
+    let mut bytes = 0usize;
+    for row in pending {
+        let Some(payload) = payload::build(pool, &row).await? else {
+            dropped.push(row);
+            continue;
+        };
+        let size = payload.to_string().len();
+        if !items.is_empty() && bytes + size > max_bytes {
+            break;
+        }
+        bytes += size;
+        items.push(Item {
+            kind: row.kind.clone(),
+            source_id: row.source_id.clone(),
+            seq: row.seq,
+            payload,
+        });
+        sent.push(row);
+    }
+    // A row whose source was deleted has nothing to say: settle it without a push.
+    let mut removed = if dropped.is_empty() {
+        0
+    } else {
+        outbox::ack(pool, &dropped).await?
+    };
+    if items.is_empty() {
+        return Ok(if removed > 0 {
+            TickOutcome::Sent { acked: removed as usize }
+        } else {
+            TickOutcome::Idle
+        });
+    }
+
+    match central.push(PROTOCOL_VERSION, &items).await {
+        Ok(reply) if reply.refusal.is_some() => {
+            Ok(TickOutcome::Waiting(backoff.next_delay(jitter())))
+        }
+        Ok(reply) => {
+            let (acked, unacked): (Vec<Pending>, Vec<Pending>) = sent.into_iter().partition(|row| {
+                reply.accepted.iter().any(|ack| {
+                    ack.kind == row.kind && ack.source_id == row.source_id && ack.seq == row.seq
+                })
+            });
+            removed += outbox::ack(pool, &acked).await?;
+            // Sent but not acknowledged (e.g. a kind the central does not know): one more failed
+            // attempt, which lengthens the row's own retry interval.
+            outbox::fail(pool, &unacked, "not acknowledged by the central").await?;
+            rules::store_verdict(pool, Verdict::Ok).await?;
+            backoff.reset();
+            Ok(TickOutcome::Sent { acked: removed as usize })
+        }
+        Err(PushError::Outdated(fresh)) => {
+            rules::store_copy(pool, &fresh).await?;
+            rules::store_verdict(pool, Verdict::Outdated).await?;
+            Ok(TickOutcome::Outdated)
+        }
+        Err(PushError::Unreachable | PushError::Refused(_)) => {
+            // The whole batch is untouched: the fault is not any one row's, so no attempt is counted.
+            Ok(TickOutcome::Waiting(backoff.next_delay(jitter())))
+        }
+    }
+}
+
+/// Runs for the life of the daemon: while the role is `node` and a link exists, pushes the outbox
+/// and keeps the central's rules copy fresh. Polls on a timer; it does not wait on the outbox.
+pub async fn run_loop(state: AppState) {
+    let mut backoff = Backoff::default();
+    let mut last_rules: Option<tokio::time::Instant> = None;
+    let mut wait = POLL;
+    let mut was_waiting = false;
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = POLL;
+        if !matches!(role::get(&state.pool).await, Ok(Role::Node)) {
+            continue;
+        }
+        let link = match tokio::task::spawn_blocking(|| OsNodeCredentials.load()).await {
+            Ok(Ok(Some(link))) => link,
+            _ => continue,
+        };
+        let central = match HttpCentral::new(link) {
+            Ok(central) => central,
+            Err(error) => {
+                tracing::warn!(%error, "the central sender could not start");
+                continue;
+            }
+        };
+        if last_rules.is_none_or(|at| at.elapsed() >= RULES_REFRESH) {
+            if let Ok(fresh) = central.rules().await {
+                if let Err(error) = rules::store_copy(&state.pool, &fresh).await {
+                    tracing::warn!(%error, "the central's rules could not be stored");
+                }
+            }
+            last_rules = Some(tokio::time::Instant::now());
+        }
+        match tick(&state.pool, &central, &mut backoff).await {
+            Ok(TickOutcome::Waiting(delay)) => {
+                was_waiting = true;
+                wait = delay;
+            }
+            Ok(TickOutcome::Sent { acked }) => {
+                if was_waiting {
+                    // Reachable again: re-read the rules on the next pass.
+                    last_rules = None;
+                    was_waiting = false;
+                }
+                if acked > 0 {
+                    wait = Duration::ZERO;
+                }
+            }
+            Ok(TickOutcome::Outdated) => wait = RULES_REFRESH,
+            Ok(TickOutcome::Idle) => {}
+            Err(error) => tracing::warn!(%error, "the central sender hit a storage error"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::central::ingest::Ack;
+    use crate::central::{LINK_KEY, meta_set};
+    use std::collections::{HashSet, VecDeque};
+    use std::sync::Mutex;
+
+    fn rules_window(min: u32, max: u32) -> Rules {
+        Rules {
+            protocol: PROTOCOL_VERSION,
+            min_protocol: min,
+            max_protocol: max,
+            workflow_bundle: String::new(),
+            central_machine_id: "central".into(),
+        }
+    }
+
+    struct Fake {
+        pushes: Mutex<Vec<Vec<(String, String)>>>,
+        script: Mutex<VecDeque<Result<PushReply, PushError>>>,
+        never_ack: Mutex<HashSet<String>>,
+        rules: Mutex<Rules>,
+        touch_run: Mutex<Option<(SqlitePool, i64)>>,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Self {
+                pushes: Mutex::default(),
+                script: Mutex::default(),
+                never_ack: Mutex::default(),
+                rules: Mutex::new(rules_window(1, 1)),
+                touch_run: Mutex::default(),
+            }
+        }
+
+        fn push_count(&self) -> usize {
+            self.pushes.lock().unwrap().len()
+        }
+
+        fn seen_keys(&self) -> Vec<String> {
+            self.pushes.lock().unwrap().iter().flatten().map(|(_, id)| id.clone()).collect()
+        }
+    }
+
+    #[async_trait]
+    impl Central for Fake {
+        async fn push(&self, _protocol: u32, items: &[Item]) -> Result<PushReply, PushError> {
+            self.pushes
+                .lock()
+                .unwrap()
+                .push(items.iter().map(|i| (i.kind.clone(), i.source_id.clone())).collect());
+            let touch = self.touch_run.lock().unwrap().take();
+            if let Some((pool, id)) = touch {
+                sqlx::query("UPDATE runs SET status = 'completed' WHERE id = ?")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            if let Some(scripted) = self.script.lock().unwrap().pop_front() {
+                return scripted;
+            }
+            let never = self.never_ack.lock().unwrap().clone();
+            Ok(PushReply {
+                accepted: items
+                    .iter()
+                    .filter(|i| !never.contains(&i.source_id))
+                    .map(|i| Ack { kind: i.kind.clone(), source_id: i.source_id.clone(), seq: i.seq })
+                    .collect(),
+                refusal: None,
+            })
+        }
+
+        async fn rules(&self) -> Result<Rules, PushError> {
+            Ok(self.rules.lock().unwrap().clone())
+        }
+    }
+
+    async fn joined_pool() -> SqlitePool {
+        let pool = crate::testdb::fresh_pool().await;
+        meta_set(&pool, LINK_KEY, "{}").await.unwrap();
+        pool
+    }
+
+    async fn insert_run(pool: &SqlitePool) -> i64 {
+        sqlx::query("INSERT INTO runs (prompt, status, created_at) VALUES ('p', 'running', 't')")
+            .execute(pool)
+            .await
+            .unwrap()
+            .last_insert_rowid()
+    }
+
+    async fn outbox_rows(pool: &SqlitePool) -> Vec<(String, i64, i64)> {
+        sqlx::query_as("SELECT source_id, seq, attempts FROM outbox ORDER BY rowid")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_sent_and_only_the_acked_rows_leave_the_outbox() {
+        let pool = joined_pool().await;
+        let ids = [insert_run(&pool).await, insert_run(&pool).await, insert_run(&pool).await];
+        let fake = Fake::new();
+        fake.never_ack.lock().unwrap().insert(ids[2].to_string());
+        let outcome = tick(&pool, &fake, &mut Backoff::default()).await.unwrap();
+        assert_eq!(outcome, TickOutcome::Sent { acked: 2 });
+        assert_eq!(outbox_rows(&pool).await, vec![(ids[2].to_string(), 1, 1)]);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_central_keeps_every_row_and_backs_off() {
+        let pool = joined_pool().await;
+        insert_run(&pool).await;
+        insert_run(&pool).await;
+        let before = outbox_rows(&pool).await;
+        let fake = Fake::new();
+        let mut backoff = Backoff::default();
+        let mut last = Duration::ZERO;
+        for round in 0..12 {
+            fake.script.lock().unwrap().push_back(Err(PushError::Unreachable));
+            let TickOutcome::Waiting(delay) = tick(&pool, &fake, &mut backoff).await.unwrap() else {
+                panic!("an unreachable central must make the sender wait");
+            };
+            assert!(delay <= BACKOFF_CEILING, "round {round}: {delay:?}");
+            if round < 6 {
+                assert!(delay > last, "round {round}: {delay:?} after {last:?}");
+            }
+            last = delay;
+            assert_eq!(outbox_rows(&pool).await, before);
+        }
+        assert_eq!(last, BACKOFF_CEILING);
+    }
+
+    #[test]
+    fn backoff_doubles_from_five_seconds_and_jitter_adds_at_most_a_fifth() {
+        let mut backoff = Backoff::default();
+        assert_eq!(backoff.next_delay(0.0), Duration::from_secs(5));
+        assert_eq!(backoff.next_delay(0.0), Duration::from_secs(10));
+        let mut backoff = Backoff::default();
+        assert_eq!(backoff.next_delay(0.5), Duration::from_secs(5).mul_f64(1.1));
+    }
+
+    #[tokio::test]
+    async fn a_node_offline_for_days_delivers_everything_once_in_order() {
+        let pool = joined_pool().await;
+        let mut expected = Vec::new();
+        for _ in 0..500 {
+            expected.push(insert_run(&pool).await.to_string());
+        }
+        let fake = Fake::new();
+        let mut backoff = Backoff::default();
+        for _ in 0..10 {
+            fake.script.lock().unwrap().push_back(Err(PushError::Unreachable));
+            assert!(matches!(
+                tick(&pool, &fake, &mut backoff).await.unwrap(),
+                TickOutcome::Waiting(_)
+            ));
+        }
+        while tick(&pool, &fake, &mut backoff).await.unwrap() != TickOutcome::Idle {}
+        assert_eq!(fake.seen_keys(), expected);
+        assert!(fake.pushes.lock().unwrap().iter().all(|b| b.len() as i64 <= MAX_BATCH_ROWS));
+        assert!(outbox_rows(&pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_cut_at_the_byte_limit() {
+        let pool = joined_pool().await;
+        for _ in 0..5 {
+            insert_run(&pool).await;
+        }
+        let one = payload::build(
+            &pool,
+            &Pending { kind: "runs".into(), source_id: "1".into(), seq: 1 },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .to_string()
+        .len();
+        let fake = Fake::new();
+        let mut backoff = Backoff::default();
+        // Room for two payloads, not three.
+        let limit = one * 2 + one / 2;
+        tick_limited(&pool, &fake, &mut backoff, MAX_BATCH_ROWS, limit).await.unwrap();
+        assert_eq!(fake.pushes.lock().unwrap()[0].len(), 2);
+        // A single payload above the limit still goes alone, so it can never wedge the queue.
+        tick_limited(&pool, &fake, &mut backoff, MAX_BATCH_ROWS, 1).await.unwrap();
+        assert_eq!(fake.pushes.lock().unwrap()[1].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_row_deleted_before_sending_is_dropped_without_a_push() {
+        let pool = joined_pool().await;
+        let id = insert_run(&pool).await;
+        sqlx::query("DELETE FROM runs WHERE id = ?").bind(id).execute(&pool).await.unwrap();
+        assert_eq!(outbox_rows(&pool).await.len(), 1);
+        let fake = Fake::new();
+        let outcome = tick(&pool, &fake, &mut Backoff::default()).await.unwrap();
+        assert_eq!(outcome, TickOutcome::Sent { acked: 1 });
+        assert_eq!(fake.push_count(), 0);
+        assert!(outbox_rows(&pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_run_updated_during_the_push_is_sent_again() {
+        let pool = joined_pool().await;
+        let id = insert_run(&pool).await;
+        let fake = Fake::new();
+        *fake.touch_run.lock().unwrap() = Some((pool.clone(), id));
+        let mut backoff = Backoff::default();
+        tick(&pool, &fake, &mut backoff).await.unwrap();
+        assert_eq!(outbox_rows(&pool).await, vec![(id.to_string(), 2, 0)]);
+        tick(&pool, &fake, &mut backoff).await.unwrap();
+        assert!(outbox_rows(&pool).await.is_empty());
+        assert_eq!(fake.push_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_outdated_reply_stores_the_verdict_and_stops_pushing_until_the_rules_change() {
+        let pool = joined_pool().await;
+        insert_run(&pool).await;
+        let fake = Fake::new();
+        *fake.rules.lock().unwrap() = rules_window(2, 2);
+        fake.script
+            .lock()
+            .unwrap()
+            .push_back(Err(PushError::Outdated(rules_window(2, 2))));
+        let mut backoff = Backoff::default();
+        assert_eq!(tick(&pool, &fake, &mut backoff).await.unwrap(), TickOutcome::Outdated);
+        assert_eq!(rules::stored_verdict(&pool).await.unwrap(), Some(Verdict::Outdated));
+        assert_eq!(rules::stored_copy(&pool).await, Some(rules_window(2, 2)));
+
+        assert_eq!(tick(&pool, &fake, &mut backoff).await.unwrap(), TickOutcome::Outdated);
+        assert_eq!(fake.push_count(), 1, "no push while the rules still refuse this protocol");
+        assert_eq!(outbox_rows(&pool).await.len(), 1);
+
+        *fake.rules.lock().unwrap() = rules_window(1, 2);
+        assert_eq!(tick(&pool, &fake, &mut backoff).await.unwrap(), TickOutcome::Sent { acked: 1 });
+        assert_eq!(rules::stored_verdict(&pool).await.unwrap(), Some(Verdict::Ok));
+    }
+
+    #[tokio::test]
+    async fn an_ok_push_stores_an_ok_verdict() {
+        let pool = joined_pool().await;
+        insert_run(&pool).await;
+        tick(&pool, &Fake::new(), &mut Backoff::default()).await.unwrap();
+        assert_eq!(rules::stored_verdict(&pool).await.unwrap(), Some(Verdict::Ok));
+    }
+
+    #[tokio::test]
+    async fn backoff_resets_after_a_success() {
+        let pool = joined_pool().await;
+        insert_run(&pool).await;
+        let fake = Fake::new();
+        let mut backoff = Backoff::default();
+        for _ in 0..3 {
+            fake.script.lock().unwrap().push_back(Err(PushError::Unreachable));
+            tick(&pool, &fake, &mut backoff).await.unwrap();
+        }
+        assert_eq!(tick(&pool, &fake, &mut backoff).await.unwrap(), TickOutcome::Sent { acked: 1 });
+        assert_eq!(backoff.next_delay(0.0), BACKOFF_BASE);
+    }
+
+    #[tokio::test]
+    async fn a_never_acked_row_does_not_block_newer_rows_and_is_retried_ever_more_rarely() {
+        let pool = joined_pool().await;
+        let poison = insert_run(&pool).await;
+        let fake = Fake::new();
+        fake.never_ack.lock().unwrap().insert(poison.to_string());
+        let mut backoff = Backoff::default();
+        tick(&pool, &fake, &mut backoff).await.unwrap();
+        assert_eq!(outbox_rows(&pool).await, vec![(poison.to_string(), 1, 1)]);
+
+        // More than one batch of newer rows arrives behind it.
+        for _ in 0..(MAX_BATCH_ROWS + 50) {
+            insert_run(&pool).await;
+        }
+        for _ in 0..4 {
+            tick(&pool, &fake, &mut backoff).await.unwrap();
+        }
+        let left = outbox_rows(&pool).await;
+        assert_eq!(left.len(), 1, "only the never-acked row remains: {left:?}");
+        assert_eq!(left[0].0, poison.to_string());
+
+        // 30 more ticks: the row is offered only on its backed-off ticks, not on every one.
+        let before = fake.push_count();
+        for _ in 0..30 {
+            tick(&pool, &fake, &mut backoff).await.unwrap();
+        }
+        let retries = fake.push_count() - before;
+        assert!(retries < 10, "{retries} retries in 30 ticks is not a backoff");
+    }
+}

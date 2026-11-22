@@ -1237,6 +1237,8 @@ async fn daemon_main() -> std::process::ExitCode {
     // once-a-week review message. Neither blocks a note write or reaches a prompt.
     tokio::spawn(owner_notes::embeddings::run_loop(state.clone()));
     tokio::spawn(owner_notes::review::run_weekly_loop(state.clone()));
+    // A node's sender: pushes the outbox to its central; does nothing unless the role is `node`.
+    tokio::spawn(central::sender::run_loop(state.clone()));
     // Its own loop: the cadence is file I/O over the transcripts directory, independent of runs.
     let devtime_projects_dir = if devtime_config.projects_dir.trim().is_empty() {
         commands::home().map(|home| home.join(".claude").join("projects"))
