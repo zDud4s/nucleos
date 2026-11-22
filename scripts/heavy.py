@@ -3880,7 +3880,6 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
 
     t_run = time.time()
     drop_at: list[float] = []
-    facts = None
     try:
         yield_check = None
         if warm and holding and not nested and not held:

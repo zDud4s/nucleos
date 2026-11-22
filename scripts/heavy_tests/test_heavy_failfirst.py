@@ -207,6 +207,15 @@ class BrokerTests(unittest.TestCase):
 
     # -- cases
 
+    def test_the_log_row_carries_the_test_facts(self) -> None:
+        # End to end through the broker: unit tests of the collector missed that the row's
+        # facts were reset to None before the run (2026-11-22).
+        self.run_cmd(["cargo", "nextest", "run", "-p", "x"], NEXTEST_OUT, 100)
+        rows = [json.loads(x) for x in
+                (self.state / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(rows[-1].get("tests_failed"), 2, rows[-1])
+        self.assertIn("full", rows[-1])
+
     def test_failure_is_recorded(self) -> None:
         rc, err, args = self.run_cmd(["cargo", "test", "-p", "x"], CARGO_OUT, 101)
         self.assertEqual(rc, 101)
