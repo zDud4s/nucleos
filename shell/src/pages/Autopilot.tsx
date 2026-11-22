@@ -1864,26 +1864,29 @@ function JobRow({ job }: { job: Job }) {
   // A job is stopped through its own route (`POST /jobs/{id}/cancel`), never as a run: the job id
   // and a run id are different numbers, and the wrong one would stop somebody else's work.
   const cancel = useCancelSlotOwner();
+  const jobRound =
+    `round ${job.round + 1} of ${job.max_rounds}` +
+    (job.rule_name === null ? "" : `, ${job.rule_name}`) +
+    (job.team_id !== null
+      ? ` (${job.team_name ?? job.team_id}, up to ${job.team_max_parallel ?? 1} at once)`
+      : "");
   return (
     <Inset as="li" className="ap-job">
-      <div className="ap-card-head">
+      <div className="ap-card-head ap-job-head">
         <span className="ap-card-id">job {job.id}</span>
         <StateBadge domain="job" state={job.status} />
         {job.wait_reason !== null && (
           <StateBadge domain="wait_reason" state={job.wait_reason} />
         )}
         <span className="ap-meta">{job.project_id}</span>
+        {/* One line with the rest: the full text rides in the title when the ellipsis cuts it.
+            A directed job looks nothing like a sequential one from the inside, so the team and
+            its ceiling are said here too. */}
+        <span className="ap-meta ap-job-round" title={jobRound}>
+          {jobRound}
+        </span>
         <RelativeTime at={job.created_at} />
       </div>
-      <p className="ap-meta">
-        round {job.round + 1} of {job.max_rounds}
-        {job.rule_name === null ? "" : `, ${job.rule_name}`}
-        {/* A directed job looks nothing like a sequential one from the inside
-            and looked exactly like it from here. Said with the ceiling, because
-            the team's name alone does not say what having one buys. */}
-        {job.team_id !== null &&
-          ` (${job.team_name ?? job.team_id}, up to ${job.team_max_parallel ?? 1} at once)`}
-      </p>
       <div className="ap-actions">
         <ConfirmButton
           label="Stop job"
