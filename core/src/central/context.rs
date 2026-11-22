@@ -6,6 +6,7 @@
 pub mod api;
 pub mod drift;
 pub mod entries;
+pub mod file_sync;
 pub mod files;
 pub mod legacy;
 pub mod log;

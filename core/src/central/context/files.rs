@@ -12,6 +12,10 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use super::entries::new_entry_id;
 use super::paths::{is_link, safe_rel_path};
+pub use super::file_sync::{
+    AppendOutcome, FileVersion, Head, MaterializeReport, VersionClass, append_on_central,
+    classify_version, get_version, ingest_version, materialize,
+};
 use crate::central::role::{self, Role};
 use crate::central::{LINK_KEY, outbox, readonly};
 use crate::governance::redact::redact_secrets;
@@ -146,7 +150,7 @@ async fn is_linked(conn: &mut SqliteConnection) -> sqlx::Result<bool> {
     Ok(row.is_some())
 }
 
-async fn write_state(
+pub(super) async fn write_state(
     conn: &mut SqliteConnection,
     project_id: &str,
     rel: &str,
@@ -196,8 +200,7 @@ pub(crate) async fn newest_local(
 ///
 /// Rows land local-pending (`central_seq` NULL). On a linked node the version is queued in the
 /// outbox (kind `context_file`) in the same transaction. On the central nothing is queued: the
-/// central's own `context_log` row is written by `files::append_on_central`, which replaces the
-/// plain insert here once it exists.
+/// version goes through `append_on_central` (log row, `central_seq`, `project_uid`) instead.
 pub async fn scan(
     pool: &SqlitePool,
     project_id: &str,
@@ -215,6 +218,11 @@ pub async fn scan(
     };
     let machine = crate::machine_id::get_or_create(pool).await?;
     let central = role::get(pool).await? == Role::Central;
+    let uid = if central {
+        crate::central::registry::uid_for_local_project(pool, project_id).await?
+    } else {
+        None
+    };
     for c in walked {
         if c.size > MAX_FILE_BYTES as u64 {
             continue;
@@ -270,7 +278,12 @@ pub async fn scan(
             report.quarantined += 1;
             continue;
         }
-        let newest = newest_local(&mut tx, project_id, &c.rel).await?;
+        let newest = match &uid {
+            Some(uid) => super::file_sync::head_in(&mut tx, uid, &c.rel)
+                .await?
+                .map(|h| (h.version_id, h.sha256)),
+            None => newest_local(&mut tx, project_id, &c.rel).await?,
+        };
         if newest
             .as_ref()
             .is_some_and(|(_, newest_sha)| *newest_sha == sha)
@@ -281,22 +294,22 @@ pub async fn scan(
             report.refreshed += 1;
             continue;
         }
-        let version_id = new_entry_id(&machine, chrono::Utc::now().timestamp_millis());
-        sqlx::query(
-            "INSERT INTO context_files \
-             (version_id, project_id, rel_path, sha256, content, origin_machine_id, \
-              parent_version_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&version_id)
-        .bind(project_id)
-        .bind(&c.rel)
-        .bind(&sha)
-        .bind(&content)
-        .bind(&machine)
-        .bind(newest.map(|(id, _)| id))
-        .bind(now_rfc3339())
-        .execute(&mut *tx)
-        .await?;
+        let version = FileVersion {
+            version_id: new_entry_id(&machine, chrono::Utc::now().timestamp_millis()),
+            project_id: project_id.to_owned(),
+            rel_path: c.rel.clone(),
+            sha256: sha.clone(),
+            content,
+            origin_machine_id: machine.clone(),
+            parent_version_id: newest.map(|(id, _)| id),
+            created_at: now_rfc3339(),
+        };
+        let version_id = version.version_id.clone();
+        if let Some(uid) = &uid {
+            append_on_central(&mut tx, uid, &version).await?;
+        } else {
+            super::file_sync::insert_pending(&mut tx, &version).await?;
+        }
         write_state(&mut tx, project_id, &c.rel, &sha, c.mtime_ns, size).await?;
         if !central && is_linked(&mut tx).await? {
             outbox::enqueue_in(&mut tx, CONTEXT_FILE_KIND, &version_id).await?;

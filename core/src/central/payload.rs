@@ -35,6 +35,7 @@ pub async fn build(pool: &SqlitePool, p: &Pending) -> sqlx::Result<Option<Value>
         "workflow_records" => workflow_record(pool, &p.source_id).await,
         "project" => super::registry::descriptor_payload(pool, &p.source_id).await,
         super::outbox::CONTEXT_ENTRY_KIND => context_entry(pool, &p.source_id).await,
+        super::context::files::CONTEXT_FILE_KIND => context_file(pool, &p.source_id).await,
         _ => Ok(None),
     }
 }
@@ -69,6 +70,41 @@ async fn context_entry(pool: &SqlitePool, entry_id: &str) -> sqlx::Result<Option
             .await?;
     let (slug, remote) = described.unwrap_or_else(|| (entry.project_id.clone(), None));
     Ok(Some(entry_json(&entry, &slug, remote.as_deref())))
+}
+
+/// The wire form of a file version: `{version_id, slug, remote, rel_path, sha256, content,
+/// parent_version_id, created_at}`. The relative path is under the state dir; no absolute path and
+/// no origin machine (the central takes that from the authenticated device).
+pub fn file_json(
+    v: &super::context::files::FileVersion,
+    slug: &str,
+    remote: Option<&str>,
+) -> Value {
+    serde_json::json!({
+        "version_id": v.version_id,
+        "slug": slug,
+        "remote": remote.map(super::registry::normalize_remote),
+        "rel_path": v.rel_path,
+        "sha256": v.sha256,
+        "content": v.content,
+        "parent_version_id": v.parent_version_id,
+        "created_at": v.created_at,
+    })
+}
+
+/// One file version with its project's slug and remote, like `context_entry`. A version that is gone
+/// yields `None` (the sender acknowledges it).
+async fn context_file(pool: &SqlitePool, version_id: &str) -> sqlx::Result<Option<Value>> {
+    let Some(v) = super::context::files::get_version(pool, version_id).await? else {
+        return Ok(None);
+    };
+    let described: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT slug, remote FROM project_descriptors WHERE project_id = ?")
+            .bind(&v.project_id)
+            .fetch_optional(pool)
+            .await?;
+    let (slug, remote) = described.unwrap_or_else(|| (v.project_id.clone(), None));
+    Ok(Some(file_json(&v, &slug, remote.as_deref())))
 }
 
 /// Every column `analytics::sessions::RunRow` and `analytics::accounts` read, plus the identity and

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::context::entries::{self, Entry, EntryKind};
+use super::context::files::{self, CONTEXT_FILE_KIND, FileVersion};
 use super::outbox::CONTEXT_ENTRY_KIND;
 use super::rules::{Rules, accepts};
 
@@ -145,6 +146,12 @@ pub async fn apply(
             if !apply_entry(&mut tx, authed_machine_id, item).await? {
                 continue;
             }
+        } else if item.kind == CONTEXT_FILE_KIND {
+            // Same rule as entries: unacknowledged while malformed or the project is unknown. A
+            // refused path, an oversize file or a secret is dropped and acknowledged.
+            if !apply_file(&mut tx, authed_machine_id, item).await? {
+                continue;
+            }
         } else {
             continue;
         }
@@ -170,11 +177,27 @@ async fn apply_entry(
     let Some(entry) = entry_of(item, machine_id) else {
         return Ok(false);
     };
-    let remote = item.payload["remote"]
+    let Some(uid) = resolve_uid(conn, machine_id, &entry.project_id, &item.payload).await? else {
+        return Ok(false);
+    };
+    // A secret is quarantined and the item still acknowledged (it will never become acceptable).
+    entries::store_on_central_in(conn, &uid, &entry).await?;
+    Ok(true)
+}
+
+/// The uid of the project a payload names (`slug` given, `remote` read from the payload) among the
+/// projects `machine_id` registered, or `None`.
+async fn resolve_uid(
+    conn: &mut SqliteConnection,
+    machine_id: &str,
+    slug: &str,
+    payload: &serde_json::Value,
+) -> sqlx::Result<Option<String>> {
+    let remote = payload["remote"]
         .as_str()
         .map(super::registry::normalize_remote)
         .filter(|r| !r.is_empty());
-    let uid: Option<String> = sqlx::query_scalar(
+    sqlx::query_scalar(
         "SELECT p.project_uid FROM central_projects p
          JOIN central_project_nodes n ON n.project_uid = p.project_uid
          WHERE n.machine_id = ? AND p.slug = ?
@@ -182,14 +205,44 @@ async fn apply_entry(
          ORDER BY n.last_seen DESC, p.project_uid LIMIT 1",
     )
     .bind(machine_id)
-    .bind(&entry.project_id)
+    .bind(slug)
     .bind(&remote)
     .bind(&remote)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some(uid) = uid else { return Ok(false) };
-    // A secret is quarantined and the item still acknowledged (it will never become acceptable).
-    entries::store_on_central_in(conn, &uid, &entry).await?;
+    .fetch_optional(conn)
+    .await
+}
+
+/// Applies one `context_file` item through `files::ingest_version`. The origin is the authenticated
+/// machine; the sha is recomputed from the content. `false` when malformed or the project unknown.
+async fn apply_file(
+    conn: &mut SqliteConnection,
+    machine_id: &str,
+    item: &Item,
+) -> sqlx::Result<bool> {
+    let p = &item.payload;
+    let (Some(version_id), Some(slug), Some(rel_path), Some(content), Some(created_at)) = (
+        p["version_id"].as_str().filter(|id| *id == item.source_id),
+        p["slug"].as_str(),
+        p["rel_path"].as_str(),
+        p["content"].as_str(),
+        p["created_at"].as_str(),
+    ) else {
+        return Ok(false);
+    };
+    let Some(uid) = resolve_uid(conn, machine_id, slug, p).await? else {
+        return Ok(false);
+    };
+    let v = FileVersion {
+        version_id: version_id.to_owned(),
+        project_id: slug.to_owned(),
+        rel_path: rel_path.to_owned(),
+        sha256: String::new(),
+        content: content.to_owned(),
+        origin_machine_id: machine_id.to_owned(),
+        parent_version_id: p["parent_version_id"].as_str().map(str::to_owned),
+        created_at: created_at.to_owned(),
+    };
+    files::ingest_version(conn, &uid, v).await?;
     Ok(true)
 }
 
