@@ -493,13 +493,20 @@
   color: var(--text-muted);
 }
 
+/* B2: both actions are one family, flat on the ground; a hairline under the pair separates them
+   from the list, not a box round each. */
+.chats-rail-actions {
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+
 .chats-rail-new {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   width: 100%;
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-md);
   background: none;
   color: var(--text);
@@ -4045,7 +4052,7 @@
   align-items: center;
   gap: var(--space-1);
   padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-md);
   background: none;
   color: var(--text-muted);
@@ -4073,9 +4080,14 @@
   gap: var(--space-1);
   min-width: 0;
   padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
   color: var(--text-faint);
+}
+
+.chats-session-search:focus-within {
+  border-bottom-color: var(--text-faint);
 }
 
 .chats-session-search input {

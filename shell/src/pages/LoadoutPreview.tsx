@@ -59,7 +59,7 @@ export function LoadoutPreview({ agentId, variant }: { agentId: string; variant?
       <section className="learned-group loadout-preview loadout-preview-section" aria-label="Briefing preview">
         <SectionHead
           title="Briefing"
-          aside={
+          tip={
             <Tip
               name="About the briefing preview"
               tip={

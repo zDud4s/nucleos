@@ -1098,6 +1098,12 @@ a.ui-button:not(.ui-button-link):is(:hover, :focus-visible) {
   min-height: 1.75rem;
 }
 
+.ui-section-head-tip {
+  display: inline-flex;
+  align-items: center;
+  margin-left: calc(var(--space-1) - var(--space-2));
+}
+
 .ui-section-head-count {
   font-size: var(--text-xs);
   color: var(--text-faint);
