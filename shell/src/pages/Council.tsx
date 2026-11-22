@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { newIdempotencyKey } from "../lib/idempotency";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { canTakeASeat, useAgents } from "../data/agents";
@@ -46,7 +46,6 @@ import {
   ErrorNote,
   PageHeader,
   Panel,
-  Quiet,
   RefusalNote,
   RelativeTime,
   Row,
@@ -54,7 +53,9 @@ import {
   Skeleton,
   StaleNote,
   StateBadge,
+  StateView,
   Tip,
+  useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
 import "./council.css";
@@ -117,7 +118,7 @@ export function Council() {
   return (
     <>
       {councilId !== null && <Crumb to="/council">Councils</Crumb>}
-      <PageHeader title="Council" headline={headlineFor(rows, councils.data !== undefined)} />
+      <PageHeader title="Council" headline={councilId === null ? headlineFor(rows, councils.data !== undefined) : undefined} />
 
       {councilId === null ? (
         <div className="council-index" data-running={rows.some((row) => councilIsAlive(row.status)) || undefined}>
@@ -137,12 +138,19 @@ export function Council() {
           </div>
 
           {councils.data !== undefined && rows.length === 0 && (
-            <Quiet says="No council has met yet">
-              <p>
-                Ask a question above. Each seat answers on its own, and the chair writes one answer. It pays off when
-                a question has no single right answer, such as which of two designs to build.
-              </p>
-            </Quiet>
+            <StateView
+              kind="empty"
+              size="inline"
+              title="No council has met yet"
+              detail="Ask a question above"
+              action={
+                <Button
+                  onClick={() => document.querySelector<HTMLTextAreaElement>(".council-court-page textarea")?.focus()}
+                >
+                  Ask a question
+                </Button>
+              }
+            />
           )}
         </div>
       ) : (
@@ -166,7 +174,13 @@ function headlineFor(rows: CouncilSummary[], answered: boolean): string | undefi
 function ListError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote onRetry={onRetry}>Could not reach the {DAEMON_NAME}: nothing is known about the councils</ErrorNote>
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about the councils"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 
@@ -331,6 +345,8 @@ function ConveneRefusal({ error }: { error: unknown }) {
 /* ------------------------------------------------------------------- list -- */
 
 function CouncilList({ rows, answered }: { rows: CouncilSummary[]; answered: boolean }) {
+  // M1: no skeleton for a read that lands inside the delay.
+  const showSkeleton = useDelayedLoading(!answered);
   if (answered && rows.length === 0) return null;
 
   return (
@@ -339,7 +355,7 @@ function CouncilList({ rows, answered }: { rows: CouncilSummary[]; answered: boo
           line is faint prose about to be replaced by the list; `Quiet` is the
           answer that there is no list, which is the panel's content and is set
           at the rung content is set at. */}
-      {!answered && <Skeleton label="Reading the councils" variant="row" count={3} />}
+      {!answered && showSkeleton && <Skeleton label="Reading the councils" variant="row" count={3} />}
       {rows.length > 0 && (
         <Rows label="Councils">
           {/* Deliberating councils lead (stable sort keeps the daemon's order within each group). */}
@@ -385,10 +401,10 @@ function CouncilRow({ row, readOutcome }: { row: CouncilSummary; readOutcome: bo
   return (
     <Row>
       <Link className="council-row-link" to={`/council/${row.id}`}>
-        <span className="council-row-question">{row.question}</span>
-        <StateBadge domain="council" state={row.status} />
+        <span className="council-row-question" title={row.question}>{row.question}</span>
+        <span className="council-row-outcome" title={second ?? undefined}>{second}</span>
+        <span className="council-row-state"><StateBadge domain="council" state={row.status} /></span>
         <RelativeTime at={row.created_at} />
-        {second !== null && <span className="council-row-outcome">{second}</span>}
       </Link>
     </Row>
   );
@@ -399,15 +415,16 @@ function CouncilRow({ row, readOutcome }: { row: CouncilSummary; readOutcome: bo
 function CouncilDetail({ id }: { id: string }) {
   const council = useCouncil(id);
   const detail = council.data;
+  const showSkeleton = useDelayedLoading(detail === undefined && !council.isError);
 
   if (detail === undefined) {
     return (
       <Panel title="Council">
         {council.isError ? (
-          <DetailError error={council.error} />
-        ) : (
+          <DetailError error={council.error} onRetry={() => void council.refetch()} />
+        ) : showSkeleton ? (
           <Skeleton label="Reading the council" lines={6} />
-        )}
+        ) : null}
       </Panel>
     );
   }
@@ -468,16 +485,20 @@ function CouncilSession({ id, detail }: { id: string; detail: CouncilView }) {
 
   return (
     <>
-      <div className="council-facts">
-        <StateBadge domain="council" state={detail.status} />
-        <span className="council-phase">{progressOf(detail)}</span>
-        <span className="council-phase">
+      <dl className="council-facts">
+        <CouncilFact label="State">
+          <StateBadge domain="council" state={detail.status} />
+        </CouncilFact>
+        <CouncilFact label="Now">{progressOf(detail)}</CouncilFact>
+        <CouncilFact label="Rounds">
           {detail.rounds_run} of {plural(detail.rounds, "round")} run
-        </span>
-        {detail.stopped_early && <span className="council-early">stopped early</span>}
-        <span className="council-chairman">{chairmanLine(detail)}</span>
-        <RelativeTime at={detail.created_at} />
-      </div>
+          {detail.stopped_early && <span className="council-early">stopped early</span>}
+        </CouncilFact>
+        <CouncilFact label="Chair">{chairmanLine(detail)}</CouncilFact>
+        <CouncilFact label="Convened">
+          <RelativeTime at={detail.created_at} />
+        </CouncilFact>
+      </dl>
 
       <section className="council-court-page" aria-label="Court">
         <Courtroom
@@ -529,7 +550,17 @@ function CouncilSession({ id, detail }: { id: string; detail: CouncilView }) {
   );
 }
 
-function DetailError({ error }: { error: unknown }) {
+/** One label over its value, the council's facts strip (the `Fact` grammar of the run page, laid across). */
+function CouncilFact({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="council-fact">
+      <dt>{label}</dt>
+      <dd>{children}</dd>
+    </div>
+  );
+}
+
+function DetailError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) {
     return (
       <RefusalNote
@@ -538,7 +569,15 @@ function DetailError({ error }: { error: unknown }) {
       />
     );
   }
-  return <ErrorNote>Could not reach the {DAEMON_NAME}: nothing is known about this council</ErrorNote>;
+  return (
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about this council"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
+  );
 }
 
 function CancelRefusal({ error }: { error: unknown }) {

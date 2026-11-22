@@ -783,6 +783,27 @@ function ago(ms: number): string {
   return new Date(NOW - ms).toISOString();
 }
 
+/* The council page's fixtures: one finished council with three seats and a verdict, one still deliberating. */
+const COUNCIL_SEAT = (idx: number, ref: string, answer: string) => ({
+  seat_idx: idx, kind: "model", ref, agent_id: null, agent_name: null, role: null,
+  steps: [{ round: 0, phase: "answer", run_id: 900700 + idx, status: "ok", error: null, answer, critique: null, changed: null, why: null }],
+});
+const COUNCILS = [
+  { id: "11", created_at: ago(3 * HOUR), question: "Which of the two designs should the mail sync use: polling or push?", status: "done", rounds: 1, rounds_run: 1, current_round: 1, current_phase: "synthesis" },
+  { id: "12", created_at: ago(9 * MINUTE), question: "Should the week's proposals be ranked before the morning digest?", status: "running", rounds: 2, rounds_run: 0, current_round: 1, current_phase: "critique" },
+];
+const COUNCIL_VIEW = {
+  ...COUNCILS[0], stopped_early: false, error: null, chairman_kind: "model", chairman_ref: "opus", chairman_agent_id: null, chairman_agent_name: null,
+  agreement: null, leaderboard: [], leaderboard_by_round: [], agreement_by_round: [], ballot_rounds: [], synthesis_run_id: null,
+  synthesis: "Use push where the server offers it and fall back to polling every minute.", synthesis_structured: null, synthesis_status: "ok", anon_map: {},
+  seats: [
+    COUNCIL_SEAT(0, "opus", "Push, with a polling fallback."),
+    COUNCIL_SEAT(1, "sonnet", "Polling is simpler and enough."),
+    COUNCIL_SEAT(2, "haiku", "Push, because latency matters."),
+  ],
+};
+const COUNCIL_CONFIG = { configured: true, default_rounds: 1, max_rounds: 3, roles: ["skeptic", "fact_checker"], default_roster: { chairman: { kind: "model", ref: "opus" }, members: [{ kind: "model", ref: "opus" }, { kind: "model", ref: "sonnet" }, { kind: "model", ref: "haiku" }] } };
+
 /* -------------------------------------------------------- the departments -- */
 
 function team(overrides: Partial<TeamView>): TeamView {
@@ -4743,6 +4764,9 @@ export function answer(path: string, init?: RequestInit): unknown {
   if (path === "/capture-requests?state=all") return OPEN_CAPTURES;
   const ownerNote = /^\/owner-notes\/(\d+)$/.exec(path);
   if (ownerNote !== null && init?.method === undefined) return noteDetail(Number(ownerNote[1]));
+  if (path === "/council") return COUNCILS;
+  if (path === "/council/config") return COUNCIL_CONFIG;
+  if (path === "/council/11") return COUNCIL_VIEW;
   if (path === "/proposals") return PROPOSALS;
   if (path === "/proposals/team-actions") return TEAM_ACTION_PROPOSALS;
   if (path === "/proposals/recruits") return RECRUITS;
