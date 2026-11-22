@@ -30,6 +30,8 @@ pub const ON_API_KEY_KIND: &str = "run_on_api_key";
 pub const ON_SUBSCRIPTION_KIND: &str = "run_on_subscription";
 /// A turn ended on the API's 429: the credential's usage limit is reached.
 pub const RATE_LIMITED_KIND: &str = "run_rate_limited";
+/// An engine's stream said its credentials were refused.
+pub const REFUSED_KIND: &str = "run_auth_refused";
 
 /// What a run told the watch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,9 +43,15 @@ pub enum AuthSignal {
     /// A pooled account's turn ended on a limit: the account to mark exhausted, and when the CLI
     /// said it resets. Handled by the watch task, not by [`AuthWatch::on`].
     AccountLimited {
+        /// The engine whose account it is: a pool holds accounts of every engine.
+        engine: &'static str,
         account: String,
         resets_at: Option<chrono::DateTime<chrono::Utc>>,
     },
+    /// An engine's stream said its credentials were refused (`EngineEvent::AuthProblem`).
+    Refused { engine: &'static str, kind: String },
+    /// An engine's turn ended successfully, so its credentials work again.
+    Recovered { engine: &'static str },
 }
 
 /// The watch's memory. `on_key` is `None` until the first `init` since the daemon started.
@@ -51,6 +59,8 @@ pub enum AuthSignal {
 pub struct AuthWatch {
     on_key: Option<bool>,
     limited: bool,
+    /// Engines whose refusal was already announced and which have not succeeded since.
+    refused: Vec<&'static str>,
 }
 
 impl AuthWatch {
@@ -79,6 +89,23 @@ impl AuthWatch {
                 }
             }
             AuthSignal::AccountLimited { .. } => None,
+            AuthSignal::Refused { engine, kind } => {
+                if self.refused.contains(engine) {
+                    return None;
+                }
+                self.refused.push(engine);
+                Some((
+                    REFUSED_KIND,
+                    format!(
+                        "{engine} refused its credentials ({kind}). Runs on it fail until you sign \
+                         in again; nothing switches credential on its own."
+                    ),
+                ))
+            }
+            AuthSignal::Recovered { engine } => {
+                self.refused.retain(|refused| refused != engine);
+                None
+            }
             AuthSignal::TurnEnded {
                 rate_limited: false,
             } => {
@@ -182,8 +209,13 @@ pub fn watch_claude_auth(pool: SqlitePool) {
     tokio::spawn(async move {
         let mut watch = AuthWatch::default();
         while let Some(signal) = rx.recv().await {
-            if let AuthSignal::AccountLimited { account, resets_at } = &signal {
-                mark_account_limited(&pool, account, *resets_at).await;
+            if let AuthSignal::AccountLimited {
+                engine,
+                account,
+                resets_at,
+            } = &signal
+            {
+                mark_account_limited(&pool, engine, account, *resets_at).await;
                 continue;
             }
             if let Some((kind, summary)) = watch.on(&signal) {
@@ -205,6 +237,7 @@ pub fn watch_claude_auth(pool: SqlitePool) {
 /// With no known reset the mark is short, so a bare 429 does not park the account for a window.
 pub(super) async fn mark_account_limited(
     pool: &SqlitePool,
+    engine: &str,
     account: &str,
     resets_at: Option<chrono::DateTime<chrono::Utc>>,
 ) {
@@ -213,8 +246,7 @@ pub(super) async fn mark_account_limited(
     crate::accounts::launch_chat::mark_hit_and_announce(
         pool,
         None,
-        // The watch weighs the Claude CLI's own signals (phase 2 makes the event engine-neutral).
-        crate::engines::CLAUDE,
+        engine,
         &crate::accounts::AccountId(account.to_owned()),
         &hit,
         now,
@@ -226,6 +258,46 @@ pub(super) async fn mark_account_limited(
 pub(super) fn report(signal: AuthSignal) {
     if let Some(sink) = SINK.get() {
         let _ = sink.send(signal);
+    }
+}
+
+/// PURE: the signals one line's events call for, whichever engine wrote it.
+///
+/// A limit marks the run's pooled account (when it ran on one) and a refusal is announced once; a
+/// successful turn clears the refusal. This is the engine-neutral half of the watch: the Claude
+/// loop's own end-of-run classification (a 429 on the `result`, `usage_limit_reset`) stays as the
+/// fallback for a stream that said nothing the parser could read.
+pub(crate) fn stream_signals(
+    engine: &'static str,
+    account: Option<&str>,
+    events: &[crate::engines::events::EngineEvent],
+) -> Vec<AuthSignal> {
+    let facts = super::fold::account_signals(events);
+    let mut signals = Vec::new();
+    if let (Some(resets_at), Some(account)) = (facts.rate_limited, account) {
+        signals.push(AuthSignal::AccountLimited {
+            engine,
+            account: account.to_owned(),
+            resets_at,
+        });
+    }
+    if let Some(kind) = facts.auth_problem {
+        signals.push(AuthSignal::Refused { engine, kind });
+    }
+    if facts.turn_ok {
+        signals.push(AuthSignal::Recovered { engine });
+    }
+    signals
+}
+
+/// Reports what a line's events say about the account behind the run, for any engine.
+pub(crate) fn report_stream(
+    engine: &'static str,
+    account: Option<&str>,
+    events: &[crate::engines::events::EngineEvent],
+) {
+    for signal in stream_signals(engine, account, events) {
+        report(signal);
     }
 }
 
@@ -339,10 +411,72 @@ mod tests {
     fn an_account_limit_signal_is_not_a_feed_row_of_the_watch() {
         let mut watch = AuthWatch::default();
         let signal = AuthSignal::AccountLimited {
+            engine: crate::engines::CLAUDE,
             account: "claude:a".into(),
             resets_at: None,
         };
         assert_eq!(watch.on(&signal), None);
+    }
+
+    /// The same stream facts become the same signals whichever engine wrote them.
+    #[test]
+    fn a_limit_or_refusal_in_either_engines_stream_becomes_a_signal() {
+        use crate::engines::{CLAUDE, CODEX};
+        let signals = |engine: &'static str, line: &str| {
+            let events = super::super::fold::events_of(line).1;
+            stream_signals(engine, Some("acct"), &events)
+        };
+        let claude = signals(
+            CLAUDE,
+            r#"{"type":"result","is_error":true,"api_error_status":429,"result":"API Error: 429"}"#,
+        );
+        assert_eq!(
+            claude,
+            vec![AuthSignal::AccountLimited {
+                engine: CLAUDE,
+                account: "acct".into(),
+                resets_at: None
+            }]
+        );
+        let codex = signals(
+            CODEX,
+            r#"{"type":"error","message":"You've hit your usage limit. Try again in 2 days 3 hours."}"#,
+        );
+        assert!(
+            matches!(&codex[..], [AuthSignal::AccountLimited { engine, resets_at: Some(_), .. }] if *engine == CODEX),
+            "{codex:?}"
+        );
+        let refused = signals(
+            CODEX,
+            r#"{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized"}}"#,
+        );
+        assert!(
+            refused
+                .iter()
+                .any(|s| matches!(s, AuthSignal::Refused { engine, .. } if *engine == CODEX)),
+            "{refused:?}"
+        );
+        // No pooled account: nothing to mark, so no AccountLimited.
+        let events = super::super::fold::events_of(
+            r#"{"type":"error","message":"You've hit your usage limit. Try again in 2 days 3 hours."}"#,
+        )
+        .1;
+        assert!(stream_signals(CODEX, None, &events).is_empty());
+    }
+
+    #[test]
+    fn a_refusal_is_said_once_until_a_turn_succeeds() {
+        let mut watch = AuthWatch::default();
+        let refused = AuthSignal::Refused {
+            engine: crate::engines::CODEX,
+            kind: "unauthorized".into(),
+        };
+        assert_eq!(watch.on(&refused).map(|(kind, _)| kind), Some(REFUSED_KIND));
+        assert_eq!(watch.on(&refused), None);
+        watch.on(&AuthSignal::Recovered {
+            engine: crate::engines::CODEX,
+        });
+        assert!(watch.on(&refused).is_some());
     }
 
     #[tokio::test]
@@ -359,7 +493,7 @@ mod tests {
         crate::storage::MIGRATOR.run(&db).await.unwrap();
         let id = crate::accounts::AccountId("claude:authwatch".into());
         let reset = chrono::Utc::now() + chrono::Duration::hours(2);
-        mark_account_limited(&db, id.as_str(), Some(reset)).await;
+        mark_account_limited(&db, crate::engines::CLAUDE, id.as_str(), Some(reset)).await;
         let stored = crate::accounts::store::live_exhaustions(&db, chrono::Utc::now())
             .await
             .unwrap();
