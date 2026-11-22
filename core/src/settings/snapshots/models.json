@@ -145,7 +145,8 @@
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "x-widget": "local-model"
     },
     "local_base_url": {
       "default": null,
@@ -180,7 +181,7 @@
         "string",
         "null"
       ],
-      "x-widget": "model-picker"
+      "x-widget": "local-model"
     },
     "model_prices": {
       "default": {},
@@ -250,7 +251,8 @@
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "x-widget": "local-model"
     }
   },
   "required": [
