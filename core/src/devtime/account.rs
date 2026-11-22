@@ -49,7 +49,10 @@ pub fn resolve_account(
 ) -> Option<String> {
     let path = parts(transcript);
     let mut best: Option<(usize, &str)> = None;
-    for account in accounts.iter().filter(|a| a.engine == crate::engines::EngineId::CLAUDE.as_str()) {
+    for account in accounts
+        .iter()
+        .filter(|a| a.engine == crate::engines::EngineId::CLAUDE.as_str())
+    {
         let dir = match account.credential_locator.as_deref() {
             Some(locator) if !locator.trim().is_empty() => parts(locator),
             _ => parts(default_dir),
