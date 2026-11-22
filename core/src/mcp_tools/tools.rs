@@ -753,7 +753,12 @@ impl NucleosTools {
                        (default `code`) and `base` are optional. Calling it again with the same \
                        `name` repeats nothing and finishes any step an earlier call did not reach. \
                        Refused when the job is finished, `node_id` is not a node of this tree, or \
-                       the branch is not admitted for disk or slots. `node_id` must be your OWN \
+                       the branch is refused outright. Transient congestion (no free slot, disk) \
+                       is NOT a refusal: it answers 200 {queued:true, pending:true, \
+                       state:\"pending\", reason} and the daemon starts the branch itself when a \
+                       slot frees. `pending` is success: end your turn and wait for the child's \
+                       notification; never `node_close` blocked over it and never sleep or poll \
+                       on it. `node_id` must be your OWN \
                        node (a node opens only its own children). `kind` is `leaf` (default) or \
                        `orchestrator`: start a piece as an orchestrator only when its \
                        `estimate_tokens` exceeds the leaf budget (120000); pass `estimate_tokens` \
