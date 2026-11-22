@@ -11,11 +11,11 @@ use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::entries::new_entry_id;
-use super::paths::{is_link, safe_rel_path};
 pub use super::file_sync::{
     AppendOutcome, FileVersion, Head, MaterializeReport, VersionClass, append_on_central,
     classify_version, get_version, ingest_version, materialize,
 };
+use super::paths::{is_link, safe_rel_path};
 use crate::central::role::{self, Role};
 use crate::central::{LINK_KEY, outbox, readonly};
 use crate::governance::redact::redact_secrets;

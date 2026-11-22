@@ -8,10 +8,10 @@ use std::time::UNIX_EPOCH;
 use sha2::{Digest, Sha256};
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 
-use super::files::{CONTEXT_FILE_KIND, MAX_FILE_BYTES, ScanError, now_rfc3339, sha256_hex};
 use super::files::write_state;
-use super::paths::{safe_join, safe_rel_path};
+use super::files::{CONTEXT_FILE_KIND, MAX_FILE_BYTES, ScanError, now_rfc3339, sha256_hex};
 use super::log;
+use super::paths::{safe_join, safe_rel_path};
 use crate::central::role::{self, Role};
 use crate::central::{payload, registry};
 use crate::governance::redact::redact_secrets;
@@ -112,16 +112,33 @@ pub(super) async fn insert_pending(
 
 /// One stored version by id (the outbox payload builder reads it).
 pub async fn get_version(pool: &SqlitePool, version_id: &str) -> sqlx::Result<Option<FileVersion>> {
-    let row: Option<(String, String, String, String, String, String, Option<String>, String)> =
-        sqlx::query_as(
-            "SELECT version_id, project_id, rel_path, sha256, content, origin_machine_id, \
+    let row: Option<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+    )> = sqlx::query_as(
+        "SELECT version_id, project_id, rel_path, sha256, content, origin_machine_id, \
              parent_version_id, created_at FROM context_files WHERE version_id = ?",
-        )
-        .bind(version_id)
-        .fetch_optional(pool)
-        .await?;
+    )
+    .bind(version_id)
+    .fetch_optional(pool)
+    .await?;
     Ok(row.map(
-        |(version_id, project_id, rel_path, sha256, content, origin_machine_id, parent, created)| {
+        |(
+            version_id,
+            project_id,
+            rel_path,
+            sha256,
+            content,
+            origin_machine_id,
+            parent,
+            created,
+        )| {
             FileVersion {
                 version_id,
                 project_id,
@@ -180,10 +197,11 @@ async fn append_in(
         i64::from(fork),
     )
     .await?;
-    let central_seq: i64 = sqlx::query_scalar("SELECT central_seq FROM context_log WHERE item_id = ?")
-        .bind(&v.version_id)
-        .fetch_one(&mut *conn)
-        .await?;
+    let central_seq: i64 =
+        sqlx::query_scalar("SELECT central_seq FROM context_log WHERE item_id = ?")
+            .bind(&v.version_id)
+            .fetch_one(&mut *conn)
+            .await?;
     sqlx::query(
         "INSERT INTO context_files \
          (version_id, project_id, project_uid, rel_path, sha256, content, origin_machine_id, \
@@ -262,7 +280,10 @@ struct Stored {
 }
 
 fn bytes_sha(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn origin_tag(machine: &str) -> String {
@@ -276,7 +297,11 @@ fn origin_tag(machine: &str) -> String {
 
 /// Writes `content` to `rel` under `state_dir` through `safe_join` (checked again once the parent
 /// directories exist). Returns `(mtime_ns, size)` of what was written, `None` when refused.
-async fn write_safe(state_dir: &Path, rel: &str, content: &str) -> Result<Option<(i64, i64)>, ScanError> {
+async fn write_safe(
+    state_dir: &Path,
+    rel: &str,
+    content: &str,
+) -> Result<Option<(i64, i64)>, ScanError> {
     let Ok(path) = safe_join(state_dir, rel) else {
         tracing::warn!(rel, "materialize refused a path");
         return Ok(None);
@@ -368,7 +393,12 @@ pub async fn materialize(
             by_path.push((rel, Vec::new()));
         }
         if let Some((_, list)) = by_path.last_mut() {
-            list.push(Stored { sha256, content, origin_machine_id, fork: fork != 0 });
+            list.push(Stored {
+                sha256,
+                content,
+                origin_machine_id,
+                fork: fork != 0,
+            });
         }
     }
     for (rel, list) in by_path {
@@ -384,8 +414,16 @@ pub async fn materialize(
             continue;
         }
         if let Some(head) = list.iter().rev().find(|s| !s.fork) {
-            apply_head(pool, project_id, uid.as_deref(), state_dir, &rel, head, &mut report)
-                .await?;
+            apply_head(
+                pool,
+                project_id,
+                uid.as_deref(),
+                state_dir,
+                &rel,
+                head,
+                &mut report,
+            )
+            .await?;
         }
         let mut newest: Vec<&Stored> = Vec::new();
         for fork in list.iter().filter(|s| s.fork) {
@@ -501,7 +539,10 @@ mod tests {
     }
 
     fn head(id: &str, content: &str) -> Head {
-        Head { version_id: id.into(), sha256: sha256_hex(content) }
+        Head {
+            version_id: id.into(),
+            sha256: sha256_hex(content),
+        }
     }
 
     /// A replicated version on a node: `central_seq` set, `fork` as given.
@@ -544,14 +585,19 @@ mod tests {
     async fn central_with_uid() -> (SqlitePool, String) {
         let pool = crate::testdb::fresh_pool().await;
         role::set(&pool, Role::Central).await.unwrap();
-        let uid = registry::assign(&pool, "app", Some(REMOTE), "node-a", T).await.unwrap();
+        let uid = registry::assign(&pool, "app", Some(REMOTE), "node-a", T)
+            .await
+            .unwrap();
         (pool, uid)
     }
 
     #[test]
     fn classify_version_covers_first_fast_forward_fork_and_duplicate() {
         let h = head("v1", "one");
-        assert_eq!(classify_version(None, &version("v2", "plans/a.md", "two", None)), VersionClass::First);
+        assert_eq!(
+            classify_version(None, &version("v2", "plans/a.md", "two", None)),
+            VersionClass::First
+        );
         assert_eq!(
             classify_version(Some(&h), &version("v2", "plans/a.md", "two", Some("v1"))),
             VersionClass::FastForward
@@ -570,26 +616,56 @@ mod tests {
     async fn a_version_whose_parent_is_not_the_head_is_a_fork_and_the_older_ones_stay_stored() {
         let (pool, uid) = central_with_uid().await;
         let mut tx = pool.begin().await.unwrap();
-        let first = append_on_central(&mut tx, &uid, &version("v1", "plans/a.md", "base", None)).await.unwrap();
-        let a = append_on_central(&mut tx, &uid, &version("v2", "plans/a.md", "from a", Some("v1"))).await.unwrap();
-        let b = append_on_central(&mut tx, &uid, &version("v3", "plans/a.md", "from b", Some("v1"))).await.unwrap();
+        let first = append_on_central(&mut tx, &uid, &version("v1", "plans/a.md", "base", None))
+            .await
+            .unwrap();
+        let a = append_on_central(
+            &mut tx,
+            &uid,
+            &version("v2", "plans/a.md", "from a", Some("v1")),
+        )
+        .await
+        .unwrap();
+        let b = append_on_central(
+            &mut tx,
+            &uid,
+            &version("v3", "plans/a.md", "from b", Some("v1")),
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         assert!(matches!(first, AppendOutcome::Appended { fork: false, .. }));
         assert!(matches!(a, AppendOutcome::Appended { fork: false, .. }));
         assert!(matches!(b, AppendOutcome::Appended { fork: true, .. }));
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM context_files").await, 3);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM context_log WHERE fork = 1").await, 1);
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM context_log WHERE fork = 1").await,
+            1
+        );
         let mut conn = pool.acquire().await.unwrap();
-        assert_eq!(head_in(&mut conn, &uid, "plans/a.md").await.unwrap().unwrap().version_id, "v2");
+        assert_eq!(
+            head_in(&mut conn, &uid, "plans/a.md")
+                .await
+                .unwrap()
+                .unwrap()
+                .version_id,
+            "v2"
+        );
     }
 
     #[tokio::test]
     async fn identical_first_versions_from_two_nodes_are_not_a_fork_and_a_replay_is_a_no_op() {
         let (pool, uid) = central_with_uid().await;
         let mut tx = pool.begin().await.unwrap();
-        append_on_central(&mut tx, &uid, &version("v1", "plans/a.md", "same", None)).await.unwrap();
-        let second = append_on_central(&mut tx, &uid, &version("v2", "plans/a.md", "same", None)).await.unwrap();
-        let replay = append_on_central(&mut tx, &uid, &version("v1", "plans/a.md", "same", None)).await.unwrap();
+        append_on_central(&mut tx, &uid, &version("v1", "plans/a.md", "same", None))
+            .await
+            .unwrap();
+        let second = append_on_central(&mut tx, &uid, &version("v2", "plans/a.md", "same", None))
+            .await
+            .unwrap();
+        let replay = append_on_central(&mut tx, &uid, &version("v1", "plans/a.md", "same", None))
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
         assert_eq!(second, AppendOutcome::Duplicate);
         assert_eq!(replay, AppendOutcome::Duplicate);
@@ -603,16 +679,33 @@ mod tests {
         role::set(&pool, Role::Central).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), "plans/a.md", "one");
-        super::super::files::scan(&pool, "app", dir.path()).await.unwrap();
+        super::super::files::scan(&pool, "app", dir.path())
+            .await
+            .unwrap();
         let (seq, uid): (Option<i64>, Option<String>) =
-            sqlx::query_as("SELECT central_seq, project_uid FROM context_files").fetch_one(&pool).await.unwrap();
+            sqlx::query_as("SELECT central_seq, project_uid FROM context_files")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(seq.is_some() && uid.is_some());
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM context_log WHERE kind = 'context_file'").await, 1);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM context_log WHERE kind = 'context_file'"
+            )
+            .await,
+            1
+        );
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM outbox").await, 0);
         // A second edit fast-forwards from the head.
         put(dir.path(), "plans/a.md", "two!");
-        super::super::files::scan(&pool, "app", dir.path()).await.unwrap();
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM context_files WHERE fork = 0").await, 2);
+        super::super::files::scan(&pool, "app", dir.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM context_files WHERE fork = 0").await,
+            2
+        );
     }
 
     fn rules() -> Rules {
@@ -639,10 +732,16 @@ mod tests {
     }
 
     async fn push(pool: &SqlitePool, machine: &str, items: &[Item]) -> usize {
-        ingest::apply(pool, &rules(), machine, crate::central::PROTOCOL_VERSION, items)
-            .await
-            .unwrap()
-            .len()
+        ingest::apply(
+            pool,
+            &rules(),
+            machine,
+            crate::central::PROTOCOL_VERSION,
+            items,
+        )
+        .await
+        .unwrap()
+        .len()
     }
 
     #[tokio::test]
@@ -657,9 +756,14 @@ mod tests {
         ];
         assert_eq!(push(&pool, "node-a", &items).await, 5);
         let rels: Vec<String> = sqlx::query_scalar("SELECT rel_path FROM context_files")
-            .fetch_all(&pool).await.unwrap();
+            .fetch_all(&pool)
+            .await
+            .unwrap();
         assert_eq!(rels, vec!["specs/ok.md".to_owned()]);
-        let sha: String = sqlx::query_scalar("SELECT sha256 FROM context_files").fetch_one(&pool).await.unwrap();
+        let sha: String = sqlx::query_scalar("SELECT sha256 FROM context_files")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(sha, sha256_hex("fine"));
     }
 
@@ -667,16 +771,30 @@ mod tests {
     async fn an_ingested_file_with_a_secret_is_quarantined_acked_and_not_logged() {
         let (pool, _uid) = central_with_uid().await;
         let secret = "key sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
-        assert_eq!(push(&pool, "node-a", &[file_item("v1", "notes/n.md", secret, None)]).await, 1);
+        assert_eq!(
+            push(
+                &pool,
+                "node-a",
+                &[file_item("v1", "notes/n.md", secret, None)]
+            )
+            .await,
+            1
+        );
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM context_files").await, 0);
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM context_log").await, 0);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM context_quarantine").await, 1);
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM context_quarantine").await,
+            1
+        );
     }
 
     #[tokio::test]
     async fn a_file_for_an_unknown_project_is_not_acked() {
         let pool = crate::testdb::fresh_pool().await;
-        assert_eq!(push(&pool, "node-a", &[file_item("v1", "plans/a.md", "x", None)]).await, 0);
+        assert_eq!(
+            push(&pool, "node-a", &[file_item("v1", "plans/a.md", "x", None)]).await,
+            0
+        );
     }
 
     #[tokio::test]
@@ -684,13 +802,33 @@ mod tests {
         let (pool, _uid) = central_with_uid().await;
         // The central's own machine holds `app` too, so materialize finds the uid.
         let own = crate::machine_id::get_or_create(&pool).await.unwrap();
-        registry::assign(&pool, "app", Some(REMOTE), &own, T).await.unwrap();
-        registry::assign(&pool, "app", Some(REMOTE), "node-b", T).await.unwrap();
-        push(&pool, "node-a", &[file_item("a1", "plans/a.md", "from a", None)]).await;
-        push(&pool, "node-b", &[file_item("b1", "specs/b.md", "from b", None)]).await;
+        registry::assign(&pool, "app", Some(REMOTE), &own, T)
+            .await
+            .unwrap();
+        registry::assign(&pool, "app", Some(REMOTE), "node-b", T)
+            .await
+            .unwrap();
+        push(
+            &pool,
+            "node-a",
+            &[file_item("a1", "plans/a.md", "from a", None)],
+        )
+        .await;
+        push(
+            &pool,
+            "node-b",
+            &[file_item("b1", "specs/b.md", "from b", None)],
+        )
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let report = materialize(&pool, "app", dir.path()).await.unwrap();
-        assert_eq!(report, MaterializeReport { written: 2, conflicts: 0 });
+        assert_eq!(
+            report,
+            MaterializeReport {
+                written: 2,
+                conflicts: 0
+            }
+        );
         assert_eq!(read(dir.path(), "plans/a.md"), "from a");
         assert_eq!(read(dir.path(), "specs/b.md"), "from b");
     }
@@ -699,13 +837,27 @@ mod tests {
     async fn the_file_payload_carries_no_absolute_path_and_the_builder_returns_it() {
         let pool = crate::testdb::fresh_pool().await;
         let dir = tempfile::tempdir().unwrap();
-        crate::central::meta_set(&pool, crate::central::LINK_KEY, "https://c.example").await.unwrap();
+        crate::central::meta_set(&pool, crate::central::LINK_KEY, "https://c.example")
+            .await
+            .unwrap();
         put(dir.path(), "plans/a.md", "one");
-        super::super::files::scan(&pool, "app", dir.path()).await.unwrap();
+        super::super::files::scan(&pool, "app", dir.path())
+            .await
+            .unwrap();
         let queued: (String, String, i64) =
-            sqlx::query_as("SELECT kind, source_id, seq FROM outbox").fetch_one(&pool).await.unwrap();
-        let pending = crate::central::outbox::Pending { kind: queued.0, source_id: queued.1, seq: queued.2 };
-        let value = payload::build(&pool, &pending).await.unwrap().expect("a payload");
+            sqlx::query_as("SELECT kind, source_id, seq FROM outbox")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let pending = crate::central::outbox::Pending {
+            kind: queued.0,
+            source_id: queued.1,
+            seq: queued.2,
+        };
+        let value = payload::build(&pool, &pending)
+            .await
+            .unwrap()
+            .expect("a payload");
         assert_eq!(value["rel_path"], "plans/a.md");
         assert_eq!(value["content"], "one");
         assert_eq!(value["slug"], "app");
@@ -723,10 +875,18 @@ mod tests {
         assert_eq!((r.written, r.conflicts), (1, 0));
         assert_eq!(read(dir.path(), "plans/a.md"), "one");
         // The next scan does not re-version it.
-        let scanned = super::super::files::scan(&pool, "app", dir.path()).await.unwrap();
+        let scanned = super::super::files::scan(&pool, "app", dir.path())
+            .await
+            .unwrap();
         assert_eq!(scanned.versioned, 0);
         // An unedited file is overwritten by a newer head.
-        replicated(&pool, &version("v2", "plans/a.md", "two!", Some("v1")), 2, false).await;
+        replicated(
+            &pool,
+            &version("v2", "plans/a.md", "two!", Some("v1")),
+            2,
+            false,
+        )
+        .await;
         let r = materialize(&pool, "app", dir.path()).await.unwrap();
         assert_eq!((r.written, r.conflicts), (1, 0));
         assert_eq!(read(dir.path(), "plans/a.md"), "two!");
@@ -739,16 +899,34 @@ mod tests {
         replicated(&pool, &version("v1", "plans/a.md", "one", None), 1, false).await;
         materialize(&pool, "app", dir.path()).await.unwrap();
         put(dir.path(), "plans/a.md", "my edit");
-        replicated(&pool, &version("v2", "plans/a.md", "theirs", Some("v1")), 2, false).await;
+        replicated(
+            &pool,
+            &version("v2", "plans/a.md", "theirs", Some("v1")),
+            2,
+            false,
+        )
+        .await;
         let r = materialize(&pool, "app", dir.path()).await.unwrap();
         assert_eq!((r.written, r.conflicts), (0, 1));
         assert_eq!(read(dir.path(), "plans/a.md"), "my edit");
         assert_eq!(read(dir.path(), "plans/a.md.from-1a2b3c4d"), "theirs");
         // Not rewritten on the next tick, and the copy is not versioned by a scan.
-        assert_eq!(materialize(&pool, "app", dir.path()).await.unwrap(), MaterializeReport::default());
-        let scanned = super::super::files::scan(&pool, "app", dir.path()).await.unwrap();
+        assert_eq!(
+            materialize(&pool, "app", dir.path()).await.unwrap(),
+            MaterializeReport::default()
+        );
+        let scanned = super::super::files::scan(&pool, "app", dir.path())
+            .await
+            .unwrap();
         assert_eq!(scanned.versioned, 1);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM context_files WHERE content = 'theirs'").await, 1);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM context_files WHERE content = 'theirs'"
+            )
+            .await,
+            1
+        );
     }
 
     #[tokio::test]
@@ -757,7 +935,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let secret = "key sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
         put(dir.path(), "notes/n.md", secret);
-        let r = super::super::files::scan(&pool, "app", dir.path()).await.unwrap();
+        let r = super::super::files::scan(&pool, "app", dir.path())
+            .await
+            .unwrap();
         assert_eq!(r.quarantined, 1);
         replicated(&pool, &version("v1", "notes/n.md", "clean", None), 1, false).await;
         let r = materialize(&pool, "app", dir.path()).await.unwrap();
@@ -772,10 +952,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), "plans/a.md", "same");
         replicated(&pool, &version("v1", "plans/a.md", "same", None), 1, false).await;
-        assert_eq!(materialize(&pool, "app", dir.path()).await.unwrap(), MaterializeReport::default());
+        assert_eq!(
+            materialize(&pool, "app", dir.path()).await.unwrap(),
+            MaterializeReport::default()
+        );
         assert!(!dir.path().join("plans/a.md.from-1a2b3c4d").exists());
         // The state was refreshed: a scan has nothing new to version.
-        assert_eq!(super::super::files::scan(&pool, "app", dir.path()).await.unwrap().versioned, 0);
+        assert_eq!(
+            super::super::files::scan(&pool, "app", dir.path())
+                .await
+                .unwrap()
+                .versioned,
+            0
+        );
     }
 
     #[tokio::test]
@@ -784,7 +973,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut slow = version("v2", "plans/a.md", "later in seq", Some("v1"));
         slow.created_at = "2020-01-01T00:00:00.000Z".into();
-        replicated(&pool, &version("v1", "plans/a.md", "older seq", None), 1, false).await;
+        replicated(
+            &pool,
+            &version("v1", "plans/a.md", "older seq", None),
+            1,
+            false,
+        )
+        .await;
         replicated(&pool, &slow, 2, false).await;
         materialize(&pool, "app", dir.path()).await.unwrap();
         assert_eq!(read(dir.path(), "plans/a.md"), "later in seq");
@@ -795,9 +990,20 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), "plans/a.md", "pending");
-        super::super::files::scan(&pool, "app", dir.path()).await.unwrap();
-        replicated(&pool, &version("v9", "plans/a.md", "remote", None), 1, false).await;
-        assert_eq!(materialize(&pool, "app", dir.path()).await.unwrap(), MaterializeReport::default());
+        super::super::files::scan(&pool, "app", dir.path())
+            .await
+            .unwrap();
+        replicated(
+            &pool,
+            &version("v9", "plans/a.md", "remote", None),
+            1,
+            false,
+        )
+        .await;
+        assert_eq!(
+            materialize(&pool, "app", dir.path()).await.unwrap(),
+            MaterializeReport::default()
+        );
         assert_eq!(read(dir.path(), "plans/a.md"), "pending");
         assert!(!dir.path().join("plans/a.md.from-1a2b3c4d").exists());
     }
@@ -835,8 +1041,17 @@ mod tests {
     async fn a_refused_stored_path_is_never_written() {
         let pool = crate::testdb::fresh_pool().await;
         let dir = tempfile::tempdir().unwrap();
-        replicated(&pool, &version("v1", "plans/../escape.md", "x", None), 1, false).await;
-        assert_eq!(materialize(&pool, "app", dir.path()).await.unwrap(), MaterializeReport::default());
+        replicated(
+            &pool,
+            &version("v1", "plans/../escape.md", "x", None),
+            1,
+            false,
+        )
+        .await;
+        assert_eq!(
+            materialize(&pool, "app", dir.path()).await.unwrap(),
+            MaterializeReport::default()
+        );
         assert!(!dir.path().join("escape.md").exists());
     }
 }
