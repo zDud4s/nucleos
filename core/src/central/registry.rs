@@ -177,6 +177,27 @@ pub(crate) async fn slug_and_remote(
         .await
 }
 
+/// The uid already registered for `project_id` on this machine, or `None`. Never writes, so a read
+/// path can use it. Keyed on slug and own machine only: two own-machine projects of one slug
+/// (one with a remote, one without) resolve to the one seen last, since telling them apart needs
+/// the project's remote, which only a git call on its root yields (the mint path does that).
+pub(crate) async fn known_uid_for_local_project(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> sqlx::Result<Option<String>> {
+    let own = crate::machine_id::get_or_create(pool).await?;
+    sqlx::query_scalar(
+        "SELECT p.project_uid FROM central_projects p
+         JOIN central_project_nodes n ON n.project_uid = p.project_uid
+         WHERE p.slug = ? AND n.machine_id = ?
+         ORDER BY n.last_seen DESC, p.project_uid LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(&own)
+    .fetch_optional(pool)
+    .await
+}
+
 /// The uid of a project of this daemon when it is the central: the one registered for its own
 /// machine under that slug (a project with a remote shares the uid every node holding the same
 /// remote has), else minted now from the project's own remote (none: a `(slug, NULL)` project of
@@ -189,16 +210,7 @@ pub async fn uid_for_local_project(
         return Ok(None);
     }
     let own = crate::machine_id::get_or_create(pool).await?;
-    let known: Option<String> = sqlx::query_scalar(
-        "SELECT p.project_uid FROM central_projects p
-         JOIN central_project_nodes n ON n.project_uid = p.project_uid
-         WHERE p.slug = ? AND n.machine_id = ?
-         ORDER BY n.last_seen DESC, p.project_uid LIMIT 1",
-    )
-    .bind(project_id)
-    .bind(&own)
-    .fetch_optional(pool)
-    .await?;
+    let known = known_uid_for_local_project(pool, project_id).await?;
     if known.is_some() {
         return Ok(known);
     }

@@ -210,9 +210,78 @@ async fn key_for(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Key> {
     if role::get(pool).await? == Role::Central
         && let Some(uid) = registry::uid_for_local_project(pool, project_id).await?
     {
+        let mut tx = pool.begin().await?;
+        adopt_unkeyed_in(&mut tx, &uid, project_id).await?;
+        tx.commit().await?;
         return Ok(Key::Uid(uid));
     }
     Ok(Key::Project(project_id.to_owned()))
+}
+
+/// `key_for` for a read: never mints a uid. A project with none yet holds only `project_id`-keyed
+/// rows. One that has a uid first adopts any rows written before this machine became central.
+async fn key_for_read(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Key> {
+    if role::get(pool).await? == Role::Central
+        && let Some(uid) = registry::known_uid_for_local_project(pool, project_id).await?
+    {
+        let mut tx = pool.begin().await?;
+        adopt_unkeyed_in(&mut tx, &uid, project_id).await?;
+        tx.commit().await?;
+        return Ok(Key::Uid(uid));
+    }
+    Ok(Key::Project(project_id.to_owned()))
+}
+
+/// Entries of `project_id` written while this machine was a node or standalone carry no
+/// `project_uid` and are not in the central log, so uid-keyed reads hide them and no node pulls
+/// them. Give each the uid and log it. A second call finds no unkeyed row, so it is a no-op, and
+/// the log's `item_id` uniqueness covers an entry that was already logged.
+async fn adopt_unkeyed_in(
+    conn: &mut SqliteConnection,
+    project_uid: &str,
+    project_id: &str,
+) -> sqlx::Result<()> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM context_entries e \
+         WHERE e.project_id = ? AND e.project_uid IS NULL ORDER BY e.created_at, e.entry_id"
+    );
+    // Safe: `sql` is built only from compile-time constants; caller data goes through binds.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(project_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    for row in &rows {
+        let e = entry_of(row)?;
+        sqlx::query("UPDATE context_entries SET project_uid = ? WHERE entry_id = ?")
+            .bind(project_uid)
+            .bind(&e.entry_id)
+            .execute(&mut *conn)
+            .await?;
+        log_entry(conn, project_uid, &e).await?;
+    }
+    Ok(())
+}
+
+async fn log_entry(
+    conn: &mut SqliteConnection,
+    project_uid: &str,
+    e: &Entry,
+) -> sqlx::Result<()> {
+    let (slug, remote) = registry::slug_and_remote(conn, project_uid)
+        .await?
+        .unwrap_or_else(|| (e.project_id.clone(), None));
+    let payload = payload::entry_json(e, &slug, remote.as_deref()).to_string();
+    log::log_insert(
+        conn,
+        project_uid,
+        CONTEXT_ENTRY_KIND,
+        &e.entry_id,
+        &e.origin_machine_id,
+        &payload,
+        0,
+    )
+    .await?;
+    Ok(())
 }
 
 /// Writes an entry authored or imported on this machine, through the path its role calls for: the
@@ -227,7 +296,10 @@ pub(super) async fn store_local(pool: &SqlitePool, e: &Entry) -> sqlx::Result<In
     let machine = crate::machine_id::get_or_create(pool).await?;
     let mut tx = pool.begin().await?;
     let outcome = match uid {
-        Some(uid) => store_on_central_in(&mut tx, &uid, e).await?,
+        Some(uid) => {
+            adopt_unkeyed_in(&mut tx, &uid, &e.project_id).await?;
+            store_on_central_in(&mut tx, &uid, e).await?
+        }
         None => insert_local_in(&mut tx, e, &machine).await?,
     };
     tx.commit().await?;
@@ -282,20 +354,7 @@ pub(crate) async fn store_on_central_in(
 ) -> sqlx::Result<InsertOutcome> {
     let outcome = insert_remote_in(conn, e, Some(project_uid)).await?;
     if outcome != InsertOutcome::Quarantined {
-        let (slug, remote) = registry::slug_and_remote(conn, project_uid)
-            .await?
-            .unwrap_or_else(|| (e.project_id.clone(), None));
-        let payload = payload::entry_json(e, &slug, remote.as_deref()).to_string();
-        log::log_insert(
-            conn,
-            project_uid,
-            CONTEXT_ENTRY_KIND,
-            &e.entry_id,
-            &e.origin_machine_id,
-            &payload,
-            0,
-        )
-        .await?;
+        log_entry(conn, project_uid, e).await?;
     }
     Ok(outcome)
 }
@@ -419,7 +478,7 @@ pub async fn live(
     project_id: &str,
     kind: EntryKind,
 ) -> sqlx::Result<Vec<Entry>> {
-    list(pool, &key_for(pool, project_id).await?, kind, false).await
+    list(pool, &key_for_read(pool, project_id).await?, kind, false).await
 }
 
 /// The archive: entries some other entry supersedes, in the same order.
@@ -428,7 +487,7 @@ pub async fn superseded(
     project_id: &str,
     kind: EntryKind,
 ) -> sqlx::Result<Vec<Entry>> {
-    list(pool, &key_for(pool, project_id).await?, kind, true).await
+    list(pool, &key_for_read(pool, project_id).await?, kind, true).await
 }
 
 /// `live` for a project named by its uid: the central's key, whether or not it has a local row.
@@ -800,6 +859,64 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn entries_from_before_the_role_became_central_are_adopted_and_logged_once() {
+        let pool = crate::testdb::fresh_pool().await;
+        let a = append(&pool, "p", EntryKind::Memory, "t", "one", &[])
+            .await
+            .unwrap();
+        let b = append(&pool, "p", EntryKind::Memory, "t", "two", &[])
+            .await
+            .unwrap();
+        assert_eq!(count(&pool, "context_log").await, 0);
+
+        let (_, uid) = as_central(&pool).await;
+        let mut ids: Vec<_> = live(&pool, "p", EntryKind::Memory)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.entry_id)
+            .collect();
+        ids.sort();
+        let mut want = vec![a.entry_id.clone(), b.entry_id.clone()];
+        want.sort();
+        assert_eq!(ids, want);
+        assert_eq!(live_by_uid(&pool, &uid, EntryKind::Memory).await.unwrap().len(), 2);
+        assert_eq!(count(&pool, "context_log").await, 2);
+
+        // A second read and a write on the central log nothing again.
+        live(&pool, "p", EntryKind::Memory).await.unwrap();
+        append(&pool, "p", EntryKind::Memory, "t", "three", &[])
+            .await
+            .unwrap();
+        assert_eq!(count(&pool, "context_log").await, 3);
+        let nulls: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM context_entries WHERE project_uid IS NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(nulls, 0);
+    }
+
+    #[tokio::test]
+    async fn a_read_on_the_central_leaves_the_registry_unchanged() {
+        let pool = crate::testdb::fresh_pool().await;
+        append(&pool, "p", EntryKind::Memory, "t", "one", &[])
+            .await
+            .unwrap();
+        crate::central::role::set(&pool, crate::central::role::Role::Central)
+            .await
+            .unwrap();
+        let before = count(&pool, "central_projects").await;
+        let nodes = count(&pool, "central_project_nodes").await;
+        let rows = live(&pool, "p", EntryKind::Memory).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(superseded(&pool, "p", EntryKind::Memory).await.unwrap().len(), 0);
+        assert_eq!(count(&pool, "central_projects").await, before);
+        assert_eq!(count(&pool, "central_project_nodes").await, nodes);
+        assert_eq!(count(&pool, "context_log").await, 0);
     }
 
     #[tokio::test]
