@@ -57,13 +57,15 @@ import {
   FilterBar,
   FEED_LANES,
   PageHeader,
-  Quiet,
   RefusalNote,
   Segmented,
   Skeleton,
   StaleNote,
   Select,
   StateBadge,
+  StateView,
+  Tip,
+  useDelayedLoading,
   feedGravityOf,
   feedGravityTone,
   type FeedGravity,
@@ -802,6 +804,7 @@ function SearchResults({
   onBack: () => void;
 }) {
   const rows = query.data;
+  const showSkeleton = useDelayedLoading(rows === undefined && !query.isError);
   const days = useMemo(
     () =>
       buildFeedDays(rows ?? [], {
@@ -818,8 +821,11 @@ function SearchResults({
     <>
       <p className="feed-frozen">
         <span className="feed-frozen-text">
-          This is a search, so the {DAEMON_NAME} is answering about the past and the page has stopped
-          refreshing.
+          Search · the page has stopped refreshing
+          <Tip
+            name="Why the page stopped refreshing"
+            tip={`A search is a question about the past: the ${DAEMON_NAME} answers it once, so the page stops polling. Back to live resumes it.`}
+          />
         </span>
         <Button intent="go" onClick={onBack}>
           Back to live
@@ -830,20 +836,24 @@ function SearchResults({
       {query.isError && rows === undefined && (
         <FeedError error={query.error} onRetry={() => void query.refetch()} />
       )}
-      {rows === undefined && !query.isError && <Skeleton label="Searching the feed…" lines={3} />}
+      {rows === undefined && !query.isError && showSkeleton && (
+        <Skeleton label="Searching the feed…" variant="row" count={4} />
+      )}
       {rows !== undefined && rows.length === 0 && (
-        <Quiet says="Nothing matches this search" />
+        <StateView kind="empty" title="Nothing matches this search" action={<Button onClick={onBack}>Clear search</Button>} />
       )}
       {rows !== undefined && rows.length > 0 && (
         <>
           <FeedDays days={days} now={now} onFilter={onFilter} label="Search results" level={2} />
-          <p className="feed-end">
-            {rows.length === 1 ? "That is the one line" : `That is all ${rows.length} lines`} this search
-            returned
-            {filters.limit === undefined && rows.length >= FEED_LIST_LIMIT
-              ? ` (a search stops at ${FEED_LIST_LIMIT} unless it is given a limit, up to ${FEED_LIMIT_MAX})`
-              : ""}
-            .
+          <p
+            className="feed-end"
+            title={
+              filters.limit === undefined && rows.length >= FEED_LIST_LIMIT
+                ? `A search stops at ${FEED_LIST_LIMIT} unless it is given a limit, up to ${FEED_LIMIT_MAX}`
+                : undefined
+            }
+          >
+            {rows.length === 1 ? "That is the one line" : `That is all ${rows.length} lines`} this search returned.
           </p>
         </>
       )}
@@ -883,6 +893,7 @@ function LiveView(props: LiveViewProps) {
     the window is empty and nothing narrows it, which is the only time the answer changes a word.
   */
   const history = useFeed({}, { enabled: empty && !ownerFiltered });
+  const showSkeleton = useDelayedLoading(!(timeline.isError && data === undefined) && (range === null || data === undefined));
   const days = useMemo(
     () =>
       buildFeedDays(entries, {
@@ -897,12 +908,16 @@ function LiveView(props: LiveViewProps) {
   if (timeline.isError && data === undefined) {
     return <FeedError error={timeline.error} onRetry={() => void timeline.refetch()} />;
   }
-  if (range === null || data === undefined) return <Skeleton label="Reading the feed…" lines={4} />;
+  if (range === null || data === undefined) {
+    return showSkeleton ? <Skeleton label="Reading the feed…" variant="row" count={6} /> : null;
+  }
 
   if (empty && !ownerFiltered && history.data !== undefined && history.data.length === 0) {
     return (
-      <Quiet
-        says="Nothing has happened yet"
+      <StateView
+        kind="empty"
+        title="Nothing has happened yet"
+        detail={`Everything the ${DAEMON_NAME} does on its own writes a line here`}
         action={
           <span className="feed-teach-actions">
             <Link to="/runs" className="feed-link">
@@ -913,13 +928,7 @@ function LiveView(props: LiveViewProps) {
             </Link>
           </span>
         }
-      >
-        <p>
-          Every autonomous thing the {DAEMON_NAME} does writes a line here: a job starting, a gate failing, a
-          worktree released, an urgent e-mail. A feed line <em>is</em> the notification (nothing pops
-          up anywhere else), and this page replays them on the time they happened.
-        </p>
-      </Quiet>
+      />
     );
   }
 
@@ -933,9 +942,11 @@ function LiveView(props: LiveViewProps) {
       {timeline.isError && <StaleNote dataUpdatedAt={timeline.dataUpdatedAt} />}
       {data.truncated && (
         <p className="feed-truncated" role="status">
-          This window holds more than {FEED_TIMELINE_CAP.toLocaleString(UI_LOCALE)} lines, so only the
-          newest {FEED_TIMELINE_CAP.toLocaleString(UI_LOCALE)} are drawn. A narrower window shows the rest:
-          24 h, or a search between two dates.
+          This window holds more than {FEED_TIMELINE_CAP.toLocaleString(UI_LOCALE)} lines
+          <Tip
+            name="About the line cap"
+            tip={`Only the newest ${FEED_TIMELINE_CAP.toLocaleString(UI_LOCALE)} are drawn. A narrower window shows the rest: 24 h, or a search between two dates.`}
+          />
         </p>
       )}
 
@@ -952,24 +963,20 @@ function LiveView(props: LiveViewProps) {
       )}
 
       {empty ? (
-        <Quiet
-          says={
+        <StateView
+          kind="empty"
+          title={
             ownerFiltered
-              ? `Nothing from ${owner ?? "this owner"} in this window.`
-              : `The machine was quiet in this window: nothing wrote a line.${
-                  newestElsewhere !== undefined
-                    ? ` The last line was written ${stamp(Date.parse(newestElsewhere.created_at), now)}.`
-                    : ""
-                }`
+              ? `Nothing from ${owner ?? "this owner"} in this window`
+              : "The machine was quiet in this window"
           }
-          action={props.onWiden === null ? undefined : <Button variant="quiet" onClick={props.onWiden}>Widen to 7 days</Button>}
-        >
-          <p>
-            A job, a run or a council would appear here as a row of its own, drawn from its first line to
-            its last; a failure, held work or something that asks for you as a solid mark on it and a
-            full row in the list below.
-          </p>
-        </Quiet>
+          detail={
+            !ownerFiltered && newestElsewhere !== undefined
+              ? `The last line was written ${stamp(Date.parse(newestElsewhere.created_at), now)}`
+              : undefined
+          }
+          action={props.onWiden === null ? undefined : <Button onClick={props.onWiden}>Widen to 7 days</Button>}
+        />
       ) : (
         <>
           <FeedTrace
@@ -1269,17 +1276,19 @@ const FeedLine = memo(function FeedLine({
         )}
       </div>
       <div className="feed-line-body">
-        <p className="feed-line-summary">{entry.summary}</p>
-        <p className="feed-line-meta">
-          <Owner entry={entry} onFilter={onFilter} />
-          <LineLink entry={entry} />
+        <p className="feed-line-summary" title={entry.summary}>
+          {entry.summary}
         </p>
         {efficiency !== null && (
-          <p className="feed-line-observation">
+          <p className="feed-line-observation" title={`${efficiency.signal} ${efficiency.cause}`}>
             <span className="feed-line-signal">{efficiency.signal}</span>
             <span className="feed-line-cause">{efficiency.cause}</span>
           </p>
         )}
+        <p className="feed-line-meta">
+          <Owner entry={entry} onFilter={onFilter} />
+          <LineLink entry={entry} />
+        </p>
       </div>
     </motion.li>
   );

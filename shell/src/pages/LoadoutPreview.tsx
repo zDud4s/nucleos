@@ -160,8 +160,10 @@ function PreviewResult({ answer, compact = false }: { answer: LoadoutPreviewAnsw
           <ul className="loadout-preview-list">
             {tools.map((tool) => (
               <li key={tool.name}>
-                <code>{tool.name}</code>
-                <span className="loadout-preview-muted">{ORIGIN[tool.origin]}</span>
+                <code title={tool.name}>{tool.name}</code>
+                <span className="loadout-preview-muted" title={ORIGIN[tool.origin]}>
+                  {ORIGIN[tool.origin]}
+                </span>
               </li>
             ))}
           </ul>
@@ -177,8 +179,11 @@ function PreviewResult({ answer, compact = false }: { answer: LoadoutPreviewAnsw
           <ul className="loadout-preview-list">
             {refs.map((ref) => (
               <li key={`${ref.owner_kind}:${ref.path}`}>
-                <code>{ref.path}</code>
-                <span className="loadout-preview-muted">
+                <code title={ref.path}>{ref.path}</code>
+                <span
+                  className="loadout-preview-muted"
+                  title={`${ref.kind}, ${ref.owner_kind}${ref.note ? `: ${ref.note}` : ""}`}
+                >
                   {ref.kind}, {ref.owner_kind}
                   {ref.note ? `: ${ref.note}` : ""}
                 </span>

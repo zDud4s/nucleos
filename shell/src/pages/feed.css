@@ -262,21 +262,22 @@
  */
 .feed-frozen {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
-  margin: 0 0 var(--space-4);
-  padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--tone-info-border);
-  border-radius: var(--radius-md);
-  background: var(--tone-info-bg);
-  color: var(--tone-info-fg);
+  margin: 0 0 var(--space-3);
+  padding: 0 0 var(--space-2);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
   font-size: var(--text-sm);
 }
 
 .feed-frozen-text {
-  flex: 1 1 20rem;
-  line-height: var(--leading-snug);
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  white-space: nowrap;
 }
 
 /* ---------------------------------------------------------------- states -- */
@@ -289,11 +290,12 @@
 
 /* More lines than the route will send. Said in words, above the trace it limits. */
 .feed-truncated {
-  max-width: var(--measure-prose);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
   margin: 0 0 var(--space-3);
   color: var(--text-muted);
   font-size: var(--text-sm);
-  line-height: var(--leading-snug);
 }
 
 .feed-teach-actions {
@@ -1184,7 +1186,7 @@
   grid-template-columns: 3rem 10.5rem minmax(0, 1fr);
   column-gap: var(--space-3);
   row-gap: var(--space-1);
-  align-items: baseline;
+  align-items: center;
   padding: var(--space-2) var(--space-2);
   border-bottom: 1px solid var(--border);
   transition: background-color var(--dur-settle) var(--ease);
@@ -1196,7 +1198,7 @@
 */
 .feed-line {
   content-visibility: auto;
-  contain-intrinsic-size: auto 2.75rem;
+  contain-intrinsic-size: auto 2.25rem;
 }
 
 .feed-line-routine {
@@ -1218,19 +1220,24 @@
   min-width: 0;
 }
 
+/* One line: the summary takes the room, the observation and the owner sit after it. */
 .feed-line-body {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: baseline;
+  gap: var(--space-3);
   min-width: 0;
 }
 
 .feed-line-summary {
+  flex: 1 1 0;
+  min-width: 0;
   margin: 0;
   color: var(--text);
   font-size: var(--text-sm);
   line-height: var(--leading-snug);
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Routine reads a rung down, so the exceptions between the folds carry the page. */
@@ -1240,11 +1247,12 @@
 
 .feed-line-meta {
   display: flex;
-  flex-wrap: wrap;
+  flex: none;
   align-items: baseline;
-  gap: var(--space-1) var(--space-3);
+  gap: var(--space-3);
   margin: 0;
   font-size: var(--text-xs);
+  white-space: nowrap;
 }
 
 /**
@@ -1326,12 +1334,14 @@
  */
 .feed-line-observation {
   display: flex;
-  flex-wrap: wrap;
+  flex: 0 1 40%;
+  min-width: 0;
   align-items: baseline;
   gap: var(--space-2);
-  margin: var(--space-1) 0 0;
+  margin: 0;
   font-size: var(--text-xs);
   line-height: var(--leading-snug);
+  white-space: nowrap;
 }
 
 .feed-line-signal {
@@ -1341,7 +1351,10 @@
 }
 
 .feed-line-cause {
-  flex: 1 1 18rem;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-muted);
 }
 
