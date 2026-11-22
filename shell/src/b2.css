@@ -54,115 +54,12 @@
 }
 
 .nav-brand {
-  flex-direction: column;
-  align-items: stretch;
-  gap: var(--space-3);
   padding: 18px var(--space-3) var(--space-2);
-}
-
-.nav-brand-row {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  min-width: 0;
-  overflow: hidden;
-  padding-inline: var(--space-2);
-}
-
-.nav-brand-mark {
-  flex: none;
-  object-fit: contain;
-}
-
-.nav-brand-text {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.nav-brand-name {
-  font-family: var(--font-display);
-  font-size: var(--text-lg);
-  font-weight: var(--weight-bold);
-  line-height: 1.1;
-  color: var(--accent);
-}
-
-.nav-brand-note {
-  overflow: hidden;
-  font-size: var(--text-xs);
-  line-height: 1.1;
-  color: var(--text-faint);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.nav-brand-expand {
-  display: grid;
-  place-items: center;
-  width: 100%;
-  padding: var(--space-1) 0;
-  border: none;
-  border-radius: var(--radius-md);
-  background: none;
-  cursor: pointer;
-}
-
-.nav-brand-expand:hover {
-  background: var(--surface-raised);
-}
-
-.nav-brand-expand:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 1px;
 }
 
 .nav-collapse {
   padding: var(--space-1);
   transition: color var(--t3-fast) var(--t3-ease-out);
-}
-
-/* The switcher is a card: a small caps label over the name, the chevron at the end. */
-.nav-switch-button {
-  padding: 7px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  overflow: visible;
-}
-
-.nav-switch-button:hover,
-.nav-switch-button[aria-expanded="true"] {
-  border-color: var(--border-strong);
-  background: var(--surface-raised);
-}
-
-.nav-switch-text {
-  gap: 1px;
-}
-
-.nav-switch-label-small {
-  font-size: 10px;
-  font-weight: var(--weight-medium);
-  line-height: 1.2;
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
-}
-
-.nav-switch-name {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  font-family: var(--font-body);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-}
-
-.nav-switch-name .nav-switch-dot {
-  flex: none;
 }
 
 /* Rows: 28px, the label 13px, icons 17px at 1.7 stroke. */

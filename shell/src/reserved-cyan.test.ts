@@ -33,8 +33,7 @@ const ALLOWED = new Map<string, { reason: string; only?: string }>([
   ],
   ["contacts.css:.contacts-avatar", { reason: "the contact's initials disc, the owner's call on 2026-10-05" }],
   // B2 sidebar, the owner's call on 2026-11-22: cyan is the theme's identity, so the
-  // wordmark and the current row (icon and edge) wear it. Still never a status colour.
-  ["b2.css:.nav-brand-name", { reason: "the NucleOS wordmark: identity", only: "var(--accent)" }],
+  // current row (icon and edge) wear it. Still never a status colour.
   ["b2.css:.nav-item-active .nav-icon", { reason: "the rail's current row: identity", only: "var(--accent)" }],
   ["b2.css:.nav-item-active::before", { reason: "the rail's current-row edge: identity", only: "var(--accent)" }],
 ]);

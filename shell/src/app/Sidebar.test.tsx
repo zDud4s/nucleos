@@ -214,10 +214,9 @@ describe("Sidebar", () => {
       });
       // Any of the three modes: somebody reading Workflows has not left the project.
       const button = screen.getByRole("button", { name: /^bravo/ });
-      // The mode is a dot beside the name, its word the button's title.
-      expect(button.textContent).toContain("bravo");
-      expect(button.title).toBe("active");
-      expect(button.querySelector(".nav-switch-dot")?.getAttribute("data-mode")).toBe("active");
+      // The mode in words under the name, and the initial in the lead box.
+      expect(button.textContent).toContain("active");
+      expect(button.querySelector(".nav-switch-initial")?.textContent).toBe("B");
     });
 
     it("does not take the wizard for a project called new", async () => {
