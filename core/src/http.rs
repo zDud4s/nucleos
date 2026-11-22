@@ -12580,6 +12580,29 @@ mod tests {
         );
     }
 
+    /// The Machine settings pickers read this list. Whether Ollama runs on the test machine is not
+    /// ours to know, so the contract pinned is the shape: 200 and an `installed` array of names.
+    #[tokio::test]
+    async fn the_local_models_route_answers_an_installed_list() {
+        let response = build_router(test_state().await)
+            .oneshot(
+                Request::builder()
+                    .uri("/config/local-models")
+                    .header("Authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let installed = body["installed"].as_array().expect("an installed array");
+        assert!(installed.iter().all(|name| name.is_string()));
+    }
+
     /// A sidecar that keeps failing to start is invisible without this: the supervisor restarts it
     /// and logs, and the Mail tab looks like a quiet mailbox rather than a broken poller.
     #[tokio::test]
