@@ -1,0 +1,315 @@
+//! A red branch catches up with the integration branch before it is fixed, and a red that keeps
+//! repeating outside the fix's diff is not fixed again.
+//!
+//! A branch opened early can gate red on a failure a sibling already fixed on the feature branch.
+//! A fix run cannot own that failure and burns an attempt on it. So `red()` first asks whether the
+//! feature branch's head is an ancestor of the branch's; if not, the feature branch is merged into
+//! the branch through the VCS queue (the path every driver merge takes), no fix is counted, and the
+//! branch is re-gated. A conflicting catch-up goes to `merge_recovery::resolve_in_tree`.
+//!
+//! Item two: each red records the sorted ids of its failed tests. The same ids twice in a row, with
+//! the fix's diff touching none of those tests' files or modules, mean the fixes are not reaching
+//! the failure; a further fix would be spent for nothing, so the owner is asked instead.
+
+use std::path::Path;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use super::{Park, git, persist};
+use crate::execution::git_exec::{OPERATION_TIMEOUT, is_ancestor};
+use crate::execution::vcs::{self, Op, Origin};
+use crate::state::AppState;
+use crate::tree_job::engine::apply_transition;
+use crate::tree_job::landing::{
+    RequestEnd, live_request_for, request_is_live, settle_request, stored_request_id,
+};
+use crate::tree_job::merge_recovery;
+use crate::tree_job::model::Branch;
+use crate::tree_job::store::TreeJob;
+
+const REQUEST_KEY: &str = "catchup_request_id";
+const ATTEMPTS_KEY: &str = "catchup_attempts";
+const SIGNATURE_KEY: &str = "red_signature";
+const SIGNATURE_HEAD_KEY: &str = "red_signature_head";
+/// The gate's record of the last red's failed tests, `{group: [ids]}` (see `gate.rs`).
+const FAILED_KEY: &str = "gate_red_tests";
+/// Catch-up merges tried per branch before the fix path takes over regardless.
+const MAX_CATCHUPS: i64 = 3;
+
+/// What `red()` does next.
+pub(super) enum Outcome {
+    /// Nothing for this module to do: carry on with the fix ladder.
+    Proceed,
+    /// The tick is spent (a catch-up is queued, settled or parked); `red()` returns.
+    Handled,
+}
+
+fn git_ref(name: &str) -> String {
+    format!("refs/heads/{name}")
+}
+
+/// True when the branch lacks commits the feature branch has. Fails open: a missing ref, a branch
+/// with no git name or a git error say "not behind", so the fix path is never blocked by this check.
+pub(super) async fn behind_feature(job: &TreeJob, branch: &Branch) -> bool {
+    let Some(git_branch) = branch.git_branch.as_deref() else {
+        return false;
+    };
+    let feature = &job.manifest.feature_branch;
+    if feature.is_empty() {
+        return false;
+    }
+    let root = Path::new(&job.manifest.project_root);
+    let deadline = std::time::Instant::now() + OPERATION_TIMEOUT;
+    matches!(
+        is_ancestor(root, &git_ref(feature), &git_ref(git_branch), deadline).await,
+        Ok(false)
+    )
+}
+
+fn set_extra(job: &mut TreeJob, name: &str, key: &str, value: Option<Value>) {
+    if let Some(held) = job.manifest.branches.get_mut(name) {
+        match value {
+            Some(value) => held.extra.insert(key.to_owned(), value),
+            None => held.extra.remove(key),
+        };
+    }
+}
+
+/// Settles a queued catch-up, or queues one when the branch is behind. See the module doc.
+pub(super) async fn catch_up(
+    state: &AppState,
+    job: &mut TreeJob,
+    name: &str,
+    node: &str,
+    parks: &mut Vec<Park>,
+) -> Result<Outcome, String> {
+    let pool = &state.pool;
+    let Some(branch) = job.manifest.branches.get(name) else {
+        return Ok(Outcome::Proceed);
+    };
+    if let Some(id) = stored_request_id(branch, REQUEST_KEY) {
+        return settle(state, job, name, node, id, parks).await;
+    }
+    if !behind_feature(job, branch).await {
+        return Ok(Outcome::Proceed);
+    }
+    let attempts = branch
+        .extra
+        .get(ATTEMPTS_KEY)
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if attempts >= MAX_CATCHUPS {
+        return Ok(Outcome::Proceed);
+    }
+    let Some(git_branch) = branch.git_branch.clone() else {
+        return Ok(Outcome::Proceed);
+    };
+    let worktree = branch.worktree.clone();
+    let repo = super::repo_of(pool, job).await?;
+    let op = Op::Merge {
+        source: vcs::Branch::new(&job.manifest.feature_branch).map_err(|e| e.to_string())?,
+        target: vcs::Branch::new(&git_branch).map_err(|e| e.to_string())?,
+    };
+    let id = match live_request_for(pool, repo.project_id(), &op)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Some(id) => id,
+        None => {
+            if let Some(worktree) = worktree {
+                let ctx = crate::tree_job::checkpoint_ctx::for_branch(job, name, false);
+                crate::execution::worktree::checkpoint_for(Path::new(&worktree), &ctx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            vcs::submit(pool, &repo, &op, Origin::Daemon)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+    };
+    set_extra(job, name, REQUEST_KEY, Some(json!(id)));
+    set_extra(job, name, ATTEMPTS_KEY, Some(json!(attempts + 1)));
+    persist(pool, job).await?;
+    Ok(Outcome::Handled)
+}
+
+async fn settle(
+    state: &AppState,
+    job: &mut TreeJob,
+    name: &str,
+    node: &str,
+    id: i64,
+    parks: &mut Vec<Park>,
+) -> Result<Outcome, String> {
+    let pool = &state.pool;
+    match settle_request(pool, id, Duration::ZERO, true)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        RequestEnd::Pending => {
+            // A request that left the queue without an answer is not waited on for ever.
+            if !request_is_live(pool, id).await.map_err(|e| e.to_string())? {
+                set_extra(job, name, REQUEST_KEY, None);
+                persist(pool, job).await?;
+            }
+            Ok(Outcome::Handled)
+        }
+        RequestEnd::Succeeded(_) => {
+            // No launch row is written, so the fix counter does not move: `at_work` re-gates the
+            // merged head on the next tick.
+            set_extra(job, name, REQUEST_KEY, None);
+            set_extra(job, name, SIGNATURE_KEY, None);
+            set_extra(job, name, SIGNATURE_HEAD_KEY, None);
+            let held = job
+                .manifest
+                .branches
+                .get_mut(name)
+                .ok_or("branch vanished")?;
+            apply_transition(held, "fixing").map_err(|e| e.to_string())?;
+            persist(pool, job).await?;
+            Ok(Outcome::Handled)
+        }
+        RequestEnd::Failed { reason, .. } => {
+            set_extra(job, name, REQUEST_KEY, None);
+            set_extra(job, name, "conflict_request_id", Some(json!(id)));
+            let reason = format!(
+                "merging {} into the branch to catch it up failed: {reason}",
+                job.manifest.feature_branch
+            );
+            if merge_recovery::resolve_in_tree(state, job, name, node, &reason).await? {
+                persist(pool, job).await?;
+            } else {
+                persist(pool, job).await?;
+                parks.push((node.to_owned(), reason));
+            }
+            Ok(Outcome::Handled)
+        }
+    }
+}
+
+/// The sorted failed test ids of the last red gate, empty when none were recorded.
+pub(super) fn signature_of(branch: &Branch) -> Vec<String> {
+    let mut ids: Vec<String> = branch
+        .extra
+        .get(FAILED_KEY)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|groups| groups.values())
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Words of a test id or a file path that can name a module: `a::b::c`, `dir/file.rs`, `a b`.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// True when a changed file is one of the failing tests' files or modules: the file's stem is a
+/// segment of a failed id, or the id names the file's path. `mod`, `lib`, `main` and the like name
+/// no module, so they never match on their own.
+fn diff_touches(changed: &[String], ids: &[String]) -> bool {
+    const GENERIC: [&str; 7] = ["mod", "lib", "main", "index", "src", "tests", "test"];
+    changed.iter().any(|file| {
+        let path = file.replace('\\', "/").to_lowercase();
+        let stem = Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
+        ids.iter().any(|id| {
+            let id = id.replace('\\', "/").to_lowercase();
+            id.contains(&path)
+                || (!stem.is_empty()
+                    && !GENERIC.contains(&stem.as_str())
+                    && words(&id).iter().any(|word| *word == stem))
+        })
+    })
+}
+
+/// Records this red's signature and, when it repeats outside the diff of the fix that ran since,
+/// parks the branch instead of spending another fix. `Ok(true)` = parked.
+pub(super) async fn repeated_red(
+    state: &AppState,
+    job: &mut TreeJob,
+    name: &str,
+    node: &str,
+    parks: &mut Vec<Park>,
+) -> Result<bool, String> {
+    let Some(branch) = job.manifest.branches.get(name) else {
+        return Ok(false);
+    };
+    let ids = signature_of(branch);
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let Some(git_branch) = branch.git_branch.clone() else {
+        return Ok(false);
+    };
+    let signature = ids.join("\n");
+    let previous = branch
+        .extra
+        .get(SIGNATURE_KEY)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let previous_head = branch
+        .extra
+        .get(SIGNATURE_HEAD_KEY)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let root = job.manifest.project_root.clone();
+    let head = git(&root, &["rev-parse", &git_ref(&git_branch)]).await.ok();
+
+    let repeated_outside = match (&previous, &previous_head, &head) {
+        (Some(prev), Some(prev_head), Some(head)) if *prev == signature => {
+            let range = format!("{prev_head}..{head}");
+            match git(&root, &["diff", "--name-only", &range]).await {
+                Ok(listing) => {
+                    let changed: Vec<String> = listing.lines().map(str::to_owned).collect();
+                    !diff_touches(&changed, &ids)
+                }
+                Err(_) => false,
+            }
+        }
+        _ => false,
+    };
+
+    set_extra(job, name, SIGNATURE_KEY, Some(json!(signature)));
+    set_extra(job, name, SIGNATURE_HEAD_KEY, head.map(Value::from));
+    persist(&state.pool, job).await?;
+    if repeated_outside {
+        parks.push((
+            node.to_owned(),
+            format!(
+                "the same tests failed again and they are outside your diff: {}",
+                ids.join(", ")
+            ),
+        ));
+    }
+    Ok(repeated_outside)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_diff_in_the_failing_module_counts_as_touching_it() {
+        let ids = v(&["tree_job::gate::tests::red_is_recorded"]);
+        assert!(diff_touches(&v(&["core/src/tree_job/gate.rs"]), &ids));
+        assert!(!diff_touches(&v(&["core/src/tree_job/landing.rs"]), &ids));
+        assert!(!diff_touches(&v(&["core/src/tree_job/mod.rs"]), &ids));
+    }
+}

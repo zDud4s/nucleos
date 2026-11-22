@@ -427,7 +427,7 @@ pub enum MergeSubmission {
     },
 }
 
-fn stored_request_id(branch: &Branch, key: &str) -> Option<i64> {
+pub(super) fn stored_request_id(branch: &Branch, key: &str) -> Option<i64> {
     branch.extra.get(key).and_then(Value::as_i64)
 }
 
@@ -441,7 +441,7 @@ async fn request_is_live(pool: &SqlitePool, id: i64) -> Result<bool, LandingErro
 
 /// The id of a request still in the queue for exactly this operation, if any: what a daemon that
 /// died between the INSERT and the store write has left behind.
-async fn live_request_for(
+pub(super) async fn live_request_for(
     pool: &SqlitePool,
     project_id: &str,
     op: &Op,
@@ -512,7 +512,7 @@ pub async fn submit_merge(
 
 /// How a queued request stands.
 #[derive(Debug)]
-enum RequestEnd {
+pub(super) enum RequestEnd {
     Pending,
     Succeeded(Option<String>),
     Failed { reason: String, escalated: bool },
@@ -522,7 +522,7 @@ enum RequestEnd {
 /// `wait`. `claim_conflict` is set for a tree branch merge: an escalated row that no resolution has
 /// claimed is marked settled so `resolver::next_conflict` never picks it up. See the module doc for
 /// the race with the resolver.
-async fn settle_request(
+pub(super) async fn settle_request(
     pool: &SqlitePool,
     id: i64,
     wait: Duration,
