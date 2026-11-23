@@ -650,6 +650,7 @@ pub async fn answer_dropping(
     if let Err(error) = crate::distill::enqueue_tree_parked_in(pool, decision_id).await {
         tracing::warn!(decision_id, %error, "distill: could not queue a parked tree decision");
     }
+    finish_if_all_dropped(pool, &mut job, text, &at).await;
     crate::conductor::sweep::wake();
 
     decision.answer = Some(text.to_owned());
@@ -657,6 +658,40 @@ pub async fn answer_dropping(
     decision.at = at;
     decision.status = STATUS_ANSWERED.to_owned();
     Ok(decision)
+}
+
+/// A job whose every branch is dropped (and with no pending start) has nothing left to land: it is
+/// finished as abandoned, the way `POST /trees/{id}/abandon` does, so the ticket claim it holds is
+/// released. Fail-open: the drop is already committed, a failure here only leaves the job open.
+async fn finish_if_all_dropped(
+    pool: &SqlitePool,
+    job: &mut store::TreeJob,
+    reason: &str,
+    at: &str,
+) {
+    let no_pending = job
+        .manifest
+        .extra
+        .get("pending_starts")
+        .and_then(Value::as_object)
+        .is_none_or(|map| map.is_empty());
+    let all_dropped = !job.manifest.branches.is_empty()
+        && job.manifest.branches.values().all(|b| b.state == "dropped");
+    if job.state == super::model::JOB_TERMINAL_STATE || !all_dropped || !no_pending {
+        return;
+    }
+    let finish = json!({ "status": "abandoned", "reason": reason, "at": at, "forced": false });
+    job.manifest.extra.insert("finish".to_owned(), finish);
+    job.manifest.extra.remove(super::after::MARKER);
+    job.manifest.state = super::model::JOB_TERMINAL_STATE.to_owned();
+    job.state = super::model::JOB_TERMINAL_STATE.to_owned();
+    job.updated_at = at.to_owned();
+    if let Err(error) = store::update(pool, job).await {
+        tracing::warn!(job = %job.id, %error, "could not finish a job whose branches are all dropped");
+        return;
+    }
+    super::obsolete::close_tree_logged(pool, &job.id, &super::obsolete::tree_end_reason(job)).await;
+    super::ticket_end::on_tree_abandoned(pool, job).await;
 }
 
 /// Closes an `open` decision as `obsolete`, recording why. Returns whether a row changed: only an
@@ -1250,6 +1285,35 @@ mod tests {
                 Some(parked.id.clone()),
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn answer_dropping_the_last_live_branch_finishes_the_job() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+
+        answer_dropping(&pool, &parked.id, "drop it", ORIGIN_CONDUCTOR)
+            .await
+            .unwrap();
+
+        let finished = job(&pool).await;
+        assert_eq!(finished.state, "finished");
+        assert_eq!(finished.manifest.state, "finished");
+        assert_eq!(finished.manifest.extra["finish"]["status"], "abandoned");
+    }
+
+    #[tokio::test]
+    async fn answer_dropping_one_of_two_branches_leaves_the_job_open() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_two_branches(&pool, "building", "fixing").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+
+        answer_dropping(&pool, &parked.id, "drop it", ORIGIN_CONDUCTOR)
+            .await
+            .unwrap();
+
+        assert_ne!(job(&pool).await.state, "finished");
     }
 
     #[tokio::test]
