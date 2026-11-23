@@ -219,6 +219,9 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     ("list_jobs", ToolEffect::ReadsOwn),
     ("list_projects", ToolEffect::ReadsOwn),
     ("list_proposals", ToolEffect::ReadsOwn),
+    // The run index (`GET /runs`), cut to a one-line prompt: `ReadsOwn` by the same lexical reading
+    // as `get_run`, and off `HOSTED_TOOLS` for the same reason (a triage run's prompt is a mail).
+    ("list_runs", ToolEffect::ReadsOwn),
     // The catalogue of departments. `ReadsOwn` without the doubt `get_run` and `github_read` carry:
     // every word of a team row — its mission, its members, its ceilings — was written by the owner
     // in the Teams tab, so there is no path by which a stranger's text arrives in this answer and
