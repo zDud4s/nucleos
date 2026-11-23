@@ -526,8 +526,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         seed_project_chat(&state, dir.path().to_str().unwrap(), true).await;
 
-        let Ok(Json(body)) =
-            get_transfer_preview(State(state), Path("c1".to_string())).await
+        let Ok(Json(body)) = get_transfer_preview(State(state), Path("c1".to_string())).await
         else {
             panic!("the preview must answer");
         };
@@ -547,8 +546,7 @@ mod tests {
             .await
             .unwrap();
 
-        let Ok(Json(body)) =
-            get_transfer_preview(State(state), Path("c1".to_string())).await
+        let Ok(Json(body)) = get_transfer_preview(State(state), Path("c1".to_string())).await
         else {
             panic!("the preview must answer");
         };
