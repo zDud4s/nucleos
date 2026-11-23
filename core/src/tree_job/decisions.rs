@@ -382,22 +382,24 @@ pub(super) async fn park_or_ask(
     question: &str,
 ) -> Result<Option<Decision>, DecisionError> {
     let loaded = store::load(pool, tree_id).await?;
-    if let Some(job) = &loaded
-        && job.manifest.branches.values().any(|branch| {
+    if let Some(job) = &loaded {
+        let is_root = job.root_node_id == node_id;
+        // A root whose branch ended (merged/dropped/done) still has to be asked: nothing else
+        // would ever clear its land attempts. A parked branch already waits.
+        if job.manifest.branches.values().any(|branch| {
             branch.node_id.as_deref() == Some(node_id)
                 && (branch.state == PARKED
-                    || matches!(branch.state.as_str(), "merged" | "dropped" | "done"))
-        })
-    {
-        return Ok(None);
+                    || (!is_root && matches!(branch.state.as_str(), "merged" | "dropped" | "done")))
+        }) {
+            return Ok(None);
+        }
     }
     if let Some(job) = loaded
         && job.root_node_id == node_id
-        && !job
-            .manifest
-            .branches
-            .values()
-            .any(|branch| branch.node_id.as_deref() == Some(node_id))
+        && !job.manifest.branches.values().any(|branch| {
+            branch.node_id.as_deref() == Some(node_id)
+                && !matches!(branch.state.as_str(), "merged" | "dropped" | "done")
+        })
     {
         return ask_root(pool, tree_id, node_id, question).await;
     }
@@ -1390,6 +1392,27 @@ mod tests {
             assert_eq!(feed_rows(&pool).await, 0, "{state}");
             assert_eq!(job(&pool).await, before, "{state}");
         }
+    }
+
+    #[tokio::test]
+    async fn park_or_ask_on_a_dropped_root_branch_asks_the_owner_on_the_root() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+
+        let first = park_or_ask(&pool, TREE, ROOT, QUESTION)
+            .await
+            .unwrap()
+            .expect("a dropped root is still asked");
+        let second = park_or_ask(&pool, TREE, ROOT, QUESTION).await.unwrap();
+
+        assert_eq!(second, None);
+        assert_eq!(decision_rows(&pool).await, 1);
+        let loaded = job(&pool).await;
+        assert_eq!(
+            loaded.manifest.extra[ROOT_PARK_KEY]["decision_id"].as_str(),
+            Some(first.id.as_str())
+        );
+        assert_eq!(branch_of(&pool, "root").await.state, "dropped");
     }
 
     #[tokio::test]
