@@ -1111,6 +1111,34 @@ async fn operation_in_progress(worktree_path: &Path) -> io::Result<Option<&'stat
     Ok(None)
 }
 
+/// Aborts a merge left stopped in `worktree_path`; returns whether one was aborted.
+///
+/// Meant for the gc, and safe there: the gc only reaches owners that are terminal and past
+/// retention (`GC_CANDIDATES_SQL`), so no run is still working in the tree. `git merge` refuses to
+/// start on a dirty tree, so the state before the merge is the committed HEAD of the branch, and
+/// `merge --abort` restores exactly that. Only an unfinished conflict resolution by a dead run is
+/// dropped. Rebase, cherry-pick and revert are deliberately left alone.
+pub(crate) async fn abort_stale_merge(worktree_path: &Path) -> io::Result<bool> {
+    if operation_in_progress(worktree_path).await? != Some("merge") {
+        return Ok(false);
+    }
+    let output = git()
+        .arg("-C")
+        .arg(worktree_path)
+        .arg("merge")
+        .arg("--abort")
+        .output()
+        .await?;
+    if output.status.success() {
+        Ok(true)
+    } else {
+        Err(io::Error::other(format!(
+            "git merge --abort failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
 pub async fn preserve_uncommitted(worktree_path: &Path, byte_ceiling: u64) -> io::Result<bool> {
     if !is_worktree_root(worktree_path).await {
         // A plain directory inside someone else's repository. Nothing here belongs to a run, and
@@ -4556,6 +4584,64 @@ y
             before,
             "no commit may have been made"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn abort_stale_merge_is_a_no_op_without_merge_head() {
+        let repo = init_space_free_repo();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        let info = create(repo.path(), Owner::Run(80))
+            .await
+            .expect("create worktree");
+
+        let aborted = abort_stale_merge(&info.path)
+            .await
+            .expect("no merge is not an error");
+
+        assert!(!aborted, "nothing was in progress, so nothing was aborted");
+        assert!(info.path.exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn gc_pass_aborts_a_stale_merge_and_collects_the_worktree() {
+        let pool = test_pool().await;
+        let repo = repo_with_a_conflict();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        let run_id = insert_run(
+            &pool,
+            "cancelled",
+            Some("2026-07-09T00:00:00+00:00"),
+            "2026-07-09T00:00:00+00:00",
+        )
+        .await;
+        let info = create_and_record(&pool, repo.path(), run_id).await;
+        stage_conflict(&info.path, "feat/x")
+            .await
+            .expect("a conflicting merge is what this stages");
+        assert_eq!(
+            operation_in_progress(&info.path).await.unwrap(),
+            Some("merge")
+        );
+
+        gc_pass(
+            &pool,
+            timestamp("2026-07-19T00:00:00+00:00"),
+            chrono::Duration::hours(72),
+            &[],
+        )
+        .await;
+
+        assert!(!info.path.exists(), "the stale merge must not pin the tree");
+        let removed_at: Option<String> = sqlx::query_scalar(
+            "SELECT removed_at FROM worktrees WHERE owner_kind = 'run' AND owner_id = ?",
+        )
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(removed_at.is_some());
     }
 
     #[test]
