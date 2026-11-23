@@ -1118,6 +1118,8 @@ mod tests {
                 "vcs_request",
                 "vcs_ticket",
                 "verify",
+                "verify_cancel",
+                "verify_queue",
                 "verify_status",
                 "wait_advice",
                 "web_read",

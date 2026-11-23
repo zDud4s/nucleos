@@ -611,6 +611,28 @@ pub(super) struct VerifyStatusParams {
     pub(super) wait: Option<bool>,
 }
 
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VerifyQueueParams {
+    /// Only units of this project.
+    pub(super) project: Option<String>,
+    /// Only units of this worktree (absolute path).
+    pub(super) worktree: Option<String>,
+    /// Only units in this status: queued, running, passed, failed, errored or skipped.
+    pub(super) status: Option<String>,
+    /// Also list recently finished units. Absent means only queued and running ones.
+    pub(super) include_finished: Option<bool>,
+    /// At most this many units (default 50, at most 200).
+    pub(super) limit: Option<i64>,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VerifyCancelParams {
+    /// A unit id, as `verify_queue` lists it under `unit`.
+    pub(super) unit: Option<i64>,
+    /// A ticket id (what `verify_status` takes): cancels every open unit of it.
+    pub(super) ticket: Option<i64>,
+}
+
 /// Shared shape of three of the four project reads: a listing, a file's contents, and a diff all
 /// take just the project and a path inside it. `project_grep` is not this — it also needs a query
 /// — and has its own struct below rather than this one with an extra optional field bolted on.

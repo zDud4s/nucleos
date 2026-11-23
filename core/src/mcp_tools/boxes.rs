@@ -577,6 +577,26 @@ mod tests {
         assert!(WORKTREE_BOX_TOOLS.contains(&"tree_branch_start"));
     }
 
+    /// `verify_queue` and `verify_cancel` are owner-only at the daemon (a run key gets 403), so an
+    /// autonomous agent in a worktree box must not be shown tools it cannot use.
+    #[test]
+    fn the_worktree_box_does_not_serve_the_owner_only_verify_tools() {
+        for tool in ["verify_queue", "verify_cancel"] {
+            assert!(
+                !WORKTREE_BOX_TOOLS.contains(&tool),
+                "{tool} is owner-only and must stay out of the worktree box"
+            );
+            assert!(
+                !JOB_NODE_TOOLS.contains(&tool),
+                "{tool} is not a job-node tool"
+            );
+            assert!(
+                !EVERY_BOX_TOOLS.contains(&tool),
+                "{tool} is not an every-box tool"
+            );
+        }
+    }
+
     /// A worktree whose `.git` file points at a gitdir with the given HEAD.
     fn linked_worktree(head: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");

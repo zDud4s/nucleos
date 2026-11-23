@@ -752,6 +752,57 @@ impl NucleosTools {
                 .map(|answer| with_wait_hint(&self.served, answer)),
         )
     }
+
+    #[tool(
+        description = "The verify queue as the daemon sees it: one row per unit with its unit id, \
+                       ticket (null for a unit that did not come from `verify`), project, \
+                       worktree, command, status, age and `overdue`. Only queued and running \
+                       units unless include_finished. `overdue` means running past its timeout \
+                       PLUS the stuck sweeper's grace (5 minutes): it is exactly the units the \
+                       sweeper would mark errored (\"timed out; result lost\") if no live \
+                       executor owns them, not merely units past their own timeout. The list is \
+                       bounded (default 50, at most 200); `truncated` says there are more. Owner \
+                       only."
+    )]
+    pub(super) async fn verify_queue(
+        &self,
+        Parameters(VerifyQueueParams {
+            project,
+            worktree,
+            status,
+            include_finished,
+            limit,
+        }): Parameters<VerifyQueueParams>,
+    ) -> String {
+        json_result(
+            self.client
+                .verify_queue(&serde_json::json!({
+                    "project": project,
+                    "worktree": worktree,
+                    "status": status,
+                    "include_finished": include_finished.unwrap_or(false),
+                    "limit": limit,
+                }))
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "End verify units by unit id (from `verify_queue`) or by ticket. A queued \
+                       unit is ended at once; a running unit has its process tree killed and is \
+                       marked errored. Answers which units were cancelled and which were skipped \
+                       (already finished). Owner only."
+    )]
+    pub(super) async fn verify_cancel(
+        &self,
+        Parameters(VerifyCancelParams { unit, ticket }): Parameters<VerifyCancelParams>,
+    ) -> String {
+        json_result(
+            self.client
+                .verify_cancel(&serde_json::json!({ "unit": unit, "ticket": ticket }))
+                .await,
+        )
+    }
 }
 
 #[cfg(test)]
