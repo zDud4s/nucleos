@@ -63,6 +63,7 @@ import { currentRunsStep, liveRuns } from "./runs-live";
 import type { EmailConfigView, EmailDetail, QueuedEmail } from "../data/mail";
 import type { VcsRequestSummary } from "../data/waiting";
 import type { QuotaReport } from "../data/quota";
+import type { AccountsResponse } from "../data/accounts";
 
 /**
  * A núcleo made of fixtures, for looking at pages with.
@@ -3959,6 +3960,38 @@ export function answer(path: string, init?: RequestInit): unknown {
       ],
     } satisfies Concurrency;
   }
+
+  // The account pool (System > Accounts): a subscription near its 5h ceiling, an API key that is
+  // paused, and a Codex login that expired, so every state badge and meter has a row to land on.
+  if (path === "/accounts" && init?.method === undefined) {
+    const window = (name: string, used: number | null, resetsInMs: number | null, stale = false) => ({
+      name,
+      used_fraction: used,
+      resets_at: resetsInMs === null ? null : new Date(NOW + resetsInMs).toISOString(),
+      stale,
+    });
+    return {
+      engines: ["claude", "codex"],
+      accounts: [
+        {
+          id: "claude:work", engine: "claude", provider: "anthropic", label: "work", kind: "subscription",
+          state: "active", is_default: true, created_at: ago(40 * DAY), updated_at: ago(2 * MINUTE), live_sessions: 3,
+          usage: { source: "oauth", read_at: ago(2 * MINUTE), windows: [window("5h", 0.82, 70 * MINUTE), window("7d", 0.46, 3 * DAY)] },
+        },
+        {
+          id: "claude:api", engine: "claude", provider: "anthropic", label: "api-overflow", kind: "api_key",
+          state: "paused", is_default: false, created_at: ago(18 * DAY), updated_at: ago(2 * DAY), live_sessions: 0,
+          usage: null,
+        },
+        {
+          id: "codex:personal", engine: "codex", provider: "openai", label: "personal", kind: "subscription",
+          state: "needs_login", is_default: false, created_at: ago(25 * DAY), updated_at: ago(6 * HOUR), live_sessions: 0,
+          usage: { source: "cli", read_at: ago(6 * HOUR), windows: [window("5h", 0.12, null, true), window("7d", null, null, true)] },
+        },
+      ],
+    } satisfies AccountsResponse;
+  }
+  if (path === "/account-pool/default") return { choice: "auto" };
 
   if (path === "/jobs" || path.startsWith("/jobs?")) return [JOB];
   if (/^\/jobs\/\d+$/.test(path)) return JOB_VIEW;
