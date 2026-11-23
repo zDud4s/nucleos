@@ -242,11 +242,11 @@
   color: var(--text-muted);
 }
 
-.teams-matrix-details > summary {
-  cursor: pointer;
+.teams-matrix-heading {
+  margin: 0;
   padding: var(--space-2) 0;
+  font-size: var(--text-base);
   font-weight: 600;
-  min-block-size: var(--hit-min);
 }
 
 .teams-row-name a {

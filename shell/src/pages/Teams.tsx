@@ -236,12 +236,11 @@ export function Teams() {
             runsKnown={runsKnown}
             actionsKnown={actionsKnown}
           />
-          {/* The staffing matrix repeats the table's Staff column in more detail; closed by
-              default so it does not push the live work and the table down the page. */}
-          <details className="teams-matrix-details">
-            <summary>Who works where</summary>
+          {/* The staffing matrix repeats the table's Staff column in more detail; always shown. */}
+          <section className="teams-matrix-details">
+            <h2 className="teams-matrix-heading">Who works where</h2>
             <RosterMatrix teams={rows} />
-          </details>
+          </section>
         </div>
       )}
     </>

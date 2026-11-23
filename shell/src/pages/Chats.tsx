@@ -409,7 +409,13 @@ export function Chats() {
         {open === null ? "Chats" : (open.title ?? "New conversation")}
       </h1>
 
-      {/* The page's top row, across both columns: the open conversations as tabs and, at the end,
+      <div
+        className={
+          railOpen ? "chats-layout" : "chats-layout chats-layout-alone"
+        }
+      >
+      <div className="chats-main">
+      {/* The page's top row, across the conversation column: the open conversations as tabs and, at the end,
           the switch that folds the list away and brings it back. Nothing about ONE conversation is
           here — that is the conversation's own head (`ConversationHead`). */}
       <div className="chats-topbar">
@@ -459,11 +465,6 @@ export function Chats() {
         <ListError error={chats.error} onRetry={() => void chats.refetch()} />
       )}
 
-      <div
-        className={
-          railOpen ? "chats-layout" : "chats-layout chats-layout-alone"
-        }
-      >
         <div className="chats-detail">
           {/* An editor conversation opens in this column like any other, because to the person
               looking at the list it IS any other — see `EditorDetail`. */}
@@ -490,6 +491,7 @@ export function Chats() {
             />
           )}
         </div>
+      </div>
 
         {railOpen && (
           /* The ground that tells the list from the thread. See `.chats-rail`: it sits on the
