@@ -1043,7 +1043,11 @@ async fn land_finished_with(
            FROM vcs_requests AS c
            JOIN runs AS r ON r.id = c.resolution_run_id
            JOIN worktrees AS w
-             ON w.owner_kind = 'run' AND w.owner_id = r.id AND w.removed_at IS NULL
+             ON w.owner_kind = 'run' AND w.removed_at IS NULL AND w.path = r.cwd
+            -- A resume child takes the worktree over (owner_id moves), so match it by path.
+            AND w.owner_id = (SELECT MAX(w2.owner_id) FROM worktrees w2
+                         WHERE w2.owner_kind = 'run' AND w2.removed_at IS NULL
+                           AND w2.path = r.cwd)
           WHERE c.status = 'escalated'
             AND c.op = 'merge'
             AND c.from_resolution = 0
@@ -2155,6 +2159,12 @@ mod tests {
         )
         .await
         .unwrap();
+        // A real run's cwd is its worktree; the lookup by path relies on it.
+        sqlx::query("UPDATE runs SET cwd = ? WHERE id = 7")
+            .bind(tree.to_string_lossy().into_owned())
+            .execute(pool)
+            .await
+            .unwrap();
 
         Scenario {
             _container: container,
