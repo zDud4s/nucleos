@@ -12,10 +12,11 @@
 //! in which an agent can publish a resolution nothing verified.
 
 mod gate_retry;
+mod moot;
 
-use crate::execution::vcs;
 use crate::state::AppState;
 use gate_retry::{GateRequest, GateRunner, Refusals, Retry};
+use moot::settle_moot;
 
 /// How often the daemon looks for a conflict nobody has attempted.
 ///
@@ -62,6 +63,11 @@ pub async fn run_resolution_loop(state: AppState) {
         land_finished(&state.pool, &mut refused).await;
         step_with_timeout("record_discards", record_discards(&state.pool)).await;
         step_with_timeout("settle_moot", settle_moot(&state.pool)).await;
+        step_with_timeout(
+            "close_settled_conflicts",
+            crate::task_claims::autoclose::close_settled_conflicts(&state.pool),
+        )
+        .await;
         step_with_timeout(
             "scan_direct_writes",
             crate::task_claims::direct_write::scan_all(&state.pool),
@@ -586,88 +592,6 @@ struct Published {
     /// off it by sha — `^2` is the resolution, `^2^2` is the branch it was asked to bring in — which
     /// is what lets this run after the worktree GC has deleted the resolution's branch by name.
     result_sha: String,
-}
-
-/// Settles the escalated or blocked merges and rebases that have stopped wanting a person.
-///
-/// Two arms, cheapest first. The table's own record (`vcs::settle_by_record`: a later identical
-/// success, a hand-off to a resolution) needs no git. The git arm then asks the repository about
-/// each open merge or rebase: a source branch that is gone settles as `source-gone`, a target
-/// branch that is gone as `target-gone`, a source already contained in its target as `merged`.
-///
-/// **Any git error leaves the row alone.** A repository that moved, a timeout, a missing path: none
-/// of those is evidence the work is done, and a row wrongly kept costs a glance where a row wrongly
-/// hidden costs the work.
-async fn settle_moot(pool: &sqlx::SqlitePool) {
-    if let Err(error) = vcs::settle_by_record(pool).await {
-        tracing::warn!(%error, "resolver: could not settle requests by the record");
-    }
-    let rows: Vec<(i64, String, String, String)> =
-        match sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT id, op, args, project_root FROM vcs_requests
-          WHERE {} AND op IN ('merge','rebase')",
-            vcs::WANTS_A_PERSON_SQL
-        )))
-        .fetch_all(pool)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(%error, "resolver: could not look for moot git requests");
-                return;
-            }
-        };
-    for (id, op, args, root) in rows {
-        let Ok(op) = vcs::Op::from_stored(&op, &args) else {
-            continue;
-        };
-        // `ancestor` must be contained in `descendant` for the work to be in.
-        let (source, target, ancestor, descendant) = match &op {
-            vcs::Op::Merge { source, target } => (
-                source.as_str(),
-                target.as_str(),
-                source.as_str(),
-                target.as_str(),
-            ),
-            vcs::Op::Rebase { branch, onto, .. } => (
-                branch.as_str(),
-                onto.as_str(),
-                onto.as_str(),
-                branch.as_str(),
-            ),
-            _ => continue,
-        };
-        let root = std::path::Path::new(&root);
-        // `branch_exists` answers `false` for a directory git cannot read at all, and "source-gone"
-        // must mean the branch is gone, not that the repository moved: no `.git`, no verdict.
-        if !root.join(".git").exists() {
-            continue;
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let reason = match crate::execution::git_exec::branch_exists(root, source, deadline).await {
-            Ok(false) => "source-gone",
-            Ok(true) => {
-                // A target that is gone settles too: the resolver would otherwise mint a run every
-                // tick whose worktree cannot be based on it, failing before the attempt is claimed.
-                match crate::execution::git_exec::branch_exists(root, target, deadline).await {
-                    Ok(true) => match crate::execution::git_exec::is_ancestor(
-                        root, ancestor, descendant, deadline,
-                    )
-                    .await
-                    {
-                        Ok(true) => "merged",
-                        _ => continue,
-                    },
-                    Ok(false) => "target-gone",
-                    Err(_) => continue,
-                }
-            }
-            Err(_) => continue,
-        };
-        if let Err(error) = vcs::settle(pool, id, reason).await {
-            tracing::warn!(request_id = id, %error, "resolver: could not settle a moot request");
-        }
-    }
 }
 
 /// How `vcs_requests.discarded` starts when the loss could not be worked out: neither `'nothing'`

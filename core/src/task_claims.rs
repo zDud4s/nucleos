@@ -14,6 +14,7 @@
 
 use serde::Serialize;
 
+pub mod autoclose;
 pub mod competence;
 pub mod detect;
 pub mod direct_write;
