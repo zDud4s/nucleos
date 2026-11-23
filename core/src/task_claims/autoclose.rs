@@ -1,5 +1,9 @@
-//! Closes the machine tickets whose cause the resolver has settled (S7 of the tickets-despacho
-//! spec; branch s8 extends this file).
+//! Closes the machine tickets whose cause is gone (S7 and S8 of the tickets-despacho spec).
+//!
+//! S8 adds two closers: `direct-write:<target>` closes when the scan of that target comes back
+//! clean ([`close_direct_write_if_clean`], called by `direct_write::scan_project`), and every other
+//! ticket goes stale after [`TICKET_TTL_DAYS`] without a report or an event ([`close_stale`],
+//! called once per `direct_write::scan_all`).
 //!
 //! `machine::open_conflict_tickets` reopens `conflict:<source>-><target>` on every tick while an
 //! escalated merge of that pair is unsettled, so closing such a ticket by hand changes nothing: it
@@ -13,8 +17,15 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-use super::{TaskKey, keys, machine};
+use super::direct_write::Scan;
+use super::{Closer, MASTER_RED_KEY, Status, TaskKey, keys, machine, store};
 use crate::execution::vcs::Op;
+use crate::execution::wave::stamp;
+
+/// A ticket nobody touched for this many days is closed as `stale`.
+pub const TICKET_TTL_DAYS: i64 = 14;
+/// The note of a ticket closed by the TTL.
+pub const STALE_NOTE: &str = "stale";
 
 /// The most settled merges one pass looks at, newest first: it keeps a pass cheap on a table that
 /// only grows, and a ticket older than that has had many passes to be closed.
@@ -92,6 +103,79 @@ pub async fn close_settled_conflicts_at(
             row.settled_reason.as_deref().unwrap_or("unknown")
         );
         if machine::close_machine_ticket(pool, &row.project_id, &key, &note, now).await? {
+            closed += 1;
+        }
+    }
+    Ok(closed)
+}
+
+/// Closes `direct-write:<target>` when this tick's scan of `target` found nothing outside the queue
+/// (`Unchanged` or `Queue`; a baseline, a skipped scan or a detection decides nothing). A ticket a
+/// live holder is working is left to its `task_done`. Returns whether a ticket was closed.
+pub async fn close_direct_write_if_clean(
+    pool: &SqlitePool,
+    project_id: &str,
+    target: &str,
+    scan: &Scan,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    if !matches!(scan, Scan::Unchanged | Scan::Queue) {
+        return Ok(false);
+    }
+    let Some(key) = machine::direct_write_key(target) else {
+        return Ok(false);
+    };
+    let Some(row) = store::live_by_key(pool, project_id, &key, now).await? else {
+        return Ok(false);
+    };
+    if row.status == Status::Claimed {
+        let mut conn = pool.acquire().await?;
+        if store::is_live_on(&mut conn, &row, now).await? {
+            return Ok(false);
+        }
+    }
+    store::done(pool, row.id, Closer::Resolved, "clean", now).await
+}
+
+/// The scan's step: [`close_stale_at`] at the current time, a failure logged and left for the next tick.
+pub async fn close_stale(pool: &SqlitePool) {
+    if let Err(error) = close_stale_at(pool, Utc::now()).await {
+        tracing::warn!(%error, "tasks: could not close the stale tickets");
+    }
+}
+
+/// Closes, through `store::done` with the note `stale`, the `open` tickets and the `claimed` ones
+/// whose holder is not live that have had no report and no event for [`TICKET_TTL_DAYS`]. Exempt:
+/// `master-red`, `release-diverged` and every parked ticket (they wait for the owner). Returns how
+/// many were closed.
+pub async fn close_stale_at(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<u64> {
+    let cutoff = stamp(now - chrono::Duration::days(TICKET_TTL_DAYS));
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT t.id FROM task_claims AS t
+          WHERE t.status IN ('open', 'claimed')
+            AND t.parked_at IS NULL
+            AND t.task_key NOT IN (?, 'release-diverged')
+            AND MAX(
+                t.created_at,
+                COALESCE((SELECT MAX(e.at) FROM task_claim_events AS e WHERE e.task_id = t.id), ''),
+                COALESCE((SELECT MAX(r.at) FROM task_claim_reports AS r WHERE r.task_id = t.id), '')
+            ) < ?",
+    )
+    .bind(MASTER_RED_KEY)
+    .bind(&cutoff)
+    .fetch_all(pool)
+    .await?;
+    let mut closed = 0;
+    for id in ids {
+        let mut conn = pool.acquire().await?;
+        let Some(row) = store::row_by_id(&mut conn, id).await? else {
+            continue;
+        };
+        if row.status == Status::Claimed && store::is_live_on(&mut conn, &row, now).await? {
+            continue;
+        }
+        drop(conn);
+        if store::done(pool, id, Closer::Resolved, STALE_NOTE, now).await? {
             closed += 1;
         }
     }
@@ -203,5 +287,181 @@ mod tests {
             !live(&pool, &key).await,
             "settled, the ticket is not recreated"
         );
+    }
+
+    // ---- S8: direct-write and the TTL ----
+
+    use chrono::Duration;
+
+    async fn insert_ticket(pool: &SqlitePool, key: &str, created: DateTime<Utc>) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO task_claims (project_id, task_key, kind, title, status, created_at)
+             VALUES ('proj', ?, 'incident', 't', 'open', ?) RETURNING id",
+        )
+        .bind(key)
+        .bind(stamp(created))
+        .fetch_one(pool)
+        .await
+        .expect("insert the ticket")
+    }
+
+    async fn status_of(pool: &SqlitePool, id: i64) -> String {
+        sqlx::query_scalar("SELECT status FROM task_claims WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read the status")
+    }
+
+    async fn claim_as_session(pool: &SqlitePool, id: i64, lease: DateTime<Utc>) {
+        sqlx::query(
+            "UPDATE task_claims SET status = 'claimed', holder_kind = 'session', holder_id = 's1',
+                    lease_until = ? WHERE id = ?",
+        )
+        .bind(stamp(lease))
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("claim the ticket");
+    }
+
+    #[tokio::test]
+    async fn a_clean_scan_closes_the_direct_write_ticket() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = insert_ticket(&pool, "direct-write:master", Utc::now()).await;
+
+        for scan in [Scan::Baseline, Scan::Skipped("queue running")] {
+            assert!(
+                !close_direct_write_if_clean(&pool, "proj", "master", &scan, Utc::now())
+                    .await
+                    .unwrap(),
+                "{scan:?} decides nothing"
+            );
+        }
+        assert_eq!(status_of(&pool, id).await, "open");
+
+        assert!(
+            close_direct_write_if_clean(&pool, "proj", "master", &Scan::Unchanged, Utc::now())
+                .await
+                .unwrap()
+        );
+        assert_eq!(status_of(&pool, id).await, "done");
+    }
+
+    #[tokio::test]
+    async fn a_clean_scan_of_another_target_leaves_the_ticket() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = insert_ticket(&pool, "direct-write:master", Utc::now()).await;
+
+        assert!(
+            !close_direct_write_if_clean(&pool, "proj", "release", &Scan::Queue, Utc::now())
+                .await
+                .unwrap()
+        );
+        assert_eq!(status_of(&pool, id).await, "open");
+    }
+
+    #[tokio::test]
+    async fn a_ticket_a_live_holder_works_is_not_closed_by_a_clean_scan() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = insert_ticket(&pool, "direct-write:master", Utc::now()).await;
+        claim_as_session(&pool, id, Utc::now() + Duration::minutes(30)).await;
+
+        assert!(
+            !close_direct_write_if_clean(&pool, "proj", "master", &Scan::Unchanged, Utc::now())
+                .await
+                .unwrap()
+        );
+        assert_eq!(status_of(&pool, id).await, "claimed");
+    }
+
+    #[tokio::test]
+    async fn the_ttl_closes_an_untouched_open_ticket_with_the_stale_note() {
+        let pool = crate::testdb::fresh_pool().await;
+        let old = insert_ticket(
+            &pool,
+            "ci-red:old",
+            Utc::now() - Duration::days(TICKET_TTL_DAYS + 1),
+        )
+        .await;
+        let fresh = insert_ticket(
+            &pool,
+            "ci-red:fresh",
+            Utc::now() - Duration::days(TICKET_TTL_DAYS - 1),
+        )
+        .await;
+
+        assert_eq!(close_stale_at(&pool, Utc::now()).await.unwrap(), 1);
+
+        assert_eq!(status_of(&pool, old).await, "done");
+        assert_eq!(status_of(&pool, fresh).await, "open");
+        let note: String = sqlx::query_scalar("SELECT close_note FROM task_claims WHERE id = ?")
+            .bind(old)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(note.contains(STALE_NOTE), "note was {note:?}");
+    }
+
+    #[tokio::test]
+    async fn a_recent_report_or_event_keeps_an_old_ticket() {
+        let pool = crate::testdb::fresh_pool().await;
+        let long_ago = Utc::now() - Duration::days(30);
+        let reported = insert_ticket(&pool, "ci-red:reported", long_ago).await;
+        let evented = insert_ticket(&pool, "ci-red:evented", long_ago).await;
+        let recent = stamp(Utc::now() - Duration::days(1));
+        sqlx::query(
+            "INSERT INTO task_claim_reports (task_id, reporter_kind, reporter_id, at)
+             VALUES (?, 'session', 's', ?)",
+        )
+        .bind(reported)
+        .bind(&recent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO task_claim_events (task_id, event, at) VALUES (?, 'released', ?)")
+            .bind(evented)
+            .bind(&recent)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(close_stale_at(&pool, Utc::now()).await.unwrap(), 0);
+        assert_eq!(status_of(&pool, reported).await, "open");
+        assert_eq!(status_of(&pool, evented).await, "open");
+    }
+
+    #[tokio::test]
+    async fn the_ttl_spares_master_red_release_diverged_and_parked() {
+        let pool = crate::testdb::fresh_pool().await;
+        let long_ago = Utc::now() - Duration::days(30);
+        let red = insert_ticket(&pool, "master-red", long_ago).await;
+        let diverged = insert_ticket(&pool, "release-diverged", long_ago).await;
+        let parked = insert_ticket(&pool, "ci-red:parked", long_ago).await;
+        sqlx::query("UPDATE task_claims SET parked_at = ? WHERE id = ?")
+            .bind(stamp(Utc::now()))
+            .bind(parked)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(close_stale_at(&pool, Utc::now()).await.unwrap(), 0);
+        for id in [red, diverged, parked] {
+            assert_eq!(status_of(&pool, id).await, "open");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_ttl_closes_a_claim_only_when_its_holder_is_not_live() {
+        let pool = crate::testdb::fresh_pool().await;
+        let long_ago = Utc::now() - Duration::days(30);
+        let dead = insert_ticket(&pool, "ci-red:dead", long_ago).await;
+        let alive = insert_ticket(&pool, "ci-red:alive", long_ago).await;
+        claim_as_session(&pool, dead, Utc::now() - Duration::days(20)).await;
+        claim_as_session(&pool, alive, Utc::now() + Duration::minutes(30)).await;
+
+        assert_eq!(close_stale_at(&pool, Utc::now()).await.unwrap(), 1);
+        assert_eq!(status_of(&pool, dead).await, "done");
+        assert_eq!(status_of(&pool, alive).await, "claimed");
     }
 }
