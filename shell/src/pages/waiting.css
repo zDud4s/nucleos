@@ -1012,7 +1012,7 @@
   white-space: nowrap;
 }
 
-/* Labels over values are quiet captions; the well drops its fill so the card reads as one surface. */
+/* Labels over values are quiet captions. */
 .waiting-approval-label,
 .waiting-provenance-head {
   font-size: var(--text-xs);
@@ -1021,11 +1021,12 @@
 
 .waiting-input,
 .waiting-payload-raw {
-  background: transparent;
-  padding: var(--space-2) 0;
-  border-top: var(--hairline) solid var(--border);
-  border-bottom: var(--hairline) solid var(--border);
-  border-radius: 0;
+  /* Terminal-like well: the darkest surface, mono, a hairline all round. */
+  background: var(--surface-sunken);
+  font-family: var(--font-mono);
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-sm);
 }
 
 /* Context: label left, one-line value right, hairlines between, as the run page's facts. */
