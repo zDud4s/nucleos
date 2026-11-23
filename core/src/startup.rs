@@ -89,6 +89,9 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
         Err(error) => tracing::warn!(%error, "could not expire orphaned approvals at startup"),
     }
 
+    // Tickets-despacho S13: best-effort and idempotent, it never refuses a start.
+    crate::resolver::legacy_cleanup(pool).await;
+
     // After the run reconciliations, and for a reason worth stating: they mark every run left
     // `running` as `interrupted`, so by now no job has a live node under it — which means "has no
     // live run" is true of every job, including the ones that died in the gap between two nodes.
