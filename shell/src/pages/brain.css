@@ -50,7 +50,17 @@
      label and shape rather than by a colour key. */
   display: flex;
   flex-direction: column;
-  gap: var(--space-5);
+  gap: var(--space-4);
+}
+
+/* R2: the Themes fold is one quiet line under the review, not a block with its own band of air. */
+.brain-page > .themes-block {
+  margin-block: calc(-1 * var(--space-2));
+}
+
+.brain-page > .themes-block .ui-disclosure-toggle {
+  padding-inline: var(--space-1);
+  color: var(--text-faint);
 }
 
 /* --------------------------------------------------------------- composer -- */

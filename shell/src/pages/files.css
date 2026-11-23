@@ -183,6 +183,14 @@
   overflow: hidden;
 }
 
+/* R2: the tree stands on the page ground, no box round it; the active row's fill is the only mark. */
+.fi-side .fi-tree.fi-tree {
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+
 .fi-tree-node {
   display: flex;
   flex-direction: column;
@@ -374,8 +382,8 @@
 
 .fi-fold-summary::before {
   content: "▸";
-  width: 1.5rem;
-  text-align: center;
+  width: 1rem;
+  text-align: left;
   font-size: var(--text-xs);
   letter-spacing: 0;
 }
@@ -644,15 +652,26 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
-  min-height: 2.9375rem;
-  padding: var(--space-2) var(--space-3);
+  /* R2: idle it holds no height: the held band was a blank strip over the table. It opens when
+     something is picked or announced. */
+  min-height: 0;
+  padding: 0 var(--space-3);
+  margin-bottom: calc(-1 * var(--space-3));
   border-radius: var(--radius-sm);
   font-size: var(--text-sm);
   color: var(--text);
 }
 
 .fi-selection-live {
+  margin-bottom: 0;
+  min-height: 2.9375rem;
+  padding: var(--space-2) var(--space-3);
   background: var(--surface-sunken);
+}
+
+.fi-selection-bar:has(> :not([role="status"]:empty)) {
+  padding-block: var(--space-2);
+  margin-bottom: 0;
 }
 
 /* Empty status span at rest: it stays mounted so the count is announced the
