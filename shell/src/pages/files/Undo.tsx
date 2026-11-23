@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef } from "react";
-import { TRASH_RETENTION_DAYS, fileName, parentPath, trashDaysLeft, useTrash, type Trashed } from "../../data/files";
-import { Button, Count, RelativeTime, Row, Rows, SheetButton, Skeleton, StateView, StaleNote } from "../../ui";
-import { RefusalOrError, TRASH_SENTENCES, onEscape, type Undo } from "./shared";
+import { TRASH_RETENTION_DAYS, fileName, parentPath } from "../../data/files";
+import { Button } from "../../ui";
+import { onEscape, type Undo } from "./shared";
 
 /*
  * Why this file does not use the shared `useUndoable`: that hook DELAYS the real action and
@@ -173,66 +173,4 @@ export function UndoKeys() {
       Ctrl+Z
     </kbd>
   );
-}
-
-/**
- * The trash, one button under the tree that opens it in a side sheet.
- *
- * A sheet rather than a panel of its own: it is the place a person goes
- * after the undo has gone, not something to read on every visit, and in normal
- * operation it should cost the page one line.
- */
-export function RecentlyDeleted({
-  trash,
-  busy,
-  onRestore,
-}: {
-  trash: ReturnType<typeof useTrash>;
-  busy: boolean;
-  onRestore: (item: Trashed) => void;
-}) {
-  const items = trash.data;
-  return (
-    <SheetButton
-      title="Recently deleted"
-      hint={`Kept ${String(TRASH_RETENTION_DAYS)} days, then removed for good`}
-      label={
-        <>
-          Recently deleted <Count n={items?.length} />
-        </>
-      }
-    >
-      {trash.isError && items !== undefined && <StaleNote dataUpdatedAt={trash.dataUpdatedAt} />}
-      {trash.isError && items === undefined && (
-        <RefusalOrError error={trash.error} sentences={TRASH_SENTENCES} what="nothing is known about the trash" />
-      )}
-      {!trash.isError && items === undefined && <Skeleton label="Reading the trash…" variant="row" count={2} />}
-      {items !== undefined && items.length === 0 && <StateView kind="empty" size="inline" title="Nothing deleted recently" />}
-      {items !== undefined && items.length > 0 && (
-        <Rows label="Recently deleted">
-          {items.map((item) => (
-            <Row key={item.id} layout="line" dense>
-              {/* The daemon's own purge is the term; this only says how near it is. */}
-              <span className="fi-trash-path">
-                {item.path}
-                {item.is_dir ? "/" : ""}
-              </span>
-              <span className="fi-trash-when">
-                <RelativeTime at={item.deleted_at} /> · {daysLeft(item.deleted_at)}
-              </span>
-              <Button variant="ghost" disabled={busy} onClick={() => onRestore(item)} aria-label={`Restore ${item.path}`}>
-                Restore
-              </Button>
-            </Row>
-          ))}
-        </Rows>
-      )}
-    </SheetButton>
-  );
-}
-
-/** A trashed row's own term, so the one that goes tomorrow does not read like the one that just arrived. */
-function daysLeft(deletedAt: string): string {
-  const days = trashDaysLeft(deletedAt);
-  return days <= 1 ? "goes within a day" : `${String(days)} days left`;
 }

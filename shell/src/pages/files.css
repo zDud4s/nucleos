@@ -27,7 +27,7 @@
   align-items: start;
 }
 
-/* The tree, and the trash folded under it. */
+/* The tree. */
 .fi-side {
   position: sticky;
   top: 0;
@@ -340,28 +340,6 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-/* ================================================================ trash == */
-
-/* A trashed entry is still a name off the disk: mono, wrapping, never
-   truncated — two items can differ only in their last folder. */
-/* Its own line, the term and Restore under it: beside them in a 14rem column
-   a path got a third of the width and broke every few characters. */
-.fi-trash-path {
-  flex: 1 1 100%;
-  min-width: 0;
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-
-.fi-trash-when {
-  font-variant-numeric: tabular-nums;
-  font-size: var(--text-xs);
-  color: var(--text-muted);
-  white-space: nowrap;
 }
 
 /* The folder you are in: text, not a link, so it reads as the end of the trail. */

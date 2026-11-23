@@ -1301,6 +1301,7 @@
 }
 
 .feed-line-meta > .feed-link {
+  align-self: center;
   justify-self: start;
 }
 
@@ -1336,17 +1337,16 @@
 }
 
 /*
- * The two links that ARE the notification's answer — "Review in Autopilot", "Open Mail". Not
- * metadata: body size, medium weight, an underline at rest and a target that meets --hit-min.
+ * The icon links that ARE the notification's answer (Autopilot, Mail) and the run door: an icon,
+ * its words in aria-label and title, a target that meets --hit-min.
  */
 .feed-link-action {
   display: inline-flex;
   align-items: center;
-  min-height: var(--hit-min);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+  justify-content: center;
+  min-width: var(--hit-min);
+  line-height: 1;
+  text-decoration: none;
 }
 
 /* "Marked 14 lines seen. Undo" — beside the button it replaces, for a few seconds. */

@@ -67,11 +67,6 @@ export const RESTORE_SENTENCES: Record<string, string> = {
   internal: `the ${DAEMON_NAME} could not move it back out of the trash`,
 };
 
-/** `GET /files/trash` — the one refusal it can give beyond 503. */
-export const TRASH_SENTENCES: Record<string, string> = {
-  internal: `the ${DAEMON_NAME} could not read its trash folder`,
-};
-
 export const DOWNLOAD_SENTENCES: Record<string, string> = {
   conflict: "that path is a folder, not a file, so there is nothing to download",
   not_found: "that file is gone",

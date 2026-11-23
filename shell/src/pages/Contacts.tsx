@@ -241,6 +241,16 @@ function IdentityQuestion({
           tip="Yes merges them (undo it per address in People below). No is permanent: this pair is never suggested again."
         />
         <RelativeTime at={suggestion.created_at} />
+        {conflict && (
+          <div id={noteId} className="contacts-conflict">
+            <ConflictNote>Decisions disagree</ConflictNote>
+            <Tip
+              persist
+              name="About the conflict"
+              tip="These two carry standing decisions that disagree, so approving will be refused. Settle one of them and decide this again."
+            />
+          </div>
+        )}
       </div>
       <p className="contacts-reasoning" title={suggestion.reasoning}>
         {suggestion.reasoning}
@@ -249,16 +259,6 @@ function IdentityQuestion({
         <MergeSideView side={suggestion.keep} role="Stays" />
         <MergeSideView side={suggestion.absorb} role="Merged in" />
       </dl>
-      {conflict && (
-        <div id={noteId} className="contacts-conflict">
-          <ConflictNote>Decisions disagree</ConflictNote>
-          <Tip
-            persist
-            name="About the conflict"
-            tip="These two carry standing decisions that disagree, so approving will be refused. Settle one of them and decide this again."
-          />
-        </div>
-      )}
       </div>
       <div className="contacts-actions contacts-question-actions">
         <ConfirmButton

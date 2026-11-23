@@ -85,6 +85,7 @@ export function Brain() {
         actions={
           <div className="brain-head">
             <Tally />
+            <Themes />
             <Segments label="View" value={view} options={VIEWS} onChange={showView} />
           </div>
         }
@@ -100,7 +101,6 @@ export function Brain() {
         <div className="brain-page">
           <Capture />
           <WeeklyReview onItem={showItem} />
-          <Themes />
           <BrainListView item={item} onItem={showItem} onClose={closeItem} />
         </div>
       )}
@@ -403,7 +403,6 @@ export function BrainGraphView({
         {tool === "review" && (
           <div className="brain-pop">
             <WeeklyReview onItem={onItem} />
-            <Themes />
           </div>
         )}
         {tool === "filters" && (

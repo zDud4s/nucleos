@@ -192,7 +192,7 @@ export function RestartDaemon({
       controlClassName="sy-prefrow-pair"
     >
         <Button
-          variant="quiet"
+          variant="danger"
           disabled={asking || waiting || stage.kind === "restarting"}
           onClick={() => void ask(false)}
         >
@@ -202,7 +202,7 @@ export function RestartDaemon({
           label="Restart now"
           confirmLabel="Cut work and restart"
           sayAs="Restart the daemon now; the runs still working are cut and settled when it starts again"
-          variant="quiet"
+          variant="danger-solid"
           disabled={asking || stage.kind === "restarting"}
           onConfirm={() => void ask(true)}
         />

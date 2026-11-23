@@ -1599,9 +1599,13 @@ p.sy-notify-pop {
 /* The two machine-settings controls that share one width: the start-up switch and the restart pair. */
 .sy-prefrow-control.sy-prefrow-pair {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(max-content, 1fr));
   width: 16rem;
   gap: var(--space-2);
+}
+
+.sy-prefrow-control.sy-prefrow-pair > :not(.ui-switch) {
+  white-space: nowrap;
 }
 
 .sy-prefrow-control.sy-prefrow-pair > .ui-switch {
