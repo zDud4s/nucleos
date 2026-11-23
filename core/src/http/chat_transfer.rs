@@ -213,6 +213,7 @@ async fn project_holder_of(
     let Some(held) = holder::of(pool, &slug).await? else {
         return Ok(None);
     };
+    let own = crate::machine_id::get_or_create(pool).await?;
     let view = if role::get(pool).await? == role::Role::Central {
         registry::snapshot(pool).await?
     } else {
@@ -221,7 +222,11 @@ async fn project_holder_of(
     Ok(view
         .projects
         .into_iter()
-        .find(|project| project.slug == slug && project.holder.as_ref() == Some(&held))
+        .find(|project| {
+            project.slug == slug
+                && project.holder.as_ref() == Some(&held)
+                && project.machines.iter().any(|m| m.machine_id == own)
+        })
         .map(|project| {
             let name = project
                 .machines
@@ -507,7 +512,10 @@ mod tests {
             sqlx::query(
                 "INSERT INTO registry_copy (project_uid, slug, remote, machines) VALUES ('uid-1', 'proj', NULL, ?)",
             )
-            .bind(r#"[{"machine_id":"m-tower","name":"Tower"}]"#)
+            .bind(format!(
+                r#"[{{"machine_id":"m-tower","name":"Tower"}},{{"machine_id":"{}","name":"This"}}]"#,
+                crate::machine_id::get_or_create(&state.pool).await.unwrap()
+            ))
             .execute(&state.pool)
             .await
             .unwrap();

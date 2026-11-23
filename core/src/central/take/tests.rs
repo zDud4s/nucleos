@@ -684,6 +684,33 @@ async fn taking_on_the_central_moves_the_holder_directly_without_a_client() {
 }
 
 #[tokio::test]
+async fn a_take_racing_a_newer_take_during_clone_is_refused_as_stale() {
+    let central = crate::testdb::fresh_pool().await;
+    role::set(&central, Role::Central).await.unwrap();
+    let own = crate::machine_id::get_or_create(&central).await.unwrap();
+    let uid = registry::assign(&central, "app", Some(OTHER_REMOTE), "node-a", STAMP)
+        .await
+        .unwrap();
+    registry::assign(&central, "app", Some(OTHER_REMOTE), &own, STAMP)
+        .await
+        .unwrap();
+    // The epoch the central's take read at pre-flight.
+    let read = holder::central_holder(&central, &uid)
+        .await
+        .unwrap()
+        .unwrap();
+    // A newer take lands while the clone runs: the holder moves and the epoch bumps.
+    holder::move_to(&central, &uid, &own, read.epoch)
+        .await
+        .unwrap();
+    let result = move_holder(&central, None, &uid, &own, read.epoch).await;
+    match result {
+        Err(TakeError::StaleEpoch(current)) => assert_eq!(current.epoch, read.epoch + 1),
+        other => panic!("expected a stale epoch, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn a_project_without_a_remote_cannot_be_cloned_but_can_be_taken_where_it_lives() {
     let ctx = Ctx::new();
     let (central, uid) = central_with(None, &["node-a"]).await;

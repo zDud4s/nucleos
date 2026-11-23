@@ -190,6 +190,27 @@ pub(crate) async fn slug_and_remote(
         .await
 }
 
+/// On a node: the uid in the registry copy of the project with slug `slug` that lists machine `own`.
+/// Two nodes may each have a remoteless project of one slug under distinct uids; only the one this
+/// machine registered is its own. The lowest uid wins when this machine registered several.
+pub(crate) async fn copy_uid_for_slug(
+    conn: &mut sqlx::SqliteConnection,
+    slug: &str,
+    own: &str,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT r.project_uid FROM registry_copy r
+         WHERE r.slug = ?
+           AND EXISTS (SELECT 1 FROM json_each(r.machines)
+                       WHERE json_extract(value, '$.machine_id') = ?)
+         ORDER BY r.project_uid LIMIT 1",
+    )
+    .bind(slug)
+    .bind(own)
+    .fetch_optional(conn)
+    .await
+}
+
 /// The uid already registered for `project_id` on this machine, or `None`. Never writes, so a read
 /// path can use it. Keyed on slug and own machine only: two own-machine projects of one slug
 /// (one with a remote, one without) resolve to the one seen last, since telling them apart needs

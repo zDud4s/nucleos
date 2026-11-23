@@ -368,6 +368,26 @@ async fn the_cursor_survives_a_restart_and_a_replayed_page_changes_nothing() {
 }
 
 #[tokio::test]
+async fn a_cursor_ahead_of_the_central_head_is_reset_and_pulls_from_the_start() {
+    let (central, uid) = central_with(&["node-a", "node-b"]).await;
+    for id in ["e1", "e2"] {
+        central_entry(&central, &uid, id, "node-a", id).await;
+    }
+    let b = node("node-b", &central, None).await;
+    // The node followed a central that got further than this restored one.
+    sqlx::query("INSERT INTO context_cursor (project_uid, after_seq) VALUES (?, 50)")
+        .bind(&uid)
+        .execute(&b)
+        .await
+        .unwrap();
+    let lb = Loopback::new(&central, "node-b");
+    let report = pull_project(&b, &lb, &uid).await.unwrap();
+    assert_eq!((report.applied, report.head, report.behind), (2, 2, false));
+    assert_eq!(cursor(&b, &uid).await, Some(2));
+    assert_eq!(count(&b, "SELECT COUNT(*) FROM context_entries").await, 2);
+}
+
+#[tokio::test]
 async fn an_unreachable_central_leaves_cursor_and_data_unchanged() {
     let (central, uid) = central_with(&["node-a", "node-b"]).await;
     central_entry(&central, &uid, "e1", "node-a", "one").await;

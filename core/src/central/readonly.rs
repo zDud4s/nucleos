@@ -49,14 +49,15 @@ pub(crate) async fn refusal_on(
             .await?
         }
         Some(Role::Node) if get(LINK_KEY).is_some() => {
-            sqlx::query_scalar(
-                "SELECT h.machine_id FROM holder_copy h
-                 JOIN registry_copy r ON r.project_uid = h.project_uid
-                 WHERE r.slug = ? ORDER BY h.project_uid LIMIT 1",
-            )
-            .bind(project_id)
-            .fetch_optional(&mut *conn)
-            .await?
+            match super::registry::copy_uid_for_slug(&mut *conn, project_id, own).await? {
+                Some(uid) => {
+                    sqlx::query_scalar("SELECT machine_id FROM holder_copy WHERE project_uid = ?")
+                        .bind(uid)
+                        .fetch_optional(&mut *conn)
+                        .await?
+                }
+                None => None,
+            }
         }
         _ => None,
     };
@@ -113,9 +114,41 @@ mod tests {
         registry::assign(&central, "app", Some(REMOTE), "someone", T)
             .await
             .unwrap();
+        let own = crate::machine_id::get_or_create(pool).await.unwrap();
+        registry::assign(&central, "app", Some(REMOTE), &own, T)
+            .await
+            .unwrap();
         let mut view = registry::snapshot(&central).await.unwrap();
         view.projects[0].holder = Some(held(holder, epoch));
         registry::store_copy(pool, &view, T).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_node_resolves_its_own_slug_not_another_nodes_same_slug() {
+        let (pool, own) = node(None).await;
+        // Two remoteless `app` projects with distinct uids: the other node's is held by it, ours by us.
+        let label = |id: &str| crate::central::registry::MachineLabel {
+            machine_id: id.into(),
+            name: id.into(),
+        };
+        let project = |uid: &str, machine: &str| crate::central::registry::RegistryProject {
+            project_uid: uid.into(),
+            slug: "app".into(),
+            remote: None,
+            machines: vec![label(machine)],
+            holder: Some(held(machine, 1)),
+        };
+        let view = registry::RegistryView {
+            // The other node's uid sorts first, so a slug-only lookup would pick it.
+            projects: vec![project("uid-a", "node-other"), project("uid-b", &own)],
+            synced_at: None,
+        };
+        registry::store_copy(&pool, &view, T).await.unwrap();
+        assert_eq!(refusal(&pool, "app").await.unwrap(), None);
+        assert_eq!(
+            crate::central::holder::of(&pool, "app").await.unwrap(),
+            Some(held(&own, 1))
+        );
     }
 
     /// A central where `first` registered `app` (so it holds it) and then the central itself did.

@@ -161,6 +161,17 @@ pub(crate) async fn pull_pages(
     for _ in 0..MAX_PAGES_PER_PULL {
         let page = central.context(project_uid, cursor, MAX_PAGE_ITEMS).await?;
         head = page.head;
+        if page.head < cursor {
+            // A restored or rolled-back central restarts its sequence lower: the stored cursor would
+            // skip everything. Start from the beginning; applying is idempotent.
+            sqlx::query("DELETE FROM context_cursor WHERE project_uid = ?")
+                .bind(project_uid)
+                .execute(pool)
+                .await
+                .map_err(storage)?;
+            cursor = 0;
+            continue;
+        }
         let Some(last) = page.items.last().map(|i| i.central_seq) else {
             break;
         };

@@ -305,12 +305,9 @@ async fn move_holder(
     expected_epoch: i64,
 ) -> Result<i64, TakeError> {
     let Some(central) = central else {
-        // The central itself: the epoch to compare with is its own row.
-        let current = holder::central_holder(pool, project_uid)
-            .await
-            .map_err(storage)?
-            .ok_or(TakeError::UnknownProject)?;
-        return match holder::move_to(pool, project_uid, own, current.epoch).await {
+        // The central itself: compare with the epoch read at pre-flight, so a take that landed
+        // during the clone is refused as stale rather than silently overwritten.
+        return match holder::move_to(pool, project_uid, own, expected_epoch).await {
             Ok(view) => Ok(view.epoch),
             Err(MoveError::StaleEpoch(view)) => Err(TakeError::StaleEpoch(view)),
             Err(MoveError::UnknownProject) => Err(TakeError::UnknownProject),

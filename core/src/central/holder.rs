@@ -96,15 +96,13 @@ pub async fn of(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Option<Hold
             None => Ok(None),
         };
     }
-    let row: Option<(String, i64)> = sqlx::query_as(
-        "SELECT h.machine_id, h.epoch FROM holder_copy h
-         JOIN registry_copy r ON r.project_uid = h.project_uid
-         WHERE r.slug = ? ORDER BY h.project_uid LIMIT 1",
-    )
-    .bind(project_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|(machine_id, epoch)| HolderView { machine_id, epoch }))
+    let own = crate::machine_id::get_or_create(pool).await?;
+    let mut conn = pool.acquire().await?;
+    let Some(uid) = super::registry::copy_uid_for_slug(&mut conn, project_id, &own).await? else {
+        return Ok(None);
+    };
+    drop(conn);
+    copy_holder(pool, &uid).await
 }
 
 /// Moves the holder of `project_uid` to `to_machine_id` when its epoch is still `expected_epoch`,
@@ -316,6 +314,10 @@ mod tests {
         // A node stores it once; afterwards it only ever reads its own tables.
         let node = crate::testdb::fresh_pool().await;
         role::set(&node, Role::Node).await.unwrap();
+        // This node is one of the project's machines (a node only resolves its own projects).
+        crate::central::meta_set(&node, crate::machine_id::KEY, "node-b")
+            .await
+            .unwrap();
         registry::store_copy(&node, &view, T).await.unwrap();
         // No central is reachable from here: nothing in this pool names one.
         assert_eq!(of(&node, "app").await.unwrap(), Some(held("node-a", 1)));

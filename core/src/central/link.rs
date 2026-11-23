@@ -274,6 +274,10 @@ pub async fn join(
             role::set(pool, Role::Node).await?;
             // A new or restored central knows none of this node's projects: announce them again.
             super::registry::reset_descriptors(pool).await?;
+            // Its context sequence may restart lower: pull every project from the start.
+            sqlx::query("DELETE FROM context_cursor")
+                .execute(pool)
+                .await?;
             // What this machine already holds (runs, devtime, quota, workflow records) is replicated
             // once now; the triggers only see the changes from here on.
             super::outbox::enqueue_history(pool).await?;
@@ -425,6 +429,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kinds.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn joining_clears_the_context_cursors() {
+        let pool = crate::testdb::fresh_pool().await;
+        sqlx::query("INSERT INTO context_cursor (project_uid, after_seq) VALUES ('uid-1', 40)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let origin = gateway(StatusCode::OK).await;
+        let creds = InMemoryNodeCredentials::default();
+        join(&pool, &creds, &client().unwrap(), &origin, "ABCDE-FGHIJ")
+            .await
+            .unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM context_cursor")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[tokio::test]

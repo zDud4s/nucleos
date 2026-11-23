@@ -626,6 +626,10 @@ mod tests {
         registry::assign(&central, "app", Some("https://h/x/app.git"), "someone", "t")
             .await
             .unwrap();
+        let own = crate::machine_id::get_or_create(&pool).await.unwrap();
+        registry::assign(&central, "app", Some("https://h/x/app.git"), &own, "t")
+            .await
+            .unwrap();
         let mut view = registry::snapshot(&central).await.unwrap();
         view.projects[0].holder = Some(crate::central::holder::HolderView {
             machine_id: "someone-else".into(),
