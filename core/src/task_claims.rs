@@ -23,6 +23,7 @@ pub mod keys;
 pub mod launch;
 pub mod list_compact;
 pub mod machine;
+pub mod offer_sweep;
 pub mod offers;
 pub mod probes;
 pub mod report_gate;

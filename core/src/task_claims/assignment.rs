@@ -129,7 +129,7 @@ pub(super) async fn check(
 }
 
 /// A live offer: inside its TTL and the offeree still alive (`min(OFFER_TTL, live session)`).
-async fn offer_is_live(
+pub(crate) async fn offer_is_live(
     conn: &mut SqliteConnection,
     row: &TaskRow,
     to: &Holder,
