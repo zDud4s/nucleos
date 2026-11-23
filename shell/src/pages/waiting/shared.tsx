@@ -97,6 +97,7 @@ export function Reasoning({ children }: { children: string }) {
         ref={ref}
         id={id}
         className="waiting-reasoning"
+        title={children}
         data-expanded={expanded ? "true" : undefined}
       >
         {children}

@@ -281,13 +281,8 @@ function CourtSetup() {
           question={question}
           court={court}
           config={config}
-          refusal={
-            reason !== null && reason !== undefined ? (
-              <p className="council-dossier-hint">{reason}</p>
-            ) : (
-              <Tip persist name="How a council runs" tip={COMPOSER_HELPER} />
-            )
-          }
+          refusal={reason !== null && reason !== undefined ? <p className="council-dossier-hint">{reason}</p> : null}
+          help={<Tip persist name="How a council runs" tip={COMPOSER_HELPER} />}
           onDraft={setEdited}
           onClear={() => setSelection(null)}
         />
