@@ -1077,9 +1077,15 @@ mod tests {
         assert_eq!(first.key.as_str(), "remote-diverged:master");
         assert!(first.key.is_machine());
         assert_eq!(first.detail["remote_sha"], json!("r1"));
-        let again = open_remote_diverged_ticket(&pool, "proj", "master", detail("r2"), now + Duration::minutes(11))
-            .await
-            .unwrap();
+        let again = open_remote_diverged_ticket(
+            &pool,
+            "proj",
+            "master",
+            detail("r2"),
+            now + Duration::minutes(11),
+        )
+        .await
+        .unwrap();
         assert_eq!(again.id, first.id, "one ticket per branch");
         let live = store::live_by_key(&pool, "proj", &remote_diverged_key("master"), now)
             .await

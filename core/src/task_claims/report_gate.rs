@@ -133,9 +133,7 @@ pub async fn gate(
 mod tests {
     use super::*;
     use crate::task_claims::machine::open_machine_ticket;
-    use crate::task_claims::{
-        Holder, HolderKind, NewTask, Reporter, TaskKind, store,
-    };
+    use crate::task_claims::{Holder, HolderKind, NewTask, Reporter, TaskKind, store};
     use chrono::{Duration, TimeZone};
 
     fn t0() -> DateTime<Utc> {
@@ -459,6 +457,10 @@ mod tests {
             Err(sqlx::Error::Protocol(message)) => assert!(message.contains("parked")),
             other => panic!("expected a Protocol error, got {other:?}"),
         }
-        assert_eq!(rows(&pool, first.task.id).await, (1, 1), "nothing was written");
+        assert_eq!(
+            rows(&pool, first.task.id).await,
+            (1, 1),
+            "nothing was written"
+        );
     }
 }
