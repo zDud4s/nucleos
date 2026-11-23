@@ -115,6 +115,27 @@ describe("LaunchTarget", () => {
     expect(posts("/runs")).toHaveLength(0);
   });
 
+  it("a_stale_epoch_title_names_the_current_holder", async () => {
+    serve(null, () => new ApiRefusal(409, "stale_epoch", "", { holder: { machine_id: "m2", epoch: 5 } }));
+    renderWithQuery(<LaunchTarget project={project()} prompt="go" />);
+    const select = await screen.findByLabelText("Launch node");
+    await screen.findByRole("option", { name: "laptop" });
+    fireEvent.change(select, { target: { value: "m1" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Launch" }));
+    expect((await screen.findByText("Holder changed")).getAttribute("title")).toBe("Held by m2");
+  });
+
+  it("a_holderless_project_launched_on_another_node_takes_first", async () => {
+    serve();
+    renderWithQuery(<LaunchTarget project={project({ holder: null })} prompt="go" />);
+    const select = await screen.findByLabelText("Launch node");
+    await screen.findByRole("option", { name: "desk" });
+    fireEvent.change(select, { target: { value: "m2" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Launch" }));
+    await waitFor(() => expect(posts("/runs")).toHaveLength(1));
+    expect(posts("/take")).toHaveLength(1);
+  });
+
   it("the_picker_shows_no_prose_only_names_and_the_reason_in_a_title", async () => {
     serve();
     shell.machines = [HERE, tower({ reachable: false })];

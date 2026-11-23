@@ -9,10 +9,16 @@ export type { Holder } from "./central";
 /** A take refused for a reason the person can act on is a short label, never a sentence. */
 export function refusalLabel(error: unknown): { label: string; detail: string } {
   if (isApiRefusal(error)) {
-    return {
-      label: error.code === "stale_epoch" ? "Holder changed" : "Take refused",
-      detail: error.detail,
-    };
+    if (error.code === "stale_epoch") {
+      const held = (error.body as { holder?: { machine_id?: string; name?: string } } | null)
+        ?.holder;
+      const who = held?.name ?? held?.machine_id;
+      return {
+        label: "Holder changed",
+        detail: who === undefined ? error.detail : `Held by ${who}`,
+      };
+    }
+    return { label: "Take refused", detail: error.detail };
   }
   return {
     label: "Take failed",

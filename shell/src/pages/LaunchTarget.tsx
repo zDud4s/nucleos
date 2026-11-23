@@ -101,9 +101,8 @@ export function useLaunchTarget(project: CentralProject | undefined) {
 
   const needsTake =
     project !== undefined &&
-    holder !== null &&
     effective !== null &&
-    effective !== holder.machine_id;
+    effective !== holder?.machine_id;
   const hasCopy =
     effective !== null && holding.some((m) => m.machine_id === effective);
   const cloning = needsTake && !hasCopy && project?.remote !== null;
