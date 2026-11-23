@@ -267,7 +267,8 @@ async fn held_by_jobs(pool: &SqlitePool) -> sqlx::Result<HashSet<String>> {
 async fn held_by_runs(pool: &SqlitePool) -> sqlx::Result<HashSet<String>> {
     let placeholders = vec!["?"; TERMINAL_RUN_STATUSES.len()].join(", ");
     let sql = format!("SELECT id FROM runs WHERE status NOT IN ({placeholders})");
-    let mut query = sqlx::query_as::<_, (i64,)>(&sql);
+    // Safe by construction: `sql` only interpolates `?` placeholders; statuses are bound.
+    let mut query = sqlx::query_as::<_, (i64,)>(sqlx::AssertSqlSafe(sql));
     for status in TERMINAL_RUN_STATUSES {
         query = query.bind(status);
     }
