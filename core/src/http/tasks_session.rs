@@ -269,7 +269,10 @@ mod tests {
         assert_eq!(before.len(), 1, "{before:?}");
 
         // B's lease runs out (claimed -> open); A keeps touching the daemon.
-        let later = now + Duration::seconds(crate::task_claims::SESSION_LEASE_SECONDS + 1);
+        // A touches mid-way, while its lease is still valid, so it is renewed past `later`.
+        let lease = crate::task_claims::SESSION_LEASE_SECONDS;
+        live(&pool, "a", now + Duration::seconds(lease / 2)).await;
+        let later = now + Duration::seconds(lease + 1);
         live(&pool, "a", later).await;
         let reopened = store::reopen_lapsed(&pool, later).await.unwrap();
         assert!(reopened > 0, "B's claim must have lapsed");
