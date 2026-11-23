@@ -216,6 +216,9 @@ pub async fn tick(
     now: DateTime<Utc>,
 ) -> sqlx::Result<()> {
     store::reopen_lapsed(pool, now).await?;
+    if let Err(error) = super::offer_sweep::sweep(pool, now).await {
+        tracing::warn!(%error, "offer sweep failed");
+    }
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM task_claims WHERE status = 'open' AND parked_at IS NULL ORDER BY id",
     )
@@ -285,6 +288,25 @@ async fn launch(
 /// Parks the ticket (single flight on `parked_at`), records `parked` and asks the owner. The decision
 /// is fail-open: the ticket stays parked and the error is logged.
 async fn park(pool: &SqlitePool, task: &TaskRow, now: DateTime<Utc>) -> sqlx::Result<()> {
+    let note = format!("{MAX_AUTO_LAUNCHES} launches left it unowned");
+    let question = format!(
+        "Ticket #{} {} {} was launched twice and nobody fixed it. Pick an owner or close it.",
+        task.id,
+        task.key.as_str(),
+        task.title
+    );
+    park_with(pool, task, now, &note, &question).await
+}
+
+/// [`park`] with its own event note and owner question (the offer sweep parks keys that were never
+/// launched).
+pub(super) async fn park_with(
+    pool: &SqlitePool,
+    task: &TaskRow,
+    now: DateTime<Utc>,
+    note: &str,
+    question: &str,
+) -> sqlx::Result<()> {
     let won =
         sqlx::query("UPDATE task_claims SET parked_at = ? WHERE id = ? AND parked_at IS NULL")
             .bind(stamp(now))
@@ -295,63 +317,20 @@ async fn park(pool: &SqlitePool, task: &TaskRow, now: DateTime<Utc>) -> sqlx::Re
     if won == 0 {
         return Ok(());
     }
-    let note = format!("{MAX_AUTO_LAUNCHES} launches left it unowned");
-    store::record_event(pool, task.id, "parked", None, &note, now).await?;
-    let question = format!(
-        "Ticket #{} {} {} was launched twice and nobody fixed it. Pick an owner or close it.",
-        task.id,
-        task.key.as_str(),
-        task.title
-    );
+    store::record_event(pool, task.id, "parked", None, note, now).await?;
     let decision_id = format!("ticket-{}", task.id);
     if let Err(error) =
-        crate::tree_job::decisions::ask_ownerless(pool, &decision_id, &question).await
+        crate::tree_job::decisions::ask_ownerless(pool, &decision_id, question).await
     {
         tracing::warn!(%error, task_id = task.id, "could not ask the owner about a parked ticket");
     }
     Ok(())
 }
 
-/// Every stored report of the ticket: its text and its paths.
-async fn reports_of(pool: &SqlitePool, task_id: i64) -> sqlx::Result<Vec<(String, Vec<String>)>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT detail, paths FROM task_claim_reports WHERE task_id = ? ORDER BY id",
-    )
-    .bind(task_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(detail, paths)| {
-            let paths = serde_json::from_str::<Vec<String>>(&paths).unwrap_or_default();
-            (detail, paths)
-        })
-        .collect())
-}
-
-/// The goal of the launched tree: the title, every report, the paths and the claim to take first.
-fn goal_of(task: &TaskRow, reports: &[(String, Vec<String>)], kind: LaunchKind) -> String {
-    let mut goal = format!("Fix ticket #{}: {}\n", task.id, task.title);
-    if !reports.is_empty() {
-        goal.push_str("\nReports:\n");
-        for (detail, paths) in reports {
-            goal.push_str(&format!("- {detail}"));
-            if !paths.is_empty() {
-                goal.push_str(&format!(" (paths: {})", paths.join(", ")));
-            }
-            goal.push('\n');
-        }
-    }
-    let paths: BTreeSet<&str> = task
-        .guard_paths
-        .iter()
-        .chain(&task.hint_paths)
-        .map(String::as_str)
-        .collect();
-    if !paths.is_empty() {
-        let paths: Vec<&str> = paths.into_iter().collect();
-        goal.push_str(&format!("\nPaths: {}\n", paths.join(", ")));
-    }
+/// The goal of the launched tree: the title, the ticket's context block (identity, paths, latest
+/// reports, what "done" means) and the claim to take first.
+fn goal_of(task: &TaskRow, block: &str, kind: LaunchKind) -> String {
+    let mut goal = format!("Fix ticket #{}: {}\n\n{block}\n", task.id, task.title);
     if kind == LaunchKind::Leaf {
         goal.push_str("\nKeep it to one branch, no sub-nodes.\n");
     }
@@ -381,13 +360,13 @@ impl TicketLauncher for DaemonTicketLauncher {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("project {} has no registered root", task.project_id))?;
-        let reports = reports_of(pool, task.id)
+        let block = super::ticket_context::block(pool, task)
             .await
             .map_err(|error| error.to_string())?;
         let id = format!("ticket-{}-{attempt}", task.id);
         let body = json!({
             "id": id,
-            "goal": goal_of(task, &reports, kind),
+            "goal": goal_of(task, &block, kind),
             "feature_branch": format!("fix/ticket-{}", task.id),
             "project_root": root,
             "project_id": task.project_id,
@@ -446,6 +425,26 @@ mod tests {
     use crate::task_claims::{ClaimOutcome, Holder, HolderKind, TaskKind, testing};
     use chrono::TimeZone;
     use std::sync::Mutex;
+
+    #[test]
+    fn the_tree_goal_carries_the_ticket_context_block_and_the_claim_line() {
+        let mut ticket = testing::row("file:core/a.rs", 7);
+        ticket.title = "the title".to_owned();
+        let block =
+            crate::task_claims::ticket_context::render(&ticket, &["first report".to_owned()]);
+        let goal = goal_of(&ticket, &block, LaunchKind::Leaf);
+        assert!(goal.starts_with("Fix ticket #7: the title\n"), "{goal}");
+        assert!(goal.contains(&block), "{goal}");
+        assert!(goal.contains("report: first report"), "{goal}");
+        assert!(goal.contains("done when: verify is green"), "{goal}");
+        assert!(goal.contains("Keep it to one branch"), "{goal}");
+        assert!(
+            goal.ends_with("Claim `file:core/a.rs` with task_claim before working.\n"),
+            "{goal}"
+        );
+        let tree = goal_of(&ticket, &block, LaunchKind::Tree);
+        assert!(!tree.contains("Keep it to one branch"), "{tree}");
+    }
 
     fn t0() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 7, 10, 0, 0).unwrap()
