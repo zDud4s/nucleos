@@ -11,6 +11,7 @@ use crate::central::clone::{self as clone_domain, CloneRequest};
 use crate::central::link::{NodeCredentials, OsNodeCredentials};
 use crate::central::sender::{Central, HttpCentral};
 use crate::central::take::{self as domain, TakeEnv, TakeError};
+use crate::http::projects::pin_default_workflow;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
