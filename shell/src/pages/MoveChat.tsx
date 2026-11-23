@@ -12,6 +12,7 @@ import {
 } from "../data/chats";
 import { apiFetch, isApiRefusal } from "../data/client";
 import { chatMachineOf, machinesForProject, rememberChatMachine } from "../data/chatMachines";
+import { refusalLabel, useTakeProject } from "../data/holder";
 import { keys } from "../data/keys";
 import { pairedMachine, type MachineId } from "../data/machineStore";
 import { useMachines, withMachine } from "../data/machines";
@@ -138,6 +139,11 @@ export async function finalizeChatMove<T>({
   }
 }
 
+/** Unsaved work: a turn in flight or something a move now would end. */
+export function hasUnsavedChanges(preview: ChatTransferPreview): boolean {
+  return preview.running || preview.will_stop.length > 0;
+}
+
 /** The confirmation dialog and transaction for moving one chat to another machine. */
 export function MoveChatDialog({
   chatId,
@@ -152,6 +158,7 @@ export function MoveChatDialog({
   const project = useChatProject(chatId);
   const machines = useMachines();
   const queryClient = useQueryClient();
+  const take = useTakeProject();
   const cwd = project.data?.cwd ?? null;
   const projectLists = useQueries({
     queries: machines.map((machine) => ({
@@ -189,6 +196,7 @@ export function MoveChatDialog({
   const pendingFinish = useRef<(() => Promise<void>) | null>(null);
   const pendingDestination = useRef<MachineId | null>(null);
   const pendingDestinationName = useRef<string | null>(null);
+  const pendingMachineId = useRef<string | null>(null);
   const [retry, setRetry] = useState<"import" | "finish" | null>(null);
 
   useEffect(() => {
@@ -237,6 +245,38 @@ export function MoveChatDialog({
     onOpenChange(false);
   };
 
+  /** The offered destination that is the project's holder, when one is. */
+  const holderDestination = async (holderMachineId: string): Promise<MachineId | null> => {
+    for (const machine of destinations) {
+      if (!machine.reachable) continue;
+      let id: string | undefined = machine.machine_id;
+      if (id === undefined && machine.id === "here") {
+        try {
+          id = (await apiFetch<{ machine_id?: string }>("/machine")).machine_id;
+        } catch {
+          id = undefined;
+        }
+      }
+      if (id === holderMachineId) return machine.id;
+    }
+    return null;
+  };
+
+  /** After a finished move the destination takes the project over, unless it already holds it. */
+  const followProject = async (to: MachineId, arrivedMachineId: string | null): Promise<boolean> => {
+    const holder = preview?.project_holder ?? null;
+    if (holder === null || arrivedMachineId === holder.machine_id) return true;
+    setProgress("Taking the project over…");
+    try {
+      await take.mutateAsync({ uid: holder.project_uid, machine: to });
+      return true;
+    } catch (cause) {
+      const { label, detail } = refusalLabel(cause);
+      setError(detail === "" ? label : `${label}: ${detail}`);
+      return false;
+    }
+  };
+
   const inspect = async () => {
     if (!originReachable) {
       setError(originProblem ?? "This chat's machine is unreachable, so it cannot be moved.");
@@ -248,6 +288,10 @@ export function MoveChatDialog({
     try {
       const next = await previewChatTransfer(chatId, source);
       setPreview(next);
+      if (next.project_holder != null && hasUnsavedChanges(next)) {
+        const followed = await holderDestination(next.project_holder.machine_id);
+        if (followed !== null) setDestination(followed);
+      }
       if (!next.target_ok) setError(next.target_problem ?? "This chat cannot be moved from its current project.");
     } catch (cause) {
       setError(message(cause));
@@ -278,6 +322,7 @@ export function MoveChatDialog({
           source,
         );
       pendingFinish.current = closeOut;
+      pendingMachineId.current = destinationMachine.machine_id ?? null;
       await finalizeChatMove({
         begin: async () => {
           setProgress(when === "after_turn" ? "Waiting for the current turn to finish…" : "Freezing the chat…");
@@ -316,6 +361,7 @@ export function MoveChatDialog({
       setRetry(null);
       rememberChatMachine([chatId], destination);
       await queryClient.invalidateQueries({ queryKey: keys.chats.all });
+      if (!(await followProject(destination, destinationMachine.machine_id ?? null))) return;
       onOpenChange(false);
     } catch (cause) {
       if (cause instanceof ImportResponseUnknownError) {
@@ -354,11 +400,13 @@ export function MoveChatDialog({
       begun.current = null;
       pendingImport.current = null;
       pendingFinish.current = null;
-      if (pendingDestination.current !== null) rememberChatMachine([chatId], pendingDestination.current);
+      const arrivedAt = pendingDestination.current;
+      if (arrivedAt !== null) rememberChatMachine([chatId], arrivedAt);
       pendingDestination.current = null;
       pendingDestinationName.current = null;
       setRetry(null);
       await queryClient.invalidateQueries({ queryKey: keys.chats.all });
+      if (arrivedAt !== null && !(await followProject(arrivedAt, pendingMachineId.current))) return;
       onOpenChange(false);
     } catch (cause) {
       if (isOriginChangedAfterExpiry(cause)) {
@@ -395,11 +443,13 @@ export function MoveChatDialog({
       active.done = true;
       begun.current = null;
       pendingFinish.current = null;
-      if (pendingDestination.current !== null) rememberChatMachine([chatId], pendingDestination.current);
+      const arrivedAt = pendingDestination.current;
+      if (arrivedAt !== null) rememberChatMachine([chatId], arrivedAt);
       pendingDestination.current = null;
       pendingDestinationName.current = null;
       setRetry(null);
       await queryClient.invalidateQueries({ queryKey: keys.chats.all });
+      if (arrivedAt !== null && !(await followProject(arrivedAt, pendingMachineId.current))) return;
       onOpenChange(false);
     } catch (cause) {
       if (cause instanceof ImportResponseUnknownError) {

@@ -161,18 +161,99 @@ fn store(error: sqlx::Error) -> Failure {
     refused(Refusal::Store(error))
 }
 
+/// The machine holding the chat's project, as the registry copy names it.
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct ProjectHolder {
+    project_uid: String,
+    machine_id: String,
+    name: String,
+}
+
+/// `transfer::Preview` plus who holds the chat's project, so the dialog can offer to follow it.
+#[derive(serde::Serialize)]
+struct PreviewBody {
+    #[serde(flatten)]
+    preview: transfer::Preview,
+    project_holder: Option<ProjectHolder>,
+}
+
+/// The holder of the project the chat's folder belongs to. `None` for a chat with no folder, a
+/// folder on no roster project, a project the registry does not know, or one nobody holds yet.
+async fn project_holder_of(
+    pool: &sqlx::SqlitePool,
+    chat_id: &str,
+) -> sqlx::Result<Option<ProjectHolder>> {
+    use crate::central::{holder, registry, role};
+    let Some(cwd) = crate::chats::cwd_of(pool, chat_id)
+        .await?
+        .filter(|cwd| !cwd.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let by_root = crate::spec_backlog::finish::project_id_for_root(pool, &cwd)
+        .await
+        .ok()
+        .flatten();
+    let slug = match by_root {
+        Some(slug) => slug,
+        None => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            match crate::execution::vcs::project_for_worktree(
+                pool,
+                std::path::Path::new(&cwd),
+                deadline,
+            )
+            .await
+            {
+                Ok(slug) => slug,
+                Err(_) => return Ok(None),
+            }
+        }
+    };
+    let Some(held) = holder::of(pool, &slug).await? else {
+        return Ok(None);
+    };
+    let view = if role::get(pool).await? == role::Role::Central {
+        registry::snapshot(pool).await?
+    } else {
+        registry::read_copy(pool).await?
+    };
+    Ok(view
+        .projects
+        .into_iter()
+        .find(|project| project.slug == slug && project.holder.as_ref() == Some(&held))
+        .map(|project| {
+            let name = project
+                .machines
+                .iter()
+                .find(|machine| machine.machine_id == held.machine_id)
+                .map_or_else(|| held.machine_id.clone(), |machine| machine.name.clone());
+            ProjectHolder {
+                project_uid: project.project_uid,
+                machine_id: held.machine_id,
+                name,
+            }
+        }))
+}
+
 /// What the dialog shows before the person confirms: what a move now would end, what stays behind,
-/// and whether the destination can take the code.
+/// whether the destination can take the code, and who holds the chat's project.
 async fn get_transfer_preview(
     State(state): State<AppState>,
     Path(chat_id): Path<String>,
-) -> Result<Json<transfer::Preview>, Failure> {
+) -> Result<Json<PreviewBody>, Failure> {
     let running = crate::assistant::is_busy(&chat_id);
     let parked = crate::assistant::chat_move::parked_now(&chat_id);
-    transfer::preview(&state.pool, &chat_id, running, &parked)
+    let preview = transfer::preview(&state.pool, &chat_id, running, &parked)
         .await
-        .map(Json)
-        .map_err(refused)
+        .map_err(refused)?;
+    let project_holder = project_holder_of(&state.pool, &chat_id)
+        .await
+        .map_err(store)?;
+    Ok(Json(PreviewBody {
+        preview,
+        project_holder,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -405,5 +486,74 @@ mod tests {
         .await;
 
         assert!(matches!(result, Err((StatusCode::BAD_REQUEST, _))));
+    }
+
+    async fn seed_project_chat(state: &AppState, root: &str, with_registry: bool) {
+        sqlx::query(
+            "INSERT INTO chats (chat_id, brain, created_at, cwd) VALUES ('c1', 'cloud', 'now', ?)",
+        )
+        .bind(root)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO autopilot_state (project_id, mode, project_root) VALUES ('proj', 'off', ?)",
+        )
+        .bind(root)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        if with_registry {
+            sqlx::query(
+                "INSERT INTO registry_copy (project_uid, slug, remote, machines) VALUES ('uid-1', 'proj', NULL, ?)",
+            )
+            .bind(r#"[{"machine_id":"m-tower","name":"Tower"}]"#)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO holder_copy (project_uid, machine_id, epoch, synced_at) VALUES ('uid-1', 'm-tower', 3, 'now')",
+            )
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn preview_names_the_project_holder_for_a_chat_with_a_project() {
+        let state = super::super::tests::test_state().await;
+        let dir = tempfile::tempdir().unwrap();
+        seed_project_chat(&state, dir.path().to_str().unwrap(), true).await;
+
+        let Ok(Json(body)) =
+            get_transfer_preview(State(state), Path("c1".to_string())).await
+        else {
+            panic!("the preview must answer");
+        };
+
+        let value = serde_json::to_value(&body).unwrap();
+        assert_eq!(value["project_holder"]["project_uid"], "uid-1");
+        assert_eq!(value["project_holder"]["machine_id"], "m-tower");
+        assert_eq!(value["project_holder"]["name"], "Tower");
+        assert!(value["target_ok"].is_boolean(), "the old fields stay flat");
+    }
+
+    #[tokio::test]
+    async fn preview_has_no_holder_for_a_chat_without_a_project() {
+        let state = super::super::tests::test_state().await;
+        sqlx::query("INSERT INTO chats (chat_id, brain, created_at) VALUES ('c1', 'cloud', 'now')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let Ok(Json(body)) =
+            get_transfer_preview(State(state), Path("c1".to_string())).await
+        else {
+            panic!("the preview must answer");
+        };
+
+        let value = serde_json::to_value(&body).unwrap();
+        assert!(value["project_holder"].is_null());
     }
 }

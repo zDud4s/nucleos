@@ -5,6 +5,7 @@ import { abortChatTransfer, beginChatTransfer, finishChatTransfer, importChatTra
 import { ApiRefusal, apiFetch } from "../data/client";
 import { keys } from "../data/keys";
 import { pairedMachine, saveMachines } from "../data/machineStore";
+import { useMachines } from "../data/machines";
 import { requestNativeStepUp } from "../remote/nativeTransport";
 import { MoveChatDialog, TransferNotes, abortStartedMove, finalizeChatMove, finishWithRetry, stepUpForMove, unreachableOriginNotice } from "./MoveChat";
 
@@ -39,6 +40,21 @@ vi.mock("../data/machines", async (importOriginal) => {
     ]),
   };
 });
+
+const DEFAULT_MACHINES = [
+  { id: "here", name: "This device", reachable: true, needsPairing: false },
+  { id: "tower", name: "Tower", reachable: true, needsPairing: false },
+];
+
+const HOLDER = { project_uid: "uid-1", machine_id: "m-lab", name: "Lab" };
+
+function threeMachines() {
+  vi.mocked(useMachines).mockReturnValue([
+    ...DEFAULT_MACHINES.slice(0, 1),
+    { id: "tower", name: "Tower", reachable: true, needsPairing: false, machine_id: "m-tower" },
+    { id: "lab", name: "Lab", reachable: true, needsPairing: false, machine_id: "m-lab" },
+  ]);
+}
 
 function renderMoveDialog(onOpenChange = vi.fn()) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -82,6 +98,7 @@ describe("moving a chat", () => {
       vi.mocked(mocked).mockReset();
     }
     localStorage.clear();
+    vi.mocked(useMachines).mockReturnValue(DEFAULT_MACHINES);
   });
 
   it("the_dialog_lists_what_stops_and_what_stays_before_confirming", () => {
@@ -375,5 +392,72 @@ describe("moving a chat", () => {
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
     expect(abortChatTransfer).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Review move" })).toBeTruthy();
+  });
+
+  it("move_chat_preselects_the_holder_when_the_chat_has_unsaved_changes", async () => {
+    prepareMove();
+    threeMachines();
+    vi.mocked(previewChatTransfer).mockResolvedValue({
+      will_stop: ["The turn in progress is cut off."],
+      left_behind: [],
+      running: true,
+      target_ok: true,
+      target_problem: null,
+      project_holder: HOLDER,
+    });
+    renderMoveDialog();
+
+    await waitFor(() => expect((screen.getByLabelText("Move chat to") as HTMLSelectElement).value).toBe("tower"));
+    fireEvent.click(screen.getByRole("button", { name: "Review move" }));
+
+    await waitFor(() => expect((screen.getByLabelText("Move chat to") as HTMLSelectElement).value).toBe("lab"));
+  });
+
+  it("move_chat_keeps_the_manual_choice_when_there_are_none", async () => {
+    prepareMove();
+    threeMachines();
+    vi.mocked(previewChatTransfer).mockResolvedValue({
+      will_stop: [],
+      left_behind: [],
+      running: false,
+      target_ok: true,
+      target_problem: null,
+      project_holder: HOLDER,
+    });
+    renderMoveDialog();
+
+    await waitFor(() => expect((screen.getByLabelText("Move chat to") as HTMLSelectElement).value).toBe("tower"));
+    fireEvent.click(screen.getByRole("button", { name: "Review move" }));
+
+    expect(await screen.findByRole("button", { name: "Move chat" })).toBeTruthy();
+    expect((screen.getByLabelText("Move chat to") as HTMLSelectElement).value).toBe("tower");
+  });
+
+  it("a_finished_transfer_takes_the_project_on_the_destination", async () => {
+    prepareMove();
+    threeMachines();
+    vi.mocked(apiFetch).mockResolvedValue({ name: "Tower", machine_id: "m-tower" } as never);
+    vi.mocked(previewChatTransfer).mockResolvedValue({
+      will_stop: [],
+      left_behind: [],
+      running: false,
+      target_ok: true,
+      target_problem: null,
+      project_holder: HOLDER,
+    });
+    vi.mocked(importChatTransfer).mockResolvedValue({} as never);
+    vi.mocked(finishChatTransfer).mockResolvedValue(undefined);
+    const onOpenChange = renderMoveDialog();
+
+    await waitFor(() => expect((screen.getByLabelText("Move chat to") as HTMLSelectElement).value).toBe("tower"));
+    fireEvent.click(screen.getByRole("button", { name: "Review move" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Move chat" }));
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(apiFetch).toHaveBeenCalledWith(
+      "/central/projects/uid-1/take",
+      { method: "POST", body: "{}" },
+      "tower",
+    );
   });
 });
