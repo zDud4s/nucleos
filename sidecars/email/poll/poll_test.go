@@ -406,3 +406,47 @@ func TestWithoutASentMailboxOnlyTheInboxIsPolled(t *testing.T) {
 		}
 	}
 }
+
+// cursorDaemon keys cursors by mailbox and can refuse delivery for one of them.
+type cursorDaemon struct {
+	recordingDaemon
+	asked   []string
+	failFor string
+}
+
+func (d *cursorDaemon) GetCursor(mailbox string) (*daemon.Cursor, error) {
+	d.asked = append(d.asked, mailbox)
+	return nil, nil
+}
+
+func (d *cursorDaemon) Deliver(batch daemon.Batch) (daemon.IngestResult, error) {
+	if batch.Mailbox == d.failFor {
+		return daemon.IngestResult{}, errors.New("daemon refused the batch")
+	}
+	return d.recordingDaemon.Deliver(batch)
+}
+
+// §11: a failed delivery for one mailbox is reported and leaves the other delivered, and each
+// mailbox asks the núcleo for its own cursor.
+func TestADeliveryFailureInOneMailboxDoesNotAffectTheOther(t *testing.T) {
+	for _, failing := range []string{"INBOX", "Sent Mail"} {
+		session := &fakeSession{folders: map[string]map[uint32][]byte{
+			"INBOX":     {1: validMessage("in")},
+			"Sent Mail": {1: sentMessage()},
+		}}
+		sink := &cursorDaemon{failFor: failing}
+		targets := Targets(config.Config{Mailbox: "INBOX", SentMailbox: "Sent Mail"})
+
+		errs := Pass(session, sink, targets)
+
+		if len(errs) != 1 {
+			t.Fatalf("failing %s: errors = %v, want exactly one", failing, errs)
+		}
+		if len(sink.batches) != 1 || sink.batches[0].Mailbox == failing {
+			t.Fatalf("failing %s: batches = %+v, want only the other mailbox", failing, sink.batches)
+		}
+		if !reflect.DeepEqual(sink.asked, []string{"INBOX", "Sent Mail"}) {
+			t.Fatalf("cursors asked for %v, want one per mailbox", sink.asked)
+		}
+	}
+}
