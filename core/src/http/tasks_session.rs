@@ -55,7 +55,7 @@ fn reason_for(task: &TaskRow, session: &Holder, offer_live: bool) -> Option<Reas
     {
         return Some(Reason::Held);
     }
-    if task.key == MASTER_RED_KEY {
+    if task.key.as_str() == MASTER_RED_KEY {
         return Some(Reason::MasterRed);
     }
     let offered_here = task.status == Status::Open
