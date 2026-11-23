@@ -318,6 +318,8 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     // The target branch moved with nothing in the queue behind it: the hook was missing, skipped or beaten (`task_claims/direct_write.rs`).
     direct_write_violation: { tone: "danger", label: "target moved outside the queue" },
     // The same move, but through the `NUCLEOS_ALLOW_DIRECT_GIT` escape, which the owner took on purpose. No "warning" tone exists, so paused.
+    // The branch GC's one-off dry-run list and its deletions (`task_claims/branch_gc.rs`). A fact.
+    branch_gc: { tone: "info", label: "stale branches cleaned up" },
     direct_write_bypass: { tone: "paused", label: "target moved through the direct-git escape" },
     // After a successful publish: one line per integration step that changed files (`execution/git_exec/executor.rs`). A fact.
     integration_step: { tone: "info", label: "an integration step changed files" },

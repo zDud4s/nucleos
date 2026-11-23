@@ -15,6 +15,7 @@
 use serde::Serialize;
 
 pub mod autoclose;
+pub mod branch_gc;
 pub mod competence;
 pub mod detect;
 pub mod direct_write;
