@@ -436,6 +436,7 @@ pub async fn run_launch_loop(state: AppState) {
         if let Err(error) = tick(&state.pool, &launcher, Utc::now()).await {
             tracing::warn!(%error, "ticket launch tick failed");
         }
+        crate::task_claims::branch_gc::gc_all(&state.pool).await;
     }
 }
 
