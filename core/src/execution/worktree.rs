@@ -1588,10 +1588,18 @@ mod tests {
     fn repo_with_shell(node_modules: bool) -> tempfile::TempDir {
         let repo = init_space_free_repo();
         std::fs::create_dir_all(repo.path().join("shell")).unwrap();
-        std::fs::write(repo.path().join("shell").join("package.json"), "{}
-").unwrap();
-        std::fs::write(repo.path().join("shell").join(".gitignore"), "node_modules
-").unwrap();
+        std::fs::write(
+            repo.path().join("shell").join("package.json"),
+            "{}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.path().join("shell").join(".gitignore"),
+            "node_modules
+",
+        )
+        .unwrap();
         assert!(git_ok(repo.path(), &[OsStr::new("add"), OsStr::new("-A")]));
         assert!(git_ok(
             repo.path(),
@@ -1616,7 +1624,10 @@ mod tests {
             .expect("create the worktree");
 
         let marker = info.path.join("shell").join("node_modules").join("marker");
-        assert_eq!(std::fs::read_to_string(marker).expect("marker readable"), "m");
+        assert_eq!(
+            std::fs::read_to_string(marker).expect("marker readable"),
+            "m"
+        );
     }
 
     #[tokio::test]
