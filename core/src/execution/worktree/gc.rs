@@ -448,6 +448,28 @@ pub(super) async fn collect_by_hand(project_root: &Path, orphan: &Path, cause: &
         }
     }
 
+    // A tree born by `create_at` may hold a `shell/node_modules` link to the project's own; unlink
+    // before deleting so no delete can reach through it into the main checkout.
+    let tree = orphan.to_path_buf();
+    let unlinked = tokio::task::spawn_blocking(move || {
+        if tree.is_dir() {
+            unlink_links(&tree).map(|_| ())
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .unwrap_or_else(|error| Err(io::Error::other(error)));
+    if let Err(error) = unlinked {
+        tracing::warn!(
+            path = %orphan.display(),
+            %cause,
+            %error,
+            "refusing to delete an orphaned worktree directory: a link inside it could not be unlinked"
+        );
+        return false;
+    }
+
     if let Err(error) = tokio::fs::remove_dir_all(orphan).await {
         tracing::warn!(
             path = %orphan.display(),
