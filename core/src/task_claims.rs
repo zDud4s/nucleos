@@ -23,6 +23,7 @@ pub mod list_compact;
 pub mod machine;
 pub mod offers;
 pub mod probes;
+pub mod report_gate;
 pub mod reports;
 pub mod sessions;
 pub mod store;
