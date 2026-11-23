@@ -2086,6 +2086,7 @@ mod tests {
             .expect("the migration carries its backfill");
         let backfill: String = backfill
             .lines()
+            .skip(1) // the rest of the marker line itself
             .filter(|line| !line.trim_start().starts_with("--"))
             .collect::<Vec<_>>()
             .join("\n");
