@@ -189,9 +189,10 @@ export function RestartDaemon({
       tipName="About restarting"
       tip="Restarting waits for running work to finish, so no turn is cut. New work is refused while it waits."
       note={note}
+      controlClassName="sy-prefrow-pair"
     >
         <Button
-          variant="ghost"
+          variant="quiet"
           disabled={asking || waiting || stage.kind === "restarting"}
           onClick={() => void ask(false)}
         >
@@ -201,7 +202,7 @@ export function RestartDaemon({
           label="Restart now"
           confirmLabel="Cut work and restart"
           sayAs="Restart the daemon now; the runs still working are cut and settled when it starts again"
-          variant="ghost"
+          variant="quiet"
           disabled={asking || stage.kind === "restarting"}
           onConfirm={() => void ask(true)}
         />

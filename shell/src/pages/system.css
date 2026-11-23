@@ -500,13 +500,6 @@
   color: var(--text-muted);
 }
 
-.sy-sandbox {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  font-size: var(--text-sm);
-  color: var(--text-muted);
-}
 .sy-attn-more {
   grid-column: 1 / -1;
   font-size: var(--text-sm);
@@ -818,9 +811,17 @@
   margin-top: var(--space-3);
 }
 
-.sy-space-foot > .sy-space-notes {
-  margin: 0;
+/* The note and its tip sit together on the left; the button stays at the far right. */
+.sy-space-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sy-space-lead > .sy-space-notes {
+  margin: 0;
 }
 
 .sy-space-compact {
@@ -1593,4 +1594,25 @@ p.sy-notify-pop {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The two machine-settings controls that share one width: the start-up switch and the restart pair. */
+.sy-prefrow-control.sy-prefrow-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: 16rem;
+  gap: var(--space-2);
+}
+
+.sy-prefrow-control.sy-prefrow-pair > .ui-switch {
+  grid-column: 1 / -1;
+  align-self: stretch;
+}
+
+.sy-prefrow-control.sy-prefrow-pair .ui-switch-seg {
+  flex: 1 1 0;
+}
+
+.sy-prefrow-control.sy-prefrow-pair > :not(.ui-switch) {
+  justify-self: center;
 }

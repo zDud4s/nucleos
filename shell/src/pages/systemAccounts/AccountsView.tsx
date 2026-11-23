@@ -13,7 +13,7 @@ import {
 import { isApiRefusal } from "../../data/client";
 import { resetsIn } from "../../chats/AccountChip";
 import { percentText } from "../../lib/format";
-import { Badge, Button, ErrorNote, Field, RefusalNote, Select, Skeleton, StateView, Tip } from "../../ui";
+import { Badge, Button, ErrorNote, Field, ProviderMark, RefusalNote, Select, Skeleton, StateView, Tip } from "../../ui";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -109,9 +109,12 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
   return (
     <article className="ac-card" aria-label={`${account.label} account`}>
       <header className="ac-card-head">
+        <span className="ac-avatar" title={engineName(account.engine)}>
+          <ProviderMark provider={account.engine} size={20} />
+        </span>
         <div className="ac-card-title">
-          <span className="ac-engine-tag">{engineName(account.engine)}</span>
           {renaming === null ? <strong className="ac-card-label">{account.label}</strong> : null}
+          <span className="ac-engine-tag">{engineName(account.engine)}</span>
         </div>
         <Badge tone={STATE_TONE[account.state]}>{STATE_TEXT[account.state]}</Badge>
         <DropdownMenu>
@@ -257,19 +260,22 @@ export function AccountsView() {
   return (
     <div className="ac-page">
       <div className="ac-toolbar">
-        <Field
-          label="Default account"
-          helper={<Tip name="About the default account" persist tip="Used when a chat's account chip is on Auto." />}
-        >
-          <Select
-            value={options.some((o) => o.value === current) ? current : "auto"}
-            onChange={(event) => setDefault.mutate(event.target.value)}
-          >
-            {options.map((o) => (
-              <option key={o.value} value={o.value}>{o.label}</option>
-            ))}
-          </Select>
-        </Field>
+        <div className="ac-default">
+          <span className="ac-default-label">
+            <span className="ui-field-label" aria-hidden="true">Default account</span>
+            <Tip name="About the default account" persist tip="Used when a chat's account chip is on Auto." />
+          </span>
+          <Field label="Default account" labelHidden>
+            <Select
+              value={options.some((o) => o.value === current) ? current : "auto"}
+              onChange={(event) => setDefault.mutate(event.target.value)}
+            >
+              {options.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </Select>
+          </Field>
+        </div>
         <Button variant="primary" onClick={() => setAdding(true)}>+ Add account</Button>
       </div>
       {setDefault.isError ? <div role="alert" className="ac-error">The default could not be saved.</div> : null}
