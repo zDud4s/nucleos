@@ -1043,7 +1043,11 @@ async fn land_finished_with(
            FROM vcs_requests AS c
            JOIN runs AS r ON r.id = c.resolution_run_id
            JOIN worktrees AS w
-             ON w.owner_kind = 'run' AND w.owner_id = r.id AND w.removed_at IS NULL
+             ON w.owner_kind = 'run' AND w.removed_at IS NULL AND w.path = r.cwd
+            -- A resume child takes the worktree over (owner_id moves), so match it by path.
+            AND w.owner_id = (SELECT MAX(w2.owner_id) FROM worktrees w2
+                         WHERE w2.owner_kind = 'run' AND w2.removed_at IS NULL
+                           AND w2.path = r.cwd)
           WHERE c.status = 'escalated'
             AND c.op = 'merge'
             AND c.from_resolution = 0
@@ -2155,6 +2159,12 @@ mod tests {
         )
         .await
         .unwrap();
+        // A real run's cwd is its worktree; the lookup by path relies on it.
+        sqlx::query("UPDATE runs SET cwd = ? WHERE id = 7")
+            .bind(tree.to_string_lossy().into_owned())
+            .execute(pool)
+            .await
+            .unwrap();
 
         Scenario {
             _container: container,
@@ -2453,6 +2463,79 @@ mod tests {
             1,
             "the gate is re-run once for a head, however many ticks look at it"
         );
+    }
+
+    /// A verify wake resumed the resolution run: the resume child (run 8) took the worktree over
+    /// (`UPDATE worktrees SET owner_id`) and ended `interrupted`, while the request still points at
+    /// run 7, which is the run that finished the resolution.
+    async fn move_worktree_to_a_resume_child(pool: &sqlx::SqlitePool) {
+        insert_run(pool, 8, "interrupted").await;
+        let moved = sqlx::query(
+            "UPDATE worktrees SET owner_id = 8 WHERE owner_kind = 'run' AND owner_id = 7",
+        )
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(moved, 1, "the worktree changed hands");
+    }
+
+    /// The resume child owning the worktree must not hide a finished resolution from the hand-off.
+    #[tokio::test]
+    async fn land_finished_sees_a_resolution_whose_worktree_moved_to_a_resume_child() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-moved-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        move_worktree_to_a_resume_child(&pool).await;
+
+        let mut refused = Default::default();
+        land_finished(&pool, &mut refused).await;
+
+        let admitted = admitted_resolutions(&pool, &scenario).await;
+        assert_eq!(admitted.len(), 1, "one landing for the finished resolution");
+        let linked: Option<i64> =
+            sqlx::query_scalar("SELECT resolved_by FROM vcs_requests WHERE id = ?")
+                .bind(scenario.request)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(linked, Some(admitted[0]));
+    }
+
+    /// Same move, red gate: the refusal is announced instead of the request sitting `escalated`
+    /// with nobody told.
+    #[tokio::test]
+    async fn land_finished_announces_a_failed_resolution_whose_worktree_moved_to_a_resume_child() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-moved-red-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        gate(&pool, "failed").await;
+        sqlx::query("UPDATE runs SET gate_output = 'test first::red ... FAILED' WHERE id = 7")
+            .execute(&pool)
+            .await
+            .unwrap();
+        move_worktree_to_a_resume_child(&pool).await;
+        let (runner, _runs) = fake_gate(vec![false]);
+
+        let mut refused = Default::default();
+        for _ in 0..3 {
+            tick(&pool, &mut refused, &runner).await;
+        }
+
+        assert!(admitted_resolutions(&pool, &scenario).await.is_empty());
+        let summaries = gate_announcements(&pool).await;
+        assert_eq!(summaries.len(), 1, "announced once: {summaries:?}");
+        assert!(summaries[0].contains("failed twice"), "{}", summaries[0]);
     }
 
     /// A red that does not repeat (a flaky test, a file elsewhere) is not a verdict on the
