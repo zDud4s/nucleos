@@ -77,6 +77,22 @@ pub async fn scan_all(pool: &SqlitePool) {
             tracing::warn!(project = %project_id, %error, "direct writes: scan failed");
         }
     }
+    super::autoclose::close_stale(pool).await;
+}
+
+/// Closes `direct-write:<target>` when `scan` of it was clean; fail-open, like the scan itself.
+async fn close_if_clean(
+    pool: &SqlitePool,
+    project_id: &str,
+    target: &str,
+    scan: &Scan,
+    now: DateTime<Utc>,
+) {
+    if let Err(error) =
+        super::autoclose::close_direct_write_if_clean(pool, project_id, target, scan, now).await
+    {
+        tracing::warn!(project = %project_id, %error, "direct writes: could not close the ticket of a clean scan");
+    }
 }
 
 /// Scans one project's integration branch; see the module doc for the rule.
@@ -101,6 +117,9 @@ pub async fn scan_project(
         Some(target) => scan_branch(pool, project_id, root, target, false, now).await,
         None => Ok(Scan::Skipped("no integration branch")),
     };
+    if let (Some(target), Ok(scan)) = (&integration, &result) {
+        close_if_clean(pool, project_id, target, scan, now).await;
+    }
     // The release branch (rule `release_branch`) has its own watch row. Only the queue's promote
     // moves it; a direct write there also means it left the promotion path, so the
     // `release-diverged` ticket opens next to the direct-write one.
@@ -117,7 +136,7 @@ pub async fn scan_project(
                     tracing::warn!(project = %project_id, %error, "direct writes: could not open release-diverged");
                 }
             }
-            Ok(_) => {}
+            Ok(scan) => close_if_clean(pool, project_id, &release, &scan, now).await,
             Err(error) => {
                 tracing::warn!(project = %project_id, %error, "direct writes: release branch scan failed");
             }
