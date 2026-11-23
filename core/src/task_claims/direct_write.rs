@@ -741,6 +741,11 @@ mod tests {
         let found = scan(&pool, &repo).await;
         assert!(matches!(found, Scan::Detected { .. }), "{found:?}");
         let opened = live_ticket(&pool).await;
+        // The report gate holds a second daemon report inside the minimum gap; age the first one.
+        sqlx::query("UPDATE task_claim_reports SET at = '2000-01-01T00:00:00Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
         let second = commit_by_hand(&repo, "second.txt");
 
         assert_eq!(
