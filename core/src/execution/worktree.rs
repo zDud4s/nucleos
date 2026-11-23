@@ -11,6 +11,7 @@ mod checkpoint_message;
 use checkpoint_message::fallback_checkpoint_message;
 pub use checkpoint_message::{CheckpointContext, checkpoint_message, is_checkpoint_message};
 mod gc;
+mod links;
 mod registry;
 mod tree_state;
 pub(crate) use tree_state::abort_stale_merge;
@@ -400,6 +401,8 @@ pub async fn create_at(
             "git worktree add failed: {stderr}"
         )));
     }
+
+    links::link_shell_node_modules(project_root, &path).await;
 
     // Asked here rather than passed in from outside: this is the only place that knows where the
     // tree branched from. Handing the sha to `record` as a parameter would make both callers find
@@ -1578,6 +1581,91 @@ mod tests {
         std::fs::write(dir.path().join("a").join("f.txt"), "x").unwrap();
         assert_eq!(unlink_links(dir.path()).unwrap(), 0);
         assert!(dir.path().join("a").join("f.txt").exists());
+    }
+
+    /// A repository whose `shell/` is tracked and whose `shell/node_modules` is not (it is ignored,
+    /// as in the real project) — optionally with a `marker` file inside it.
+    fn repo_with_shell(node_modules: bool) -> tempfile::TempDir {
+        let repo = init_space_free_repo();
+        std::fs::create_dir_all(repo.path().join("shell")).unwrap();
+        std::fs::write(
+            repo.path().join("shell").join("package.json"),
+            "{}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.path().join("shell").join(".gitignore"),
+            "node_modules
+",
+        )
+        .unwrap();
+        assert!(git_ok(repo.path(), &[OsStr::new("add"), OsStr::new("-A")]));
+        assert!(git_ok(
+            repo.path(),
+            &[OsStr::new("commit"), OsStr::new("-m"), OsStr::new("shell")],
+        ));
+        if node_modules {
+            let dir = repo.path().join("shell").join("node_modules");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("marker"), "m").unwrap();
+        }
+        repo
+    }
+
+    #[tokio::test]
+    async fn create_at_links_the_projects_shell_node_modules_into_the_tree() {
+        let repo = repo_with_shell(true);
+        let roots = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), roots.path());
+
+        let info = create_at(repo.path(), Owner::Run(61), None)
+            .await
+            .expect("create the worktree");
+
+        let marker = info.path.join("shell").join("node_modules").join("marker");
+        assert_eq!(
+            std::fs::read_to_string(marker).expect("marker readable"),
+            "m"
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_linked_tree_leaves_the_projects_node_modules_intact() {
+        let repo = repo_with_shell(true);
+        let roots = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), roots.path());
+        let info = create_at(repo.path(), Owner::Run(62), None)
+            .await
+            .expect("create the worktree");
+        assert!(info.path.join("shell").join("node_modules").exists());
+
+        remove(repo.path(), &info.path, &[])
+            .await
+            .expect("remove the worktree");
+
+        assert!(!info.path.exists());
+        assert!(
+            repo.path()
+                .join("shell")
+                .join("node_modules")
+                .join("marker")
+                .exists(),
+            "the project's node_modules must survive the tree's removal"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_at_without_a_projects_node_modules_creates_no_link() {
+        let repo = repo_with_shell(false);
+        let roots = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), roots.path());
+
+        let info = create_at(repo.path(), Owner::Run(63), None)
+            .await
+            .expect("create the worktree");
+
+        assert!(std::fs::symlink_metadata(info.path.join("shell").join("node_modules")).is_err());
     }
 
     /// Every owner kind, for the tests that have to say something about all of them.
