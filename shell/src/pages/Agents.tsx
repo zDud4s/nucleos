@@ -19,19 +19,20 @@ import { modelOptions, useLocalModels } from "../data/agent-models";
 import { useTeams } from "../data/teams";
 import {
   Button,
+  Count,
   ErrorNote,
   ListFilter,
   PageHeader,
   Modal,
+  Panel,
   RefusalNote,
   RelativeTime,
+  Row,
+  Rows,
   Select,
   Skeleton,
   StateView,
   StaleNote,
-  Table,
-  Td,
-  Th,
   Tip,
   useDelayedLoading,
   usePaletteGroup,
@@ -39,6 +40,7 @@ import {
 } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
 import { DAEMON_NAME } from "../copy";
+import { plural } from "../lib/plural";
 import "./agents.css";
 
 // Ids of the two filter chips: the headline's own counts, made clickable.
@@ -134,10 +136,18 @@ export function Agents() {
   });
   usePageKeys({ n: openCreate }, !creating);
 
+  const headline =
+    rows.length === 0
+      ? undefined
+      : seatless === 0
+        ? plural(rows.length, "agent")
+        : `${plural(rows.length, "agent")}, ${seatless} on the default model`;
+
   return (
     <>
       <PageHeader
         title="Agents"
+        headline={headline}
         actions={
           <Tip tip="Add an agent to the catalogue" shortcut="N">
             {({ tipId }) => (
@@ -149,69 +159,92 @@ export function Agents() {
         }
       />
 
-      {stale && <StaleNote dataUpdatedAt={agents.dataUpdatedAt} />}
-      {agents.isError && !answered && <ListError error={agents.error} onRetry={() => void agents.refetch()} />}
-
       {/* Closed by default. The old page opened six fields above a catalogue
           nobody had read yet — the very thing the console rewrite undid. */}
       {creating && <NewAgentForm onDone={() => setCreating(false)} />}
 
-      {showSkeleton && <Skeleton label="Reading the catalogue" variant="row" count={6} />}
-
-      {answered && rows.length === 0 && (
-        <StateView
-          kind="empty"
-          title="No agents yet"
-          detail="A name, a speciality, a prompt, an engine and tools"
-          action={
-            <Button intent="go" onClick={() => setCreating(true)} aria-haspopup="dialog">
-              New agent
-            </Button>
-          }
-        />
-      )}
-
-      {rows.length > 0 && (
-        <>
-          <ListFilter
-            noun="agents"
-            query={query}
-            onQueryChange={setQuery}
-            chips={[
-              { id: NO_MODEL, label: "Without a model", count: seatless },
-              ...(employmentKnown ? [{ id: NOBODY_USES, label: "Nobody uses", count: idle }] : []),
-            ]}
-            selected={chipsOn}
-            onToggleChip={(id) =>
-              setChipsOn((on) => (on.includes(id) ? on.filter((chip) => chip !== id) : [...on, id]))
-            }
-            resultCount={shown.length}
-            onOpenOnly={() => void navigate({ to: "/agents/$agentId", params: { agentId: shown[0].id } })}
-            onClear={() => {
-              setQuery("");
-              setChipsOn([]);
-            }}
-          />
-          {shown.length === 0 ? (
+      <div className="agents-body">
+        {answered && rows.length === 0 ? (
+          <Panel title="Agents">
             <StateView
               kind="empty"
-              title="No agent matches that filter"
+              size="inline"
+              title="No agents yet"
+              detail="A name, a speciality, a prompt, an engine and tools"
               action={
-                <Button
-                  onClick={() => {
-                    setQuery("");
-                    setChipsOn([]);
-                  }}
-                >
-                  Clear filters
+                <Button intent="go" onClick={() => setCreating(true)} aria-haspopup="dialog">
+                  New agent
                 </Button>
               }
             />
-          ) : (
-            <Catalogue rows={shown} departments={departments} employmentKnown={employmentKnown} />
-          )}
-        </>
-      )}
+          </Panel>
+        ) : (
+          <Panel
+            title="Agents"
+            aside={<Count n={answered ? rows.length : undefined} />}
+            tip={
+              <Tip
+                name="What the marks mean"
+                persist
+                tip={
+                  <span className="agents-key">
+                    ◉ directs a team · ● on a team&rsquo;s roster · ■ has tools · □ no tools · ? this shell has
+                    no reading for that policy · ≠ renamed since the {DAEMON_NAME} learned its id
+                  </span>
+                }
+              />
+            }
+          >
+            {stale && <StaleNote dataUpdatedAt={agents.dataUpdatedAt} />}
+            {agents.isError && !answered && <ListError error={agents.error} onRetry={() => void agents.refetch()} />}
+            {showSkeleton && <Skeleton label="Reading the catalogue" variant="row" count={6} />}
+            {rows.length > 0 && (
+              <>
+                <div className="agents-filter">
+                  <ListFilter
+                    noun="agents"
+                    query={query}
+                    onQueryChange={setQuery}
+                    chips={[
+                      { id: NO_MODEL, label: "Without a model", count: seatless },
+                      ...(employmentKnown ? [{ id: NOBODY_USES, label: "Nobody uses", count: idle }] : []),
+                    ]}
+                    selected={chipsOn}
+                    onToggleChip={(id) =>
+                      setChipsOn((on) => (on.includes(id) ? on.filter((chip) => chip !== id) : [...on, id]))
+                    }
+                    resultCount={shown.length}
+                    onOpenOnly={() => void navigate({ to: "/agents/$agentId", params: { agentId: shown[0].id } })}
+                    onClear={() => {
+                      setQuery("");
+                      setChipsOn([]);
+                    }}
+                  />
+                </div>
+                {shown.length === 0 ? (
+                  <StateView
+                    kind="empty"
+                    size="inline"
+                    title="No agent matches that filter"
+                    action={
+                      <Button
+                        onClick={() => {
+                          setQuery("");
+                          setChipsOn([]);
+                        }}
+                      >
+                        Clear filters
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <Catalogue rows={shown} departments={departments} employmentKnown={employmentKnown} />
+                )}
+              </>
+            )}
+          </Panel>
+        )}
+      </div>
     </>
   );
 }
@@ -286,14 +319,9 @@ export function DeleteRefusal({ error }: { error: unknown }) {
 /* ------------------------------------------------------------- catalogue -- */
 
 /**
- * Every agent, one per row.
- *
- * A real `<table>`, for the reason `RosterMatrix` is one: an agent is a row, a
- * reading is a column, and a screen reader landing in a cell is told both.
- * Built out of `div`s it would be a picture of a table.
- *
- * Its own horizontal scroller, so a narrow window slides the table and never
- * the whole document — which would take the sidebar and the header with it.
+ * Every agent, one line each, in the grammar of the Contacts roster: a monogram and a name that
+ * opens the agent, then what it is for, what it runs on and how much of it is spoken for. The
+ * list is a grid and every row a subgrid of it, so the columns line up down the page.
  */
 function Catalogue({
   rows,
@@ -305,43 +333,32 @@ function Catalogue({
   employmentKnown: boolean;
 }) {
   return (
-    <div className="agents-scroller">
-      <Table label="Every agent in the catalogue, what it runs on and how much of it is spoken for">
-        <thead>
-          <tr>
-            <Th>
-              Agent
-              <Tip
-                name="What the marks mean"
-                persist
-                tip={
-                  <span className="agents-key">
-                    ◉ directs a team · ● on a team&rsquo;s roster · ■ has tools · □ no tools · ? this shell has
-                    no reading for that policy · ≠ renamed since the {DAEMON_NAME} learned its id
-                  </span>
-                }
-              />
-            </Th>
-            <Th>Speciality</Th>
-            <Th>Engine</Th>
-            <Th>Model</Th>
-            <Th>Tools</Th>
-            <Th num>Employed</Th>
-            <Th>Changed</Th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((agent) => (
-            <CatalogueRow
-              key={agent.id}
-              agent={agent}
-              employment={employmentOf(agent.id, departments)}
-              employmentKnown={employmentKnown}
-            />
-          ))}
-        </tbody>
-      </Table>
-    </div>
+    <Rows label="Every agent in the catalogue, what it runs on and how much of it is spoken for" className="agents-people">
+      {rows.map((agent) => (
+        <CatalogueRow
+          key={agent.id}
+          agent={agent}
+          employment={employmentOf(agent.id, departments)}
+          employmentKnown={employmentKnown}
+        />
+      ))}
+    </Rows>
+  );
+}
+
+/** Up to two initials of a name, for the circle that stands where a contact's photo would. */
+export function monogramOf(name: string): string {
+  const words = name.trim().split(/[\s_-]+/).filter((word) => word !== "");
+  const letters = words.length > 1 ? words[0][0] + words[1][0] : (words[0] ?? "?").slice(0, 2);
+  return letters.toUpperCase();
+}
+
+/** An agent's avatar. Decorative: the name always stands beside it. */
+export function Monogram({ name, large = false }: { name: string; large?: boolean }) {
+  return (
+    <span className={large ? "agents-avatar agents-avatar-large" : "agents-avatar"} aria-hidden="true">
+      {monogramOf(name)}
+    </span>
   );
 }
 
@@ -355,31 +372,30 @@ function CatalogueRow({
   employmentKnown: boolean;
 }) {
   return (
-    <tr className="agents-row">
-      <th scope="row" className="agents-who">
-        {/* The name is the way in: it opens the agent's own page. */}
-        <Link to="/agents/$agentId" params={{ agentId: agent.id }} className="agents-name" title={agent.name}>
-          {agent.name}
-        </Link>
-        <Called agent={agent} />
-      </th>
-      <td className="agents-speciality" title={agent.speciality}>
+    <Row className="agents-person">
+      <span className="agents-who">
+        <Monogram name={agent.name} />
+        <span className="agents-who-text">
+          {/* The name is the way in: it opens the agent's own page. */}
+          <Link to="/agents/$agentId" params={{ agentId: agent.id }} className="agents-name" title={agent.name}>
+            {agent.name}
+          </Link>
+          <Called agent={agent} />
+        </span>
+      </span>
+      <span className="agents-speciality" title={agent.speciality}>
         {agent.speciality}
-      </td>
-      <td className="agents-engine">{agent.engine}</td>
-      <td>
+      </span>
+      <span className="agents-runs">
+        <span className="agents-engine">{agent.engine}</span>
         <Model agent={agent} />
-      </td>
-      <td>
-        <Tools agent={agent} />
-      </td>
-      <Td num>
-        <Employed employment={employment} known={employmentKnown} />
-      </Td>
-      <td className="agents-changed">
+      </span>
+      <Tools agent={agent} />
+      <Employed employment={employment} known={employmentKnown} />
+      <span className="agents-changed">
         <RelativeTime at={agent.updated_at} />
-      </td>
-    </tr>
+      </span>
+    </Row>
   );
 }
 
@@ -396,7 +412,7 @@ function CatalogueRow({
  * two things stops meaning either. Never colour: renaming is not a state, and
  * the seven tones are spoken for.
  */
-function Called({ agent }: { agent: Agent }) {
+export function Called({ agent }: { agent: Agent }) {
   const diverged = renamed(agent);
   return (
     <span
@@ -442,7 +458,7 @@ function Called({ agent }: { agent: Agent }) {
  * It is still perfectly good for a department, so this says what the null costs
  * rather than drawing it as a fault.
  */
-function Model({ agent }: { agent: Agent }) {
+export function Model({ agent }: { agent: Agent }) {
   if (canTakeASeat(agent)) return <span className="agents-model">{agent.model}</span>;
   return (
     <span
@@ -486,7 +502,7 @@ const TOOLS_SAID: Record<ToolsReading, string> = {
  * núcleo. The shape carries it, so none of this is colour-only, and the sentence
  * is beside it for anything that does not render.
  */
-function Tools({ agent }: { agent: Agent }) {
+export function Tools({ agent }: { agent: Agent }) {
   const reading = toolsOf(agent);
   return (
     <span className={`agents-tools agents-tools-${reading}`} title={`${agent.tool_policy}: ${TOOLS_SAID[reading]}`}>
@@ -520,7 +536,7 @@ function Tools({ agent }: { agent: Agent }) {
  * answers and only one of them is worth acting on. Until `GET /teams` returns,
  * this says it does not know.
  */
-function Employed({ employment, known }: { employment: Employment; known: boolean }) {
+export function Employed({ employment, known }: { employment: Employment; known: boolean }) {
   if (!known) {
     return (
       <span className="agents-figure agents-figure-unknown" title="the team list has not answered yet">

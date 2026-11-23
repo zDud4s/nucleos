@@ -1,39 +1,32 @@
 /**
  * `/agents/$agentId`, `agent-detail-` throughout.
  *
- * One header row, then the definition and, behind a hairline, what hangs off the agent.
+ * A contact's profile: the header says who this is, the left column holds the facts and the
+ * prompt in panels, the right column what hangs off the agent.
  */
 
-.agent-detail-head {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  max-width: 90rem;
-  margin-bottom: var(--space-3);
-}
-
-.agent-detail-head .ui-page-title {
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
 .agent-detail-back {
-  flex: none;
+  display: inline-block;
+  margin-bottom: var(--space-2);
   font-size: var(--text-sm);
 }
 
-.agent-detail-head-actions {
+.agent-detail-who {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  margin-left: auto;
-  flex: none;
+  gap: var(--space-4);
+  min-width: 0;
 }
 
-.agent-detail-head-actions .agents-save-status {
-  margin-right: var(--space-1);
+.agent-detail-who-text {
+  min-width: 0;
+}
+
+.agent-detail-who .ui-page-title,
+.agent-detail-who .ui-page-headline {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .agent-detail-delete {
@@ -45,26 +38,81 @@
 .agent-detail-grid {
   display: grid;
   grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-  align-items: stretch;
-  gap: var(--space-6);
-  max-width: 90rem;
+  align-items: start;
+  gap: var(--section-gap);
 }
 
-/* The definition is the page: no box, its form a column whose prompt takes the height left. */
-.agent-detail-definition {
+/* The profile and the prompt: panels a section gap apart. */
+.agent-detail-main {
   display: flex;
   flex-direction: column;
+  gap: var(--section-gap);
   min-width: 0;
 }
 
-/* What hangs off the agent: four sections behind one hairline, parted by hairlines of their own. */
+/* One fact a line, label then value, the grammar of the sides of an identity question. */
+.agent-detail-facts {
+  display: grid;
+  grid-template-columns: 8rem minmax(0, 1fr);
+  margin: 0;
+}
+
+.agent-detail-fact {
+  display: contents;
+}
+
+.agent-detail-facts dt,
+.agent-detail-facts dd {
+  margin: 0;
+  padding: var(--space-2) 0;
+  min-width: 0;
+}
+
+.agent-detail-facts dt {
+  align-self: center;
+  font-size: var(--text-xs);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.agent-detail-facts dd {
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  font-size: var(--text-sm);
+}
+
+.agent-detail-capabilities {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.agent-detail-none {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+/* The prompt is a document: wrapped as written, and scrolled inside its panel when it is long. */
+.agent-detail-prompt {
+  max-height: 18rem;
+  margin: 0;
+  overflow: auto;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* What hangs off the agent: four sections, parted by hairlines. */
 .agent-detail-sections {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
   min-width: 0;
-  padding-left: var(--space-6);
-  border-left: 1px solid var(--border);
 }
 
 .agent-detail-sections > * + * {
@@ -75,11 +123,6 @@
 @media (max-width: 64rem) {
   .agent-detail-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .agent-detail-sections {
-    padding-left: 0;
-    border-left: 0;
   }
 }
 

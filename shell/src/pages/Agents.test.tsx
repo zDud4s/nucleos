@@ -51,16 +51,15 @@ describe("Agents - the shape of the page", () => {
     expect(within(panel).getByLabelText("Name")).toBeDefined();
   });
 
-  it("draws the catalogue as one table, so every row starts at the same height", async () => {
+  it("draws the catalogue as one list, a line per agent, the way Contacts draws its roster", async () => {
     daemon.apiFetch.mockImplementation(
       agentsFetch([agent({ id: "one", name: "one" }), agent({ id: "two", name: "two" })]),
     );
     await renderAgents();
 
-    const table = await screen.findByRole("table");
-    // Header row plus one per agent, and no second table pretending to be one.
-    expect(within(table).getAllByRole("row")).toHaveLength(3);
-    expect(screen.getAllByRole("table")).toHaveLength(1);
+    const list = await screen.findByRole("list", { name: /Every agent in the catalogue/ });
+    expect(within(list).getAllByRole("listitem")).toHaveLength(2);
+    expect(screen.queryByRole("table")).toBeNull();
   });
 
   it("the catalogue says what its marks mean", async () => {
@@ -113,7 +112,7 @@ describe("Agents - the name and the id", () => {
     daemon.apiFetch.mockImplementation(agentsFetch([agent({ id: "tradutor", name: "tradutor" })]));
     await renderAgents();
 
-    const cell = (await screen.findByRole("link", { name: "tradutor" })).closest("th") as HTMLElement;
+    const cell = (await screen.findByRole("link", { name: "tradutor" })).closest("li") as HTMLElement;
     // Everything separating the name from the id on screen is spatial, and none
     // of it is read out. Without this the row is the same word, twice.
     expect(cell.textContent).toContain("known to the background service as tradutor");
@@ -231,7 +230,7 @@ describe("Agents - how much of an agent is spoken for", () => {
     await renderAgents();
 
     const cell = (await screen.findByRole("link", { name: "sysadmin" }))
-      .closest("tr")
+      .closest("li")
       ?.querySelector(".agents-figure") as HTMLElement;
     expect(cell.textContent).toContain("directs Segurança");
     expect(cell.textContent).not.toContain("on the roster of");
@@ -396,7 +395,7 @@ describe("Agents - an empty catalogue", () => {
     expect(screen.getByText(/a name, a speciality/i)).toBeDefined();
     // The call to action sits beside the line as well as in the header.
     expect(screen.getAllByRole("button", { name: "New agent" })).toHaveLength(2);
-    expect(screen.queryByRole("table")).toBeNull();
+    expect(screen.queryByRole("list", { name: /Every agent in the catalogue/ })).toBeNull();
   });
 });
 
@@ -448,6 +447,6 @@ describe("Agents - filtering the catalogue", () => {
     await screen.findByRole("link", { name: "copywriter" });
     fireEvent.change(screen.getByRole("searchbox", { name: "Search agents" }), { target: { value: "zzz" } });
     expect(screen.getByText("No agent matches that filter")).toBeDefined();
-    expect(screen.queryByRole("table")).toBeNull();
+    expect(screen.queryByRole("list", { name: /Every agent in the catalogue/ })).toBeNull();
   });
 });

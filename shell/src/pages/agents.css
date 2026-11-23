@@ -83,19 +83,15 @@
   align-items: baseline;
 }
 
-/* ================================================================= table == */
+/* ================================================================= list == */
 
-/*
-  The scroller is the wrapper and not the page. Wide content slides inside its
-  own box; a table that made the whole document slide sideways would take the
-  sidebar and the header with it.
-*/
-.agents-scroller {
-  margin-top: var(--space-3);
+/* What stands under the header: its panels a section gap apart, as on Contacts. */
+.agents-body > * + * {
+  margin-top: var(--section-gap);
 }
 
-.agents-scroller .ui-table {
-  width: 100%;
+.agents-filter {
+  margin-bottom: var(--space-4);
 }
 
 /* The key is a tip's body: it reads as a sentence, not as a column head. */
@@ -109,53 +105,77 @@
   line-height: var(--leading-snug);
 }
 
-.agents-scroller .ui-tip {
-  margin-left: var(--space-1);
-  vertical-align: middle;
+/*
+  The roster, one line per agent. The list is a grid and every row a subgrid of it, so the
+  monogram and name, the speciality, the engine and model, the tools, the standing and the time
+  line up down the page — the recipe of `.contacts-people`.
+*/
+.ui-rows.agents-people {
+  display: grid;
+  grid-template-columns: minmax(12rem, 18rem) minmax(0, 1fr) minmax(7rem, auto) auto auto auto;
+  column-gap: var(--space-4);
+  margin: 0;
 }
 
-/* The shared `.ui-table` draws the rules and the heads; the catalogue's rows are roomier, top-aligned,
-   and their leading cell is a name rather than a head, so it undoes the head's small caps. */
-.ui-table .agents-row > th,
-.ui-table .agents-row > td {
-  padding: var(--space-2) var(--space-3);
-  vertical-align: middle;
-  white-space: nowrap;
+.agents-person {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  align-items: center;
+  min-width: 0;
 }
 
-.ui-table .agents-who {
-  font-size: var(--text-sm);
-  font-weight: var(--weight-regular);
-  letter-spacing: normal;
-  text-transform: none;
-  color: inherit;
-}
-
-.agents-row:hover {
+.agents-person:hover {
   background: var(--surface-raised);
 }
 
-/* ------------------------------------------------------------ row header -- */
+/* The circle that stands where a contact's photo would: neutral, never a state's hue. */
+.agents-avatar {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  inline-size: 2rem;
+  block-size: 2rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  background: var(--surface-sunken);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  letter-spacing: var(--tracking-wide);
+  color: var(--text-muted);
+}
 
-/*
-  Name and id on one line, the speciality on the next. Both lines always, so the
-  row below starts at the same height on every row — the defect the console's
-  cards had.
+.agents-avatar-large {
+  inline-size: 3.5rem;
+  block-size: 3.5rem;
+  font-size: var(--text-md);
+}
 
-  **Ordinary inline flow, and emphatically not `display: flex`.** This cell was a
-  flex container first, and it looked correct in every unit test and wrong in the
-  first screenshot: a `th` given a flex display stops being a table cell, so it
-  no longer shares the row's box. The rule under each row broke into two
-  segments at different heights, and the selected row's band had a notch cut out
-  of it where the header cell used to be. jsdom computes no layout, so nothing
-  but a picture was ever going to say so.
-*/
 .agents-who {
-  min-width: 12rem;
-  max-width: 20rem;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+/* Name over id: two lines, always, so every row stands at the same height. */
+.agents-who-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.agents-who-text > * {
   overflow: hidden;
   text-overflow: ellipsis;
-  font-weight: var(--weight-regular);
+  white-space: nowrap;
+}
+
+.agents-runs {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
 /*
@@ -188,7 +208,6 @@
   nobody what it is.
 */
 .agents-id {
-  margin-left: var(--space-2);
   color: var(--text-faint);
 }
 
@@ -207,12 +226,11 @@
 }
 
 /* One line, ellipsis, the whole sentence in the cell's title: this column takes the width the others leave. */
-.ui-table .agents-row > .agents-speciality {
-  width: 100%;
-  min-width: 8rem;
-  max-width: 0;
+.agents-person > .agents-speciality {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--text-sm);
   color: var(--text-muted);
 }
