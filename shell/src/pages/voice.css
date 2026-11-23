@@ -368,11 +368,16 @@
  * a 78rem measure with padding, which is right for a list and wrong for a stage. Reached with `:has()`
  * from here so the other pages pay nothing for it.
  */
-.app-main:has(> .app-page > .voice-room) {
+.app-main:has(> .app-page > .ui-page-transition > .voice-room) {
   overflow: hidden;
 }
 
-.app-page:has(> .voice-room) {
+.app-page:has(> .ui-page-transition > .voice-room) > .ui-page-transition {
+  height: 100%;
+  min-height: 0;
+}
+
+.app-page:has(> .ui-page-transition > .voice-room) {
   max-width: none;
   height: 100%;
   min-height: 0;
@@ -380,7 +385,7 @@
 }
 
 /* No notch strip on this route either: the room runs to the window's edge. */
-.app-main-notched:has(> .app-page > .voice-room) {
+.app-main-notched:has(> .app-page > .ui-page-transition > .voice-room) {
   padding-right: 0;
 }
 
