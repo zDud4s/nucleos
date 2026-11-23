@@ -1,10 +1,24 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { apiFetch } from "./client";
+import { apiFetch, isApiRefusal } from "./client";
 import { keys } from "./keys";
 import { withMachine, type MachineId } from "./machines";
 
 export type { Holder } from "./central";
+
+/** A take refused for a reason the person can act on is a short label, never a sentence. */
+export function refusalLabel(error: unknown): { label: string; detail: string } {
+  if (isApiRefusal(error)) {
+    return {
+      label: error.code === "stale_epoch" ? "Holder changed" : "Take refused",
+      detail: error.detail,
+    };
+  }
+  return {
+    label: "Take failed",
+    detail: error instanceof Error ? error.message : "",
+  };
+}
 
 /** What a take answers: the new epoch and what the take pulled or cloned. */
 export interface TakeResult {

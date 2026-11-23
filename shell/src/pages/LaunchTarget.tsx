@@ -1,8 +1,7 @@
 import { useState, type ReactNode } from "react";
 
 import { useCentralMachines, type CentralProject } from "../data/central";
-import { isApiRefusal } from "../data/client";
-import { useCloneDefault, useTakeProject } from "../data/holder";
+import { refusalLabel, useCloneDefault, useTakeProject } from "../data/holder";
 import { useMachines, type MachineId } from "../data/machines";
 import { useCreateRun } from "../data/runs";
 import { Button, Select, Tip } from "../ui";
@@ -11,20 +10,6 @@ const FOLDER_TIP =
   "A project this node does not have yet is cloned into <folder>/<slug>. " +
   "The default is <home>/NucleOS/Projects; set central.clone_parent_dir to change it for good. " +
   "On Windows avoid a path with a space.";
-
-/** A take refused for a reason the person can act on is a short label, never a sentence. */
-function refusalLabel(error: unknown): { label: string; detail: string } {
-  if (isApiRefusal(error)) {
-    return {
-      label: error.code === "stale_epoch" ? "Holder changed" : "Take refused",
-      detail: error.detail,
-    };
-  }
-  return {
-    label: "Take failed",
-    detail: error instanceof Error ? error.message : "",
-  };
-}
 
 /** The folder a first clone lands in, always editable; only an edit is ever sent. */
 function ClonePicker({

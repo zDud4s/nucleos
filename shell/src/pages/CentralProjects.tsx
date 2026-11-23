@@ -1,5 +1,5 @@
 import { useCentralMachines, useCentralProjects } from "../data/central";
-import { useTakeProject } from "../data/holder";
+import { refusalLabel, useTakeProject } from "../data/holder";
 import { UI_LOCALE } from "../lib/locale";
 import { SectionTitle } from "../ui/SectionTitle";
 import { Button, Tip } from "../ui";
@@ -96,6 +96,15 @@ export function CentralProjects() {
                     Take
                   </Button>
                 )}
+              {take.isError && take.variables?.uid === project.project_uid && (
+                <span
+                  data-tone="danger"
+                  className="text-xs text-tone-danger-fg"
+                  title={refusalLabel(take.error).detail}
+                >
+                  {refusalLabel(take.error).label}
+                </span>
+              )}
             </li>
           );
         })}
