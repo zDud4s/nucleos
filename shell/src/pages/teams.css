@@ -2171,3 +2171,18 @@
 .teams-kv-plain {
   font-family: var(--font-body);
 }
+
+/* The department state pill: one equal-width track, so "at work" and "idle" line up. */
+.teams-row-state {
+  display: block;
+  width: 4rem;
+  white-space: nowrap;
+}
+
+.teams-row-state .ui-badge {
+  box-sizing: border-box;
+  width: 100%;
+  justify-content: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

@@ -1264,7 +1264,7 @@ const FeedLine = memo(function FeedLine({
         {clockText(Date.parse(entry.created_at))}
       </time>
       <div className="feed-line-kind">
-        <KindBadge kind={entry.kind} />
+        <KindBadge kind={entry.kind} short />
         {/* One kind, five situations — and budget and slot contention ask for
             opposite answers. The reading comes from the one non-collapsing map
             rather than from this page. */}

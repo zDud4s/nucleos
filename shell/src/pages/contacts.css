@@ -222,6 +222,16 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  align-self: flex-start;
+}
+
+/* Compact: a one-line flag at text size, not a button-sized block with room around it. */
+.contacts-conflict .ui-note {
+  margin: 0;
+  padding: var(--space-0-5, 2px) var(--space-2);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  white-space: nowrap;
 }
 
 /* ===================================================================== roster == */
