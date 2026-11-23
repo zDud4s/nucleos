@@ -176,6 +176,94 @@ pub fn parse_observations(answer: &str, source: &str) -> Option<Vec<Observation>
     Some(observations)
 }
 
+/// Specific medical terms (European Portuguese, a few English) the model is known to miss.
+///
+/// Deterministic and kept OUT of the prompt: putting terms into the prompt was measured and made the
+/// bench worse (the model then reported "análises" instead of "colesterol"). Generic words such as
+/// "consulta", "análise", "exame", "diagnóstico" or "depressão" are deliberately absent: they appear
+/// as "consulta jurídica", "análise de dados", "diagnóstico de rede" or "depressão tropical". Matched case-insensitively, on word boundaries, so "tumor" does not match
+/// "tumores" (add the plural as its own entry if wanted).
+const HEALTH_TERMS: &[&str] = &[
+    "baixa médica",
+    "atestado médico",
+    "receita médica",
+    "biópsia",
+    "quimioterapia",
+    "radioterapia",
+    "oncologista",
+    "cardiologia",
+    "psiquiatra",
+    "diabetes",
+    "colesterol",
+    "hipertensão",
+    "asma",
+    "cancro",
+    "tumor",
+    "internamento",
+    "gravidez",
+    "metformina",
+    "metformin",
+    "VIH",
+    "HIV",
+    "chemotherapy",
+    "sick leave",
+];
+
+/// PURE: `health` findings from the dictionary, each excerpt the exact slice of `source` (so it
+/// passes the verbatim rule, case included). Confidence is `None`: a dictionary hit has no score.
+fn lexicon_health(source: &str) -> Vec<Observation> {
+    let chars: Vec<(usize, char)> = source.char_indices().collect();
+    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    let mut found: Vec<Observation> = Vec::new();
+    for term in HEALTH_TERMS {
+        let term: Vec<char> = term.chars().collect();
+        if chars.len() < term.len() {
+            continue;
+        }
+        for start in 0..=chars.len() - term.len() {
+            if start > 0 && chars[start - 1].1.is_alphanumeric() {
+                continue;
+            }
+            let end = start + term.len();
+            if end < chars.len() && chars[end].1.is_alphanumeric() {
+                continue;
+            }
+            if !term
+                .iter()
+                .enumerate()
+                .all(|(k, t)| same(chars[start + k].1, *t))
+            {
+                continue;
+            }
+            let from = chars[start].0;
+            let to = chars.get(end).map_or(source.len(), |c| c.0);
+            let excerpt = source[from..to].to_string();
+            if !found.iter().any(|o| o.excerpt == excerpt) {
+                found.push(Observation {
+                    class: "health".to_string(),
+                    excerpt,
+                    confidence: None,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// PURE: the model's findings plus the dictionary's, deduplicated on (class, excerpt) with the
+/// model's entry winning (it may carry a confidence).
+fn merge_lexicon(mut model: Vec<Observation>, source: &str) -> Vec<Observation> {
+    for extra in lexicon_health(source) {
+        if !model
+            .iter()
+            .any(|o| o.class == extra.class && o.excerpt == extra.excerpt)
+        {
+            model.push(extra);
+        }
+    }
+    model
+}
+
 /// Records observations, ignoring ones already recorded for the same source.
 ///
 /// `INSERT OR IGNORE` against the unique index rather than a read-then-write: re-triaging a message
@@ -511,7 +599,24 @@ async fn observe_column(
         .await;
 
         let observations = match answer {
-            Ok(answer) => parse_observations(&answer, &summary),
+            // Only a parsed answer is merged: a garbled reply stays unrecorded, never a clean verdict.
+            Ok(answer) => {
+                parse_observations(&answer, &summary).map(|found| merge_lexicon(found, &summary))
+            }
+
+            // An interactive call took the model and this field was dropped mid-flight. It is not
+            // a timeout (must not feed `MAX_CONSECUTIVE_TIMEOUTS`), not an endpoint failure and
+            // not a result: nothing is recorded for it or for the fields deferred behind a
+            // timeout, so the next sweep reads them again. The sweep ends here rather than
+            // queueing more work behind the person who preempted it.
+            Err(error) if crate::models::local_gate::is_preempted(&error) => {
+                tracing::info!(
+                    email_id = id,
+                    column,
+                    "pii shadow: preempted by an interactive call, retrying next sweep"
+                );
+                return Ok((written, spent - 1, true));
+            }
 
             // A timeout is about THIS field and not about the endpoint, and telling the two apart
             // is what stops one field from stopping everything. A subject the model chews on past
@@ -709,6 +814,43 @@ pub async fn tally(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec<(String, String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lexicon_finds_exact_span_and_case() {
+        let found = lexicon_health("Resultado da Biópsia da Ana; a baixa médica termina");
+        let excerpts: Vec<&str> = found.iter().map(|o| o.excerpt.as_str()).collect();
+        assert!(excerpts.contains(&"Biópsia"), "{excerpts:?}");
+        assert!(excerpts.contains(&"baixa médica"), "{excerpts:?}");
+        assert!(
+            found
+                .iter()
+                .all(|o| o.class == "health" && o.confidence.is_none())
+        );
+    }
+
+    #[test]
+    fn lexicon_ignores_generic_words() {
+        assert!(lexicon_health("consulta jurídica").is_empty());
+        assert!(lexicon_health("análise de dados").is_empty());
+    }
+
+    #[test]
+    fn lexicon_respects_word_boundaries() {
+        assert!(lexicon_health("os tumores e o subtumor").is_empty());
+        assert_eq!(lexicon_health("um tumor.").len(), 1);
+    }
+
+    #[test]
+    fn merge_dedups_against_the_model() {
+        let model = vec![Observation {
+            class: "health".to_string(),
+            excerpt: "diabetes".to_string(),
+            confidence: Some(0.9),
+        }];
+        let merged = merge_lexicon(model, "exame de diabetes e colesterol");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].confidence, Some(0.9));
+    }
 
     async fn test_pool() -> sqlx::SqlitePool {
         crate::testdb::fresh_shared_pool().await
@@ -1284,6 +1426,42 @@ mod tests {
             vec![],
             "a hung endpoint was recorded as though the model had looked and failed"
         );
+    }
+
+    /// A field dropped because an interactive call took the model is neither a timeout nor a result.
+    #[tokio::test]
+    async fn a_preempted_field_records_nothing_and_ends_the_sweep_early() {
+        crate::models::local_gate::gated_in_test(async {
+            let pool = test_pool().await;
+            triaged_email(&pool, 1, "o mais antigo").await;
+            triaged_email(&pool, 2, "o mais recente").await;
+            let hung = stub_ollama_hanging_first(usize::MAX, "[]").await;
+            // Far longer than the test lasts: only preemption can end the call early.
+            let patient = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .unwrap();
+            let started = std::time::Instant::now();
+            let sweep = crate::models::local_gate::background(observe_pending(
+                &pool,
+                &patient,
+                &hung,
+                "m",
+                "2026-08-09T00:00:00Z",
+            ));
+            let interrupt = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                crate::models::local_gate::run(async { Ok(()) })
+                    .await
+                    .unwrap();
+            };
+            let (swept, ()) = tokio::join!(sweep, interrupt);
+            swept.unwrap();
+
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            assert_eq!(tally(&pool).await.unwrap(), vec![]);
+        })
+        .await;
     }
 
     /// And the stall stays fixed: one slow field must still be counted, not retried for ever.

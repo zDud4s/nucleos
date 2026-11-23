@@ -237,6 +237,11 @@ async fn daemon_main() -> std::process::ExitCode {
         .await
         .expect("failed to open local database");
     tracing::info!("nucleos-core database ready at {}", db_path.display());
+    // The machine id must exist before any work: creating it stamps the rows written before it, and
+    // the insert triggers read it for every later row of the replicated tables.
+    machine_id::get_or_create(&pool)
+        .await
+        .expect("failed to create the machine id");
     // Devtime ingest writes in long chunks; on a pool of its own it queues on its one connection
     // instead of pinning the shared pool's, which hooks need within their budget.
     let devtime_pool = match storage::open_background(&db_path).await {
@@ -959,7 +964,11 @@ async fn daemon_main() -> std::process::ExitCode {
             // REFUSES. A typing aid may fail soft; a barrier may not.
             quarantine_model: models_config.voice_cleanup_model.clone(),
             ollama_base_url: execution::runner::OLLAMA_BASE_URL.to_string(),
-            http: reqwest::Client::new(),
+            // Shared by web/distill/themes/map; bounded so a hung call frees its gate slot.
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(180))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }),
         quota: Arc::new(quota::QuotaRuntime::new(
             quota::client::QuotaClient::new(sidecar::QUOTA_ADDR, quota_sidecar_token.clone()),
@@ -1227,11 +1236,17 @@ async fn daemon_main() -> std::process::ExitCode {
         state.pool.clone(),
     ));
     // The distiller: turns closed jobs queued by the job loop and the vcs queue into learnings.
-    tokio::spawn(distill::run_distill_loop(state.clone()));
+    tokio::spawn(models::local_gate::background(distill::run_distill_loop(
+        state.clone(),
+    )));
     // The owner's notes: the embedding backfill (best-effort, woken by every create/edit) and the
     // once-a-week review message. Neither blocks a note write or reaches a prompt.
-    tokio::spawn(owner_notes::embeddings::run_loop(state.clone()));
+    tokio::spawn(models::local_gate::background(
+        owner_notes::embeddings::run_loop(state.clone()),
+    ));
     tokio::spawn(owner_notes::review::run_weekly_loop(state.clone()));
+    // A node's sender: pushes the outbox to its central; does nothing unless the role is `node`.
+    tokio::spawn(central::sender::run_loop(state.clone()));
     // Its own loop: the cadence is file I/O over the transcripts directory, independent of runs.
     let devtime_projects_dir = if devtime_config.projects_dir.trim().is_empty() {
         commands::home().map(|home| home.join(".claude").join("projects"))
@@ -1327,10 +1342,12 @@ async fn daemon_main() -> std::process::ExitCode {
     // reader. Without it the sweep simply never runs, and the observation table stays empty —
     // which is the correct behaviour for a measurement nobody asked for.
     if let Some(model) = models_config.local_triage_model.clone() {
-        tokio::spawn(governance::pii_shadow::run_sweep_loop(
-            state.pool.clone(),
-            execution::runner::OLLAMA_BASE_URL.to_string(),
-            model,
+        tokio::spawn(models::local_gate::background(
+            governance::pii_shadow::run_sweep_loop(
+                state.pool.clone(),
+                execution::runner::OLLAMA_BASE_URL.to_string(),
+                model,
+            ),
         ));
     }
 

@@ -239,6 +239,8 @@ export function previewAnalytics(projectId: string | null, rawDays: string | nul
     },
     top_runs: Array.from({ length: 10 }, (_, n) => ({
       run_id: 4100 + n,
+      machine_id: "m-here",
+      local: true,
       // Globally, one run with no project: `project_id` is nullable in the núcleo's shape.
       project_id: projectId ?? (n === 7 ? null : n % 2 === 0 ? "nucleos" : "alpha"),
       mode: n % 3 === 0 ? "shadow" : "worktree",
@@ -430,6 +432,7 @@ export function previewQuotaHistory(rawDays: string | null): QuotaHistory {
     since: at(0),
     series: [
       {
+        machine_id: "",
         provider: "anthropic",
         window: "5h",
         fidelity: "official",
@@ -441,6 +444,7 @@ export function previewQuotaHistory(rawDays: string | null): QuotaHistory {
         })),
       },
       {
+        machine_id: "",
         provider: "anthropic",
         window: "7d",
         fidelity: "official",
@@ -4234,6 +4238,7 @@ export function answer(path: string, init?: RequestInit): unknown {
   if (path === "/config/capture" && init?.method === undefined) return { answer_days: 5, digest_hour: 18 };
   if (path === "/capture-digests") return [];
   if (path === "/config/embedding" && init?.method === undefined) return { model: "qwen3-embedding:0.6b" };
+  if (path === "/config/local-models") return { installed: ["qwen3:8b", "llama3.2:3b"] };
   if (path === "/config/secrets" && init?.method === undefined) return { secrets: MACHINE_SECRETS };
   if (route === "/notifications/policy") {
     const channel = query.get("channel");

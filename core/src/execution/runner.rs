@@ -11,12 +11,13 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::process_tree::TreeKiller;
 
 mod agy;
-mod auth_watch;
+pub(crate) mod auth_watch;
 pub(crate) mod claude;
 pub mod cli_pids;
 mod command;
 #[cfg(any(test, feature = "testkit"))]
 mod fake;
+pub(crate) mod fold;
 mod live;
 mod local_triage;
 mod ollama;

@@ -22,6 +22,9 @@
  * Declaring the namespace once, from the routes `core/src/http.rs` actually
  * mounts, makes the shape a decision rather than an accumulation.
  */
+/** The machine filter as a key tail: nothing for every machine, so the unfiltered keys are unchanged. */
+const machineKey = (machine: string | undefined): string[] => (machine === undefined ? [] : [machine]);
+
 export const keys = {
   /** Unauthenticated liveness. Its own root: it answers before a token exists. */
   health: ["health"] as const,
@@ -50,11 +53,11 @@ export const keys = {
    * project's analytics live under `projects` instead, beside its readings.
    */
   analytics: {
-    global: (days: number) => ["analytics", "global", days] as const,
-    quota: (days: number) => ["analytics", "quota", days] as const,
+    global: (days: number, machine?: string) => ["analytics", "global", days, ...machineKey(machine)] as const,
+    quota: (days: number, machine?: string) => ["analytics", "quota", days, ...machineKey(machine)] as const,
     /** Pipeline blocks (spec analytics-pipeline §5.2). No `global` in it: F1's stale refetch matches on that word. */
     pipeline: (days: number) => ["analytics", "pipeline", days] as const,
-    devtime: (days: number) => ["analytics", "devtime", days] as const,
+    devtime: (days: number, machine?: string) => ["analytics", "devtime", days, ...machineKey(machine)] as const,
     /** Context fit per tree node (global only). */
     contextFit: (days: number) => ["analytics", "context-fit", days] as const,
     devtimeFindings: (days: number, order: string, cursor: string) =>
@@ -173,6 +176,11 @@ export const keys = {
     seen: ["feed", "seen"] as const,
   },
 
+  central: {
+    projects: ["central", "projects"] as const,
+    machines: ["central", "machines"] as const,
+  },
+
   notifications: {
     pending: ["notifications", "pending"] as const,
   },
@@ -193,11 +201,13 @@ export const keys = {
     diff: (projectId: string, path: string) => ["projects", projectId, "diff", path] as const,
     readings: (projectId: string) => ["projects", projectId, "readings"] as const,
     /** The project's analytics for one window — `GET /projects/{id}/analytics?days=`. */
-    analytics: (projectId: string, days: number) => ["projects", projectId, "analytics", days] as const,
+    analytics: (projectId: string, days: number, machine?: string) =>
+      ["projects", projectId, "analytics", days, ...machineKey(machine)] as const,
     /** The project's pipeline analytics — `GET /projects/{id}/analytics/pipeline?days=`. */
     analyticsPipeline: (projectId: string, days: number) =>
       ["projects", projectId, "analytics-pipeline", days] as const,
-    devtime: (projectId: string, days: number) => ["projects", projectId, "devtime", days] as const,
+    devtime: (projectId: string, days: number, machine?: string) =>
+      ["projects", projectId, "devtime", days, ...machineKey(machine)] as const,
     devtimeFindings: (projectId: string, days: number, order: string, cursor: string) =>
       ["projects", projectId, "devtime-findings", days, order, cursor] as const,
     /**
@@ -715,6 +725,8 @@ export const keys = {
     captureConfig: ["system", "captureConfig"] as const,
     /** `GET /config/embedding` — which Ollama model embeds knowledge rows. */
     embedding: ["system", "embedding"] as const,
+    /** `GET /config/local-models` — the Ollama models installed on this machine. */
+    localModels: ["system", "localModels"] as const,
     /** The credentials this machine holds, by presence only -- `GET /config/secrets`. */
     secrets: ["system", "secrets"] as const,
   },

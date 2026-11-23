@@ -108,6 +108,24 @@ pub async fn gc_pass(
         let feed_run_id = owner.feed_run_id();
         let subject = feed_subject(pool, owner).await;
 
+        // A conflict-resolver run that ended before finishing leaves its merge staged, and
+        // `preserve_uncommitted` refuses such a tree, so it would never be collected. The owner is
+        // terminal and past retention, so drop the unfinished merge first.
+        match abort_stale_merge(Path::new(&worktree.path)).await {
+            Ok(true) => tracing::info!(
+                owner_id = owner.id(),
+                path = %worktree.path,
+                "aborted a stale merge left by a finished owner"
+            ),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                owner_id = owner.id(),
+                path = %worktree.path,
+                %error,
+                "failed to abort a stale merge; leaving it to the removal path"
+            ),
+        }
+
         match remove(
             Path::new(&worktree.project_root),
             Path::new(&worktree.path),

@@ -35,8 +35,8 @@ use sqlx::SqlitePool;
 use super::{AGREE_CASE, ReviewedActionRow, TALLY_NAMES, action_hash, tally_select};
 
 /// How long a raw `shadow_decisions` row is kept before it is folded into the daily rollup and
-/// deleted. The same 30 days as a run's transcript (`DEFAULT_TRANSCRIPT_RETENTION_DAYS`), and long
-/// enough that the analytics windows of 7 and 30 days read raw rows only.
+/// deleted. Thirty days, longer than a run's transcript (`DEFAULT_TRANSCRIPT_RETENTION_DAYS`):
+/// long enough that the analytics windows of 7 and 30 days read raw rows only.
 pub const RAW_RETENTION_DAYS: i64 = 30;
 
 /// What one sweep folded and deleted.

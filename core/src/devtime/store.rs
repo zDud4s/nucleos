@@ -1151,6 +1151,7 @@ mod tests {
                     "rules_at",
                     "run_id",
                     "node_id",
+                    "machine_id",
                 ],
             ),
             (

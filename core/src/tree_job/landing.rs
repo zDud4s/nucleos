@@ -914,6 +914,8 @@ pub async fn settle_land(
             .await;
             // The specs this tree was opened for record that it landed (F6 option (a)).
             crate::spec_backlog::estado::record_landed(pool, &job.id, sha.as_deref()).await;
+            // A `fix/ticket-N` tree that landed on the integration branch closes ticket N.
+            super::ticket_end::on_tree_landed(pool, job).await;
             Ok(LandSettlement::Finished { sha })
         }
         RequestEnd::Failed { reason, escalated } => {

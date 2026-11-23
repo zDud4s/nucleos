@@ -240,7 +240,11 @@ pub(super) fn schemas_are_deferred(request: &RunRequest) -> bool {
     // Deferral is a CAPABILITY, so the question is whether the run still has it: `ToolSearch` on
     // the denied list is the CLI being unable to fetch a schema on demand, which is the shipped
     // regime. Reading the same list the flag is built from is the whole point of asking here.
-    !flag_denials(request)
+    // `flag_denials` is private to the adapter, so read the flag it feeds from the public argv.
+    let args = crate::engines::adapters::claude::args::cli_args(request, "");
+    let denied = args
         .iter()
-        .any(|name| name == "ToolSearch")
+        .position(|arg| arg == "--disallowedTools")
+        .and_then(|at| args.get(at + 1));
+    !denied.is_some_and(|list| list.split(',').any(|name| name == "ToolSearch"))
 }

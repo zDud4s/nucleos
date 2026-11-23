@@ -1187,6 +1187,8 @@ pub(super) async fn finish_held(pool: &SqlitePool, job: &mut TreeJob) -> Result<
         .insert("landing".to_owned(), Value::String("held".to_owned()));
     persist(pool, job).await?;
     super::obsolete::close_tree_logged(pool, &job.id, &super::obsolete::tree_end_reason(job)).await;
+    // A held `fix/ticket-N` tree gives ticket N back to the launcher.
+    super::ticket_end::on_tree_held(pool, job).await;
     Ok(())
 }
 
