@@ -110,18 +110,22 @@ pub(super) async fn insert_pending(
     Ok(())
 }
 
+/// Columns of a `context_files` row: version_id, project_id, rel_path, sha256, content,
+/// origin_machine_id, parent_version_id, created_at.
+type VersionRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+);
+
 /// One stored version by id (the outbox payload builder reads it).
 pub async fn get_version(pool: &SqlitePool, version_id: &str) -> sqlx::Result<Option<FileVersion>> {
-    let row: Option<(
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        String,
-    )> = sqlx::query_as(
+    let row: Option<VersionRow> = sqlx::query_as(
         "SELECT version_id, project_id, rel_path, sha256, content, origin_machine_id, \
              parent_version_id, created_at FROM context_files WHERE version_id = ?",
     )
@@ -162,7 +166,7 @@ pub async fn append_on_central(
     project_uid: &str,
     v: &FileVersion,
 ) -> sqlx::Result<AppendOutcome> {
-    append_in(&mut **tx, project_uid, v).await
+    append_in(tx, project_uid, v).await
 }
 
 async fn append_in(

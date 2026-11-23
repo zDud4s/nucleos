@@ -336,7 +336,7 @@ pub async fn append_on_central(
     project_uid: &str,
     e: &Entry,
 ) -> sqlx::Result<()> {
-    store_on_central_in(&mut **tx, project_uid, e).await?;
+    store_on_central_in(tx, project_uid, e).await?;
     Ok(())
 }
 

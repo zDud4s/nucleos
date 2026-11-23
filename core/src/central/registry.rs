@@ -97,7 +97,7 @@ pub async fn assign(
     now: &str,
 ) -> sqlx::Result<String> {
     let mut tx = pool.begin().await?;
-    let uid = assign_in(&mut *tx, slug, remote, machine_id, now).await?;
+    let uid = assign_in(&mut tx, slug, remote, machine_id, now).await?;
     tx.commit().await?;
     Ok(uid)
 }
@@ -342,7 +342,7 @@ pub async fn store_copy(pool: &SqlitePool, view: &RegistryView, now: &str) -> sq
         .execute(&mut *tx)
         .await?;
     }
-    super::holder::store_copies(&mut *tx, &view.projects, now).await?;
+    super::holder::store_copies(&mut tx, &view.projects, now).await?;
     sqlx::query(
         "INSERT INTO schema_meta (key, value) VALUES (?, ?)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
