@@ -198,6 +198,9 @@ export function MoveChatDialog({
   const pendingDestinationName = useRef<string | null>(null);
   const pendingMachineId = useRef<string | null>(null);
   const [retry, setRetry] = useState<"import" | "finish" | null>(null);
+  /** Set once the transfer finished and the project take is still owed: only the take may run again. */
+  const [moved, setMoved] = useState<{ to: MachineId; uid: string } | null>(null);
+  const [takeRefusal, setTakeRefusal] = useState<{ label: string; detail: string } | null>(null);
 
   useEffect(() => {
     if (destination === null || !destinations.some((machine) => machine.id === destination)) {
@@ -263,18 +266,37 @@ export function MoveChatDialog({
   };
 
   /** After a finished move the destination takes the project over, unless it already holds it. */
+  const runTake = async (to: MachineId, uid: string): Promise<boolean> => {
+    setMoved({ to, uid });
+    setTakeRefusal(null);
+    setProgress("Taking the project over…");
+    try {
+      await take.mutateAsync({ uid, machine: to });
+      setMoved(null);
+      return true;
+    } catch (cause) {
+      setTakeRefusal(refusalLabel(cause));
+      return false;
+    } finally {
+      setProgress(null);
+    }
+  };
+
   const followProject = async (to: MachineId, arrivedMachineId: string | null): Promise<boolean> => {
     const holder = preview?.project_holder ?? null;
     if (holder === null || arrivedMachineId === holder.machine_id) return true;
-    setProgress("Taking the project over…");
-    try {
-      await take.mutateAsync({ uid: holder.project_uid, machine: to });
-      return true;
-    } catch (cause) {
-      const { label, detail } = refusalLabel(cause);
-      setError(detail === "" ? label : `${label}: ${detail}`);
-      return false;
-    }
+    return await runTake(to, holder.project_uid);
+  };
+
+  const closeMoved = () => {
+    setMoved(null);
+    setTakeRefusal(null);
+    onOpenChange(false);
+  };
+
+  const retryTake = async () => {
+    if (moved === null) return;
+    if (await runTake(moved.to, moved.uid)) onOpenChange(false);
   };
 
   const inspect = async () => {
@@ -490,13 +512,18 @@ export function MoveChatDialog({
       open={open}
       onOpenChange={(next) => {
         if (next) onOpenChange(true);
+        else if (moved !== null) closeMoved();
         else if (retry === "import") closeUnknownImport();
         else void cancel();
       }}
       title="Move chat"
       footer={
         <>
-          {retry === "import" ? (
+          {moved !== null ? (
+            <Button variant="ghost" disabled={busy} onClick={closeMoved}>
+              Close
+            </Button>
+          ) : retry === "import" ? (
             <Button variant="ghost" disabled={busy} onClick={closeUnknownImport}>
               Close
             </Button>
@@ -506,7 +533,11 @@ export function MoveChatDialog({
             </Button>
           )}
           {retry !== null && <Button variant="approve" disabled={busy} onClick={() => void (retry === "import" ? retryImport() : retryCloseOut())}>Retry</Button>}
-          {preview === null ? (
+          {moved !== null ? (
+            <Button variant="approve" disabled={busy} onClick={() => void retryTake()}>
+              Retry take
+            </Button>
+          ) : preview === null ? (
             <Button variant="approve" disabled={busy || moving || destination === null || !originReachable} onClick={() => void inspect()}>
               Review move
             </Button>
@@ -539,6 +570,7 @@ export function MoveChatDialog({
         {progress !== null && <p role="status">{progress}</p>}
         {retry === "import" && <p>The move may have completed at the destination. Close this dialog and check both machines before continuing.</p>}
         {error !== null && <ErrorNote>{error}</ErrorNote>}
+        {takeRefusal !== null && <ErrorNote><span title={takeRefusal.detail}>{takeRefusal.label}</span></ErrorNote>}
       </div>
     </Modal>
   );

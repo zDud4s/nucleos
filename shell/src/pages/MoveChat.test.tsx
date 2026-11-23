@@ -460,4 +460,45 @@ describe("moving a chat", () => {
       "tower",
     );
   });
+  it("a_failed_take_after_a_finished_move_offers_only_retry_take", async () => {
+    prepareMove();
+    threeMachines();
+    let takes = 0;
+    vi.mocked(apiFetch).mockImplementation((async (path: string) => {
+      if (path.endsWith("/take")) {
+        takes += 1;
+        if (takes === 1) throw new ApiRefusal(409, "not_holder", "the holder moved on");
+        return { epoch: 2, pulled: 0, conflicts: 0, cloned: false };
+      }
+      return { name: "Tower", machine_id: "m-tower" };
+    }) as never);
+    vi.mocked(previewChatTransfer).mockResolvedValue({
+      will_stop: [],
+      left_behind: [],
+      running: false,
+      target_ok: true,
+      target_problem: null,
+      project_holder: HOLDER,
+    });
+    vi.mocked(importChatTransfer).mockResolvedValue({} as never);
+    vi.mocked(finishChatTransfer).mockResolvedValue(undefined);
+    const onOpenChange = renderMoveDialog();
+
+    await waitFor(() => expect((screen.getByLabelText("Move chat to") as HTMLSelectElement).value).toBe("tower"));
+    fireEvent.click(screen.getByRole("button", { name: "Review move" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Move chat" }));
+
+    expect(await screen.findByText("Take refused")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Move chat" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Close" }).length).toBeGreaterThan(0);
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry take" }));
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(takes).toBe(2);
+    expect(importChatTransfer).toHaveBeenCalledTimes(1);
+    expect(finishChatTransfer).toHaveBeenCalledTimes(1);
+    expect(beginChatTransfer).toHaveBeenCalledTimes(1);
+  });
 });
