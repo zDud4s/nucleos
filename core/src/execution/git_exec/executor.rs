@@ -890,6 +890,7 @@ impl GitExecutor {
 /// `Failed` and never `Escalated` for a red gate. `Escalated` means a person now owns something the
 /// queue cannot resolve; a red suite is owned by whoever wrote the branch, and it is fixed where
 /// every other red suite is fixed — in their own worktree, on their own branch.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn gate_the_merge(
     pool: Option<&sqlx::SqlitePool>,
