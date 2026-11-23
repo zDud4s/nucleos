@@ -831,7 +831,9 @@ pub(super) fn line_runs_settings_cli(command: &str) -> bool {
         && pieces().any(|piece| piece == RESET_FLAG || piece == ROLLBACK_FLAG)
 }
 
+// Not hooked into classify_shell_command yet; drop these allows when it is.
 /// The refusal a python heredoc that only writes files inside the worktree gets.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const PYTHON_HEREDOC_WRITE_REASON: &str =
     "a python heredoc that writes files is refused: use Edit/Write to create or change files";
 
@@ -849,6 +851,7 @@ pub(super) const PYTHON_HEREDOC_WRITE_REASON: &str =
 /// write at least one file (`open(<literal>, "w"|"a"|"x"...)`, `Path(<literal>).write_text/bytes`),
 /// every `open(`/`Path(` argument must be a relative string literal without `..`, `~`, `$`, `%` or
 /// a drive, and the body may name no module or call that runs, deletes or reaches elsewhere.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn python_heredoc_worktree_write(command: &str) -> Option<Classification> {
     let (head, rest) = command.trim().split_once('\n')?;
     let (program, opener) = head.trim_end().split_once("<<")?;
@@ -888,6 +891,7 @@ pub(super) fn python_heredoc_worktree_write(command: &str) -> Option<Classificat
 
 /// PURE: whether a python body writes at least one file and every file it opens is a relative
 /// literal staying inside the worktree, with nothing in it that runs or removes anything.
+#[cfg_attr(not(test), allow(dead_code))]
 fn body_writes_only_inside(body: &str) -> bool {
     const FORBIDDEN: &[&str] = &[
         "subprocess",
@@ -958,6 +962,7 @@ fn body_writes_only_inside(body: &str) -> bool {
 }
 
 /// PURE: a leading quoted string literal (no escapes, no prefixes) and the text after it.
+#[cfg_attr(not(test), allow(dead_code))]
 fn leading_string_literal(text: &str) -> Option<(&str, &str)> {
     let quote = text.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
     let inside = &text[1..];
@@ -967,6 +972,7 @@ fn leading_string_literal(text: &str) -> Option<(&str, &str)> {
 }
 
 /// PURE: a non-empty relative path with no drive, home, variable or `..` part.
+#[cfg_attr(not(test), allow(dead_code))]
 fn relative_inside(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with(['/', '\\', '~'])
