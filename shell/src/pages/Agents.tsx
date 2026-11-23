@@ -24,6 +24,7 @@ import {
   ListFilter,
   PageHeader,
   PlayerCard,
+  ProviderMark,
   Modal,
   Panel,
   RefusalNote,
@@ -40,6 +41,7 @@ import {
 import { usePageKeys } from "../project/pageKeys";
 import { DAEMON_NAME } from "../copy";
 import { plural } from "../lib/plural";
+import { engineName } from "./systemAccounts/engines";
 import "./agents.css";
 
 // Ids of the two filter chips: the headline's own counts, made clickable.
@@ -365,9 +367,9 @@ function tierOf(agent: Agent): 0 | 1 | 2 {
 /**
  * One agent as a portrait card, shared by the catalogue and the agent's own page.
  *
- * Every figure is a real field: the headline is how many capabilities the agent holds, the code
- * under it is its engine, and the stats are its tool policy, the departments that carry it, when
- * it last changed and the model it names. Nothing is rated or invented.
+ * Every figure is a real field: the corner mark is its engine, and the stats are its tool policy,
+ * the departments that carry it, when it last changed and the model it names. Nothing is rated or
+ * invented, and no figure stands alone without a word for what it is.
  */
 export function AgentCard({
   agent,
@@ -392,13 +394,11 @@ export function AgentCard({
       tier={tierOf(agent)}
       size={hero ? "hero" : "grid"}
       interactive={linked}
-      overall={
-        <>
-          <span aria-hidden="true">{agent.capabilities.length}</span>
-          <span className="sr-only">{plural(agent.capabilities.length, "capability", "capabilities")}</span>
-        </>
+      mark={
+        <span role="img" title={`Engine: ${engineName(agent.engine)}`} aria-label={`Engine: ${engineName(agent.engine)}`}>
+          <ProviderMark provider={agent.engine} size={22} />
+        </span>
       }
-      code={agent.engine.slice(0, 3)}
       art={<span aria-hidden="true">{monogramOf(agent.name)}</span>}
       name={
         linked ? (
@@ -413,32 +413,32 @@ export function AgentCard({
       stats={
         hero
           ? [
-              { label: "TLS", title: "Tools", value: <Tools agent={agent} /> },
-              { label: "CAP", title: "Capabilities held", value: agent.capabilities.length },
+              { label: "Tools", title: "Tool policy", value: <Tools agent={agent} /> },
+              { label: "Capabilities", title: "Capabilities held", value: agent.capabilities.length },
               {
-                label: "TMS",
+                label: "Teams",
                 title: "Teams that carry it",
-                value: employmentKnown ? employment.directs.length + employment.staffs.length : "Â·",
+                value: employmentKnown ? employment.directs.length + employment.staffs.length : "·",
               },
-              { label: "UPD", title: "Last changed", value: <RelativeTime at={agent.updated_at} /> },
+              { label: "Updated", title: "Last changed", value: <RelativeTime at={agent.updated_at} /> },
             ]
           : [
-              { label: "TLS", title: "Tools", value: <Tools agent={agent} /> },
-              { label: "TMS", title: "Teams", value: <Employed employment={employment} known={employmentKnown} /> },
-              { label: "UPD", title: "Last changed", value: <RelativeTime at={agent.updated_at} /> },
-              { label: "MDL", title: "Model", value: <Model agent={agent} />, wide: true },
+              { label: "Tools", title: "Tool policy", value: <Tools agent={agent} /> },
+              { label: "Teams", title: "Teams that carry it", value: <Employed employment={employment} known={employmentKnown} /> },
+              { label: "Updated", title: "Last changed", value: <RelativeTime at={agent.updated_at} /> },
+              { label: "Model", title: "Model", value: <Model agent={agent} /> },
             ]
       }
-    >
-      {linked && agent.speciality !== "" ? (
-        <p className="agents-speciality" title={agent.speciality}>
-          {agent.speciality}
-        </p>
-      ) : null}
-    </PlayerCard>
+      foot={
+        linked && agent.speciality !== "" ? (
+          <p className="agents-speciality" title={agent.speciality}>
+            {agent.speciality}
+          </p>
+        ) : undefined
+      }
+    />
   );
 }
-
 /**
  * What the machine calls this one.
  *

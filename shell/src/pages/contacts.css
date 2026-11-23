@@ -217,90 +217,61 @@
   flex: none;
 }
 
-/* The conflict and the icon that explains it, side by side. */
-.contacts-conflict {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  flex: none;
+/* The conflict is an icon, out of the flow: it reserves no room, so the head never shifts. */
+.contacts-question-head {
+  position: relative;
 }
 
-/* Compact: a one-line flag at text size, not a button-sized block with room around it. */
-.contacts-conflict .ui-note {
-  margin: 0;
-  padding: var(--space-0-5, 2px) var(--space-2);
-  font-size: var(--text-xs);
-  line-height: 1.4;
-  white-space: nowrap;
+.contacts-conflict {
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-end: 0;
+  transform: translateY(-50%);
+  display: inline-flex;
+  color: var(--tone-pending-fg, var(--text-muted));
+}
+
+.contacts-conflict > svg {
+  inline-size: 1rem;
+  block-size: 1rem;
 }
 
 /* ===================================================================== roster == */
 
-/**
- * The roster, one line per address. The list is a grid and every row a subgrid of it, so
- * the columns (name, address, badges, counts, buttons) are shared and line up down the page.
- */
-.ui-rows.contacts-people {
+/* The roster as a deck of cards, one per address; the cards in a row match in height. */
+.contacts-deck {
   display: grid;
-  grid-template-columns: fit-content(14rem) minmax(0, 1fr) auto auto auto;
-  column-gap: var(--space-4);
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  align-items: stretch;
+  gap: var(--space-4);
   margin: 0;
-}
-
-.contacts-person {
-  display: grid;
-  grid-template-columns: subgrid;
-  grid-column: 1 / -1;
-  align-items: center;
-  min-width: 0;
-}
-
-.contacts-person-name,
-.contacts-person-address {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.contacts-person-name {
-  font-size: var(--text-sm);
-  font-weight: var(--weight-semibold);
-  color: var(--text);
+  padding: var(--space-4);
+  list-style: none;
 }
 
 .contacts-person-address {
   font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--text-muted);
 }
 
-/* The badges are short and share a width, so a column of them reads as a column. */
 .contacts-person-badges {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-  min-width: 11rem;
-}
-
-.contacts-person-badges .ui-badge {
-  min-width: 4.5rem;
-  justify-content: center;
-}
-
-.contacts-person-meta {
-  white-space: nowrap;
-}
-
-.contacts-person-actions {
-  display: flex;
-  align-items: center;
+  display: inline-flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
-  gap: var(--space-3);
+  gap: var(--space-1);
+}
+
+.contacts-person .ui-pcard-foot {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
 }
 
 .contacts-verdicts {
   flex-wrap: nowrap;
+}
+
+.contacts-verdicts > * {
+  flex: 1 1 0;
 }
 
 /* Small and text-weight: it undoes a link rather than answering a question. */

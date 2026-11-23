@@ -65,24 +65,32 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
+  gap: var(--space-2);
   padding-inline-start: var(--space-1);
   line-height: 1;
 }
 
+.ui-pcard-mark {
+  display: inline-flex;
+  color: var(--text-muted);
+}
+
+.ui-pcard-figure {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
 .ui-pcard-overall {
   font-family: var(--font-display);
-  font-size: var(--text-2xl);
+  font-size: var(--text-xl);
   font-weight: var(--weight-bold);
   font-variant-numeric: tabular-nums;
   color: var(--text);
 }
 
-.ui-pcard-code {
-  margin-top: var(--space-1);
-  font-family: var(--font-mono);
+.ui-pcard-unit {
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
   color: var(--text-muted);
 }
 
@@ -140,37 +148,25 @@
 }
 
 .ui-pcard-stats {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-1) var(--space-4);
+  display: flex;
+  flex-direction: column;
   margin: 0;
   padding-inline: var(--space-1);
 }
 
 .ui-pcard-stat {
-  display: flex;
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
   align-items: baseline;
-  justify-content: space-between;
   gap: var(--space-2);
   min-width: 0;
   padding-block: var(--space-1);
   border-bottom: 1px solid var(--border-row);
 }
 
-.ui-pcard-stat-wide {
-  grid-column: 1 / -1;
-}
-
 .ui-pcard-stat dt {
-  flex: none;
-  font-family: var(--font-mono);
   font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  color: var(--text-faint);
-}
-
-.ui-pcard-stat dt abbr {
-  text-decoration: none;
+  color: var(--text-muted);
 }
 
 .ui-pcard-stat dd {
@@ -179,7 +175,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--font-mono);
+  text-align: end;
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
   color: var(--text);
@@ -192,12 +188,27 @@
   min-width: 0;
 }
 
+.ui-pcard-extra {
+  flex: 1 1 auto;
+}
+
+.ui-pcard-foot {
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  margin-top: auto;
+}
+
+.ui-pcard-foot > * {
+  flex: 1 1 auto;
+}
+
 .ui-pcard-hero {
   padding: var(--space-4);
 }
 
 .ui-pcard-hero .ui-pcard-overall {
-  font-size: 3rem;
+  font-size: var(--text-2xl);
 }
 
 .ui-pcard-hero .ui-pcard-art {

@@ -2,16 +2,14 @@ import type { CSSProperties, ElementType, ReactNode } from "react";
 import "./player-card.css";
 
 /**
- * One stat of a {@link PlayerCard}: a 2-3 letter label and a value.
+ * One stat of a {@link PlayerCard}: a readable word label on the left and its value on the right.
  *
- * `title` is the label spelled out, for the pointer and for assistive tech.
+ * `title` is an optional longer explanation for the pointer.
  */
 export interface PlayerStat {
   label: string;
-  title: string;
+  title?: string;
   value: ReactNode;
-  /** Spans both columns: for a value that is a word rather than a figure. */
-  wide?: boolean;
 }
 
 export interface PlayerCardProps {
@@ -21,10 +19,10 @@ export interface PlayerCardProps {
   tier?: 0 | 1 | 2;
   /** A state's tone for the frame (`active`, `pending`, `danger`), when the card stands for a state. */
   tone?: "active" | "pending" | "danger";
-  /** The headline figure, top left. A real number, never an invented rating. */
-  overall: ReactNode;
-  /** What the figure is, in the role code under it. */
-  code: string;
+  /** Top left: a self-explanatory mark, such as the engine's logo. */
+  mark?: ReactNode;
+  /** An optional headline figure under the mark: a real number with a visible unit. */
+  figure?: { value: ReactNode; unit: string };
   /** The avatar or emblem, upper middle. */
   art: ReactNode;
   /** The name, on the band. */
@@ -34,8 +32,10 @@ export interface PlayerCardProps {
   /** Top-right corner: a menu, a mark. */
   corner?: ReactNode;
   stats: readonly PlayerStat[];
-  /** Whatever sits under the stats: gauges, forms, a primary action. */
+  /** Whatever sits under the stats: gauges, forms. */
   children?: ReactNode;
+  /** The footer row, pinned to the bottom of every card in the same place. */
+  foot?: ReactNode;
   /** A larger card, for the hero of a detail page. */
   size?: "grid" | "hero";
   /** The whole card is a link target: the card lifts on hover. */
@@ -46,7 +46,7 @@ export interface PlayerCardProps {
 }
 
 /**
- * A portrait card in the manner of a collectible: a headline figure and its code at the top left,
+ * A portrait card in the manner of a collectible: a mark and an optional figure with its unit at the top left,
  * a large emblem above the middle, the name on a band, and a small grid of stats underneath.
  *
  * The frame is built from the border and surface tokens only. Its tier thickens the line and
@@ -57,14 +57,15 @@ export function PlayerCard({
   as: Element = "div",
   tier = 0,
   tone,
-  overall,
-  code,
+  mark,
+  figure,
   art,
   name,
   sub,
   corner,
   stats,
   children,
+  foot,
   size = "grid",
   interactive = false,
   className,
@@ -83,8 +84,13 @@ export function PlayerCard({
     <Element className={classes} data-tier={tier} data-tone={tone} aria-label={ariaLabel} style={style}>
       <div className="ui-pcard-top">
         <div className="ui-pcard-rating">
-          <span className="ui-pcard-overall">{overall}</span>
-          <span className="ui-pcard-code">{code}</span>
+          {mark === undefined ? null : <span className="ui-pcard-mark">{mark}</span>}
+          {figure === undefined ? null : (
+            <span className="ui-pcard-figure">
+              <span className="ui-pcard-overall">{figure.value}</span>
+              <span className="ui-pcard-unit">{figure.unit}</span>
+            </span>
+          )}
         </div>
         {corner === undefined ? null : <div className="ui-pcard-corner">{corner}</div>}
         <div className="ui-pcard-art">{art}</div>
@@ -93,15 +99,14 @@ export function PlayerCard({
       {sub === undefined ? null : <div className="ui-pcard-sub">{sub}</div>}
       <dl className="ui-pcard-stats">
         {stats.map((stat) => (
-          <div key={stat.label} className={stat.wide === true ? "ui-pcard-stat ui-pcard-stat-wide" : "ui-pcard-stat"}>
-            <dt title={stat.title}>
-              <abbr title={stat.title}>{stat.label}</abbr>
-            </dt>
+          <div key={stat.label} className="ui-pcard-stat" title={stat.title}>
+            <dt>{stat.label}</dt>
             <dd>{stat.value}</dd>
           </div>
         ))}
       </dl>
       {children === undefined ? null : <div className="ui-pcard-extra">{children}</div>}
+      {foot === undefined ? null : <div className="ui-pcard-foot">{foot}</div>}
     </Element>
   );
 }

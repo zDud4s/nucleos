@@ -137,13 +137,12 @@
   font-size: var(--text-xs);
 }
 
-/* The tools stat is a mark; the policy's word stays in the title and the screen-reader text. */
-.agents-card .agents-tools > span[aria-hidden]:nth-child(2) {
-  display: none;
+.agents-card .agents-figure {
+  justify-content: flex-end;
 }
 
-.agents-card .agents-figure {
-  justify-content: flex-start;
+.agents-card .agents-model-default {
+  font-size: var(--text-xs);
 }
 
 .agents-card .agents-model {

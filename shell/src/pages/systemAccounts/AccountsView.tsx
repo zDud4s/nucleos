@@ -138,18 +138,26 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
       className="ac-card"
       aria-label={`${account.label} account`}
       tone={STATE_TONE[account.state]}
-      overall={percentText(five)}
-      code="5H"
+      figure={{ value: percentText(five), unit: "5h used" }}
       art={<ProviderMark provider={account.engine} size={44} />}
       corner={menu}
       name={renaming === null ? <span className="ac-card-label">{account.label}</span> : <span aria-hidden="true">&nbsp;</span>}
       sub={<span className="ac-engine-tag">{engineName(account.engine)}</span>}
       stats={[
-        { label: "7D", title: "Seven-day use", value: percentText(seven) },
-        { label: "RST", title: "Five-hour window resets in", value: reset ?? "—" },
-        { label: "LIV", title: "Live sessions", value: account.live_sessions },
-        { label: "STA", title: "State", value: STATE_TEXT[account.state], wide: true },
+        { label: "7 days", title: "Share of the seven-day window used", value: percentText(seven) },
+        { label: "Resets in", title: "Time until the five-hour window resets", value: reset ?? "—" },
+        { label: "Live sessions", title: "Live sessions on this account", value: account.live_sessions },
+        { label: "State", value: STATE_TEXT[account.state] },
       ]}
+      foot={
+        account.state === "needs_login" ? (
+          <Button variant="primary" onClick={signIn} disabled={relogin.isPending}>
+            {isToken ? "Replace token" : "Sign in"}
+          </Button>
+        ) : account.state === "paused" ? (
+          <Button variant="primary" onClick={() => resume.mutate(account.id, { onError: fail })}>Resume</Button>
+        ) : undefined
+      }
     >
       {renaming !== null ? (
         <form
@@ -222,18 +230,6 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
             Log out
           </Button>
           <Button onClick={() => setConfirmLogout(false)}>Keep</Button>
-        </div>
-      ) : null}
-
-      {account.state === "needs_login" ? (
-        <div className="ac-card-primary">
-          <Button variant="primary" onClick={signIn} disabled={relogin.isPending}>
-            {isToken ? "Replace token" : "Sign in"}
-          </Button>
-        </div>
-      ) : account.state === "paused" ? (
-        <div className="ac-card-primary">
-          <Button variant="primary" onClick={() => resume.mutate(account.id, { onError: fail })}>Resume</Button>
         </div>
       ) : null}
     </PlayerCard>

@@ -1,5 +1,6 @@
 // §spec correspondent-contacts
 import { useId, useState, type ReactNode } from "react";
+import { TriangleAlert } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { apiFetch, isApiRefusal } from "../data/client";
 import { daemonProse } from "../team/prose";
@@ -22,11 +23,11 @@ import {
   Badge,
   Button,
   ConfirmButton,
-  ConflictNote,
   Count,
   ErrorNote,
   ListFilter,
   PageHeader,
+  PlayerCard,
   Panel,
   RefusalNote,
   RelativeTime,
@@ -41,6 +42,7 @@ import {
   type UndoToastOptions,
   Tip,
 } from "../ui";
+import { monogramOf } from "./Agents";
 import "./contacts.css";
 
 /**
@@ -242,14 +244,15 @@ function IdentityQuestion({
         />
         <RelativeTime at={suggestion.created_at} />
         {conflict && (
-          <div id={noteId} className="contacts-conflict">
-            <ConflictNote>Decisions disagree</ConflictNote>
-            <Tip
-              persist
-              name="About the conflict"
-              tip="These two carry standing decisions that disagree, so approving will be refused. Settle one of them and decide this again."
-            />
-          </div>
+          <span
+            id={noteId}
+            role="img"
+            className="contacts-conflict"
+            aria-label="Decisions disagree"
+            title="Decisions disagree: these two carry standing decisions that disagree, so approving will be refused. Settle one of them and decide this again."
+          >
+            <TriangleAlert strokeWidth={1.75} aria-hidden="true" />
+          </span>
         )}
       </div>
       <p className="contacts-reasoning" title={suggestion.reasoning}>
@@ -439,8 +442,7 @@ function PeopleRoster({ rows }: { rows: Correspondent[] }) {
     setSelected([]);
     setShown(PAGE_SIZE);
   };
-  // One line per address, the columns shared by every row (a subgrid), so the name, the
-  // address, the badges, the counts and the buttons line up down the list.
+  // One card per address: a monogram, the name and address, three readable stats and the verdict buttons.
   return (
     <>
       <div className="contacts-filter">
@@ -473,7 +475,7 @@ function PeopleRoster({ rows }: { rows: Correspondent[] }) {
           action={<Button onClick={clear}>Clear filters</Button>}
         />
       ) : (
-        <Rows label="People" className="contacts-people">
+        <ul className="contacts-deck" aria-label="People">
           {drawn.map((row) => (
             <PersonRow
               key={row.address}
@@ -484,7 +486,7 @@ function PeopleRoster({ rows }: { rows: Correspondent[] }) {
                 .map((other) => other.address)}
             />
           ))}
-        </Rows>
+        </ul>
       )}
       {visible.length > drawn.length && (
         <div className="contacts-more">
@@ -513,48 +515,59 @@ function PersonRow({
   const [problem, setProblem] = useState<ReactNode | null>(null);
   const onProblem: ReportProblem = setProblem;
   const name = row.display_name ?? "no name recorded";
+  const tags = (
+    <>
+      {row.verdict === "pin" && <Badge tone="pending">urgent</Badge>}
+      {row.verdict === "mute" && <Badge tone="off">noise</Badge>}
+      {row.outbound_ever === 1 && (
+        <Badge tone="info" title="You write back to this address">
+          replied
+        </Badge>
+      )}
+      {merged && (
+        <Badge tone="shadow" title={`Same person as ${sameAs.join(", ")}`}>
+          merged
+        </Badge>
+      )}
+    </>
+  );
+  const tagged = row.verdict !== null || row.outbound_ever === 1 || merged;
   return (
-    <Row className="contacts-person">
-      <span
-        className={row.display_name === null ? "contacts-person-name contacts-missing" : "contacts-person-name"}
-        title={name}
-      >
-        {name}
-      </span>
-      <span className="contacts-person-address" title={row.address}>
-        {row.address}
-      </span>
-      {/* §6.13's badges, every one derived from this one row — there is no
-          daemon-side rollup to read any of them off instead. */}
-      <span className="contacts-person-badges">
-        {row.verdict === "pin" && <Badge tone="pending">urgent</Badge>}
-        {row.verdict === "mute" && <Badge tone="off">noise</Badge>}
-        {row.outbound_ever === 1 && (
-          <Badge tone="info" title="You write back to this address">
-            replied
-          </Badge>
-        )}
-        {merged && (
-          <Badge tone="shadow" title={`Same person as ${sameAs.join(", ")}`}>
-            merged
-          </Badge>
-        )}
-      </span>
-      <span className="contacts-person-meta contacts-meta" title={`${plural(row.messages_in, "message")} in`}>
-        {row.messages_in} in · <RelativeTime at={row.last_seen} />
-      </span>
-      <span className="contacts-person-actions">
-        <SenderVerdictToggles
-          address={row.address}
-          verdict={row.verdict}
-          name={row.display_name ?? row.address}
-          onProblem={onProblem}
-          onVerdictSet={onVerdictSet}
-        />
-        <UnmergeButton address={row.address} linkedBy={row.linked_by} onProblem={onProblem} />
-      </span>
+    <PlayerCard
+      as="li"
+      className="contacts-person"
+      tone={row.verdict === "pin" ? "pending" : undefined}
+      art={<span aria-hidden="true">{monogramOf(name)}</span>}
+      name={
+        <span className={row.display_name === null ? "contacts-missing" : undefined} title={name}>
+          {name}
+        </span>
+      }
+      sub={
+        <span className="contacts-person-address" title={row.address}>
+          {row.address}
+        </span>
+      }
+      stats={[
+        { label: "Messages in", title: `${plural(row.messages_in, "message")} in`, value: row.messages_in },
+        { label: "Last seen", value: <RelativeTime at={row.last_seen} /> },
+        { label: "Tags", value: tagged ? <span className="contacts-person-badges">{tags}</span> : "—" },
+      ]}
+      foot={
+        <>
+          <SenderVerdictToggles
+            address={row.address}
+            verdict={row.verdict}
+            name={row.display_name ?? row.address}
+            onProblem={onProblem}
+            onVerdictSet={onVerdictSet}
+          />
+          <UnmergeButton address={row.address} linkedBy={row.linked_by} onProblem={onProblem} />
+        </>
+      }
+    >
       {problem !== null && <div className="contacts-problem">{problem}</div>}
-    </Row>
+    </PlayerCard>
   );
 }
 

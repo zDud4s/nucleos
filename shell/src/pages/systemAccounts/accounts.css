@@ -3,6 +3,7 @@
 .ac-default { display: flex; flex-direction: column; gap: var(--space-1); }
 .ac-default-label { display: inline-flex; align-items: center; gap: var(--space-1); }
 .ac-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: var(--space-4); }
+.ac-card { block-size: 100%; }
 .ac-card-label { overflow-wrap: anywhere; }
 .ac-engine-tag { letter-spacing: 0.04em; text-transform: uppercase; }
 .ac-meters { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); }
@@ -14,7 +15,7 @@
 .ac-muted, .ac-hint { margin: 0; color: var(--text-muted, inherit); }
 .ac-rename { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .ac-rename input { flex: 1; min-width: 8rem; }
-.ac-card-primary { display: flex; justify-content: center; }
+.ac-card .ui-pcard-foot > button { inline-size: 100%; }
 .ac-card .ac-muted { text-align: center; font-size: var(--text-xs); }
 .ac-menu { min-width: 10rem; }
 .ac-confirm { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
