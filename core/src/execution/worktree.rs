@@ -53,6 +53,11 @@ pub fn worktree_root(project_root: &Path) -> PathBuf {
         return PathBuf::from(root);
     }
 
+    nested_worktree_root(project_root)
+}
+
+/// The default root inside the project, ignoring any override; swept even when one is set.
+fn nested_worktree_root(project_root: &Path) -> PathBuf {
     project_root.join(ARTIFACTS_DIR).join("worktrees")
 }
 

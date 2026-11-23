@@ -333,6 +333,11 @@ pub async fn orphaned_worktrees(
     if !paths_equal(&legacy, &root) {
         orphans_under(&legacy, &live, min_age, &mut orphans).await;
     }
+    // Likewise the in-project default: trees created before an override was set stay collectable.
+    let nested = nested_worktree_root(project_root);
+    if !paths_equal(&nested, &root) && !paths_equal(&nested, &legacy) {
+        orphans_under(&nested, &live, min_age, &mut orphans).await;
+    }
 
     // `NUCLEOS_WORKTREE_ROOT` is one directory for every project, so a `run-5` under it may be
     // another repository's tree. That repository's git does not list it here, which is exactly the
