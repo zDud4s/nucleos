@@ -98,7 +98,7 @@ function RecordPanel({
   if (rows.length === 0) {
     return (
       <Panel title={title} tip={tip}>
-        <StateView kind="empty" size="inline" title={says} />
+        <p className="ap-note">{says}</p>
         {stale}
         {notes}
       </Panel>

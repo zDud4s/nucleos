@@ -777,7 +777,7 @@ function ProjectCarousel({
     <section className="ap-fan" aria-label="Projects">
       {answered && rows.length === 0 && (
         <div title={`A project appears here once the ${DAEMON_NAME} has been told where it lives.`}>
-          <StateView kind="empty" size="inline" title="No project is under autopilot" />
+          <p className="ap-note">No project is under autopilot</p>
         </div>
       )}
       {/* The fan stage's own height (card + its room), so the cards drop in without a jump. */}
@@ -1219,7 +1219,7 @@ function ShadowReviewPanel({
           />
         }
       >
-        <StateView kind="empty" size="inline" title="Nothing waiting" />
+        <p className="ap-note">Nothing waiting</p>
       </Panel>
     );
   }
@@ -1235,7 +1235,7 @@ function ShadowReviewPanel({
         </>
       }
     >
-      {projectId === null && <StateView kind="empty" size="inline" title="Choose a project above." />}
+      {projectId === null && <p className="ap-note">Choose a project above.</p>}
       {projectId !== null &&
         decisions.isError &&
         decisions.data === undefined && (
@@ -1387,7 +1387,7 @@ function ScoreboardPanel({
           />
         }
       >
-        <StateView kind="empty" size="inline" title="No decisions yet" />
+        <p className="ap-note">No decisions yet</p>
       </Panel>
     );
   }
@@ -1418,7 +1418,7 @@ function ScoreboardPanel({
         )
       }
     >
-      {projectId === null && <StateView kind="empty" size="inline" title="Choose a project above." />}
+      {projectId === null && <p className="ap-note">Choose a project above.</p>}
       {projectId !== null &&
         scoreboard.isError &&
         scoreboard.data === undefined && (
@@ -1760,7 +1760,7 @@ function JobsPanel({
         <Skeleton label="Reading the jobs" variant="cards" count={1} gridClassName="ap-list" height="5.75rem" />
       )}
       {jobs.data !== undefined && live.length === 0 && (
-        <StateView kind="empty" size="inline" title="Nothing is running." />
+        <p className="ap-note">Nothing is running.</p>
       )}
       {live.length > 0 && (
         <ul className="ap-list" aria-label="Jobs in flight">
@@ -1858,7 +1858,7 @@ function JobRetries() {
         <Skeleton label="Reading the retries" variant="block" height="2.5rem" />
       )}
       {retries.data !== undefined && rows.length === 0 && (
-        <StateView kind="empty" size="inline" title="No job item has been retried lately." />
+        <p className="ap-note">No job item has been retried lately.</p>
       )}
       {rows.length > 0 && (
         <ul className="ap-list" aria-label="Job item retries">

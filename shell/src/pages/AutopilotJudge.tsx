@@ -130,7 +130,7 @@ export function JudgePanel({
   if (projectId === null) {
     return (
       <Panel title="Judge">
-        <StateView kind="empty" size="inline" title="Choose a project above." />
+        <p className="ap-note">Choose a project above.</p>
       </Panel>
     );
   }
@@ -310,13 +310,13 @@ export function JudgeReviewPanel({ projectId }: { projectId: string | null }) {
   if (projectId !== null && verdicts.data !== undefined && rows.length === 0) {
     return (
       <Panel title="Judge verdicts">
-        <StateView kind="empty" size="inline" title="No verdict of the judge is waiting for you." />
+        <p className="ap-note">No verdict of the judge is waiting for you.</p>
       </Panel>
     );
   }
   return (
     <Panel title="Judge verdicts" aside={<Count n={projectId === null ? undefined : rows.length} />}>
-      {projectId === null && <StateView kind="empty" size="inline" title="Choose a project above." />}
+      {projectId === null && <p className="ap-note">Choose a project above.</p>}
       {showSkeleton && <Skeleton label="Reading the verdicts" variant="cards" count={1} gridClassName="ap-list" height="9rem" />}
       {rows.length > 0 && (
         <ul className="ap-list" aria-label="Judge verdicts">

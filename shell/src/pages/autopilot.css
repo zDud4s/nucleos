@@ -192,27 +192,11 @@
 .ap-panel-pair {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(18rem, 100%), 1fr));
-  gap: var(--space-4) var(--space-7);
+  gap: var(--space-4) var(--space-4);
 }
 
-/* Three flat columns under one hairline, not three boxed cards of equal weight: the panel frame is
-   dropped here (and only here), the heads keep their own rule. */
-.ap-panel-pair > .ui-panel {
-  background: none;
-  border: 0;
-  border-radius: 0;
-}
-
-.ap-panel-pair > .ui-panel > .ui-panel-head {
-  padding-inline: 0;
-}
-
-.ap-panel-pair > .ui-panel > .ui-panel-body {
-  padding-inline: 0;
-}
-
-/* Stretching and the filling body come from the shared rule in ui.css. Centred heads keep an aside
-   (the project name) from pushing one card's rule lower than its neighbours'. */
+/* The three columns keep the standard Panel surface and hairline (as on the run detail panels);
+   only the head is centred so an aside never pushes one rule lower than its neighbours'. */
 .ap-panel-pair > .ui-panel > .ui-panel-head {
   align-items: center;
   min-height: 3.25rem;
@@ -225,6 +209,11 @@
   align-items: flex-start;
   gap: var(--space-2);
   margin-bottom: var(--space-3);
+}
+
+.ap-judge-control .ui-switch-seg {
+  padding-inline: var(--space-2);
+  white-space: nowrap;
 }
 
 .ap-judge-control > .ap-reason {

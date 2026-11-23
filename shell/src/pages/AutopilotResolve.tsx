@@ -60,7 +60,7 @@ export function ResolvePanel({
   if (projectId === null) {
     return (
       <Panel title="Resolving blocks">
-        <StateView kind="empty" size="inline" title="Choose a project above." />
+        <p className="ap-note">Choose a project above.</p>
       </Panel>
     );
   }
@@ -122,7 +122,7 @@ export function ResolvePanel({
       {setMode.isError && <ResolveRefusal error={setMode.error} />}
       {/* An empty queue is one inline state; the heading and its count appear with the first block. */}
       {queue.data !== undefined && rows.length === 0 && (
-        <StateView kind="empty" size="inline" title="Nothing waiting" />
+        <p className="ap-note">Nothing waiting</p>
       )}
       {rows.length > 0 && (
         <>
