@@ -23,12 +23,11 @@ import {
   ErrorNote,
   ListFilter,
   PageHeader,
+  PlayerCard,
   Modal,
   Panel,
   RefusalNote,
   RelativeTime,
-  Row,
-  Rows,
   Select,
   Skeleton,
   StateView,
@@ -319,9 +318,8 @@ export function DeleteRefusal({ error }: { error: unknown }) {
 /* ------------------------------------------------------------- catalogue -- */
 
 /**
- * Every agent, one line each, in the grammar of the Contacts roster: a monogram and a name that
- * opens the agent, then what it is for, what it runs on and how much of it is spoken for. The
- * list is a grid and every row a subgrid of it, so the columns line up down the page.
+ * Every agent as a card: a responsive grid, each card a portrait with the agent's capability count
+ * as its headline figure, its monogram, its name on a band and a small grid of what it runs on.
  */
 function Catalogue({
   rows,
@@ -333,16 +331,21 @@ function Catalogue({
   employmentKnown: boolean;
 }) {
   return (
-    <Rows label="Every agent in the catalogue, what it runs on and how much of it is spoken for" className="agents-people">
+    <ul
+      className="agents-deck"
+      aria-label="Every agent in the catalogue, what it runs on and how much of it is spoken for"
+    >
       {rows.map((agent) => (
-        <CatalogueRow
+        <AgentCard
           key={agent.id}
           agent={agent}
           employment={employmentOf(agent.id, departments)}
           employmentKnown={employmentKnown}
+          as="li"
+          linked
         />
       ))}
-    </Rows>
+    </ul>
   );
 }
 
@@ -353,49 +356,86 @@ export function monogramOf(name: string): string {
   return letters.toUpperCase();
 }
 
-/** An agent's avatar. Decorative: the name always stands beside it. */
-export function Monogram({ name, large = false }: { name: string; large?: boolean }) {
-  return (
-    <span className={large ? "agents-avatar agents-avatar-large" : "agents-avatar"} aria-hidden="true">
-      {monogramOf(name)}
-    </span>
-  );
+/** The card's frame grows with the capabilities an agent holds: none, a few, most of the six. */
+function tierOf(agent: Agent): 0 | 1 | 2 {
+  const held = agent.capabilities.length;
+  return held === 0 ? 0 : held < 4 ? 1 : 2;
 }
 
-function CatalogueRow({
+/**
+ * One agent as a portrait card, shared by the catalogue and the agent's own page.
+ *
+ * Every figure is a real field: the headline is how many capabilities the agent holds, the code
+ * under it is its engine, and the stats are its tool policy, the departments that carry it, when
+ * it last changed and the model it names. Nothing is rated or invented.
+ */
+export function AgentCard({
   agent,
   employment,
   employmentKnown,
+  as,
+  linked = false,
+  hero = false,
 }: {
   agent: Agent;
   employment: Employment;
   employmentKnown: boolean;
+  as?: "li" | "div";
+  /** The name is a link to the agent's page and the whole card is its target. */
+  linked?: boolean;
+  hero?: boolean;
 }) {
   return (
-    <Row className="agents-person">
-      <span className="agents-who">
-        <Monogram name={agent.name} />
-        <span className="agents-who-text">
-          {/* The name is the way in: it opens the agent's own page. */}
+    <PlayerCard
+      as={as}
+      className="agents-card"
+      tier={tierOf(agent)}
+      size={hero ? "hero" : "grid"}
+      interactive={linked}
+      overall={
+        <>
+          <span aria-hidden="true">{agent.capabilities.length}</span>
+          <span className="sr-only">{plural(agent.capabilities.length, "capability", "capabilities")}</span>
+        </>
+      }
+      code={agent.engine.slice(0, 3)}
+      art={<span aria-hidden="true">{monogramOf(agent.name)}</span>}
+      name={
+        linked ? (
           <Link to="/agents/$agentId" params={{ agentId: agent.id }} className="agents-name" title={agent.name}>
             {agent.name}
           </Link>
-          <Called agent={agent} />
-        </span>
-      </span>
-      <span className="agents-speciality" title={agent.speciality}>
-        {agent.speciality}
-      </span>
-      <span className="agents-runs">
-        <span className="agents-engine">{agent.engine}</span>
-        <Model agent={agent} />
-      </span>
-      <Tools agent={agent} />
-      <Employed employment={employment} known={employmentKnown} />
-      <span className="agents-changed">
-        <RelativeTime at={agent.updated_at} />
-      </span>
-    </Row>
+        ) : (
+          <span title={agent.name}>{agent.name}</span>
+        )
+      }
+      sub={<Called agent={agent} />}
+      stats={
+        hero
+          ? [
+              { label: "TLS", title: "Tools", value: <Tools agent={agent} /> },
+              { label: "CAP", title: "Capabilities held", value: agent.capabilities.length },
+              {
+                label: "TMS",
+                title: "Teams that carry it",
+                value: employmentKnown ? employment.directs.length + employment.staffs.length : "Â·",
+              },
+              { label: "UPD", title: "Last changed", value: <RelativeTime at={agent.updated_at} /> },
+            ]
+          : [
+              { label: "TLS", title: "Tools", value: <Tools agent={agent} /> },
+              { label: "TMS", title: "Teams", value: <Employed employment={employment} known={employmentKnown} /> },
+              { label: "UPD", title: "Last changed", value: <RelativeTime at={agent.updated_at} /> },
+              { label: "MDL", title: "Model", value: <Model agent={agent} />, wide: true },
+            ]
+      }
+    >
+      {linked && agent.speciality !== "" ? (
+        <p className="agents-speciality" title={agent.speciality}>
+          {agent.speciality}
+        </p>
+      ) : null}
+    </PlayerCard>
   );
 }
 

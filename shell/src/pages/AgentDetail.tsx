@@ -21,11 +21,11 @@ import {
 } from "../ui";
 import { DAEMON_NAME } from "../copy";
 import {
+  AgentCard,
   AgentFields,
   Called,
   DeleteRefusal,
   Model,
-  Monogram,
   SaveRefusal,
   Tools,
   draftFromAgent,
@@ -126,7 +126,6 @@ function AgentPage({ agent }: { agent: Agent }) {
       <DetailHeader
         title={agent.name}
         speciality={agent.speciality}
-        avatar={<Monogram name={agent.name} large />}
         actions={
           <>
             <Button intent="go" onClick={() => setEditing(true)} aria-haspopup="dialog">
@@ -152,6 +151,9 @@ function AgentPage({ agent }: { agent: Agent }) {
       {editing && <EditAgent agent={agent} onDone={() => setEditing(false)} />}
 
       <div className="agent-detail-grid">
+        <div className="agent-detail-hero">
+          <AgentCard agent={agent} employment={employment} employmentKnown={teams.data !== undefined} hero />
+        </div>
         <div className="agent-detail-main">
           <Panel title="Profile">
             <dl className="agent-detail-facts">
@@ -188,15 +190,15 @@ function AgentPage({ agent }: { agent: Agent }) {
               <p className="agent-detail-prompt">{agent.prompt}</p>
             )}
           </Panel>
+          <Panel>
+            <aside className="agent-detail-sections" aria-label="Attached to this agent">
+              <ScopedMemory scopeKind="agent" scopeId={agent.id} variant="section" />
+              <ScopedTools ownerKind="agent" ownerId={agent.id} variant="section" />
+              <ContextRefs ownerKind="agent" ownerId={agent.id} variant="section" />
+              <LoadoutPreview agentId={agent.id} variant="section" />
+            </aside>
+          </Panel>
         </div>
-        <Panel>
-          <aside className="agent-detail-sections" aria-label="Attached to this agent">
-            <ScopedMemory scopeKind="agent" scopeId={agent.id} variant="section" />
-            <ScopedTools ownerKind="agent" ownerId={agent.id} variant="section" />
-            <ContextRefs ownerKind="agent" ownerId={agent.id} variant="section" />
-            <LoadoutPreview agentId={agent.id} variant="section" />
-          </aside>
-        </Panel>
       </div>
     </>
   );

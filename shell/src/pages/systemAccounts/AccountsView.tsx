@@ -13,7 +13,7 @@ import {
 import { isApiRefusal } from "../../data/client";
 import { resetsIn } from "../../chats/AccountChip";
 import { percentText } from "../../lib/format";
-import { Badge, Button, ErrorNote, Field, ProviderMark, RefusalNote, Select, Skeleton, StateView, Tip } from "../../ui";
+import { Button, ErrorNote, Field, PlayerCard, ProviderMark, RefusalNote, Select, Skeleton, StateView, Tip } from "../../ui";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -35,17 +35,13 @@ export function defaultOptions(accounts: PoolAccount[]): { value: string; label:
   ];
 }
 
-/** One usage window as a meter: its name, the percent, and when it resets if the provider said. */
+/** One usage window as a gauge: its name over a bar. The figure itself is a stat of the card. */
 function Meter({ account, name }: { account: PoolAccount; name: string }) {
   const window = windowOf(account, name);
   const fraction = window?.used_fraction ?? null;
-  const reset = resetsIn(window?.resets_at);
   return (
     <div className="ac-meter" title={window?.resets_at ? `Resets ${window.resets_at}` : undefined}>
-      <div className="ac-meter-head">
-        <span className="ac-meter-name">{name}</span>
-        <span>{percentText(fraction)}</span>
-      </div>
+      <span className="ac-meter-name">{name}</span>
       <div
         className={`ac-bar-track${window?.stale ? " ac-stale" : ""}`}
         role="progressbar"
@@ -56,7 +52,6 @@ function Meter({ account, name }: { account: PoolAccount; name: string }) {
       >
         <div className="ac-bar-fill" style={{ width: `${Math.min(100, Math.round((fraction ?? 0) * 100))}%` }} />
       </div>
-      {reset !== null ? <span className="ac-meter-reset">resets in {reset}</span> : null}
     </div>
   );
 }
@@ -106,46 +101,56 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
   const seven = windowOf(account, "7d")?.used_fraction ?? null;
   const measured = five !== null || seven !== null;
 
-  return (
-    <article className="ac-card" aria-label={`${account.label} account`}>
-      <header className="ac-card-head">
-        <span className="ac-avatar" title={engineName(account.engine)}>
-          <ProviderMark provider={account.engine} size={20} />
-        </span>
-        <div className="ac-card-title">
-          {renaming === null ? <strong className="ac-card-label">{account.label}</strong> : null}
-          <span className="ac-engine-tag">{engineName(account.engine)}</span>
-        </div>
-        <Badge tone={STATE_TONE[account.state]}>{STATE_TEXT[account.state]}</Badge>
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            className="ui-icon-button"
-            aria-label={`Actions for ${account.label}`}
-            title={`Actions for ${account.label}`}
-          >
-            <MoreHorizontal className="ui-icon-button-glyph" strokeWidth={1.5} aria-hidden="true" />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="ac-menu">
-            <DropdownMenuItem onSelect={() => setRenaming(account.label)}>Rename</DropdownMenuItem>
-            <DropdownMenuItem onSelect={signIn}>{isToken ? "Replace token" : "Redo login"}</DropdownMenuItem>
-            {account.state === "needs_login" ? null : (
-              <DropdownMenuItem onSelect={() => setConfirmLogout(true)}>Log out</DropdownMenuItem>
-            )}
-            {account.state === "paused" ? (
-              <DropdownMenuItem onSelect={() => resume.mutate(account.id, { onError: fail })}>Resume</DropdownMenuItem>
-            ) : (
-              <DropdownMenuItem onSelect={() => pause.mutate(account.id, { onError: fail })}>Pause</DropdownMenuItem>
-            )}
-            {account.is_default ? null : (
-              <>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem variant="destructive" onSelect={() => tryRemove(false)}>Remove</DropdownMenuItem>
-              </>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </header>
+  const reset = resetsIn(windowOf(account, "5h")?.resets_at);
+  const menu = (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        className="ui-icon-button"
+        aria-label={`Actions for ${account.label}`}
+        title={`Actions for ${account.label}`}
+      >
+        <MoreHorizontal className="ui-icon-button-glyph" strokeWidth={1.5} aria-hidden="true" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="ac-menu">
+        <DropdownMenuItem onSelect={() => setRenaming(account.label)}>Rename</DropdownMenuItem>
+        <DropdownMenuItem onSelect={signIn}>{isToken ? "Replace token" : "Redo login"}</DropdownMenuItem>
+        {account.state === "needs_login" ? null : (
+          <DropdownMenuItem onSelect={() => setConfirmLogout(true)}>Log out</DropdownMenuItem>
+        )}
+        {account.state === "paused" ? (
+          <DropdownMenuItem onSelect={() => resume.mutate(account.id, { onError: fail })}>Resume</DropdownMenuItem>
+        ) : (
+          <DropdownMenuItem onSelect={() => pause.mutate(account.id, { onError: fail })}>Pause</DropdownMenuItem>
+        )}
+        {account.is_default ? null : (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onSelect={() => tryRemove(false)}>Remove</DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
 
+  return (
+    <PlayerCard
+      as="article"
+      className="ac-card"
+      aria-label={`${account.label} account`}
+      tone={STATE_TONE[account.state]}
+      overall={percentText(five)}
+      code="5H"
+      art={<ProviderMark provider={account.engine} size={44} />}
+      corner={menu}
+      name={renaming === null ? <span className="ac-card-label">{account.label}</span> : <span aria-hidden="true">&nbsp;</span>}
+      sub={<span className="ac-engine-tag">{engineName(account.engine)}</span>}
+      stats={[
+        { label: "7D", title: "Seven-day use", value: percentText(seven) },
+        { label: "RST", title: "Five-hour window resets in", value: reset ?? "—" },
+        { label: "LIV", title: "Live sessions", value: account.live_sessions },
+        { label: "STA", title: "State", value: STATE_TEXT[account.state], wide: true },
+      ]}
+    >
       {renaming !== null ? (
         <form
           className="ac-rename"
@@ -194,7 +199,7 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
       )}
 
       {account.live_sessions > 0 ? (
-        <p className="ac-muted">
+        <p className="sr-only">
           {account.live_sessions} live session{account.live_sessions === 1 ? "" : "s"}
         </p>
       ) : null}
@@ -231,7 +236,7 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
           <Button variant="primary" onClick={() => resume.mutate(account.id, { onError: fail })}>Resume</Button>
         </div>
       ) : null}
-    </article>
+    </PlayerCard>
   );
 }
 

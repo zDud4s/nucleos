@@ -48,6 +48,7 @@ export {
 } from "./Palette";
 export { Panel, type PanelProps, type PanelVariant } from "./Panel";
 export { ProviderMark, type ProviderMarkProps } from "./ProviderMark";
+export { PlayerCard, type PlayerCardProps, type PlayerStat } from "./PlayerCard";
 export { QueryState, type QueryLike, type QueryStateProps } from "./QueryState";
 export { Quiet, QuietTips, type QuietProps } from "./Quiet";
 export { Ring, type RingProps, type RingTrack } from "./Ring";

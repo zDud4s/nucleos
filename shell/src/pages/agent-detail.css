@@ -37,12 +37,19 @@
 
 .agent-detail-grid {
   display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  grid-template-columns: minmax(16rem, 20rem) minmax(0, 1fr);
   align-items: start;
   gap: var(--section-gap);
 }
 
-/* The profile and the prompt: panels a section gap apart. */
+/* The agent's big card: the hero, kept in view while the panels beside it scroll. */
+.agent-detail-hero {
+  position: sticky;
+  top: var(--space-4);
+  min-width: 0;
+}
+
+/* The profile, the prompt and what hangs off the agent: panels a section gap apart. */
 .agent-detail-main {
   display: flex;
   flex-direction: column;
@@ -123,6 +130,11 @@
 @media (max-width: 64rem) {
   .agent-detail-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .agent-detail-hero {
+    position: static;
+    max-width: 22rem;
   }
 }
 
