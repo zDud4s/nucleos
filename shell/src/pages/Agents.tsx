@@ -392,6 +392,7 @@ export function AgentCard({
       as={as}
       className="agents-card"
       tier={tierOf(agent)}
+      provider={agent.engine}
       size={hero ? "hero" : "grid"}
       interactive={linked}
       mark={

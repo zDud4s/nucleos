@@ -19,6 +19,8 @@ export interface PlayerCardProps {
   tier?: 0 | 1 | 2;
   /** A state's tone for the frame (`active`, `pending`, `danger`), when the card stands for a state. */
   tone?: "active" | "pending" | "danger";
+  /** The engine's provider (`claude`, `codex`, `gemini`, anything else is the neutral local hue): colours the frame. */
+  provider?: string;
   /** Top left: a self-explanatory mark, such as the engine's logo. */
   mark?: ReactNode;
   /** An optional headline figure under the mark: a real number with a visible unit. */
@@ -45,6 +47,15 @@ export interface PlayerCardProps {
   style?: CSSProperties;
 }
 
+const PROVIDER_KEYS = ["claude", "codex", "gemini"];
+
+/** The known houses keep their own key; any other engine shares the neutral one. */
+function providerKey(provider: string | undefined): string | undefined {
+  if (provider === undefined) return undefined;
+  const key = provider.trim().toLowerCase();
+  return PROVIDER_KEYS.includes(key) ? key : "local";
+}
+
 /**
  * A portrait card in the manner of a collectible: a mark and an optional figure with its unit at the top left,
  * a large emblem above the middle, the name on a band, and a small grid of stats underneath.
@@ -57,6 +68,7 @@ export function PlayerCard({
   as: Element = "div",
   tier = 0,
   tone,
+  provider,
   mark,
   figure,
   art,
@@ -81,7 +93,7 @@ export function PlayerCard({
     .filter((c) => c !== undefined)
     .join(" ");
   return (
-    <Element className={classes} data-tier={tier} data-tone={tone} aria-label={ariaLabel} style={style}>
+    <Element className={classes} data-tier={tier} data-tone={tone} data-provider={providerKey(provider)} aria-label={ariaLabel} style={style}>
       <div className="ui-pcard-top">
         <div className="ui-pcard-rating">
           {mark === undefined ? null : <span className="ui-pcard-mark">{mark}</span>}

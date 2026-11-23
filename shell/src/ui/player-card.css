@@ -5,6 +5,7 @@
 .ui-pcard {
   --pcard-line: var(--border-strong);
   --pcard-glow: transparent;
+  --pcard-band: transparent;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -44,6 +45,43 @@
 .ui-pcard[data-tone="danger"] {
   --pcard-line: var(--tone-danger-border);
   --pcard-glow: var(--tone-danger-bg);
+}
+
+/* A provider colours the frame and tints the name band; a state tone then only keeps the inner ring. */
+.ui-pcard[data-provider] {
+  --pcard-line: var(--provider-local-line);
+  --pcard-band: var(--provider-local-bg);
+}
+
+.ui-pcard[data-provider="claude"] {
+  --pcard-line: var(--provider-claude-line);
+  --pcard-band: var(--provider-claude-bg);
+}
+
+.ui-pcard[data-provider="codex"] {
+  --pcard-line: var(--provider-codex-line);
+  --pcard-band: var(--provider-codex-bg);
+}
+
+.ui-pcard[data-provider="gemini"] {
+  --pcard-line: var(--provider-gemini-line);
+  --pcard-band: var(--provider-gemini-bg);
+}
+
+.ui-pcard[data-provider][data-tone="active"] {
+  --pcard-glow: var(--tone-active-border);
+}
+
+.ui-pcard[data-provider][data-tone="pending"] {
+  --pcard-glow: var(--tone-pending-border);
+}
+
+.ui-pcard[data-provider][data-tone="danger"] {
+  --pcard-glow: var(--tone-danger-border);
+}
+
+.ui-pcard[data-provider] .ui-pcard-art {
+  border-color: var(--pcard-line);
 }
 
 .ui-pcard-live:hover,
@@ -127,7 +165,7 @@
   min-width: 0;
   padding: var(--space-2) var(--space-3);
   border-block: 1px solid var(--pcard-line);
-  background: var(--surface-sunken);
+  background: linear-gradient(var(--pcard-band, transparent), var(--pcard-band, transparent)), var(--surface-sunken);
   text-align: center;
   font-family: var(--font-display);
   font-size: var(--text-md);

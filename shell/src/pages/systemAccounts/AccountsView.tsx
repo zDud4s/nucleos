@@ -138,6 +138,7 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
       className="ac-card"
       aria-label={`${account.label} account`}
       tone={STATE_TONE[account.state]}
+      provider={account.engine}
       figure={{ value: percentText(five), unit: "5h used" }}
       art={<ProviderMark provider={account.engine} size={44} />}
       corner={menu}
@@ -236,6 +237,13 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
   );
 }
 
+/** Accounts grouped by engine, in the order each engine first appears. */
+function groupByEngine(accounts: PoolAccount[]): [string, PoolAccount[]][] {
+  const groups = new Map<string, PoolAccount[]>();
+  for (const account of accounts) groups.set(account.engine, [...(groups.get(account.engine) ?? []), account]);
+  return [...groups.entries()];
+}
+
 /** System > Accounts: the pool's default, its accounts as cards, and the way to add one. */
 export function AccountsView() {
   const accounts = useAccounts();
@@ -284,9 +292,19 @@ export function AccountsView() {
       {list.length === 0 ? (
         <StateView kind="empty" size="inline" title="No accounts yet" />
       ) : (
-        <div className="ac-grid">
-          {list.map((account) => (
-            <AccountCard key={account.id} account={account} onLogin={setLogin} />
+        <div className="ac-groups">
+          {groupByEngine(list).map(([engine, members]) => (
+            <section key={engine} className="ac-group" aria-label={`${engineName(engine)} accounts`}>
+              <h3 className="ac-group-head">
+                <ProviderMark provider={engine} size={16} />
+                <span>{engineName(engine)}</span>
+              </h3>
+              <div className="ac-grid">
+                {members.map((account) => (
+                  <AccountCard key={account.id} account={account} onLogin={setLogin} />
+                ))}
+              </div>
+            </section>
           ))}
         </div>
       )}
