@@ -623,6 +623,15 @@ pub async fn answer_dropping(
         return Err(invalid());
     }
     apply_transition(branch, "dropped")?;
+    // The last live branch dropped leaves nothing to land: the job finishes held, as the driver
+    // would once its root reported, instead of staying open with its ticket claim for ever.
+    let finished = super::driver::is_empty_tree(&job.manifest);
+    if finished {
+        job.manifest.state = super::model::JOB_TERMINAL_STATE.to_owned();
+        job.manifest
+            .extra
+            .insert("landing".to_owned(), Value::String("held".to_owned()));
+    }
     let manifest = serde_json::to_string(&job.manifest).map_err(StoreError::from)?;
     let at = now();
 
@@ -644,9 +653,23 @@ pub async fn answer_dropping(
         return Err(DecisionError::AlreadyDecided(decision_id.to_owned()));
     }
     write_manifest(&mut tx, &tree_id, &manifest, &at).await?;
+    if finished {
+        sqlx::query("UPDATE tree_jobs SET state = ? WHERE id = ?")
+            .bind(super::model::JOB_TERMINAL_STATE)
+            .bind(&tree_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     // An earlier park of the same node may still be open: a dropped branch leaves none.
     super::obsolete::close_node_decisions_logged(pool, &tree_id, &node_id, "branch dropped").await;
+    if finished {
+        job.state = super::model::JOB_TERMINAL_STATE.to_owned();
+        super::obsolete::close_tree_logged(pool, &tree_id, &super::obsolete::tree_end_reason(&job))
+            .await;
+        // A held `fix/ticket-N` tree gives ticket N back to the launcher.
+        super::ticket_end::on_tree_held(pool, &job).await;
+    }
     if let Err(error) = crate::distill::enqueue_tree_parked_in(pool, decision_id).await {
         tracing::warn!(decision_id, %error, "distill: could not queue a parked tree decision");
     }
@@ -1173,6 +1196,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_the_last_live_branch_finishes_the_job_held() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+
+        answer_dropping(&pool, &parked.id, "drop it", ORIGIN_CONDUCTOR)
+            .await
+            .unwrap();
+
+        let job = job(&pool).await;
+        assert_eq!(job.state, "finished");
+        assert_eq!(job.manifest.state, "finished");
+        assert_eq!(job.manifest.extra["landing"], serde_json::json!("held"));
+    }
+
+    #[tokio::test]
+    async fn dropping_one_of_two_live_branches_leaves_the_job_open() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_two_branches(&pool, "building", "fixing").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+
+        answer_dropping(&pool, &parked.id, "drop it", ORIGIN_CONDUCTOR)
+            .await
+            .unwrap();
+
+        let job = job(&pool).await;
+        assert_ne!(job.state, "finished");
+        assert!(!job.manifest.extra.contains_key("landing"));
+    }
+
+    #[tokio::test]
     async fn answer_dropping_refuses_a_decision_no_branch_is_parked_on() {
         let pool = crate::testdb::fresh_pool().await;
         seed_one_branch(&pool, "building").await;
@@ -1264,15 +1318,26 @@ mod tests {
             .unwrap();
 
         assert_eq!(branch_of(&pool, BRANCH).await.state, "dropped");
+        // Dropping the only live branch finishes the job (ticket #228), so a
+        // `tree_landed` is queued ahead of the `tree_parked`.
         assert_eq!(
             queued(&pool).await,
-            vec![(
-                "tree_parked".to_owned(),
-                Some(TREE.to_owned()),
-                Some(NODE.to_owned()),
-                None,
-                Some(parked.id.clone()),
-            )]
+            vec![
+                (
+                    "tree_landed".to_owned(),
+                    Some(TREE.to_owned()),
+                    None,
+                    None,
+                    None,
+                ),
+                (
+                    "tree_parked".to_owned(),
+                    Some(TREE.to_owned()),
+                    Some(NODE.to_owned()),
+                    None,
+                    Some(parked.id.clone()),
+                ),
+            ]
         );
     }
 
