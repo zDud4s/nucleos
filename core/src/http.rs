@@ -554,6 +554,72 @@ mod tests {
         db.close().await;
     }
 
+    /// The route `list_runs` reads: project filter, `live`, newest-first order, `limit`, and the
+    /// job / tree columns it summarises.
+    #[tokio::test]
+    async fn the_runs_route_serves_what_list_runs_needs() {
+        let (state, db) = file_test_state().await;
+        let a_old = seed_run_row(
+            &state.pool,
+            "project-a",
+            "completed",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        let b_live =
+            seed_run_row(&state.pool, "project-b", "running", "2026-01-02T00:00:00Z").await;
+        let a_new = seed_run_row(
+            &state.pool,
+            "project-a",
+            "awaiting_approval",
+            "2026-01-03T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO work_nodes (id, project_id, root_id, depth, kind, title, goal, status, tree_job_id)
+             VALUES ('n1', 'project-a', 'n1', 0, 'root', 't', 'g', 'running', 'tree-x')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO work_node_runs (node_id, run_id) VALUES ('n1', ?)")
+            .bind(a_new)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let app = Router::new()
+            .route("/runs", get(get_runs))
+            .layer(Extension(Scope::Control))
+            .with_state(state);
+
+        let all = runs_at(&app, "/runs?limit=20").await;
+        assert_eq!(
+            all.iter().map(|run| run.id).collect::<Vec<_>>(),
+            [a_new, b_live, a_old],
+            "newest first"
+        );
+        assert_eq!(all[0].tree_job_id.as_deref(), Some("tree-x"));
+        assert_eq!(all[1].tree_job_id, None);
+
+        let project = runs_at(&app, "/runs?project_id=project-a").await;
+        assert_eq!(
+            project.iter().map(|run| run.id).collect::<Vec<_>>(),
+            [a_new, a_old]
+        );
+
+        let live = runs_at(&app, "/runs?live=true&limit=20").await;
+        assert_eq!(
+            live.iter().map(|run| run.id).collect::<Vec<_>>(),
+            [a_new, b_live]
+        );
+
+        let one = runs_at(&app, "/runs?limit=1").await;
+        assert_eq!(one.iter().map(|run| run.id).collect::<Vec<_>>(), [a_new]);
+
+        db.close().await;
+    }
+
     /// `group=chat` folds a conversation's turns into one row, and only when asked; `chat_id`
     /// lists one conversation's turns; any other grouping is refused rather than ignored.
     #[tokio::test]

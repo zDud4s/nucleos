@@ -46,6 +46,7 @@ pub const LOCAL_TOOLS: &[&str] = &[
     "list_jobs",
     "list_projects",
     "list_proposals",
+    "list_runs",
     "list_teams",
     // A chat that can teach the layer can also ask what people approved into it.
     "recall",
@@ -208,7 +209,7 @@ pub const TASK_TOOL_NAMES: [&str; 6] = [
 
 /// What an interactive (IDE/terminal) session's worktree box serves: `EVERY_BOX_TOOLS` plus the five
 /// work-node tools, so the `orchestrate` skill can run a node tree there, and the five launch tools
-/// (`create_job`, `create_run`, `get_job`, `get_run`, `list_jobs`), so that session can start work
+/// (`create_job`, `create_run`, `get_job`, `get_run`, `list_jobs`, `list_runs`), so that session can start work
 /// and follow it. Sorted.
 ///
 /// Not `EVERY_BOX_TOOLS`: that list is also served by `McpBox::All` and `McpBox::JobNode`, and a job
@@ -238,6 +239,7 @@ pub const WORKTREE_BOX_TOOLS: &[&str] = &[
     "get_job",
     "get_run",
     "list_jobs",
+    "list_runs",
     "node_active",
     "node_close",
     "node_open",
@@ -670,6 +672,7 @@ mod tests {
             ("list_teams", Method::GET, "/teams", true),
             ("create_run", Method::POST, "/runs", true),
             ("get_run", Method::GET, "/runs/{id}", true),
+            ("list_runs", Method::GET, "/runs", true),
             ("cancel_run", Method::POST, "/runs/{id}/cancel", true),
             ("create_job", Method::POST, "/jobs", true),
             ("get_job", Method::GET, "/jobs/{id}", true),

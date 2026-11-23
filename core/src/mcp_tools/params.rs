@@ -255,6 +255,17 @@ pub(super) struct JobsListParams {
     pub(super) live: Option<bool>,
 }
 
+/// Which runs to list. All three optional; absent narrows nothing.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct RunsListParams {
+    /// Narrow to one project. Absent lists every project's runs.
+    pub(super) project_id: Option<String>,
+    /// Only the runs still going. Absent or false includes the finished ones.
+    pub(super) live: Option<bool>,
+    /// How many runs, newest first. Default 20, at most 100.
+    pub(super) limit: Option<i64>,
+}
+
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct KillParams {
     pub(super) engaged: bool,
