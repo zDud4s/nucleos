@@ -1107,7 +1107,7 @@ async fn root_is_done(pool: &SqlitePool, root_id: &str) -> Result<bool, String> 
 /// PURE: a tree with nothing to land. No branch was merged and every branch is `dropped` or a
 /// `done` docs branch, so nothing is in flight, parked or failed. `check_may_land` refuses such a
 /// tree on purpose; the driver finishes it held instead of leaving it open for ever.
-fn is_empty_tree(manifest: &Manifest) -> bool {
+pub(super) fn is_empty_tree(manifest: &Manifest) -> bool {
     !manifest.branches.is_empty()
         && manifest
             .branches
