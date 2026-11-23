@@ -1262,7 +1262,8 @@
   /* Fixed tracks, so the owner and the door sit in the same columns on every row. */
   display: grid;
   flex: none;
-  grid-template-columns: 8rem 9.5rem;
+  grid-template-columns: 8rem var(--hit-min);
+  justify-content: end;
   align-items: baseline;
   column-gap: var(--space-3);
   margin: 0;
@@ -1300,9 +1301,13 @@
   text-overflow: ellipsis;
 }
 
+.feed-line-meta > .feed-link-action {
+  justify-content: flex-end;
+}
+
 .feed-line-meta > .feed-link {
   align-self: center;
-  justify-self: start;
+  justify-self: end;
 }
 
 /* The kind pill: one equal-width track, ellipsis, the whole label in its title. */

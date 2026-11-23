@@ -1599,8 +1599,8 @@ p.sy-notify-pop {
 /* The two machine-settings controls that share one width: the start-up switch and the restart pair. */
 .sy-prefrow-control.sy-prefrow-pair {
   display: grid;
-  grid-template-columns: repeat(2, minmax(max-content, 1fr));
-  width: 16rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 19rem;
   gap: var(--space-2);
 }
 
@@ -1618,5 +1618,33 @@ p.sy-notify-pop {
 }
 
 .sy-prefrow-control.sy-prefrow-pair > :not(.ui-switch) {
-  justify-self: center;
+  justify-self: stretch;
+  min-width: 0;
+}
+
+/* The armed label sizes the stack, so the pair's second cell would outgrow its track. Show only the visible label. */
+.sy-prefrow-pair > .ui-confirm,
+.sy-prefrow-pair > .ui-confirm > .ui-button {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.sy-prefrow-pair .ui-confirm-stack {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sy-prefrow-pair .ui-confirm-stack > [aria-hidden="true"] {
+  display: none;
+}
+
+.sy-prefrow-pair .ui-confirm-stack > :not([aria-hidden="true"]) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
 }
