@@ -25,6 +25,19 @@ pub const GC_CANDIDATES_SQL: &str =
            AND COALESCE(r.completed_at, w.created_at) <= ?
            AND NOT EXISTS (SELECT 1 FROM verify_wakes v
                            WHERE v.run_id = w.owner_id AND v.state = 'pending')
+           -- A resume child takes the worktree over, so an unhandled escalation's resolution run
+           -- is found by cwd, not by owner. Only a request the resolver still works on counts:
+           -- the same predicates as `resolver::land_finished_with`, so a settled request or one
+           -- a later identical merge already landed releases the tree.
+           AND NOT EXISTS (SELECT 1 FROM vcs_requests q
+                           JOIN runs rr ON rr.id = q.resolution_run_id
+                           WHERE q.status = 'escalated' AND q.op = 'merge'
+                             AND q.from_resolution = 0
+                             AND q.resolved_by IS NULL AND q.settled_at IS NULL
+                             AND rr.cwd = w.path
+                             AND NOT EXISTS (SELECT 1 FROM vcs_requests s
+                                             WHERE s.project_id = q.project_id AND s.args = q.args
+                                               AND s.status = 'succeeded' AND s.id > q.id))
          UNION ALL
          SELECT w.owner_kind, w.owner_id, w.project_id, w.project_root, w.path, w.branch
          FROM worktrees w

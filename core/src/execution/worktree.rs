@@ -3176,6 +3176,134 @@ mod tests {
         );
     }
 
+    /// A verify wake resumed a conflict resolution (run R); the resume child took the worktree over
+    /// and ended `interrupted`, but the escalated request still points at R and the resolver has not
+    /// handed R's merge over yet. Collecting the tree now would delete the resolution's work.
+    /// (`gc_collects_an_old_terminal_worktree` is the control: with no such request it is collected.)
+    #[tokio::test]
+    async fn gc_keeps_a_worktree_an_escalated_requests_resolution_still_points_at() {
+        let pool = test_pool().await;
+        let tree = "/worktrees/run-resolution";
+        let resolution = insert_run(&pool, "completed", None, "2026-07-09T00:00:00+00:00").await;
+        sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+            .bind(tree)
+            .bind(resolution)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let child = insert_run(&pool, "interrupted", None, "2026-07-09T00:00:00+00:00").await;
+        record(
+            &pool,
+            Owner::Run(child),
+            "project-a",
+            "/project/a",
+            tree,
+            "nucleos/run-resolution",
+            None,
+        )
+        .await
+        .unwrap();
+        set_worktree_created_at(&pool, child, "2026-07-09T00:00:00+00:00").await;
+        sqlx::query(
+            "INSERT INTO vcs_requests
+                 (op, args, project_id, project_root, origin, status, resolution_run_id, created_at)
+             VALUES ('merge', '{}', 'project-a', '/project/a', 'shell', 'escalated', ?, ?)",
+        )
+        .bind(resolution)
+        .bind("2026-07-09T00:00:00+00:00")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let candidates = gc_candidates(
+            &pool,
+            timestamp("2026-07-19T00:00:00+00:00"),
+            chrono::Duration::hours(72),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            candidates.is_empty(),
+            "the tree of an unhandled resolution is kept: {candidates:?}"
+        );
+    }
+
+    /// The keep-alive ends with the resolver's interest: a request a person settled, or one a later
+    /// identical merge already landed, no longer holds its resolution's tree.
+    #[tokio::test]
+    async fn gc_collects_a_resolution_tree_once_its_request_is_settled() {
+        for later_success in [false, true] {
+            let pool = test_pool().await;
+            let tree = "/worktrees/run-resolution";
+            let resolution =
+                insert_run(&pool, "completed", None, "2026-07-09T00:00:00+00:00").await;
+            sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+                .bind(tree)
+                .bind(resolution)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let child = insert_run(&pool, "interrupted", None, "2026-07-09T00:00:00+00:00").await;
+            record(
+                &pool,
+                Owner::Run(child),
+                "project-a",
+                "/project/a",
+                tree,
+                "nucleos/run-resolution",
+                None,
+            )
+            .await
+            .unwrap();
+            set_worktree_created_at(&pool, child, "2026-07-09T00:00:00+00:00").await;
+            sqlx::query(
+                "INSERT INTO vcs_requests
+                     (op, args, project_id, project_root, origin, status, resolution_run_id,
+                      created_at)
+                 VALUES ('merge', '{}', 'project-a', '/project/a', 'shell', 'escalated', ?, ?)",
+            )
+            .bind(resolution)
+            .bind("2026-07-09T00:00:00+00:00")
+            .execute(&pool)
+            .await
+            .unwrap();
+            if later_success {
+                sqlx::query(
+                    "INSERT INTO vcs_requests
+                         (op, args, project_id, project_root, origin, status, created_at)
+                     VALUES ('merge', '{}', 'project-a', '/project/a', 'shell', 'succeeded', ?)",
+                )
+                .bind("2026-07-10T00:00:00+00:00")
+                .execute(&pool)
+                .await
+                .unwrap();
+            } else {
+                sqlx::query(
+                    "UPDATE vcs_requests SET settled_at = '2026-07-10T00:00:00+00:00',
+                            settled_reason = 'dismissed' WHERE status = 'escalated'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            let candidates = gc_candidates(
+                &pool,
+                timestamp("2026-07-19T00:00:00+00:00"),
+                chrono::Duration::hours(72),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                candidates.len(),
+                1,
+                "a settled request releases the tree (later_success={later_success}): {candidates:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn gc_respects_retention_boundary() {
         let pool = test_pool().await;
