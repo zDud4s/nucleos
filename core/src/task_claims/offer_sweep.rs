@@ -19,9 +19,9 @@
 use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;
 
-use super::assignment::offer_is_live;
 use super::launch::{LAUNCH_AFTER_SECONDS, auto_launchable, park_with};
 use super::offers::{self, Routed};
+use super::store::assignment::offer_is_live;
 use super::store::{self, begin, encode_holder, record_event_on};
 use super::{Holder, MASTER_RED_KEY, Status, TaskRow};
 use crate::execution::wave::stamp;
