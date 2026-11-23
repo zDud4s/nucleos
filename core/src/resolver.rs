@@ -18,6 +18,19 @@ use crate::state::AppState;
 use gate_retry::{GateRequest, GateRunner, Refusals, Retry};
 use moot::settle_moot;
 
+/// The one-off startup pass of the tickets-despacho migration (S13), best-effort and idempotent: it
+/// settles the moot `vcs_requests` rows by the resolver's own rules, then closes with the note
+/// `legacy_cleanup` the `conflict:` tickets left with no unsettled row and the `direct-write:` ones
+/// older than the TTL. A failure is logged and never stops the daemon.
+pub async fn legacy_cleanup(pool: &sqlx::SqlitePool) {
+    settle_moot(pool).await;
+    match crate::task_claims::startup_cleanup::close_legacy_at(pool, chrono::Utc::now()).await {
+        Ok(0) => {}
+        Ok(closed) => tracing::info!("closed {closed} legacy ticket(s) at startup"),
+        Err(error) => tracing::warn!(%error, "could not close the legacy tickets at startup"),
+    }
+}
+
 /// How often the daemon looks for a conflict nobody has attempted.
 ///
 /// Much slower than the queue's own 500ms, and the difference is what each tick costs. The queue's
