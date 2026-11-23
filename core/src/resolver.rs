@@ -2455,6 +2455,79 @@ mod tests {
         );
     }
 
+    /// A verify wake resumed the resolution run: the resume child (run 8) took the worktree over
+    /// (`UPDATE worktrees SET owner_id`) and ended `interrupted`, while the request still points at
+    /// run 7, which is the run that finished the resolution.
+    async fn move_worktree_to_a_resume_child(pool: &sqlx::SqlitePool) {
+        insert_run(pool, 8, "interrupted").await;
+        let moved = sqlx::query(
+            "UPDATE worktrees SET owner_id = 8 WHERE owner_kind = 'run' AND owner_id = 7",
+        )
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(moved, 1, "the worktree changed hands");
+    }
+
+    /// The resume child owning the worktree must not hide a finished resolution from the hand-off.
+    #[tokio::test]
+    async fn land_finished_sees_a_resolution_whose_worktree_moved_to_a_resume_child() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-moved-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        move_worktree_to_a_resume_child(&pool).await;
+
+        let mut refused = Default::default();
+        land_finished(&pool, &mut refused).await;
+
+        let admitted = admitted_resolutions(&pool, &scenario).await;
+        assert_eq!(admitted.len(), 1, "one landing for the finished resolution");
+        let linked: Option<i64> =
+            sqlx::query_scalar("SELECT resolved_by FROM vcs_requests WHERE id = ?")
+                .bind(scenario.request)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(linked, Some(admitted[0]));
+    }
+
+    /// Same move, red gate: the refusal is announced instead of the request sitting `escalated`
+    /// with nobody told.
+    #[tokio::test]
+    async fn land_finished_announces_a_failed_resolution_whose_worktree_moved_to_a_resume_child() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-moved-red-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        gate(&pool, "failed").await;
+        sqlx::query("UPDATE runs SET gate_output = 'test first::red ... FAILED' WHERE id = 7")
+            .execute(&pool)
+            .await
+            .unwrap();
+        move_worktree_to_a_resume_child(&pool).await;
+        let (runner, _runs) = fake_gate(vec![false]);
+
+        let mut refused = Default::default();
+        for _ in 0..3 {
+            tick(&pool, &mut refused, &runner).await;
+        }
+
+        assert!(admitted_resolutions(&pool, &scenario).await.is_empty());
+        let summaries = gate_announcements(&pool).await;
+        assert_eq!(summaries.len(), 1, "announced once: {summaries:?}");
+        assert!(summaries[0].contains("failed twice"), "{}", summaries[0]);
+    }
+
     /// A red that does not repeat (a flaky test, a file elsewhere) is not a verdict on the
     /// resolution: the retry goes green and the branch is handed to the queue like a passed one.
     #[tokio::test]
