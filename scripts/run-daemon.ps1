@@ -23,14 +23,15 @@
 # daemon it starts would hold a broker token and a target slot for as long as it lives, and
 # inherit that slot's CARGO_TARGET_DIR into every build it runs.
 #
-# This script never kills anything. If the daemon is already running from the copy, it refuses
-# (exit 3) and says so; stopping it is the owner's decision. When only `--mcp-tools` servers hold
-# the copy (stdio MCP servers other Claude sessions spawned; the daemon is then already stopped),
-# it does not refuse and does not touch them: Windows lets a running image be RENAMED though not
-# overwritten or deleted, so each held file is moved aside to <name>.old-<stamp>-<pid> in the same
-# dir and fresh files are staged. The servers keep running from the renamed image, new sessions get
-# the new exe, and a later run sweeps the *.old-* files nothing holds any more. If a rename fails,
-# it falls back to the exit-3 refusal.
+# This script never kills anything. If the daemon (nucleos-core.exe, not the shell or a sidecar,
+# which get their own exit-3 message) is running from the copy, it refuses (exit 3) and says so (a
+# running shell or sidecar is named the same way); stopping it is the owner's decision. When only
+# `--mcp-tools` servers hold the copy (stdio MCP servers other Claude sessions spawned; the daemon
+# is then already stopped), it does not refuse and does not touch them: Windows lets a running image
+# be RENAMED though not overwritten or deleted, so each held file is moved aside to
+# <name>.old-<stamp>-<pid> in the same dir and fresh files are staged. The servers keep running from
+# the renamed image, new sessions get the new exe, and a later run sweeps the *.old-* files nothing
+# holds any more. If a rename fails, it falls back to the exit-3 refusal.
 #
 # -Stage: for a daemon that is already running. Builds, then copies the fresh nucleos-core.exe to
 # <RunDir>\nucleos-core.next.exe and stops; the running daemon, its sidecars and its remote shell
@@ -135,10 +136,18 @@ if ($held.Count -gt 0) {
     # (see the header) instead of refusing.
     $daemons = @()
     $tools = @()
+    $others = @()
     foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
         $path = $p.ExecutablePath
         if (-not $path -or -not ($held | Where-Object { $_ -ieq $path })) { continue }
-        if ([string]$p.CommandLine -match '(^|\s)--mcp-tools(\s|$)') { $tools += $p } else { $daemons += $p }
+        if ([string]$p.CommandLine -match '(^|\s)--mcp-tools(\s|$)') { $tools += $p }
+        elseif ((Split-Path -Leaf $path) -ieq 'nucleos-core.exe') { $daemons += $p }
+        else { $others += $p }   # the Tauri shell or a sidecar: holds the dir, but is not the daemon
+    }
+    if ($daemons.Count -eq 0 -and $others.Count -gt 0) {
+        $names = @($others | ForEach-Object { "$(Split-Path -Leaf $_.ExecutablePath) is running from $RunDir (pid $($_.ProcessId)); " +
+            "close it first -- Stop-Process -Id $($_.ProcessId)" }) -join '; '
+        Fail 3 "$names. Nothing was built or copied."
     }
     # Every held file needs a --mcp-tools owner; one held by something unidentified is refused.
     $unowned = @($held | Where-Object { $h1 = $_; -not ($tools | Where-Object { $_.ExecutablePath -ieq $h1 }) })
