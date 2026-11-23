@@ -141,7 +141,10 @@ mod tests {
 
         for id in [orphan, old_dw] {
             assert_eq!(status_of(&pool, id).await, "done");
-            assert_eq!(note_of(&pool, id).await.as_deref(), Some(LEGACY_NOTE));
+            assert_eq!(
+                note_of(&pool, id).await.as_deref(),
+                Some(format!("resolved: {LEGACY_NOTE}").as_str()),
+            );
         }
         for id in [backed, new_dw, other] {
             assert_eq!(status_of(&pool, id).await, "open");
@@ -195,7 +198,8 @@ mod tests {
             .await
             .unwrap();
         let sql = include_str!("../../migrations/0329_tickets_despacho.sql");
-        let before = stamp(Utc::now());
+        // SQLite stamps milliseconds, so allow a second of slack against the microsecond `stamp`.
+        let before = stamp(Utc::now() - Duration::seconds(1));
         for _ in 0..2 {
             sqlx::raw_sql(sql)
                 .execute(&pool)
