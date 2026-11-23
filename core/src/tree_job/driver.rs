@@ -37,7 +37,9 @@ use super::landing::{
 };
 use super::merge_recovery;
 use super::model::{JOB_TERMINAL_STATE, Manifest};
-use super::no_change::{NO_CHANGE_KEY, parked_as_no_change};
+#[cfg(test)]
+use super::no_change::NO_CHANGE_KEY;
+use super::no_change::parked_as_no_change;
 use super::open::{FIX_PREFIX, relaunch_node, run_is_live};
 use super::relaunch::{budget_refusal, refusal_question};
 use super::rescue;
