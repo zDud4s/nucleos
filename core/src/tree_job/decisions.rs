@@ -1319,7 +1319,8 @@ mod tests {
     #[tokio::test]
     async fn answer_dropping_a_branch_queues_tree_parked() {
         let pool = crate::testdb::fresh_pool().await;
-        seed_one_branch(&pool, "building").await;
+        // A second live branch keeps the job open, so no end-of-tree entry is queued as well.
+        seed_two_branches(&pool, "building", "fixing").await;
         give_the_tree_a_project(&pool).await;
         let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
 
