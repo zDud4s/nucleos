@@ -67,6 +67,7 @@ impl CwdCache {
 }
 
 /// How an agent can name a holder when it reads who has a task.
+#[cfg(test)]
 pub(super) fn holder_label(holder: &Holder) -> String {
     match holder.kind {
         HolderKind::Run => format!("run #{}", holder.id),
