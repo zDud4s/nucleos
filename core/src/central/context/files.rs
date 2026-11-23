@@ -1,5 +1,5 @@
 //! The project's state-dir files (plans, specs, loops, notes, spikes, handoffs) as append-only
-//! versions (migration 0332). `scan` turns what changed on disk into new local versions;
+//! versions (migration 0333). `scan` turns what changed on disk into new local versions;
 //! `scan_all` finds the projects and their state dirs. Replication (classify, ingest, materialize)
 //! builds on the same tables.
 

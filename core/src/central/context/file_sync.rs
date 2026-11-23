@@ -1,4 +1,4 @@
-//! Replication of the state-dir file versions (migration 0332): the one fork rule
+//! Replication of the state-dir file versions (migration 0333): the one fork rule
 //! (`classify_version`), the central's writer (`append_on_central`, `ingest_version`) and the
 //! materializer that turns the replicated heads back into files. Re-exported from `files`.
 
