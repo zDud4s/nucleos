@@ -325,7 +325,14 @@ impl NucleosTools {
     }
 
     #[tool(
-        description = "List NucleOS runs, newest first, as bounded summaries (id, project_id,                        status, created_at, completed_at, job_id / tree_job_id if any, and the                        first line of the prompt cut to 120 chars; no logs or transcripts). Use it                        to answer what runs exist or are going, and to check whether an interrupted                        `create_run` took effect BEFORE launching it again, so a run is not                        duplicated. `project_id` narrows to one project and absent lists every                        project's; `live` narrows to the ones still going; `limit` defaults to 20,                        at most 100. Read one run in full with `get_run`."
+        description = "List NucleOS runs, newest first, as bounded summaries (id, project_id, \
+                       status, created_at, completed_at, job_id / tree_job_id if any, and the \
+                       first line of the prompt cut to 120 chars; no logs or transcripts). Use it \
+                       to answer what runs exist or are going, and to check whether an interrupted \
+                       `create_run` took effect BEFORE launching it again, so a run is not \
+                       duplicated. `project_id` narrows to one project and absent lists every \
+                       project's; `live` narrows to the ones still going; `limit` defaults to 20, \
+                       at most 100. Read one run in full with `get_run`."
     )]
     pub(super) async fn list_runs(
         &self,

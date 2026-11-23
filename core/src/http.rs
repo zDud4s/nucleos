@@ -576,8 +576,9 @@ mod tests {
         )
         .await;
         sqlx::query(
-            "INSERT INTO work_nodes (id, project_id, root_id, depth, kind, title, goal, status, tree_job_id)
-             VALUES ('n1', 'project-a', 'n1', 0, 'root', 't', 'g', 'running', 'tree-x')",
+            "INSERT INTO work_nodes (id, project_id, root_id, depth, kind, title, goal, status, tree_job_id, created_at, updated_at)
+             VALUES ('n1', 'project-a', 'n1', 0, 'root', 't', 'g', 'running', 'tree-x',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
         .execute(&state.pool)
         .await
