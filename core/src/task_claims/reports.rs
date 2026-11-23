@@ -70,6 +70,12 @@ pub async fn report(
                 true,
             )
         }
+        Some(row)
+            if row.parked_at.is_some()
+                && matches!(reporter, Reporter::Holder(h) if h.kind == HolderKind::Session) =>
+        {
+            return Err(super::report_gate::session_refusal());
+        }
         Some(row) if row.status == Status::Probing => {
             return Err(sqlx::Error::Protocol(
                 "a proof for this key is in flight; report again when it ends".to_owned(),
