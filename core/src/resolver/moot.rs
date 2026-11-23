@@ -6,7 +6,6 @@
 use crate::execution::git_exec::{branch_exists, is_ancestor};
 use crate::execution::land::{self, IntegrationBranch};
 use crate::execution::vcs;
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 

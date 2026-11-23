@@ -14,7 +14,6 @@
 mod gate_retry;
 mod moot;
 
-use crate::execution::vcs;
 use crate::state::AppState;
 use gate_retry::{GateRequest, GateRunner, Refusals, Retry};
 use moot::settle_moot;
