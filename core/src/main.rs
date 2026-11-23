@@ -372,61 +372,7 @@ async fn daemon_main() -> std::process::ExitCode {
         execution::runner::OLLAMA_BASE_URL.to_string(),
         embed::model::effective(&pool, &models_config.embedding_model).await,
     )));
-    let (triage_runner, local_triage_disabled): (
-        Option<Arc<dyn execution::runner::CommandRunner>>,
-        Option<String>,
-    ) = if let Some(model) = models_config.local_triage_model.clone() {
-        let local_runner = execution::runner::OllamaRunner::new(
-            execution::runner::OLLAMA_BASE_URL.to_string(),
-            model.clone(),
-        );
-        // Probed against the shared value; a window between the floor and it clamps the value
-        // instead of refusing the model.
-        let mut declared = capabilities::discover_ollama_as(
-            &reqwest::Client::new(),
-            execution::runner::OLLAMA_BASE_URL,
-            &model,
-            models::local_ctx::local_num_ctx(),
-            "local model",
-        )
-        .await;
-        models::local_ctx::clamp_local_num_ctx_to_probe(&mut declared.context);
-        let missing = capabilities::missing_capabilities(
-            &governance::triage::CAPABILITY_REQUIREMENT,
-            &declared,
-        );
-        match capabilities::triage_posture(&missing) {
-            capabilities::Posture::Unaffected => {
-                tracing::info!(%model, "local triage model enabled");
-                (Some(Arc::new(local_runner)), None)
-            }
-            capabilities::Posture::SwitchedOff(reason) => {
-                // Local triage is optional at startup: a bad probe must not take down unrelated
-                // daemon services, just as a failed autostart registration does not.
-                tracing::warn!(%model, %reason, "local triage model disabled");
-                (None, Some(reason))
-            }
-            // `triage_posture` only ever returns `Unaffected` or `SwitchedOff` today —
-            // `Posture` is shared across three roles, so the compiler still requires this arm.
-            // `nucleos-core` is a daemon the OS autostarts; panicking here over a local triage
-            // model's posture would take down email, chats, runs and the scheduler along with
-            // it, which is exactly what the comment above this match says a bad probe must not
-            // do. Fail closed onto the same posture as `SwitchedOff`: triage refusing to run is
-            // the privacy-preserving direction, the whole reason this role switches off rather
-            // than falling back like the other two roles below.
-            other => {
-                tracing::error!(
-                    %model,
-                    ?other,
-                    "triage_posture returned an unexpected posture; disabling local triage"
-                );
-                let reason = format!("unexpected local-triage posture: {other:?}");
-                (None, Some(reason))
-            }
-        }
-    } else {
-        (None, None)
-    };
+    let (triage_runner, local_triage_disabled) = startup::local_triage_runner(&models_config).await;
 
     let email_config_found =
         settings::get_opt::<config::EmailConfig>(&settings::Scope::Machine).is_some();
