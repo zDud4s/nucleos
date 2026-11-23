@@ -1318,15 +1318,26 @@ mod tests {
             .unwrap();
 
         assert_eq!(branch_of(&pool, BRANCH).await.state, "dropped");
+        // Dropping the only live branch finishes the job (ticket #228), so a
+        // `tree_landed` is queued ahead of the `tree_parked`.
         assert_eq!(
             queued(&pool).await,
-            vec![(
-                "tree_parked".to_owned(),
-                Some(TREE.to_owned()),
-                Some(NODE.to_owned()),
-                None,
-                Some(parked.id.clone()),
-            )]
+            vec![
+                (
+                    "tree_landed".to_owned(),
+                    Some(TREE.to_owned()),
+                    None,
+                    None,
+                    None,
+                ),
+                (
+                    "tree_parked".to_owned(),
+                    Some(TREE.to_owned()),
+                    Some(NODE.to_owned()),
+                    None,
+                    Some(parked.id.clone()),
+                ),
+            ]
         );
     }
 
