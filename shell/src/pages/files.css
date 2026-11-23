@@ -63,7 +63,6 @@
   column-gap: var(--space-5);
 }
 
-.fi-body-narrow .fi-side > .fi-fold[open],
 .fi-body-narrow .fi-side > .fi-crumbs {
   flex-basis: 100%;
 }
@@ -341,59 +340,6 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-/* A disclosure that folds a side block to one line: the tree at the degraded
-   width, and the trash always. The summary is a label-rank line, the same
-   rung as the table's column heads, so a folded block reads as a heading and
-   not as content. */
-.fi-fold-summary {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-1) 0;
-  font-size: var(--text-xs);
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text-faint);
-  cursor: pointer;
-}
-
-.fi-fold-summary:hover {
-  color: var(--text);
-}
-
-/* The trash's count one rung up from the label beside it: after a mistake it
-   is the number that says whether the thing is still there. */
-.fi-fold-summary > .ui-count {
-  color: var(--text-muted);
-}
-
-/* `display: flex` drops the browser's own disclosure marker, and without it a
-   folded block reads as a label rather than something that opens. The tree's
-   own ▸/▾, so one page has one way of saying "folded". */
-.fi-fold-summary {
-  list-style: none;
-}
-
-.fi-fold-summary::-webkit-details-marker {
-  display: none;
-}
-
-.fi-fold-summary::before {
-  content: "▸";
-  width: 1rem;
-  text-align: left;
-  font-size: var(--text-xs);
-  letter-spacing: 0;
-}
-
-.fi-fold[open] > .fi-fold-summary::before {
-  content: "▾";
-}
-
-.fi-fold[open] > .fi-fold-summary {
-  margin-bottom: var(--space-2);
 }
 
 /* ================================================================ trash == */

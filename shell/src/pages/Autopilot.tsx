@@ -47,7 +47,7 @@ import {
   Button,
   Callout,
   ConfirmButton,
-  Disclosure,
+  SheetButton,
   Count,
   ErrorNote,
   Inset,
@@ -264,16 +264,15 @@ export function Autopilot() {
           {selected !== null && <ShadowReviewPanel projectId={selected} project={focused} />}
           {selected !== null && <ScoreboardPanel projectId={selected} project={focused} />}
           {selected !== null && (
-            // Open from the first view: which judge rules this project is a decision only the
-            // owner makes, so it is folded only by somebody who has seen it.
-            <Disclosure label="Advanced: judge and resolve" defaultOpen>
+            // Judge and resolve open in a side sheet: secondary content never unfolds into the page.
+            <SheetButton label="Judge and resolve" title="Judge and resolve">
               <div className="ap-panel-pair">
                 <JudgePanel projectId={selected} project={focused} />
                 <ResolvePanel projectId={selected} project={focused} />
                 <ExclusionsPanel />
               </div>
               <JudgeReviewPanel projectId={selected} />
-            </Disclosure>
+            </SheetButton>
           )}
         </div>
         <div id="ap-jobs" className="ap-block">
@@ -283,11 +282,11 @@ export function Autopilot() {
             page, which now holds only what asks for a decision. Records, not controls: shut until
             somebody wants to read back. */}
         <div id="ap-records" className="ap-block">
-          <Disclosure label="Records and feed">
+          <SheetButton label="Records and feed" title="Records and feed">
             <SkippedItemsPanel />
             <RefusedActionsPanel />
             <FeedEmbed />
-          </Disclosure>
+          </SheetButton>
         </div>
       </div>
     </>

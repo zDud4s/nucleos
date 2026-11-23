@@ -5,7 +5,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { isApiRefusal } from "../data/client";
 import { keys } from "../data/keys";
 import { MAX_UPLOAD_BYTES, browserDropFiles, browserDropsApply, diskPath, downloadFile, dropTargetFolder, fileName, formatBytes, joinPath, openFile, parentPath, readFolder, runsOnOpen, sortEntries, useCreateFolder, useDelete, useFileSearch, useFolder, useMove, useRestore, useTrash, useUpload, type DeleteRequest, type Dropped, type Entry, type Hit, type SortColumn, type SortDirection, type Trashed } from "../data/files";
-import { Button, ErrorNote, Field, PageHeader, usePaletteGroup } from "../ui";
+import { Button, ErrorNote, Field, PageHeader, SheetButton, usePaletteGroup } from "../ui";
 import { registerPrefetcher } from "../lib/prefetch";
 import { type ClashChoice, DELETE_SENTENCES, DOWNLOAD_SENTENCES, MOVE_SENTENCES, type MoveDone, type PathFailure, type PendingBatch, RESTORE_SENTENCES, RefusalOrError, UPLOAD_SENTENCES, type Undo, type UploadItem, type UploadProgress, type UploadRefusal, type UploadReport, type UploadSaved, describeUploadFailure, readHintRetired, storeHintRetired, useNarrow } from "./files/shared";
 import { DRAG_THRESHOLD_PX, Dismissable, FailureNotes, FilesUnavailableTeach, type FocusAfter, ghostTransform, moveRefusal, pageHeadline, swallowClick } from "./files/pageParts";
@@ -954,10 +954,9 @@ export function Files() {
                 and the path bar already carries the path. The two folds share that
                 line, so together they cost the table one row, not two. */}
             {narrow ? (
-              <details className="fi-fold">
-                <summary className="fi-fold-summary">Folders</summary>
+              <SheetButton label="Folders" title="Folders">
                 {tree}
-              </details>
+              </SheetButton>
             ) : (
               tree
             )}

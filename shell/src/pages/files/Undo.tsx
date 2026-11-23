@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef } from "react";
 import { TRASH_RETENTION_DAYS, fileName, parentPath, trashDaysLeft, useTrash, type Trashed } from "../../data/files";
-import { Button, Count, RelativeTime, Row, Rows, Skeleton, StateView, StaleNote } from "../../ui";
+import { Button, Count, RelativeTime, Row, Rows, SheetButton, Skeleton, StateView, StaleNote } from "../../ui";
 import { RefusalOrError, TRASH_SENTENCES, onEscape, type Undo } from "./shared";
 
 /*
@@ -176,9 +176,9 @@ export function UndoKeys() {
 }
 
 /**
- * The trash, folded to one line under the tree until it is wanted.
+ * The trash, one button under the tree that opens it in a side sheet.
  *
- * A disclosure rather than a panel of its own: it is the place a person goes
+ * A sheet rather than a panel of its own: it is the place a person goes
  * after the undo has gone, not something to read on every visit, and in normal
  * operation it should cost the page one line.
  */
@@ -193,13 +193,15 @@ export function RecentlyDeleted({
 }) {
   const items = trash.data;
   return (
-    <details className="fi-fold">
-      <summary
-        className="fi-fold-summary"
-        title={`Kept ${String(TRASH_RETENTION_DAYS)} days, then removed for good`}
-      >
-        Recently deleted <Count n={items?.length} />
-      </summary>
+    <SheetButton
+      title="Recently deleted"
+      hint={`Kept ${String(TRASH_RETENTION_DAYS)} days, then removed for good`}
+      label={
+        <>
+          Recently deleted <Count n={items?.length} />
+        </>
+      }
+    >
       {trash.isError && items !== undefined && <StaleNote dataUpdatedAt={trash.dataUpdatedAt} />}
       {trash.isError && items === undefined && (
         <RefusalOrError error={trash.error} sentences={TRASH_SENTENCES} what="nothing is known about the trash" />
@@ -225,7 +227,7 @@ export function RecentlyDeleted({
           ))}
         </Rows>
       )}
-    </details>
+    </SheetButton>
   );
 }
 

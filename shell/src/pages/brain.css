@@ -58,11 +58,6 @@
   margin-block: calc(-1 * var(--space-2));
 }
 
-.brain-page > .themes-block .ui-disclosure-toggle {
-  padding-inline: var(--space-1);
-  color: var(--text-faint);
-}
-
 /* --------------------------------------------------------------- composer -- */
 
 /**
