@@ -102,7 +102,9 @@ export function useLaunchTarget(project: CentralProject | undefined) {
   const needsTake =
     project !== undefined &&
     effective !== null &&
-    effective !== holder?.machine_id;
+    // core's take_in refuses a holderless project (CentralUnreachable), so there is nothing to take.
+    holder !== null &&
+    effective !== holder.machine_id;
   const hasCopy =
     effective !== null && holding.some((m) => m.machine_id === effective);
   const cloning = needsTake && !hasCopy && project?.remote !== null;

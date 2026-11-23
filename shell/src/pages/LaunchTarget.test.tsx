@@ -125,7 +125,7 @@ describe("LaunchTarget", () => {
     expect((await screen.findByText("Holder changed")).getAttribute("title")).toBe("Held by m2");
   });
 
-  it("a_holderless_project_launched_on_another_node_takes_first", async () => {
+  it("a_holderless_project_launched_on_another_node_does_not_take", async () => {
     serve();
     renderWithQuery(<LaunchTarget project={project({ holder: null })} prompt="go" />);
     const select = await screen.findByLabelText("Launch node");
@@ -133,7 +133,16 @@ describe("LaunchTarget", () => {
     fireEvent.change(select, { target: { value: "m2" } });
     fireEvent.click(await screen.findByRole("button", { name: "Launch" }));
     await waitFor(() => expect(posts("/runs")).toHaveLength(1));
-    expect(posts("/take")).toHaveLength(1);
+    expect(posts("/take")).toHaveLength(0);
+  });
+
+  it("a_holderless_project_launched_here_with_a_local_copy_does_not_take", async () => {
+    serve();
+    renderWithQuery(<LaunchTarget project={project({ holder: null })} prompt="go" />);
+    await screen.findByRole("option", { name: "This machine" });
+    fireEvent.click(await screen.findByRole("button", { name: "Launch" }));
+    await waitFor(() => expect(posts("/runs")).toHaveLength(1));
+    expect(posts("/take")).toHaveLength(0);
   });
 
   it("the_picker_shows_no_prose_only_names_and_the_reason_in_a_title", async () => {
