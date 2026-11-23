@@ -376,6 +376,10 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     // ticket and cache rows; nothing leaves the machine. `verify_status` only reads that ticket.
     ("verify", ToolEffect::WritesOwn),
     ("verify_status", ToolEffect::ReadsOwn),
+    // `Acts`: it ends a unit, killing a running one's process tree. `verify_queue` only reads this
+    // machine's own queue. Both are owner-only at the daemon.
+    ("verify_cancel", ToolEffect::Acts),
+    ("verify_queue", ToolEffect::ReadsOwn),
     ("wait_advice", ToolEffect::ReadsOwn),
     ("web_read", ToolEffect::ReadsUntrusted),
     ("web_search", ToolEffect::ReadsUntrusted),

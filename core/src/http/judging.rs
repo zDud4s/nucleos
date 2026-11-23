@@ -20,6 +20,15 @@ pub(super) fn routes() -> Router<AppState> {
             "/verify/box/beat",
             post(crate::verify::ide_box::post_box_beat),
         )
+        // Owner-only for the same reason: a run key must not see or cancel another run's units.
+        .route(
+            "/verify/queue",
+            post(crate::verify::queue_api::post_verify_queue),
+        )
+        .route(
+            "/verify/cancel",
+            post(crate::verify::queue_api::post_verify_cancel),
+        )
         .route("/shadow-decisions", get(get_unreviewed_shadow_decisions))
         .route("/shadow-decisions/{id}/verdict", post(post_shadow_verdict))
         .route(
