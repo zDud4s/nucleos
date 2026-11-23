@@ -217,7 +217,7 @@
 .sy-kpi dt {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
   letter-spacing: var(--tracking-wide);
@@ -249,8 +249,9 @@
   padding: var(--space-2) var(--space-4);
 }
 
+/* The first cell keeps the same inset as the others, so its figure is not flush with the strip's edge. */
 .sy-kpis-compact .sy-kpi:first-child {
-  padding-left: 0;
+  padding-left: var(--space-4);
 }
 
 .sy-kpis-compact .sy-kpi dd {
@@ -808,17 +809,31 @@
 }
 
 /* The compact button and its note: the note wraps beside the button, then under it when narrow. */
+.sy-space-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.sy-space-foot > .sy-space-notes {
+  margin: 0;
+  flex: 1 1 auto;
+}
+
 .sy-space-compact {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--space-3);
-  margin-top: var(--space-3);
+  margin-left: auto;
 }
 
 .sy-space-compact .sy-space-notes {
   margin: 0;
-  flex: 1 1 16rem;
   min-width: 0;
 }
 
@@ -887,6 +902,19 @@
   grid-template-columns: minmax(0, 1fr) 7.5rem 7rem auto;
   align-items: center;
   column-gap: var(--space-4);
+}
+
+/* One width for every level badge, so the column lines up; a long level is clipped with an ellipsis. */
+.sy-level-badge {
+  display: inline-block;
+  box-sizing: border-box;
+  width: 4.5rem;
+  max-width: 100%;
+  overflow: hidden;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
 }
 
 .sy-token-row .sy-token-name {
@@ -1010,6 +1038,29 @@
 
 .sy-prefrow-stacked > .sy-prefrow-control > .ui-button {
   flex: 0 0 auto;
+}
+
+/* The ingest row stays one line: a narrow project select and a short button beside the label. */
+.sy-prefrow-control.sy-prefrow-ingest {
+  flex-wrap: nowrap;
+}
+
+.sy-prefrow-control.sy-prefrow-ingest > select {
+  width: 9rem;
+}
+
+.sy-prefrow-control.sy-prefrow-ingest > .ui-button {
+  flex: 0 0 auto;
+}
+
+/* A small caption over a run of related settings rows. */
+.ui-rows-row.sy-pref-group {
+  padding-block: var(--space-2) 0;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-faint);
 }
 
 .sy-prefrow-control {

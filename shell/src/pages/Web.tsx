@@ -396,19 +396,15 @@ function ArchiveList({
 function ArchiveRow({ row, active }: { row: Hit; active: boolean }) {
   return (
     <Row current={active}>
-      {/* One line: title, host, trust (quarantined only) and age. The snippet is the title attribute. */}
-      <Link
-        className="web-row-link"
-        to={`/web/pages/${row.id}`}
-        aria-current={active ? "page" : undefined}
-        title={row.snippet === "" ? (row.title ?? row.final_url) : `${row.title ?? row.final_url}
-${row.snippet}`}
-      >
+      <Link className="web-row-link" to={`/web/pages/${row.id}`} aria-current={active ? "page" : undefined}>
         <span className="web-row-title">{row.title ?? row.final_url}</span>
-        <span className="web-row-host">{row.host}</span>
-        {row.trust_at_fetch === "quarantined" && <StateBadge domain="web_trust" state={row.trust_at_fetch} />}
         <RelativeTime at={row.fetched_at} />
+        <span className="web-row-meta">
+          <span className="web-row-host">{row.host}</span>
+          {row.trust_at_fetch === "quarantined" && <StateBadge domain="web_trust" state={row.trust_at_fetch} />}
+        </span>
       </Link>
+      <p className="web-row-snippet">{row.snippet}</p>
     </Row>
   );
 }

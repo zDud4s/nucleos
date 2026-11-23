@@ -84,7 +84,7 @@ import {
   toastManager,
 } from "../ui";
 import { RemoteDevices } from "../system/RemoteDevices";
-import { LevelBadge } from "../system/levelLabel";
+import { levelWord } from "../system/levelLabel";
 import { Autostart } from "../system/Autostart";
 import { RestartDaemon } from "../system/RestartDaemon";
 import { MachineSettings, SecretControl } from "./MachineSettings";
@@ -1817,7 +1817,7 @@ function TokenRow({ token }: { token: ApiTokenSummary }) {
         {token.name}
       </span>
       <span>
-        <LevelBadge level={token.level} />
+        <Badge tone="info" className="sy-level-badge" title={token.level}>{levelWord(token.level)}</Badge>
       </span>
       <span className="sy-token-meta">
         minted <RelativeTime at={token.created_at} />

@@ -33,7 +33,7 @@ import { AgentControlBar, useHumanDriving } from "./AgentControlBar";
 import { OwnerAgentBar } from "./OwnerAgentBar";
 import { TabBindingPicker } from "./TabBindingPicker";
 import { isBound, isDriving, useOwnerTabs } from "../data/browser-owner-agent";
-import { Button, ErrorNote, IconButton, Select, StateView } from "../ui";
+import { Button, ErrorNote, IconButton, Select, StateView, toastManager } from "../ui";
 import { useOverlayOpen } from "../ui/overlay";
 import { resolveOmnibox } from "./browser-omnibox";
 import { isEditableTarget } from "../lib/useHistoryNavigation";
@@ -61,6 +61,17 @@ export function BrowserPage({ actions }: { actions?: ReactNode } = {}) {
   const project = picked ?? projects[0]?.project_id ?? NO_PROJECT;
 
   const { tabMap, created, focusIntent, agentNotice, runtimeMissing } = useBrowserStore();
+  // The agent browser being down is a passing fact, not page content: it surfaces as a toast, once per
+  // project and reason, and the owner's own tabs carry on.
+  const agentUnavailable = agentNotice[project];
+  useEffect(() => {
+    if (agentUnavailable === undefined) return;
+    toastManager.add({
+      title: "Agent browser unavailable",
+      description: `${agentUnavailable}. Your own tabs still work.`,
+      dedupeKey: `agent-browser:${project}:${agentUnavailable}`,
+    });
+  }, [project, agentUnavailable]);
   const [highlightControl, setHighlightControl] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -392,14 +403,6 @@ export function BrowserPage({ actions }: { actions?: ReactNode } = {}) {
       ) : null}
       {activeRow !== undefined && isBound(activeRow) && activeRow.state !== "idle" ? (
         <OwnerAgentBar key={activeRow.tab} row={activeRow} />
-      ) : null}
-      {agentNotice[project] !== undefined ? (
-        <p
-          className="browser-agent-notice"
-          title={`Agent browser unavailable: ${agentNotice[project]}. Your own tabs still work.`}
-        >
-          Agent browser unavailable: {agentNotice[project]}. Your own tabs still work.
-        </p>
       ) : null}
 
       <div className="browser-content" data-driving={ownerDriven ? "true" : undefined}>

@@ -13,6 +13,7 @@ import {
   type RemoteSetup,
 } from "../data/remote";
 import { QrCode } from "./QrCode";
+import { levelWord } from "./levelLabel";
 import { TokenRowsSkeleton } from "./SkeletonLists";
 import type { ApiTokenLevel } from "../data/system";
 import { DAEMON_NAME } from "../copy";
@@ -375,7 +376,13 @@ function DeviceRow({ device }: { device: RemoteDevice }) {
         {device.name}
       </span>
       <span>
-        <Badge tone="info">{device.owner ? "Owner" : device.access_level}</Badge>
+        <Badge
+          tone="info"
+          className="sy-level-badge"
+          title={device.owner ? "Owner" : device.access_level}
+        >
+          {levelWord(device.owner ? "owner" : device.access_level)}
+        </Badge>
       </span>
       <span className="sy-token-meta">
         {device.revoked_at !== null ? (
