@@ -107,11 +107,34 @@
   margin: 0;
 }
 
+/* What stands under the header: its panels a section gap apart. They touched, which read as one
+   box with two headings. */
+.contacts-body > * + * {
+  margin-top: var(--section-gap);
+}
+
 /* The question, its reason, the two sides and the doors: four groups, so the row
    spaces them as groups. At `--space-2` the reason sat closer to "Stays" than
    "Stays" sat to the name under it, and the sides read as part of the sentence. */
 .contacts-question {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3) var(--space-6);
+}
+
+/* The question and what it is about on the left; the two doors beside them, stacked, so the
+   row's right half is not an empty field. */
+.contacts-question-main {
+  display: flex;
+  flex-direction: column;
   gap: var(--space-3);
+  min-width: 0;
+}
+
+.contacts-question-actions {
+  flex-direction: column;
+  align-items: stretch;
 }
 
 .contacts-question-head {

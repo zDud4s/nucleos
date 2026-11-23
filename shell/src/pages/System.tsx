@@ -14,6 +14,7 @@ import {
   useScopedKills,
   useSetScopedKill,
 } from "../data/autopilot";
+import { useMailCursor } from "../data/mail";
 import {
   isAggregateTimeout,
   sidecarKeyOf,
@@ -83,6 +84,7 @@ import {
   toastManager,
 } from "../ui";
 import { RemoteDevices } from "../system/RemoteDevices";
+import { LevelBadge } from "../system/levelLabel";
 import { Autostart } from "../system/Autostart";
 import { RestartDaemon } from "../system/RestartDaemon";
 import { MachineSettings, SecretControl } from "./MachineSettings";
@@ -1340,6 +1342,8 @@ function SpacePanel() {
               format={formatBytes}
             />
           </div>
+          {/* The compact button sits at the right end of the "Last automatic backup" line. */}
+          <div className="sy-space-foot">
           <p className="sy-space-notes">
             {space.auto_backup_last === null ? (
               "No automatic backup has been taken yet."
@@ -1355,12 +1359,7 @@ function SpacePanel() {
               </>
             )}
           </p>
-          {space.compaction_pending ? (
-            <Notice tone="info" role="status">
-              Compaction is scheduled: the {DAEMON_NAME} rewrites the database when it next starts,
-              and that start takes longer.
-            </Notice>
-          ) : (
+          {!space.compaction_pending && (
             <div className="sy-space-compact">
               <ConfirmButton
                 label="Compact on next start"
@@ -1390,9 +1389,16 @@ function SpacePanel() {
                   }
                 />
               )}
-              {stageCompaction.isError && <CompactionError error={stageCompaction.error} />}
             </div>
           )}
+          </div>
+          {space.compaction_pending && (
+            <Notice tone="info" role="status">
+              Compaction is scheduled: the {DAEMON_NAME} rewrites the database when it next starts,
+              and that start takes longer.
+            </Notice>
+          )}
+          {stageCompaction.isError && <CompactionError error={stageCompaction.error} />}
         </>
       )}
     </Panel>
@@ -1811,7 +1817,7 @@ function TokenRow({ token }: { token: ApiTokenSummary }) {
         {token.name}
       </span>
       <span>
-        <Badge tone="info">{token.level}</Badge>
+        <LevelBadge level={token.level} />
       </span>
       <span className="sy-token-meta">
         minted <RelativeTime at={token.created_at} />
@@ -1936,15 +1942,27 @@ function EmailConfigDetail() {
   const secrets = useMachineSecrets();
   const config = email.data;
   const own = (secrets.data?.secrets ?? []).filter((secret) => secret.area === "email");
+  const mailbox = config?.mailbox;
+  const cursor = useMailCursor(mailbox ?? "", { enabled: mailbox !== undefined && mailbox !== "" });
+  const sync = cursor.data;
   return (
     <ConfigDetail
       name="email"
       notice={
         config === undefined && email.isError ? (
           <SystemListError error={email.error} what="the e-mail configuration" />
-        ) : config?.local_triage_disabled != null ? (
-          <p className="sy-note">local triage disabled: {config.local_triage_disabled}</p>
-        ) : null
+        ) : (
+          <>
+            {config?.local_triage_disabled != null && (
+              <p className="sy-note">local triage disabled: {config.local_triage_disabled}</p>
+            )}
+            {sync != null && (
+              <p className="sy-note" title="Where the fetcher has read up to in the named mailbox">
+                sync position: UID validity {sync.uidvalidity}, last UID {sync.last_uid}
+              </p>
+            )}
+          </>
+        )
       }
       groups={[
         {

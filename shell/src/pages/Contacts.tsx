@@ -81,6 +81,7 @@ export function Contacts() {
     <>
       <PageHeader title="Contacts" headline={headline(rows)} />
 
+      <div className="contacts-body">
       <IdentityQuestions view={merges} />
 
       {rows !== undefined && rows.length === 0 ? (
@@ -102,6 +103,7 @@ export function Contacts() {
           {rows !== undefined && <PeopleRoster rows={rows} />}
         </Panel>
       )}
+      </div>
     </>
   );
 }
@@ -229,6 +231,7 @@ function IdentityQuestion({
   // head used to say it a second time in parentheses.
   return (
     <Row className="contacts-question">
+      <div className="contacts-question-main">
       <div className="contacts-question-head">
         <span className="contacts-question-who">
           Are {keepName} and {absorbName} one person?
@@ -256,7 +259,8 @@ function IdentityQuestion({
           />
         </div>
       )}
-      <div className="contacts-actions">
+      </div>
+      <div className="contacts-actions contacts-question-actions">
         <ConfirmButton
           label="Yes, one person"
           confirmLabel="They are one person"

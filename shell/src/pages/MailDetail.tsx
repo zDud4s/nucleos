@@ -228,7 +228,7 @@ function DetailsPanel({ email }: { email: EmailDetail }) {
 
   return (
     <Panel title="Details">
-      <dl className="mail-kv mail-detail-meta">
+      <dl className="mail-kv mail-kv-pairs mail-detail-meta">
         <Fact label="From">
           <span className="mail-detail-ellipsis" title={email.from_addr}>
             {email.from_name ?? email.from_addr}

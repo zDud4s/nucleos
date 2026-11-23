@@ -92,6 +92,39 @@
   overflow-wrap: anywhere;
 }
 
+/* The message's own facts in two columns, so the right half of the panel is not an empty field:
+   From and Received on the first line, Class and Sender on the second. */
+.mail-kv-pairs {
+  grid-template-columns: 6rem minmax(0, 1fr) 6rem minmax(0, 1fr);
+  column-gap: var(--space-4);
+}
+
+.mail-kv-pairs > :nth-last-child(2) dt,
+.mail-kv-pairs > :nth-last-child(2) dd {
+  border-bottom: 0;
+}
+
+/* Half a panel is enough for the word and the three buttons on one line. */
+.mail-kv-pairs .mail-detail-sender {
+  flex-wrap: nowrap;
+  gap: var(--space-3);
+}
+
+.mail-kv-pairs .mail-detail-standing {
+  min-width: 0;
+}
+
+@media (max-width: 60rem) {
+  .mail-kv-pairs {
+    grid-template-columns: 6rem minmax(0, 1fr);
+  }
+
+  .mail-kv-pairs > :nth-last-child(2) dt,
+  .mail-kv-pairs > :nth-last-child(2) dd {
+    border-bottom: 1px solid var(--border-row);
+  }
+}
+
 .mail-kv > :last-child dt,
 .mail-kv > :last-child dd {
   border-bottom: 0;
@@ -195,7 +228,7 @@
 
 .mail-row-head {
   display: grid;
-  grid-template-columns: 12rem minmax(7rem, 12rem) minmax(0, 1fr) auto;
+  grid-template-columns: 5.5rem minmax(7rem, 12rem) minmax(0, 1fr) auto;
   align-items: center;
   column-gap: var(--space-3);
 }
@@ -292,7 +325,7 @@
 /* A narrow list gives up its summary before it gives up a second line. */
 @container mail-list (max-width: 44rem) {
   .mail-row-head {
-    grid-template-columns: 9rem minmax(0, 1fr) auto;
+    grid-template-columns: 5.5rem minmax(0, 1fr) auto;
   }
 
   .mail-row-from,

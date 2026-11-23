@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { Paperclip } from "lucide-react";
 import { DAEMON_NAME } from "../copy";
@@ -10,20 +10,19 @@ import {
   MAIL_QUEUE_LIMIT,
   untriagedCount,
   useEmailConfig,
-  useMailCursor,
   useMailQueue,
   useTriage,
   type EmailConfigView,
-  type MailCursor,
   type QueuedEmail,
   type TriageOutcome,
 } from "../data/mail";
 import {
+  Badge,
   Button,
   ErrorNote,
   Field,
   PageHeader,
-  Panel,
+  readState,
   RefusalNote,
   RelativeTime,
   Row,
@@ -32,7 +31,6 @@ import {
   StaleNote,
   StateBadge,
   StateView,
-  Term,
   Tip,
   useDelayedLoading,
 } from "../ui";
@@ -61,8 +59,8 @@ import { plural } from "../lib/plural";
  * what keeps the badge from saying the same thing for both.
  *
  * Layout (B2): the one action sits in the header, the search and the class filter share one
- * toolbar, each message is one line, and the configuration is a label/value list at the foot
- * with its explanations behind info marks.
+ * toolbar, and each message is one line. The account, the mailbox and the sync position are
+ * settings and live in System, Settings.
  */
 
 /**
@@ -120,10 +118,6 @@ export function Mail() {
   const queue = useMailQueue(q);
   const triage = useTriage();
   const config = useEmailConfig();
-  const mailbox = config.data?.mailbox;
-  const cursor = useMailCursor(mailbox ?? "", {
-    enabled: mailbox !== undefined,
-  });
 
   const rows = queue.data;
   const answered = rows !== undefined;
@@ -134,8 +128,6 @@ export function Mail() {
     queue.isError && !answered && isApiRefusal(queue.error)
       ? queue.error
       : undefined;
-  const needsSetup =
-    config.data !== undefined && (!config.data.enabled || !config.data.armed);
 
   return (
     <>
@@ -144,11 +136,9 @@ export function Mail() {
         headline={headline(rows, config.data, stale)}
         actions={
           <>
-            {needsSetup && (
-              <Link to="/system/$view" params={{ view: "settings" }}>
-                System, Settings
-              </Link>
-            )}
+            <Link to="/system/$view" params={{ view: "settings" }}>
+              Mail settings
+            </Link>
             <TriageButton triage={triage} />
           </>
         }
@@ -190,12 +180,6 @@ export function Mail() {
             onShowAll={() => setFilter("all")}
           />
         )}
-
-        <ConfigPanel
-          config={config}
-          cursor={cursor.data}
-          cursorLoading={cursor.data === undefined && !cursor.isError}
-        />
       </div>
     </>
   );
@@ -464,7 +448,7 @@ function MailRow({ row }: { row: QueuedEmail }) {
             this file's header. The badge is the row's ONE coloured mark: the sender verdict and
             the attachment are a word and a glyph beside the facts they qualify. */}
         <span className="mail-row-class">
-          <StateBadge domain="email_class" state={row.triage_class} />
+          <ClassBadge triageClass={row.triage_class} />
         </span>
         <span className="mail-row-from" title={row.from_addr}>
           <span className="mail-row-name">{sender}</span>
@@ -521,183 +505,37 @@ function SenderMark({ verdict }: { verdict: string }) {
   );
 }
 
-/* -------------------------------------------------------------- configuration -- */
+/* ------------------------------------------------------------- class badge -- */
 
-function ConfigPanel({
-  config,
-  cursor,
-  cursorLoading,
-}: {
-  config: ReturnType<typeof useEmailConfig>;
-  cursor: MailCursor | undefined;
-  cursorLoading: boolean;
-}) {
-  const data = config.data;
-  const showSkeleton = useDelayedLoading(data === undefined && !config.isError);
-  return (
-    <Panel title="Configuration">
-      {data !== undefined ? (
-        <dl className="mail-config mail-kv">
-          <ConfigFact label="Account">
-            <span className="mail-config-data">{configAccount(data)}</span>
-          </ConfigFact>
-          <ConfigFact label="Mailbox">
-            <span className="mail-config-data">{configMailbox(data)}</span>
-          </ConfigFact>
-          <ConfigFact label="State">{configState(data)}</ConfigFact>
-          <ConfigFact label="Local triage">
-            {configLocalTriage(data)}
-          </ConfigFact>
-          {data.mailbox && (
-            <ConfigFact
-              label="Sync position"
-              hint={
-                <Tip
-                  name="About the sync position"
-                  tip="Where the fetcher has read up to in the named mailbox."
-                />
-              }
-            >
-              <CursorFact
-                mailbox={data.mailbox}
-                cursor={cursor}
-                loading={cursorLoading}
-              />
-            </ConfigFact>
-          )}
-          {/* A message the fetcher could not parse is never a row in the queue, only a feed line. */}
-          <ConfigFact
-            label="Skipped"
-            hint={
-              <Tip
-                name="About skipped messages"
-                tip={
-                  <>
-                    A message the fetcher could not parse is never a row in the
-                    queue. It is written only as a feed line of kind{" "}
-                    <code className="mail-kind">email_fetch_skipped</code>. Open{" "}
-                    <Link to="/feed">the feed</Link> and filter by that kind to
-                    read them.
-                  </>
-                }
-              />
-            }
-          >
-            None unparsed
-          </ConfigFact>
-        </dl>
-      ) : config.isError ? (
-        isApiRefusal(config.error) ? (
-          <RefusalNote refusal={config.error} />
-        ) : (
-          <StateView
-            kind="error"
-            size="inline"
-            title={`Could not reach the ${DAEMON_NAME}`}
-            detail="Nothing is known about the configuration"
-            action={
-              <Button onClick={() => void config.refetch()}>Retry</Button>
-            }
-          />
-        )
-      ) : (
-        showSkeleton && (
-          <Skeleton label="Reading the mail configuration" lines={3} />
-        )
-      )}
-    </Panel>
-  );
-}
-
-/** One label/value pair; the info mark, when there is one, follows the label on the same line. */
-function ConfigFact({
-  label,
-  hint,
-  children,
-}: {
-  label: string;
-  hint?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <div className="mail-config-fact">
-      <dt>
-        {label}
-        {hint}
-      </dt>
-      <dd>{children}</dd>
-    </div>
-  );
-}
+/** One or two words per class: the column is narrow, the full reading is the `title`. */
+const SHORT_CLASS: Record<string, string> = {
+  urgent: "urgent",
+  action: "reply",
+  info: "info",
+  noise: "noise",
+  failed: "unread",
+};
 
 /**
- * `enabled && !armed` is a real, standing state and not a transition: mail
- * keeps arriving and retention keeps pruning, and no triage batch is ever
- * asked for until somebody arms the pillar.
+ * The class pill of a row. The reading, tone and full label come from the same `email_class`
+ * map as everywhere else; only the words on the pill are shortened, the way Home's feed
+ * `KindBadge short` does it, with the whole label in `title`.
  */
-function configState(data: EmailConfigView): ReactNode {
-  if (!data.enabled) return "Not enabled";
-  if (!data.armed) {
-    return (
-      <>
-        Enabled, not <Term term="armed">armed</Term>
-      </>
-    );
+function ClassBadge({ triageClass }: { triageClass: string | null }) {
+  const reading = readState("email_class", triageClass);
+  if (reading === null) {
+    return <StateBadge domain="email_class" state={triageClass} />;
   }
+  const short =
+    triageClass === null ? "new" : (SHORT_CLASS[triageClass] ?? reading.label);
   return (
-    <>
-      Enabled and <Term term="armed">armed</Term>
-    </>
-  );
-}
-
-function configAccount(data: EmailConfigView): string {
-  if (!data.username && !data.host) return "no account configured";
-  return [data.username, data.host].filter(Boolean).join("@");
-}
-
-function configMailbox(data: EmailConfigView): string {
-  if (!data.mailbox) return "no mailbox named";
-  return data.mailbox;
-}
-
-function configLocalTriage(data: EmailConfigView): string {
-  const disabled = (data as { local_triage_disabled?: unknown })
-    .local_triage_disabled;
-  if (disabled === null) return "nothing is wrong";
-  if (typeof disabled === "string") return `disabled: ${disabled}`;
-  return "unknown";
-}
-
-/* -------------------------------------------------------------- sync cursor -- */
-
-/**
- * Where the fetcher has read up to in the named mailbox. `null` is the daemon
- * saying no cursor row exists — never synced — and is not the same as still
- * loading, which is `undefined` while the query has not answered.
- */
-function CursorFact({
-  mailbox,
-  cursor,
-  loading,
-}: {
-  mailbox: string;
-  cursor: MailCursor | undefined;
-  loading: boolean;
-}) {
-  if (loading) return <span className="mail-loading">Reading…</span>;
-  if (cursor === null)
-    return (
-      <span title={`nothing recorded yet for ${mailbox}`}>Never synced</span>
-    );
-  if (cursor === undefined)
-    return (
-      <span title="the sync position could not be read">Could not be read</span>
-    );
-  return (
-    <span className="mail-config-data">
-      UID validity {cursor.uidvalidity} · last UID {cursor.last_uid}
-    </span>
+    <Badge
+      tone={reading.tone}
+      className={reading.provisional === true ? "ui-state-awaited" : undefined}
+      title={reading.label}
+    >
+      {short}
+    </Badge>
   );
 }
 
