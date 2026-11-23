@@ -2090,7 +2090,11 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for statement in backfill.split(';').filter(|s| !s.trim().is_empty()) {
-            sqlx::query(statement).execute(&pool).await.unwrap();
+            // The text is the repository's own migration file, never user input.
+            sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+                .execute(&pool)
+                .await
+                .unwrap();
         }
 
         let alice = profile_for(&pool, "alice@example.com")
