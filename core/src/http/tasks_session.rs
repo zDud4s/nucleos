@@ -34,9 +34,9 @@ fn header(task: &TaskRow, reason: Reason) -> String {
         Reason::Offered => format!(
             "Ticket #{id} is offered to you: claim it or decline it with `task_decline` and a reason. {DO_NOT_MENTION}"
         ),
-        Reason::MasterRed => format!(
-            "Ticket #{id}: master is red; claim it only if your task hit it."
-        ),
+        Reason::MasterRed => {
+            format!("Ticket #{id}: master is red; claim it only if your task hit it.")
+        }
     }
 }
 
@@ -49,7 +49,10 @@ fn reason_for(task: &TaskRow, session: &Holder, offer_live: bool) -> Option<Reas
     {
         return None;
     }
-    if task.holder().is_some_and(|holder| holder.same_owner(session)) {
+    if task
+        .holder()
+        .is_some_and(|holder| holder.same_owner(session))
+    {
         return Some(Reason::Held);
     }
     if task.key == MASTER_RED_KEY {
@@ -175,7 +178,10 @@ mod tests {
         live(&pool, "a", now).await;
         live(&pool, "b", now).await;
         offer(&pool, task.id, &session("b"), now).await;
-        assert!(seen_by(&pool, "a", now).await.is_empty(), "A does not see B's");
+        assert!(
+            seen_by(&pool, "a", now).await.is_empty(),
+            "A does not see B's"
+        );
         let lines = seen_by(&pool, "b", now).await;
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("is offered to you"), "{lines:?}");
