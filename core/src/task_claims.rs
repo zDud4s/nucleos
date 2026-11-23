@@ -26,6 +26,7 @@ pub mod probes;
 pub mod reports;
 pub mod sessions;
 pub mod store;
+pub mod ticket_context;
 
 pub use keys::{KeyError, TaskKey};
 
