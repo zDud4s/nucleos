@@ -372,61 +372,7 @@ async fn daemon_main() -> std::process::ExitCode {
         execution::runner::OLLAMA_BASE_URL.to_string(),
         embed::model::effective(&pool, &models_config.embedding_model).await,
     )));
-    let (triage_runner, local_triage_disabled): (
-        Option<Arc<dyn execution::runner::CommandRunner>>,
-        Option<String>,
-    ) = if let Some(model) = models_config.local_triage_model.clone() {
-        let local_runner = execution::runner::OllamaRunner::new(
-            execution::runner::OLLAMA_BASE_URL.to_string(),
-            model.clone(),
-        );
-        // Probed against the shared value; a window between the floor and it clamps the value
-        // instead of refusing the model.
-        let mut declared = capabilities::discover_ollama_as(
-            &reqwest::Client::new(),
-            execution::runner::OLLAMA_BASE_URL,
-            &model,
-            models::local_ctx::local_num_ctx(),
-            "local model",
-        )
-        .await;
-        models::local_ctx::clamp_local_num_ctx_to_probe(&mut declared.context);
-        let missing = capabilities::missing_capabilities(
-            &governance::triage::CAPABILITY_REQUIREMENT,
-            &declared,
-        );
-        match capabilities::triage_posture(&missing) {
-            capabilities::Posture::Unaffected => {
-                tracing::info!(%model, "local triage model enabled");
-                (Some(Arc::new(local_runner)), None)
-            }
-            capabilities::Posture::SwitchedOff(reason) => {
-                // Local triage is optional at startup: a bad probe must not take down unrelated
-                // daemon services, just as a failed autostart registration does not.
-                tracing::warn!(%model, %reason, "local triage model disabled");
-                (None, Some(reason))
-            }
-            // `triage_posture` only ever returns `Unaffected` or `SwitchedOff` today —
-            // `Posture` is shared across three roles, so the compiler still requires this arm.
-            // `nucleos-core` is a daemon the OS autostarts; panicking here over a local triage
-            // model's posture would take down email, chats, runs and the scheduler along with
-            // it, which is exactly what the comment above this match says a bad probe must not
-            // do. Fail closed onto the same posture as `SwitchedOff`: triage refusing to run is
-            // the privacy-preserving direction, the whole reason this role switches off rather
-            // than falling back like the other two roles below.
-            other => {
-                tracing::error!(
-                    %model,
-                    ?other,
-                    "triage_posture returned an unexpected posture; disabling local triage"
-                );
-                let reason = format!("unexpected local-triage posture: {other:?}");
-                (None, Some(reason))
-            }
-        }
-    } else {
-        (None, None)
-    };
+    let (triage_runner, local_triage_disabled) = startup::local_triage_runner(&models_config).await;
 
     let email_config_found =
         settings::get_opt::<config::EmailConfig>(&settings::Scope::Machine).is_some();
@@ -628,89 +574,10 @@ async fn daemon_main() -> std::process::ExitCode {
     // went somewhere else. `local_model: None` is how this crate already says "route off" —
     // `assistants::serves(Brain::Local)` refuses `RouteNotConfigured`, which `http.rs` renders as
     // `assistant::NO_LOCAL_MODEL` — so no new refusal variant is needed to say it here.
-    let resolved_local_engine = match models_config.local_engine() {
-        Ok(resolved) => Some(resolved),
-        Err(refusal) => {
-            // `error!` and not `warn!`, unlike the hosted half-setup lines below: those describe a
-            // setup somebody has not finished, while this one is a line somebody WROTE that this
-            // daemon will not honour, and the message names the key that repairs it.
-            tracing::error!(
-                reason = %refusal.message(),
-                "the configured local engine is refused; chats marked local will refuse \
-                 rather than answer"
-            );
-            None
-        }
-    };
-
-    // The model that answers a chat turn asking to be answered on this machine — resolved here to
-    // an `Option<String>` (was, before the assistant factory, a whole `LocalAssistant` built once)
-    // and handed to `assistants::ConfiguredAssistants` below, which builds the assistant per turn.
-    //
-    // Probed against this feature's own window, in whichever dialect the engine resolved above
-    // names: a turn accumulates its tool schemas and every result on each round, so it needs more
-    // room than a single triage prompt and the probe has to say so, or a local server silently
-    // truncates the middle of a conversation. Local triage and voice cleanup above still probe
-    // Ollama directly — they are different roles on a different config key, and moving them is
-    // not this change.
-    //
-    // A failed probe falls back rather than disabling, which is the opposite of local triage and for
-    // a reason worth stating: triage refuses because the alternative is mail bodies leaving the
-    // machine, while this turn reads only the daemon's own state, so the fallback is what already
-    // happens today. Warning and carrying on is right here and would be wrong there.
-    let local_model = match (
-        models_config.local_assistant_model.clone(),
-        resolved_local_engine.as_ref(),
-    ) {
-        (Some(model), Some(resolved)) => {
-            // Probed against the shared value; only Ollama receives `num_ctx`, so only its window
-            // may lower it (an OpenAI-compatible server's window must not).
-            let mut declared = capabilities::discover_local_as(
-                &reqwest::Client::new(),
-                resolved.engine,
-                &resolved.base_url,
-                &model,
-                models::local_ctx::local_num_ctx(),
-                resolved.declared_context_tokens,
-                "local assistant",
-            )
-            .await;
-            if resolved.engine == config::LocalEngine::Ollama {
-                models::local_ctx::clamp_local_num_ctx_to_probe(&mut declared.context);
-            }
-            let missing = capabilities::missing_capabilities(
-                &models::local_agent::CAPABILITY_REQUIREMENT,
-                &declared,
-            );
-            match capabilities::local_assistant_posture(&missing) {
-                capabilities::Posture::Unaffected => {
-                    tracing::info!(%model, "local assistant enabled for chat turns that ask for it");
-                    Some(model)
-                }
-                capabilities::Posture::FellBackToCli(reason) => {
-                    tracing::warn!(%model, %reason, "local assistant disabled; chat turns stay on the CLI");
-                    None
-                }
-                // local_assistant_posture only ever returns Unaffected or FellBackToCli today,
-                // for the same reason the two matches above keep this arm despite it: `Posture`
-                // is shared across three roles. Treat an unexpected posture as FellBackToCli
-                // rather than panic — the cloud CLI already exists as this role's fallback, so
-                // failing closed here costs nothing this feature does not already accept
-                // elsewhere.
-                other => {
-                    tracing::error!(
-                        %model,
-                        ?other,
-                        "local_assistant_posture returned an unexpected posture; falling back to the CLI"
-                    );
-                    None
-                }
-            }
-        }
-        // No model named, or an engine this daemon refused: either way there is nothing to probe
-        // and nothing to enable, and the refusal was already said out loud where it was read.
-        _ => None,
-    };
+    // The probe of the model that answers a chat turn on this machine lives in
+    // `startup::local_assistant`, which resolves the engine once and hands the same resolution
+    // back for the assistant factory below.
+    let (resolved_local_engine, local_model) = startup::local_assistant(&models_config).await;
 
     // The hosted model (and key) that answer a chat turn asking to be answered over OpenRouter —
     // `local_model`'s sibling and the same ship-dark posture: a daemon that has configured neither
