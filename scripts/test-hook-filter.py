@@ -1803,7 +1803,7 @@ def claims_prompt_cases():
 
     with tempfile.TemporaryDirectory() as tmp:
         code, printed, _ = _run_claims_main(tmp, prompt, [answer, bundle_none])
-        good = code == 0 and incident in printed and "task_claim" in printed
+        good = code == 0 and incident in printed and hook.TICKET_HEADERS["master-red"] in printed
         cases.append(("a prompt lists the live incidents even when no workflow bundle has a hook", "" if good else f"{code!r} {printed!r}"))
 
         code, printed, _ = _run_claims_main(tmp, prompt, [answer, bundle_none])
