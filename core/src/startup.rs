@@ -324,3 +324,81 @@ pub(super) async fn local_triage_runner(
         (None, None)
     }
 }
+
+/// Resolves the configured local engine once and probes the local assistant model against it.
+///
+/// Returns the resolution, which the assistant factory must read too (two resolutions could
+/// disagree about which engine is configured), and the model when the probe leaves the route on.
+/// A refused engine disables the route rather than falling back to Ollama; a failed probe falls
+/// back to the CLI rather than disabling, because a turn only reads the daemon's own state.
+pub(super) async fn local_assistant(
+    models_config: &config::ModelsConfig,
+) -> (Option<config::ResolvedLocalEngine>, Option<String>) {
+    let resolved_local_engine = match models_config.local_engine() {
+        Ok(resolved) => Some(resolved),
+        Err(refusal) => {
+            // `error!` and not `warn!`: this is a line somebody WROTE that this daemon will not
+            // honour, and the message names the key that repairs it.
+            tracing::error!(
+                reason = %refusal.message(),
+                "the configured local engine is refused; chats marked local will refuse \
+                 rather than answer"
+            );
+            None
+        }
+    };
+
+    // Probed against this feature's own window, in the dialect the resolved engine names: a turn
+    // accumulates its tool schemas and every result on each round, so it needs more room than a
+    // single triage prompt.
+    let local_model = match (
+        models_config.local_assistant_model.clone(),
+        resolved_local_engine.as_ref(),
+    ) {
+        (Some(model), Some(resolved)) => {
+            // Probed against the shared value; only Ollama receives `num_ctx`, so only its window
+            // may lower it (an OpenAI-compatible server's window must not).
+            let mut declared = capabilities::discover_local_as(
+                &reqwest::Client::new(),
+                resolved.engine,
+                &resolved.base_url,
+                &model,
+                models::local_ctx::local_num_ctx(),
+                resolved.declared_context_tokens,
+                "local assistant",
+            )
+            .await;
+            if resolved.engine == config::LocalEngine::Ollama {
+                models::local_ctx::clamp_local_num_ctx_to_probe(&mut declared.context);
+            }
+            let missing = capabilities::missing_capabilities(
+                &models::local_agent::CAPABILITY_REQUIREMENT,
+                &declared,
+            );
+            match capabilities::local_assistant_posture(&missing) {
+                capabilities::Posture::Unaffected => {
+                    tracing::info!(%model, "local assistant enabled for chat turns that ask for it");
+                    Some(model)
+                }
+                capabilities::Posture::FellBackToCli(reason) => {
+                    tracing::warn!(%model, %reason, "local assistant disabled; chat turns stay on the CLI");
+                    None
+                }
+                // `Posture` is shared across three roles; treat an unexpected one as
+                // FellBackToCli rather than panic — the CLI already exists as the fallback.
+                other => {
+                    tracing::error!(
+                        %model,
+                        ?other,
+                        "local_assistant_posture returned an unexpected posture; falling back to the CLI"
+                    );
+                    None
+                }
+            }
+        }
+        // No model named, or an engine this daemon refused: nothing to probe, nothing to enable.
+        _ => None,
+    };
+
+    (resolved_local_engine, local_model)
+}
