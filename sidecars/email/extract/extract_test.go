@@ -101,6 +101,25 @@ func TestSentMessageForwardsRecipients(t *testing.T) {
 	}
 }
 
+// §11: a malformed address is not a reason to refuse the message; it is ingested and the núcleo
+// ignores the address for contact purposes.
+func TestMalformedAddressesDoNotBlockIngestion(t *testing.T) {
+	raw := []byte("From: <<not an address\r\nTo: broken@@, , Maria <maria@example.test>\r\n" +
+		"Subject: hi\r\nMessage-ID: <m@example.test>\r\nContent-Type: text/plain\r\n\r\nSECRET\r\n")
+
+	inbound, err := Message(raw, 1, at("2026-01-01T00:00:00Z"))
+	if err != nil || inbound.MessageID == "" {
+		t.Fatalf("inbound = %+v, err = %v, want it ingested", inbound, err)
+	}
+	sent, err := SentMessage(raw, 1, at("2026-01-01T00:00:00Z"))
+	if err != nil {
+		t.Fatalf("SentMessage failed on a malformed address: %v", err)
+	}
+	if sent.Headers["to"] == "" || sent.BodyText != "" {
+		t.Fatalf("sent = %+v, want raw recipients forwarded and no body", sent)
+	}
+}
+
 func TestSentMessageCarriesNothingTheUserWrote(t *testing.T) {
 	raw := []byte("From: Ana <ana@example.test>\r\n" +
 		"To: Maria <maria@example.test>, oncall@example.test\r\n" +
