@@ -26,11 +26,18 @@
  * a prop through `AppShell` into all twenty-five routes: opting in costs this
  * page one class on its root and costs the other twenty-four nothing.
  */
-.app-main:has(> .app-page > .chats-app) {
+.app-main:has(> .app-page > .ui-page-transition > .chats-app) {
   overflow: hidden;
 }
 
-.app-page:has(> .chats-app) {
+/* `PageTransition` wraps the route, so the page root is its child, not the page's: the wrapper takes
+   the height too or `height: 100%` below resolves against nothing. */
+.app-page:has(> .ui-page-transition > .chats-app) > .ui-page-transition {
+  height: 100%;
+  min-height: 0;
+}
+
+.app-page:has(> .ui-page-transition > .chats-app) {
   height: 100%;
   min-height: 0;
   /* An application, not a measure: the 78rem cap and the auto margins that centre every other page
@@ -54,7 +61,7 @@
  * dragged along the edge and floats over whatever is there anyway, so reserving a fixed band for
  * it bought nothing. The list runs to the edge with an ordinary step of padding, like its left.
  */
-.app-main-notched:has(> .app-page > .chats-app) {
+.app-main-notched:has(> .app-page > .ui-page-transition > .chats-app) {
   padding-right: 0;
 }
 
@@ -85,11 +92,21 @@
    and both columns grow the page instead of scrolling inside themselves. */
 .chats-layout {
   display: grid;
+  /* The grid is the whole page, so the list on the right runs the full height like the sidebar. */
   /* The session column is on the RIGHT, where a session manager keeps its sessions. */
   /* 19rem of list, plus the right padding it carries now that it meets the edge (`.chats-rail`). */
   grid-template-columns: minmax(0, 1fr) calc(19rem + var(--space-4));
   gap: var(--space-5);
   flex: 1;
+  min-height: 0;
+}
+
+/* The left column: the tabs row, the notes, then the conversation. The list is its sibling, so it
+   spans the page from top to bottom and the tabs row stops at its edge. */
+.chats-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   min-height: 0;
 }
 
@@ -128,7 +145,8 @@
      toggle away (`railOpen` also starts shut here — see the page). */
   .chats-layout > .chats-rail {
     position: absolute;
-    inset-block: 0;
+    /* Below the tabs row, so the switch that folds the drawer stays reachable. */
+    inset-block: 3.25rem 0;
     inset-inline-end: 0;
     width: min(calc(19rem + var(--space-4)), 100%);
     z-index: var(--z-overlay);
@@ -174,7 +192,7 @@
 }
 
 /* Nothing on the right edge now, so the conversation keeps the small step the page used to leave. */
-.chats-layout-alone > .chats-detail {
+.chats-layout-alone .chats-detail {
   padding-right: var(--space-3);
 }
 
@@ -192,7 +210,7 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  /* Flush to the window's right edge, from the top bar down (see `.app-page:has(> .chats-app)`):
+  /* Flush to the window's right edge, from the top bar down (see `.app-page:has(> .ui-page-transition > .chats-app)`):
      the divider on the left runs to the bottom, and the padding is what keeps the list off the
      edges — the top as the conversation's own, the right the same step as the left. */
   padding-top: var(--space-3);
@@ -331,6 +349,7 @@
  * layout — and it grew with the type when the type grew.
  */
 .chats-detail {
+  flex: 1;
   /* The page's top padding, moved here so the conversation list beside it can reach the top. */
   padding-top: var(--space-3);
   --measure: 100ch;
@@ -396,8 +415,9 @@
 
 .chats-front {
   align-items: center;
-  justify-content: center;
-  padding-bottom: 8vh;
+  /* Anchored toward the floor of the column, not centred: the box sits low on the page. */
+  justify-content: flex-end;
+  padding-bottom: 12vh;
 }
 
 .chats-front-inner {
@@ -411,6 +431,13 @@
 /* `--text-2xl`, which is the rank a page's own title has everywhere else in the app. At
    `--text-3xl` the greeting on the front door was the largest type in the shell — larger
    than any heading on any page — for a line that says the same thing every morning. */
+.chats-front-head {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+}
+
 .chats-front-greeting {
   margin: 0;
   font-family: var(--font-display);
@@ -486,13 +513,20 @@
   color: var(--text-muted);
 }
 
+/* B2: both actions are one family, flat on the ground; a hairline under the pair separates them
+   from the list, not a box round each. */
+.chats-rail-actions {
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+
 .chats-rail-new {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   width: 100%;
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-md);
   background: none;
   color: var(--text);
@@ -4038,7 +4072,7 @@
   align-items: center;
   gap: var(--space-1);
   padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-md);
   background: none;
   color: var(--text-muted);
@@ -4066,9 +4100,14 @@
   gap: var(--space-1);
   min-width: 0;
   padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
   color: var(--text-faint);
+}
+
+.chats-session-search:focus-within {
+  border-bottom-color: var(--text-faint);
 }
 
 .chats-session-search input {

@@ -108,3 +108,50 @@
 .loadout-preview-result h4 {
   margin: 0 0 var(--space-1);
 }
+
+/* The result as a label/value grid: the label in a fixed column, its value beside it on one line. */
+.loadout-preview-result > section {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  column-gap: var(--space-3);
+  align-items: baseline;
+}
+
+.loadout-preview-result h4 {
+  margin: 0;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.loadout-preview-result > section > :not(h4) {
+  grid-column: 2;
+  min-width: 0;
+}
+
+.loadout-preview-list li {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.loadout-preview-list code,
+.loadout-preview-muted {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.loadout-preview-list code {
+  flex: 0 1 auto;
+}
+
+.loadout-preview-muted {
+  flex: 1 1 0;
+}
+
+.loadout-preview-missing {
+  flex: none;
+}

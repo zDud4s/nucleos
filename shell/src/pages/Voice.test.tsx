@@ -195,7 +195,7 @@ describe("Voice — hotkey registration", () => {
 
     await renderVoice();
 
-    expect(await screen.findByText("armed, but the hotkeys did not register: use the buttons below")).toBeDefined();
+    expect(await screen.findByTitle("armed, but the hotkeys did not register: use the buttons below")).toBeDefined();
     const capture = screen.getByRole("group", { name: "Capture" });
     expect(within(capture).getByText("hotkeys failed")).toBeDefined();
     expect(within(capture).queryByText("idle")).toBeNull();

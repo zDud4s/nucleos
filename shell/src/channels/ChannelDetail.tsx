@@ -6,7 +6,7 @@ import "./detail.css";
  * The one frame of a channel's detail (System > Channels), shared by the sidecar channels
  * (`ChannelCard`) and the running configurations (Email, Voice, Calendar), so the two cannot drift:
  *
- * 1. a header: name, state, age and the about mark on the left, the actions on the right;
+ * 1. a header: name, its about mark, state and age on the left, the actions on the right;
  * 2. `ChannelTiles`: a row of equal-width stat tiles;
  * 3. `ChannelCards`: a balanced grid of bordered cards, each a `ChannelCardBox`.
  *
@@ -38,9 +38,9 @@ export function ChannelDetail({
       <div className="ui-panel-head chd-head">
         <div className="chd-id">
           <h2 className="ui-panel-title">{title}</h2>
+          {about}
           {state}
           {meta === undefined || meta === null ? null : <span className="chd-meta">{meta}</span>}
-          {about}
         </div>
         <div className="chd-actions">
           {actions}
@@ -64,7 +64,7 @@ export const ActionsSlot = createContext<HTMLElement | null>(null);
 export interface ChannelTile {
   term: string;
   value: ReactNode;
-  /** An about mark inside the tile, after the value. */
+  /** An about mark inside the tile, right after the term it explains. */
   tip?: ReactNode;
 }
 
@@ -74,16 +74,11 @@ export function ChannelTiles({ label, tiles }: { label: string; tiles: readonly 
     <dl className="chd-tiles" aria-label={label}>
       {tiles.map(({ term, value, tip }) => (
         <div key={term} className="chd-tile">
-          <dt>{term}</dt>
-          <dd>
-            {value}
-            {tip === undefined ? null : (
-              <>
-                {" "}
-                <Tip name={`About ${term.toLowerCase()}`} persist tip={tip} />
-              </>
-            )}
-          </dd>
+          <dt>
+            {term}
+            {tip === undefined ? null : <Tip name={`About ${term.toLowerCase()}`} persist tip={tip} />}
+          </dt>
+          <dd>{value}</dd>
         </div>
       ))}
     </dl>

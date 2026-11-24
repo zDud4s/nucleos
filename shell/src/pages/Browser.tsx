@@ -45,6 +45,7 @@ import {
   Select,
   Skeleton,
   StateBadge,
+  StateView,
   toastManager,
   Tip,
   Checkbox,
@@ -131,8 +132,14 @@ function SessionsHeader() {
   return (
     <PageHeader
       title="Web"
-      headline={headline(sessions.data, health.data?.subsystem ?? null)}
-      actions={health.data?.subsystem == null ? undefined : <StateBadge domain="pillar" state={health.data.subsystem.status} />}
+      actions={
+        health.data?.subsystem == null ? undefined : (
+          // The one-sentence reading is on demand: it was a prose line under the title.
+          <span title={headline(sessions.data, health.data.subsystem)}>
+            <StateBadge domain="pillar" state={health.data.subsystem.status} />
+          </span>
+        )
+      }
     />
   );
 }
@@ -178,16 +185,25 @@ function LiveSessions({
   const [watching, setWatching] = useState<number | null>(null);
 
   return (
-    <Panel title="Live sessions" aside={rows.length > 0 ? <Count n={rows.length} /> : undefined}>
-      {/* The empty line says where a session comes from, which is the next step; "nothing is open"
-          alone read as a list that failed to load. */}
+    <Panel
+      title="Live sessions"
+      aside={
+        rows.length > 0 ? (
+          <>
+            <Count n={rows.length} />
+            <Tip name="About live sessions" tip="Oldest first. A session asking for the wheel is answered on Waiting." />
+            <Link to="/waiting">Waiting</Link>
+          </>
+        ) : undefined
+      }
+    >
       {view.data !== undefined && rows.length === 0 && (
-        <Quiet says="No windows open">Open one above, or an agent will when it needs a browser.</Quiet>
-      )}
-      {rows.length > 0 && (
-        <p className="browser-note">
-          Oldest first. A session asking for the wheel is answered on <Link to="/waiting">Waiting</Link>.
-        </p>
+        <StateView
+          kind="empty"
+          size="inline"
+          title="No windows open"
+          detail="An agent opens one when it needs a browser"
+        />
       )}
       {view.isError && view.data === undefined && <MutationNote error={view.error} what="nothing is known about the open sessions" />}
       {view.data === undefined && !view.isError && <Skeleton label="Reading the open sessions" lines={3} />}

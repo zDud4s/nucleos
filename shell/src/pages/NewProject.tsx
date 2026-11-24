@@ -156,7 +156,7 @@ export function NewProject() {
         description={
           count === undefined
             ? undefined
-            : `${count === 0 ? "No project" : plural(count, "project")} on the roster: a new one always starts in shadow.`
+            : `${count === 0 ? "No project" : plural(count, "project")} on the roster`
         }
         size="lg"
       >
@@ -172,7 +172,22 @@ export function NewProject() {
               </div>
             </div>
           ) : null}
-          <Step n={1} label="The folder">
+          <Step
+            n={1}
+            label="The folder"
+            aside={
+              <Tip
+                name="About the folder"
+                tip={
+                  <span id={helpId}>
+                    An absolute path on this machine. Nothing is written until the last step. A new
+                    project always starts in shadow.
+                  </span>
+                }
+                persist
+              />
+            }
+          >
             {/* The field and its two answers on one line: Browse beside the path it fills, and Look —
                 the step's one action — last and solid. The step heading already says "The folder",
                 so the field's own label is for a screen reader only. */}
@@ -208,15 +223,6 @@ export function NewProject() {
               {/* Ghost: reading a folder is a look, not a decision. The one solid button on this
                   dialog is "Add it, in shadow", the write. */}
             </form>
-            <Tip
-              name="About the folder"
-              tip={
-                <span id={helpId}>
-                  An absolute path on this machine. Nothing is written until the last step.
-                </span>
-              }
-              persist
-            />
             {browseNote !== null && <ErrorNote>{browseNote}</ErrorNote>}
             {found.isError ? <WhyNot error={found.error} /> : null}
           </Step>
@@ -291,10 +297,13 @@ function Step({
   n,
   label,
   headingRef,
+  aside,
   children,
 }: {
   n: number;
   label: string;
+  /** Something that belongs on the heading's line, after its text (an ⓘ). */
+  aside?: ReactNode;
   /** Where focus goes when the step appears — see `Found`. */
   headingRef?: RefObject<HTMLHeadingElement | null>;
   children: ReactNode;
@@ -304,22 +313,25 @@ function Step({
       aria-label={label}
       className={`flex flex-col gap-3 ${n === 1 ? "" : "border-t border-border pt-5"}`}
     >
-      <h2
-        ref={headingRef}
-        tabIndex={headingRef === undefined ? undefined : -1}
-        className="np-step-title flex items-center gap-2 font-display text-sm font-semibold text-text"
-      >
-        <span
-          aria-hidden="true"
-          className="grid size-5 shrink-0 place-items-center rounded-full border border-border-strong font-mono text-xs text-text-muted"
+      <div className="flex items-center gap-1">
+        <h2
+          ref={headingRef}
+          tabIndex={headingRef === undefined ? undefined : -1}
+          className="np-step-title flex items-center gap-2 font-display text-sm font-semibold text-text"
         >
-          {n}
-        </span>
-        <span className="sr-only">
-          {n} of {STEPS}.{" "}
-        </span>
-        {label}
-      </h2>
+          <span
+            aria-hidden="true"
+            className="grid size-5 shrink-0 place-items-center rounded-full border border-border-strong font-mono text-xs text-text-muted"
+          >
+            {n}
+          </span>
+          <span className="sr-only">
+            {n} of {STEPS}.{" "}
+          </span>
+          {label}
+        </h2>
+        {aside}
+      </div>
       {children}
     </section>
   );

@@ -94,7 +94,7 @@ export function ChannelsView({ configs = [] }: { configs?: ChannelConfigEntry[] 
       <div className="ch-layout">
         <Panel
           title="Channels"
-          aside={
+          tip={
             routing.state !== "ok" ? <Tip name="Routing problem" persist tip={ROUTING[routing.state]} /> : undefined
           }
         >

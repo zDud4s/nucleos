@@ -379,9 +379,9 @@ describe("Feed - routine folds", () => {
 
     fireEvent.click(fold);
     expect(fold.getAttribute("aria-expanded")).toBe("true");
-    const finished = within(list).getByText("job finished");
+    // The row's pill is the short form; the whole label is its title.
+    const finished = within(list).getByTitle("job finished");
     expect(finished.className).toContain("ui-badge-info");
-    expect(finished.getAttribute("title")).toBe("job_finished");
   });
 });
 
@@ -726,9 +726,8 @@ describe("Feed - a kind this shell has no reading for", () => {
     await renderFeed();
     const list = await lines();
 
-    const mapped = within(list).getByText("job gate failed");
+    const mapped = within(list).getByTitle("job gate failed");
     expect(mapped.className).toContain("ui-badge-danger");
-    expect(mapped.getAttribute("title")).toBe("job_gate_failed");
     const unknown = within(list).getByText("nonesuch_kind");
     expect(unknown.className).toContain("ui-state-unmapped");
     expect(unknown.className).toContain("ui-badge-off");
@@ -762,11 +761,11 @@ describe("Feed - a kind this shell has no reading for", () => {
     await renderFeed();
     const list = await lines();
 
-    const skipped = within(list).getByText("team trigger did not fire");
+    const skipped = within(list).getByTitle("team trigger did not fire");
     expect(skipped.className).toContain("ui-badge-paused");
     expect(skipped.className).not.toContain("ui-state-unmapped");
     for (const label of ["team run settled", "team action settled"]) {
-      const badge = within(list).getByText(label);
+      const badge = within(list).getByTitle(label);
       expect(badge.className).toContain("ui-badge-info");
       expect(badge.className).not.toContain("ui-state-unmapped");
     }
@@ -859,7 +858,7 @@ describe("Feed - lines born of the voice supervisor", () => {
     useLines([withOrigin({ id: 1, kind: "job_gate_failed", summary: "old payload line", minutesAgo: 20 })]);
     await renderFeed();
     const found = await row("old payload line");
-    expect(found.textContent).toMatch(/job gate failed/);
+    expect(within(found).getByTitle("job gate failed")).toBeDefined();
     expect(await screen.findByRole("button", { name: /origin: voice/i })).toBeDefined();
   });
 });

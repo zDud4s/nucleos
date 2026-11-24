@@ -24,6 +24,12 @@ beforeEach(() => {
   localStorage.clear();
 });
 
+/** Opens the edit dialog, which holds the definition's form. */
+async function openEditor(): Promise<HTMLElement> {
+  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  return screen.findByRole("dialog", { name: "Edit agent" });
+}
+
 /** The whole app at a path, with the agent routes answered by `agentsFetch` and the rest by the shared fake. */
 async function openAgent(rows: Agent[], path: string, opts: Parameters<typeof agentsFetch>[1] = {}) {
   const shared = daemonFetch(daemonState());
@@ -69,8 +75,9 @@ describe("AgentDetail - the definition", () => {
   it("sends a PUT carrying every field, and toasts Agent saved", async () => {
     await openAgent([agent()], "/agents/copywriter");
 
-    fireEvent.change(await screen.findByLabelText("Speciality"), { target: { value: "writes long-form copy" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    const editor = await openEditor();
+    fireEvent.change(within(editor).getByLabelText("Speciality"), { target: { value: "writes long-form copy" } });
+    fireEvent.click(within(editor).getByRole("button", { name: "Save changes" }));
 
     expect(await screen.findByText("Agent saved")).toBeDefined();
     expect(daemon.apiFetch).toHaveBeenCalledWith(
@@ -92,7 +99,8 @@ describe("AgentDetail - the definition", () => {
   it("says why Save is off, and Revert restores the saved fields", async () => {
     await openAgent([agent()], "/agents/copywriter");
 
-    const name = (await screen.findByLabelText("Name")) as HTMLInputElement;
+    const editor = await openEditor();
+    const name = within(editor).getByLabelText("Name") as HTMLInputElement;
     fireEvent.change(name, { target: { value: "  " } });
     expect(screen.getByText("Needs a name")).toBeDefined();
     expect((screen.getByRole("button", { name: "Save changes" }) as HTMLButtonElement).disabled).toBe(true);
@@ -104,14 +112,14 @@ describe("AgentDetail - the definition", () => {
   it("keeps the saving consequence on the Save button's title", async () => {
     await openAgent([agent()], "/agents/copywriter");
 
-    const save = await screen.findByRole("button", { name: "Save changes" });
+    const save = within(await openEditor()).getByRole("button", { name: "Save changes" });
     expect(save.getAttribute("title")).toMatch(/reaches work that is already queued/i);
   });
 
   it("keeps the Model hint behind a tip beside the label", async () => {
     await openAgent([agent()], "/agents/copywriter");
 
-    expect(await screen.findByLabelText("Model")).toBeDefined();
+    expect(within(await openEditor()).getByLabelText("Model")).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "About model" }));
     expect(screen.getByText(/lets the engine choose/)).toBeDefined();
   });
@@ -119,10 +127,34 @@ describe("AgentDetail - the definition", () => {
   it("shows the save status only when there is one", async () => {
     await openAgent([agent()], "/agents/copywriter");
 
-    const name = (await screen.findByLabelText("Name")) as HTMLInputElement;
+    const name = within(await openEditor()).getByLabelText("Name") as HTMLInputElement;
     expect(screen.queryByText("Unsaved changes")).toBeNull();
     fireEvent.change(name, { target: { value: "copywriter 2" } });
     expect(screen.getByText("Unsaved changes")).toBeDefined();
+  });
+});
+
+describe("AgentDetail - the profile", () => {
+  it("reads the definition on the page, and keeps the form behind Edit", async () => {
+    await openAgent([agent({ model: "opus" })], "/agents/copywriter");
+
+    expect(await screen.findByText("You write short, punchy copy.")).toBeDefined();
+    expect(screen.getByText("opus")).toBeDefined();
+    expect(screen.queryByLabelText("Name")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await openEditor();
+    expect(screen.getByLabelText("Name")).toBeDefined();
+  });
+
+  it("closes the dialog once the save lands", async () => {
+    await openAgent([agent()], "/agents/copywriter");
+
+    const editor = await openEditor();
+    fireEvent.change(within(editor).getByLabelText("Speciality"), { target: { value: "writes long-form copy" } });
+    fireEvent.click(within(editor).getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 });
 
@@ -149,7 +181,7 @@ describe("AgentDetail - the model", () => {
   it("keeps a model the catalogue lacks as an extra option", async () => {
     await openAgent([agent({ model: "claude-legacy-3" })], "/agents/copywriter");
 
-    const select = (await screen.findByLabelText("Model")) as HTMLSelectElement;
+    const select = within(await openEditor()).getByLabelText("Model") as HTMLSelectElement;
     expect(select.value).toBe("claude-legacy-3");
     expect(within(select).getAllByRole("option").map((option) => option.textContent)).toEqual([
       "Default",
@@ -163,7 +195,7 @@ describe("AgentDetail - the model", () => {
   it("reads a null model as Default", async () => {
     await openAgent([agent({ model: null })], "/agents/copywriter");
 
-    expect(((await screen.findByLabelText("Model")) as HTMLSelectElement).value).toBe("");
+    expect((within(await openEditor()).getByLabelText("Model") as HTMLSelectElement).value).toBe("");
   });
 });
 
