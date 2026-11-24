@@ -16,6 +16,7 @@ use super::final_verify::{FINAL_FIX_KEY, is_gate_red};
 use super::ladder::{self, Kind, Spent, Step};
 use super::landing::{LandSettlement, apply_gate_verdict, claim_land};
 use super::model::JOB_TERMINAL_STATE;
+use super::relaunch::{RESOLVE_PREFIX, budget_refusal, relaunch_node};
 use super::store::{self, TreeJob};
 use crate::gate::GateOutcome;
 use crate::state::AppState;
@@ -36,6 +37,9 @@ pub(super) const LAND_ATTEMPTS_KEY: &str = "land_attempts";
 /// The key of `Manifest.extra` stamping (RFC 3339) when an escalated landing was first seen
 /// waiting on the conflict resolver.
 pub(super) const LAND_ESCALATED_SINCE: &str = "land_escalated_since";
+/// The key of `Manifest.extra` naming the landing request (`land_id`) the stamp above belongs to: a
+/// stamp of another request is a stale one and starts the grace again.
+pub(super) const LAND_ESCALATED_REQUEST: &str = "land_escalated_request";
 /// The key of `Branch.extra` naming the base's park decision a green dependent was announced for.
 pub(super) const BASE_WAIT_KEY: &str = "base_wait_noted";
 
@@ -463,6 +467,9 @@ pub(super) async fn land_allowed(
             Some(STATUS_OPEN) => {}
             Some(_) => {
                 job.manifest.extra.remove(LAND_ATTEMPTS_KEY);
+                // The grace of the answered park does not carry into the fresh allowance.
+                job.manifest.extra.remove(LAND_ESCALATED_SINCE);
+                job.manifest.extra.remove(LAND_ESCALATED_REQUEST);
                 // The answer is a fresh allowance for the fix of the integrated tip too.
                 job.manifest.extra.remove(FINAL_FIX_KEY);
                 persist(pool, job).await?;
@@ -501,6 +508,72 @@ pub(super) async fn land_allowed(
     Ok(false)
 }
 
+/// The prompt suffix of the resolve-conflict run of a landing: the root node merges the target into
+/// the feature branch.
+fn land_resolve_suffix(target: &str, reason: &str) -> String {
+    format!(
+        "\n\nThe landing of this tree conflicts with `{target}`, and no conflict resolver took it. This is a resolve-conflict run: in your worktree merge `{target}` into the feature branch, resolve every conflict keeping the intent of both sides, make sure the code still builds, commit, and finish the node again so the tree is landed. What the queue said:\n{}",
+        super::rescue::tail(reason, 1500)
+    )
+}
+
+/// Starts the root node again as a resolve-conflict run for a landing nobody resolved, as
+/// `merge_recovery::resolve_in_tree` does for a branch. `attempt` is the landing attempts counted so
+/// far, this one included. `Ok(false)` when the ladder's attempts are spent, the budget refuses a
+/// paid run or the node cannot be started: the caller asks the owner.
+async fn resolve_landing_in_tree(
+    state: &AppState,
+    job: &TreeJob,
+    target: &str,
+    attempt: i64,
+    reason: &str,
+) -> Result<bool, String> {
+    let pool = &state.pool;
+    let node = job.root_node_id.as_str();
+    let step = ladder::next_step(
+        Kind::Conflict,
+        Spent {
+            retries: (attempt - 1).max(0),
+            ..Spent::default()
+        },
+    );
+    if !matches!(step, Step::Retry { .. }) || budget_refusal(pool, node).await.is_some() {
+        return Ok(false);
+    }
+    let dead_run: Option<Option<String>> =
+        sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
+            .bind(node)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    let Some(dead_run) = dead_run.flatten() else {
+        return Ok(false);
+    };
+    let key = format!("{RESOLVE_PREFIX}land-{attempt}");
+    let suffix = land_resolve_suffix(target, reason);
+    if let Err(error) = relaunch_node(state, node, &dead_run, &key, Some(&suffix)).await {
+        tracing::warn!(job = %job.id, %error, "could not start the landing's resolve-conflict run");
+        return Ok(false);
+    }
+    let line = format!(
+        "{}: the landing conflicts and no resolver picked it up; a resolve-conflict run was started in the tree (attempt {attempt})",
+        job.goal
+    );
+    if let Err(error) = crate::feed::append(
+        pool,
+        job.project_id.as_deref(),
+        "work_tree_conflict",
+        &line,
+        None,
+        None,
+    )
+    .await
+    {
+        tracing::warn!(job = %job.id, %error, "could not announce the landing's resolve-conflict run");
+    }
+    Ok(true)
+}
+
 /// Whether `since` (RFC 3339) lies further back than `grace`.
 fn overdue(since: &str, grace: Duration) -> bool {
     chrono::DateTime::parse_from_rfc3339(since).is_ok_and(|since| {
@@ -532,17 +605,63 @@ pub(super) async fn after_settle(
                 .get(LAND_ESCALATED_SINCE)
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            let land_id = job.manifest.extra.get("land_id").and_then(Value::as_i64);
+            // The stamp counts only for the request it was made for.
+            let stamped_for = job
+                .manifest
+                .extra
+                .get(LAND_ESCALATED_REQUEST)
+                .and_then(Value::as_i64);
+            let since = since.filter(|_| land_id.is_some() && stamped_for == land_id);
             match since {
                 None => {
                     job.manifest
                         .extra
                         .insert(LAND_ESCALATED_SINCE.to_owned(), json!(now()));
+                    if let Some(id) = land_id {
+                        job.manifest
+                            .extra
+                            .insert(LAND_ESCALATED_REQUEST.to_owned(), json!(id));
+                    }
                     persist(pool, job).await
                 }
                 Some(since) if overdue(&since, RESOLVER_GRACE) => {
+                    // The ticket is opened before the row is settled: a settled row is no longer
+                    // an escalated merge the opener of `conflict:` tickets can see.
+                    let mut target = None;
+                    if let Some(id) = land_id {
+                        match crate::task_claims::machine::merge_of_request(pool, id).await {
+                            Ok(found) => target = found.map(|(_, _, target)| target),
+                            Err(error) => {
+                                tracing::warn!(job = %job.id, %error, "could not read the landing request");
+                            }
+                        }
+                        if let Err(error) =
+                            crate::task_claims::machine::open_land_conflict(pool, id, Utc::now())
+                                .await
+                        {
+                            tracing::warn!(job = %job.id, %error, "could not open the landing's conflict ticket");
+                        }
+                    }
                     match claim_land(pool, job).await.map_err(|e| e.to_string())? {
                         LandSettlement::NotLanded { .. } => {
                             job.manifest.extra.remove(LAND_ESCALATED_SINCE);
+                            job.manifest.extra.remove(LAND_ESCALATED_REQUEST);
+                            // One attempt is spent, and the tree resolves the conflict itself
+                            // before the owner is asked.
+                            let count = land_record(job)
+                                .get("count")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                + 1;
+                            if let Some(target) = &target
+                                && count < LAND_ATTEMPTS
+                                && resolve_landing_in_tree(state, job, target, count, &reason)
+                                    .await?
+                            {
+                                set_land_record(job, count, &reason);
+                                return persist(pool, job).await;
+                            }
                             let reason = format!(
                                 "the landing conflicts and no conflict resolver picked it up within {} minutes: {reason}",
                                 RESOLVER_GRACE.as_secs() / 60
@@ -558,6 +677,7 @@ pub(super) async fn after_settle(
                         // The resolver claimed it first, or it landed meanwhile.
                         LandSettlement::Pending | LandSettlement::Finished { .. } => {
                             job.manifest.extra.remove(LAND_ESCALATED_SINCE);
+                            job.manifest.extra.remove(LAND_ESCALATED_REQUEST);
                             persist(pool, job).await
                         }
                     }
@@ -567,10 +687,13 @@ pub(super) async fn after_settle(
         }
         LandSettlement::NotLanded { reason } => {
             job.manifest.extra.remove(LAND_ESCALATED_SINCE);
+            job.manifest.extra.remove(LAND_ESCALATED_REQUEST);
             count_land_attempt(pool, job, &reason, parks).await
         }
         LandSettlement::Pending => {
-            if job.manifest.extra.remove(LAND_ESCALATED_SINCE).is_some() {
+            let stamped = job.manifest.extra.remove(LAND_ESCALATED_SINCE).is_some();
+            job.manifest.extra.remove(LAND_ESCALATED_REQUEST);
+            if stamped {
                 persist(pool, job).await?;
             }
             Ok(())
