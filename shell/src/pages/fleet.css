@@ -90,6 +90,11 @@
   overflow: hidden;
 }
 
+/* The canvas runs to the window's edge: the notch strip is not reserved here, the folded notch floats over it. */
+.app-main-notched:has(> .app-page > .ui-page-transition > .fleet-stage) {
+  padding-right: 0;
+}
+
 /* `PageTransition` wraps the route: the wrapper carries the height and the column. */
 .app-page:has(> .ui-page-transition > .fleet-stage) > .ui-page-transition {
   display: flex;

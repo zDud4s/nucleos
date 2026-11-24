@@ -2070,9 +2070,16 @@ ol.ui-well {
   fill: currentColor;
 }
 
+/* Opt-in brand colour (`tone="brand"`); the fill comes from the provider tokens. */
+.ui-provider-mark[data-brand="claude"] { fill: var(--provider-claude-ink); }
+.ui-provider-mark[data-brand="codex"] { fill: var(--provider-codex-ink); }
+.ui-provider-mark[data-brand="gemini"] { fill: var(--provider-gemini-ink); }
+.ui-provider-mark[data-brand="local"] { fill: var(--provider-local-ink); }
+
 /* The stand-in for a provider with no mark: its initial, in the face the rest of the notch uses. */
 .ui-provider-mark-initial {
-  fill: currentColor;
+  /* Inherit the svg's fill, so a brand tone (`data-brand="local"`) reaches the glyph too. */
+  fill: inherit;
   font-family: var(--font-mono);
   /* In the path data's own 24x24 box, so it scales with the glyph rather than with the page: at
      `ProviderMark`'s 14px this draws at about 10. A letter inks nothing near the corners of its

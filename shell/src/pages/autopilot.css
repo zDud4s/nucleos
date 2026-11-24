@@ -31,6 +31,11 @@
   scroll-margin-top: calc(var(--hit-min) * 2 + var(--space-5));
 }
 
+/* A sheet trigger sits at the block's left edge, not stretched or centred. */
+.ap-block > .ui-button-quiet {
+  align-self: flex-start;
+}
+
 /* Panels inside a folded group keep the group's rhythm: without it the "Judge verdicts" label sat
    on the Judge card above it. */
 .ap-sections .ui-disclosure-region > * + * {

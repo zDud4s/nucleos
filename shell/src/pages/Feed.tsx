@@ -4,7 +4,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { rowMotion } from "../lib/motion";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { Activity, ChevronDown, ChevronRight, ClipboardCheck, Mail } from "lucide-react";
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { isApiRefusal } from "../data/client";
 import { keys } from "../data/keys";
@@ -1264,7 +1264,7 @@ const FeedLine = memo(function FeedLine({
         {clockText(Date.parse(entry.created_at))}
       </time>
       <div className="feed-line-kind">
-        <KindBadge kind={entry.kind} />
+        <KindBadge kind={entry.kind} short />
         {/* One kind, five situations — and budget and slot contention ask for
             opposite answers. The reading comes from the one non-collapsing map
             rather than from this page. */}
@@ -1304,22 +1304,27 @@ const FeedLine = memo(function FeedLine({
 function LineLink({ entry }: { entry: FeedEntry }) {
   if (entry.kind === "promotion_ready") {
     return (
-      <Link to="/autopilot" className="feed-link feed-link-action">
-        Review in Autopilot
+      <Link to="/autopilot" className="feed-link feed-link-action" aria-label="Review in Autopilot" title="Review in Autopilot">
+        <ClipboardCheck aria-hidden="true" size={16} strokeWidth={2} />
       </Link>
     );
   }
   if (entry.kind === "email_urgent") {
     return (
-      <Link to="/mail" className="feed-link feed-link-action">
-        Open Mail
+      <Link to="/mail" className="feed-link feed-link-action" aria-label="Open Mail" title="Open Mail">
+        <Mail aria-hidden="true" size={16} strokeWidth={2} />
       </Link>
     );
   }
   if (entry.run_id !== null) {
     return (
-      <Link to={`/runs/${entry.run_id}`} className="feed-link feed-link-run">
-        run {entry.run_id}
+      <Link
+        to={`/runs/${entry.run_id}`}
+        className="feed-link feed-link-action feed-link-run"
+        aria-label={`run ${String(entry.run_id)}`}
+        title={`run ${String(entry.run_id)}`}
+      >
+        <Activity aria-hidden="true" size={16} strokeWidth={2} />
       </Link>
     );
   }

@@ -13,7 +13,7 @@ import {
 import { isApiRefusal } from "../../data/client";
 import { resetsIn } from "../../chats/AccountChip";
 import { percentText } from "../../lib/format";
-import { Badge, Button, ErrorNote, Field, RefusalNote, Select, Skeleton, StateView, Tip } from "../../ui";
+import { Button, ErrorNote, Field, PlayerCard, ProviderMark, RefusalNote, Select, Skeleton, StateView, Tip } from "../../ui";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -35,17 +35,13 @@ export function defaultOptions(accounts: PoolAccount[]): { value: string; label:
   ];
 }
 
-/** One usage window as a meter: its name, the percent, and when it resets if the provider said. */
+/** One usage window as a gauge: its name over a bar. The figure itself is a stat of the card. */
 function Meter({ account, name }: { account: PoolAccount; name: string }) {
   const window = windowOf(account, name);
   const fraction = window?.used_fraction ?? null;
-  const reset = resetsIn(window?.resets_at);
   return (
     <div className="ac-meter" title={window?.resets_at ? `Resets ${window.resets_at}` : undefined}>
-      <div className="ac-meter-head">
-        <span className="ac-meter-name">{name}</span>
-        <span>{percentText(fraction)}</span>
-      </div>
+      <span className="ac-meter-name">{name}</span>
       <div
         className={`ac-bar-track${window?.stale ? " ac-stale" : ""}`}
         role="progressbar"
@@ -56,7 +52,6 @@ function Meter({ account, name }: { account: PoolAccount; name: string }) {
       >
         <div className="ac-bar-fill" style={{ width: `${Math.min(100, Math.round((fraction ?? 0) * 100))}%` }} />
       </div>
-      {reset !== null ? <span className="ac-meter-reset">resets in {reset}</span> : null}
     </div>
   );
 }
@@ -106,43 +101,65 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
   const seven = windowOf(account, "7d")?.used_fraction ?? null;
   const measured = five !== null || seven !== null;
 
-  return (
-    <article className="ac-card" aria-label={`${account.label} account`}>
-      <header className="ac-card-head">
-        <div className="ac-card-title">
-          <span className="ac-engine-tag">{engineName(account.engine)}</span>
-          {renaming === null ? <strong className="ac-card-label">{account.label}</strong> : null}
-        </div>
-        <Badge tone={STATE_TONE[account.state]}>{STATE_TEXT[account.state]}</Badge>
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            className="ui-icon-button"
-            aria-label={`Actions for ${account.label}`}
-            title={`Actions for ${account.label}`}
-          >
-            <MoreHorizontal className="ui-icon-button-glyph" strokeWidth={1.5} aria-hidden="true" />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="ac-menu">
-            <DropdownMenuItem onSelect={() => setRenaming(account.label)}>Rename</DropdownMenuItem>
-            <DropdownMenuItem onSelect={signIn}>{isToken ? "Replace token" : "Redo login"}</DropdownMenuItem>
-            {account.state === "needs_login" ? null : (
-              <DropdownMenuItem onSelect={() => setConfirmLogout(true)}>Log out</DropdownMenuItem>
-            )}
-            {account.state === "paused" ? (
-              <DropdownMenuItem onSelect={() => resume.mutate(account.id, { onError: fail })}>Resume</DropdownMenuItem>
-            ) : (
-              <DropdownMenuItem onSelect={() => pause.mutate(account.id, { onError: fail })}>Pause</DropdownMenuItem>
-            )}
-            {account.is_default ? null : (
-              <>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem variant="destructive" onSelect={() => tryRemove(false)}>Remove</DropdownMenuItem>
-              </>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </header>
+  const reset = resetsIn(windowOf(account, "5h")?.resets_at);
+  const menu = (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        className="ui-icon-button"
+        aria-label={`Actions for ${account.label}`}
+        title={`Actions for ${account.label}`}
+      >
+        <MoreHorizontal className="ui-icon-button-glyph" strokeWidth={1.5} aria-hidden="true" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="ac-menu">
+        <DropdownMenuItem onSelect={() => setRenaming(account.label)}>Rename</DropdownMenuItem>
+        <DropdownMenuItem onSelect={signIn}>{isToken ? "Replace token" : "Redo login"}</DropdownMenuItem>
+        {account.state === "needs_login" ? null : (
+          <DropdownMenuItem onSelect={() => setConfirmLogout(true)}>Log out</DropdownMenuItem>
+        )}
+        {account.state === "paused" ? (
+          <DropdownMenuItem onSelect={() => resume.mutate(account.id, { onError: fail })}>Resume</DropdownMenuItem>
+        ) : (
+          <DropdownMenuItem onSelect={() => pause.mutate(account.id, { onError: fail })}>Pause</DropdownMenuItem>
+        )}
+        {account.is_default ? null : (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onSelect={() => tryRemove(false)}>Remove</DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
 
+  return (
+    <PlayerCard
+      as="article"
+      className="ac-card"
+      aria-label={`${account.label} account`}
+      tone={STATE_TONE[account.state]}
+      provider={account.engine}
+      figure={{ value: percentText(five), unit: "5h used" }}
+      art={<ProviderMark provider={account.engine} size={44} tone="brand" />}
+      corner={menu}
+      name={renaming === null ? <span className="ac-card-label">{account.label}</span> : <span aria-hidden="true">&nbsp;</span>}
+      sub={<span className="ac-engine-tag">{engineName(account.engine)}</span>}
+      stats={[
+        { label: "7 days", title: "Share of the seven-day window used", value: percentText(seven) },
+        { label: "Resets in", title: "Time until the five-hour window resets", value: reset ?? "—" },
+        { label: "Live sessions", title: "Live sessions on this account", value: account.live_sessions },
+        { label: "State", value: STATE_TEXT[account.state] },
+      ]}
+      foot={
+        account.state === "needs_login" ? (
+          <Button variant="primary" onClick={signIn} disabled={relogin.isPending}>
+            {isToken ? "Replace token" : "Sign in"}
+          </Button>
+        ) : account.state === "paused" ? (
+          <Button variant="primary" onClick={() => resume.mutate(account.id, { onError: fail })}>Resume</Button>
+        ) : undefined
+      }
+    >
       {renaming !== null ? (
         <form
           className="ac-rename"
@@ -191,7 +208,7 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
       )}
 
       {account.live_sessions > 0 ? (
-        <p className="ac-muted">
+        <p className="sr-only">
           {account.live_sessions} live session{account.live_sessions === 1 ? "" : "s"}
         </p>
       ) : null}
@@ -216,20 +233,15 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
           <Button onClick={() => setConfirmLogout(false)}>Keep</Button>
         </div>
       ) : null}
-
-      {account.state === "needs_login" ? (
-        <div className="ac-card-primary">
-          <Button variant="primary" onClick={signIn} disabled={relogin.isPending}>
-            {isToken ? "Replace token" : "Sign in"}
-          </Button>
-        </div>
-      ) : account.state === "paused" ? (
-        <div className="ac-card-primary">
-          <Button variant="primary" onClick={() => resume.mutate(account.id, { onError: fail })}>Resume</Button>
-        </div>
-      ) : null}
-    </article>
+    </PlayerCard>
   );
+}
+
+/** Accounts grouped by engine, in the order each engine first appears. */
+function groupByEngine(accounts: PoolAccount[]): [string, PoolAccount[]][] {
+  const groups = new Map<string, PoolAccount[]>();
+  for (const account of accounts) groups.set(account.engine, [...(groups.get(account.engine) ?? []), account]);
+  return [...groups.entries()];
 }
 
 /** System > Accounts: the pool's default, its accounts as cards, and the way to add one. */
@@ -257,19 +269,22 @@ export function AccountsView() {
   return (
     <div className="ac-page">
       <div className="ac-toolbar">
-        <Field
-          label="Default account"
-          helper={<Tip name="About the default account" persist tip="Used when a chat's account chip is on Auto." />}
-        >
-          <Select
-            value={options.some((o) => o.value === current) ? current : "auto"}
-            onChange={(event) => setDefault.mutate(event.target.value)}
-          >
-            {options.map((o) => (
-              <option key={o.value} value={o.value}>{o.label}</option>
-            ))}
-          </Select>
-        </Field>
+        <div className="ac-default">
+          <span className="ac-default-label">
+            <span className="ui-field-label" aria-hidden="true">Default account</span>
+            <Tip name="About the default account" persist tip="Used when a chat's account chip is on Auto." />
+          </span>
+          <Field label="Default account" labelHidden>
+            <Select
+              value={options.some((o) => o.value === current) ? current : "auto"}
+              onChange={(event) => setDefault.mutate(event.target.value)}
+            >
+              {options.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </Select>
+          </Field>
+        </div>
         <Button variant="primary" onClick={() => setAdding(true)}>+ Add account</Button>
       </div>
       {setDefault.isError ? <div role="alert" className="ac-error">The default could not be saved.</div> : null}
@@ -277,9 +292,19 @@ export function AccountsView() {
       {list.length === 0 ? (
         <StateView kind="empty" size="inline" title="No accounts yet" />
       ) : (
-        <div className="ac-grid">
-          {list.map((account) => (
-            <AccountCard key={account.id} account={account} onLogin={setLogin} />
+        <div className="ac-groups">
+          {groupByEngine(list).map(([engine, members]) => (
+            <section key={engine} className="ac-group" aria-label={`${engineName(engine)} accounts`}>
+              <h3 className="ac-group-head">
+                <ProviderMark provider={engine} size={16} tone="brand" />
+                <span>{engineName(engine)}</span>
+              </h3>
+              <div className="ac-grid">
+                {members.map((account) => (
+                  <AccountCard key={account.id} account={account} onLogin={setLogin} />
+                ))}
+              </div>
+            </section>
           ))}
         </div>
       )}

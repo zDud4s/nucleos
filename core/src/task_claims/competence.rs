@@ -588,7 +588,7 @@ pub async fn declined_set(
 ) -> sqlx::Result<HashSet<(HolderKind, String)>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT holder_kind, holder_id FROM task_claim_events
-         WHERE task_id = ? AND event IN ('declined', 'ceded')
+         WHERE task_id = ? AND event IN ('declined', 'ceded', 'offer_expired')
            AND holder_kind IS NOT NULL AND holder_id IS NOT NULL",
     )
     .bind(task_id)

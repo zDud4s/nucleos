@@ -277,7 +277,7 @@ describe("the roster", () => {
     await openRoster([fine("alpha"), fine("beta")]);
     await screen.findByRole("region", { name: "Quiet" });
 
-    // The sidebar brand band also says "2 projects", so the headline is one of several matches.
+    // The sidebar also says "2 projects", so the headline is one of several matches.
     expect(screen.getAllByText("2 projects").length).toBeGreaterThan(0);
     expect(screen.queryByText(/to review/)).toBeNull();
   });
