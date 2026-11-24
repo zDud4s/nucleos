@@ -155,7 +155,7 @@ export interface UploadReport {
   saved: UploadSaved[];
   refusals: UploadRefusal[];
   skipped: string[];
-  /** How many older copies a Replace moved to Recently deleted. */
+  /** How many older copies a Replace moved to the trash. */
   replaced: number;
 }
 
