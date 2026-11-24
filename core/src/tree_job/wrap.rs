@@ -101,14 +101,18 @@ const TRANSIENT: Chain = Chain {
     question: transient_question,
     own_cap: TRANSIENT_CAP,
 };
-/// The relaunches after a weekly quota reset (spec B10): the wait is the reset itself, so the chain
-/// has no cap and spends nothing.
+/// The relaunches after a weekly quota reset (spec B10): the wait is the reset itself. The chain is
+/// bounded (P0 spend brake): `QUOTA_CHAIN_CAP` links since the owner's last answer, then it parks.
 const QUOTA: Chain = Chain {
     prefix: QUOTA_PREFIX,
     kind: None,
     question: transient_question,
-    own_cap: i64::MAX,
+    own_cap: QUOTA_CHAIN_CAP,
 };
+/// Quota links allowed since the owner's last answer before the branch parks and asks.
+const QUOTA_CHAIN_CAP: i64 = 6;
+/// Minimum spacing between two quota relaunches of one node.
+const QUOTA_MIN_SPACING_SECS: i64 = 15 * 60;
 /// How long a weekly limit whose message names no readable reset is waited, from the run's end.
 const QUOTA_UNKNOWN_RESET_WAIT_SECS: i64 = 3600;
 /// Added to the named reset, so the relaunch does not land in the second the limit lifts.
@@ -558,6 +562,32 @@ async fn relaunch_or_stop(
         // A relaunch the ladder spaces out waits for the end of the run it follows.
         if !after.is_zero() && Utc::now() < run_ended_at(pool, dead_run).await + after {
             return Ok(false);
+        }
+        if chain.prefix == QUOTA_PREFIX {
+            // While the account-wide limit pause stands, hold: no relaunch and no link.
+            if let Ok(Some(until)) = crate::execution::runs::limit_brake::paused_until(pool).await
+                && until > Utc::now()
+            {
+                return Ok(false);
+            }
+            // A newer quota link than the minimum spacing defers this relaunch.
+            let newest: Option<String> = sqlx::query_scalar(
+                "SELECT created_at FROM tree_launches \
+                 WHERE node_id = ? AND key LIKE ? ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(node_id)
+            .bind(format!("{}%", chain.prefix))
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            let newest = newest
+                .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+                .map(|at| at.with_timezone(&Utc));
+            if newest.is_some_and(|at| {
+                Utc::now() < at + chrono::Duration::seconds(QUOTA_MIN_SPACING_SECS)
+            }) {
+                return Ok(false);
+            }
         }
         match budget_gate(pool, node_id).await {
             // An automatic relaunch spends: past the tree's limit the owner is asked once (the
@@ -1623,6 +1653,98 @@ mod tests {
         assert!(asked.is_empty(), "{asked:?}");
         let resume = quota_resume_at(&state.pool, "67").await.unwrap().unwrap();
         assert!(resume < now);
+    }
+
+    /// Backdates every stored launch of the node under `prefix` to `ago` before now.
+    async fn age_links(state: &AppState, node_id: &str, prefix: &str, ago: chrono::Duration) {
+        sqlx::query("UPDATE tree_launches SET created_at = ? WHERE node_id = ? AND key LIKE ?")
+            .bind((chrono::Utc::now() - ago).to_rfc3339())
+            .bind(node_id)
+            .bind(format!("{prefix}%"))
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+
+    /// A node whose weekly-limit reset has passed, so the quota relaunch is due.
+    async fn seed_quota_due(state: &AppState, run_id: i64) {
+        seed_node(state, Some("building"), "open", NODE, Some(run_id)).await;
+        seed_launch(state, NODE).await;
+        let now = chrono::Utc::now();
+        seed_weekly_limit_run(
+            state,
+            run_id,
+            now - chrono::Duration::hours(5),
+            now - chrono::Duration::hours(4),
+        )
+        .await;
+    }
+
+    /// P0 spend brake: the quota chain is bounded. Six links since the owner's last answer is the
+    /// cap; the 7th relaunch parks the branch and asks instead of launching.
+    #[tokio::test]
+    async fn quota_chain_parks_after_six_links() {
+        let state = state().await;
+        seed_quota_due(&state, 70).await;
+        chain_links(&state, NODE, "quota-old", 6).await;
+        age_links(&state, NODE, "quota-old", chrono::Duration::hours(2)).await;
+
+        tick(&state).await;
+        tick(&state).await;
+
+        assert_eq!(launches(&state, NODE, "quota-").await, 6, "no 7th link");
+        let (branch, asked) = parked_and_asked(&state).await;
+        assert_eq!(branch, "parked");
+        assert_eq!(asked.len(), 1, "asked once: {asked:?}");
+    }
+
+    /// Quota relaunches are spaced at least 15 minutes apart: a link newer than that defers.
+    #[tokio::test]
+    async fn quota_relaunch_waits_15_minutes() {
+        let state = state().await;
+        seed_quota_due(&state, 71).await;
+        prior_link(&state, NODE, "quota-old-1").await;
+        age_links(&state, NODE, "quota-old", chrono::Duration::minutes(5)).await;
+
+        tick(&state).await;
+
+        assert_eq!(launches(&state, NODE, "quota-").await, 1, "deferred");
+
+        age_links(&state, NODE, "quota-old", chrono::Duration::minutes(20)).await;
+        tick(&state).await;
+
+        assert_eq!(
+            launches(&state, NODE, "quota-").await,
+            2,
+            "due after 20 min"
+        );
+    }
+
+    /// While the account-wide limit pause stands, no quota relaunch happens and no link is counted.
+    ///
+    /// Control: the identical `seed_quota_due` setup without a pause launches one `quota-` link
+    /// (`after_the_reset_the_node_resumes_without_spending_attempts`). The hold itself is already
+    /// provided by `limit_brake::gate` in `runs/create.rs`, which refuses the relaunch's run before
+    /// anything is claimed, so this test pins that behavior rather than being a RED.
+    #[tokio::test]
+    async fn quota_relaunch_held_while_paused() {
+        let state = state().await;
+        seed_quota_due(&state, 72).await;
+        crate::execution::runs::limit_brake::record_pause(
+            &state.pool,
+            chrono::Utc::now() + chrono::Duration::minutes(30),
+        )
+        .await
+        .unwrap();
+
+        tick(&state).await;
+        tick(&state).await;
+
+        assert_eq!(all_launches(&state, NODE).await, 0, "held, no link");
+        assert_eq!(launches(&state, NODE, "quota-").await, 0, "no quota link");
+        let (branch, asked) = parked_and_asked(&state).await;
+        assert_eq!(branch, "building", "{asked:?}");
+        assert!(asked.is_empty(), "{asked:?}");
     }
 
     /// A weekly limit whose message names no reset is re-checked an hour after the run ended.

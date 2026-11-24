@@ -258,6 +258,55 @@ impl CommandRunner for ClaudeCliRunner {
 
     async fn run_prompt_with_turns(
         &self,
+        request: RunRequest,
+        session_tx: UnboundedSender<String>,
+        transcript: std::sync::Arc<std::sync::Mutex<String>>,
+        context_fill: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
+        turn_events: Option<UnboundedSender<TurnEvent>>,
+    ) -> std::io::Result<RunOutcome> {
+        use crate::execution::runs::limit_brake;
+        // The exec gate: every claude process start passes it. No installed pool = fail open.
+        let Some(pool) = limit_brake::installed_pool() else {
+            return self
+                .exec_cli(request, session_tx, transcript, context_fill, turn_events)
+                .await;
+        };
+        let settings = crate::accounts::settings::current();
+        let limits = limit_brake::Limits {
+            max_per_hour: settings.max_claude_runs_per_hour,
+            max_per_day: settings.max_claude_runs_per_day,
+        };
+        let admitted = limit_brake::admit(&pool, chrono::Utc::now(), "claude", limits)
+            .await
+            .map_err(std::io::Error::other)?;
+        // Dropped mid-way (wall-clock timeout, cancel, abort), the guard records `error`.
+        let guard = admitted.map(|id| limit_brake::LaunchGuard::new(pool.clone(), id));
+        let result = self
+            .exec_cli(request, session_tx, transcript, context_fill, turn_events)
+            .await;
+        if let Some(guard) = guard {
+            guard.finish(outcome_errored(&result)).await;
+        }
+        result
+    }
+}
+
+/// Whether an exec counts as errored in the launch ledger: it never ran, exited non-zero, or ended
+/// on the plan's usage limit.
+fn outcome_errored(result: &std::io::Result<RunOutcome>) -> bool {
+    match result {
+        Err(_) => true,
+        Ok(outcome) => {
+            outcome.exit_code != 0
+                || usage_limit_reset(&outcome.stdout, chrono::Utc::now()).is_some()
+        }
+    }
+}
+
+impl ClaudeCliRunner {
+    /// The CLI process itself, without the exec gate.
+    async fn exec_cli(
+        &self,
         mut request: RunRequest,
         session_tx: UnboundedSender<String>,
         transcript: std::sync::Arc<std::sync::Mutex<String>>,
@@ -983,6 +1032,79 @@ mod tests {
                     )
                     .await;
                 assert!(outcome.is_err(), "the missing binary fails the spawn");
+            });
+        assert_eq!(launches, 1);
+    }
+
+    fn test_runner() -> ClaudeCliRunner {
+        ClaudeCliRunner {
+            model: "claude-sonnet-5".to_string(),
+            plan_model: None,
+            review_model: None,
+            resolve_model: None,
+            resolve_effort: None,
+        }
+    }
+
+    /// A refusal from the exec gate is an `Err("try later: ...")` and nothing is launched.
+    #[test]
+    fn refused_exec_returns_try_later_and_spawns_nothing() {
+        let runner = test_runner();
+        let launches =
+            super::super::request::launches_with_missing_bin("NUCLEOS_CLAUDE_BIN", async {
+                use crate::execution::runs::limit_brake;
+                let pool = crate::testdb::fresh_pool().await;
+                limit_brake::record_pause(&pool, chrono::Utc::now() + chrono::Duration::hours(1))
+                    .await
+                    .unwrap();
+                let (session_tx, _session_rx) = tokio::sync::mpsc::unbounded_channel();
+                let transcript = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+
+                let outcome = limit_brake::with_test_pool(
+                    pool,
+                    runner.run_prompt(
+                        super::super::request::neutral_request("hello"),
+                        session_tx,
+                        transcript,
+                    ),
+                )
+                .await;
+
+                let error = outcome.expect_err("a paused gate refuses the exec");
+                assert!(error.to_string().contains("try later"), "{error}");
+            });
+        assert_eq!(launches, 0, "a refused exec never reaches the CLI door");
+    }
+
+    /// An admitted exec leaves its ledger row finished with the outcome. The missing binary makes
+    /// the exec fail, and a failed exec is recorded as `error`.
+    #[test]
+    fn finished_exec_updates_its_ledger_row() {
+        let runner = test_runner();
+        let launches =
+            super::super::request::launches_with_missing_bin("NUCLEOS_CLAUDE_BIN", async {
+                use crate::execution::runs::limit_brake;
+                let pool = crate::testdb::fresh_pool().await;
+                let (session_tx, _session_rx) = tokio::sync::mpsc::unbounded_channel();
+                let transcript = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+
+                let outcome = limit_brake::with_test_pool(
+                    pool.clone(),
+                    runner.run_prompt(
+                        super::super::request::neutral_request("hello"),
+                        session_tx,
+                        transcript,
+                    ),
+                )
+                .await;
+                assert!(outcome.is_err(), "the missing binary fails the exec");
+
+                let rows: Vec<(i64, Option<String>)> =
+                    sqlx::query_as("SELECT user_turn, outcome FROM claude_launches")
+                        .fetch_all(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(rows, vec![(0, Some("error".to_string()))]);
             });
         assert_eq!(launches, 1);
     }

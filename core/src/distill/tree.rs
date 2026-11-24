@@ -324,11 +324,14 @@ pub async fn sweep_trees(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<
 }
 
 /// Model calls made since the start of the UTC day of `now`: rows closed `done` without an error
-/// note. A row closed `nothing: ...`, `gone`, `ingest` or `disabled` never asked the model.
+/// note, plus the `attempts` of rows closed `failed` (each failed attempt asked the model too). A
+/// row closed `nothing: ...`, `gone`, `ingest` or `disabled` never asked the model.
 pub(super) async fn model_calls_today(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<i64> {
     sqlx::query_scalar(
-        "SELECT COUNT(*) FROM distill_queue
-          WHERE status = 'done' AND error IS NULL AND finished_at >= ?",
+        "SELECT COALESCE(SUM(CASE WHEN status = 'failed' THEN attempts ELSE 1 END), 0)
+           FROM distill_queue
+          WHERE ((status = 'done' AND error IS NULL) OR status = 'failed')
+            AND finished_at >= ?",
     )
     .bind(day_start(now).to_rfc3339())
     .fetch_one(pool)
@@ -1064,6 +1067,34 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    /// P0 spend brake: a failed attempt asked the model too, so it counts toward the daily cap;
+    /// counting only `done` rows let a failing queue retry without bound.
+    #[tokio::test]
+    async fn model_calls_today_counts_failed_attempts() {
+        let now = Utc::now();
+        let pool = crate::testdb::fresh_pool().await;
+        seed_done(&pool, 1, None, now).await;
+        // A row that exhausted 3 attempts today, and one that failed 2 days ago.
+        for (job, at) in [(2, now), (3, now - Duration::days(2))] {
+            sqlx::query(
+                "INSERT INTO distill_queue (cause, project_id, job_id, status, attempts, error,
+                                            created_at, finished_at)
+                 VALUES ('job_landed', 'alpha', ?, 'failed', 3, 'boom', ?, ?)",
+            )
+            .bind(job)
+            .bind(at.to_rfc3339())
+            .bind(at.to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            crate::distill::model_calls_today(&pool, now).await.unwrap(),
+            4
+        );
     }
 
     #[tokio::test]
