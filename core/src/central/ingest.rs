@@ -476,6 +476,8 @@ mod tests {
         };
         let (_, first_seq) = stored(pool.clone()).await;
 
+        // The outbox seq is unix-millis: let one millisecond pass so the second push is strictly newer.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         sqlx::query("UPDATE runs SET status = 'completed' WHERE id = ?")
             .bind(id)
             .execute(&pool)
@@ -487,6 +489,55 @@ mod tests {
         assert!(
             payload.contains("completed"),
             "the central kept a stale row: {payload}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_seq_ahead_of_the_clock_survives_the_ack() {
+        let pool = crate::testdb::fresh_pool().await;
+        crate::central::meta_set(&pool, crate::central::LINK_KEY, "{}")
+            .await
+            .unwrap();
+        let id = sqlx::query(
+            "INSERT INTO runs (prompt, status, created_at) VALUES ('p', 'running', 't')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let queued_seq = |pool: SqlitePool| async move {
+            sqlx::query_scalar::<_, i64>("SELECT seq FROM outbox WHERE kind = 'runs'")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let mut seen = vec![queued_seq(pool.clone()).await];
+        // Many changes in one burst push seq well past the clock.
+        for _ in 0..50 {
+            sqlx::query("UPDATE runs SET cost_usd = COALESCE(cost_usd, 0) + 1 WHERE id = ?")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            seen.push(queued_seq(pool.clone()).await);
+        }
+        push_outbox(&pool).await;
+        let gone: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(gone, 0, "the ack should have deleted the outbox row");
+
+        sqlx::query("UPDATE runs SET status = 'completed' WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let after = queued_seq(pool.clone()).await;
+        let highest = *seen.iter().max().unwrap();
+        assert!(
+            after > highest,
+            "seq {after} after the ack is not above the earlier {highest}"
         );
     }
 }

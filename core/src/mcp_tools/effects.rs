@@ -372,6 +372,7 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     // `WritesOwn`: it enqueues work on this machine's own verification queue and writes its own
     // ticket and cache rows; nothing leaves the machine. `verify_status` only reads that ticket.
     ("verify", ToolEffect::WritesOwn),
+    ("verify_cancel", ToolEffect::WritesOwn),
     ("verify_status", ToolEffect::ReadsOwn),
     ("wait_advice", ToolEffect::ReadsOwn),
     ("web_read", ToolEffect::ReadsUntrusted),

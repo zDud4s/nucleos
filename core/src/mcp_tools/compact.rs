@@ -354,6 +354,22 @@ pub fn summarize_tree(status: Value, node_id: Option<&str>) -> Value {
         })
         .unwrap_or_default();
     out.insert("open_decisions".to_owned(), Value::Array(decisions));
+    if let Some(pending) = status.get("pending_starts").and_then(Value::as_array)
+        && !pending.is_empty()
+    {
+        // `get_tree` already orders them by `queued_at`; the reason is clipped like a question.
+        let rows: Vec<Value> = pending
+            .iter()
+            .map(|p| {
+                json!({
+                    "name": p.get("name"),
+                    "since": p.get("since"),
+                    "reason": text_of(p.get("reason"), 300),
+                })
+            })
+            .collect();
+        out.insert("pending_starts".to_owned(), Value::Array(rows));
+    }
     if let Some(refusals) = status.get("start_refusals").and_then(Value::as_array) {
         let recent: Vec<Value> = refusals
             .iter()
@@ -568,6 +584,30 @@ mod tests {
         assert_eq!(branches[0]["kind"], json!("leaf"));
         assert!(branches[0]["reason"].as_str().unwrap().contains("chars]"));
         assert!(out["goal"].as_str().unwrap().len() < 600);
+    }
+
+    #[test]
+    fn tree_summary_carries_pending_starts_clipped_and_omits_them_when_empty() {
+        assert!(
+            summarize_tree(big_tree(), None)
+                .get("pending_starts")
+                .is_none()
+        );
+
+        let mut tree = big_tree();
+        tree["pending_starts"] = json!([
+            {"name": "api", "since": "2026-11-21T09:00:00Z", "reason": "r".repeat(2000)},
+            {"name": "ui", "since": null, "reason": null},
+        ]);
+        let out = summarize_tree(tree, None);
+
+        let pending = out["pending_starts"].as_array().unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0]["name"], json!("api"));
+        assert_eq!(pending[0]["since"], json!("2026-11-21T09:00:00Z"));
+        assert!(pending[0]["reason"].as_str().unwrap().len() < 600);
+        assert_eq!(pending[1]["since"], Value::Null);
+        assert_eq!(pending[1]["reason"], Value::Null);
     }
 
     #[test]
