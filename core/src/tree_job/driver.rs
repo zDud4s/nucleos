@@ -349,6 +349,32 @@ pub(super) struct NodeReport {
     result: Option<String>,
 }
 
+/// Whether the node has a `done` report, from any of its runs, that still stands: one recorded after
+/// the latest `decision-*` launch. The report is keyed by the run that gave it, so a successor run
+/// replacing the node's current run hides it from a lookup by the current run alone.
+///
+/// Conservative on purpose: an owner's answer (a `decision-*` launch) asked for more work, so a
+/// report older than it is never final. Writes are ordered by `rowid` of `tree_transitions` (launch
+/// and report rows share the table), not by a clock. There is no "last reopen" marker to read, so the
+/// latest decision launch is the only boundary.
+pub(super) async fn has_standing_done_report(
+    pool: &SqlitePool,
+    node_id: &str,
+) -> Result<bool, String> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tree_transitions \
+         WHERE node_id = ? AND transition = 'report' AND result = 'done' \
+           AND rowid > COALESCE((SELECT MAX(rowid) FROM tree_transitions \
+                                 WHERE node_id = ? AND transition = 'launch' AND key LIKE ?), 0))",
+    )
+    .bind(node_id)
+    .bind(node_id)
+    .bind(format!("{}%", super::relaunch::DECISION_PREFIX))
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
 pub(super) async fn node_report(pool: &SqlitePool, node_id: &str) -> Result<NodeReport, String> {
     let run: Option<Option<String>> =
         sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
@@ -366,7 +392,7 @@ pub(super) async fn node_report(pool: &SqlitePool, node_id: &str) -> Result<Node
     let live = run_is_live(pool, &run_id)
         .await
         .map_err(|e| e.to_string())?;
-    let result: Option<String> = sqlx::query_scalar(
+    let mut result: Option<String> = sqlx::query_scalar(
         "SELECT result FROM tree_transitions WHERE node_id = ? AND transition = 'report' AND key = ?",
     )
     .bind(node_id)
@@ -374,6 +400,11 @@ pub(super) async fn node_report(pool: &SqlitePool, node_id: &str) -> Result<Node
     .fetch_optional(pool)
     .await
     .map_err(|e| e.to_string())?;
+    // A successor run (died-, rescue-, ...) that ended without reporting does not undo a `done`
+    // an earlier run of the node already gave.
+    if result.is_none() && !live && has_standing_done_report(pool, node_id).await? {
+        result = Some("done".to_owned());
+    }
     Ok(NodeReport {
         run_id: Some(run_id),
         live,
