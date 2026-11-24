@@ -4,7 +4,7 @@
 //! which need git) and then calls [`close_legacy_at`]: it closes, with the note `legacy_cleanup`, the
 //! live `conflict:` tickets that have no unsettled row left and the live `direct-write:` tickets older
 //! than [`TICKET_TTL_DAYS`]. Idempotent: a closed ticket is no longer live. The data half of the
-//! migration is `migrations/0329_tickets_despacho.sql`.
+//! migration is `migrations/0330_tickets_despacho.sql`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -197,7 +197,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let sql = include_str!("../../migrations/0329_tickets_despacho.sql");
+        let sql = include_str!("../../migrations/0330_tickets_despacho.sql");
         // SQLite stamps milliseconds, so allow a second of slack against the microsecond `stamp`.
         let before = stamp(Utc::now() - Duration::seconds(1));
         for _ in 0..2 {
