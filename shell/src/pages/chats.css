@@ -2044,45 +2044,6 @@
 
 .chats-turn-spinner {
   flex: none;
-  width: 0.875rem;
-  height: 0.875rem;
-  animation: chats-spin 900ms linear infinite;
-}
-
-@keyframes chats-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-/**
- * The global clamp in `base.css` is not an answer for this one, and relying on
- * it was the bug: it cuts the duration to 0.01ms and the iteration count to 1,
- * so the loader does not stop spinning — it lands on its last frame and stays
- * there. `LoaderCircle` is a circle with a piece missing, and a broken ring
- * held still says "damaged", not "working".
- *
- * So it is removed rather than stilled. The line it sits in already says
- * `thinking…` or `running <tool>…`, and the elapsed clock beside it advances
- * every second — a re-render, not an animation, so it survives this media query
- * and is the honest proof of life here. A still mark (three dots) takes the
- * ring's width so the line does not reflow when the query flips. The icon is
- * already `aria-hidden` and the mark is generated content, so assistive
- * technology reads exactly the same line either way.
- */
-@media (prefers-reduced-motion: reduce) {
-  .chats-turn-spinner {
-    display: none;
-  }
-
-  .chats-turn-live::before {
-    content: "⋯";
-    flex: none;
-    width: 0.875rem;
-    font-family: var(--font-mono);
-    line-height: 1;
-    color: var(--tone-info-fg);
-  }
 }
 
 /* Tabular, or the line jogs sideways every time a digit changes — which for a clock is once
