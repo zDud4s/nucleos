@@ -10,7 +10,8 @@
 //! 2. a ticket with a live offer to somebody else (`offered_at + OFFER_TTL_SECONDS > now` and the
 //!    offeree still alive);
 //! 3. a machine key (`is_machine`, less `master-red` and `fmt:`, which have their own owners) that is
-//!    neither offered to the claimer nor reserved for its tree: `not_assigned`.
+//!    neither offered to the claimer nor reserved for its tree: `not_assigned`, unless the daemon never
+//!    dispatched it (no offer, no launch, older than `OFFER_TTL_SECONDS`).
 //!
 //! A node of the reserved tree is assigned by definition and passes 2 and 3.
 
@@ -80,6 +81,16 @@ fn needs_assignment(row: &TaskRow) -> bool {
     row.key.is_machine() && !matches!(row.key.prefix(), "master-red" | "fmt")
 }
 
+/// A machine key the daemon never dispatched: no offer, no launch, and older than an offer's TTL. The
+/// `not_assigned` placeholder must not block such a ticket for ever (ticket #238 stayed open 3h with
+/// `launch_attempts` 0): once the dispatcher has had its window, any claimer may take it.
+fn dispatch_stalled(row: &TaskRow, now: DateTime<Utc>) -> bool {
+    let fresh = stamp(now - Duration::seconds(OFFER_TTL_SECONDS));
+    row.offered_to.is_none()
+        && row.launch_attempts == 0
+        && row.created_at.as_str() <= fresh.as_str()
+}
+
 /// The refusal for `holder` claiming `row`, or `None` when the claim may go on to the CAS.
 pub(super) async fn check(
     conn: &mut SqliteConnection,
@@ -119,7 +130,10 @@ pub(super) async fn check(
             reason: Reason::OfferedTo(to.clone()),
         }));
     }
-    if needs_assignment(row) && !offeree.is_some_and(|to| to.same_owner(holder)) {
+    if needs_assignment(row)
+        && !offeree.is_some_and(|to| to.same_owner(holder))
+        && !dispatch_stalled(row, now)
+    {
         return Ok(Some(Refusal {
             holder: pseudo(HolderKind::Postgate, "not_assigned"),
             reason: Reason::NotAssigned,
@@ -363,6 +377,42 @@ mod tests {
                 .await
                 .is_won()
         );
+    }
+
+    #[tokio::test]
+    async fn a_machine_key_the_daemon_never_dispatched_becomes_claimable_after_the_offer_ttl() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = ticket(&pool, "migration:master:0329", TaskKind::Incident).await;
+        let stranger = session("stranger");
+        let later = |secs: i64| t0() + Duration::seconds(secs);
+
+        // Inside the dispatcher's window it is still `not_assigned`.
+        let early = store::claim_by_id(&pool, id, &stranger, later(OFFER_TTL_SECONDS - 1))
+            .await
+            .unwrap();
+        assert!(!early.is_won());
+
+        // A launched ticket keeps the rule: somebody is already on it.
+        sqlx::query("UPDATE task_claims SET launch_attempts = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let launched = store::claim_by_id(&pool, id, &stranger, later(3 * 3600))
+            .await
+            .unwrap();
+        assert!(!launched.is_won());
+
+        // Never launched and past the TTL: the placeholder no longer blocks.
+        sqlx::query("UPDATE task_claims SET launch_attempts = 0 WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let late = store::claim_by_id(&pool, id, &stranger, later(3 * 3600))
+            .await
+            .unwrap();
+        assert!(late.is_won());
     }
 
     #[tokio::test]
