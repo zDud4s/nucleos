@@ -44,6 +44,7 @@ import {
   Count,
   Crumb,
   ErrorNote,
+  Modal,
   PageHeader,
   Panel,
   RefusalNote,
@@ -339,28 +340,43 @@ function ConveneRefusal({ error }: { error: unknown }) {
 
 /* ------------------------------------------------------------------- list -- */
 
+const LIST_CAP = 5;
+
 function CouncilList({ rows, answered }: { rows: CouncilSummary[]; answered: boolean }) {
   // M1: no skeleton for a read that lands inside the delay.
   const showSkeleton = useDelayedLoading(!answered);
+  const [all, setAll] = useState(false);
   if (answered && rows.length === 0) return null;
 
+  // Deliberating councils lead (stable sort keeps the daemon's order within each group).
+  const sorted = [...rows].sort((a, b) => Number(councilIsAlive(b.status)) - Number(councilIsAlive(a.status)));
+  const shown = sorted.slice(0, LIST_CAP);
+
   return (
-    <Panel title="Councils" aside={<Count n={answered ? rows.length : undefined} />}>
-      {/* A wait and an absence, and they must not read the same. The loading
-          line is faint prose about to be replaced by the list; `Quiet` is the
-          answer that there is no list, which is the panel's content and is set
-          at the rung content is set at. */}
+    <Panel
+      title="Councils"
+      aside={
+        <>
+          {rows.length > LIST_CAP && <Button onClick={() => setAll(true)}>View all</Button>}
+          <Count n={answered ? rows.length : undefined} />
+        </>
+      }
+    >
       {!answered && showSkeleton && <Skeleton label="Reading the councils" variant="row" count={3} />}
       {rows.length > 0 && (
         <Rows label="Councils">
-          {/* Deliberating councils lead (stable sort keeps the daemon's order within each group). */}
-          {[...rows]
-            .sort((a, b) => Number(councilIsAlive(b.status)) - Number(councilIsAlive(a.status)))
-            .map((row, index) => (
-              <CouncilRow key={row.id} row={row} readOutcome={index < OUTCOME_ROWS} />
-            ))}
+          {shown.map((row, index) => (
+            <CouncilRow key={row.id} row={row} readOutcome={index < OUTCOME_ROWS} />
+          ))}
         </Rows>
       )}
+      <Modal open={all} onOpenChange={setAll} title="All councils" size="lg">
+        <Rows label="All councils">
+          {sorted.map((row, index) => (
+            <CouncilRow key={row.id} row={row} readOutcome={index < OUTCOME_ROWS} />
+          ))}
+        </Rows>
+      </Modal>
     </Panel>
   );
 }

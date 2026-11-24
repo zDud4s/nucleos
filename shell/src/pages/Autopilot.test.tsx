@@ -54,7 +54,7 @@ function renderCockpit() {
   return renderWithRouter(<Autopilot />, { initialPath: "/autopilot" });
 }
 
-/** The cockpit with its records opened: the skipped, refused and feed panels sit in a shut disclosure. */
+/** The cockpit with its records opened: the skipped, refused and feed panels open in a side sheet. */
 async function renderRecords() {
   await renderCockpit();
   fireEvent.click(await screen.findByRole("button", { name: "Records and feed" }));
@@ -1618,6 +1618,7 @@ describe("Autopilot - the page map and the advanced panels", () => {
 
     await renderCockpit();
 
+    fireEvent.click(await screen.findByRole("button", { name: "Judge and resolve" }));
     const judge = await screen.findByRole("heading", { name: "Judge" });
     expect(judge.closest(".ap-panel-pair")?.textContent).toContain("Never at the same time");
   });
@@ -1631,7 +1632,7 @@ describe("Autopilot - the page map and the advanced panels", () => {
     expect(/\.ap-score-scroll\s*\{([^}]*)\}/.exec(css)?.[1] ?? "").toMatch(/min-width:\s*0/);
   });
 
-  it("keeps the records shut until asked, and the judge and resolve panels open from the first view", async () => {
+  it("opens the records, and the judge and resolve panels, in a side sheet instead of the page", async () => {
     daemon.apiFetch.mockImplementation(
       cockpitFetch(cockpitWorld({ projects: [project({ project_id: "alpha", mode: "shadow" })] })),
     );
@@ -1639,14 +1640,12 @@ describe("Autopilot - the page map and the advanced panels", () => {
     await renderCockpit();
 
     const records = await screen.findByRole("button", { name: "Records and feed" });
-    expect(records.getAttribute("aria-expanded")).toBe("false");
-    // Which judge rules a project is a decision only the owner makes: never hidden on first view.
-    const advanced = screen.getByRole("button", { name: "Advanced: judge and resolve" });
-    expect(advanced.getAttribute("aria-expanded")).toBe("true");
-    expect(await screen.findByRole("heading", { name: "Judge" })).toBeDefined();
+    expect(records.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Judge" })).toBeNull();
 
     fireEvent.click(records);
-    expect(records.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("dialog", { name: "Records and feed" })).toBeDefined();
     expect(await screen.findByRole("heading", { name: "Skipped items" })).toBeDefined();
   });
 

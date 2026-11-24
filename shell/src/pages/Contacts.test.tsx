@@ -204,14 +204,14 @@ describe("Contacts — identity questions", () => {
 
     renderWithQuery(<Contacts />);
 
-    const note = await screen.findByText("Decisions disagree");
+    const note = await screen.findByRole("img", { name: "Decisions disagree" });
     const approve = screen.getByRole("button", { name: "Yes, one person" });
 
     // The conflict is said up front, and the approve control is unavailable (aria-disabled, still
     // focusable) and described by that note.
     expect(approve.getAttribute("aria-disabled")).toBe("true");
-    expect(note.parentElement?.id).not.toBe("");
-    expect(approve.getAttribute("aria-describedby")).toBe(note.parentElement?.id);
+    expect(note.id).not.toBe("");
+    expect(approve.getAttribute("aria-describedby")).toBe(note.id);
 
     // Pressing it, by pointer and by a bare activation, arms nothing and sends nothing — so the
     // 409 prose can no longer be reached from this screen.

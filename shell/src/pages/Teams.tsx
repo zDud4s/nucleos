@@ -26,6 +26,7 @@ import {
   Meter,
   Modal,
   PageHeader,
+  readState,
   RefusalNote,
   RelativeTime,
   Skeleton,
@@ -633,9 +634,14 @@ function DepartmentRow({
  */
 function RowState({ live, waiting }: { live: number | null; waiting: number | null }) {
   // "idle" would be a claim about a read that has not answered.
-  if (live === null || waiting === null) return <StateBadge domain="department" state="unknown" />;
-  const state = live > 0 ? "working" : waiting > 0 ? "waiting" : "idle";
-  return <StateBadge domain="department" state={state} />;
+  const state =
+    live === null || waiting === null ? "unknown" : live > 0 ? "working" : waiting > 0 ? "waiting" : "idle";
+  // One equal-width track: every state pill is the same length, the text ellipsises.
+  return (
+    <span className="teams-row-state" title={readState("department", state)?.label}>
+      <StateBadge domain="department" state={state} />
+    </span>
+  );
 }
 
 /**

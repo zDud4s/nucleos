@@ -9,7 +9,10 @@ import { ScopedTools } from "../brain/knowledge/ScopedTools";
 import {
   Button,
   ConfirmButton,
+  Modal,
+  Panel,
   RefusalNote,
+  RelativeTime,
   Skeleton,
   StateView,
   Tip,
@@ -18,9 +21,13 @@ import {
 } from "../ui";
 import { DAEMON_NAME } from "../copy";
 import {
+  AgentCard,
   AgentFields,
+  Called,
   DeleteRefusal,
+  Model,
   SaveRefusal,
+  Tools,
   draftFromAgent,
   draftIsValid,
   holdSentence,
@@ -35,9 +42,10 @@ import "./agent-detail.css";
 /**
  * One agent, on a page of its own at `/agents/$agentId`.
  *
- * It replaced a modal with four tabs. The definition sits on the left in one panel and what
- * hangs off the agent (memory, tools, context, loadout) is four compact sections of one panel on
- * the right. No boxes: the definition is the page, and the sections hang off it behind one hairline.
+ * It reads like a contact's profile, the way the Contacts page reads: who this is in the header (a
+ * monogram, the name, what it is for), the facts about it in a panel, its prompt in another, and
+ * what hangs off it (memory, tools, context, briefing) in a second column. Editing is one press
+ * away, in a dialog, and is not the page: the definition is read here, changed there.
  */
 export function AgentDetail() {
   const params = useParams({ strict: false }) as { agentId?: string };
@@ -72,14 +80,34 @@ export function AgentDetail() {
 }
 
 /** The back link, the name and whatever acts on the agent. */
-function DetailHeader({ title, actions }: { title: string; actions?: ReactNode }) {
+function DetailHeader({
+  title,
+  speciality,
+  avatar,
+  actions,
+}: {
+  title: string;
+  speciality?: string;
+  avatar?: ReactNode;
+  actions?: ReactNode;
+}) {
   return (
     <header className="ui-page-header">
       <div className="ui-page-header-text">
         <Link to="/agents" className="agent-detail-back">
           ← Agents
         </Link>
-        <h1 className="ui-page-title">{title}</h1>
+        <div className="agent-detail-who">
+          {avatar}
+          <div className="agent-detail-who-text">
+            <h1 className="ui-page-title">{title}</h1>
+            {speciality === undefined ? null : (
+              <p className="ui-page-headline" title={speciality}>
+                {speciality}
+              </p>
+            )}
+          </div>
+        </div>
       </div>
       {actions === undefined ? null : <div className="ui-page-actions">{actions}</div>}
     </header>
@@ -91,7 +119,108 @@ function AgentPage({ agent }: { agent: Agent }) {
   const teams = useTeams();
   const del = useDeleteAgent();
   const employment = employmentOf(agent.id, teams.data ?? []);
+  const [editing, setEditing] = useState(false);
 
+  return (
+    <>
+      <DetailHeader
+        title={agent.name}
+        speciality={agent.speciality}
+        actions={
+          <>
+            <Button intent="go" onClick={() => setEditing(true)} aria-haspopup="dialog">
+              Edit
+            </Button>
+            <span className="agent-detail-delete">
+              <ConfirmButton
+                label="Delete"
+                confirmLabel="Confirm"
+                armedName={`Delete ${agent.name}`}
+                sayAs={`Delete ${agent.name}`}
+                variant="danger"
+                disabled={del.isPending}
+                onConfirm={() => del.mutate(agent.id, { onSuccess: () => void navigate({ to: "/agents" }) })}
+              />
+              <Tip name="What stands on this agent" tip={holdSentence(agent, employment, teams.data !== undefined)} />
+            </span>
+          </>
+        }
+      />
+      {del.isError && <DeleteRefusal error={del.error} />}
+
+      {editing && <EditAgent agent={agent} onDone={() => setEditing(false)} />}
+
+      <div className="agent-detail-grid">
+        <div className="agent-detail-hero">
+          <AgentCard agent={agent} employment={employment} employmentKnown={teams.data !== undefined} hero />
+        </div>
+        <div className="agent-detail-main">
+          <Panel title="Profile">
+            <dl className="agent-detail-facts">
+              <Fact label="Engine">
+                <span className="agents-engine">{agent.engine}</span>
+              </Fact>
+              <Fact label="Model">
+                <Model agent={agent} />
+              </Fact>
+              <Fact label="Tools">
+                <Tools agent={agent} />
+              </Fact>
+              <Fact label="Capabilities">
+                {agent.capabilities.length === 0 ? (
+                  <span className="agent-detail-none">none</span>
+                ) : (
+                  <span className="agent-detail-capabilities">{agent.capabilities.join(", ")}</span>
+                )}
+              </Fact>
+              <Fact label="Id">
+                <Called agent={agent} />
+              </Fact>
+              <Fact label="Changed">
+                <span className="agents-changed">
+                  <RelativeTime at={agent.updated_at} />
+                </span>
+              </Fact>
+            </dl>
+          </Panel>
+          <Panel title="Prompt">
+            {agent.prompt.trim() === "" ? (
+              <span className="agent-detail-none">No prompt</span>
+            ) : (
+              <p className="agent-detail-prompt">{agent.prompt}</p>
+            )}
+          </Panel>
+          <Panel>
+            <aside className="agent-detail-sections" aria-label="Attached to this agent">
+              <ScopedMemory scopeKind="agent" scopeId={agent.id} variant="section" />
+              <ScopedTools ownerKind="agent" ownerId={agent.id} variant="section" />
+              <ContextRefs ownerKind="agent" ownerId={agent.id} variant="section" />
+              <LoadoutPreview agentId={agent.id} variant="section" />
+            </aside>
+          </Panel>
+        </div>
+      </div>
+    </>
+  );
+}
+
+/** One label and its value, in the label/value grammar of the Contacts identity questions. */
+function Fact({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="agent-detail-fact">
+      <dt>{label}</dt>
+      <dd>{children}</dd>
+    </div>
+  );
+}
+
+/**
+ * The definition, edited in a dialog over the profile.
+ *
+ * Mounted only while open, so every opening starts from what the daemon holds now and a
+ * half-typed change never outlives the dialog.
+ */
+function EditAgent({ agent, onDone }: { agent: Agent; onDone: () => void }) {
   const [draft, setDraft] = useState<AgentDraft>(() => draftFromAgent(agent));
   const update = useUpdateAgent();
   const formId = useId();
@@ -105,13 +234,15 @@ function AgentPage({ agent }: { agent: Agent }) {
   }
 
   return (
-    <>
-      <header className="agent-detail-head">
-        <Link to="/agents" className="agent-detail-back">
-          ← Agents
-        </Link>
-        <h1 className="ui-page-title">{agent.name}</h1>
-        <div className="agent-detail-head-actions">
+    <Modal
+      open
+      onOpenChange={(open) => {
+        if (!open) onDone();
+      }}
+      title="Edit agent"
+      size="lg"
+      footer={
+        <>
           {status === "" ? null : (
             <span className="agents-save-status" role="status">
               {status}
@@ -129,54 +260,30 @@ function AgentPage({ agent }: { agent: Agent }) {
           >
             {update.isPending ? "Saving…" : "Save changes"}
           </Button>
-          <span className="agent-detail-delete">
-            <ConfirmButton
-              label="Delete"
-              confirmLabel="Confirm"
-              armedName={`Delete ${agent.name}`}
-              sayAs={`Delete ${agent.name}`}
-              variant="danger"
-              disabled={del.isPending}
-              onConfirm={() => del.mutate(agent.id, { onSuccess: () => void navigate({ to: "/agents" }) })}
-            />
-            <Tip name="What stands on this agent" tip={holdSentence(agent, employment, teams.data !== undefined)} />
-          </span>
-        </div>
-      </header>
-      {del.isError && <DeleteRefusal error={del.error} />}
+        </>
+      }
+    >
+      <form
+        id={formId}
+        className="agents-form agents-form-page"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!valid || update.isPending) return;
+          // What shows next is what the daemon stored (trimmed, a blank model back to the engine's default).
+          update.mutate(
+            { id: agent.id, request: requestFromDraft(draft) },
+            {
+              onSuccess: (savedAgent) => {
+                toastManager.add({ type: "success", title: "Agent saved", description: savedAgent.name });
+                onDone();
+              },
+            },
+          );
+        }}
+      >
+        <AgentFields draft={draft} onChange={patch} compact />
+      </form>
       {update.isError && <SaveRefusal error={update.error} />}
-
-      <div className="agent-detail-grid">
-        <section className="agent-detail-definition" aria-label="Definition">
-          <form
-            id={formId}
-            className="agents-form agents-form-page"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (!valid || update.isPending) return;
-              // Reseeds from the daemon's answer: what shows next is what it stored (trimmed, a blank
-              // model back to the engine's default).
-              update.mutate(
-                { id: agent.id, request: requestFromDraft(draft) },
-                {
-                  onSuccess: (savedAgent) => {
-                    setDraft(draftFromAgent(savedAgent));
-                    toastManager.add({ type: "success", title: "Agent saved", description: savedAgent.name });
-                  },
-                },
-              );
-            }}
-          >
-            <AgentFields draft={draft} onChange={patch} compact />
-          </form>
-        </section>
-        <aside className="agent-detail-sections" aria-label="Attached to this agent">
-          <ScopedMemory scopeKind="agent" scopeId={agent.id} variant="section" />
-          <ScopedTools ownerKind="agent" ownerId={agent.id} variant="section" />
-          <ContextRefs ownerKind="agent" ownerId={agent.id} variant="section" />
-          <LoadoutPreview agentId={agent.id} variant="section" />
-        </aside>
-      </div>
-    </>
+    </Modal>
   );
 }
