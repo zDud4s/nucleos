@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef } from "react";
-import { TRASH_RETENTION_DAYS, fileName, parentPath } from "../../data/files";
+import { fileName, parentPath } from "../../data/files";
 import { Button } from "../../ui";
 import { onEscape, type Undo } from "./shared";
 
@@ -60,8 +60,7 @@ export function NotEmptyNote({
         ))}
       </ul>
       <p className="fi-ask-then">
-        Deleting {one ? "it" : "them"} moves everything inside to Recently deleted as well, where it can be restored
-        for {TRASH_RETENTION_DAYS} days.
+        Deleting {one ? "it" : "them"} deletes everything inside too.
       </p>
       <div className="fi-ask-actions">
         <Button variant="ghost" data-safe onClick={onCancel}>
@@ -85,8 +84,8 @@ export function undoSummary(undo: Undo): string {
   if (undo.kind === "trash") {
     const [first] = undo.items;
     return undo.items.length === 1 && first !== undefined
-      ? `moved ${fileName(first.path)}${first.is_dir ? "/" : ""} to Recently deleted`
-      : `moved ${String(undo.items.length)} items to Recently deleted`;
+      ? `deleted ${fileName(first.path)}${first.is_dir ? "/" : ""}`
+      : `deleted ${String(undo.items.length)} items`;
   }
   const [first] = undo.moves;
   if (first === undefined) return "";
@@ -139,11 +138,10 @@ export function UndoNote({
           )
         ) : trashed.length === 1 && first !== undefined ? (
           <>
-            moved <span className="fi-undo-name">{fileName(first.path)}{first.is_dir ? "/" : ""}</span> to Recently
-            deleted
+            deleted <span className="fi-undo-name">{fileName(first.path)}{first.is_dir ? "/" : ""}</span>
           </>
         ) : (
-          <>moved {trashed.length} items to Recently deleted</>
+          <>deleted {trashed.length} items</>
         )}
       </p>
       <Button variant="ghost" disabled={busy} aria-keyshortcuts="Control+Z" onClick={onUndo}>

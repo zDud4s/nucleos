@@ -480,7 +480,7 @@ describe("Files — deleting", () => {
 
     fireEvent.keyDown(wrap, { key: "Delete" });
     await waitFor(() => expect(deleted).toEqual(["report.docx"]));
-    expect(await screen.findByText(/to Recently deleted/)).toBeDefined();
+    expect(await screen.findByText(/^deleted/)).toBeDefined();
 
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     await waitFor(() => expect(restored).toEqual(["t-report.docx"]));
@@ -531,7 +531,7 @@ describe("Files — deleting", () => {
     fireEvent.click(within(note).getByRole("button", { name: "Delete with everything inside" }));
 
     await waitFor(() => expect(screen.queryByRole("group", { name: /still has things inside/ })).toBeNull());
-    expect(await screen.findByText(/to Recently deleted/)).toBeDefined();
+    expect(await screen.findByText(/^deleted/)).toBeDefined();
   });
 
   it("deletes several in one click, and one Undo brings them all back", async () => {
@@ -555,7 +555,7 @@ describe("Files — deleting", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Delete 2" }));
     await waitFor(() => expect(deleted).toEqual(["a.txt", "b.txt"]));
-    expect(await screen.findByText("moved 2 items to Recently deleted")).toBeDefined();
+    expect(await screen.findByText("deleted 2 items")).toBeDefined();
 
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     await waitFor(() => expect(restored).toEqual(["t-a.txt", "t-b.txt"]));
@@ -1529,7 +1529,7 @@ describe("Files — every move can be taken back", () => {
     await screen.findByRole("button", { name: "Undo" });
 
     fireEvent.click(screen.getByRole("checkbox", { name: "Select b.txt" }));
-    fireEvent.click(screen.getByRole("button", { name: "Undo: moved a.txt to Recently deleted" }));
+    fireEvent.click(screen.getByRole("button", { name: "Undo: deleted a.txt" }));
     await waitFor(() => expect(restored).toEqual(["t-a.txt"]));
   });
 });
