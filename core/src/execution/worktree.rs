@@ -11,7 +11,11 @@ mod checkpoint_message;
 use checkpoint_message::fallback_checkpoint_message;
 pub use checkpoint_message::{CheckpointContext, checkpoint_message, is_checkpoint_message};
 mod gc;
+mod links;
 mod registry;
+mod tree_state;
+pub(crate) use tree_state::abort_stale_merge;
+use tree_state::{is_worktree_root, operation_in_progress};
 
 pub use gc::*;
 pub use registry::*;
@@ -397,6 +401,8 @@ pub async fn create_at(
             "git worktree add failed: {stderr}"
         )));
     }
+
+    links::link_shell_node_modules(project_root, &path).await;
 
     // Asked here rather than passed in from outside: this is the only place that knows where the
     // tree branched from. Handing the sha to `record` as a parameter would make both callers find
@@ -1029,116 +1035,6 @@ async fn measure_status_paths(
     Ok(())
 }
 
-/// Whether `worktree_path` is the root of a worktree, rather than an ordinary directory that merely
-/// happens to sit inside somebody's repository.
-///
-/// `git status`, `add` and `commit` all discover the *enclosing* repository when handed a plain
-/// directory. A stray `run-<id>` under a worktree root that itself lives inside a repo — the
-/// ordinary case now that `worktree_root`'s own default sits inside the project, and also true of
-/// nested projects or a `NUCLEOS_WORKTREE_ROOT` pointed somewhere inside one — would therefore make
-/// preservation stage and commit that repository's unrelated work under the daemon's name.
-///
-/// Answers `false` only on positive proof: a toplevel that exists and sits strictly above this
-/// path. Every uncertainty — git not run, path unreadable, forms that will not compare — answers
-/// `true`, because the cost of a wrong `false` is deleting a real worktree without preserving it,
-/// while the cost of a wrong `true` is the status quo.
-async fn is_worktree_root(worktree_path: &Path) -> bool {
-    let Ok(output) = git()
-        .arg("-C")
-        .arg(worktree_path)
-        .arg("rev-parse")
-        .arg("--show-toplevel")
-        .output()
-        .await
-    else {
-        return true;
-    };
-    // Not inside a repository at all: there is no enclosing work to commit by mistake, and the
-    // ordinary `git status` failure below already handles it.
-    if !output.status.success() {
-        return true;
-    }
-    let toplevel = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if toplevel.is_empty() {
-        return true;
-    }
-
-    // Canonicalise both sides before comparing. Windows hands out 8.3 short names (`PC MULTI~1`)
-    // where git prints the long form, and a spurious mismatch here would read as "not a worktree".
-    let (Ok(toplevel), Ok(here)) = (
-        std::fs::canonicalize(&toplevel),
-        std::fs::canonicalize(worktree_path),
-    ) else {
-        return true;
-    };
-
-    !(path_contains(&toplevel, &here) && !paths_equal(&toplevel, &here))
-}
-
-/// Names the multi-step git operation stopped in `worktree_path`, if any, by the marker files git
-/// keeps in the worktree's own git directory (`--git-path` resolves that for linked worktrees).
-async fn operation_in_progress(worktree_path: &Path) -> io::Result<Option<&'static str>> {
-    const MARKERS: [(&str, &str); 5] = [
-        ("MERGE_HEAD", "merge"),
-        ("rebase-merge", "rebase"),
-        ("rebase-apply", "rebase"),
-        ("CHERRY_PICK_HEAD", "cherry-pick"),
-        ("REVERT_HEAD", "revert"),
-    ];
-    for (marker, name) in MARKERS {
-        let output = git()
-            .arg("-C")
-            .arg(worktree_path)
-            .arg("rev-parse")
-            .arg("--git-path")
-            .arg(marker)
-            .output()
-            .await?;
-        if !output.status.success() {
-            continue;
-        }
-        let reported = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let path = Path::new(&reported);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            worktree_path.join(path)
-        };
-        if path.exists() {
-            return Ok(Some(name));
-        }
-    }
-    Ok(None)
-}
-
-/// Aborts a merge left stopped in `worktree_path`; returns whether one was aborted.
-///
-/// Meant for the gc, and safe there: the gc only reaches owners that are terminal and past
-/// retention (`GC_CANDIDATES_SQL`), so no run is still working in the tree. `git merge` refuses to
-/// start on a dirty tree, so the state before the merge is the committed HEAD of the branch, and
-/// `merge --abort` restores exactly that. Only an unfinished conflict resolution by a dead run is
-/// dropped. Rebase, cherry-pick and revert are deliberately left alone.
-pub(crate) async fn abort_stale_merge(worktree_path: &Path) -> io::Result<bool> {
-    if operation_in_progress(worktree_path).await? != Some("merge") {
-        return Ok(false);
-    }
-    let output = git()
-        .arg("-C")
-        .arg(worktree_path)
-        .arg("merge")
-        .arg("--abort")
-        .output()
-        .await?;
-    if output.status.success() {
-        Ok(true)
-    } else {
-        Err(io::Error::other(format!(
-            "git merge --abort failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
-    }
-}
-
 pub async fn preserve_uncommitted(worktree_path: &Path, byte_ceiling: u64) -> io::Result<bool> {
     if !is_worktree_root(worktree_path).await {
         // A plain directory inside someone else's repository. Nothing here belongs to a run, and
@@ -1685,6 +1581,91 @@ mod tests {
         std::fs::write(dir.path().join("a").join("f.txt"), "x").unwrap();
         assert_eq!(unlink_links(dir.path()).unwrap(), 0);
         assert!(dir.path().join("a").join("f.txt").exists());
+    }
+
+    /// A repository whose `shell/` is tracked and whose `shell/node_modules` is not (it is ignored,
+    /// as in the real project) — optionally with a `marker` file inside it.
+    fn repo_with_shell(node_modules: bool) -> tempfile::TempDir {
+        let repo = init_space_free_repo();
+        std::fs::create_dir_all(repo.path().join("shell")).unwrap();
+        std::fs::write(
+            repo.path().join("shell").join("package.json"),
+            "{}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.path().join("shell").join(".gitignore"),
+            "node_modules
+",
+        )
+        .unwrap();
+        assert!(git_ok(repo.path(), &[OsStr::new("add"), OsStr::new("-A")]));
+        assert!(git_ok(
+            repo.path(),
+            &[OsStr::new("commit"), OsStr::new("-m"), OsStr::new("shell")],
+        ));
+        if node_modules {
+            let dir = repo.path().join("shell").join("node_modules");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("marker"), "m").unwrap();
+        }
+        repo
+    }
+
+    #[tokio::test]
+    async fn create_at_links_the_projects_shell_node_modules_into_the_tree() {
+        let repo = repo_with_shell(true);
+        let roots = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), roots.path());
+
+        let info = create_at(repo.path(), Owner::Run(61), None)
+            .await
+            .expect("create the worktree");
+
+        let marker = info.path.join("shell").join("node_modules").join("marker");
+        assert_eq!(
+            std::fs::read_to_string(marker).expect("marker readable"),
+            "m"
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_linked_tree_leaves_the_projects_node_modules_intact() {
+        let repo = repo_with_shell(true);
+        let roots = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), roots.path());
+        let info = create_at(repo.path(), Owner::Run(62), None)
+            .await
+            .expect("create the worktree");
+        assert!(info.path.join("shell").join("node_modules").exists());
+
+        remove(repo.path(), &info.path, &[])
+            .await
+            .expect("remove the worktree");
+
+        assert!(!info.path.exists());
+        assert!(
+            repo.path()
+                .join("shell")
+                .join("node_modules")
+                .join("marker")
+                .exists(),
+            "the project's node_modules must survive the tree's removal"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_at_without_a_projects_node_modules_creates_no_link() {
+        let repo = repo_with_shell(false);
+        let roots = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), roots.path());
+
+        let info = create_at(repo.path(), Owner::Run(63), None)
+            .await
+            .expect("create the worktree");
+
+        assert!(std::fs::symlink_metadata(info.path.join("shell").join("node_modules")).is_err());
     }
 
     /// Every owner kind, for the tests that have to say something about all of them.
@@ -3202,6 +3183,134 @@ mod tests {
                 branch: "nucleos/run-1".to_owned(),
             }]
         );
+    }
+
+    /// A verify wake resumed a conflict resolution (run R); the resume child took the worktree over
+    /// and ended `interrupted`, but the escalated request still points at R and the resolver has not
+    /// handed R's merge over yet. Collecting the tree now would delete the resolution's work.
+    /// (`gc_collects_an_old_terminal_worktree` is the control: with no such request it is collected.)
+    #[tokio::test]
+    async fn gc_keeps_a_worktree_an_escalated_requests_resolution_still_points_at() {
+        let pool = test_pool().await;
+        let tree = "/worktrees/run-resolution";
+        let resolution = insert_run(&pool, "completed", None, "2026-07-09T00:00:00+00:00").await;
+        sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+            .bind(tree)
+            .bind(resolution)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let child = insert_run(&pool, "interrupted", None, "2026-07-09T00:00:00+00:00").await;
+        record(
+            &pool,
+            Owner::Run(child),
+            "project-a",
+            "/project/a",
+            tree,
+            "nucleos/run-resolution",
+            None,
+        )
+        .await
+        .unwrap();
+        set_worktree_created_at(&pool, child, "2026-07-09T00:00:00+00:00").await;
+        sqlx::query(
+            "INSERT INTO vcs_requests
+                 (op, args, project_id, project_root, origin, status, resolution_run_id, created_at)
+             VALUES ('merge', '{}', 'project-a', '/project/a', 'shell', 'escalated', ?, ?)",
+        )
+        .bind(resolution)
+        .bind("2026-07-09T00:00:00+00:00")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let candidates = gc_candidates(
+            &pool,
+            timestamp("2026-07-19T00:00:00+00:00"),
+            chrono::Duration::hours(72),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            candidates.is_empty(),
+            "the tree of an unhandled resolution is kept: {candidates:?}"
+        );
+    }
+
+    /// The keep-alive ends with the resolver's interest: a request a person settled, or one a later
+    /// identical merge already landed, no longer holds its resolution's tree.
+    #[tokio::test]
+    async fn gc_collects_a_resolution_tree_once_its_request_is_settled() {
+        for later_success in [false, true] {
+            let pool = test_pool().await;
+            let tree = "/worktrees/run-resolution";
+            let resolution =
+                insert_run(&pool, "completed", None, "2026-07-09T00:00:00+00:00").await;
+            sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+                .bind(tree)
+                .bind(resolution)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let child = insert_run(&pool, "interrupted", None, "2026-07-09T00:00:00+00:00").await;
+            record(
+                &pool,
+                Owner::Run(child),
+                "project-a",
+                "/project/a",
+                tree,
+                "nucleos/run-resolution",
+                None,
+            )
+            .await
+            .unwrap();
+            set_worktree_created_at(&pool, child, "2026-07-09T00:00:00+00:00").await;
+            sqlx::query(
+                "INSERT INTO vcs_requests
+                     (op, args, project_id, project_root, origin, status, resolution_run_id,
+                      created_at)
+                 VALUES ('merge', '{}', 'project-a', '/project/a', 'shell', 'escalated', ?, ?)",
+            )
+            .bind(resolution)
+            .bind("2026-07-09T00:00:00+00:00")
+            .execute(&pool)
+            .await
+            .unwrap();
+            if later_success {
+                sqlx::query(
+                    "INSERT INTO vcs_requests
+                         (op, args, project_id, project_root, origin, status, created_at)
+                     VALUES ('merge', '{}', 'project-a', '/project/a', 'shell', 'succeeded', ?)",
+                )
+                .bind("2026-07-10T00:00:00+00:00")
+                .execute(&pool)
+                .await
+                .unwrap();
+            } else {
+                sqlx::query(
+                    "UPDATE vcs_requests SET settled_at = '2026-07-10T00:00:00+00:00',
+                            settled_reason = 'dismissed' WHERE status = 'escalated'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            let candidates = gc_candidates(
+                &pool,
+                timestamp("2026-07-19T00:00:00+00:00"),
+                chrono::Duration::hours(72),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                candidates.len(),
+                1,
+                "a settled request releases the tree (later_success={later_success}): {candidates:?}"
+            );
+        }
     }
 
     #[tokio::test]
