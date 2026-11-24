@@ -111,19 +111,52 @@ fn read_switch(read: sqlx::Result<bool>) -> SwitchReading {
 /// escalated for a person, as it always did.
 pub(crate) const MAX_RESOLUTION_ATTEMPTS: i64 = 3;
 
+/// How much of a failed gate's output (its tail) is carried into the next attempt's prompt.
+const GATE_TAIL_CHARS: i64 = 4000;
+
 /// Frees escalated conflicts whose resolution run ended without a verdict, so `next_conflict`
 /// mints a fresh attempt.
 ///
 /// **Only `cancelled` and `interrupted`, plus a `completed` run whose gate `errored`.** The first two
 /// were stopped — a restart, a cancel — before the agent said anything; an errored gate is
 /// infrastructure (a pool timeout) rather than a verdict on the resolution, so the work is redone
-/// instead of refused for good by `land_finished`. A run that finished with a failed gate, failed or
-/// gave up had its attempt, and that stays a person's. A row somebody settled (`settled_at`), one a later success already
+/// instead of refused for good by `land_finished`. A `completed` run whose gate `failed` is freed
+/// too, under the cap, with the gate's output tail appended to the request's `output_tail` so the
+/// next prompt shows the agent what broke. A run that failed or gave up had its attempt, and that
+/// stays a person's. A run with a `successor_run_id` is never freed. A row somebody settled (`settled_at`), one a later success already
 /// settled, or one no longer `escalated` is left alone, and `MAX_RESOLUTION_ATTEMPTS` bounds the
 /// loop. The count is `resolution_attempts`, bumped by the claim in `create_run_with`, and also
 /// by a worktree-provisioning failure there, which counts the attempt without claiming the row.
 /// Returns how many rows were released.
 async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
+    // A failed gate may be a real regression the agent introduced, so the next attempt is shown the
+    // gate's output. The link to the old run is cleared by the release below, so the tail is
+    // carried on the request's `output_tail` (which `launch_once` puts in the prompt) first, bounded.
+    let carried = sqlx::query(
+        "UPDATE vcs_requests
+            SET output_tail = COALESCE(output_tail, '')
+                || char(10) || char(10) || 'The previous resolution attempt failed the verification gate:'
+                || char(10) || (SELECT substr(gate_output, -?) FROM runs
+                                 WHERE runs.id = vcs_requests.resolution_run_id)
+          WHERE status = 'escalated'
+            AND op = 'merge'
+            AND from_resolution = 0
+            AND settled_at IS NULL
+            AND resolution_run_id IS NOT NULL
+            AND resolution_attempts < ?
+            AND resolution_run_id IN (
+                SELECT id FROM runs
+                 WHERE status = 'completed' AND gate_status = 'failed'
+                   AND successor_run_id IS NULL AND gate_output IS NOT NULL
+            )",
+    )
+    .bind(GATE_TAIL_CHARS)
+    .bind(MAX_RESOLUTION_ATTEMPTS)
+    .execute(pool)
+    .await;
+    if let Err(error) = carried {
+        tracing::warn!(%error, "resolver: could not carry a failed gate's output to the next attempt");
+    }
     let released = sqlx::query(
         "UPDATE vcs_requests
             SET resolution_run_id = NULL
@@ -136,7 +169,7 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
             AND resolution_run_id IN (
                 SELECT id FROM runs
                  WHERE status IN ('cancelled', 'interrupted')
-                    OR (status = 'completed' AND gate_status = 'errored'
+                    OR (status = 'completed' AND gate_status IN ('errored', 'failed')
                         AND successor_run_id IS NULL)
             )
             AND NOT EXISTS (
@@ -1545,6 +1578,62 @@ mod tests {
             .unwrap()
             .expect("a released conflict");
         assert_eq!(next.id, cancelled);
+    }
+
+    /// A completed run whose gate failed is freed only under the attempt cap, and the next attempt
+    /// is shown the gate's output; a run that already has a successor is never freed.
+    #[tokio::test]
+    async fn a_failed_gate_run_is_freed_only_under_the_cap_and_not_with_a_successor() {
+        let pool = test_pool().await;
+        let under = escalated_merge_of(&pool, "feat/under", false).await;
+        let capped = escalated_merge_of(&pool, "feat/capped", false).await;
+        let successor = escalated_merge_of(&pool, "feat/succ", false).await;
+        for (req, run, attempts) in [
+            (under, 11, 1),
+            (capped, 12, MAX_RESOLUTION_ATTEMPTS),
+            (successor, 13, 1),
+        ] {
+            insert_run(&pool, run, "completed").await;
+            sqlx::query("UPDATE runs SET gate_status = 'failed', gate_output = 'test x ... FAILED' WHERE id = ?")
+                .bind(run)
+                .execute(&pool)
+                .await
+                .unwrap();
+            resolving(&pool, req, run).await;
+            sqlx::query("UPDATE vcs_requests SET resolution_attempts = ? WHERE id = ?")
+                .bind(attempts)
+                .bind(req)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        // successor_run_id is a foreign key: the successor has to exist.
+        insert_run(&pool, 99, "completed").await;
+        sqlx::query("UPDATE runs SET successor_run_id = 99 WHERE id = 13")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(release_unfinished(&pool).await, 1);
+
+        let free: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM vcs_requests WHERE resolution_run_id IS NULL ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(free, vec![under]);
+        let next = next_conflict(&pool)
+            .await
+            .unwrap()
+            .expect("the freed conflict");
+        assert_eq!(next.id, under);
+        assert!(
+            next.output_tail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("test x ... FAILED")
+        );
     }
 
     /// A cancelled attempt whose merge a later request already published is not retried.
