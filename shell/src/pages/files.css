@@ -554,12 +554,6 @@
   }
 }
 
-/* The undo, standing in the slot: the slot is already its sunken rung. */
-.fi-selection-bar > .fi-undo {
-  padding: 0;
-  background: none;
-}
-
 /* ============================================================ selection == */
 
 /**
@@ -716,12 +710,16 @@
 }
 
 /**
- * What a delete just did, and the undo. The sunken rung the selection bar uses
- * — it is that bar's sequel, standing where the bar stood — and no tone: a
- * delete that went through is not news, and the undo is the only thing here
- * worth reaching for.
+ * What a delete just did, and the undo: a temporary overlay, out of flow, so it
+ * never moves the page. Fixed to the bottom; the sunken rung, no tone.
  */
 .fi-undo {
+  position: fixed;
+  left: 50%;
+  bottom: var(--space-6, 1.5rem);
+  transform: translateX(-50%);
+  z-index: 50;
+  max-width: min(36rem, calc(100vw - 2rem));
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -729,8 +727,22 @@
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-sm);
   background: var(--surface-sunken);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.25);
   font-size: var(--text-sm);
   color: var(--text-muted);
+  animation: fi-undo-in 160ms ease-out;
+}
+
+@keyframes fi-undo-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fi-undo {
+    animation: none;
+  }
 }
 
 .fi-undo p {

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { fileName, parentPath } from "../../data/files";
 import { Button } from "../../ui";
 import { onEscape, type Undo } from "./shared";
@@ -7,8 +7,8 @@ import { onEscape, type Undo } from "./shared";
  * Why this file does not use the shared `useUndoable`: that hook DELAYS the real action and
  * hides the item meanwhile. A file delete here is already reversible on the server (it goes to
  * the trash and `Restore` brings it back), and a move is undone by moving back, so both run
- * at once and the undo note below stays up for as long as it is useful (and answers Ctrl+Z).
- * A window that expires would make a still-valid undo disappear.
+ * at once and the undo stays valid for as long as it is useful (and answers Ctrl+Z). Only the
+ * overlay that announces it times out; the undo itself does not expire.
  */
 
 /* -------------------------------------------------------------- delete -- */
@@ -96,6 +96,9 @@ export function undoSummary(undo: Undo): string {
     : `moved ${String(undo.moves.length)} items to ${into}`;
 }
 
+/** How long the undo overlay stays up, in milliseconds. */
+export const UNDO_NOTE_MS = 8000;
+
 /**
  * What a delete, a move or a rename just did, and the way back from it.
  *
@@ -113,11 +116,19 @@ export function UndoNote({
   onUndo: () => void;
   onDismiss: () => void;
 }) {
+  // The overlay leaves by itself; the undo stays available (Ctrl+Z, the selection bar).
+  const [expired, setExpired] = useState(false);
+  useEffect(() => {
+    setExpired(false);
+    const timer = setTimeout(() => setExpired(true), UNDO_NOTE_MS);
+    return () => clearTimeout(timer);
+  }, [undo]);
   const trashed = undo.kind === "trash" ? undo.items : [];
   const [first] = trashed;
   const [moved] = undo.kind === "move" ? undo.moves : [];
+  if (expired) return null;
   return (
-    <div className="fi-undo">
+    <div className="fi-undo" role="group" aria-label={`Undo: ${undoSummary(undo)}`}>
       <p role="status">
         {undo.kind === "move" && moved !== undefined ? (
           undo.renamed ? (
