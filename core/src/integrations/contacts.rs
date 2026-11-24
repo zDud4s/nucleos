@@ -2052,4 +2052,111 @@ mod tests {
         assert_eq!(listed, 2);
         assert_eq!(count_pending_merges(&pool).await.unwrap(), listed);
     }
+
+    #[tokio::test]
+    async fn the_migration_backfill_seeds_the_addresses_still_in_the_window() {
+        let pool = test_pool().await;
+        for (uid, from_addr, received_at) in [
+            (1, "Alice@Example.com", "2026-07-10T09:00:00Z"),
+            (2, "alice@example.com", "2026-07-20T09:00:00Z"),
+            (3, "bob@example.com", "2026-07-15T09:00:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO emails (
+                     message_id, mailbox, uidvalidity, uid, from_addr, received_at, ingested_at,
+                     direction
+                 )
+                 VALUES (?, 'INBOX', 1, ?, ?, ?, ?, 'inbound')",
+            )
+            .bind(format!("<backfill-{uid}@example.com>"))
+            .bind(uid)
+            .bind(from_addr)
+            .bind(received_at)
+            .bind(received_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // The migration already ran on an empty table; run only its backfill half again over the
+        // seeded rows, the way an upgrade over an existing database would.
+        let migration = include_str!("../../migrations/0332_contacts_backfill.sql");
+        let (_, backfill) = migration
+            .split_once("-- Backfill")
+            .expect("the migration carries its backfill");
+        let backfill: String = backfill
+            .lines()
+            .skip(1) // the rest of the marker line itself
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for statement in backfill.split(';').filter(|s| !s.trim().is_empty()) {
+            // The text is the repository's own migration file, never user input.
+            sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let alice = profile_for(&pool, "alice@example.com")
+            .await
+            .unwrap()
+            .expect("alice is seeded");
+        assert_eq!(alice.messages_in, 2);
+        assert_eq!(alice.first_seen, "2026-07-10T09:00:00Z");
+        assert_eq!(alice.last_seen, "2026-07-20T09:00:00Z");
+        assert!(!alice.outbound_ever);
+        let bob = profile_for(&pool, "bob@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bob.messages_in, 1);
+        let people: i64 =
+            sqlx::query_scalar("SELECT COUNT(DISTINCT contact_id) FROM contact_addresses")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(people, 2, "one implicit person per address");
+        let named: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM contacts WHERE display_name IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(named, 0, "the join key must not leak into the name");
+    }
+
+    /// No sent folder configured: nothing ever writes `outbound_ever`, so the first-contact rule
+    /// leans on `messages_in` alone. It degrades; it does not break and does not over-demote.
+    #[tokio::test]
+    async fn without_a_sent_folder_the_rule_rests_on_messages_in_alone() {
+        let pool = test_pool().await;
+        let mut transaction = pool.begin().await.unwrap();
+        record_inbound(
+            &mut transaction,
+            "new@example.com",
+            None,
+            "2026-07-29T08:00:00Z",
+        )
+        .await
+        .unwrap();
+        for at in ["2026-07-01T08:00:00Z", "2026-07-02T08:00:00Z"] {
+            record_inbound(&mut transaction, "regular@example.com", None, at)
+                .await
+                .unwrap();
+        }
+        transaction.commit().await.unwrap();
+
+        let newcomer = profile_for(&pool, "new@example.com").await.unwrap();
+        let regular = profile_for(&pool, "regular@example.com").await.unwrap();
+        assert!(!newcomer.as_ref().unwrap().outbound_ever);
+        assert!(!regular.as_ref().unwrap().outbound_ever);
+        assert_eq!(
+            crate::governance::priority::adjust("urgent", newcomer.as_ref(), None).class,
+            "action"
+        );
+        assert_eq!(
+            crate::governance::priority::adjust("urgent", regular.as_ref(), None).class,
+            "urgent"
+        );
+    }
 }
