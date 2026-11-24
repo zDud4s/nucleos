@@ -325,6 +325,33 @@ impl NucleosTools {
     }
 
     #[tool(
+        description = "List NucleOS runs, newest first, as bounded summaries (id, project_id, \
+                       status, created_at, completed_at, job_id / tree_job_id if any, and the \
+                       first line of the prompt cut to 120 chars; no logs or transcripts). Use it \
+                       to answer what runs exist or are going, and to check whether an interrupted \
+                       `create_run` took effect BEFORE launching it again, so a run is not \
+                       duplicated. `project_id` narrows to one project and absent lists every \
+                       project's; `live` narrows to the ones still going; `limit` defaults to 20, \
+                       at most 100. Read one run in full with `get_run`."
+    )]
+    pub(super) async fn list_runs(
+        &self,
+        Parameters(RunsListParams {
+            project_id,
+            live,
+            limit,
+        }): Parameters<RunsListParams>,
+    ) -> String {
+        let limit = limit.unwrap_or(RUNS_LIST_DEFAULT).clamp(1, RUNS_LIST_MAX);
+        json_result(
+            self.client
+                .list_runs(project_id.as_deref(), live.unwrap_or(false), limit)
+                .await
+                .map(|rows| summarize_runs(&rows)),
+        )
+    }
+
+    #[tool(
         description = "Stop a NucleOS job. The item already in flight finishes and nothing else \
                        starts. It cannot be undone — the job does not resume — so say what you are \
                        about to stop and why before doing it."

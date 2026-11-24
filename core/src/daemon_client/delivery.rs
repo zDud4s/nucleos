@@ -203,6 +203,12 @@ impl DaemonClient {
         .await
     }
 
+    /// The verify queue as the owner sees it (`POST /verify/queue`); `args` are the optional
+    /// filters (`project`, `worktree`, `status`, `include_finished`, `limit`).
+    pub async fn verify_queue(&self, args: &Value) -> Result<Value, String> {
+        self.verify_request("/verify/queue", args).await
+    }
+
     /// The one request every verify call makes (`verify`, `verify_status`, `verify_box_beat`, and
     /// `record`, which shares their keys and their refusal shape). A
     /// refusal carries its reason in the body (the handlers answer `(StatusCode, String)`), so the

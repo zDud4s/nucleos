@@ -219,6 +219,9 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     ("list_jobs", ToolEffect::ReadsOwn),
     ("list_projects", ToolEffect::ReadsOwn),
     ("list_proposals", ToolEffect::ReadsOwn),
+    // The run index (`GET /runs`), cut to a one-line prompt: `ReadsOwn` by the same lexical reading
+    // as `get_run`, and off `HOSTED_TOOLS` for the same reason (a triage run's prompt is a mail).
+    ("list_runs", ToolEffect::ReadsOwn),
     // The catalogue of departments. `ReadsOwn` without the doubt `get_run` and `github_read` carry:
     // every word of a team row — its mission, its members, its ceilings — was written by the owner
     // in the Teams tab, so there is no path by which a stranger's text arrives in this answer and
@@ -374,6 +377,8 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     ("verify", ToolEffect::WritesOwn),
     ("verify_cancel", ToolEffect::WritesOwn),
     ("verify_status", ToolEffect::ReadsOwn),
+    // `verify_queue` only reads this machine's own queue; it is owner-only at the daemon.
+    ("verify_queue", ToolEffect::ReadsOwn),
     ("wait_advice", ToolEffect::ReadsOwn),
     ("web_read", ToolEffect::ReadsUntrusted),
     ("web_search", ToolEffect::ReadsUntrusted),
