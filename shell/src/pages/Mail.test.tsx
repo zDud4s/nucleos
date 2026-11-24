@@ -108,15 +108,24 @@ function renderMail(initialPath = "/mail") {
 }
 
 describe("Mail — panel order", () => {
-  it("puts the queue first and configuration last", async () => {
+  it("shows the queue and no configuration panel; that lives in System settings", async () => {
+    daemon.apiFetch.mockImplementation(mailFetch(mailWorld({ queue: [queuedEmail({ id: 1 })] })));
+
+    await renderMail();
+
+    await screen.findByRole("list", { name: "Mail queue" });
+    expect(document.querySelectorAll("h2")).toHaveLength(0);
+    expect(screen.queryByText("Sync position")).toBeNull();
+    expect(screen.getByRole("link", { name: "Mail settings" })).toBeDefined();
+  });
+
+  it("says an empty queue with a way to look again", async () => {
     daemon.apiFetch.mockImplementation(mailFetch(mailWorld()));
 
     await renderMail();
 
-    await screen.findByRole("heading", { level: 2, name: "Queue" });
-    const headings = [...document.querySelectorAll("h2")].map((heading) => heading.textContent);
-    expect(headings[0]).toBe("Queue");
-    expect(headings[headings.length - 1]).toBe("Configuration");
+    expect(await screen.findByText("The inbound queue is empty", { selector: "b" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeDefined();
   });
 });
 
@@ -140,7 +149,7 @@ describe("Mail — the headline", () => {
     await renderMail();
 
     expect(await screen.findByText("Triage is off. Mail arrives, but nothing sorts it.")).toBeDefined();
-    expect(screen.getByRole("link", { name: "System, Settings" })).toBeDefined();
+    expect(screen.getByRole("link", { name: "Mail settings" })).toBeDefined();
   });
 
   it("leads with the reader's own share of the queue, not the daemon's backlog", async () => {
@@ -204,7 +213,7 @@ describe("Mail — an untriaged message", () => {
     // NULL is triage never having reached this message — a different fact
     // from `noise`, which is triage having read it and found nothing. The
     // two must not read as the same badge.
-    const badge = within(card).getByText(/not triaged/i);
+    const badge = within(card).getByTitle("not triaged yet");
     expect(badge.textContent?.toLowerCase()).not.toContain("noise");
     expect(badge.textContent?.toLowerCase()).not.toContain("clean");
     // And it is not a verdict: dashed and unfilled, because nothing has decided
@@ -245,13 +254,13 @@ describe("Mail — a triage refusal", () => {
 /* ----------------------------------------------- the action and the filter -- */
 
 describe("Mail — the triage button and the class filter", () => {
-  it("keeps the triage button in the Queue heading, above the list", async () => {
+  it("keeps the triage button in the page header, above the list", async () => {
     daemon.apiFetch.mockImplementation(mailFetch(mailWorld({ queue: [queuedEmail({ id: 1 })] })));
 
     await renderMail();
 
     const button = await screen.findByRole("button", { name: "Run triage now" });
-    expect(button.closest("section")?.querySelector("h2")?.textContent).toBe("Queue");
+    expect(button.closest("header")?.querySelector("h1")?.textContent).toBe("Mail");
     expect(screen.queryByRole("heading", { level: 2, name: "Triage" })).toBeNull();
   });
 
@@ -296,47 +305,30 @@ describe("Mail — the untriaged count", () => {
 
     // The queue has not answered yet — there is nothing to have measured a
     // count from, and a badge here would be a claim nobody checked.
-    expect(screen.queryByText(/untriaged/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Not triaged/ })).toBeNull();
 
     resolveQueue([queuedEmail({ id: 1, triage_class: null })]);
 
-    expect(await screen.findByText(/untriaged/)).toBeDefined();
+    expect(await screen.findByRole("button", { name: /Not triaged/ })).toBeDefined();
   });
 });
 
-describe("Mail — an unconfigured account", () => {
-  it("says so instead of rendering empty configuration facts", async () => {
-    const absentConfig: Partial<EmailConfigView> = emailConfig();
-    delete absentConfig.username;
-    delete absentConfig.host;
-    delete absentConfig.mailbox;
-    const world = mailWorld({ config: absentConfig as EmailConfigView });
+describe("Mail — the class pills", () => {
+  it("shortens each pill and keeps the full reading in its title", async () => {
+    const world = mailWorld({
+      queue: [
+        queuedEmail({ id: 1, subject: "one", triage_class: "action" }),
+        queuedEmail({ id: 2, subject: "two", triage_class: "failed" }),
+      ],
+    });
     daemon.apiFetch.mockImplementation(mailFetch(world));
 
     await renderMail();
 
-    expect(await screen.findByText("no account configured")).toBeDefined();
-    expect(screen.getByText("no mailbox named")).toBeDefined();
-    expect(screen.getByText("nothing is wrong")).toBeDefined();
-    const facts = document.querySelectorAll(".mail-config dd");
-    expect([...facts].some((fact) => fact.textContent?.includes("undefined"))).toBe(false);
-  });
-
-  it("renders the local triage disable reason and calls an absent value unknown", async () => {
-    const reasonConfig = emailConfig({ local_triage_disabled: "the local model is unavailable" });
-    daemon.apiFetch.mockImplementation(mailFetch(mailWorld({ config: reasonConfig })));
-
-    await renderMail();
-
-    expect(await screen.findByText("disabled: the local model is unavailable")).toBeDefined();
-
-    const absentConfig: Partial<EmailConfigView> = emailConfig();
-    delete absentConfig.local_triage_disabled;
-    daemon.apiFetch.mockImplementation(mailFetch(mailWorld({ config: absentConfig as EmailConfigView })));
-
-    await renderMail();
-
-    expect(await screen.findByText("unknown")).toBeDefined();
+    const first = (await screen.findByText("one")).closest("li") as HTMLElement;
+    expect(within(first).getByTitle("needs a reply, not today").textContent).toBe("reply");
+    const second = screen.getByText("two").closest("li") as HTMLElement;
+    expect(within(second).getByTitle("triage could not read this").textContent).toBe("unread");
   });
 });
 

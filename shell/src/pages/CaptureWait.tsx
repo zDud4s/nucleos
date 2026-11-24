@@ -3,7 +3,7 @@ import { isApiRefusal } from "../data/client";
 import { ingestChats, useDistillerSources, useSetDistillerSources } from "../data/knowledge";
 import { useProjects } from "../data/system";
 import { useCaptureConfig, useSetCaptureConfig, type CaptureConfigReading } from "../data/capture-config";
-import { Button, ErrorNote, RefusalNote, Select, Switch } from "../ui";
+import { Button, ErrorNote, RefusalNote, Row, Select, Switch } from "../ui";
 import { PrefRow } from "./PrefRow";
 import { DAEMON_NAME } from "../copy";
 
@@ -84,7 +84,11 @@ function DistillerSources() {
 
   return (
     <>
-      <PrefRow label="Ingest: Conversations" note={refusal ? <RefusalNote refusal={refusal} /> : null}>
+      {/* One small group label over the three ingest rows; each row's own label is the short noun. */}
+      <Row dense className="sy-pref-group">
+        <span>Ingest</span>
+      </Row>
+      <PrefRow label="Conversations" note={refusal ? <RefusalNote refusal={refusal} /> : null}>
         <Switch
           label="Ingest: Conversations"
           labelHidden
@@ -93,7 +97,7 @@ function DistillerSources() {
           onChange={(on) => set.mutate({ chat: on })}
         />
       </PrefRow>
-      <PrefRow label="Ingest: Calendar">
+      <PrefRow label="Calendar">
         <Switch
           label="Ingest: Calendar"
           labelHidden
@@ -103,9 +107,9 @@ function DistillerSources() {
         />
       </PrefRow>
       <PrefRow
-        label="Project to ingest"
-        htmlFor="sy-ingest-project"
-        stacked
+        label="Past conversations"
+        controlClassName="sy-prefrow-ingest"
+        tipName="About project to ingest"
         tip="Sends up to 40 exchanges per chat to the distiller model, a few chats a day."
         note={
           <>
@@ -120,8 +124,7 @@ function DistillerSources() {
         }
       >
         <Select
-          id="sy-ingest-project"
-          block
+          aria-label="Project to ingest"
           value={project}
           disabled={busy}
           onChange={(event) => setProject(event.target.value)}
@@ -133,8 +136,8 @@ function DistillerSources() {
             </option>
           ))}
         </Select>
-        <Button disabled={!chatOn || busy} onClick={() => void ingest()}>
-          Ingest past conversations
+        <Button aria-label="Ingest past conversations" disabled={!chatOn || busy} onClick={() => void ingest()}>
+          Ingest
         </Button>
       </PrefRow>
     </>

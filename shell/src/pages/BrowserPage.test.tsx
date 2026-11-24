@@ -13,6 +13,7 @@ import {
 import { NO_PROJECT, addAgentTab, newTab, setTabSessionId } from "../data/browser-tabs";
 import { resetAgentControlState } from "./AgentControlBar";
 import { BrowserPage } from "./BrowserPage";
+import { toastManager } from "../ui";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -109,6 +110,7 @@ function state(tabId: string, over: Record<string, unknown> = {}) {
 let stopBridge: () => void = () => {};
 
 beforeEach(() => {
+  toastManager.clear();
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
   owner.rows = [];
   owner.mutate.mockReset();
@@ -393,7 +395,10 @@ describe("BrowserPage", () => {
     it("shows a quiet notice when the environment is unavailable, owner tabs still work", async () => {
       mocks.ensureAgentEnv.mockResolvedValue({ ok: false, reason: "no chrome" });
       render(<BrowserPage />);
-      expect(await screen.findByText(/Agent browser unavailable: no chrome/)).toBeTruthy();
+      await waitFor(() =>
+        expect(toastManager.snapshot().some((t) => t.description === "no chrome. Your own tabs still work.")).toBe(true),
+      );
+      expect(document.querySelector(".browser-agent-notice")).toBeNull();
       await openTab();
       expect(calls("browser_tab_create")[0]).toMatchObject({ role: "owner" });
     });

@@ -1,0 +1,247 @@
+/*
+  PlayerCard: a portrait card with a tiered frame. Only tokens; cyan (--accent) is not used, it is
+  reserved for links, the logo and the current location.
+*/
+.ui-pcard {
+  --pcard-line: var(--border-strong);
+  --pcard-glow: transparent;
+  --pcard-wash: transparent;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--pcard-line);
+  border-radius: var(--radius-xl);
+  background:
+    linear-gradient(135deg, var(--pcard-wash) 0%, transparent 60%),
+    linear-gradient(180deg, var(--surface-raised) 0%, var(--surface) 62%);
+  box-shadow: inset 0 0 0 3px var(--surface), inset 0 0 0 4px var(--pcard-glow), var(--shadow-sm);
+}
+
+.ui-pcard[data-tier="0"] {
+  --pcard-line: var(--border);
+}
+
+.ui-pcard[data-tier="1"] {
+  --pcard-line: var(--border-strong);
+  --pcard-glow: var(--border);
+}
+
+.ui-pcard[data-tier="2"] {
+  --pcard-line: var(--border-field);
+  --pcard-glow: var(--border-strong);
+}
+
+.ui-pcard[data-tone="active"] {
+  --pcard-line: var(--tone-active-border);
+  --pcard-glow: var(--tone-active-bg);
+}
+
+.ui-pcard[data-tone="pending"] {
+  --pcard-line: var(--tone-pending-border);
+  --pcard-glow: var(--tone-pending-bg);
+}
+
+.ui-pcard[data-tone="danger"] {
+  --pcard-line: var(--tone-danger-border);
+  --pcard-glow: var(--tone-danger-bg);
+}
+
+/* A provider only washes the card's background with a faint corner gradient; nothing else changes. */
+.ui-pcard[data-provider] {
+  --pcard-wash: var(--provider-local-wash);
+}
+
+.ui-pcard[data-provider="claude"] {
+  --pcard-wash: var(--provider-claude-wash);
+}
+
+.ui-pcard[data-provider="codex"] {
+  --pcard-wash: var(--provider-codex-wash);
+}
+
+.ui-pcard[data-provider="gemini"] {
+  --pcard-wash: var(--provider-gemini-wash);
+}
+
+.ui-pcard-live:hover,
+.ui-pcard-live:focus-within {
+  --pcard-line: var(--border-field);
+  box-shadow: inset 0 0 0 3px var(--surface), inset 0 0 0 4px var(--pcard-glow), var(--shadow-md);
+}
+
+.ui-pcard-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: start;
+  padding-top: var(--space-2);
+}
+
+.ui-pcard-rating {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding-inline-start: var(--space-1);
+  line-height: 1;
+}
+
+.ui-pcard-mark {
+  display: inline-flex;
+  color: var(--text-muted);
+}
+
+.ui-pcard-figure {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.ui-pcard-overall {
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  font-weight: var(--weight-bold);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.ui-pcard-unit {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.ui-pcard-corner {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+}
+
+.ui-pcard-art {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 6rem;
+  block-size: 6rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 35%, var(--surface-raised), var(--surface-sunken));
+  color: var(--text-muted);
+  font-family: var(--font-display);
+  font-size: var(--text-2xl);
+  font-weight: var(--weight-semibold);
+  letter-spacing: var(--tracking-wide);
+}
+
+.ui-pcard-art > svg {
+  inline-size: 2.75rem;
+  block-size: 2.75rem;
+}
+
+.ui-pcard-band {
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border-block: 1px solid var(--pcard-line);
+  background: var(--surface-sunken);
+  text-align: center;
+  font-family: var(--font-display);
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-pcard-sub {
+  min-width: 0;
+  text-align: center;
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui-pcard-stats {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding-inline: var(--space-1);
+}
+
+.ui-pcard-stat {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+  padding-block: var(--space-1);
+  border-bottom: 1px solid var(--border-row);
+}
+
+.ui-pcard-stat dt {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.ui-pcard-stat dd {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: end;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.ui-pcard-extra {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.ui-pcard-extra {
+  flex: 1 1 auto;
+}
+
+.ui-pcard-foot {
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  margin-top: auto;
+}
+
+.ui-pcard-foot > * {
+  flex: 1 1 auto;
+}
+
+.ui-pcard-hero {
+  padding: var(--space-4);
+}
+
+.ui-pcard-hero .ui-pcard-overall {
+  font-size: var(--text-2xl);
+}
+
+.ui-pcard-hero .ui-pcard-art {
+  inline-size: 9rem;
+  block-size: 9rem;
+  font-size: var(--text-3xl);
+}
+
+.ui-pcard-hero .ui-pcard-art > svg {
+  inline-size: 4rem;
+  block-size: 4rem;
+}
+
+.ui-pcard-hero .ui-pcard-band {
+  font-size: var(--text-lg);
+}

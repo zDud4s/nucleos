@@ -122,7 +122,8 @@ describe("Tip", () => {
   it("draws a named mark when it has a name and no children", () => {
     render(<Tip tip="the reason" name="About this" />);
     const mark = screen.getByRole("button", { name: "About this" });
-    expect(mark.textContent).toBe("i");
+    // The glyph is drawn in CSS (a mask), so the button has no text of its own.
+    expect(mark.textContent).toBe("");
     expect(mark.getAttribute("aria-describedby")).toBeTruthy();
   });
 

@@ -430,12 +430,13 @@ describe("the project workspace", () => {
     expect(screen.getByText(/3 failed · 1 could not run · 12 ungated/)).toBeTruthy();
 
     // The runs that reported nothing are said out loud beside the median they are not in.
-    expect(screen.getByText(/41 measured, 7 reporting no usage/)).toBeTruthy();
-    // Fewer tokens than before is an improvement, and the page says which way it went.
-    expect(screen.getByText(/fewer tokens than the month before/)).toBeTruthy();
+    expect(screen.getByText(/41 measured · 7 unreported/)).toBeTruthy();
+    // Fewer tokens than before is an improvement, and the title says which way it went.
+    expect(screen.getByTitle(/41 measured, 7 reporting no usage · fewer tokens than the month before/)).toBeTruthy();
 
-    // A median over 18 of 22 is shown as a median over 18 of 22.
-    expect(screen.getByText(/1.2 h median, over 18 of 22/)).toBeTruthy();
+    // A median over 18 of 22 is shown as a median over 18 of 22 (the figure's title carries the base).
+    expect(screen.getByText("1.2 h median")).toBeTruthy();
+    expect(screen.getByTitle(/1.2 h median, over 18 of 22/)).toBeTruthy();
   });
 
   it("draws the branches against the branch the root is actually on", async () => {
@@ -1405,7 +1406,7 @@ describe("the workspace shell", () => {
     await openState(daemonState({ projects: [project({ project_id: "nucleos", mode: "shadow" })] }), "/projects/ghost/state");
 
     const missing = await screen.findByRole("region", { name: "Project not found" });
-    expect(within(missing).getByText("ghost")).toBeTruthy();
+    expect(within(missing).getByText("No project called ghost")).toBeTruthy();
     expect(within(missing).getByRole("link", { name: "Back to Projects" })).toBeTruthy();
     expect(screen.queryByRole("navigation", { name: "Project modes" })).toBeNull();
   });

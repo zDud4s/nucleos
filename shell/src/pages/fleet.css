@@ -86,11 +86,24 @@
 
 /* Full-bleed like the Brain's Graph view: the stage takes everything under the header, edge to
    edge, and the page does not scroll. The toolbar sits in the header's actions, on one line. */
-.app-main:has(> .app-page > .fleet-stage) {
+.app-main:has(> .app-page > .ui-page-transition > .fleet-stage) {
   overflow: hidden;
 }
 
-.app-page:has(> .fleet-stage) {
+/* The canvas runs to the window's edge: the notch strip is not reserved here, the folded notch floats over it. */
+.app-main-notched:has(> .app-page > .ui-page-transition > .fleet-stage) {
+  padding-right: 0;
+}
+
+/* `PageTransition` wraps the route: the wrapper carries the height and the column. */
+.app-page:has(> .ui-page-transition > .fleet-stage) > .ui-page-transition {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.app-page:has(> .ui-page-transition > .fleet-stage) {
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -100,12 +113,12 @@
   padding-bottom: 0;
 }
 
-.app-page:has(> .fleet-stage) > .ui-page-header {
+.app-page:has(> .ui-page-transition > .fleet-stage) > .ui-page-transition > .ui-page-header {
   padding-inline: var(--space-6);
   margin-bottom: 0;
 }
 
-.app-page:has(> .fleet-stage) > .ui-page-header .fleet-bar {
+.app-page:has(> .ui-page-transition > .fleet-stage) > .ui-page-transition > .ui-page-header .fleet-bar {
   flex-wrap: nowrap;
   margin-bottom: 0;
 }

@@ -139,6 +139,8 @@ export function MachineSettings({ lead, trail }: { lead?: ReactNode; trail?: Rea
         </ul>
         {/* The marks are aria-hidden words-in-waiting; the legend says them to the eye. */}
         <div className="sy-settings-legend-row">
+          <span className="sy-meta">Documents</span>
+          <Tip name="About machine settings" tip="These settings belong to the daemon rather than to any project. Each is checked before anything is written: a change that would not read is refused with the daemon's own words, and what is stored is left alone." />
           <p className="sy-meta sy-settings-legend" aria-hidden="true">
             <span className="sy-settings-legend-item">
               <span className="sy-mark sy-mark-on" /> written
@@ -147,7 +149,6 @@ export function MachineSettings({ lead, trail }: { lead?: ReactNode; trail?: Rea
               <span className="sy-mark sy-mark-key sy-mark-on" /> credential set
             </span>
           </p>
-          <Tip name="About machine settings" tip="These settings belong to the daemon rather than to any project. Each is checked before anything is written: a change that would not read is refused with the daemon's own words, and what is stored is left alone." />
         </div>
         </div>
 

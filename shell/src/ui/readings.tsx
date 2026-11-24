@@ -20,6 +20,8 @@ export interface RelativeTimeProps {
   at: string;
   /** Now, in epoch milliseconds. Injected so the text can be asserted without a clock. */
   now?: number;
+  /** Drop the trailing "ago" ("5min"), for a column whose header already says it is an age. */
+  bare?: boolean;
 }
 
 /**
@@ -30,14 +32,14 @@ export interface RelativeTimeProps {
  * `dateTime` rather than being thrown away — relative text is unusable the
  * moment you need to correlate with a log.
  */
-export function RelativeTime({ at, now }: RelativeTimeProps) {
+export function RelativeTime({ at, now, bare = false }: RelativeTimeProps) {
   const when = Date.parse(at);
   // A timestamp we cannot parse is shown verbatim. Rendering "Invalid Date", or
   // nothing at all, would hide a daemon that changed its format.
   if (Number.isNaN(when)) return <span className="ui-reading-raw">{at}</span>;
   return (
     <time className="ui-reading-time" dateTime={at} title={new Date(when).toLocaleString()}>
-      {relativeText(when, now ?? Date.now())}
+      {bare ? relativeText(when, now ?? Date.now()).replace(/ ago$/, "") : relativeText(when, now ?? Date.now())}
     </time>
   );
 }

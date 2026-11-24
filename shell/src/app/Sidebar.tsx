@@ -508,7 +508,14 @@ function ProjectSwitcher({
           )}
         </span>
         <span className="nav-switch-text">
-          <span className={here === undefined ? "nav-switch-name nav-switch-wordmark" : "nav-switch-name"}>{name}</span>
+          <span className={here === undefined ? "nav-switch-name nav-switch-wordmark" : "nav-switch-name"}>{here === undefined ? (
+              <>
+                Nucle<span className="nav-switch-wordmark-os">OS</span>
+              </>
+            ) : (
+              name
+            )}
+          </span>
           {note === "" ? null : <span className="nav-switch-note">{note}</span>}
         </span>
         <span className="nav-switch-cbox">

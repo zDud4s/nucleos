@@ -262,21 +262,22 @@
  */
 .feed-frozen {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
-  margin: 0 0 var(--space-4);
-  padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--tone-info-border);
-  border-radius: var(--radius-md);
-  background: var(--tone-info-bg);
-  color: var(--tone-info-fg);
+  margin: 0 0 var(--space-3);
+  padding: 0 0 var(--space-2);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
   font-size: var(--text-sm);
 }
 
 .feed-frozen-text {
-  flex: 1 1 20rem;
-  line-height: var(--leading-snug);
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  white-space: nowrap;
 }
 
 /* ---------------------------------------------------------------- states -- */
@@ -289,11 +290,12 @@
 
 /* More lines than the route will send. Said in words, above the trace it limits. */
 .feed-truncated {
-  max-width: var(--measure-prose);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
   margin: 0 0 var(--space-3);
   color: var(--text-muted);
   font-size: var(--text-sm);
-  line-height: var(--leading-snug);
 }
 
 .feed-teach-actions {
@@ -1127,7 +1129,20 @@
 
 /* 24 + the head's 8 of padding: 32px above a day's name, as above "Every line". */
 .feed-day + .feed-day {
-  margin-top: var(--space-5);
+  margin-top: var(--space-4);
+}
+
+/* Each day is carded like the trace and the opened sequence above it: the same surface. */
+.feed-day {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  overflow: clip;
+}
+
+.feed-day .feed-line:last-child,
+.feed-day-lines > :last-child {
+  border-bottom: 0;
 }
 
 /**
@@ -1146,7 +1161,7 @@
   margin: 0;
   padding: var(--space-2);
   border-bottom: 1px solid var(--border-strong);
-  background: var(--bg);
+  background: var(--surface);
 }
 
 .feed-day-title {
@@ -1181,10 +1196,10 @@
  */
 .feed-line {
   display: grid;
-  grid-template-columns: 3rem 10.5rem minmax(0, 1fr);
+  grid-template-columns: 3rem 6.5rem minmax(0, 1fr);
   column-gap: var(--space-3);
   row-gap: var(--space-1);
-  align-items: baseline;
+  align-items: center;
   padding: var(--space-2) var(--space-2);
   border-bottom: 1px solid var(--border);
   transition: background-color var(--dur-settle) var(--ease);
@@ -1196,7 +1211,7 @@
 */
 .feed-line {
   content-visibility: auto;
-  contain-intrinsic-size: auto 2.75rem;
+  contain-intrinsic-size: auto 2.25rem;
 }
 
 .feed-line-routine {
@@ -1218,19 +1233,24 @@
   min-width: 0;
 }
 
+/* One line: the summary takes the room, the observation and the owner sit after it. */
 .feed-line-body {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: baseline;
+  gap: var(--space-3);
   min-width: 0;
 }
 
 .feed-line-summary {
+  flex: 1 1 0;
+  min-width: 0;
   margin: 0;
   color: var(--text);
   font-size: var(--text-sm);
   line-height: var(--leading-snug);
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Routine reads a rung down, so the exceptions between the folds carry the page. */
@@ -1239,12 +1259,16 @@
 }
 
 .feed-line-meta {
-  display: flex;
-  flex-wrap: wrap;
+  /* Fixed tracks, so the owner and the door sit in the same columns on every row. */
+  display: grid;
+  flex: none;
+  grid-template-columns: 8rem var(--hit-min);
+  justify-content: end;
   align-items: baseline;
-  gap: var(--space-1) var(--space-3);
+  column-gap: var(--space-3);
   margin: 0;
   font-size: var(--text-xs);
+  white-space: nowrap;
 }
 
 /**
@@ -1269,6 +1293,34 @@
   color: var(--text);
 }
 
+.feed-line-meta > .feed-line-owner,
+.feed-line-meta > .feed-line-owner-none {
+  justify-self: end;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.feed-line-meta > .feed-link-action {
+  justify-content: flex-end;
+}
+
+.feed-line-meta > .feed-link {
+  align-self: center;
+  justify-self: end;
+}
+
+/* The kind pill: one equal-width track, ellipsis, the whole label in its title. */
+.feed-line-kind > .ui-badge:first-child {
+  box-sizing: border-box;
+  width: 6.5rem;
+  max-width: 100%;
+  justify-content: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Nobody's line but the machine's. A fact, not an empty cell. */
 .feed-line-owner-none {
   color: var(--text-muted);
@@ -1290,17 +1342,16 @@
 }
 
 /*
- * The two links that ARE the notification's answer — "Review in Autopilot", "Open Mail". Not
- * metadata: body size, medium weight, an underline at rest and a target that meets --hit-min.
+ * The icon links that ARE the notification's answer (Autopilot, Mail) and the run door: an icon,
+ * its words in aria-label and title, a target that meets --hit-min.
  */
 .feed-link-action {
   display: inline-flex;
   align-items: center;
-  min-height: var(--hit-min);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+  justify-content: center;
+  min-width: var(--hit-min);
+  line-height: 1;
+  text-decoration: none;
 }
 
 /* "Marked 14 lines seen. Undo" — beside the button it replaces, for a few seconds. */
@@ -1326,12 +1377,14 @@
  */
 .feed-line-observation {
   display: flex;
-  flex-wrap: wrap;
+  flex: 0 1 40%;
+  min-width: 0;
   align-items: baseline;
   gap: var(--space-2);
-  margin: var(--space-1) 0 0;
+  margin: 0;
   font-size: var(--text-xs);
   line-height: var(--leading-snug);
+  white-space: nowrap;
 }
 
 .feed-line-signal {
@@ -1341,7 +1394,10 @@
 }
 
 .feed-line-cause {
-  flex: 1 1 18rem;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-muted);
 }
 

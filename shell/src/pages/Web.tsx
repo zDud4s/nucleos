@@ -16,6 +16,7 @@ import {
 } from "../data/web";
 import {
   Button,
+  Count,
   ErrorNote,
   PageHeader,
   Panel,
@@ -27,6 +28,7 @@ import {
   Section,
   Skeleton,
   StateBadge,
+  StateView,
 } from "../ui";
 import "./web.css";
 import { keys } from "../data/keys";
@@ -40,7 +42,6 @@ registerPrefetcher("/web", (qc) =>
     qc.prefetchQuery({ queryKey: keys.browser.sessions, queryFn: () => apiFetch("/browser/sessions") }),
   ]),
 );
-import { plural } from "../lib/plural";
 
 /**
  * Web — the local archive, one component serving `/web` and
@@ -81,9 +82,12 @@ export function Web({ embedded = false }: { embedded?: boolean } = {}) {
       <WebBar onFilter={setQ} />
 
       {untouched ? (
-        <Quiet says="Nothing has been read yet">
-          <p>Paste an address above to read it now. Every page read stays here, indexed and searchable.</p>
-        </Quiet>
+        <StateView
+          kind="empty"
+          title="Nothing has been read yet"
+          detail="Every page read stays here, searchable"
+          action={<Button onClick={() => document.querySelector<HTMLInputElement>(".web-bar-field input")?.focus()}>Read a page</Button>}
+        />
       ) : (
         // Below 60rem the layout is one column, and with a page open only the reader shows: a list
         // stacked above it made a click on a row look as if nothing had happened.
@@ -99,13 +103,16 @@ export function Web({ embedded = false }: { embedded?: boolean } = {}) {
               </Link>
             )}
             {pageId === null && (
-              <Quiet says={rawId === undefined ? "Nothing is open" : "No such page"}>
-                <p>
-                  {rawId === undefined
-                    ? "Pick a page from the archive to read it here."
-                    : "There is no page with that number. Pick one from the archive."}
-                </p>
-              </Quiet>
+              <StateView
+                kind="empty"
+                title={rawId === undefined ? "Nothing is open" : "No such page"}
+                detail={rawId === undefined ? "Pick one from the archive" : "There is no page with that number"}
+                action={
+                  rawId === undefined ? undefined : (
+                    <Link to="/web/archive">Back to archive</Link>
+                  )
+                }
+              />
             )}
             {pageId !== null && <ReaderView key={pageId} id={pageId} />}
           </div>
@@ -118,16 +125,10 @@ export function Web({ embedded = false }: { embedded?: boolean } = {}) {
 
   return (
     <>
-      <PageHeader title="Web" headline={headline(rows)} />
+      <PageHeader title="Web" />
       {body}
     </>
   );
-}
-
-function headline(rows: Hit[] | undefined): string | undefined {
-  if (rows === undefined) return undefined;
-  if (rows.length === 0) return "nothing has been read yet";
-  return `${plural(rows.length, "page")} in the archive`;
 }
 
 /* ---------------------------------------------------------------- the bar -- */
@@ -351,16 +352,15 @@ function ArchiveList({
   selected: number | null;
 }) {
   return (
-    <Panel title="Archive">
+    <Panel title="Archive" aside={<Count n={rows?.length} />}>
       {loading && <Skeleton label="Reading the archive…" variant="row" count={4} />}
       {!loading && rows !== undefined && rows.length === 0 && (
-        <Quiet says={q === undefined ? "Nothing has been read yet" : "Nothing here matches"}>
-          <p>
-            {q === undefined
-              ? "Paste an address above to read it now."
-              : "Press Enter to search the web for it, or clear the field to see the whole archive."}
-          </p>
-        </Quiet>
+        <StateView
+          kind="empty"
+          size="inline"
+          title={q === undefined ? "Nothing has been read yet" : "Nothing here matches"}
+          detail={q === undefined ? undefined : "Press Enter to search the web"}
+        />
       )}
       {rows !== undefined && rows.length > 0 && (
         <Rows label="Archive">

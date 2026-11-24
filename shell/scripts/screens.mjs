@@ -254,6 +254,14 @@ async function load(path, timeout) {
     true,
   );
   await waitFor("network", async () => inflight === 0 && Date.now() - lastNetwork > 500);
+  // A canvas has no height until its layout settles: where a flow is mounted, give its nodes up to ~5s.
+  const until = Date.now() + 5000;
+  while (
+    (await evaluate("!!document.querySelector('.react-flow') && !document.querySelector('.react-flow__node')").catch(() => false)) &&
+    Date.now() < until
+  ) {
+    await sleep(100);
+  }
   await evaluate("new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)))");
 }
 
