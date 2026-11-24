@@ -993,8 +993,8 @@ export function Files() {
               onDismissAll={() => setUnmoveFailures([])}
             />
 
-            {!slotShown && undoNote}
             {!slotShown && news}
+            {undoNote}
 
             {/* A slot that is always there, so the first tick does not push every row
                 down by a bar's height under the pointer that made it — and the one
@@ -1063,7 +1063,7 @@ export function Files() {
                     )}
                   </>
                 ) : (
-                  (cutNote ?? undoNote)
+                  cutNote
                 )}
                 {news}
               </div>
