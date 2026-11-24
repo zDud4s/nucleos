@@ -12,6 +12,7 @@
 //! in which an agent can publish a resolution nothing verified.
 
 mod gate_retry;
+mod inherited;
 
 use crate::execution::vcs;
 use crate::state::AppState;
@@ -2565,6 +2566,91 @@ mod tests {
         assert_eq!(admitted_resolutions(&pool, &scenario).await.len(), 1);
         assert!(gate_announcements(&pool).await.is_empty());
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A gate that is red with `own` on the resolution's tree (`run-7`) and with `parent` on every
+    /// other checkout (the parents', which the resolver opens itself).
+    fn inheriting_gate(own: &'static str, parent: &'static str) -> GateRunner {
+        let report = |steps: &str| crate::gate::GateOutcome::Failed {
+            exit_code: 1,
+            output: format!("gates FAILED:\n{steps}"),
+        };
+        std::sync::Arc::new(move |request| {
+            let steps = if request.worktree.ends_with("run-7") {
+                own
+            } else {
+                parent
+            };
+            let outcome = report(steps);
+            Box::pin(async move { outcome })
+        })
+    }
+
+    /// Ticks until the spawned gate work (which opens real checkouts) has had its say.
+    async fn tick_until_decided(
+        pool: &sqlx::SqlitePool,
+        scenario: &Scenario,
+        refused: &mut Refusals,
+        gate: &GateRunner,
+    ) {
+        for _ in 0..200 {
+            tick(pool, refused, gate).await;
+            if !admitted_resolutions(pool, scenario).await.is_empty()
+                || !gate_announcements(pool).await.is_empty()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A step red on a parent too (a lint in code the resolution never touched, a repo invariant
+    /// over the sum of both parents) is not the resolution's fault: it goes to the queue.
+    #[tokio::test]
+    async fn a_resolution_red_only_on_steps_its_parents_fail_is_handed_to_the_queue() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-inherited-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        gate(&pool, "failed").await;
+        let runner = inheriting_gate(
+            "  core: clippy\n      lint\n  shell: deps not installed\n",
+            "  core: clippy\n      lint\n",
+        );
+
+        let mut refused = Default::default();
+        tick_until_decided(&pool, &scenario, &mut refused, &runner).await;
+
+        assert_eq!(admitted_resolutions(&pool, &scenario).await.len(), 1);
+        assert!(gate_announcements(&pool).await.is_empty());
+    }
+
+    /// A step red on neither parent is the resolution's own: still refused.
+    #[tokio::test]
+    async fn a_resolution_with_a_new_red_step_is_refused_even_when_others_are_inherited() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-new-red-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        gate(&pool, "failed").await;
+        let runner = inheriting_gate(
+            "  core: clippy\n      lint\n  core: test\n      boom\n",
+            "  core: clippy\n      lint\n",
+        );
+
+        let mut refused = Default::default();
+        tick_until_decided(&pool, &scenario, &mut refused, &runner).await;
+
+        assert!(admitted_resolutions(&pool, &scenario).await.is_empty());
+        assert_eq!(gate_announcements(&pool).await.len(), 1);
     }
 
     /// An `errored` gate is infrastructure (a pool timeout, an unreadable config), not a verdict on
