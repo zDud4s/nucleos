@@ -902,6 +902,15 @@ pub async fn settle_land(
             job.manifest
                 .extra
                 .remove(super::retry::LAND_ESCALATED_SINCE);
+            job.manifest
+                .extra
+                .remove(super::retry::LAND_ESCALATED_REQUEST);
+            // The landing went through: the conflict ticket opened for it (if any) is resolved.
+            if let Err(error) =
+                crate::task_claims::machine::close_land_conflict(pool, id, Utc::now()).await
+            {
+                tracing::warn!(job = %job.id, %error, "could not close the landing's conflict ticket");
+            }
             if let Some(sha) = &sha {
                 job.manifest.extra.insert("land_sha".to_owned(), json!(sha));
             }
