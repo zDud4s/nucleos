@@ -14,7 +14,8 @@ use super::decisions::{ROOT_PARK_KEY, STATUS_OPEN};
 use super::driver::{GateVerdict, NotMeasured, Park, RESOLVER_GRACE};
 use super::final_verify::{FINAL_FIX_KEY, is_gate_red};
 use super::ladder::{self, Kind, Spent, Step};
-use super::landing::{LandSettlement, apply_gate_verdict, claim_land};
+use super::land_conflict;
+use super::landing::{LandSettlement, apply_gate_verdict};
 use super::model::JOB_TERMINAL_STATE;
 use super::store::{self, TreeJob};
 use crate::gate::GateOutcome;
@@ -372,7 +373,7 @@ pub(super) async fn apply_gate_answer(
 // ---- landing -----------------------------------------------------------------------------------
 
 /// The landing's attempt record, or an empty one.
-fn land_record(job: &TreeJob) -> serde_json::Map<String, Value> {
+pub(super) fn land_record(job: &TreeJob) -> serde_json::Map<String, Value> {
     job.manifest
         .extra
         .get(LAND_ATTEMPTS_KEY)
@@ -465,6 +466,8 @@ pub(super) async fn land_allowed(
                 job.manifest.extra.remove(LAND_ATTEMPTS_KEY);
                 // The answer is a fresh allowance for the fix of the integrated tip too.
                 job.manifest.extra.remove(FINAL_FIX_KEY);
+                // ... and for the grace of the next escalated landing.
+                land_conflict::clear_grace(job);
                 persist(pool, job).await?;
                 return Ok(true);
             }
@@ -526,51 +529,24 @@ pub(super) async fn after_settle(
     let waiting = job.manifest.extra.contains_key("land_id");
     let outcome = match settled {
         LandSettlement::NotLanded { reason } if waiting => {
-            let since = job
-                .manifest
-                .extra
-                .get(LAND_ESCALATED_SINCE)
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            match since {
+            // The stamp belongs to one request id: another landing's stamp is no stamp.
+            match land_conflict::grace_since(job) {
                 None => {
-                    job.manifest
-                        .extra
-                        .insert(LAND_ESCALATED_SINCE.to_owned(), json!(now()));
+                    land_conflict::start_grace(job);
                     persist(pool, job).await
                 }
                 Some(since) if overdue(&since, RESOLVER_GRACE) => {
-                    match claim_land(pool, job).await.map_err(|e| e.to_string())? {
-                        LandSettlement::NotLanded { .. } => {
-                            job.manifest.extra.remove(LAND_ESCALATED_SINCE);
-                            let reason = format!(
-                                "the landing conflicts and no conflict resolver picked it up within {} minutes: {reason}",
-                                RESOLVER_GRACE.as_secs() / 60
-                            );
-                            set_land_record(job, LAND_ATTEMPTS, &reason);
-                            persist(pool, job).await?;
-                            parks.push((
-                                job.root_node_id.clone(),
-                                land_question(LAND_ATTEMPTS, &reason),
-                            ));
-                            Ok(())
-                        }
-                        // The resolver claimed it first, or it landed meanwhile.
-                        LandSettlement::Pending | LandSettlement::Finished { .. } => {
-                            job.manifest.extra.remove(LAND_ESCALATED_SINCE);
-                            persist(pool, job).await
-                        }
-                    }
+                    land_conflict::on_overdue(state, job, &reason, parks).await
                 }
                 Some(_) => Ok(()),
             }
         }
         LandSettlement::NotLanded { reason } => {
-            job.manifest.extra.remove(LAND_ESCALATED_SINCE);
+            land_conflict::clear_grace(job);
             count_land_attempt(pool, job, &reason, parks).await
         }
         LandSettlement::Pending => {
-            if job.manifest.extra.remove(LAND_ESCALATED_SINCE).is_some() {
+            if land_conflict::clear_grace(job) {
                 persist(pool, job).await?;
             }
             Ok(())

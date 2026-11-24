@@ -2914,7 +2914,7 @@ pub(super) mod tests {
     }
 
     /// The `count` of the job's `land_attempts`.
-    async fn land_attempts(fx: &Fixture, job: &str) -> Option<i64> {
+    pub(super) async fn land_attempts(fx: &Fixture, job: &str) -> Option<i64> {
         fx.job(job)
             .await
             .manifest
@@ -2984,7 +2984,7 @@ pub(super) mod tests {
     }
 
     /// An integration job whose landing the queue admits: `api` merged, the root done.
-    async fn landable_job(fx: &Fixture, job: &str) {
+    pub(super) async fn landable_job(fx: &Fixture, job: &str) {
         assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
         fx.seed_job(job, vec![merged_branch("api", None)], Some("integration"))
             .await;
@@ -2992,7 +2992,7 @@ pub(super) mod tests {
     }
 
     /// Ends the job's queued landing as `status` with `reason`, as the queue would.
-    async fn end_the_landing(fx: &Fixture, job: &str, status: &str, reason: &str) {
+    pub(super) async fn end_the_landing(fx: &Fixture, job: &str, status: &str, reason: &str) {
         let id = fx
             .job(job)
             .await
@@ -3090,6 +3090,7 @@ pub(super) mod tests {
             fx.tick(JOB, &gate).await;
         }
 
+        // No launch is stored for the root, so no tree resolver can start: the owner is asked.
         let questions = fx.open_questions(JOB, &root).await;
         assert_eq!(questions.len(), 1, "the owner is asked once: {questions:?}");
         assert!(

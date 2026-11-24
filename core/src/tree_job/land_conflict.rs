@@ -1,0 +1,377 @@
+//! A tree landing that conflicts with the integration branch (ticket #245).
+//!
+//! The queue escalates such a landing to a conflict resolver. When none picks it up within
+//! [`RESOLVER_GRACE`] the driver does not burn the whole land ladder on it: it counts ONE attempt,
+//! opens the `conflict:<feature>-><integration>` machine ticket carrying the request id, and starts
+//! the tree's root node again as a resolve-conflict run that merges the integration branch into the
+//! feature branch (the `Kind::Conflict` ladder of [`super::merge_recovery`]). The owner is asked
+//! only when no resolver can start or the ladder is spent.
+//!
+//! The wait for the resolver (`LAND_ESCALATED_SINCE`) belongs to one landing request: it is stamped
+//! together with that request's id, so a stamp left by an earlier landing is never read as the
+//! grace of the next one.
+
+use chrono::Utc;
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+
+use super::driver::{Park, RESOLVER_GRACE, now, persist};
+use super::ladder::{self, Kind, Spent, Step};
+use super::landing::{LandSettlement, claim_land};
+use super::merge_recovery::resolve_suffix;
+use super::relaunch::{RESOLVE_PREFIX, budget_refusal, relaunch_node};
+use super::retry::{
+    LAND_ATTEMPTS, LAND_ESCALATED_SINCE, land_question, land_record, set_land_record,
+};
+use super::store::TreeJob;
+use super::ticket_end::landed_target;
+use crate::state::AppState;
+
+/// The key of `Manifest.extra` naming the landing request the grace stamp belongs to.
+pub(super) const LAND_ESCALATED_ID: &str = "land_escalated_id";
+
+fn land_id(job: &TreeJob) -> Option<i64> {
+    job.manifest.extra.get("land_id").and_then(Value::as_i64)
+}
+
+/// Forgets the wait for a resolver (the stamp and the request it was for).
+pub(super) fn clear_grace(job: &mut TreeJob) -> bool {
+    let had = job.manifest.extra.remove(LAND_ESCALATED_SINCE).is_some();
+    job.manifest.extra.remove(LAND_ESCALATED_ID).is_some() || had
+}
+
+/// When the current landing request was first seen waiting for a resolver. A stamp that belongs to
+/// another request (or to none) is not this landing's: it counts as no stamp.
+pub(super) fn grace_since(job: &TreeJob) -> Option<String> {
+    let stamped = job.manifest.extra.get(LAND_ESCALATED_ID).and_then(Value::as_i64);
+    if stamped.is_none() || stamped != land_id(job) {
+        return None;
+    }
+    job.manifest
+        .extra
+        .get(LAND_ESCALATED_SINCE)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Starts the grace of the current landing request now.
+pub(super) fn start_grace(job: &mut TreeJob) {
+    job.manifest
+        .extra
+        .insert(LAND_ESCALATED_SINCE.to_owned(), json!(now()));
+    match land_id(job) {
+        Some(id) => job.manifest.extra.insert(LAND_ESCALATED_ID.to_owned(), json!(id)),
+        None => job.manifest.extra.remove(LAND_ESCALATED_ID),
+    };
+}
+
+/// The conflict ticket of this landing, opened before the request is settled. Fail-open.
+async fn open_ticket(pool: &SqlitePool, job: &TreeJob, request: i64) {
+    let (Some(project), Some(target)) = (job.project_id.as_deref(), landed_target(pool, request).await)
+    else {
+        return;
+    };
+    if let Err(error) = crate::task_claims::machine::open_landing_conflict(
+        pool,
+        project,
+        &job.manifest.feature_branch,
+        &target,
+        request,
+        Utc::now(),
+    )
+    .await
+    {
+        tracing::warn!(job = %job.id, request, %error, "could not open the landing's conflict ticket");
+    }
+}
+
+/// `settle_land` hook: the tree landed, so the conflict ticket of its landing (if any) closes.
+/// Fail-open.
+pub(super) async fn close_ticket(pool: &SqlitePool, job: &TreeJob) {
+    let (Some(project), Some(request)) = (job.project_id.as_deref(), land_id(job)) else {
+        return;
+    };
+    let Some(target) = landed_target(pool, request).await else {
+        return;
+    };
+    if let Err(error) = crate::task_claims::machine::close_conflict(
+        pool,
+        project,
+        &job.manifest.feature_branch,
+        &target,
+        Utc::now(),
+    )
+    .await
+    {
+        tracing::warn!(job = %job.id, request, %error, "could not close the landing's conflict ticket");
+    }
+}
+
+/// The escalated landing nobody resolved within the grace: the ticket opens, the request is claimed
+/// (so a late resolver never spends on it), ONE attempt is counted and a resolver starts in the
+/// tree; the owner is asked when none can start or the attempts are spent.
+pub(super) async fn on_overdue(
+    state: &AppState,
+    job: &mut TreeJob,
+    queue_reason: &str,
+    parks: &mut Vec<Park>,
+) -> Result<(), String> {
+    let pool = &state.pool;
+    let Some(request) = land_id(job) else {
+        return Ok(());
+    };
+    open_ticket(pool, job, request).await;
+    match claim_land(pool, job).await.map_err(|e| e.to_string())? {
+        LandSettlement::NotLanded { .. } => {
+            clear_grace(job);
+            let reason = format!(
+                "the landing conflicts and no conflict resolver picked it up within {} minutes: {queue_reason}",
+                RESOLVER_GRACE.as_secs() / 60
+            );
+            let count = land_record(job).get("count").and_then(Value::as_i64).unwrap_or(0) + 1;
+            set_land_record(job, count, &reason);
+            persist(pool, job).await?;
+            if count < LAND_ATTEMPTS && resolve_landing(state, job, request, count, &reason).await? {
+                return Ok(());
+            }
+            // No resolver can start (or the attempts are spent): the allowance is spent, so the
+            // landing is not queued again behind the owner's back.
+            set_land_record(job, LAND_ATTEMPTS, &reason);
+            persist(pool, job).await?;
+            parks.push((
+                job.root_node_id.clone(),
+                land_question(LAND_ATTEMPTS, &reason),
+            ));
+            Ok(())
+        }
+        // The resolver claimed it first, or it landed meanwhile.
+        LandSettlement::Pending | LandSettlement::Finished { .. } => {
+            clear_grace(job);
+            persist(pool, job).await
+        }
+    }
+}
+
+/// Starts the root node again as a resolve-conflict run that merges the integration branch into the
+/// feature branch. `false` when the ladder is spent, the budget refuses or the node cannot start.
+async fn resolve_landing(
+    state: &AppState,
+    job: &mut TreeJob,
+    request: i64,
+    attempts: i64,
+    reason: &str,
+) -> Result<bool, String> {
+    let pool = &state.pool;
+    let step = ladder::next_step(
+        Kind::Conflict,
+        Spent {
+            retries: (attempts - 1).max(0),
+            ..Spent::default()
+        },
+    );
+    let root = job.root_node_id.clone();
+    if !matches!(step, Step::Retry { .. }) || budget_refusal(pool, &root).await.is_some() {
+        return Ok(false);
+    }
+    let dead_run: Option<Option<String>> =
+        sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
+            .bind(&root)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    let Some(dead_run) = dead_run.flatten() else {
+        return Ok(false);
+    };
+    let target = landed_target(pool, request)
+        .await
+        .unwrap_or_else(|| "the integration branch".to_owned());
+    let suffix = format!(
+        "{}\n\n(The branch is the tree's feature branch `{}`: finishing the node lands the tree again.)",
+        resolve_suffix(&target, reason),
+        job.manifest.feature_branch
+    );
+    let key = format!("{RESOLVE_PREFIX}land-{request}");
+    if let Err(error) = relaunch_node(state, &root, &dead_run, &key, Some(&suffix)).await {
+        tracing::warn!(job = %job.id, %error, "could not start the resolve-conflict run of the landing");
+        return Ok(false);
+    }
+    let line = format!(
+        "{}: the landing conflicts with {target} and no resolver picked it up; a resolve-conflict run was started in the tree (attempt {attempts})",
+        job.goal
+    );
+    if let Err(error) = crate::feed::append(
+        pool,
+        job.project_id.as_deref(),
+        "work_tree_conflict",
+        &line,
+        None,
+        None,
+    )
+    .await
+    {
+        tracing::warn!(job = %job.id, %error, "could not announce the landing's resolve-conflict run");
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree_job::decisions;
+    use crate::tree_job::driver::tests::{
+        FakeGate, Fixture, end_the_landing, land_attempts, landable_job, root_node_of,
+    };
+    use crate::tree_job::store;
+
+    /// A landing the queue escalated, seen waiting. Returns its request id.
+    async fn escalated(fx: &Fixture, job: &str, gate: &FakeGate) -> i64 {
+        landable_job(fx, job).await;
+        fx.tick(job, gate).await;
+        end_the_landing(fx, job, "escalated", "the landing conflicts").await;
+        fx.tick(job, gate).await;
+        fx.tick(job, gate).await;
+        land_id(&fx.job(job).await).expect("the escalated request stays")
+    }
+
+    /// Writes the grace stamp as of 16 minutes ago, for request `id`.
+    async fn age_the_grace(fx: &Fixture, job: &str, id: i64) {
+        let mut stored = fx.job(job).await;
+        let aged = (Utc::now() - chrono::Duration::minutes(16)).to_rfc3339();
+        stored
+            .manifest
+            .extra
+            .insert(LAND_ESCALATED_SINCE.to_owned(), json!(aged));
+        stored
+            .manifest
+            .extra
+            .insert(LAND_ESCALATED_ID.to_owned(), json!(id));
+        store::update(&fx.state.pool, &stored).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_land_id_restarts_the_escalated_grace() {
+        const JOB: &str = "lc-new-id";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        let id = escalated(&fx, JOB, &gate).await;
+        // An overdue stamp, but left by another landing request.
+        let aged = (Utc::now() - chrono::Duration::minutes(16)).to_rfc3339();
+        age_the_grace(&fx, JOB, id + 1000).await;
+
+        for _ in 0..3 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        assert!(fx.open_questions(JOB, &root).await.is_empty());
+        let stored = fx.job(JOB).await;
+        assert_eq!(land_id(&stored), Some(id), "the request is still the resolver's");
+        assert_eq!(
+            stored.manifest.extra[LAND_ESCALATED_ID].as_i64(),
+            Some(id),
+            "the grace now belongs to this request"
+        );
+        assert_ne!(stored.manifest.extra[LAND_ESCALATED_SINCE], json!(aged));
+        let settled: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT settled_reason FROM vcs_requests")
+                .fetch_all(&fx.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(settled, [None], "the request was not claimed on a stale stamp");
+    }
+
+    #[tokio::test]
+    async fn an_answered_land_park_gives_the_next_landing_a_fresh_grace() {
+        const JOB: &str = "lc-answered";
+        let fx = Fixture::new().await;
+        landable_job(&fx, JOB).await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        for attempt in 1..=LAND_ATTEMPTS {
+            fx.tick(JOB, &gate).await;
+            end_the_landing(&fx, JOB, "failed", &format!("hook-refused-{attempt}")).await;
+            fx.tick(JOB, &gate).await;
+        }
+        for _ in 0..3 {
+            fx.tick(JOB, &gate).await;
+        }
+        assert_eq!(land_attempts(&fx, JOB).await, Some(LAND_ATTEMPTS));
+        // A stamp the capped landings left behind.
+        let mut stored = fx.job(JOB).await;
+        start_grace(&mut stored);
+        stored
+            .manifest
+            .extra
+            .insert(LAND_ESCALATED_ID.to_owned(), json!(1));
+        store::update(&fx.state.pool, &stored).await.unwrap();
+        let decision: String = sqlx::query_scalar(
+            "SELECT id FROM decisions WHERE tree_id = ? AND node_id = ? AND status = ?",
+        )
+        .bind(JOB)
+        .bind(&root)
+        .bind(decisions::STATUS_OPEN)
+        .fetch_one(&fx.state.pool)
+        .await
+        .unwrap();
+        decisions::answer(&fx.state.pool, &decision, "try once more", "shell")
+            .await
+            .unwrap();
+
+        fx.tick(JOB, &gate).await;
+
+        let stored = fx.job(JOB).await;
+        assert!(!stored.manifest.extra.contains_key(LAND_ESCALATED_SINCE));
+        assert!(!stored.manifest.extra.contains_key(LAND_ESCALATED_ID));
+    }
+
+    #[tokio::test]
+    async fn an_overdue_landing_conflict_counts_one_attempt_and_starts_a_tree_resolver() {
+        const JOB: &str = "lc-resolver";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        fx.save_launch(&root).await;
+        let id = escalated(&fx, JOB, &gate).await;
+        age_the_grace(&fx, JOB, id).await;
+
+        for _ in 0..2 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        assert_eq!(land_attempts(&fx, JOB).await, Some(1), "one attempt, not the whole ladder");
+        assert_eq!(fx.launches(&root, RESOLVE_PREFIX).await, 1);
+        let prompt = fx.prompt_of(fx.current_run(&root).await).await;
+        assert!(prompt.contains("resolve-conflict"), "{prompt}");
+        assert!(prompt.contains("merge `master` into your branch"), "{prompt}");
+        assert!(fx.open_questions(JOB, &root).await.is_empty());
+        let settled: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT settled_reason FROM vcs_requests")
+                .fetch_all(&fx.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(settled, [Some("tree-merge".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn an_overdue_landing_conflict_opens_a_conflict_ticket() {
+        const JOB: &str = "lc-ticket";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        let id = escalated(&fx, JOB, &gate).await;
+        age_the_grace(&fx, JOB, id).await;
+
+        for _ in 0..2 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        let tickets: Vec<(String, String)> = sqlx::query_as(
+            "SELECT task_key, detail FROM task_claims WHERE task_key LIKE 'conflict:%'",
+        )
+        .fetch_all(&fx.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(tickets.len(), 1, "{tickets:?}");
+        assert_eq!(tickets[0].0, "conflict:feat/tree->master");
+        assert!(tickets[0].1.contains(&format!("\"request_id\":{id}")), "{:?}", tickets[0].1);
+    }
+}
