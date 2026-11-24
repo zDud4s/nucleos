@@ -119,8 +119,11 @@ if ((Test-Path -LiteralPath $RunDir) -and -not $Stage) {
     foreach ($old in @(Get-ChildItem -LiteralPath $RunDir -File -Filter '*.exe.old-*' -ErrorAction SilentlyContinue)) {
         try { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction Stop } catch { }
     }
+    # nucleos-shell.exe is staged by scripts/update-shell.ps1, never overwritten here: a running
+    # shell holds only its own image, so it does not block a daemon restart.
     $candidates = @(Get-ChildItem -LiteralPath $RunDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ieq 'nucleos-core.exe' -or $_.Name -like 'nucleos-*.exe' -or $_.Name -like '*-sidecar.exe' })
+        Where-Object { $_.Name -ine 'nucleos-shell.exe' -and
+            ($_.Name -ieq 'nucleos-core.exe' -or $_.Name -like 'nucleos-*.exe' -or $_.Name -like '*-sidecar.exe') })
     foreach ($f in $candidates) {
         try {
             $h = [IO.File]::Open($f.FullName, 'Open', 'ReadWrite', 'None')
@@ -251,7 +254,7 @@ if ($moveAside.Count -gt 0) {
 }
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 $sidecars = @(Get-ChildItem -LiteralPath $out -Filter 'nucleos-*.exe' -File |
-    Where-Object { $_.Name -notlike 'nucleos-core.*' })
+    Where-Object { $_.Name -notlike 'nucleos-core.*' -and $_.Name -ine 'nucleos-shell.exe' })
 Copy-Item -LiteralPath $core -Destination $RunDir -Force
 foreach ($s in $sidecars) { Copy-Item -LiteralPath $s.FullName -Destination $RunDir -Force }
 # Sidecars used to be <name>-sidecar.exe; drop copies an older run left behind (best effort).
