@@ -118,17 +118,11 @@
   --solid-ink: #0c0e12;
 
   /* ------------------------------------------------------ provider hues -- */
-  /* Identity of an engine's house, for card frames and group labels. Never cyan (reserved), never a
-     state tone. `line` is the frame, `bg` the header-band tint. */
-  --provider-claude-line: rgba(217, 140, 98, 0.55);
-  --provider-claude-bg: rgba(217, 140, 98, 0.1);
-  --provider-codex-line: rgba(140, 170, 152, 0.5);
-  --provider-codex-bg: rgba(140, 170, 152, 0.1);
-  --provider-gemini-line: rgba(156, 140, 240, 0.55);
-  --provider-gemini-bg: rgba(156, 140, 240, 0.1);
-  --provider-local-line: rgba(139, 148, 163, 0.4);
-  --provider-local-bg: rgba(139, 148, 163, 0.08);
-
+  /* A faint corner wash on a card, by engine. Never cyan (reserved), never a state tone. */
+  --provider-claude-wash: rgba(217, 140, 98, 0.1);
+  --provider-codex-wash: rgba(140, 170, 152, 0.1);
+  --provider-gemini-wash: rgba(156, 140, 240, 0.1);
+  --provider-local-wash: rgba(139, 148, 163, 0.07);
 
   /* ------------------------------------------------------- state tones -- */
   /* active — it is really acting. */
@@ -376,15 +370,10 @@
     --solid: #12151b;
     --solid-ink: #ffffff;
 
-    --provider-claude-line: rgba(176, 92, 48, 0.5);
-    --provider-claude-bg: rgba(176, 92, 48, 0.08);
-    --provider-codex-line: rgba(70, 108, 86, 0.5);
-    --provider-codex-bg: rgba(70, 108, 86, 0.08);
-    --provider-gemini-line: rgba(102, 82, 200, 0.5);
-    --provider-gemini-bg: rgba(102, 82, 200, 0.08);
-    --provider-local-line: rgba(87, 96, 110, 0.4);
-    --provider-local-bg: rgba(87, 96, 110, 0.07);
-
+    --provider-claude-wash: rgba(176, 92, 48, 0.08);
+    --provider-codex-wash: rgba(70, 108, 86, 0.08);
+    --provider-gemini-wash: rgba(102, 82, 200, 0.07);
+    --provider-local-wash: rgba(87, 96, 110, 0.06);
 
     /* Foregrounds darken for the light ground; the fills stay the same idea
        at a slightly higher alpha, because a 12% tint disappears on white. */
