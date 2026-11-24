@@ -69,6 +69,7 @@ mod sandbox;
 mod settings;
 mod stepup;
 mod tasks;
+mod tasks_session;
 mod team;
 mod themes;
 mod workflow_params;
