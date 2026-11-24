@@ -397,7 +397,7 @@ export function AgentCard({
       interactive={linked}
       mark={
         <span role="img" title={`Engine: ${engineName(agent.engine)}`} aria-label={`Engine: ${engineName(agent.engine)}`}>
-          <ProviderMark provider={agent.engine} size={22} />
+          <ProviderMark provider={agent.engine} size={22} tone="brand" />
         </span>
       }
       art={<span aria-hidden="true">{monogramOf(agent.name)}</span>}

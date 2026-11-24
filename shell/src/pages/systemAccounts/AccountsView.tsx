@@ -140,7 +140,7 @@ function AccountCard({ account, onLogin }: { account: PoolAccount; onLogin: (vie
       tone={STATE_TONE[account.state]}
       provider={account.engine}
       figure={{ value: percentText(five), unit: "5h used" }}
-      art={<ProviderMark provider={account.engine} size={44} />}
+      art={<ProviderMark provider={account.engine} size={44} tone="brand" />}
       corner={menu}
       name={renaming === null ? <span className="ac-card-label">{account.label}</span> : <span aria-hidden="true">&nbsp;</span>}
       sub={<span className="ac-engine-tag">{engineName(account.engine)}</span>}
@@ -296,7 +296,7 @@ export function AccountsView() {
           {groupByEngine(list).map(([engine, members]) => (
             <section key={engine} className="ac-group" aria-label={`${engineName(engine)} accounts`}>
               <h3 className="ac-group-head">
-                <ProviderMark provider={engine} size={16} />
+                <ProviderMark provider={engine} size={16} tone="brand" />
                 <span>{engineName(engine)}</span>
               </h3>
               <div className="ac-grid">

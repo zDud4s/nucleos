@@ -119,9 +119,14 @@
 
   /* ------------------------------------------------------ provider hues -- */
   /* A faint corner wash on a card, by engine. Never cyan (reserved), never a state tone. */
-  --provider-claude-wash: rgba(217, 140, 98, 0.1);
-  --provider-codex-wash: rgba(140, 170, 152, 0.1);
-  --provider-gemini-wash: rgba(156, 140, 240, 0.1);
+  /* The ink is the brand-coloured logo; each wash is the same hue at low alpha. */
+  --provider-claude-ink: #d97757;
+  --provider-codex-ink: #4fb08c;
+  --provider-gemini-ink: #7f8df2;
+  --provider-local-ink: #8b94a3;
+  --provider-claude-wash: rgba(217, 119, 87, 0.1);
+  --provider-codex-wash: rgba(79, 176, 140, 0.09);
+  --provider-gemini-wash: rgba(127, 141, 242, 0.1);
   --provider-local-wash: rgba(139, 148, 163, 0.07);
 
   /* ------------------------------------------------------- state tones -- */
@@ -370,9 +375,13 @@
     --solid: #12151b;
     --solid-ink: #ffffff;
 
-    --provider-claude-wash: rgba(176, 92, 48, 0.08);
-    --provider-codex-wash: rgba(70, 108, 86, 0.08);
-    --provider-gemini-wash: rgba(102, 82, 200, 0.07);
+    --provider-claude-ink: #c15f3c;
+    --provider-codex-ink: #0f7a5c;
+    --provider-gemini-ink: #4a5bd0;
+    --provider-local-ink: #57606e;
+    --provider-claude-wash: rgba(193, 95, 60, 0.08);
+    --provider-codex-wash: rgba(15, 122, 92, 0.07);
+    --provider-gemini-wash: rgba(74, 91, 208, 0.07);
     --provider-local-wash: rgba(87, 96, 110, 0.06);
 
     /* Foregrounds darken for the light ground; the fills stay the same idea
