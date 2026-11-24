@@ -585,6 +585,17 @@ pub(super) fn check_images(images: &[crate::execution::runner::Attachment]) -> R
     Ok(())
 }
 
+/// Whether a turn is one a person typed, the only kind exempt from the spend brake.
+///
+/// Fails closed: a relayed turn (`relay_id`), an automated one (`force_mcp_only`, which is how an
+/// automatic compaction and the like are sent) and a channel message are all automated. Shell,
+/// Voice and BrowserPanel sends with neither are the person at this machine.
+pub(super) fn typed_by_person(origin: Origin, relay_id: Option<i64>, force_mcp_only: bool) -> bool {
+    relay_id.is_none()
+        && !force_mcp_only
+        && matches!(origin, Origin::Shell | Origin::Voice | Origin::BrowserPanel)
+}
+
 /// Sends a message with nothing attached. Only the tests send without pictures through this
 /// shorthand; production callers go through `send_message_with`.
 #[cfg(any(test, feature = "testkit"))]
@@ -1202,6 +1213,7 @@ pub(super) async fn send_message_inner(
             tool_policy,
             doctrine,
             from_channel: matches!(origin, Origin::Channel(_)),
+            user_typed: typed_by_person(origin, relay_id, force_mcp_only),
         },
     );
     Ok(id)
@@ -1574,6 +1586,20 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn only_a_send_a_person_typed_is_exempt_from_the_spend_brake() {
+        for origin in [Origin::Shell, Origin::Voice, Origin::BrowserPanel] {
+            assert!(typed_by_person(origin, None, false), "{origin:?} typed");
+            assert!(
+                !typed_by_person(origin, Some(7), false),
+                "{origin:?} relayed"
+            );
+            assert!(!typed_by_person(origin, None, true), "{origin:?} automated");
+        }
+        let channel = Origin::Channel(crate::channels::registry::TELEGRAM.id);
+        assert!(!typed_by_person(channel, None, false));
+    }
 
     /// A chat id no other test in this process is using: slots are process-global.
     fn a_chat(prefix: &str) -> String {
