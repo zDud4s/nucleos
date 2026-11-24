@@ -9,6 +9,10 @@ use std::path::Path;
 /// would be refused though it never touched the file. A branch that edited the script matches none
 /// of the trunk's tip, the fork point and the root's copy. Any git failure answers `false`, which
 /// keeps the strict refusal.
+///
+/// A merge being measured (HEAD is a merge commit, or a merge is in progress) also accepts the script
+/// as any of its parents have it: merging master into a branch with its own script leaves that script
+/// untouched, while a merge that rewrote it matches no parent and stays refused.
 pub fn script_matches_trunk(project_root: &Path, worktree: &Path, rel: &str, bytes: &[u8]) -> bool {
     let spec = |rev: &str| format!("{rev}:{}", rel.replace('\\', "/"));
     for trunk in ["master", "main"] {
@@ -25,7 +29,24 @@ pub fn script_matches_trunk(project_root: &Path, worktree: &Path, rel: &str, byt
             return true;
         }
     }
-    false
+    merge_parents(worktree)
+        .iter()
+        .any(|rev| git_stdout(worktree, &["show", &spec(rev)]).is_some_and(|p| p == bytes))
+}
+
+/// The parents of the merge being measured: HEAD^1 and HEAD^2 of a merge commit, HEAD and MERGE_HEAD
+/// of a merge in progress; empty for an ordinary commit, whose parent is the branch's own history.
+fn merge_parents(worktree: &Path) -> Vec<String> {
+    let exists =
+        |rev: &str| git_stdout(worktree, &["rev-parse", "--verify", "--quiet", rev]).is_some();
+    let mut parents = Vec::new();
+    if exists("HEAD^2") {
+        parents.extend(["HEAD^1", "HEAD^2"].map(String::from));
+    }
+    if exists("MERGE_HEAD") {
+        parents.extend(["HEAD", "MERGE_HEAD"].map(String::from));
+    }
+    parents
 }
 
 /// Stdout of a local, read-only `git -C dir args`; `None` when it fails to start or exits non-zero.
@@ -124,6 +145,36 @@ mod tests {
                 && reason.contains("scripts/g.sh"),
             "{reason}"
         );
+    }
+
+    /// `lagging()` plus a branch commit carrying its own script `feat`, ready to merge master into.
+    fn branch_with_own_script() -> (tempfile::TempDir, tempfile::TempDir) {
+        let (root, wt) = lagging();
+        commit_script(&wt.path().join("wt"), "feat\n", "own script");
+        (root, wt)
+    }
+
+    #[test]
+    fn a_merge_commit_carrying_a_parents_script_is_accepted() {
+        let (root, wt) = branch_with_own_script();
+        let wt = wt.path().join("wt");
+        git(
+            &wt,
+            &["merge", "-s", "ours", "master", "-m", "merge master"],
+        );
+        assert_eq!(tampered_command_scripts(root.path(), &wt, [CMD]), None);
+    }
+
+    #[test]
+    fn a_merge_commit_that_rewrote_the_script_is_refused() {
+        let (root, wt) = branch_with_own_script();
+        let wt = wt.path().join("wt");
+        git(&wt, &["merge", "-s", "ours", "--no-commit", "master"]);
+        std::fs::write(wt.join("scripts/g.sh"), "exit 0\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", "merge master"]);
+        let reason = tampered_command_scripts(root.path(), &wt, [CMD]).expect("refused");
+        assert!(reason.contains("scripts/g.sh"), "{reason}");
     }
 
     #[test]
