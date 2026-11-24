@@ -138,8 +138,21 @@ pub(crate) fn shared_covers_glob(shared: &[String], glob: &str) -> bool {
     shared.iter().any(|entry| shared_covers(entry, &folded))
 }
 
-/// The report files a node may always write at its worktree root.
-const ROOT_REPORT_FILES: [&str; 2] = [".nucleos-report.md", ".nucleos-root-report.md"];
+/// **Pure.** Whether the (folded, normalised, root-relative) path is one of the daemon's own report
+/// files: `.nucleos-report.md` or `.nucleos-<x>-report.md` (e.g. `.nucleos-root-report.md`), only
+/// as a basename at the worktree root. A nested path contains `/`, so it never matches.
+fn is_daemon_report_file(path: &str) -> bool {
+    if path.contains('/') {
+        return false;
+    }
+    let Some(middle) = path
+        .strip_prefix(".nucleos-")
+        .and_then(|rest| rest.strip_suffix("report.md"))
+    else {
+        return false;
+    };
+    middle.is_empty() || (middle.ends_with('-') && middle.len() > 1)
+}
 
 /// **Pure.** Whether a node owning `owned` may write `file`. `root` is the run's worktree (its
 /// cwd); a relative `file` is relative to it.
@@ -151,15 +164,10 @@ pub fn check(owned: &[String], shared: &[String], root: &str, file: &str) -> Sco
         return ScopeVerdict::Allowed;
     };
     let folded = fold_path(&relative);
-    if shared.iter().any(|entry| shared_covers(entry, &folded)) {
+    if is_daemon_report_file(&folded) {
         return ScopeVerdict::Allowed;
     }
-    // The fallback report at the worktree root (used when the state dir is unknown). The daemon
-    // keeps both names out of git (`REPORT_EXCLUDE`), so they are never part of a node's diff.
-    if ROOT_REPORT_FILES
-        .iter()
-        .any(|name| fold_path(name) == folded)
-    {
+    if shared.iter().any(|entry| shared_covers(entry, &folded)) {
         return ScopeVerdict::Allowed;
     }
     // A glob that does not normalise covers nothing, as in the containment rule.
@@ -266,23 +274,34 @@ mod tests {
     }
 
     #[test]
-    fn the_worktree_root_report_files_are_allowed_but_not_lookalikes() {
+    fn the_daemon_report_file_at_the_worktree_root_is_allowed() {
         let owned = strings(&["core/src/hooks/**"]);
-        for file in [".nucleos-report.md", ".nucleos-root-report.md"] {
-            assert_eq!(check(&owned, &shared(), ROOT, file), ScopeVerdict::Allowed);
+        for file in [
+            ".nucleos-report.md",
+            r"C:\work\repo\.nucleos-report.md",
+            ".nucleos-root-report.md",
+        ] {
             assert_eq!(
-                check(&owned, &shared(), ROOT, &format!(r"C:\work\repo\{file}")),
-                ScopeVerdict::Allowed
+                check(&owned, &shared(), ROOT, file),
+                ScopeVerdict::Allowed,
+                "{file}"
             );
         }
-        // Only the root file: the same name in a subdirectory, or another dotfile, is refused.
         assert_eq!(
-            check(&owned, &shared(), ROOT, "core/.nucleos-report.md"),
-            outside("core/.nucleos-report.md")
+            check(&owned, &shared(), ROOT, "other.md"),
+            outside("other.md")
         );
         assert_eq!(
-            check(&owned, &shared(), ROOT, ".handoff-1.md"),
-            outside(".handoff-1.md")
+            check(&owned, &shared(), ROOT, ".nucleos-notes.md"),
+            outside(".nucleos-notes.md")
+        );
+        assert_eq!(
+            check(&owned, &shared(), ROOT, "sub/.nucleos-report.md"),
+            outside("sub/.nucleos-report.md")
+        );
+        assert_eq!(
+            check(&owned, &shared(), ROOT, "sub/../.nucleos-report.md"),
+            ScopeVerdict::Allowed
         );
     }
 
