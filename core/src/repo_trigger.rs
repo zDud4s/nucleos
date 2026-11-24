@@ -310,6 +310,14 @@ pub async fn fire_configured_trigger(
                 stop_tick: false,
             }
         }
+        // The plan limit holds new claude runs: the SHA stays unrecorded, so the trigger fires
+        // again once the brake lifts. Deferred, not Failed.
+        Err(crate::execution::runs::CreateRunError::AccountLimit(message)) => {
+            TriggerFireOutcome::Deferred {
+                reason: message,
+                stop_tick: false,
+            }
+        }
         Err(error) => TriggerFireOutcome::Failed(error.to_string()),
     }
 }

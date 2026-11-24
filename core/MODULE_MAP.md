@@ -98,6 +98,7 @@ the contract, not a snapshot.
 | `execution/runs/create.rs` | Creating a run row: the entry points for each kind of run, provisioning, and `create_run_with`. |
 | `execution/runs/handoff.rs` | Handing a run over to a successor when its context fills: the handoff prompt, the successor row and the gate before it. |
 | `execution/runs/lifecycle.rs` | The end of a run: stop decisions, termination, cancel, orphan reconciliation at startup and transcript retention (whose consolidation sweep is the `Consolidation` hook the daemon passes in). |
+| `execution/runs/limit_brake.rs` | The daemon-wide brake on claude runs, read by `gate` at the automated claude launch paths: `create_run_with_policy`, handoff spawn, resume and resume verify. NOT yet gated: team launch, council seats, assistant, hooks judge and the extractors. A pause while the subscription's plan limit is hit (`pause_until` parses the reset, `record_pause` stores it in `schema_meta`) and an hourly cap on launches. Codex is never gated. A refusal consumes no attempt and writes no run row. |
 | `execution/runs/policy.rs` | What a run is allowed: its environment, job-node MCP token, untrusted-context marks, tool policy and timeouts. |
 | `execution/runs/resume.rs` | Resuming a run: an approved resume, a correction, a verdict, and continuing a paused run. |
 | `execution/runs/resume/verify.rs` | Continuing a finished run with the verdict of a verification it asked for: `resume_for_verify`, its refusals and its one transaction. |

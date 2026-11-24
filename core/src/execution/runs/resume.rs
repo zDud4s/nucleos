@@ -216,6 +216,24 @@ pub(super) enum Continuation {
     Decline,
 }
 
+/// The launch brake for a run continued from `origin_run_id`: the engine is the one that run used,
+/// so a codex continuation is never gated. `Err` carries the "try later" text.
+pub(super) async fn gate_resume(pool: &sqlx::SqlitePool, origin_run_id: i64) -> Result<(), String> {
+    let runner: Option<String> =
+        sqlx::query_scalar("SELECT COALESCE(runner, 'claude') FROM runs WHERE id = ?")
+            .bind(origin_run_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
+    super::limit_brake::gate(
+        pool,
+        chrono::Utc::now(),
+        runner.as_deref().unwrap_or("claude"),
+        crate::accounts::settings::current().max_claude_runs_per_hour,
+    )
+    .await
+}
+
 pub async fn resume_approved_run(state: &AppState, proposal_id: i64) -> Result<i64, ResumeError> {
     continue_paused_run(state, proposal_id, Continuation::Approve).await
 }
@@ -358,6 +376,11 @@ pub async fn resume_for_correction(
         .map_err(|error| CorrectionRefusal::NoTask(error.to_string()))?;
     if task.trim().is_empty() {
         return Err(CorrectionRefusal::NoTask("it is empty".to_owned()));
+    }
+    // The launch brake, before the `judge_corrections` row is written: a refusal consumes the
+    // lineage's one correction not at all, and reaches the owner like any other refusal.
+    if let Err(why) = gate_resume(&state.pool, origin).await {
+        return Err(CorrectionRefusal::NoSlot(why));
     }
     let prompt = correction_prompt(exit_code, gate_output.as_deref().unwrap_or_default(), &task);
     let prompt_for_route = prompt.clone();
@@ -587,6 +610,13 @@ pub(super) async fn continue_paused_run(
             .unwrap_or((None, None, None, 0));
     if how == Continuation::Decline && job_id.is_some() {
         return Err(ResumeError::BelongsToAJob);
+    }
+    // The launch brake, before any write: a refusal here consumes nothing, and the proposal stays
+    // pending so the approval can be repeated once the pause or the hourly window has passed.
+    if gate_resume(&state.pool, original_run_id).await.is_err() {
+        return Err(ResumeError::NotResumable(
+            "claude runs are paused or capped (plan limit); try later",
+        ));
     }
     // Read here, outside the transaction opened below, because `original_task` walks the run table
     // with its own connection and doing that while holding SQLite's write lock is a deadlock

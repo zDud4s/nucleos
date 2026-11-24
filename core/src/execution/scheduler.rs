@@ -930,6 +930,7 @@ pub async fn scheduler_tick(state: &AppState, now: DateTime<Utc>) {
                 Err(
                     error @ (CreateRunError::Busy
                     | CreateRunError::NoRoomOnDisk(_)
+                    | CreateRunError::AccountLimit(_)
                     | CreateRunError::Invalid(_)),
                 ) => {
                     release_window(

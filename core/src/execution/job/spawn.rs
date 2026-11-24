@@ -590,6 +590,18 @@ pub(super) async fn spawn_node(
                 NoRoom::ShrinkTheBatch => Pass::Stopped,
             }
         }
+        // The account's plan limit holds new claude runs: the work is untouched, so the item goes
+        // back and the next tick asks again, like a transient error. Nothing is parked (no wait
+        // reason describes it) and the brake's own feed line already said why.
+        Err(crate::execution::runs::CreateRunError::AccountLimit(message)) => {
+            release_item(pool, job, item).await;
+            tracing::info!(
+                job_id = job.id,
+                %message,
+                "account limit holds the {stage} node's run; trying again next tick"
+            );
+            Pass::Stopped
+        }
         // A database error is the store hiccuping, not the work being wrong: the item goes back and
         // the next tick asks again, rather than failing a job whose worktree and gated items are
         // untouched. Nothing is parked, because no wait reason describes it.
