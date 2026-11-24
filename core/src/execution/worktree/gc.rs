@@ -215,7 +215,12 @@ pub async fn gc_pass(
 
     let project_ids = candidates
         .iter()
-        .map(|worktree| (worktree.project_root.clone(), Some(worktree.project_id.clone())))
+        .map(|worktree| {
+            (
+                worktree.project_root.clone(),
+                Some(worktree.project_id.clone()),
+            )
+        })
         .collect::<std::collections::BTreeMap<_, _>>();
     let project_roots = project_ids.keys().cloned().collect::<Vec<_>>();
     for project_root in project_roots {
@@ -707,23 +712,36 @@ mod prune_tests {
     fn make_ref(repo: &Path, name: &str) {
         git_sync(
             repo,
-            &["update-ref", &format!("refs/nucleos/discarded/{name}"), "HEAD"],
+            &[
+                "update-ref",
+                &format!("refs/nucleos/discarded/{name}"),
+                "HEAD",
+            ],
         );
     }
 
     fn refs(repo: &Path) -> Vec<String> {
         let listing = git_sync(
             repo,
-            &["for-each-ref", "--format=%(refname)", "refs/nucleos/discarded/"],
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/nucleos/discarded/",
+            ],
         );
         listing
             .lines()
-            .map(|line| line.trim_start_matches("refs/nucleos/discarded/").to_owned())
+            .map(|line| {
+                line.trim_start_matches("refs/nucleos/discarded/")
+                    .to_owned()
+            })
             .collect()
     }
 
     fn at(value: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(value).unwrap().with_timezone(&Utc)
+        DateTime::parse_from_rfc3339(value)
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     #[tokio::test(flavor = "current_thread")]
