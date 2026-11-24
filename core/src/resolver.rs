@@ -615,6 +615,17 @@ async fn launch_once(state: &AppState) -> Option<i64> {
             );
             None
         }
+        // The plan limit holds new claude runs: refused before any claim is written, so the attempt
+        // is not spent and the conflict waits for the brake to lift.
+        Err(crate::execution::runs::CreateRunError::AccountLimit(message)) => {
+            tracing::info!(
+                vcs_request_id = candidate.id,
+                project_id = %candidate.project_id,
+                %message,
+                "resolver: the account limit holds new claude runs; its conflict waits"
+            );
+            None
+        }
         // Everything else HAS spent the attempt, because the claim is written before the conflict is
         // staged — see `create_run_with`. `fail_provisioning` has already put the reason in the feed;
         // this is the log line that names the request it was about.

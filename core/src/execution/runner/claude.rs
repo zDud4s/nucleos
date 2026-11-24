@@ -599,6 +599,26 @@ impl CommandRunner for ClaudeCliRunner {
                         super::auth_watch::report(super::auth_watch::AuthSignal::TurnEnded {
                             rate_limited,
                         });
+                        // A plan-limit end ("You've hit your 5-hour limit · resets ...") pauses every
+                        // claude launch until its reset; the watch persists it and the gate in
+                        // `create_run_with_policy` refuses with "try later".
+                        if let Some(until) = crate::execution::runs::limit_brake::pause_until(
+                            &line,
+                            chrono::Utc::now(),
+                        ) {
+                            super::auth_watch::report(
+                                super::auth_watch::AuthSignal::UsageLimited { until },
+                            );
+                        } else if !rate_limited
+                            && serde_json::from_str::<serde_json::Value>(line.trim())
+                                .ok()
+                                .and_then(|event| event.get("is_error").and_then(|f| f.as_bool()))
+                                != Some(true)
+                        {
+                            // A turn that succeeded proves the limit is over, so a pause set on a
+                            // guessed reset does not outlive it.
+                            super::auth_watch::report(super::auth_watch::AuthSignal::UsageOk);
+                        }
                         // A pooled account that hit its limit mid-session is marked exhausted, so
                         // the next pick skips it; the reset is the CLI's when it named one.
                         if rate_limited
