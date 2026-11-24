@@ -1607,6 +1607,8 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // successor_run_id is a foreign key: the successor has to exist.
+        insert_run(&pool, 99, "completed").await;
         sqlx::query("UPDATE runs SET successor_run_id = 99 WHERE id = 13")
             .execute(&pool)
             .await
