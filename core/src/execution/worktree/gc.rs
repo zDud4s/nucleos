@@ -81,6 +81,128 @@ fn retention() -> chrono::Duration {
         .unwrap_or_else(|| chrono::Duration::hours(72))
 }
 
+const DISCARDED_REFS: &str = "refs/nucleos/discarded/";
+
+/// How long a ref under `refs/nucleos/discarded/` is kept. `NUCLEOS_DISCARDED_RETENTION_DAYS`
+/// (default 30); an invalid or negative value falls back to the default, `0` disables pruning.
+fn discarded_retention() -> chrono::Duration {
+    std::env::var("NUCLEOS_DISCARDED_RETENTION_DAYS")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|days| *days >= 0)
+        .map(chrono::Duration::days)
+        .unwrap_or_else(|| chrono::Duration::days(30))
+}
+
+/// The unix-seconds suffix of a discarded ref name (`<name>-<secs>`), or `None` when it has none.
+fn discarded_ref_secs(refname: &str) -> Option<i64> {
+    let tail = refname.strip_prefix(DISCARDED_REFS)?;
+    let (_, secs) = tail.rsplit_once('-')?;
+    if secs.is_empty() || !secs.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    secs.parse().ok()
+}
+
+/// Deletes `refs/nucleos/discarded/*` refs whose name-suffix date is older than `max_age`, returning
+/// how many went. Only refs are removed (objects leave with the ordinary `git gc`), and a ref with
+/// no numeric suffix is never touched. A zero or negative `max_age` disables the pruning.
+pub(crate) async fn prune_discarded(
+    project_root: &Path,
+    now: DateTime<Utc>,
+    max_age: chrono::Duration,
+) -> io::Result<usize> {
+    if max_age <= chrono::Duration::zero() {
+        return Ok(0);
+    }
+    let listing = git()
+        .arg("-C")
+        .arg(project_root)
+        .args(["for-each-ref", "--format=%(refname)", DISCARDED_REFS])
+        .output()
+        .await?;
+    if !listing.status.success() {
+        return Err(io::Error::other(format!(
+            "git for-each-ref failed: {}",
+            String::from_utf8_lossy(&listing.stderr).trim()
+        )));
+    }
+    let cutoff = (now - max_age).timestamp();
+    let mut deleted = 0;
+    for refname in String::from_utf8_lossy(&listing.stdout).lines() {
+        let refname = refname.trim();
+        let Some(secs) = discarded_ref_secs(refname) else {
+            continue;
+        };
+        if secs >= cutoff {
+            continue;
+        }
+        let output = git()
+            .arg("-C")
+            .arg(project_root)
+            .args(["update-ref", "-d", refname])
+            .output()
+            .await?;
+        if output.status.success() {
+            deleted += 1;
+        } else {
+            tracing::warn!(
+                %refname,
+                error = %String::from_utf8_lossy(&output.stderr).trim(),
+                "failed to delete an expired discarded ref"
+            );
+        }
+    }
+    Ok(deleted)
+}
+
+/// Prunes the discarded refs of every distinct project once per pass. Failures are logged, never
+/// raised: pruning must not block the worktree gc.
+async fn prune_discarded_for_projects(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    mut projects: std::collections::BTreeMap<String, Option<String>>,
+) {
+    let max_age = discarded_retention();
+    if max_age <= chrono::Duration::zero() {
+        return;
+    }
+    if let Ok(rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT DISTINCT project_root, project_id FROM worktrees",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        for (root, project_id) in rows {
+            projects.entry(root).or_insert(Some(project_id));
+        }
+    }
+    for (root, project_id) in projects {
+        match prune_discarded(Path::new(&root), now, max_age).await {
+            Ok(0) => {}
+            Ok(count) => {
+                let _ = feed::append(
+                    pool,
+                    project_id.as_deref(),
+                    "discarded_refs_pruned",
+                    &format!(
+                        "pruned {count} discarded refs older than {} days",
+                        max_age.num_days()
+                    ),
+                    None,
+                    None,
+                )
+                .await;
+            }
+            Err(error) => tracing::warn!(
+                project_root = %root,
+                %error,
+                "failed to prune discarded refs"
+            ),
+        }
+    }
+}
+
 pub async fn gc_pass(
     pool: &SqlitePool,
     now: DateTime<Utc>,
@@ -91,10 +213,16 @@ pub async fn gc_pass(
         .await
         .unwrap_or_default();
 
-    let project_roots = candidates
+    let project_ids = candidates
         .iter()
-        .map(|worktree| worktree.project_root.clone())
-        .collect::<std::collections::HashSet<_>>();
+        .map(|worktree| {
+            (
+                worktree.project_root.clone(),
+                Some(worktree.project_id.clone()),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let project_roots = project_ids.keys().cloned().collect::<Vec<_>>();
     for project_root in project_roots {
         let _ = git()
             .arg("-C")
@@ -227,6 +355,8 @@ pub async fn gc_pass(
             }
         }
     }
+
+    prune_discarded_for_projects(pool, now, project_ids).await;
 }
 
 /// How old an unaccounted-for directory must be before startup will collect it. Generous on purpose:
@@ -546,5 +676,158 @@ pub async fn run_gc(pool: SqlitePool) {
     loop {
         interval.tick().await;
         gc_pass(&pool, Utc::now(), retention(), GC_BACKOFF).await;
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+
+    fn git_sync(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git should start");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git_sync(dir.path(), &["init"]);
+        git_sync(dir.path(), &["config", "user.email", "test@x"]);
+        git_sync(dir.path(), &["config", "user.name", "test"]);
+        std::fs::write(dir.path().join("seed.txt"), "seed\n").unwrap();
+        git_sync(dir.path(), &["add", "-A"]);
+        git_sync(dir.path(), &["commit", "-m", "seed"]);
+        dir
+    }
+
+    fn make_ref(repo: &Path, name: &str) {
+        git_sync(
+            repo,
+            &[
+                "update-ref",
+                &format!("refs/nucleos/discarded/{name}"),
+                "HEAD",
+            ],
+        );
+    }
+
+    fn refs(repo: &Path) -> Vec<String> {
+        let listing = git_sync(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/nucleos/discarded/",
+            ],
+        );
+        listing
+            .lines()
+            .map(|line| {
+                line.trim_start_matches("refs/nucleos/discarded/")
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    fn at(value: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(value)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prune_discarded_removes_only_refs_older_than_retention() {
+        let repo = repo();
+        let now = at("2026-11-24T00:00:00+00:00");
+        let old = now.timestamp() - 31 * 86_400;
+        let fresh = now.timestamp() - 29 * 86_400;
+        make_ref(repo.path(), &format!("fix-old-{old}"));
+        make_ref(repo.path(), &format!("fix-fresh-{fresh}"));
+
+        let deleted = prune_discarded(repo.path(), now, chrono::Duration::days(30))
+            .await
+            .expect("prune");
+
+        assert_eq!(deleted, 1);
+        assert_eq!(refs(repo.path()), vec![format!("fix-fresh-{fresh}")]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prune_discarded_ignores_refs_without_numeric_suffix() {
+        let repo = repo();
+        let now = at("2026-11-24T00:00:00+00:00");
+        make_ref(repo.path(), "no-suffix");
+        make_ref(repo.path(), "plain");
+        make_ref(repo.path(), "bad-12ab");
+
+        let deleted = prune_discarded(repo.path(), now, chrono::Duration::days(30))
+            .await
+            .expect("prune");
+
+        assert_eq!(deleted, 0);
+        assert_eq!(refs(repo.path()).len(), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prune_discarded_disabled_when_retention_is_zero() {
+        let repo = repo();
+        let now = at("2026-11-24T00:00:00+00:00");
+        make_ref(repo.path(), "fix-ancient-1000");
+
+        let deleted = prune_discarded(repo.path(), now, chrono::Duration::zero())
+            .await
+            .expect("prune");
+
+        assert_eq!(deleted, 0);
+        assert_eq!(refs(repo.path()), vec!["fix-ancient-1000"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn gc_pass_prunes_discarded_refs_of_both_origins() {
+        let pool = crate::testdb::fresh_pool().await;
+        let repo = repo();
+        let run_id = sqlx::query(
+            "INSERT INTO runs (project_id, cwd, prompt, status, created_at, completed_at)
+             VALUES ('project-a', '/project/a', 'test', 'cancelled',
+                     '2026-07-09T00:00:00+00:00', '2026-07-09T00:00:00+00:00')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        // The directory is already gone, so the pass only retires the row; it is the row that
+        // tells the pass which project to prune.
+        let missing = repo.path().join("no-such-worktree");
+        record(
+            &pool,
+            Owner::Run(run_id),
+            "project-a",
+            &repo.path().to_string_lossy(),
+            &missing.to_string_lossy(),
+            "run/x",
+            None,
+        )
+        .await
+        .expect("record worktree row");
+        let now = at("2026-11-24T00:00:00+00:00");
+        let old = now.timestamp() - 40 * 86_400;
+        let fresh = now.timestamp() - 86_400;
+        // One ref named as `Discard` writes it (branch), one as the worktree gc does (directory).
+        make_ref(repo.path(), &format!("fix-x-{old}"));
+        make_ref(repo.path(), &format!("run-{run_id}-{old}"));
+        make_ref(repo.path(), &format!("fix-keep-{fresh}"));
+
+        gc_pass(&pool, now, chrono::Duration::hours(72), &[]).await;
+
+        assert_eq!(refs(repo.path()), vec![format!("fix-keep-{fresh}")]);
     }
 }
