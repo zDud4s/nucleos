@@ -62,7 +62,7 @@ function providerKey(provider: string | undefined): string | undefined {
  *
  * The frame is built from the border and surface tokens only. Its tier thickens the line and
  * raises the inner light; a tone, where the card stands for a state, borrows that state's own
- * border. Cyan is not used: it belongs to links and the current location.
+ * border. The frame never takes cyan; only the local engine's faint wash does, being NucleOS itself.
  */
 export function PlayerCard({
   as: Element = "div",
