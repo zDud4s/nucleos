@@ -488,6 +488,150 @@ pub(super) async fn discard_unbound_worktree(
     }
 }
 
+// ----- sweep of finished tree worktrees -----
+
+/// Most worktrees one sweep removes: a backlog of leaks drains over a few passes instead of
+/// holding the GC task for one long one.
+const SWEEP_LIMIT: usize = 100;
+
+/// True when `git status --porcelain` shows a change that is the branch's own work. What the daemon
+/// itself writes into a worktree (`TREE_EXCLUDES`, which a tracked file keeps showing) and the
+/// project's links (`links`) do not count.
+fn has_work_changes(porcelain: &str, links: &[String]) -> bool {
+    porcelain.lines().any(|line| {
+        let path = line.get(3..).unwrap_or("").trim().trim_matches('"');
+        let path = path.trim_end_matches('/');
+        let daemon_file = (path.starts_with(".nucleos-") && path.ends_with("report.md"))
+            || path == ".agents"
+            || path.starts_with(".agents/")
+            || path == "AGENTS.md"
+            || path == ".claude/settings.json"
+            || path == ".claude/hooks/ask_daemon.py"
+            || links
+                .iter()
+                .any(|link| link.trim_end_matches('/') == path);
+        !daemon_file
+    })
+}
+
+/// Whether the worktree at `path` may go: its HEAD is `git_branch`, the branch is contained in the
+/// tree's feature branch or the project's current HEAD, and its status holds no work of its own.
+async fn finished_and_clean(
+    root: &str,
+    path: &Path,
+    git_branch: &str,
+    feature: &str,
+    links: &[String],
+) -> bool {
+    let text = path_text(path);
+    match git(&text, &["symbolic-ref", "--short", "HEAD"]).await {
+        Ok(head) if head == git_branch => {}
+        _ => return false,
+    }
+    match git(&text, &["status", "--porcelain"]).await {
+        Ok(porcelain) if !has_work_changes(&porcelain, links) => {}
+        _ => return false,
+    }
+    let reference = format!("refs/heads/{git_branch}");
+    for target in [format!("refs/heads/{feature}"), "HEAD".to_owned()] {
+        if git(
+            root,
+            &["merge-base", "--is-ancestor", &reference, &target],
+        )
+        .await
+        .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Removes the worktrees under `<project>/.claude/worktrees` that a tree is finished with: the
+/// branch is `merged` (or the tree is `finished`, which also takes its root worktree), git says
+/// the branch is contained in the feature branch or the project's HEAD, nothing but daemon files
+/// has changed in it, and it is at least `min_age` old. A worktree of a branch that is still
+/// moving (`open`, `building`, ...), a dirty one, an unmerged one and one with unreadable state
+/// all stay. Returns how many were removed. Fail open: every doubt leaves the directory, and a
+/// failure is logged and goes on to the next.
+///
+/// `tree_jobs` is the only registry of these worktrees (they have no `worktrees` row), so
+/// `gc_pass` never sees them; `run_gc` calls this beside it.
+pub async fn sweep_finished_worktrees(pool: &SqlitePool, min_age: std::time::Duration) -> usize {
+    let rows: Vec<(String, String, String)> =
+        match sqlx::query_as("SELECT id, state, manifest FROM tree_jobs")
+            .fetch_all(pool)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "tree worktree sweep: tree jobs unreadable");
+                return 0;
+            }
+        };
+    let mut removed = 0;
+    for (tree_id, job_state, manifest) in rows {
+        let Ok(manifest) = serde_json::from_str::<super::model::Manifest>(&manifest) else {
+            continue;
+        };
+        let finished = job_state == JOB_TERMINAL_STATE;
+        let root = PathBuf::from(&manifest.project_root);
+        let fence = root.join(WORKTREES_DIR);
+        // (worktree path, git branch) of each candidate.
+        let mut candidates: Vec<(PathBuf, String)> = manifest
+            .branches
+            .values()
+            .filter(|branch| finished || branch.state == "merged")
+            .filter_map(|branch| {
+                Some((
+                    PathBuf::from(branch.worktree.as_ref()?),
+                    branch.git_branch.clone()?,
+                ))
+            })
+            .collect();
+        if finished {
+            let root_branch = super::root::ROOT_BRANCH;
+            candidates.push((
+                worktree_path(&root, &tree_id, root_branch),
+                git_branch_name(&tree_id, root_branch),
+            ));
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        let root_text = path_text(&root);
+        let (_, links) = project_tree_config(&root_text).await;
+        let links: Vec<String> = links.into_iter().filter(|name| safe_relative(name)).collect();
+        let feature = manifest.feature_branch.as_str();
+        for (path, git_branch) in candidates {
+            if removed >= SWEEP_LIMIT {
+                return removed;
+            }
+            // Only a directory directly under this project's tree worktrees is ours to remove.
+            if path.parent() != Some(fence.as_path()) || path.symlink_metadata().is_err() {
+                continue;
+            }
+            let old_enough = path
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= min_age);
+            if !old_enough
+                || !finished_and_clean(&root_text, &path, &git_branch, feature, &links).await
+            {
+                continue;
+            }
+            discard_unbound_worktree(&root_text, &path_text(&path), Some(&git_branch)).await;
+            if path.symlink_metadata().is_err() {
+                removed += 1;
+                tracing::info!(worktree = %path.display(), %git_branch, "removed a finished tree worktree");
+            }
+        }
+    }
+    removed
+}
+
 // ----- open -----
 
 fn opened_from(branch: &Branch, replayed: bool, skipped_links: Vec<String>) -> Opened {
@@ -1673,6 +1817,86 @@ mod tests {
     #[test]
     fn git_branch_name_is_tree_slash_id_slash_name() {
         assert_eq!(git_branch_name(TREE, BRANCH), "tree/job-1/api");
+    }
+
+    // ----- sweep_finished_worktrees -----
+
+    async fn set_state(pool: &SqlitePool, name: &str, state: &str) {
+        let mut job = store::load(pool, TREE).await.unwrap().unwrap();
+        job.manifest.branches.get_mut(name).unwrap().state = state.to_owned();
+        store::update(pool, &job).await.unwrap();
+    }
+
+    /// An opened `api` worktree whose branch state is `state`.
+    async fn opened_as(state: &str) -> (SqlitePool, Checkout, PathBuf) {
+        let pool = crate::testdb::fresh_pool().await;
+        let checkout = Checkout::new();
+        checkout.feature_past_master();
+        seed_on(&pool, &checkout, vec![code(BRANCH, "queued")]).await;
+        open_branch(&pool, TREE, BRANCH, &checkout.config())
+            .await
+            .unwrap();
+        set_state(&pool, BRANCH, state).await;
+        let worktree = worktree_path(&checkout.repo, TREE, BRANCH);
+        (pool, checkout, worktree)
+    }
+
+    #[tokio::test]
+    async fn a_merged_clean_worktree_is_swept_with_its_branch() {
+        let (pool, checkout, worktree) = opened_as("merged").await;
+        let swept = sweep_finished_worktrees(&pool, std::time::Duration::ZERO).await;
+        assert_eq!(swept, 1);
+        assert!(worktree.symlink_metadata().is_err());
+        assert_eq!(checkout.tree_refs(), "");
+    }
+
+    #[tokio::test]
+    async fn a_worktree_of_a_moving_branch_is_not_swept() {
+        let (pool, _checkout, worktree) = opened_as("building").await;
+        assert_eq!(
+            sweep_finished_worktrees(&pool, std::time::Duration::ZERO).await,
+            0
+        );
+        assert!(worktree.exists());
+    }
+
+    #[tokio::test]
+    async fn a_dirty_merged_worktree_is_not_swept() {
+        let (pool, _checkout, worktree) = opened_as("merged").await;
+        std::fs::write(worktree.join("work.txt"), "unsaved").unwrap();
+        assert_eq!(
+            sweep_finished_worktrees(&pool, std::time::Duration::ZERO).await,
+            0
+        );
+        assert!(worktree.join("work.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn an_unmerged_worktree_is_not_swept() {
+        let (pool, _checkout, worktree) = opened_as("merged").await;
+        commit_file(&worktree, "ahead.txt", "x");
+        assert_eq!(
+            sweep_finished_worktrees(&pool, std::time::Duration::ZERO).await,
+            0
+        );
+        assert!(worktree.exists());
+    }
+
+    #[tokio::test]
+    async fn a_worktree_younger_than_the_minimum_age_is_not_swept() {
+        let (pool, _checkout, worktree) = opened_as("merged").await;
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(sweep_finished_worktrees(&pool, hour).await, 0);
+        assert!(worktree.exists());
+    }
+
+    #[test]
+    fn daemon_files_and_links_are_not_work_changes() {
+        let links = vec!["shell/node_modules".to_owned()];
+        let porcelain = " M AGENTS.md\n?? .nucleos-root-report.md\n M .claude/settings.json\n?? shell/node_modules";
+        assert!(!has_work_changes(porcelain, &links));
+        assert!(has_work_changes(&format!("{porcelain}\n?? core/new.rs"), &links));
+        assert!(!has_work_changes("", &links));
     }
 
     // ----- open_branch -----
