@@ -298,7 +298,7 @@ pub async fn recover_running(pool: &SqlitePool) -> sqlx::Result<u64> {
 /// build does not know is failed on the spot and the next one is tried.
 pub async fn claim_next(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Option<QueueRow>> {
     // The daily cap on model calls: the rows wait for the next UTC day.
-    if tree::model_calls_today(pool, now).await? >= DISTILL_MODEL_CALLS_PER_DAY {
+    if model_calls_today(pool, now).await? >= DISTILL_MODEL_CALLS_PER_DAY {
         return Ok(None);
     }
     loop {

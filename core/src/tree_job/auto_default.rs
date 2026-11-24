@@ -537,6 +537,13 @@ async fn launch_decision_run(
 ) -> Result<(), String> {
     use super::auto_resolve as resolve;
     let pool = &state.pool;
+    // Sweep order: a decision the obsolete sweep is about to close gets no claim and no run.
+    if super::obsolete::is_obsolete(pool, id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
     let Some(job) = store::load(pool, tree_id)
         .await
         .map_err(|e| e.to_string())?
@@ -798,6 +805,20 @@ mod decision_run_tests {
             updated_at: AT.to_owned(),
         };
         store::save(pool, &job).await.unwrap();
+        // A live node: without this row `obsolete::verdict` judges every decision on `NODE`
+        // obsolete ("node no longer exists") and the launch returns before any cap logic.
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id,
+                                     tree_job_id, created_at, updated_at)
+             VALUES (?, 'dr-root', 1, 'orchestrator', 'title', 'goal', 'running', NULL, ?, ?, ?)",
+        )
+        .bind(NODE)
+        .bind(TREE)
+        .bind(AT)
+        .bind(AT)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     async fn seed_open(pool: &SqlitePool, id: &str, question: &str) {
@@ -1002,6 +1023,89 @@ mod decision_run_tests {
             .unwrap();
         assert!(minted <= PER_NODE_CAP, "{minted} decisions minted");
         assert!(runs <= 1, "{runs} shadow runs launched");
+    }
+
+    /// P0 spend brake: a decision `obsolete::verdict` would close gets neither a run nor a claim
+    /// row; the sweep order must not spend a plan run on a question about to be closed.
+    #[tokio::test]
+    async fn launch_decision_run_skips_obsolete_decision() {
+        let state = state().await;
+        let pool = &state.pool;
+        seed_job(pool).await;
+        seed_open(pool, "d-obs", "which way?").await;
+        assert!(
+            !super::super::obsolete::is_obsolete(pool, "d-obs")
+                .await
+                .unwrap(),
+            "the default fixture is a live decision"
+        );
+        // The node's branch is now past the park, so its open decision is obsolete.
+        let mut job = store::load(pool, TREE).await.unwrap().unwrap();
+        let mut branch = crate::tree_job::model::Branch::new("api", &[], "core", None);
+        branch.state = "building".to_owned();
+        branch.node_id = Some(NODE.to_owned());
+        job.manifest.branches.insert("api".to_owned(), branch);
+        store::update(pool, &job).await.unwrap();
+        assert!(
+            super::super::obsolete::is_obsolete(pool, "d-obs")
+                .await
+                .unwrap(),
+            "the branch setup makes it obsolete"
+        );
+
+        launch_decision_run(&state, "d-obs", TREE, NODE, "which way?")
+            .await
+            .unwrap();
+
+        assert_eq!(run_recorded(pool, NODE, "d-obs").await.unwrap(), None);
+        let claims: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tree_transitions WHERE node_id = ? AND transition = ?",
+        )
+        .bind(NODE)
+        .bind(DECISION_RUN)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(claims, 0, "no claim row");
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE mode = 'shadow'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 0, "no run created");
+    }
+
+    /// The other side of the brake: a live, eligible decision still gets its one run and claim.
+    #[tokio::test]
+    async fn launch_decision_run_starts_one_run_for_a_live_decision() {
+        let state = state().await;
+        let pool = &state.pool;
+        seed_job(pool).await;
+        seed_open(pool, "d-live", "which way?").await;
+
+        launch_decision_run(&state, "d-live", TREE, NODE, "which way?")
+            .await
+            .unwrap();
+
+        let recorded = run_recorded(pool, NODE, "d-live").await.unwrap();
+        let run_id = recorded.expect("a claim row");
+        assert!(
+            run_id.parse::<i64>().is_ok(),
+            "the claim holds the run id, got {run_id:?}"
+        );
+        let claims: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tree_transitions WHERE node_id = ? AND transition = ?",
+        )
+        .bind(NODE)
+        .bind(DECISION_RUN)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(claims, 1, "exactly one claim row");
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE mode = 'shadow'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 1, "exactly one run created");
     }
 
     #[tokio::test]
