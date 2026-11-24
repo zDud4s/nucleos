@@ -277,6 +277,10 @@ export interface RunSearchResult {
   launched_by_chat_id?: string | null;
   /** That conversation's title, when it has one. */
   launched_by_chat_title?: string | null;
+  /** The job this run belongs to (`runs.job_id`); null outside any job. */
+  job_id?: number | null;
+  /** The tree job whose work node launched this run; null otherwise. */
+  tree_job_id?: string | null;
   /** Only on a folded row: how many turns the conversation has. */
   turns?: number | null;
   /** Only on a folded row: how many of those turns are running now. */
