@@ -476,6 +476,8 @@ mod tests {
         };
         let (_, first_seq) = stored(pool.clone()).await;
 
+        // The outbox seq is unix-millis: let one millisecond pass so the second push is strictly newer.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         sqlx::query("UPDATE runs SET status = 'completed' WHERE id = ?")
             .bind(id)
             .execute(&pool)

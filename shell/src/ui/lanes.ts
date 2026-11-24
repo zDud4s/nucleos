@@ -143,6 +143,7 @@ const LANE_OF: Record<string, FeedLane> = {
   automation_firing: "git",
   direct_write_violation: "git",
   direct_write_bypass: "git",
+  branch_gc: "git",
   integration_step: "git",
 
   team_run_started: "teams",
