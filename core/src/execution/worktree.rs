@@ -14,7 +14,7 @@ mod gc;
 mod links;
 mod registry;
 mod tree_state;
-pub(crate) use tree_state::abort_stale_merge;
+pub(crate) use tree_state::{StaleMerge, abort_stale_merge};
 use tree_state::{is_worktree_root, operation_in_progress};
 
 pub use gc::*;
@@ -1733,11 +1733,11 @@ mod tests {
         assert_eq!(found, vec![Owner::Item(7), Owner::Job(7), Owner::Run(7)]);
     }
 
-    async fn test_pool() -> sqlx::SqlitePool {
+    pub(super) async fn test_pool() -> sqlx::SqlitePool {
         crate::testdb::fresh_pool().await
     }
 
-    async fn insert_run(
+    pub(super) async fn insert_run(
         pool: &sqlx::SqlitePool,
         status: &str,
         completed_at: Option<&str>,
@@ -1756,7 +1756,7 @@ mod tests {
         .last_insert_rowid()
     }
 
-    fn timestamp(value: &str) -> chrono::DateTime<chrono::Utc> {
+    pub(super) fn timestamp(value: &str) -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::parse_from_rfc3339(value)
             .unwrap()
             .with_timezone(&chrono::Utc)
@@ -1795,7 +1795,7 @@ mod tests {
         info
     }
 
-    fn git_ok(dir: &Path, args: &[&OsStr]) -> bool {
+    pub(super) fn git_ok(dir: &Path, args: &[&OsStr]) -> bool {
         Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -1805,7 +1805,7 @@ mod tests {
             .success()
     }
 
-    fn git_stdout(dir: &Path, args: &[&OsStr]) -> String {
+    pub(super) fn git_stdout(dir: &Path, args: &[&OsStr]) -> String {
         let output = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -1859,7 +1859,7 @@ mod tests {
         repo
     }
 
-    fn space_free_tempdir() -> tempfile::TempDir {
+    pub(super) fn space_free_tempdir() -> tempfile::TempDir {
         crate::execution::git_exec::testkit::space_free_tempdir("nucleos-wt-test-")
     }
 
@@ -4708,7 +4708,7 @@ y
             .await
             .expect("no merge is not an error");
 
-        assert!(!aborted, "nothing was in progress, so nothing was aborted");
+        assert!(aborted.is_none(), "nothing was aborted");
         assert!(info.path.exists());
     }
 
@@ -4954,7 +4954,7 @@ y
 
     /// A repository standing on `master`, where `feat/x` has changed the same line. Merging either
     /// way conflicts.
-    fn repo_with_a_conflict() -> tempfile::TempDir {
+    pub(super) fn repo_with_a_conflict() -> tempfile::TempDir {
         let repo = init_space_free_repo();
         let path = repo.path();
         assert!(git_ok(
