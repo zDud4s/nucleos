@@ -797,18 +797,44 @@ NODE_OPEN_TOOL = "mcp__nucleos__node_open"
 # would bind every child a session opens; a root opened with its own `session_id` is recorded anyway.
 LAUNCH_TOOLS = ("mcp__nucleos__create_run", "mcp__nucleos__tree_launch")
 TASK_TOOLS = tuple(f"mcp__nucleos__task_{name}" for name in ("list", "claim", "release", "done", "report", "decline"))
-INCIDENTS_HEADER = (
-    "Live incidents in this project. Before fixing anything outside your own task, claim it with "
-    "mcp__nucleos__task_claim, and if you do not win, leave it:\n"
-)
+# Tickets are pushed by assignment (spec 2026-11-21-tickets-despacho-design, section 3): the daemon
+# sends only this session's own tickets (held, offered with a live offer) plus the one `master-red`
+# line, each already under its header (`http/tasks_session.rs::header`). These are the same texts,
+# used for an entry that arrives without one, so the session is never shown a bare incident.
+TICKET_HEADERS = {
+    "assigned": (
+        "Ticket is assigned to you. Work it, or call `task_decline` with a reason. "
+        "Do not mention it to other sessions."
+    ),
+    "offered": (
+        "Ticket is offered to you: claim it or decline it with `task_decline` and a reason. "
+        "Do not mention it to other sessions."
+    ),
+    "hold": (
+        "Ticket is assigned to you (you hold it). Work it, or call `task_decline` with a reason. "
+        "Do not mention it to other sessions."
+    ),
+    "master-red": "Master is red; claim it only if your task hit it.",
+}
+TICKET_ENTRY_PREFIX = "Ticket #"
+
+
+def ticket_entry(line):
+    """One daemon entry as the text to show: it already has its header, else the assigned one."""
+    if line.startswith(TICKET_ENTRY_PREFIX):
+        return line
+    if "master-red" in line.split("\n", 1)[0]:
+        return TICKET_HEADERS["master-red"] + "\n" + line
+    return TICKET_HEADERS["assigned"] + "\n" + line
 
 
 def claims_context(payload, want_incidents=False, force=False, always_list=False):
     """The text this session should read before its next step, or "". Silent on every error.
 
-    Notices (a claim lost, an incident closed) come from the daemon already worded. Incidents are
-    listed only when asked, and only when the list changed since this session last saw it (or
-    `always_list`, after a compaction dropped it from the context).
+    Notices (a claim lost, an incident closed) come from the daemon already worded. Tickets are
+    listed only when asked, and only when this session's own tickets changed since it last saw them
+    (or `always_list`, after a compaction dropped them from the context). The daemon sends nothing
+    but those (D9: another session's claim cannot change the digest); with none, nothing is emitted.
     """
     try:
         answer = claims_exchange(payload, want_incidents=want_incidents, force=force)
@@ -823,7 +849,7 @@ def claims_context(payload, want_incidents=False, force=False, always_list=False
             path = claims_state_path(payload.get("session_id"))
             state = _claims_state(path) if path else {}
             if incidents and (always_list or digest != state.get("incidents")):
-                parts.append(INCIDENTS_HEADER + "\n".join(f"- {line}" for line in incidents))
+                parts.append("\n\n".join(ticket_entry(line) for line in incidents))
             if path and state.get("incidents") != digest:
                 # Also stored when the list went empty, so that the same list coming back is news.
                 state["incidents"] = digest

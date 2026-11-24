@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use super::{Closer, NewTask, Reporter, TaskKey, TaskKind, TaskRow};
-use super::{keys, offers, store};
+use super::{keys, offers, report_gate, store};
 use crate::execution::vcs::Op;
 
 /// Opens the ticket for `key`, or adds one more report to the live one: the same problem seen twice
@@ -53,6 +53,10 @@ async fn open_machine_ticket_reporting(
     hint_paths: Vec<String>,
     now: DateTime<Utc>,
 ) -> sqlx::Result<TaskRow> {
+    // The daemon re-detects the same problem every tick: the gate holds back a repeat (spec §6).
+    if let Some(held) = report_gate::gate(pool, project_id, &key, &detail, now).await? {
+        return Ok(held);
+    }
     let new = NewTask {
         key,
         kind: TaskKind::Incident,
@@ -109,6 +113,7 @@ struct EscalatedMerge {
     args: String,
     resolution_attempts: i64,
     live: bool,
+    state: String,
 }
 
 /// The escalated merges of one `(project, source, target)`.
@@ -117,6 +122,8 @@ struct ConflictGroup {
     request_ids: Vec<i64>,
     attempts: i64,
     any_live: bool,
+    /// `status/resolution_run_id` of each request: the resolver state the `sig` hashes.
+    states: Vec<String>,
 }
 
 /// Opens (or reports again) `conflict:<source>-><target>` for every escalated merge the resolver
@@ -140,7 +147,8 @@ pub async fn open_conflict_tickets(
                     SELECT 1 FROM runs
                      WHERE runs.id = conflict.resolution_run_id
                        AND runs.status IN ('running', 'awaiting_approval')
-                ) AS live
+                ) AS live,
+                conflict.status || '/' || COALESCE(conflict.resolution_run_id, 0) AS state
            FROM vcs_requests AS conflict
           WHERE conflict.status = 'escalated'
             AND conflict.op = 'merge'
@@ -172,6 +180,7 @@ pub async fn open_conflict_tickets(
         group.request_ids.push(row.id);
         group.attempts = group.attempts.max(row.resolution_attempts);
         group.any_live |= row.live;
+        group.states.push(row.state);
     }
     let mut reported = 0;
     for ((project_id, source, target), group) in groups {
@@ -184,12 +193,26 @@ pub async fn open_conflict_tickets(
             tracing::warn!(%source, %target, "tasks: a conflict whose branches make no ticket key");
             continue;
         };
+        // The branch shas are not known here (no repo access): the sig hashes the resolver state.
+        let ids = format!("{:?}", group.request_ids);
+        let attempts = group.attempts.to_string();
+        let live = group.any_live.to_string();
+        let mut parts = vec![
+            project_id.as_str(),
+            source.as_str(),
+            target.as_str(),
+            ids.as_str(),
+            attempts.as_str(),
+            live.as_str(),
+        ];
+        parts.extend(group.states.iter().map(String::as_str));
+        let sig = report_gate::sig_of(&parts);
         open_machine_ticket(
             pool,
             &project_id,
             key,
             format!("merge {source} into {target} conflicts and the resolver gave up"),
-            json!({ "request_ids": group.request_ids, "attempts": group.attempts }),
+            json!({ "request_ids": group.request_ids, "attempts": group.attempts, "sig": sig }),
             Vec::new(),
             now,
         )
@@ -681,23 +704,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_ticks_open_one_ticket_with_two_reports() {
+    async fn two_ticks_with_the_same_resolver_state_open_one_ticket_with_one_report() {
         let pool = crate::testdb::fresh_pool().await;
         escalated(&pool, "feat/x", "master", MAX).await;
-        open_conflict_tickets(&pool, MAX, Utc::now()).await.unwrap();
-        open_conflict_tickets(&pool, MAX, Utc::now()).await.unwrap();
+        let now = Utc::now();
+        open_conflict_tickets(&pool, MAX, now).await.unwrap();
+        open_conflict_tickets(&pool, MAX, now + Duration::minutes(11))
+            .await
+            .unwrap();
         assert_eq!(ticket_count(&pool).await, 1);
         let ticket = live_conflict(&pool, "feat/x", "master")
             .await
             .expect("a live conflict ticket");
-        assert_eq!(ticket.report_count, 2);
+        assert_eq!(ticket.report_count, 1, "an unchanged sig is not a report");
+        assert!(ticket.detail["sig"].is_string());
+        assert!(ticket.detail["last_seen_at"].is_string());
         let reports: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM task_claim_reports WHERE task_id = ?")
                 .bind(ticket.id)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(reports, 2);
+        assert_eq!(reports, 1);
+    }
+
+    #[tokio::test]
+    async fn a_changed_resolver_state_reports_again_after_the_gap() {
+        let pool = crate::testdb::fresh_pool().await;
+        escalated(&pool, "feat/x", "master", MAX).await;
+        let now = Utc::now();
+        open_conflict_tickets(&pool, MAX, now).await.unwrap();
+        escalated(&pool, "feat/x", "master", MAX).await;
+        open_conflict_tickets(&pool, MAX, now + Duration::minutes(1))
+            .await
+            .unwrap();
+        let soon = live_conflict(&pool, "feat/x", "master").await.unwrap();
+        assert_eq!(soon.report_count, 1, "a new sig still waits for the gap");
+        open_conflict_tickets(&pool, MAX, now + Duration::minutes(11))
+            .await
+            .unwrap();
+        let later = live_conflict(&pool, "feat/x", "master").await.unwrap();
+        assert_eq!(later.report_count, 2);
     }
 
     #[tokio::test]
@@ -848,7 +895,7 @@ mod tests {
             "master",
             DirectWriteKind::Violation,
             json!({ "old": "b2", "new": "c3" }),
-            now,
+            now + Duration::minutes(11),
         )
         .await
         .unwrap();
@@ -901,7 +948,7 @@ mod tests {
             &pool,
             "proj",
             json!({ "release": "master", "green": "c3" }),
-            now,
+            now + Duration::minutes(11),
         )
         .await
         .unwrap();
@@ -958,7 +1005,7 @@ mod tests {
             "master",
             title,
             json!({ "auto_fix": true }),
-            now,
+            now + Duration::minutes(11),
         )
         .await
         .unwrap();
@@ -1030,9 +1077,15 @@ mod tests {
         assert_eq!(first.key.as_str(), "remote-diverged:master");
         assert!(first.key.is_machine());
         assert_eq!(first.detail["remote_sha"], json!("r1"));
-        let again = open_remote_diverged_ticket(&pool, "proj", "master", detail("r2"), now)
-            .await
-            .unwrap();
+        let again = open_remote_diverged_ticket(
+            &pool,
+            "proj",
+            "master",
+            detail("r2"),
+            now + Duration::minutes(11),
+        )
+        .await
+        .unwrap();
         assert_eq!(again.id, first.id, "one ticket per branch");
         let live = store::live_by_key(&pool, "proj", &remote_diverged_key("master"), now)
             .await

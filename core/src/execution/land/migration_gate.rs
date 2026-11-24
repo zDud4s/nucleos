@@ -297,6 +297,11 @@ mod tests {
         branch_adding(&repo, "feat/a", "0276_branch.sql");
         let pool = crate::testdb::fresh_pool().await;
         refusal(run_check(&pool, &repo, "feat/a", false).await);
+        // The report gate holds a second daemon report inside the minimum gap; age the first one.
+        sqlx::query("UPDATE task_claim_reports SET at = '2000-01-01T00:00:00Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
         refusal(run_check(&pool, &repo, "feat/a", false).await);
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM task_claims").await, 1);
         assert_eq!(
