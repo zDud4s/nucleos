@@ -86,7 +86,9 @@ fn needs_assignment(row: &TaskRow) -> bool {
 /// `launch_attempts` 0): once the dispatcher has had its window, any claimer may take it.
 fn dispatch_stalled(row: &TaskRow, now: DateTime<Utc>) -> bool {
     let fresh = stamp(now - Duration::seconds(OFFER_TTL_SECONDS));
-    row.offered_to.is_none() && row.launch_attempts == 0 && row.created_at.as_str() <= fresh.as_str()
+    row.offered_to.is_none()
+        && row.launch_attempts == 0
+        && row.created_at.as_str() <= fresh.as_str()
 }
 
 /// The refusal for `holder` claiming `row`, or `None` when the claim may go on to the CAS.
