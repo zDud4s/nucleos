@@ -37,6 +37,10 @@ const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
 const REMOVING_POLL: Duration = Duration::from_millis(100);
 /// How long past its ceiling a unit may hang before the executor gives up on it itself.
 const HARD_DEADLINE_GRACE: Duration = Duration::from_secs(120);
+/// How long past `started_at + timeout` an unowned `running` unit waits before `reap_orphans` ends
+/// it as lost: twice `HARD_DEADLINE_GRACE`, in milliseconds. The verify queue view's `overdue`
+/// uses the same bound.
+pub const STUCK_GRACE_MS: i64 = 2 * 120 * 1000;
 const GIB: u64 = 1024 * 1024 * 1024;
 /// Budget for the few git reads that find a post-merge gate unit's `NUCLEOS_GATE_BASE`.
 const GATE_BASE_TIMEOUT: Duration = Duration::from_secs(30);

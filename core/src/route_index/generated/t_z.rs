@@ -460,6 +460,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/verify/queue",
+        purpose: "Owner-only for the same reason: a run key must not see another run's units.",
+        body: Body::Shapeless("QueueArgs"),
+        handler: "post_verify_queue",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/verify/status",
         purpose: "Post verify status.",
         body: Body::Shapeless("StatusArgs"),

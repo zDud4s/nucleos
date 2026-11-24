@@ -401,6 +401,29 @@ impl DaemonClient {
         json_or_refusal(response, "listing jobs").await
     }
 
+    /// The runs, newest first, as `GET /runs` indexes them (no stdout, stderr or full prompt).
+    /// `limit` is passed through as given; the tool clamps it before it gets here.
+    pub async fn list_runs(
+        &self,
+        project_id: Option<&str>,
+        live: bool,
+        limit: i64,
+    ) -> Result<Value, String> {
+        let mut params = vec![format!("limit={limit}")];
+        if live {
+            params.push("live=true".to_owned());
+        }
+        if let Some(project_id) = project_id {
+            params.push(format!("project_id={}", urlencoding_encode(project_id)));
+        }
+        let response = self
+            .request(reqwest::Method::GET, &format!("/runs?{}", params.join("&")))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        json_or_refusal(response, "listing runs").await
+    }
+
     /// Stops a job. The item in flight finishes; nothing else starts.
     pub async fn cancel_job(&self, id: i64) -> Result<Value, String> {
         let response = self
