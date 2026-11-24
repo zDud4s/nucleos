@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::AccountChoice;
 use crate::settings::{Document, Kind, Scope};
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct AccountPoolDoc {
     /// Default for new chats and runs: "auto" | "provider:<p>" | "account:<id>".
@@ -17,6 +17,22 @@ pub struct AccountPoolDoc {
     pub weights: Weights,
     /// Per engine; absent = on. Effective only when the adapter is Portable/SharedStore.
     pub mid_switch: BTreeMap<String, bool>,
+    /// Ceiling on claude runs created in any one hour (`limit_brake::gate`); 0 = off.
+    pub max_claude_runs_per_hour: u32,
+    /// Ceiling on claude execs in any one day (`limit_brake` ledger); 0 = off.
+    pub max_claude_runs_per_day: u32,
+}
+
+impl Default for AccountPoolDoc {
+    fn default() -> Self {
+        Self {
+            default_choice: AccountChoice::default(),
+            weights: Weights::default(),
+            mid_switch: BTreeMap::new(),
+            max_claude_runs_per_hour: 400,
+            max_claude_runs_per_day: 2000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -88,6 +104,7 @@ mod tests {
         assert_eq!(doc, AccountPoolDoc::default());
         assert_eq!(doc.default_choice, AccountChoice::Auto);
         assert_eq!(doc.weights.default_cache_ttl_secs, 300);
+        assert_eq!(doc.max_claude_runs_per_hour, 400);
         assert!(doc.clone().finish().is_ok());
         assert!(
             serde_json::from_value::<AccountPoolDoc>(serde_json::json!({ "wieghts": {} })).is_err()
@@ -95,6 +112,13 @@ mod tests {
         let pinned: AccountPoolDoc =
             serde_json::from_value(serde_json::json!({ "default_choice": "provider:x" })).unwrap();
         assert_eq!(pinned.default_choice, AccountChoice::Provider("x".into()));
+    }
+
+    #[test]
+    fn daily_cap_default() {
+        let doc: AccountPoolDoc = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(doc, AccountPoolDoc::default());
+        assert_eq!(doc.max_claude_runs_per_day, 2000);
     }
 
     #[test]

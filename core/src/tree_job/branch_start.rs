@@ -158,9 +158,11 @@ fn run_refusal(error: NodeRunError) -> Refusal {
         NodeRunError::NodeNotFound(_) => StatusCode::NOT_FOUND,
         NodeRunError::Unresolved { .. } => StatusCode::CONFLICT,
         NodeRunError::Create(CreateRunError::Invalid(_)) => StatusCode::UNPROCESSABLE_ENTITY,
-        NodeRunError::Create(CreateRunError::Busy | CreateRunError::NoRoomOnDisk(_)) => {
-            StatusCode::CONFLICT
-        }
+        NodeRunError::Create(
+            CreateRunError::Busy
+            | CreateRunError::NoRoomOnDisk(_)
+            | CreateRunError::AccountLimit(_),
+        ) => StatusCode::CONFLICT,
         _ => {
             tracing::warn!(%error, "tree branch start launch failed");
             StatusCode::INTERNAL_SERVER_ERROR

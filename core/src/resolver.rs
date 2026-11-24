@@ -12,6 +12,7 @@
 //! in which an agent can publish a resolution nothing verified.
 
 mod gate_retry;
+mod inherited;
 mod moot;
 
 use crate::state::AppState;
@@ -129,19 +130,52 @@ fn read_switch(read: sqlx::Result<bool>) -> SwitchReading {
 /// escalated for a person, as it always did.
 pub(crate) const MAX_RESOLUTION_ATTEMPTS: i64 = 3;
 
+/// How much of a failed gate's output (its tail) is carried into the next attempt's prompt.
+const GATE_TAIL_CHARS: i64 = 4000;
+
 /// Frees escalated conflicts whose resolution run ended without a verdict, so `next_conflict`
 /// mints a fresh attempt.
 ///
 /// **Only `cancelled` and `interrupted`, plus a `completed` run whose gate `errored`.** The first two
 /// were stopped — a restart, a cancel — before the agent said anything; an errored gate is
 /// infrastructure (a pool timeout) rather than a verdict on the resolution, so the work is redone
-/// instead of refused for good by `land_finished`. A run that finished with a failed gate, failed or
-/// gave up had its attempt, and that stays a person's. A row somebody settled (`settled_at`), one a later success already
+/// instead of refused for good by `land_finished`. A `completed` run whose gate `failed` is freed
+/// too, under the cap, with the gate's output tail appended to the request's `output_tail` so the
+/// next prompt shows the agent what broke. A run that failed or gave up had its attempt, and that
+/// stays a person's. A run with a `successor_run_id` is never freed. A row somebody settled (`settled_at`), one a later success already
 /// settled, or one no longer `escalated` is left alone, and `MAX_RESOLUTION_ATTEMPTS` bounds the
 /// loop. The count is `resolution_attempts`, bumped by the claim in `create_run_with`, and also
 /// by a worktree-provisioning failure there, which counts the attempt without claiming the row.
 /// Returns how many rows were released.
 async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
+    // A failed gate may be a real regression the agent introduced, so the next attempt is shown the
+    // gate's output. The link to the old run is cleared by the release below, so the tail is
+    // carried on the request's `output_tail` (which `launch_once` puts in the prompt) first, bounded.
+    let carried = sqlx::query(
+        "UPDATE vcs_requests
+            SET output_tail = COALESCE(output_tail, '')
+                || char(10) || char(10) || 'The previous resolution attempt failed the verification gate:'
+                || char(10) || (SELECT substr(gate_output, -?) FROM runs
+                                 WHERE runs.id = vcs_requests.resolution_run_id)
+          WHERE status = 'escalated'
+            AND op = 'merge'
+            AND from_resolution = 0
+            AND settled_at IS NULL
+            AND resolution_run_id IS NOT NULL
+            AND resolution_attempts < ?
+            AND resolution_run_id IN (
+                SELECT id FROM runs
+                 WHERE status = 'completed' AND gate_status = 'failed'
+                   AND successor_run_id IS NULL AND gate_output IS NOT NULL
+            )",
+    )
+    .bind(GATE_TAIL_CHARS)
+    .bind(MAX_RESOLUTION_ATTEMPTS)
+    .execute(pool)
+    .await;
+    if let Err(error) = carried {
+        tracing::warn!(%error, "resolver: could not carry a failed gate's output to the next attempt");
+    }
     let released = sqlx::query(
         "UPDATE vcs_requests
             SET resolution_run_id = NULL
@@ -154,7 +188,7 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
             AND resolution_run_id IN (
                 SELECT id FROM runs
                  WHERE status IN ('cancelled', 'interrupted')
-                    OR (status = 'completed' AND gate_status = 'errored'
+                    OR (status = 'completed' AND gate_status IN ('errored', 'failed')
                         AND successor_run_id IS NULL)
             )
             AND NOT EXISTS (
@@ -578,6 +612,17 @@ async fn launch_once(state: &AppState) -> Option<i64> {
                 project_id = %candidate.project_id,
                 %refusal,
                 "resolver: the disk is too full for a checkout; its conflict waits"
+            );
+            None
+        }
+        // The plan limit holds new claude runs: refused before any claim is written, so the attempt
+        // is not spent and the conflict waits for the brake to lift.
+        Err(crate::execution::runs::CreateRunError::AccountLimit(message)) => {
+            tracing::info!(
+                vcs_request_id = candidate.id,
+                project_id = %candidate.project_id,
+                %message,
+                "resolver: the account limit holds new claude runs; its conflict waits"
             );
             None
         }
@@ -1481,6 +1526,62 @@ mod tests {
             .unwrap()
             .expect("a released conflict");
         assert_eq!(next.id, cancelled);
+    }
+
+    /// A completed run whose gate failed is freed only under the attempt cap, and the next attempt
+    /// is shown the gate's output; a run that already has a successor is never freed.
+    #[tokio::test]
+    async fn a_failed_gate_run_is_freed_only_under_the_cap_and_not_with_a_successor() {
+        let pool = test_pool().await;
+        let under = escalated_merge_of(&pool, "feat/under", false).await;
+        let capped = escalated_merge_of(&pool, "feat/capped", false).await;
+        let successor = escalated_merge_of(&pool, "feat/succ", false).await;
+        for (req, run, attempts) in [
+            (under, 11, 1),
+            (capped, 12, MAX_RESOLUTION_ATTEMPTS),
+            (successor, 13, 1),
+        ] {
+            insert_run(&pool, run, "completed").await;
+            sqlx::query("UPDATE runs SET gate_status = 'failed', gate_output = 'test x ... FAILED' WHERE id = ?")
+                .bind(run)
+                .execute(&pool)
+                .await
+                .unwrap();
+            resolving(&pool, req, run).await;
+            sqlx::query("UPDATE vcs_requests SET resolution_attempts = ? WHERE id = ?")
+                .bind(attempts)
+                .bind(req)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        // successor_run_id is a foreign key: the successor has to exist.
+        insert_run(&pool, 99, "completed").await;
+        sqlx::query("UPDATE runs SET successor_run_id = 99 WHERE id = 13")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(release_unfinished(&pool).await, 1);
+
+        let free: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM vcs_requests WHERE resolution_run_id IS NULL ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(free, vec![under]);
+        let next = next_conflict(&pool)
+            .await
+            .unwrap()
+            .expect("the freed conflict");
+        assert_eq!(next.id, under);
+        assert!(
+            next.output_tail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("test x ... FAILED")
+        );
     }
 
     /// A cancelled attempt whose merge a later request already published is not retried.
@@ -2502,6 +2603,91 @@ mod tests {
         assert_eq!(admitted_resolutions(&pool, &scenario).await.len(), 1);
         assert!(gate_announcements(&pool).await.is_empty());
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A gate that is red with `own` on the resolution's tree (`run-7`) and with `parent` on every
+    /// other checkout (the parents', which the resolver opens itself).
+    fn inheriting_gate(own: &'static str, parent: &'static str) -> GateRunner {
+        let report = |steps: &str| crate::gate::GateOutcome::Failed {
+            exit_code: 1,
+            output: format!("gates FAILED:\n{steps}"),
+        };
+        std::sync::Arc::new(move |request| {
+            let steps = if request.worktree.ends_with("run-7") {
+                own
+            } else {
+                parent
+            };
+            let outcome = report(steps);
+            Box::pin(async move { outcome })
+        })
+    }
+
+    /// Ticks until the spawned gate work (which opens real checkouts) has had its say.
+    async fn tick_until_decided(
+        pool: &sqlx::SqlitePool,
+        scenario: &Scenario,
+        refused: &mut Refusals,
+        gate: &GateRunner,
+    ) {
+        for _ in 0..200 {
+            tick(pool, refused, gate).await;
+            if !admitted_resolutions(pool, scenario).await.is_empty()
+                || !gate_announcements(pool).await.is_empty()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A step red on a parent too (a lint in code the resolution never touched, a repo invariant
+    /// over the sum of both parents) is not the resolution's fault: it goes to the queue.
+    #[tokio::test]
+    async fn a_resolution_red_only_on_steps_its_parents_fail_is_handed_to_the_queue() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-inherited-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        gate(&pool, "failed").await;
+        let runner = inheriting_gate(
+            "  core: clippy\n      lint\n  shell: deps not installed\n",
+            "  core: clippy\n      lint\n",
+        );
+
+        let mut refused = Default::default();
+        tick_until_decided(&pool, &scenario, &mut refused, &runner).await;
+
+        assert_eq!(admitted_resolutions(&pool, &scenario).await.len(), 1);
+        assert!(gate_announcements(&pool).await.is_empty());
+    }
+
+    /// A step red on neither parent is the resolution's own: still refused.
+    #[tokio::test]
+    async fn a_resolution_with_a_new_red_step_is_refused_even_when_others_are_inherited() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-new-red-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        gate(&pool, "failed").await;
+        let runner = inheriting_gate(
+            "  core: clippy\n      lint\n  core: test\n      boom\n",
+            "  core: clippy\n      lint\n",
+        );
+
+        let mut refused = Default::default();
+        tick_until_decided(&pool, &scenario, &mut refused, &runner).await;
+
+        assert!(admitted_resolutions(&pool, &scenario).await.is_empty());
+        assert_eq!(gate_announcements(&pool).await.len(), 1);
     }
 
     /// An `errored` gate is infrastructure (a pool timeout, an unreadable config), not a verdict on

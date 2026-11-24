@@ -48,6 +48,14 @@ pub enum AuthSignal {
         account: String,
         resets_at: Option<chrono::DateTime<chrono::Utc>>,
     },
+    /// A claude run ended on the subscription's plan limit; launches pause until `until`. Handled by
+    /// the watch task (it needs the pool), not by [`AuthWatch::on`].
+    UsageLimited {
+        until: chrono::DateTime<chrono::Utc>,
+    },
+    /// A claude turn ended successfully with no limit: any stored pause is over. Handled by the
+    /// watch task (it needs the pool), not by [`AuthWatch::on`].
+    UsageOk,
     /// An engine's stream said its credentials were refused (`EngineEvent::AuthProblem`).
     Refused { engine: &'static str, kind: String },
     /// An engine's turn ended successfully, so its credentials work again.
@@ -88,7 +96,9 @@ impl AuthWatch {
                     )),
                 }
             }
-            AuthSignal::AccountLimited { .. } => None,
+            AuthSignal::AccountLimited { .. }
+            | AuthSignal::UsageLimited { .. }
+            | AuthSignal::UsageOk => None,
             AuthSignal::Refused { engine, kind } => {
                 if self.refused.contains(engine) {
                     return None;
@@ -218,6 +228,35 @@ pub fn watch_claude_auth(pool: SqlitePool) {
                 mark_account_limited(&pool, engine, account, *resets_at).await;
                 continue;
             }
+            // The daemon-wide pause works with an empty account pool too: it is keyed to nothing
+            // but the clock. The one feed line is written by `limit_brake::gate` when it refuses.
+            if let AuthSignal::UsageLimited { until } = &signal {
+                match crate::execution::runs::limit_brake::record_pause(&pool, *until).await {
+                    Ok(true) => tracing::warn!(
+                        until = %until.to_rfc3339(),
+                        "claude plan limit hit; pausing claude run launches"
+                    ),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "auth watch could not record the claude limit pause");
+                    }
+                }
+                continue;
+            }
+            if matches!(signal, AuthSignal::UsageOk) {
+                use crate::execution::runs::limit_brake::{clear_plan_pause, paused_until};
+                // Only write when a pause stands: most turns find none. Only the plan-limit key is
+                // cleared; a failure-breaker pause outlives a single success.
+                if matches!(paused_until(&pool).await, Ok(Some(_))) {
+                    match clear_plan_pause(&pool).await {
+                        Ok(()) => tracing::info!("claude turn succeeded; cleared the run pause"),
+                        Err(error) => {
+                            tracing::warn!(%error, "auth watch could not clear the claude pause");
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some((kind, summary)) = watch.on(&signal) {
                 let settings_sets_key =
                     read_user_settings().is_some_and(|text| settings_env_sets_api_key(&text));
@@ -307,6 +346,33 @@ mod tests {
 
     fn source(s: &str) -> AuthSignal {
         AuthSignal::Source(s.to_string())
+    }
+
+    /// The `UsageOk` arm calls `clear_plan_pause`: it ends a plan-limit pause but not a breaker's.
+    #[tokio::test]
+    async fn usage_ok_clears_the_plan_pause_but_not_the_breaker_pause() {
+        use crate::execution::runs::limit_brake::{
+            BREAKER_PAUSE_KEY, clear_plan_pause, paused_until, record_pause,
+        };
+        let pool = crate::testdb::fresh_pool().await;
+        let breaker_until = chrono::Utc::now() + chrono::Duration::minutes(15);
+        sqlx::query("INSERT INTO schema_meta (key, value) VALUES (?, ?)")
+            .bind(BREAKER_PAUSE_KEY)
+            .bind(breaker_until.to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        record_pause(&pool, chrono::Utc::now() + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+
+        clear_plan_pause(&pool).await.unwrap();
+
+        let left = paused_until(&pool)
+            .await
+            .unwrap()
+            .expect("breaker pause stands");
+        assert_eq!(left.timestamp(), breaker_until.timestamp());
     }
 
     #[test]
