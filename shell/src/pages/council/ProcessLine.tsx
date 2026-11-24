@@ -54,21 +54,23 @@ function SetupLine({
         ))}
       </ol>
       <div className="council-process-controls">
-        <Button
-          variant="quiet"
-          disabled={rounds === undefined || maxRounds === undefined || rounds >= maxRounds}
-          onClick={() => rounds !== undefined && onRounds(rounds + 1)}
-        >
-          Add a round
-        </Button>
-        <Button
-          variant="quiet"
-          aria-label="Remove the last round"
-          disabled={rounds === undefined || rounds <= 1}
-          onClick={() => rounds !== undefined && onRounds(rounds - 1)}
-        >
-          ×
-        </Button>
+        <div className="council-process-rounds">
+          <Button
+            variant="ghost"
+            disabled={rounds === undefined || maxRounds === undefined || rounds >= maxRounds}
+            onClick={() => rounds !== undefined && onRounds(rounds + 1)}
+          >
+            Add a round
+          </Button>
+          <Button
+            variant="ghost"
+            aria-label="Remove the last round"
+            disabled={rounds === undefined || rounds <= 1}
+            onClick={() => rounds !== undefined && onRounds(rounds - 1)}
+          >
+            Remove round
+          </Button>
+        </div>
         <Button
           variant="approve"
           intent="go"
@@ -77,7 +79,6 @@ function SetupLine({
           aria-describedby={convene.reason !== null ? reasonId : undefined}
           onClick={convene.onConvene}
         >
-          <span aria-hidden="true">⚖ </span>
           {convene.pending ? "Convening…" : "Convene"}
         </Button>
         {convene.reason !== null && (

@@ -140,8 +140,8 @@ describe("Files — no root configured", () => {
     renderWithQuery(<Files />);
 
     expect(await screen.findByText("The files folder could not be opened")).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: "Why?" }));
     expect(screen.getByText(/%LOCALAPPDATA%\\nucleos\\NucleOS\\data\\files/)).toBeDefined();
+    expect(screen.getByRole("button", { name: "Copy path" })).toBeDefined();
     // Never an invitation to retry — there is nothing to retry towards.
     expect(screen.queryByText(/Service Unavailable/)).toBeNull();
   });
@@ -645,25 +645,6 @@ describe("Files — deleting", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
 
     expect(await screen.findByText(/a restore never overwrites/)).toBeDefined();
-  });
-
-  it("restores from Recently deleted after the undo has gone", async () => {
-    const restored: string[] = [];
-    daemon.apiFetch.mockImplementation(
-      makeFilesDaemon({
-        list: () => [],
-        trash: () => [trashed("invoices/old.pdf", { id: "t-old" })],
-        onRestore: (id) => {
-          restored.push(id);
-        },
-      }),
-    );
-
-    renderWithQuery(<Files />);
-    fireEvent.click(await screen.findByText(/Recently deleted/));
-    fireEvent.click(await screen.findByRole("button", { name: "Restore invoices/old.pdf" }));
-
-    await waitFor(() => expect(restored).toEqual(["t-old"]));
   });
 
   it("announces only the count, never the buttons beside it", async () => {

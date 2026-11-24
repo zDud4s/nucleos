@@ -108,7 +108,7 @@ describe("ChannelCard", () => {
     }
     const terms = within(container.querySelector(".chd-tiles") as HTMLElement)
       .getAllByText(/.+/, { selector: "dt" })
-      .map((dt) => dt.textContent);
+      .map((dt) => dt.firstChild?.textContent);
     expect(terms).toEqual(["Status", "Pending", "Leased", "Failed", "Unknown senders"]);
   });
 

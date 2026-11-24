@@ -18,6 +18,8 @@ export interface PanelProps {
    * problem a page has to solve again.
    */
   aside?: ReactNode;
+  /** The info mark that explains the title, drawn on the same line right after it (never in the corner). */
+  tip?: ReactNode;
   variant?: PanelVariant;
   children: ReactNode;
 }
@@ -30,7 +32,7 @@ export interface PanelProps {
  * built from raw `div`s and `h2`s drifts within a week, and the drift shows up
  * as pages that feel subtly different for no reason anyone chose.
  */
-export function Panel({ title, aside, variant, children }: PanelProps) {
+export function Panel({ title, aside, tip, variant, children }: PanelProps) {
   const classes = variant === undefined ? "ui-panel" : `ui-panel ui-panel-${variant}`;
   const hasHead = title !== undefined || aside !== undefined;
   // A shut panel (`{open && …}`) has no body at all, rather than an empty padded box under its heading.
@@ -39,7 +41,14 @@ export function Panel({ title, aside, variant, children }: PanelProps) {
     <section className={classes}>
       {hasHead ? (
         <div className="ui-panel-head">
-          {title === undefined ? null : <h2 className="ui-panel-title">{title}</h2>}
+          {title === undefined ? null : tip === undefined ? (
+            <h2 className="ui-panel-title">{title}</h2>
+          ) : (
+            <div className="ui-panel-lead">
+              <h2 className="ui-panel-title">{title}</h2>
+              {tip}
+            </div>
+          )}
           {aside === undefined ? null : <div className="ui-panel-aside">{aside}</div>}
         </div>
       ) : null}

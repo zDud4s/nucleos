@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { DAEMON_NAME } from "../../copy";
 import { formatBytes, joinPath, type Entry } from "../../data/files";
 import { plural } from "../../lib/plural";
-import { Button, Quiet } from "../../ui";
+import { Button, StateView } from "../../ui";
 import { type PathFailure, RefusalOrError } from "./shared";
 
 /** How far the pointer travels with a row held before it is a drag and not a click. */
@@ -133,14 +133,14 @@ export function FilesUnavailableTeach() {
   const path = "%LOCALAPPDATA%\\nucleos\\NucleOS\\data\\files";
   const [copied, setCopied] = useState(false);
   return (
-    <Quiet says="The files folder could not be opened">
-      <p>
-        Check that <code>{path}</code> exists and can be written to, then restart NucleOS. Until then every
-        action on this page is refused rather than pointed at somewhere else.
-      </p>
-      <p>
+    <StateView
+      kind="error"
+      title="The files folder could not be opened"
+      detail={path}
+      action={
         <Button
-          variant="quiet"
+          variant="ghost"
+          title={`Check that it exists and can be written to, then restart ${DAEMON_NAME}. Its log names the error it hit.`}
           onClick={() => {
             void navigator.clipboard?.writeText(path).then(
               () => setCopied(true),
@@ -150,12 +150,7 @@ export function FilesUnavailableTeach() {
         >
           {copied ? "Path copied" : "Copy path"}
         </Button>
-      </p>
-      <p>
-        The {DAEMON_NAME} keeps one folder for everything this page holds: your uploads, drops from your file manager,
-        filed mail and team workspaces. It could not create or open that folder when it started; its log names
-        the error it hit.
-      </p>
-    </Quiet>
+      }
+    />
   );
 }

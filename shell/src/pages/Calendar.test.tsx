@@ -225,13 +225,13 @@ describe("HeldNotifications", () => {
   it("says plainly when nothing has been held", async () => {
     daemon.apiFetch.mockResolvedValue([]);
     renderWithQuery(<HeldNotifications />);
-    expect(await screen.findByText("nothing has been held.")).toBeDefined();
+    expect(await screen.findByText("Nothing has been held")).toBeDefined();
   });
 
   it("does not pretend an unanswered route means nothing was held", async () => {
     daemon.apiFetch.mockRejectedValue(new Error("connection refused"));
     renderWithQuery(<HeldNotifications />);
-    expect(await screen.findByText(/nothing is known about held notifications/)).toBeDefined();
+    expect(await screen.findByText(/Nothing is known about held notifications/)).toBeDefined();
   });
 });
 
@@ -453,7 +453,7 @@ describe("the page", () => {
     });
     await page();
 
-    expect(await screen.findByText(/nothing is known about this period/)).toBeDefined();
+    expect(await screen.findByText(/Nothing is known about this period/)).toBeDefined();
   });
 
   it("quotes a refusal on the events route instead of replacing it with generic copy", async () => {

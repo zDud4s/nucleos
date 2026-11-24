@@ -11,15 +11,16 @@ import {
 import {
   ConfirmButton,
   Count,
-  ErrorNote,
   Panel,
-  Quiet,
   RefusalNote,
   RelativeTime,
   Row,
   Rows,
-  Section,
+  Skeleton,
   StaleNote,
+  StateView,
+  Tip,
+  useDelayedLoading,
 } from "../ui";
 import { DecisionRefusal, useOrderFreeze } from "./waiting/shared";
 import { ReadFrom, ToolInput } from "./waiting/ToolInput";
@@ -46,9 +47,9 @@ function dense(count: number): boolean {
 }
 
 /**
- * The shape both panels take: a panel with the rows, or one line under a heading.
+ * The shape both panels take: a panel with the rows, or an inline empty state under the heading.
  *
- * The reasoning behind an absence is kept in the line's own disclosure rather than cut — "no job
+ * The reasoning behind an absence is kept in a tip beside the title rather than cut — "no job
  * put anything down" alone reads as a list that failed to load.
  */
 function RecordPanel({
@@ -72,33 +73,39 @@ function RecordPanel({
   notes?: ReactNode;
   children: ReactNode;
 }) {
+  // A read still pending draws a skeleton only after the delay; a failed one is an error state.
+  const showSkeleton = useDelayedLoading(rows === undefined && error === null);
+  const tip = <Tip name={`About ${title.toLowerCase()}`} tip={why} />;
   if (rows === undefined) {
     return (
-      <Section label={title}>
+      <Panel title={title} tip={tip}>
         {error === null ? (
-          <Quiet says={`reading ${what}…`} />
+          showSkeleton ? <Skeleton label={`Reading ${what}`} variant="row" count={2} /> : null
         ) : isApiRefusal(error) ? (
           <RefusalNote refusal={error} />
         ) : (
-          <ErrorNote>
-            Could not reach the {DAEMON_NAME}: nothing is known about {what}
-          </ErrorNote>
+          <StateView
+            kind="error"
+            size="inline"
+            title={`Could not reach the ${DAEMON_NAME}`}
+            detail={`Nothing is known about ${what}`}
+          />
         )}
-      </Section>
+      </Panel>
     );
   }
   const stale = error !== null ? <StaleNote dataUpdatedAt={dataUpdatedAt} /> : null;
   if (rows.length === 0) {
     return (
-      <Section label={title}>
-        <Quiet says={says}>{why}</Quiet>
+      <Panel title={title} tip={tip}>
+        <p className="ap-note">{says}</p>
         {stale}
         {notes}
-      </Section>
+      </Panel>
     );
   }
   return (
-    <Panel title={title} aside={<Count n={rows.length} />}>
+    <Panel title={title} tip={tip} aside={<Count n={rows.length} />}>
       {stale}
       {children}
       {notes}
@@ -136,7 +143,7 @@ export function SkippedItemsPanel() {
     <RecordPanel
       title="Skipped items"
       what="the skipped items"
-      says="no job put anything down"
+      says="No job put anything down"
       why={
         <>
           Work a job put down overnight because it needed a decision, and
@@ -218,7 +225,7 @@ export function RefusedActionsPanel() {
     <RecordPanel
       title="Refused actions"
       what="the refused actions"
-      says="the barrier has refused nothing"
+      says="The barrier has refused nothing"
       why={
         <>
           The barrier stopped these before they happened, in turns that have

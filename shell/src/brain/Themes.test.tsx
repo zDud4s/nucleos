@@ -192,7 +192,7 @@ describe("ThemesAccepted", () => {
 });
 
 describe("Themes", () => {
-  it("is collapsed by default with the counts in its header, and opens to one row per theme", async () => {
+  it("shows the counts on a button, and opens one row per theme in a side sheet", async () => {
     daemon.apiFetch.mockImplementation(async (path: string) => {
       if (path.startsWith("/themes?state=proposed")) return [row(3, "proposed"), row(4, "proposed")];
       if (path.startsWith("/themes?state=accepted")) return [row(5, "accepted"), row(6, "accepted")];
@@ -201,9 +201,10 @@ describe("Themes", () => {
     });
     renderWithQuery(<Themes />);
     const toggle = await screen.findByRole("button", { name: /Themes 2 · 2 proposed/ });
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.queryByText("Theme 3")).toBeNull();
     fireEvent.click(toggle);
+    expect(screen.getByRole("dialog", { name: "Themes" })).toBeTruthy();
     expect(await screen.findByText("Theme 3")).toBeTruthy();
     expect(screen.getByText("Theme 5")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Accept theme 3" })).toBeTruthy();

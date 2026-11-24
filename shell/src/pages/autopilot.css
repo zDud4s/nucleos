@@ -20,7 +20,7 @@
 .ap-sections {
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
+  gap: var(--space-6);
 }
 
 /* One group of panels, a stop for the palette's "Go to" jumps. */
@@ -29,6 +29,11 @@
   flex-direction: column;
   gap: var(--space-4);
   scroll-margin-top: calc(var(--hit-min) * 2 + var(--space-5));
+}
+
+/* A sheet trigger sits at the block's left edge, not stretched or centred. */
+.ap-block > .ui-button-quiet {
+  align-self: flex-start;
 }
 
 /* Panels inside a folded group keep the group's rhythm: without it the "Judge verdicts" label sat
@@ -192,11 +197,11 @@
 .ap-panel-pair {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(18rem, 100%), 1fr));
-  gap: var(--space-4);
+  gap: var(--space-4) var(--space-4);
 }
 
-/* Stretching and the filling body come from the shared rule in ui.css. Centred heads keep an aside
-   (the project name) from pushing one card's rule lower than its neighbours'. */
+/* The three columns keep the standard Panel surface and hairline (as on the run detail panels);
+   only the head is centred so an aside never pushes one rule lower than its neighbours'. */
 .ap-panel-pair > .ui-panel > .ui-panel-head {
   align-items: center;
   min-height: 3.25rem;
@@ -209,6 +214,11 @@
   align-items: flex-start;
   gap: var(--space-2);
   margin-bottom: var(--space-3);
+}
+
+.ap-judge-control .ui-switch-seg {
+  padding-inline: var(--space-2);
+  white-space: nowrap;
 }
 
 .ap-judge-control > .ap-reason {
@@ -882,14 +892,45 @@
 
 /* ================================================================== jobs == */
 
-/* A job is an `Inset`. Its two lines belong together more tightly than the
-   inset's default gap says, and that is the only thing said about it here. */
-.ap-job {
-  gap: var(--space-1);
+/* A job (and an exclusion rule) is one line: a hairline row, not a box. The head takes the width,
+   its round text is cut with an ellipsis (the full text is the title), the actions close the row. */
+.ui-panel-inset.ap-job {
+  display: flex;
+  flex-flow: row nowrap;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--border-row);
+  border-radius: 0;
 }
 
 .ap-job .ap-meta {
   margin: 0;
+}
+
+.ap-job-head {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.ap-job-head > * {
+  flex: 0 0 auto;
+}
+
+.ap-job-head > .ap-job-round {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ap-job > .ap-actions {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
 }
 
 /* A rule above the ask form, because round 10 took its heading away and left it touching the
@@ -953,10 +994,10 @@
 }
 
 .ap-feed-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--space-2);
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
   padding-bottom: var(--space-2);
   border-bottom: 1px solid var(--border);
 }
@@ -966,14 +1007,37 @@
   padding-bottom: 0;
 }
 
-/* The line itself takes the room, so the badge and the time stay at the edges
-   and every row's summary starts in the same place. */
-.ap-feed-summary {
-  flex: 1 1 20rem;
+/* One column for the class, so every pill is the same width and the summaries start together. */
+.ap-feed-kind {
+  display: flex;
   min-width: 0;
+}
+
+.ap-feed-kind > * {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* One line, always: a long summary is cut with an ellipsis and whole in its title. */
+.ap-feed-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--text-sm);
   line-height: var(--leading-snug);
   color: var(--text);
+}
+
+.ap-feed-summary > a {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ----------------------------------------------- a switch that never changes shape -- */

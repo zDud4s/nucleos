@@ -8,7 +8,8 @@ import { FleetCanvas } from "../fleet/Surface";
 import { TopBar } from "../fleet/TopBar";
 import { TranscriptPanel } from "../fleet/TranscriptPanel";
 import { FleetUiContext, type FleetUi } from "../fleet/ui-context";
-import { PageHeader, Quiet, Skeleton, usePaletteGroup } from "../ui";
+import { Link } from "@tanstack/react-router";
+import { Button, PageHeader, Skeleton, StateView, useDelayedLoading, usePaletteGroup } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
 import "./fleet.css";
 
@@ -38,6 +39,7 @@ function FleetScreen() {
   const version = useLayoutVersion();
   const received = useSyncExternalStore(store.subscribeLayout, store.hasSnapshot);
   const failedReconnects = useFailedReconnects();
+  const showSkeleton = useDelayedLoading(!received);
 
   const [project, setProject] = useState<string | null>(null);
   const [onlyActive, setOnlyActive] = useState(false);
@@ -113,14 +115,32 @@ function FleetScreen() {
       <div className="fleet-stage">
         {!received ? (
           <>
-            <Skeleton label="Loading the fleet" variant="card" />
+            {showSkeleton && <Skeleton label="Loading the fleet" variant="card" />}
             {failedReconnects >= UNREACHABLE_AFTER && (
-              <p className="fleet-note">Can't reach the fleet stream, retrying</p>
+              <div className="fleet-note">
+                <StateView kind="error" size="inline" title="Can't reach the fleet stream, retrying" />
+              </div>
             )}
           </>
         ) : nothing ? (
           <div className="fleet-empty">
-            <Quiet compact says={filtered ? "Nothing matches this project" : "Nothing is running"} />
+            {filtered ? (
+              <StateView
+                kind="empty"
+                title="Nothing matches this project"
+                action={
+                  <Button variant="ghost" onClick={() => setProject(null)}>
+                    Show all projects
+                  </Button>
+                }
+              />
+            ) : (
+              <StateView
+                kind="empty"
+                title="Nothing is running"
+                action={<Link to="/runs">Open Runs</Link>}
+              />
+            )}
           </div>
         ) : (
           <FleetCanvas project={project} onlyActive={onlyActive} expanded={expanded} follow={follow} fitSignal={fitSignal} />

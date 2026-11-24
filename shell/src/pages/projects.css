@@ -129,6 +129,7 @@
    núcleo sent, and in the mono face it claimed an origin it does not have. */
 .pj-crumb-root {
   font-family: var(--font-body);
+  font-size: var(--text-sm);
 }
 
 /* Faint is the rung for metadata standing beside content, and every one of
@@ -209,11 +210,12 @@
 .pj-concern {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: var(--space-1) var(--space-3);
-  padding: var(--space-2) var(--space-3);
+  min-height: var(--hit-min, 2rem);
+  padding: var(--space-3) var(--space-4);
   border: var(--hairline) solid var(--border-strong);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   background: var(--surface);
   font-size: var(--text-sm);
   line-height: var(--leading-normal);
@@ -288,6 +290,7 @@
   /* One line that scrolls: wrapping put "Permissions" and "Analytics" on a second line at 800-850px. */
   flex-wrap: nowrap;
   overflow-x: auto;
+  overflow-y: hidden;
   scroll-snap-type: x proximity;
   margin-bottom: var(--space-4);
   /* A cut-off tab reads as "there is more": the edges fade while the strip overflows (see the
@@ -422,7 +425,7 @@
 }
 
 .pj-entry {
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-row);
 }
 
 .pj-entry:last-child {
@@ -439,8 +442,10 @@
  * thing separating a folder from a file was the trailing slash.
  */
 .pj-entry-link {
-  display: block;
-  padding: 3px var(--space-2);
+  display: flex;
+  align-items: center;
+  min-height: var(--hit-min, 2rem);
+  padding: 0 var(--space-3);
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
   font-size: var(--text-sm);
