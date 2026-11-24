@@ -21,6 +21,7 @@ use std::sync::Arc;
 use crate::gate::GateOutcome;
 
 /// What the retry needs to measure the resolution again.
+#[derive(Clone)]
 pub(super) struct GateRequest {
     pub pool: sqlx::SqlitePool,
     pub project_id: String,
@@ -122,7 +123,8 @@ impl Refusals {
     ) -> Retry {
         let slot = match self.retries.remove(&key) {
             None => {
-                let running = tokio::spawn(runner(request));
+                // `judged`: a red that every parent already has is not the resolution's.
+                let running = tokio::spawn(super::inherited::judged(runner.clone(), request));
                 self.retries.insert(key, Slot::Running(running));
                 return Retry::Pending;
             }
