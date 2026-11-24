@@ -222,6 +222,35 @@ pub async fn open_conflict_tickets(
     Ok(reported)
 }
 
+/// Opens `conflict:<source>-><target>` for a tree landing that conflicts and that no resolver took
+/// within the grace. The detail carries the landing's `request_id`; the same request seen again
+/// adds no new report (`sig`). Fail-soft on keys: branches that make no key open nothing.
+pub async fn open_landing_conflict(
+    pool: &SqlitePool,
+    project_id: &str,
+    source: &str,
+    target: &str,
+    request_id: i64,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let Some(key) = conflict_key(source, target) else {
+        return Ok(false);
+    };
+    let ids = format!("[{request_id}]");
+    let sig = report_gate::sig_of(&[project_id, source, target, ids.as_str()]);
+    open_machine_ticket(
+        pool,
+        project_id,
+        key,
+        format!("landing {source} into {target} conflicts and no resolver took it"),
+        json!({ "request_ids": [request_id], "request_id": request_id, "sig": sig }),
+        Vec::new(),
+        now,
+    )
+    .await?;
+    Ok(true)
+}
+
 /// Closes `conflict:<source>-><target>` after a merge of exactly those branches succeeded.
 /// `false` when there was no live ticket for it.
 pub async fn close_conflict(

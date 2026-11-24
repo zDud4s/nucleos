@@ -899,18 +899,7 @@ pub async fn settle_land(
             job.manifest.state = JOB_TERMINAL_STATE.to_owned();
             job.manifest.extra.remove("land_failure");
             job.manifest.extra.remove("land_refusal");
-            job.manifest
-                .extra
-                .remove(super::retry::LAND_ESCALATED_SINCE);
-            job.manifest
-                .extra
-                .remove(super::retry::LAND_ESCALATED_REQUEST);
-            // The landing went through: the conflict ticket opened for it (if any) is resolved.
-            if let Err(error) =
-                crate::task_claims::machine::close_land_conflict(pool, id, Utc::now()).await
-            {
-                tracing::warn!(job = %job.id, %error, "could not close the landing's conflict ticket");
-            }
+            super::land_conflict::clear_grace(job);
             if let Some(sha) = &sha {
                 job.manifest.extra.insert("land_sha".to_owned(), json!(sha));
             }
@@ -925,6 +914,8 @@ pub async fn settle_land(
             crate::spec_backlog::estado::record_landed(pool, &job.id, sha.as_deref()).await;
             // A `fix/ticket-N` tree that landed on the integration branch closes ticket N.
             super::ticket_end::on_tree_landed(pool, job).await;
+            // The conflict ticket the landing opened (if any) is resolved: the tree landed.
+            super::land_conflict::close_ticket(pool, job).await;
             Ok(LandSettlement::Finished { sha })
         }
         RequestEnd::Failed { reason, escalated } => {
