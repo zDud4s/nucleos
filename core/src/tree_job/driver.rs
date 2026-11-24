@@ -1142,6 +1142,10 @@ async fn landing_step(
         }
         return super::retry::after_settle(state, job, settled, parks).await;
     }
+    // The resolve-conflict run of a conflicting landing is on: the landing waits for it.
+    if super::land_conflict::resolver_running(pool, job).await? {
+        return Ok(());
+    }
     if !root_is_done(pool, &job.root_node_id).await? {
         // A root that will never report `done` (dropped) with its work already on the
         // integration branch another way: the tree finishes as landed instead of waiting forever.

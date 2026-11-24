@@ -30,6 +30,10 @@ use crate::state::AppState;
 /// The key of `Manifest.extra` naming the landing request the grace stamp belongs to.
 pub(super) const LAND_ESCALATED_ID: &str = "land_escalated_id";
 
+/// The key of `Manifest.extra` set while the landing's resolve-conflict run is on: the tree is not
+/// queued again behind it (the root node is still closed as `done`, so it would look landable).
+const LAND_RESOLVING: &str = "land_resolving";
+
 fn land_id(job: &TreeJob) -> Option<i64> {
     job.manifest.extra.get("land_id").and_then(Value::as_i64)
 }
@@ -56,6 +60,20 @@ pub(super) fn grace_since(job: &TreeJob) -> Option<String> {
         .get(LAND_ESCALATED_SINCE)
         .and_then(Value::as_str)
         .map(str::to_owned)
+}
+
+/// `true` while the resolve-conflict run of the landing is live: the landing waits for it. Once the
+/// run is over the mark drops and the tree lands again.
+pub(super) async fn resolver_running(pool: &SqlitePool, job: &mut TreeJob) -> Result<bool, String> {
+    if !job.manifest.extra.contains_key(LAND_RESOLVING) {
+        return Ok(false);
+    }
+    if super::final_verify::root_run_live(pool, &job.root_node_id).await? {
+        return Ok(true);
+    }
+    job.manifest.extra.remove(LAND_RESOLVING);
+    persist(pool, job).await?;
+    Ok(false)
 }
 
 /// Starts the grace of the current landing request now.
@@ -209,6 +227,10 @@ async fn resolve_landing(
         tracing::warn!(job = %job.id, %error, "could not start the resolve-conflict run of the landing");
         return Ok(false);
     }
+    job.manifest
+        .extra
+        .insert(LAND_RESOLVING.to_owned(), json!(request));
+    persist(pool, job).await?;
     let line = format!(
         "{}: the landing conflicts with {target} and no resolver picked it up; a resolve-conflict run was started in the tree (attempt {attempts})",
         job.goal
