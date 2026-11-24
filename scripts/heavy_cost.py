@@ -927,7 +927,7 @@ def held_pred_cores(held_recs, now: float | None = None) -> float:
     FACTOR * pred_cores, fading linearly to 0 over RAMP_S seconds since `admitted_at` (for a
     tuple without it, the lock file's mtime). Weight-1 jobs count 0. Never raises."""
     try:
-        factor = _env_pos("NUCLEOS_HEAVY_PRED_CORES_FACTOR", 0.5)
+        factor = _env_pos("NUCLEOS_HEAVY_PRED_CORES_FACTOR", 0.3)
         ramp = _env_pos("NUCLEOS_HEAVY_RAMP_S", 120.0)
         t = time.time() if now is None else now
         total = 0.0
