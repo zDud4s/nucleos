@@ -47,7 +47,6 @@ import {
   FilePlus,
   FileSymlink,
   GitCompareArrows,
-  LoaderCircle,
   SquarePen,
   X,
 } from "lucide-react";
@@ -163,6 +162,7 @@ import {
   CopyButton,
   CostLine,
   Callout,
+  LogoMark,
   ErrorNote,
   IconButton,
   Quiet,
@@ -5153,13 +5153,11 @@ function LiveAnswer({
           the turn ends. */}
       <WhatItDid did={live.data?.did ?? []} turnId={turnId} chatId={chatId} settled={false} />
       <p className="chats-turn-live">
-        {/* Turning, because the three words below can stand unchanged for two minutes while a
-            build runs and a page that never moves is a page that looks stopped. For anybody who
-            asked for less motion the icon is removed outright rather than left to the global
-            clamp in `base.css`, which would land it on its last frame and hold it there — a
-            broken ring standing still says "damaged". The elapsed clock carries the proof of
-            life instead; see `.chats-turn-spinner` in `chats.css`. */}
-        <LoaderCircle className="chats-turn-spinner" aria-hidden="true" />
+        {/* The logo's `quick` loop, because the three words below can stand unchanged for two
+            minutes while a build runs and a page that never moves looks stopped. `LogoMark`
+            handles `prefers-reduced-motion` itself (the full still logo), and the empty label
+            keeps it `aria-hidden`. */}
+        <LogoMark mode="quick" size={18} label="" className="chats-turn-spinner" />
         <span>
           {doing !== null
             ? `running ${doing}…`
