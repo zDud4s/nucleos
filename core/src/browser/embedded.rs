@@ -1331,7 +1331,10 @@ mod tests {
     /// ack still hears the attach's own error rather than giving up on it.
     #[tokio::test]
     async fn a_slow_attach_fails_the_ack_with_the_attach_error() {
-        let (registry, _clock) = registry(Duration::from_millis(60));
+        // The ack waits only half an `open_wait` longer than the attach bound. At 60 ms that 30 ms
+        // margin is below a coarse timer tick (Windows) or a loaded runner: both timers fire in one
+        // wake and the ack, polled first, gives up before the open task reports the attach error.
+        let (registry, _clock) = registry(Duration::from_millis(600));
         registry.register("p", "http://127.0.0.1:7");
         let opener = registry.clone();
         let open = tokio::spawn(async move {
