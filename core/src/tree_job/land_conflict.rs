@@ -43,7 +43,11 @@ pub(super) fn clear_grace(job: &mut TreeJob) -> bool {
 /// When the current landing request was first seen waiting for a resolver. A stamp that belongs to
 /// another request (or to none) is not this landing's: it counts as no stamp.
 pub(super) fn grace_since(job: &TreeJob) -> Option<String> {
-    let stamped = job.manifest.extra.get(LAND_ESCALATED_ID).and_then(Value::as_i64);
+    let stamped = job
+        .manifest
+        .extra
+        .get(LAND_ESCALATED_ID)
+        .and_then(Value::as_i64);
     if stamped.is_none() || stamped != land_id(job) {
         return None;
     }
@@ -60,15 +64,20 @@ pub(super) fn start_grace(job: &mut TreeJob) {
         .extra
         .insert(LAND_ESCALATED_SINCE.to_owned(), json!(now()));
     match land_id(job) {
-        Some(id) => job.manifest.extra.insert(LAND_ESCALATED_ID.to_owned(), json!(id)),
+        Some(id) => job
+            .manifest
+            .extra
+            .insert(LAND_ESCALATED_ID.to_owned(), json!(id)),
         None => job.manifest.extra.remove(LAND_ESCALATED_ID),
     };
 }
 
 /// The conflict ticket of this landing, opened before the request is settled. Fail-open.
 async fn open_ticket(pool: &SqlitePool, job: &TreeJob, request: i64) {
-    let (Some(project), Some(target)) = (job.project_id.as_deref(), landed_target(pool, request).await)
-    else {
+    let (Some(project), Some(target)) = (
+        job.project_id.as_deref(),
+        landed_target(pool, request).await,
+    ) else {
         return;
     };
     if let Err(error) = crate::task_claims::machine::open_landing_conflict(
@@ -128,10 +137,15 @@ pub(super) async fn on_overdue(
                 "the landing conflicts and no conflict resolver picked it up within {} minutes: {queue_reason}",
                 RESOLVER_GRACE.as_secs() / 60
             );
-            let count = land_record(job).get("count").and_then(Value::as_i64).unwrap_or(0) + 1;
+            let count = land_record(job)
+                .get("count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                + 1;
             set_land_record(job, count, &reason);
             persist(pool, job).await?;
-            if count < LAND_ATTEMPTS && resolve_landing(state, job, request, count, &reason).await? {
+            if count < LAND_ATTEMPTS && resolve_landing(state, job, request, count, &reason).await?
+            {
                 return Ok(());
             }
             // No resolver can start (or the attempts are spent): the allowance is spent, so the
@@ -265,7 +279,11 @@ mod tests {
 
         assert!(fx.open_questions(JOB, &root).await.is_empty());
         let stored = fx.job(JOB).await;
-        assert_eq!(land_id(&stored), Some(id), "the request is still the resolver's");
+        assert_eq!(
+            land_id(&stored),
+            Some(id),
+            "the request is still the resolver's"
+        );
         assert_eq!(
             stored.manifest.extra[LAND_ESCALATED_ID].as_i64(),
             Some(id),
@@ -277,7 +295,11 @@ mod tests {
                 .fetch_all(&fx.state.pool)
                 .await
                 .unwrap();
-        assert_eq!(settled, [None], "the request was not claimed on a stale stamp");
+        assert_eq!(
+            settled,
+            [None],
+            "the request was not claimed on a stale stamp"
+        );
     }
 
     #[tokio::test]
@@ -338,11 +360,18 @@ mod tests {
             fx.tick(JOB, &gate).await;
         }
 
-        assert_eq!(land_attempts(&fx, JOB).await, Some(1), "one attempt, not the whole ladder");
+        assert_eq!(
+            land_attempts(&fx, JOB).await,
+            Some(1),
+            "one attempt, not the whole ladder"
+        );
         assert_eq!(fx.launches(&root, RESOLVE_PREFIX).await, 1);
         let prompt = fx.prompt_of(fx.current_run(&root).await).await;
         assert!(prompt.contains("resolve-conflict"), "{prompt}");
-        assert!(prompt.contains("merge `master` into your branch"), "{prompt}");
+        assert!(
+            prompt.contains("merge `master` into your branch"),
+            "{prompt}"
+        );
         assert!(fx.open_questions(JOB, &root).await.is_empty());
         let settled: Vec<Option<String>> =
             sqlx::query_scalar("SELECT settled_reason FROM vcs_requests")
@@ -372,6 +401,10 @@ mod tests {
         .unwrap();
         assert_eq!(tickets.len(), 1, "{tickets:?}");
         assert_eq!(tickets[0].0, "conflict:feat/tree->master");
-        assert!(tickets[0].1.contains(&format!("\"request_id\":{id}")), "{:?}", tickets[0].1);
+        assert!(
+            tickets[0].1.contains(&format!("\"request_id\":{id}")),
+            "{:?}",
+            tickets[0].1
+        );
     }
 }
