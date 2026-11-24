@@ -404,7 +404,10 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(by_id(&pool, parked, &session("s1")).await.is_won(), "parked");
+        assert!(
+            by_id(&pool, parked, &session("s1")).await.is_won(),
+            "parked"
+        );
 
         let stale = ticket(&pool, "conflict:old->b", TaskKind::Incident).await;
         let outcome = store::claim_by_id(&pool, stale, &session("s1"), later)
