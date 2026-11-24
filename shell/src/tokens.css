@@ -121,13 +121,14 @@
   /* A faint corner wash on a card, by engine. Never cyan (reserved), never a state tone. */
   /* The ink is the brand-coloured logo; each wash is the same hue at low alpha. */
   --provider-claude-ink: #d97757;
-  --provider-codex-ink: #4fb08c;
+  --provider-codex-ink: #ececec;
   --provider-gemini-ink: #7f8df2;
-  --provider-local-ink: #8b94a3;
+  /* The local engine is NucleOS itself, so it wears the logo's cyan (owner, 2026-11-24). */
+  --provider-local-ink: #4fd1e0;
   --provider-claude-wash: rgba(217, 119, 87, 0.1);
-  --provider-codex-wash: rgba(79, 176, 140, 0.09);
+  --provider-codex-wash: rgba(236, 236, 236, 0.06);
   --provider-gemini-wash: rgba(127, 141, 242, 0.1);
-  --provider-local-wash: rgba(139, 148, 163, 0.07);
+  --provider-local-wash: rgba(79, 209, 224, 0.08);
 
   /* ------------------------------------------------------- state tones -- */
   /* active — it is really acting. */
@@ -376,13 +377,13 @@
     --solid-ink: #ffffff;
 
     --provider-claude-ink: #c15f3c;
-    --provider-codex-ink: #0f7a5c;
+    --provider-codex-ink: #111111;
     --provider-gemini-ink: #4a5bd0;
-    --provider-local-ink: #57606e;
+    --provider-local-ink: #0a7785;
     --provider-claude-wash: rgba(193, 95, 60, 0.08);
-    --provider-codex-wash: rgba(15, 122, 92, 0.07);
+    --provider-codex-wash: rgba(17, 17, 17, 0.05);
     --provider-gemini-wash: rgba(74, 91, 208, 0.07);
-    --provider-local-wash: rgba(87, 96, 110, 0.06);
+    --provider-local-wash: rgba(10, 119, 133, 0.07);
 
     /* Foregrounds darken for the light ground; the fills stay the same idea
        at a slightly higher alpha, because a 12% tint disappears on white. */
