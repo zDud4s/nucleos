@@ -1166,7 +1166,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                             # core test, whose median run averages ~1): taken at face value it
                             # empties a 32-thread machine with two jobs. Measured 2026-11-15
                             # (log.jsonl): nextest runs ~20% slower with 4 held than alone, so
-                            # NUCLEOS_HEAVY_PRED_CORES_FACTOR (default 0.5) discounts it.
+                            # NUCLEOS_HEAVY_PRED_CORES_FACTOR (default 0.3) discounts it.
                             held_pred = hc.held_pred_cores(held_ents)
                             fit, adm = hc.dynamic_fit(len(held_recs), pr, since,
                                                       hc.dynamic_max_jobs(pr), static_fit,

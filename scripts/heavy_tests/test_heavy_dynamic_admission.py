@@ -351,9 +351,9 @@ class Pure(unittest.TestCase):
         c = self.load()
         now = 1_000_000.0
         self.assertEqual(c.held_pred_cores([{"weight": 2, "pred_cores": 10, "admitted_at": now}],
-                                           now=now), 5.0)
+                                           now=now), 3.0)
         self.assertEqual(c.held_pred_cores([{"weight": 2, "pred_cores": 10,
-                                             "admitted_at": now - 60}], now=now), 2.5)
+                                             "admitted_at": now - 60}], now=now), 1.5)
         for age in (120, 500):
             self.assertEqual(c.held_pred_cores([{"weight": 2, "pred_cores": 10,
                                                  "admitted_at": now - age}], now=now), 0)
@@ -364,14 +364,14 @@ class Pure(unittest.TestCase):
         f.write_text("x")
         os.utime(f, (now - 60, now - 60))
         rec = {"weight": 2, "pred_cores": 10}
-        self.assertEqual(c.held_pred_cores([(f, rec)], now=now), 2.5)
+        self.assertEqual(c.held_pred_cores([(f, rec)], now=now), 1.5)
 
     def test_held_pred_future_admitted_at_is_clamped(self) -> None:
         c = self.load()
         now = 1_000_000.0
         # A clock stepped back: admitted_at in the future never reserves more than FACTOR*pred.
         self.assertEqual(c.held_pred_cores([{"weight": 2, "pred_cores": 10,
-                                             "admitted_at": now + 60}], now=now), 5.0)
+                                             "admitted_at": now + 60}], now=now), 3.0)
 
     def test_held_pred_ignores_weight_one(self) -> None:
         c = self.load()
@@ -379,7 +379,7 @@ class Pure(unittest.TestCase):
         w1 = {"weight": 1, "pred_cores": 10, "admitted_at": now}
         w2 = {"weight": 2, "pred_cores": 10, "admitted_at": now}
         self.assertEqual(c.held_pred_cores([w1], now=now), 0)
-        self.assertEqual(c.held_pred_cores([w1, w2, w2], now=now), 10.0)
+        self.assertEqual(c.held_pred_cores([w1, w2, w2], now=now), 6.0)
 
     def test_effective_idle_matches_watch_view(self) -> None:
         c = self.load()
