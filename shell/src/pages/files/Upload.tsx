@@ -42,7 +42,7 @@ export function UploadButton({ busy, onFiles }: { busy: boolean; onFiles: (files
  * (`report.docx` becomes `report (2).docx`) and the page said so only in the
  * report afterwards, where a person who meant to update the file found a
  * second copy instead. Replace is the answer that means "update": the old file
- * goes to Recently deleted, not away. The pending tone, as the not-empty note:
+ * goes to the trash, not away. The pending tone, as the not-empty note:
  * nothing is wrong yet, the page is waiting on a person.
  */
 /**
@@ -122,7 +122,7 @@ export function ClashNote({
       {/* Under the buttons, as their footnote: above them it was one more
           paragraph to read before the choice it explains came into view. */}
       <p id={thenId} className="fi-ask-then">
-        Replace moves the {one ? "old one" : "old ones"} to Recently deleted. Keep both saves the new{" "}
+        Replace deletes the {one ? "old one" : "old ones"}. Keep both saves the new{" "}
         {one ? "file" : "files"} under a numbered name.
         {others > 0 && ` The other ${String(others)} ${pluralWord(others, "file goes", "files go")} up either way.`}
       </p>
