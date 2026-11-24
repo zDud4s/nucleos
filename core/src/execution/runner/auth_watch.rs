@@ -48,6 +48,14 @@ pub enum AuthSignal {
         account: String,
         resets_at: Option<chrono::DateTime<chrono::Utc>>,
     },
+    /// A claude run ended on the subscription's plan limit; launches pause until `until`. Handled by
+    /// the watch task (it needs the pool), not by [`AuthWatch::on`].
+    UsageLimited {
+        until: chrono::DateTime<chrono::Utc>,
+    },
+    /// A claude turn ended successfully with no limit: any stored pause is over. Handled by the
+    /// watch task (it needs the pool), not by [`AuthWatch::on`].
+    UsageOk,
     /// An engine's stream said its credentials were refused (`EngineEvent::AuthProblem`).
     Refused { engine: &'static str, kind: String },
     /// An engine's turn ended successfully, so its credentials work again.
@@ -88,7 +96,9 @@ impl AuthWatch {
                     )),
                 }
             }
-            AuthSignal::AccountLimited { .. } => None,
+            AuthSignal::AccountLimited { .. }
+            | AuthSignal::UsageLimited { .. }
+            | AuthSignal::UsageOk => None,
             AuthSignal::Refused { engine, kind } => {
                 if self.refused.contains(engine) {
                     return None;
@@ -216,6 +226,34 @@ pub fn watch_claude_auth(pool: SqlitePool) {
             } = &signal
             {
                 mark_account_limited(&pool, engine, account, *resets_at).await;
+                continue;
+            }
+            // The daemon-wide pause works with an empty account pool too: it is keyed to nothing
+            // but the clock. The one feed line is written by `limit_brake::gate` when it refuses.
+            if let AuthSignal::UsageLimited { until } = &signal {
+                match crate::execution::runs::limit_brake::record_pause(&pool, *until).await {
+                    Ok(true) => tracing::warn!(
+                        until = %until.to_rfc3339(),
+                        "claude plan limit hit; pausing claude run launches"
+                    ),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "auth watch could not record the claude limit pause");
+                    }
+                }
+                continue;
+            }
+            if matches!(signal, AuthSignal::UsageOk) {
+                use crate::execution::runs::limit_brake::{clear_pause, paused_until};
+                // Only write when a pause stands: most turns find none.
+                if matches!(paused_until(&pool).await, Ok(Some(_))) {
+                    match clear_pause(&pool).await {
+                        Ok(()) => tracing::info!("claude turn succeeded; cleared the run pause"),
+                        Err(error) => {
+                            tracing::warn!(%error, "auth watch could not clear the claude pause");
+                        }
+                    }
+                }
                 continue;
             }
             if let Some((kind, summary)) = watch.on(&signal) {

@@ -295,6 +295,11 @@ pub enum CreateRunError {
     /// holds the project's worktree slot`; whoever reads that goes looking for the run holding it,
     /// finds none, and never learns the disk is full. The two refusals ask for different hands.
     NoRoomOnDisk(String),
+    /// The account's plan limit is hit (or the hourly claude-run cap is reached): a claude run
+    /// would only be refused by the provider. Like `NoRoomOnDisk` it is a condition that passes,
+    /// so no caller counts it as an attempt or a failure. The sentence is the one the feed line
+    /// already carries.
+    AccountLimit(String),
     Worktree(std::io::Error),
     Db(sqlx::Error),
 }
@@ -327,7 +332,9 @@ pub fn create_run_status(error: &CreateRunError) -> StatusCode {
         CreateRunError::Invalid(_) => StatusCode::BAD_REQUEST,
         // The same 409 as a held slot: both are conditions that pass, and a caller that retries
         // on one should retry on the other. What tells them apart is the sentence below.
-        CreateRunError::Busy | CreateRunError::NoRoomOnDisk(_) => StatusCode::CONFLICT,
+        CreateRunError::Busy
+        | CreateRunError::NoRoomOnDisk(_)
+        | CreateRunError::AccountLimit(_) => StatusCode::CONFLICT,
         CreateRunError::Worktree(_) | CreateRunError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -357,6 +364,11 @@ pub fn create_run_reason(error: &CreateRunError) -> String {
         CreateRunError::NoRoomOnDisk(refusal) => {
             format!("the disk is too full for another checkout, so nothing was started: {refusal}")
         }
+        CreateRunError::AccountLimit(message) => {
+            format!(
+                "the account's usage limit holds new claude runs, so nothing was started: {message}"
+            )
+        }
         CreateRunError::Worktree(_) => {
             "the run's checkout could not be provisioned; the daemon logged why".to_owned()
         }
@@ -370,6 +382,7 @@ impl std::fmt::Display for CreateRunError {
             Self::Invalid(message) => formatter.write_str(message),
             Self::Busy => formatter.write_str("run creation is busy"),
             Self::NoRoomOnDisk(refusal) => formatter.write_str(refusal),
+            Self::AccountLimit(message) => formatter.write_str(message),
             Self::Worktree(error) => write!(formatter, "worktree provisioning failed: {error}"),
             Self::Db(error) => write!(formatter, "database error: {error}"),
         }
@@ -381,7 +394,7 @@ impl std::error::Error for CreateRunError {
         match self {
             Self::Worktree(error) => Some(error),
             Self::Db(error) => Some(error),
-            Self::Invalid(_) | Self::Busy | Self::NoRoomOnDisk(_) => None,
+            Self::Invalid(_) | Self::Busy | Self::NoRoomOnDisk(_) | Self::AccountLimit(_) => None,
         }
     }
 }
