@@ -30,7 +30,6 @@ export function UploadButton({ busy, onFiles }: { busy: boolean; onFiles: (files
           }}
         />
       </label>
-      <span className="fi-upload-limit">up to {MAX_UPLOAD_LABEL} each</span>
     </div>
   );
 }

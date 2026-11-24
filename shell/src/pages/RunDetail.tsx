@@ -33,7 +33,10 @@ import {
   RunPipeline,
   partOfText,
   Section,
+  Skeleton,
+  StateView,
   Tip,
+  useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
@@ -72,7 +75,7 @@ export function RunDetail() {
  */
 function Crumb() {
   return (
-    <p className="mb-2 text-xs">
+    <p className="runs-crumb">
       <Link to="/runs">Runs</Link>
     </p>
   );
@@ -95,6 +98,7 @@ function KnownRun({ id }: { id: number }) {
   const cancel = useCancelRun();
   const release = useReleaseWorktree(id);
   const detail = run.data;
+  const showSkeleton = useDelayedLoading(detail === undefined && !run.isError);
   // #3/#4: the way out of a run, by key. Cancelling is deliberately not offered here: it is the
   // hold-to-confirm button in the header, and a palette row or a bare key must not stop a run.
   const navigate = useNavigate();
@@ -117,9 +121,9 @@ function KnownRun({ id }: { id: number }) {
         <PageHeader title={`Run ${id}`} />
         {run.isError ? (
           <DetailError error={run.error} onRetry={() => void run.refetch()} />
-        ) : (
-          <Quiet says={`reading run ${id}…`} />
-        )}
+        ) : showSkeleton ? (
+          <Skeleton label={`Loading run ${id}`} variant="cards" count={3} />
+        ) : null}
       </>
     );
   }
@@ -187,24 +191,28 @@ function KnownRun({ id }: { id: number }) {
           opens the page to see, and it was previously assembled by reading a badge here, a
           second badge beside it and an exit code four blocks down. */}
       <PartOfLine partOf={detail.part_of} />
-      <RunPipeline
-        run={detail}
-        alive={alive}
-        onOpenRun={(runId) =>
-          void navigate({ to: "/runs/$runId", params: { runId: String(runId) } })
-        }
-      />
+      <section className="runs-overview" aria-label="Overview">
+        <RunPipeline
+          run={detail}
+          alive={alive}
+          onOpenRun={(runId) =>
+            void navigate({ to: "/runs/$runId", params: { runId: String(runId) } })
+          }
+        />
+        <div className="runs-overview-readings">
+          <Outcome run={detail} />
+          <Instruments run={detail} />
+        </div>
+      </section>
 
-      <Outcome run={detail} />
-
-      <Instruments run={detail} />
-
+      <div className="runs-blocks">
       {blocks}
 
       {/* Absent, not disabled. `steerable` was decided when the run was created
           and cannot change, so nothing a person could do here would make this
           run listen — a greyed-out box would be an invitation to try. */}
       {detail.steerable && <SteeringBox id={id} running={detail.status === "running"} />}
+      </div>
     </>
   );
 }
@@ -234,19 +242,17 @@ function PartOfLine({ partOf }: { partOf: Run["part_of"] }) {
 function Outcome({ run }: { run: Run }) {
   return (
     <section className="runs-outcome" aria-label="Outcome">
-      <span className="runs-outcome-exit">
+      <span className="runs-outcome-exit" title="How the run process ended">
         {run.exit_code === null ? "No exit code recorded" : `Exit code ${run.exit_code}`}
       </span>
       {run.successor_run_id !== null && (
-        <span className="runs-outcome-link">
-          This run handed its context on.{" "}
-          <Link to={`/runs/${run.successor_run_id}`}>Run {run.successor_run_id} continued it</Link>.
+        <span className="runs-outcome-link" title="This run handed its context on">
+          <Link to={`/runs/${run.successor_run_id}`}>Run {run.successor_run_id} continued it</Link>
         </span>
       )}
       {run.chat_id != null && (
-        <span className="runs-outcome-link">
-          This run is one turn of a conversation.{" "}
-          <Link to={`/chats/${run.chat_id}`}>See the conversation</Link>.
+        <span className="runs-outcome-link" title="This run is one turn of a conversation">
+          <Link to={`/chats/${run.chat_id}`}>See the conversation</Link>
         </span>
       )}
     </section>
@@ -274,7 +280,7 @@ function Outcome({ run }: { run: Run }) {
  */
 function Instruments({ run }: { run: Run }) {
   return (
-    <div className="mb-4">
+    <div className="runs-instruments">
       <div className="runs-gate-line">
         <CostLine
           costUsd={run.cost_usd}
@@ -296,25 +302,36 @@ function Instruments({ run }: { run: Run }) {
 /* ---------------------------------------------------------------- facts -- */
 
 function FactsPanel({ run }: { run: Run }) {
+  const route = routeInfo(run);
   return (
-    <Panel title="This run">
-      {/* Status, cost and context fill were here and are now the strip under the header:
-          they are the readings somebody arrives asking for, and they were four scrolls
-          into a definition list. What is left is what a definition list is for — the
-          fixed facts of a run, read once. */}
-      <dl className="runs-facts">
+    <Panel title="Details">
+      {/* Status, cost and context fill are the overview above. What is left is a definition
+          list read once: what the run is, how it was routed, what went into its prompt. */}
+      <dl className="runs-kv">
         <Fact label="Project">{run.project_id ?? "no project"}</Fact>
         <Fact label="Session">{run.session_id ?? "none recorded"}</Fact>
         <Fact label="Turns">{run.num_turns === null ? "none recorded" : String(run.num_turns)}</Fact>
-        <Fact label="Steerable">{run.steerable ? "yes: it accepts more turns" : "no"}</Fact>
+        <Fact label="Steerable">{run.steerable ? "yes" : "no"}</Fact>
+        <RouteRows route={route} />
+        <Fact
+          label="Prompt"
+          hint={
+            run.authored_prompt_estimate === null ? undefined : (
+              <Tip
+                name="About this estimate"
+                tip={
+                  run.cli_own_estimate === null
+                    ? "This run reported no token usage, so there is nothing to subtract our share from."
+                    : "Tool schemas, standing instructions, helpers and the prompt, against everything else the CLI sent: undivided, because nothing here can tell its parts apart."
+                }
+              />
+            )
+          }
+        >
+          <PromptBudget authored={run.authored_prompt_estimate} cliOwn={run.cli_own_estimate} />
+        </Fact>
       </dl>
-
-      <RouteBlock run={run} />
-
-      {/* What went into the prompt stays here and not in the strip above: it is read once, as a
-          fact of how the run was built, not watched like the cost and the context fill. */}
-      <PromptBudget authored={run.authored_prompt_estimate} cliOwn={run.cli_own_estimate} />
-
+      <RouteNotes route={route} />
     </Panel>
   );
 }
@@ -340,7 +357,16 @@ function failedAttempts(raw: string | null | undefined): string | null {
  * In `shadow` the advice is only a comparison, so it says whether it matched;
  * in `apply` the advice is what ran, and no comparison is drawn.
  */
-function RouteBlock({ run }: { run: Run }) {
+interface RouteInfo {
+  ran: string | null;
+  advised: string | null;
+  mode: "shadow" | "apply" | null;
+  failed: string | null;
+  unadvised: boolean;
+  matched: boolean;
+}
+
+function routeInfo(run: Run): RouteInfo {
   const ran = routeTriple([run.runner, run.model, run.effort]);
   const advised = routeTriple([run.advised_runner, run.advised_model, run.advised_effort]);
   const mode = run.route_mode === "shadow" || run.route_mode === "apply" ? run.route_mode : null;
@@ -348,33 +374,49 @@ function RouteBlock({ run }: { run: Run }) {
   // A mode with no decision is the router having given nothing usable: down, slow, refused, or an
   // answer outside what was asked. The run launched as it would have without it.
   const unadvised = mode !== null && !run.route_decision_id && advised === null;
-  if (ran === null && advised === null && failed === null && !unadvised) return null;
-
   const matched =
     mode === "shadow" &&
     advised !== null &&
     run.advised_runner === run.runner &&
     run.advised_model === run.model &&
     run.advised_effort === run.effort;
+  return { ran, advised, mode, failed, unadvised, matched };
+}
 
+/**
+ * What ran, and what the local router would have had it run, as rows of the details list.
+ * Nothing when the run carries none of it: a run from before the router has no trail.
+ * In `shadow` the advice is only a comparison, so it says whether it matched.
+ */
+function RouteRows({ route }: { route: RouteInfo }) {
+  const { ran, advised, mode, matched } = route;
   return (
-    <div className="runs-route">
-      {ran !== null && (
-        <p className="runs-route-row">
-          <span className="runs-route-label">Ran with</span> {ran}
-        </p>
-      )}
+    <>
+      {ran !== null && <Fact label="Ran with">{ran}</Fact>}
       {mode !== null && advised !== null && (
-        <p className="runs-route-row">
-          <span className="runs-route-label">Router advised</span> {advised}{" "}
-          <Badge tone={mode === "apply" ? "active" : "shadow"}>{mode}</Badge>
+        <Fact label="Router advised">
+          {advised} <Badge tone={mode === "apply" ? "active" : "shadow"}>{mode}</Badge>
           {mode === "shadow" && (
-            <span className="runs-route-match">{matched ? "matched what ran" : "differs from what ran"}</span>
+            <span
+              className="runs-route-match"
+              title={matched ? "Matches what ran" : "Differs from what ran"}
+            >
+              {matched ? "matches" : "differs"}
+            </span>
           )}
-        </p>
+        </Fact>
       )}
-      {unadvised && <p className="runs-successor">No usable advice; ran as configured.</p>}
-      {failed !== null && <p className="runs-successor">{`Already failed on this item: ${failed}`}</p>}
+    </>
+  );
+}
+
+function RouteNotes({ route }: { route: RouteInfo }) {
+  const { unadvised, failed } = route;
+  if (!unadvised && failed === null) return null;
+  return (
+    <div className="runs-kv-notes">
+      {unadvised && <p title="No usable advice; ran as configured">No advice</p>}
+      {failed !== null && <p title="Already failed on this item">{`Failed before: ${failed}`}</p>}
     </div>
   );
 }
@@ -410,7 +452,11 @@ function PromptBudget({ authored, cliOwn }: { authored: number | null; cliOwn: n
   // separator is a fact about this page and not about the machine showing it.
   const grouped = (value: number) => value.toLocaleString("en-US");
   if (authored === null) {
-    return <p className="runs-successor">This run did not record what went into its prompt.</p>;
+    return (
+      <p className="runs-kv-quiet" title="This run did not record what went into its prompt">
+        Prompt not recorded
+      </p>
+    );
   }
   return (
     <>
@@ -424,22 +470,26 @@ function PromptBudget({ authored, cliOwn }: { authored: number | null; cliOwn: n
           {cliOwn === null ? "the rest is unknown" : `≈ ${grouped(cliOwn)} estimate: the CLI's own`}
         </span>
       </p>
-      <Tip
-        name="About this estimate"
-        tip={
-          cliOwn === null
-            ? "This run reported no token usage, so there is nothing to subtract our share from."
-            : "Tool schemas, standing instructions, helpers and the prompt, against everything else the CLI sent: undivided, because nothing here can tell its parts apart."
-        }
-      />
     </>
   );
 }
 
-function Fact({ label, children }: { label: string; children: ReactNode }) {
+function Fact({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  /** The info mark for this row, drawn right after the label (DESIGN.md, info icon placement). */
+  hint?: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <div className="runs-fact">
-      <dt>{label}</dt>
+      <dt>
+        {label}
+        {hint}
+      </dt>
       <dd>{children}</dd>
     </div>
   );
@@ -495,8 +545,8 @@ function GateSection({ run }: { run: Run }) {
         </p>
       )}
       {!measured && (
-        <p className="runs-gate-note">
-          Nothing measured: no gate configured.
+        <p className="runs-gate-note" title="Nothing measured: no gate configured">
+          No gate
         </p>
       )}
       {run.gate_output !== null && run.gate_output !== "" && (
@@ -540,19 +590,21 @@ function StopSection({ id, alive }: { id: number; alive: boolean }) {
           or the run simply asked for nothing, and only one of those is worth a
           person's time. */}
       {!data.decisions_recorded && (
-        <p className="runs-gate-note">
-          Watched by its starter: no tool gate decisions recorded.
+        <p className="runs-gate-note" title="Watched by its starter: no tool gate decisions recorded">
+          No gate decisions
         </p>
       )}
 
       {data.timeout !== null && (
         <p className="runs-gate-note">
-          {`Ran ${minutes(data.timeout.elapsed_seconds)} against a ${minutes(
+          {`Ran ${minutes(data.timeout.elapsed_seconds)}, silence ceiling ${minutes(
             data.timeout.silence_ceiling_seconds,
-          )} silence ceiling and a ${minutes(data.timeout.wall_ceiling_seconds)} wall clock. `}
-          {data.timeout.verdict === "silence"
-            ? "It went quiet."
-            : "Which limit fired is unknown."}
+          )}, wall clock ${minutes(data.timeout.wall_ceiling_seconds)}`}
+          {data.timeout.verdict === "silence" ? (
+            <span> · went quiet</span>
+          ) : (
+            <span title="Which limit fired is unknown"> · limit unknown</span>
+          )}
         </p>
       )}
 
@@ -564,7 +616,7 @@ function StopSection({ id, alive }: { id: number; alive: boolean }) {
 
       {data.leading_up !== null && data.leading_up.length > 0 && (
         <>
-          <p className="runs-gate-note">What it did just before, most recent first:</p>
+          <p className="runs-gate-note" title="Most recent first">Just before</p>
           {data.leading_up.map((decision, index) => (
             <StopDecisionLine key={`${decision.created_at}-${index}`} decision={decision} />
           ))}
@@ -581,22 +633,22 @@ function BriefingBlock({ id }: { id: number }) {
   // explains a run that is already visible and must not become a second error.
   if (isError || !data || typeof data.traced !== "boolean") return null;
 
-  let explanation: string | null = null;
+  let explanation: { label: string; why: string } | null = null;
   if (data.reason === "no_trace_context") {
-    explanation =
-      "This kind of run is briefed without a trace.";
+    explanation = { label: "No trace", why: "This kind of run is briefed without a trace." };
   } else if (data.reason === "past_retention") {
-    explanation =
-      "The briefing trace is past its retention window and was deleted.";
+    explanation = {
+      label: "Trace expired",
+      why: "The briefing trace is past its retention window and was deleted.",
+    };
   } else if (data.reason === "nothing_offered") {
-    explanation =
-      "Nothing was on offer: no approved knowledge in scope.";
+    explanation = { label: "Nothing offered", why: "Nothing was on offer: no approved knowledge in scope." };
   }
 
   return (
     <Panel title="What it was told">
       {explanation !== null ? (
-        <p className="runs-briefing-meta">{explanation}</p>
+        <p className="runs-briefing-meta" title={explanation.why}>{explanation.label}</p>
       ) : data.traced ? (
         <>
           <BriefingList title="Shown to the run" items={data.items.filter((item) => item.shown)} />
@@ -776,9 +828,8 @@ function RunTail({ id, alive, recorded }: { id: number; alive: boolean; recorded
         </ErrorNote>
       )}
       {chunk === RECORDED && (
-        <p className="runs-tail-note">
-          recorded: no live tail; see the stored output below
-          {recorded === null ? " (none kept)" : ""}.
+        <p className="runs-tail-note" title="No live tail: see the stored output below">
+          {recorded === null ? "Recorded, none kept" : "Recorded"}
         </p>
       )}
       {text !== "" &&
@@ -916,8 +967,8 @@ const RunEventRow = memo(function RunEventRow({ event }: { event: RunEvent }) {
           <p className="runs-event-text">{event.text}</p>
         )}
         {event.kind === "result" && event.more > 0 && (
-          <span className="runs-event-more">
-            … {event.more} more {pluralWord(event.more, "line")}. Raw shows them
+          <span className="runs-event-more" title="Raw output shows them">
+            … {event.more} more {pluralWord(event.more, "line")}
           </span>
         )}
       </div>
@@ -972,10 +1023,11 @@ function StdStreams({ run }: { run: Run }) {
           <pre className="runs-pre">{run.stderr ?? "nothing recorded"}</pre>
         </>
       ) : (
-        <p className="runs-tail-note">
-          {run.stdout === null && run.stderr === null
-            ? "nothing was recorded for this run"
-            : "hidden: usually long"}
+        <p
+          className="runs-tail-note"
+          title={run.stdout === null && run.stderr === null ? undefined : "Usually long"}
+        >
+          {run.stdout === null && run.stderr === null ? "Nothing recorded" : "Hidden"}
         </p>
       )}
     </Panel>
@@ -1004,8 +1056,8 @@ function SteeringBox({ id, running }: { id: number; running: boolean }) {
     return (
       <Panel title="Speak to this run">
         <div className="runs-steer">
-          <p className="runs-tail-note">
-            No longer running: it cannot take another turn.
+          <p className="runs-tail-note" title="It cannot take another turn">
+            Not running
           </p>
           <div className="runs-steer-actions">
             <ConfirmButton
@@ -1110,9 +1162,12 @@ function DetailError({ error, onRetry }: { error: unknown; onRetry?: () => void 
     );
   }
   return (
-    <ErrorNote onRetry={onRetry}>
-      Could not reach the {DAEMON_NAME}: nothing is known about this run.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about this run"
+      action={onRetry !== undefined ? <Button onClick={onRetry}>Retry</Button> : undefined}
+    />
   );
 }
 

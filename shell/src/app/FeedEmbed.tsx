@@ -85,8 +85,10 @@ function FeedLine({ entry }: { entry: FeedEntry }) {
   const summary = plainSummary(entry.summary);
   return (
     <li className="ap-feed-line">
-      <KindBadge kind={entry.kind} />
-      <span className="ap-feed-summary">
+      <span className="ap-feed-kind">
+        <KindBadge kind={entry.kind} short />
+      </span>
+      <span className="ap-feed-summary" title={summary}>
         {/* The same door the Feed page gives these rows: `/runs/{id}` exists. */}
         {entry.run_id === null ? (
           summary
@@ -99,7 +101,7 @@ function FeedLine({ entry }: { entry: FeedEntry }) {
           </Link>
         )}
       </span>
-      <RelativeTime at={entry.created_at} />
+      <RelativeTime at={entry.created_at} bare />
     </li>
   );
 }

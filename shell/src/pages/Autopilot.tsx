@@ -47,7 +47,7 @@ import {
   Button,
   Callout,
   ConfirmButton,
-  Disclosure,
+  SheetButton,
   Count,
   ErrorNote,
   Inset,
@@ -64,12 +64,14 @@ import {
   Skeleton,
   StaleNote,
   StateBadge,
+  StateView,
   Table,
   Td,
   Th,
   Tip,
   readState,
   usd,
+  useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
 import { apiFetch } from "../data/client";
@@ -262,16 +264,15 @@ export function Autopilot() {
           {selected !== null && <ShadowReviewPanel projectId={selected} project={focused} />}
           {selected !== null && <ScoreboardPanel projectId={selected} project={focused} />}
           {selected !== null && (
-            // Open from the first view: which judge rules this project is a decision only the
-            // owner makes, so it is folded only by somebody who has seen it.
-            <Disclosure label="Advanced: judge and resolve" defaultOpen>
+            // Judge and resolve open in a side sheet: secondary content never unfolds into the page.
+            <SheetButton label="Judge and resolve" title="Judge and resolve">
               <div className="ap-panel-pair">
                 <JudgePanel projectId={selected} project={focused} />
                 <ResolvePanel projectId={selected} project={focused} />
                 <ExclusionsPanel />
               </div>
               <JudgeReviewPanel projectId={selected} />
-            </Disclosure>
+            </SheetButton>
           )}
         </div>
         <div id="ap-jobs" className="ap-block">
@@ -281,11 +282,11 @@ export function Autopilot() {
             page, which now holds only what asks for a decision. Records, not controls: shut until
             somebody wants to read back. */}
         <div id="ap-records" className="ap-block">
-          <Disclosure label="Records and feed">
+          <SheetButton label="Records and feed" title="Records and feed">
             <SkippedItemsPanel />
             <RefusedActionsPanel />
             <FeedEmbed />
-          </Disclosure>
+          </SheetButton>
         </div>
       </div>
     </>
@@ -297,9 +298,12 @@ export function Autopilot() {
 function RosterError({ error }: { error: unknown }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote>
-      Could not reach the {DAEMON_NAME}: nothing is known about the roster.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about the roster"
+    />
   );
 }
 
@@ -466,6 +470,7 @@ function ProjectCarousel({
   onRefusals: Dispatch<SetStateAction<ReadonlyMap<string, Refused>>>;
 }) {
   const setMode = useSetProjectMode();
+  const showRosterSkeleton = useDelayedLoading(!answered);
   /** What the live region says: a change that went through, or a project the stage moved to. */
   const [said, setSaid] = useState("");
   const [cfg, setCfg] = useState<FanConfig>(() => fanConfig(900));
@@ -770,14 +775,12 @@ function ProjectCarousel({
     // the setting is the control, so the control is never pushed below the picture.
     <section className="ap-fan" aria-label="Projects">
       {answered && rows.length === 0 && (
-        <Quiet says="No project is under autopilot">
-          <p className="ap-note">
-            A project appears here once the {DAEMON_NAME} has been told where it lives.
-          </p>
-        </Quiet>
+        <div title={`A project appears here once the ${DAEMON_NAME} has been told where it lives.`}>
+          <p className="ap-note">No project is under autopilot</p>
+        </div>
       )}
       {/* The fan stage's own height (card + its room), so the cards drop in without a jump. */}
-      {!answered && <RosterSkeleton />}
+      {!answered && showRosterSkeleton && <RosterSkeleton />}
       {focused !== undefined && (
         <>
           {/* The setting leads, in the document and on the screen: project, mode, switch. The fan
@@ -1201,15 +1204,22 @@ function ShadowReviewPanel({
   const verdict = useSetShadowVerdict();
   const rows = decisions.data ?? [];
   const opinions = useJudgeOpinionsForDecisions(rows.map((decision) => decision.id));
+  const showSkeleton = useDelayedLoading(projectId !== null && decisions.data === undefined && !decisions.isError);
   const opinionOf = (id: number) => opinions.data?.find((opinion) => opinion.shadow_decision_id === id);
 
   if (projectId !== null && decisions.data !== undefined && rows.length === 0) {
     return (
-      <Section label="Shadow decisions">
-        <Quiet says="Nothing waiting">
-          <p className="ap-note">What the classifier decided while enforcing nothing. Answering these is the only thing that moves a project toward acting on its own: agreeing says the classifier read the action the way you would, disagreeing says it did not, and both are evidence.</p>
-        </Quiet>
-      </Section>
+      <Panel
+        title="Shadow decisions"
+        tip={
+          <Tip
+            name="About shadow decisions"
+            tip="What the classifier decided while enforcing nothing. Answering these is the only thing that moves a project toward acting on its own: agreeing says the classifier read the action the way you would, disagreeing says it did not, and both are evidence."
+          />
+        }
+      >
+        <p className="ap-note">Nothing waiting</p>
+      </Panel>
     );
   }
 
@@ -1224,7 +1234,7 @@ function ShadowReviewPanel({
         </>
       }
     >
-      {projectId === null && <Quiet says="Choose a project above." />}
+      {projectId === null && <p className="ap-note">Choose a project above.</p>}
       {projectId !== null &&
         decisions.isError &&
         decisions.data === undefined && (
@@ -1232,7 +1242,7 @@ function ShadowReviewPanel({
         )}
       {projectId !== null &&
         !decisions.isError &&
-        decisions.data === undefined && (
+        showSkeleton && (
           <Skeleton
             label="Reading the shadow decisions"
             variant="cards"
@@ -1273,7 +1283,7 @@ function ShadowReviewPanel({
                 </div>
               </dl>
               {decision.reason === null || decision.reason.trim() === "" ? (
-                <Quiet says="The classifier recorded no reason." />
+                <Quiet compact says="The classifier recorded no reason." />
               ) : (
                 <p className="ap-reason">{decision.reason}</p>
               )}
@@ -1360,17 +1370,24 @@ function ScoreboardPanel({
   project: ProjectSummary | undefined;
 }) {
   const scoreboard = useScoreboard(projectId);
+  const showSkeleton = useDelayedLoading(projectId !== null && scoreboard.data === undefined && !scoreboard.isError);
   const rows = scoreboard.data ?? [];
   const evidence = rows.filter((row) => row.mode === SHADOW_EVIDENCE_MODE);
   const history = rows.filter((row) => row.mode !== SHADOW_EVIDENCE_MODE);
 
   if (projectId !== null && scoreboard.data !== undefined && rows.length === 0) {
     return (
-      <Section label="Scoreboard">
-        <Quiet says="No decisions yet">
-          <p className="ap-note">Read-only. The bar is {READINESS_MIN_REVIEWED} reviews at {READINESS_MIN_AGREE_PERCENT}% agreement per action class; the ready/total figure is the {DAEMON_NAME}&apos;s own and gates the promote control.</p>
-        </Quiet>
-      </Section>
+      <Panel
+        title="Scoreboard"
+        tip={
+          <Tip
+            name="About the scoreboard"
+            tip={`Read-only. The bar is ${READINESS_MIN_REVIEWED} reviews at ${READINESS_MIN_AGREE_PERCENT}% agreement per action class; the ready/total figure is the ${DAEMON_NAME}'s own and gates the promote control.`}
+          />
+        }
+      >
+        <p className="ap-note">No decisions yet</p>
+      </Panel>
     );
   }
 
@@ -1400,7 +1417,7 @@ function ScoreboardPanel({
         )
       }
     >
-      {projectId === null && <Quiet says="Choose a project above." />}
+      {projectId === null && <p className="ap-note">Choose a project above.</p>}
       {projectId !== null &&
         scoreboard.isError &&
         scoreboard.data === undefined && (
@@ -1408,7 +1425,7 @@ function ScoreboardPanel({
         )}
       {projectId !== null &&
         !scoreboard.isError &&
-        scoreboard.data === undefined && (
+        showSkeleton && (
           <Skeleton label="Reading the scoreboard" variant="table" count={4} columns={8} />
         )}
       {evidence.length > 0 && (
@@ -1720,6 +1737,7 @@ function JobsPanel({
   selected: string | null;
 }) {
   const jobs = useLiveJobs();
+  const showSkeleton = useDelayedLoading(jobs.data === undefined && !jobs.isError);
   const create = useCreateJob();
   const [prompt, setPrompt] = useState("");
   // One key per intent (#19): minted on the first click, reused by a retry after a failure, so a
@@ -1736,11 +1754,13 @@ function JobsPanel({
   return (
     <Panel title="Jobs in flight" aside={<Count n={jobs.data?.length} />}>
       {jobs.isError && jobs.data === undefined && <ListError error={jobs.error} what="the jobs" />}
-      {!jobs.isError && jobs.data === undefined && (
+      {!jobs.isError && showSkeleton && (
         // The shape of a job row: id and state on one line, the round under it, the actions last.
         <Skeleton label="Reading the jobs" variant="cards" count={1} gridClassName="ap-list" height="5.75rem" />
       )}
-      {jobs.data !== undefined && live.length === 0 && <Quiet says="Nothing is running." />}
+      {jobs.data !== undefined && live.length === 0 && (
+        <p className="ap-note">Nothing is running.</p>
+      )}
       {live.length > 0 && (
         <ul className="ap-list" aria-label="Jobs in flight">
           {live.map((job) => (
@@ -1827,15 +1847,18 @@ const JOB_RETRY_LIMIT = "10";
  */
 function JobRetries() {
   const retries = useFeed({ kind: "job_item_retry", limit: JOB_RETRY_LIMIT });
+  const showSkeleton = useDelayedLoading(retries.data === undefined && !retries.isError);
   const rows = (retries.data ?? []).filter((entry) => entry.kind === "job_item_retry");
   return (
     <div className="ap-retries">
       <h3 className="ap-field-label">Recent item retries</h3>
       {retries.isError && retries.data === undefined && <ListError error={retries.error} what="the retries" />}
-      {!retries.isError && retries.data === undefined && (
+      {!retries.isError && showSkeleton && (
         <Skeleton label="Reading the retries" variant="block" height="2.5rem" />
       )}
-      {retries.data !== undefined && rows.length === 0 && <Quiet compact says="No job item has been retried lately." />}
+      {retries.data !== undefined && rows.length === 0 && (
+        <p className="ap-note">No job item has been retried lately.</p>
+      )}
       {rows.length > 0 && (
         <ul className="ap-list" aria-label="Job item retries">
           {rows.map((entry) => {
@@ -1864,26 +1887,29 @@ function JobRow({ job }: { job: Job }) {
   // A job is stopped through its own route (`POST /jobs/{id}/cancel`), never as a run: the job id
   // and a run id are different numbers, and the wrong one would stop somebody else's work.
   const cancel = useCancelSlotOwner();
+  const jobRound =
+    `round ${job.round + 1} of ${job.max_rounds}` +
+    (job.rule_name === null ? "" : `, ${job.rule_name}`) +
+    (job.team_id !== null
+      ? ` (${job.team_name ?? job.team_id}, up to ${job.team_max_parallel ?? 1} at once)`
+      : "");
   return (
     <Inset as="li" className="ap-job">
-      <div className="ap-card-head">
+      <div className="ap-card-head ap-job-head">
         <span className="ap-card-id">job {job.id}</span>
         <StateBadge domain="job" state={job.status} />
         {job.wait_reason !== null && (
           <StateBadge domain="wait_reason" state={job.wait_reason} />
         )}
         <span className="ap-meta">{job.project_id}</span>
+        {/* One line with the rest: the full text rides in the title when the ellipsis cuts it.
+            A directed job looks nothing like a sequential one from the inside, so the team and
+            its ceiling are said here too. */}
+        <span className="ap-meta ap-job-round" title={jobRound}>
+          {jobRound}
+        </span>
         <RelativeTime at={job.created_at} />
       </div>
-      <p className="ap-meta">
-        round {job.round + 1} of {job.max_rounds}
-        {job.rule_name === null ? "" : `, ${job.rule_name}`}
-        {/* A directed job looks nothing like a sequential one from the inside
-            and looked exactly like it from here. Said with the ceiling, because
-            the team's name alone does not say what having one buys. */}
-        {job.team_id !== null &&
-          ` (${job.team_name ?? job.team_id}, up to ${job.team_max_parallel ?? 1} at once)`}
-      </p>
       <div className="ap-actions">
         <ConfirmButton
           label="Stop job"
@@ -1938,8 +1964,11 @@ function ListError({ error, what }: { error: unknown; what: string }) {
   if (isApiRefusal(error))
     return <RefusalNote refusal={error} sentences={daemonProse(error)} />;
   return (
-    <ErrorNote>
-      Could not reach the {DAEMON_NAME}: nothing is known about {what}.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail={`Nothing is known about ${what}`}
+    />
   );
 }

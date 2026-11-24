@@ -31,6 +31,14 @@
   font-size: var(--text-base);
 }
 
+/* A title with its info mark right after it, on one line. */
+.ui-panel-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
 .ui-panel-body {
   padding-block: var(--space-1);
 }
@@ -190,8 +198,12 @@
 }
 
 .nav-switch-wordmark {
-  color: var(--accent);
+  color: var(--text);
   font-weight: var(--weight-bold);
+}
+
+.nav-switch-wordmark-os {
+  color: var(--accent);
 }
 
 .nav-switch-cbox {

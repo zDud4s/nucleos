@@ -249,6 +249,20 @@ function PolicyEditor({
       <DesktopSwitch />
       <Panel
         title="Notifications"
+        tip={
+          <Tip
+            name="About notification switches"
+            tip={
+              <>
+                Proposals, the kill switch and budget alerts are never silenced by these switches,
+                whatever you set here. A family is a prefix, and a kind can override its family.
+                Anything no rule claims is sent, so a machine nobody has configured behaves exactly as
+                it did before this screen existed. The adapter picks this up on its next round:
+                nothing needs restarting.
+              </>
+            }
+          />
+        }
         /* Save sits in the head, where it is on screen whatever is expanded below it. */
         aside={
           <div className="sy-notify-actions">
@@ -256,18 +270,6 @@ function PolicyEditor({
             {onChannelChange && (
               <ChannelScopeSelector channel={channel} onChannelChange={onChannelChange} />
             )}
-            <Tip
-              name="About notification switches"
-              tip={
-                <>
-                  Proposals, the kill switch and budget alerts are never silenced by these switches,
-                  whatever you set here. A family is a prefix, and a kind can override its family.
-                  Anything no rule claims is sent, so a machine nobody has configured behaves exactly as
-                  it did before this screen existed. The adapter picks this up on its next round:
-                  nothing needs restarting.
-                </>
-              }
-            />
             {dirty && <span className="sy-meta">unsaved changes</span>}
             <span className="sy-meta" role="status">
               {saved && !dirty ? "saved" : null}
@@ -400,7 +402,7 @@ function DesktopSwitch() {
   return (
     <Panel
       title="Desktop notifications"
-      aside={
+      tip={
         <Tip
           name="About desktop notices"
           tip={`Waiting approvals, conversations that answered, and the feed lines the choices below allow (the same ones your channels get).${

@@ -17,7 +17,7 @@ import { pairedMachine, type MachineId } from "../data/machineStore";
 import { useMachines, withMachine } from "../data/machines";
 import { requestNativeStepUp } from "../remote/nativeTransport";
 import { isRemote } from "../remote/host";
-import { Button, ErrorNote, Modal, Select, Tip, Radio } from "../ui";
+import { Button, ErrorNote, Modal, Select, Tip, Radio, StateView } from "../ui";
 
 type Project = { project_root: string | null; remote?: string | null };
 type When = "after_turn" | "now";
@@ -477,12 +477,14 @@ export function MoveChatDialog({
             {destinations.map((machine) => <option key={machine.id} value={machine.id} disabled={!machine.reachable}>{machine.name}</option>)}
           </Select>
         </label>
-        {destinations.length === 0 && cwd !== null && <p>No other reachable machine has this chat's project.</p>}
+        {destinations.length === 0 && cwd !== null && (
+          <StateView kind="empty" size="inline" title="No other machine can take this chat" detail="None reachable has its project" />
+        )}
         {preview?.running === true && (
           <fieldset disabled={busy}>
             <legend>Running turn</legend>
-            <label><Radio checked={when === "after_turn"} onChange={() => setWhen("after_turn")} /> Let it finish; new messages wait and move in the queue.</label>
-            <label><Radio checked={when === "now"} onChange={() => setWhen("now")} /> Move now and cut the running turn.</label>
+            <label title="New messages wait and move in the queue"><Radio checked={when === "after_turn"} onChange={() => setWhen("after_turn")} /> Let it finish</label>
+            <label title="Cuts the running turn"><Radio checked={when === "now"} onChange={() => setWhen("now")} /> Move now</label>
           </fieldset>
         )}
         {preview !== null && <TransferNotes preview={preview} />}

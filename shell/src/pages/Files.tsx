@@ -4,8 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiRefusal } from "../data/client";
 import { keys } from "../data/keys";
-import { MAX_UPLOAD_BYTES, browserDropFiles, browserDropsApply, diskPath, downloadFile, dropTargetFolder, fileName, formatBytes, joinPath, openFile, parentPath, readFolder, runsOnOpen, sortEntries, useCreateFolder, useDelete, useFileSearch, useFolder, useMove, useRestore, useTrash, useUpload, type DeleteRequest, type Dropped, type Entry, type Hit, type SortColumn, type SortDirection, type Trashed } from "../data/files";
-import { Button, ErrorNote, Field, PageHeader, usePaletteGroup } from "../ui";
+import { MAX_UPLOAD_BYTES, browserDropFiles, browserDropsApply, diskPath, downloadFile, dropTargetFolder, fileName, formatBytes, joinPath, openFile, parentPath, readFolder, runsOnOpen, sortEntries, useCreateFolder, useDelete, useFileSearch, useFolder, useMove, useRestore, useUpload, type DeleteRequest, type Dropped, type Entry, type Hit, type SortColumn, type SortDirection, type Trashed } from "../data/files";
+import { Button, ErrorNote, Field, PageHeader, SheetButton, usePaletteGroup } from "../ui";
 import { registerPrefetcher } from "../lib/prefetch";
 import { type ClashChoice, DELETE_SENTENCES, DOWNLOAD_SENTENCES, MOVE_SENTENCES, type MoveDone, type PathFailure, type PendingBatch, RESTORE_SENTENCES, RefusalOrError, UPLOAD_SENTENCES, type Undo, type UploadItem, type UploadProgress, type UploadRefusal, type UploadReport, type UploadSaved, describeUploadFailure, readHintRetired, storeHintRetired, useNarrow } from "./files/shared";
 import { DRAG_THRESHOLD_PX, Dismissable, FailureNotes, FilesUnavailableTeach, type FocusAfter, ghostTransform, moveRefusal, pageHeadline, swallowClick } from "./files/pageParts";
@@ -16,7 +16,7 @@ import { NewFolderForm } from "./files/NewFolderForm";
 import { FileTable } from "./files/FileTable";
 import { SearchResults } from "./files/SearchResults";
 import { MoveForm } from "./files/MoveForm";
-import { NotEmptyNote, RecentlyDeleted, UndoKeys, UndoNote, undoSummary, undoVerb } from "./files/Undo";
+import { NotEmptyNote, UndoKeys, UndoNote, undoSummary, undoVerb } from "./files/Undo";
 import { ContextMenu } from "./files/ContextMenu";
 import "./files.css";
 
@@ -128,7 +128,6 @@ export function Files() {
   const rename = useMove();
   const del = useDelete();
   const restore = useRestore();
-  const trash = useTrash();
 
   const tableRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -954,14 +953,12 @@ export function Files() {
                 and the path bar already carries the path. The two folds share that
                 line, so together they cost the table one row, not two. */}
             {narrow ? (
-              <details className="fi-fold">
-                <summary className="fi-fold-summary">Folders</summary>
+              <SheetButton label="Folders" title="Folders">
                 {tree}
-              </details>
+              </SheetButton>
             ) : (
               tree
             )}
-            <RecentlyDeleted trash={trash} busy={restore.isPending} onRestore={(item) => void restoreItems([item])} />
           </div>
 
           <div className="fi-main">
@@ -1143,6 +1140,7 @@ export function Files() {
             {searching ? (
               <SearchResults
                 result={search}
+                onClear={() => setQInput("")}
                 onOpenFolder={setPath}
                 onOpenFile={handleOpen}
                 onReveal={reveal}
