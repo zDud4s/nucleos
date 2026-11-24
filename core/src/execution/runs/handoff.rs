@@ -966,6 +966,12 @@ pub(super) async fn spawn_handoff_if_needed(
     // with what the chain has left of it (`remaining_turns`).
     max_turns: Option<i64>,
 ) {
+    // The launch brake, before the successor row is written: a refusal consumes no attempt and
+    // records no failure; the run simply ends without a handoff, as when none is needed.
+    if let Err(why) = super::resume::gate_resume(&state.pool, run_id).await {
+        tracing::info!(run_id, %why, "context handoff deferred by the claude launch brake");
+        return;
+    }
     let successor =
         match prepare_handoff_successor_bounded(&state.pool, run_id, Some(run_timeout), max_turns)
             .await

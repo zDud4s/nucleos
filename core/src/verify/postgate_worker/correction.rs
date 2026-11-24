@@ -305,7 +305,8 @@ pub async fn open_corrections(state: &crate::state::AppState) -> Vec<i64> {
             // Nothing was spent: give the claim back and ask again on a later pass.
             Err(
                 crate::execution::runs::CreateRunError::Busy
-                | crate::execution::runs::CreateRunError::NoRoomOnDisk(_),
+                | crate::execution::runs::CreateRunError::NoRoomOnDisk(_)
+                | crate::execution::runs::CreateRunError::AccountLimit(_),
             ) => {
                 if let Err(error) = set_fix_run(pool, &row, None).await {
                     tracing::warn!(

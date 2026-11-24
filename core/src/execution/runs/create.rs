@@ -535,6 +535,27 @@ async fn create_run_with_policy(
         resume_session_id,
         schema_diet,
     } = run;
+    // The daemon-wide brake on claude runs (plan-limit pause, hourly cap), asked before anything
+    // is claimed or written so a refusal consumes no attempt. The engine is only known to be Codex
+    // when the node pins it here; everything else is routed later and is counted as claude.
+    let engine = if provisioning
+        .as_ref()
+        .and_then(Provisioning::node)
+        .and_then(|node| node.launch.pin.as_ref())
+        .is_some_and(|pin| pin.runner == crate::models::route_advice::RunnerKind::Codex)
+    {
+        "codex"
+    } else {
+        "claude"
+    };
+    super::limit_brake::gate(
+        &state.pool,
+        chrono::Utc::now(),
+        engine,
+        crate::accounts::settings::current().max_claude_runs_per_hour,
+    )
+    .await
+    .map_err(CreateRunError::AccountLimit)?;
     sandbox_gate(&crate::sandbox::status())?;
     let node = provisioning.as_ref().and_then(Provisioning::node);
     let resolution = provisioning.as_ref().and_then(Provisioning::resolution);
