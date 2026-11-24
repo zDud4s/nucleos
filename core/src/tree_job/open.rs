@@ -507,9 +507,7 @@ fn has_work_changes(porcelain: &str, links: &[String]) -> bool {
             || path == "AGENTS.md"
             || path == ".claude/settings.json"
             || path == ".claude/hooks/ask_daemon.py"
-            || links
-                .iter()
-                .any(|link| link.trim_end_matches('/') == path);
+            || links.iter().any(|link| link.trim_end_matches('/') == path);
         !daemon_file
     })
 }
@@ -534,12 +532,9 @@ async fn finished_and_clean(
     }
     let reference = format!("refs/heads/{git_branch}");
     for target in [format!("refs/heads/{feature}"), "HEAD".to_owned()] {
-        if git(
-            root,
-            &["merge-base", "--is-ancestor", &reference, &target],
-        )
-        .await
-        .is_ok()
+        if git(root, &["merge-base", "--is-ancestor", &reference, &target])
+            .await
+            .is_ok()
         {
             return true;
         }
@@ -601,7 +596,10 @@ pub async fn sweep_finished_worktrees(pool: &SqlitePool, min_age: std::time::Dur
         }
         let root_text = path_text(&root);
         let (_, links) = project_tree_config(&root_text).await;
-        let links: Vec<String> = links.into_iter().filter(|name| safe_relative(name)).collect();
+        let links: Vec<String> = links
+            .into_iter()
+            .filter(|name| safe_relative(name))
+            .collect();
         let feature = manifest.feature_branch.as_str();
         for (path, git_branch) in candidates {
             if removed >= SWEEP_LIMIT {
@@ -1895,7 +1893,10 @@ mod tests {
         let links = vec!["shell/node_modules".to_owned()];
         let porcelain = " M AGENTS.md\n?? .nucleos-root-report.md\n M .claude/settings.json\n?? shell/node_modules";
         assert!(!has_work_changes(porcelain, &links));
-        assert!(has_work_changes(&format!("{porcelain}\n?? core/new.rs"), &links));
+        assert!(has_work_changes(
+            &format!("{porcelain}\n?? core/new.rs"),
+            &links
+        ));
         assert!(!has_work_changes("", &links));
     }
 
