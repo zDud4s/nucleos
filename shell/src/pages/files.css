@@ -54,7 +54,7 @@
 }
 
 /* Both folds on one line, each opening to the full width beneath it: stacked,
-   "Folders" and "Recently deleted" cost two lines before the first row, and
+   "Folders" and the trash cost two lines before the first row, and
    at 800x600 that was a quarter of what the table had left. */
 .fi-body-narrow .fi-side {
   position: static;
