@@ -20,6 +20,11 @@ pub(super) fn routes() -> Router<AppState> {
             "/verify/box/beat",
             post(crate::verify::ide_box::post_box_beat),
         )
+        // Owner-only for the same reason: a run key must not see another run's units.
+        .route(
+            "/verify/queue",
+            post(crate::verify::queue_api::post_verify_queue),
+        )
         // Control/admin only, on purpose: absent from the `auth.rs` scope tables, so a run key
         // cannot cancel other callers' verify units.
         .route(
