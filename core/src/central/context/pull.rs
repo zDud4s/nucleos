@@ -1,5 +1,5 @@
 //! The pull side of the shared context: a node asks the central for what it logged after the
-//! node's cursor (`context_cursor`, migration 0334), applies it, and then makes the local project
+//! node's cursor (`context_cursor`, migration 0335), applies it, and then makes the local project
 //! match (`view::ensure`, `files::materialize`). `page` is the central's side of the same wire.
 //!
 //! A pulled item never enters the outbox (R-J): entries go through `insert_remote_in` and file
