@@ -765,6 +765,40 @@ impl NucleosTools {
                 .map(|answer| with_wait_hint(&self.served, answer)),
         )
     }
+
+    #[tool(
+        description = "The verify queue as the daemon sees it: one row per unit with its unit id, \
+                       ticket (null for a unit that did not come from `verify`), project, \
+                       worktree, command, status, age and `overdue`. Only queued and running \
+                       units unless include_finished. `overdue` means running past its timeout \
+                       PLUS the orphan reaper's grace (4 minutes): it is exactly the units the \
+                       reaper would mark errored (\"the result was lost\") if no live \
+                       executor owns them, not merely units past their own timeout. The list is \
+                       bounded (default 50, at most 200); `truncated` says there are more. Owner \
+                       only."
+    )]
+    pub(super) async fn verify_queue(
+        &self,
+        Parameters(VerifyQueueParams {
+            project,
+            worktree,
+            status,
+            include_finished,
+            limit,
+        }): Parameters<VerifyQueueParams>,
+    ) -> String {
+        json_result(
+            self.client
+                .verify_queue(&serde_json::json!({
+                    "project": project,
+                    "worktree": worktree,
+                    "status": status,
+                    "include_finished": include_finished.unwrap_or(false),
+                    "limit": limit,
+                }))
+                .await,
+        )
+    }
 }
 
 #[cfg(test)]
