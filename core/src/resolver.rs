@@ -1621,13 +1621,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(free, vec![under]);
-        let next = next_conflict(&pool).await.unwrap().expect("the freed conflict");
+        let next = next_conflict(&pool)
+            .await
+            .unwrap()
+            .expect("the freed conflict");
         assert_eq!(next.id, under);
-        assert!(next
-            .output_tail
-            .as_deref()
-            .unwrap_or_default()
-            .contains("test x ... FAILED"));
+        assert!(
+            next.output_tail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("test x ... FAILED")
+        );
     }
 
     /// A cancelled attempt whose merge a later request already published is not retried.
