@@ -279,6 +279,9 @@ async fn wrap_node(
             relaunch_or_stop(state, &job.id, node_id, &run_id, &WRAPPED, suffix).await
         }
         (false, Some(_)) => Ok(false),
+        // An earlier run of the node already reported `done` (a successor replaced it and died
+        // without a report): the node is finished, so it is the driver's to gate, not to relaunch.
+        (false, None) if super::driver::has_standing_done_report(pool, node_id).await? => Ok(false),
         (false, None) if super::watchdog::ended_by_watchdog(pool, node_id, &run_id).await => {
             relaunch_or_stop(state, &job.id, node_id, &run_id, &WATCHDOG, None).await
         }
@@ -1021,6 +1024,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(run_id, "46");
+    }
+
+    async fn launch_row(state: &AppState, node_id: &str, key: &str) {
+        node_run::apply(&state.pool, node_id, "launch", key, "started")
+            .await
+            .unwrap();
+    }
+
+    async fn successors(state: &AppState, node_id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tree_transitions WHERE node_id = ? AND transition = 'successor'",
+        )
+        .bind(node_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_done_report_of_an_earlier_run_keeps_a_dead_successor_from_being_relaunched() {
+        let state = state().await;
+        seed_node(&state, Some("building"), "open", NODE, Some(2236)).await;
+        seed_run(&state, 2207, "completed").await;
+        seed_run(&state, 2236, "interrupted").await;
+        seed_launch(&state, NODE).await;
+        report(&state, NODE, 2207, "done").await;
+        launch_row(&state, NODE, "died-2236").await;
+
+        tick(&state).await;
+
+        assert_eq!(successors(&state, NODE).await, 0);
+        assert_eq!(
+            launches(&state, NODE, "died-").await,
+            1,
+            "only the seeded one"
+        );
+        let reported = crate::tree_job::driver::node_report(&state.pool, NODE)
+            .await
+            .unwrap();
+        assert!(!reported.live);
+        assert!(
+            crate::tree_job::driver::has_standing_done_report(&state.pool, NODE)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_done_report_older_than_a_decision_launch_does_not_count() {
+        let state = state().await;
+        seed_node(&state, Some("building"), "open", NODE, Some(2236)).await;
+        seed_run(&state, 2207, "completed").await;
+        seed_run(&state, 2236, "interrupted").await;
+        seed_launch(&state, NODE).await;
+        report(&state, NODE, 2207, "done").await;
+        launch_row(&state, NODE, "decision-2207").await;
+
+        assert!(
+            !crate::tree_job::driver::has_standing_done_report(&state.pool, NODE)
+                .await
+                .unwrap()
+        );
+        tick(&state).await;
+
+        assert_eq!(
+            launches(&state, NODE, "died-").await,
+            1,
+            "relaunched as a death"
+        );
     }
 
     #[tokio::test]
