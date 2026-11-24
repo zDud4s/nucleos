@@ -244,10 +244,11 @@ pub fn watch_claude_auth(pool: SqlitePool) {
                 continue;
             }
             if matches!(signal, AuthSignal::UsageOk) {
-                use crate::execution::runs::limit_brake::{clear_pause, paused_until};
-                // Only write when a pause stands: most turns find none.
+                use crate::execution::runs::limit_brake::{clear_plan_pause, paused_until};
+                // Only write when a pause stands: most turns find none. Only the plan-limit key is
+                // cleared; a failure-breaker pause outlives a single success.
                 if matches!(paused_until(&pool).await, Ok(Some(_))) {
-                    match clear_pause(&pool).await {
+                    match clear_plan_pause(&pool).await {
                         Ok(()) => tracing::info!("claude turn succeeded; cleared the run pause"),
                         Err(error) => {
                             tracing::warn!(%error, "auth watch could not clear the claude pause");
@@ -345,6 +346,33 @@ mod tests {
 
     fn source(s: &str) -> AuthSignal {
         AuthSignal::Source(s.to_string())
+    }
+
+    /// The `UsageOk` arm calls `clear_plan_pause`: it ends a plan-limit pause but not a breaker's.
+    #[tokio::test]
+    async fn usage_ok_clears_the_plan_pause_but_not_the_breaker_pause() {
+        use crate::execution::runs::limit_brake::{
+            BREAKER_PAUSE_KEY, clear_plan_pause, paused_until, record_pause,
+        };
+        let pool = crate::testdb::fresh_pool().await;
+        let breaker_until = chrono::Utc::now() + chrono::Duration::minutes(15);
+        sqlx::query("INSERT INTO schema_meta (key, value) VALUES (?, ?)")
+            .bind(BREAKER_PAUSE_KEY)
+            .bind(breaker_until.to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        record_pause(&pool, chrono::Utc::now() + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+
+        clear_plan_pause(&pool).await.unwrap();
+
+        let left = paused_until(&pool)
+            .await
+            .unwrap()
+            .expect("breaker pause stands");
+        assert_eq!(left.timestamp(), breaker_until.timestamp());
     }
 
     #[test]

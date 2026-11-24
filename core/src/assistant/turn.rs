@@ -709,6 +709,9 @@ pub(super) struct TurnLaunch {
     /// The turn came in through a channel, whose conversation already carries the reply; a long
     /// turn then does not tell the owner a second time. Carried for the same reason as `doctrine`.
     pub(super) from_channel: bool,
+    /// A person typed this turn (see `send::typed_by_person`); only such a turn runs exempt from
+    /// the spend brake. `false` is the automated default.
+    pub(super) user_typed: bool,
 }
 
 pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnLaunch) {
@@ -724,6 +727,7 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
         tool_policy,
         doctrine,
         from_channel,
+        user_typed,
     } = launch;
     let started = std::time::Instant::now();
     let pool = state.pool.clone();
@@ -1090,6 +1094,7 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
             // What this conversation's process must have been spawned with to serve this turn.
             &fingerprint,
             late_briefing,
+            user_typed,
         )
         .await;
         // Records the cache usage on the account and reads the output for a limit error. A turn
@@ -2124,6 +2129,7 @@ mod tests {
                 None,
                 "",
                 Some(late),
+                false,
             ),
         )
         .await;

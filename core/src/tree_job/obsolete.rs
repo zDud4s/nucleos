@@ -232,6 +232,43 @@ fn verdict(
     }
 }
 
+/// Whether the open decision `id` is one [`sweep_obsolete`] would close right now. Read-only, and
+/// `false` when the row is gone, not open, or cannot be judged (an unreadable tree or job list), so
+/// callers only skip work on a clear verdict. The decision-run launch asks it before spending a run.
+pub(super) async fn is_obsolete(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    let decision: Option<Decision> = sqlx::query_as(
+        "SELECT id, tree_id, node_id, question, answer, origin, at, status FROM decisions \
+         WHERE id = ? AND status = ?",
+    )
+    .bind(id)
+    .bind(decisions::STATUS_OPEN)
+    .fetch_optional(pool)
+    .await?;
+    let Some(decision) = decision else {
+        return Ok(false);
+    };
+    let Ok(all_jobs) = store::list_non_terminal(pool).await else {
+        return Ok(false);
+    };
+    let job = match decision.tree_id.as_deref() {
+        None => None,
+        Some(tree_id) => match store::load(pool, tree_id).await {
+            Ok(loaded) => loaded,
+            Err(_) => return Ok(false),
+        },
+    };
+    let node_status: Option<String> = match decision.node_id.as_deref() {
+        Some(node_id) => {
+            sqlx::query_scalar("SELECT status FROM work_nodes WHERE id = ?")
+                .bind(node_id)
+                .fetch_optional(pool)
+                .await?
+        }
+        None => None,
+    };
+    Ok(verdict(&decision, job.as_ref(), node_status.as_deref(), &all_jobs).is_some())
+}
+
 /// Closes every open decision that can no longer act on its answer, by the rules of [`verdict`].
 /// Idempotent: a second run finds nothing open to close. Returns how many it closed. A tree whose
 /// manifest cannot be read is skipped, so nothing is closed on a guess.

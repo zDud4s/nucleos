@@ -296,6 +296,7 @@ async fn daemon_main() -> std::process::ExitCode {
 
     // Before anything can launch a Claude run, so the first run's credential is already watched.
     execution::runner::watch_claude_auth(pool.clone());
+    execution::runs::limit_brake::install_pool(pool.clone());
 
     let token_value = match secrets::daemon_token(
         secrets::load_secret(TOKEN_KEY),

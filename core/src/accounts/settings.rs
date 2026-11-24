@@ -19,6 +19,8 @@ pub struct AccountPoolDoc {
     pub mid_switch: BTreeMap<String, bool>,
     /// Ceiling on claude runs created in any one hour (`limit_brake::gate`); 0 = off.
     pub max_claude_runs_per_hour: u32,
+    /// Ceiling on claude execs in any one day (`limit_brake` ledger); 0 = off.
+    pub max_claude_runs_per_day: u32,
 }
 
 impl Default for AccountPoolDoc {
@@ -28,6 +30,7 @@ impl Default for AccountPoolDoc {
             weights: Weights::default(),
             mid_switch: BTreeMap::new(),
             max_claude_runs_per_hour: 400,
+            max_claude_runs_per_day: 2000,
         }
     }
 }
@@ -109,6 +112,13 @@ mod tests {
         let pinned: AccountPoolDoc =
             serde_json::from_value(serde_json::json!({ "default_choice": "provider:x" })).unwrap();
         assert_eq!(pinned.default_choice, AccountChoice::Provider("x".into()));
+    }
+
+    #[test]
+    fn daily_cap_default() {
+        let doc: AccountPoolDoc = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(doc, AccountPoolDoc::default());
+        assert_eq!(doc.max_claude_runs_per_day, 2000);
     }
 
     #[test]
