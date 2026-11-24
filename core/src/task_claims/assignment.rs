@@ -10,8 +10,11 @@
 //! 2. a ticket with a live offer to somebody else (`offered_at + OFFER_TTL_SECONDS > now` and the
 //!    offeree still alive);
 //! 3. a machine key (`is_machine`, less `master-red` and `fmt:`, which have their own owners) that is
-//!    neither offered to the claimer nor reserved for its tree: `not_assigned`, unless the daemon never
-//!    dispatched it (no offer, no launch, older than `OFFER_TTL_SECONDS`).
+//!    neither offered to the claimer nor reserved for its tree: `not_assigned`, but only while the
+//!    postgate can still dispatch it. The daemon never dispatched it (no offer, no launch, older than
+//!    `OFFER_TTL_SECONDS`), or it is parked, or it has sat for `UNASSIGNED_TTL_SECONDS` since creation
+//!    with no launch inside that window: then it is nobody's any more and an interactive claimer may
+//!    take it (tickets #238 and #240: a daemon key stayed `not_assigned` for hours).
 //!
 //! A node of the reserved tree is assigned by definition and passes 2 and 3.
 
@@ -27,6 +30,10 @@ use crate::task_claims::{
 /// How long an offer binds: an offer is live while `offered_at + OFFER_TTL_SECONDS > now` and the
 /// offered holder is alive.
 pub const OFFER_TTL_SECONDS: i64 = 600;
+
+/// How long an unassigned machine key keeps refusing interactive claimers: the postgate has had this
+/// long (since creation, and since its last launch) to dispatch or offer it.
+pub const UNASSIGNED_TTL_SECONDS: i64 = 1800;
 
 /// Why a claim was refused. `Display` is the message the `Lost` answer carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +98,24 @@ fn dispatch_stalled(row: &TaskRow, now: DateTime<Utc>) -> bool {
         && row.created_at.as_str() <= fresh.as_str()
 }
 
+/// Whether `at` is at least [`UNASSIGNED_TTL_SECONDS`] before `now`. An unreadable stamp never is.
+fn older_than_ttl(at: &str, now: DateTime<Utc>) -> bool {
+    DateTime::parse_from_rfc3339(at)
+        .is_ok_and(|at| now - at.with_timezone(&Utc) >= Duration::seconds(UNASSIGNED_TTL_SECONDS))
+}
+
+/// Whether the postgate has given up on an unassigned machine key: it is parked, or it is old and
+/// has had no launch inside the TTL.
+fn abandoned(row: &TaskRow, now: DateTime<Utc>) -> bool {
+    row.parked_at.is_some()
+        || (older_than_ttl(&row.created_at, now)
+            && match row.last_launch_at.as_deref() {
+                Some(at) => older_than_ttl(at, now),
+                // Launched but never stamped: somebody is on it, unlike a key never launched.
+                None => row.launch_attempts == 0,
+            })
+}
+
 /// The refusal for `holder` claiming `row`, or `None` when the claim may go on to the CAS.
 pub(super) async fn check(
     conn: &mut SqliteConnection,
@@ -133,6 +158,7 @@ pub(super) async fn check(
     if needs_assignment(row)
         && !offeree.is_some_and(|to| to.same_owner(holder))
         && !dispatch_stalled(row, now)
+        && !abandoned(row, now)
     {
         return Ok(Some(Refusal {
             holder: pseudo(HolderKind::Postgate, "not_assigned"),
@@ -413,6 +439,47 @@ mod tests {
             .await
             .unwrap();
         assert!(late.is_won());
+    }
+
+    #[tokio::test]
+    async fn a_parked_or_stale_unassigned_machine_key_is_won_by_a_session() {
+        let pool = crate::testdb::fresh_pool().await;
+        let later = t0() + Duration::seconds(UNASSIGNED_TTL_SECONDS + 1);
+
+        let parked = ticket(&pool, "migration:master:0329", TaskKind::Incident).await;
+        sqlx::query("UPDATE task_claims SET parked_at = ? WHERE id = ?")
+            .bind(stamp(t0()))
+            .bind(parked)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            by_id(&pool, parked, &session("s1")).await.is_won(),
+            "parked"
+        );
+
+        let stale = ticket(&pool, "conflict:old->b", TaskKind::Incident).await;
+        let outcome = store::claim_by_id(&pool, stale, &session("s1"), later)
+            .await
+            .unwrap();
+        assert!(outcome.is_won(), "stale, never launched");
+
+        // A launch inside the TTL keeps the placeholder refused, even on an old key.
+        let launching = ticket(&pool, "conflict:new->b", TaskKind::Incident).await;
+        sqlx::query("UPDATE task_claims SET launch_attempts = 1, last_launch_at = ? WHERE id = ?")
+            .bind(stamp(later - Duration::seconds(60)))
+            .bind(launching)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let outcome = store::claim_by_id(&pool, launching, &session("s1"), later)
+            .await
+            .unwrap();
+        assert!(!outcome.is_won(), "a recent launch is in flight");
+
+        // A fresh one is still refused.
+        let fresh = ticket(&pool, "conflict:fresh->b", TaskKind::Incident).await;
+        assert!(!by_id(&pool, fresh, &session("s1")).await.is_won(), "fresh");
     }
 
     #[tokio::test]
