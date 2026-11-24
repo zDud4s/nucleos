@@ -8,7 +8,6 @@
 //! released by a drop guard, so every way a unit ends gives its capacity back.
 
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -36,21 +35,15 @@ const IDLE_POLL: Duration = Duration::from_secs(30);
 const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
 /// How often a unit looks again at a warm dir the sweep is removing.
 const REMOVING_POLL: Duration = Duration::from_millis(100);
+/// How long past its ceiling a unit may hang before the executor gives up on it itself.
+const HARD_DEADLINE_GRACE: Duration = Duration::from_secs(120);
+/// How long past `started_at + timeout` an unowned `running` unit waits before `reap_orphans` ends
+/// it as lost: twice `HARD_DEADLINE_GRACE`, in milliseconds. The verify queue view's `overdue`
+/// uses the same bound.
+pub const STUCK_GRACE_MS: i64 = 2 * 120 * 1000;
 const GIB: u64 = 1024 * 1024 * 1024;
 /// Budget for the few git reads that find a post-merge gate unit's `NUCLEOS_GATE_BASE`.
 const GATE_BASE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Pauses between the attempts to write a unit's terminal row when the database is busy: five
-/// attempts over about 30 s. A result that still does not land is kept and retried by the
-/// housekeeping tick.
-const FINISH_BACKOFF_MS: [u64; 4] = [2_000, 4_000, 8_000, 16_000];
-/// How often the executor flushes kept results and looks for stuck units.
-const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(30);
-/// How long past `started_at + timeout` a `running` unit with no owner in this process waits before
-/// the sweep ends it: the unit's own timeout kills the process, the grace covers its write. It is
-/// only ever applied to a unit nothing in this process owns: a live unit is never swept, however slow.
-pub const STUCK_GRACE_MS: i64 = 5 * 60 * 1000;
-/// The tail of a unit the stuck sweep ended.
-const STUCK_REASON: &str = "timed out; result lost";
 
 /// Weight of a unit: what the heavy-command broker charges for the same program.
 /// `cargo` (any case, with or without `.exe`) weighs 2, everything else 1, never above `capacity`.
@@ -137,82 +130,9 @@ struct InFlight {
     in_use: HashMap<PathBuf, usize>,
     /// Warm worktree dirs the sweep is removing right now; no unit may hold one.
     removing: HashSet<PathBuf>,
-    /// Units this process is running (from before their claim to after their terminal write), each
-    /// with the handle that cancels it. The stuck sweep never ends one of these.
-    owned: HashMap<i64, Arc<CancelHandle>>,
-    /// Terminal results whose write has not landed yet, retried by the housekeeping tick.
-    pending: HashMap<i64, PendingFinish>,
-}
-
-/// A unit's terminal result, kept in memory until its row has it.
-#[derive(Debug, Clone)]
-struct PendingFinish {
-    status: &'static str,
-    exit_code: Option<i64>,
-    duration_ms: i64,
-    tail: Option<String>,
-}
-
-/// Writes a unit's terminal result: the production `write` of [`Executor::record_terminal`].
-async fn write_finish(pool: SqlitePool, id: i64, result: PendingFinish) -> sqlx::Result<()> {
-    verify_runs::finish(
-        &pool,
-        id,
-        result.status,
-        result.exit_code,
-        result.duration_ms,
-        result.tail.as_deref(),
-    )
-    .await
-}
-
-/// How a running unit is told to stop: the cancel wakes its task, which drops the run (killing the
-/// process tree) and records `errored` with the reason as its tail.
-#[derive(Default)]
-struct CancelHandle {
-    notify: Notify,
-    reason: Mutex<String>,
-}
-
-impl CancelHandle {
-    /// `notify_one` keeps a permit, so a cancel that arrives before the task waits still lands.
-    fn cancel(&self, reason: &str) {
-        *self
-            .reason
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = reason.to_owned();
-        self.notify.notify_one();
-    }
-
-    fn reason(&self) -> String {
-        self.reason
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-}
-
-/// Gives a unit's claim back when dropped, whatever ended the task (a panic included).
-struct Owned {
-    executor: Arc<Executor>,
-    id: i64,
-}
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        self.executor.lock().owned.remove(&self.id);
-    }
-}
-
-/// What a cancel did, by unit id.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Cancelled {
-    /// Were queued: ended at once.
-    pub queued: Vec<i64>,
-    /// Were running: the process tree is being killed, or the orphaned row was ended.
-    pub running: Vec<i64>,
-    /// Already terminal, result being written, or unknown: left alone.
-    pub skipped: Vec<i64>,
+    /// Ids of the rows this executor claimed and whose unit has not ended: a `running` row outside
+    /// this set has no task behind it (a panic, a lost task) and is reaped by `reap_orphans`.
+    live: HashSet<i64>,
 }
 
 pub struct Executor {
@@ -225,6 +145,8 @@ pub struct Executor {
     warm_home: Option<PathBuf>,
     pub wake: Arc<Notify>,
     in_flight: Mutex<InFlight>,
+    /// Cancel handles of the units this executor drives (`verify/cancel.rs`).
+    pub(super) cancels: crate::verify::cancel::Handles,
     /// A warm sweep is running; the next tick skips rather than overlap it.
     sweeping: AtomicBool,
     /// The runs' heavy-command budget, shared once at startup ([`Self::share_budget`]).
@@ -234,6 +156,10 @@ pub struct Executor {
 /// Holds a unit's weight and warm dirs; gives them back on drop, whatever path ended the unit.
 struct Reservation {
     executor: Arc<Executor>,
+    /// The row this reservation runs; leaves `InFlight::live` when it drops.
+    id: i64,
+    /// Signalled by `POST /verify/cancel`; `run_unit` stops the runner when it fires.
+    cancel: Arc<Notify>,
     weight: i64,
     dirs: Vec<PathBuf>,
     /// The unit's share of the runs' budget; returned when the reservation drops.
@@ -262,6 +188,8 @@ impl Drop for Reservation {
         {
             let mut state = self.executor.lock();
             state.used -= self.weight;
+            state.live.remove(&self.id);
+            self.executor.cancels.remove(self.id);
             for dir in self.dirs.drain(..) {
                 if let Some(count) = state.in_use.get_mut(&dir) {
                     *count -= 1;
@@ -330,14 +258,21 @@ impl Executor {
             warm_home,
             wake: Arc::new(Notify::new()),
             in_flight: Mutex::new(InFlight::default()),
+            cancels: crate::verify::cancel::Handles::default(),
             sweeping: AtomicBool::new(false),
             admission: OnceLock::new(),
         })
     }
 
     /// The pool this executor's writes go through: the daemon's write queue, else its own pool.
-    fn writes(&self) -> SqlitePool {
+    pub(super) fn writes(&self) -> SqlitePool {
         crate::write_pool::for_writes(&self.pool)
+    }
+
+    /// Weight held by the units in flight.
+    #[cfg(test)]
+    pub(super) fn used_weight(&self) -> i64 {
+        self.lock().used
     }
 
     /// Draw units from the runs' heavy-command budget too, and get woken when it frees up.
@@ -413,6 +348,11 @@ impl Executor {
     pub async fn start_ready(self: &Arc<Self>) -> usize {
         let aging_ms = seconds_to_ms(self.config.aging_seconds);
         let mut started = 0;
+        match self.reap_orphans().await {
+            Ok(0) => {}
+            Ok(count) => tracing::warn!(count, "verify executor: reaped orphaned running units"),
+            Err(error) => tracing::warn!(%error, "verify executor: cannot reap orphaned units"),
+        }
         // Units whose asking run ended or is gone fail fast, loudly, before they take a slot.
         match verify_runs::cancel_orphaned_queued(&self.writes()).await {
             Ok(orphans) => {
@@ -504,20 +444,16 @@ impl Executor {
             let Some((id, weight, project, grant)) = picked else {
                 break;
             };
+            // Live BEFORE the claim makes the row `running`, so the reaper never sees it orphaned.
+            self.lock().live.insert(id);
+            let cancel = self.cancels.register(id);
             let reservation = Reservation {
                 executor: Arc::clone(self),
+                cancel,
+                id,
                 weight,
                 dirs: Vec::new(),
                 _admission: grant,
-            };
-            // Registered BEFORE the claim: a unit is never `running` without an owner here, so the
-            // stuck sweep cannot end a row this process is about to run. A failed claim drops the
-            // guard, which forgets the id.
-            let cancel = Arc::new(CancelHandle::default());
-            self.lock().owned.insert(id, Arc::clone(&cancel));
-            let owned = Owned {
-                executor: Arc::clone(self),
-                id,
             };
             let claimed = match verify_runs::claim(&self.writes(), id).await {
                 Ok(Some(claimed)) => claimed,
@@ -534,190 +470,91 @@ impl Executor {
                 let counter = state.counter;
                 state.last_start.insert(project, counter);
             }
-            tokio::spawn(run_unit(
-                Arc::clone(self),
-                claimed,
-                reservation,
-                owned,
-                cancel,
-            ));
+            tokio::spawn(run_unit(Arc::clone(self), claimed, reservation));
             started += 1;
         }
         started
     }
 
-    /// Writes a unit's terminal row, retrying a busy database with `backoff` between attempts. A
-    /// result that still does not land is kept in memory for [`Self::flush_pending`]; any other
-    /// error is logged and left to the stuck sweep, since retrying it would never end.
-    async fn record_terminal<F, Fut>(
-        &self,
-        id: i64,
-        result: PendingFinish,
-        backoff: &[u64],
-        mut write: F,
-    ) where
-        F: FnMut(i64, PendingFinish) -> Fut,
-        Fut: Future<Output = sqlx::Result<()>>,
-    {
-        let outcome = crate::execution::runs::transient::retry_transient_with(backoff, || {
-            write(id, result.clone())
-        })
-        .await;
-        match outcome {
-            Ok(()) => {}
-            Err(error) if crate::execution::runs::transient::is_transient_error(&error) => {
-                tracing::warn!(
-                    %error,
-                    id,
-                    "verify executor: cannot record a finished unit yet; keeping its result to retry"
-                );
-                self.lock().pending.insert(id, result);
-            }
-            Err(error) => tracing::warn!(
-                %error,
-                id,
-                "verify executor: cannot record a finished unit"
-            ),
-        }
-    }
-
-    /// Records a unit's terminal result through the daemon's write queue.
-    async fn finish_unit(&self, id: i64, result: PendingFinish) {
-        let pool = self.writes();
-        self.record_terminal(id, result, &FINISH_BACKOFF_MS, |id, result| {
-            write_finish(pool.clone(), id, result)
-        })
-        .await;
-    }
-
-    /// One try at every kept result. One that lands (or fails for good) is forgotten.
-    async fn flush_pending<F, Fut>(&self, mut write: F)
-    where
-        F: FnMut(i64, PendingFinish) -> Fut,
-        Fut: Future<Output = sqlx::Result<()>>,
-    {
-        let kept: Vec<(i64, PendingFinish)> = self
-            .lock()
-            .pending
-            .iter()
-            .map(|(id, result)| (*id, result.clone()))
-            .collect();
-        for (id, result) in kept {
-            match write(id, result).await {
-                Ok(()) => {
-                    self.lock().pending.remove(&id);
-                }
-                Err(error) if crate::execution::runs::transient::is_transient_error(&error) => {
-                    tracing::warn!(%error, id, "verify executor: a kept result still cannot be written");
-                }
-                Err(error) => {
-                    tracing::warn!(%error, id, "verify executor: dropping a kept result that cannot be written");
-                    self.lock().pending.remove(&id);
-                }
-            }
-        }
-    }
-
-    /// Ends every `running` unit that is past `started_at + timeout + grace_ms` at `now_ms` and that
-    /// nothing in this process owns (no task running it, no result waiting to be written): its
-    /// result was lost. Ownership always wins: a slow but live unit is never ended here, however
-    /// far past its deadline. Returns the ids it ended.
-    async fn sweep_stuck(&self, now_ms: i64, grace_ms: i64) -> Vec<i64> {
-        let rows = match verify_runs::running_rows(&self.pool).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(%error, "verify executor: cannot read the running units");
-                return Vec::new();
-            }
+    /// Ends every `running` row no task of this executor owns (its task panicked or was lost, or a
+    /// restart left it): back to the queue, or `errored` (never `failed`) once it has been
+    /// interrupted `MAX_INTERRUPTIONS` times. Returns how many rows it touched.
+    async fn reap_orphans(&self) -> sqlx::Result<u64> {
+        // Rows first, then the live set: a row seen `running` was claimed after its id entered
+        // `live`, and leaves it only once terminal, so nothing healthy is reaped.
+        let running: Vec<(i64, Option<String>, i64)> = sqlx::query_as(
+            "SELECT id, started_at, timeout_ms FROM verify_runs WHERE status = 'running'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let orphans: Vec<(i64, Option<String>, i64)> = {
+            let state = self.lock();
+            running
+                .into_iter()
+                .filter(|(id, _, _)| !state.live.contains(id))
+                .collect()
         };
-        let default_ms = seconds_to_ms(self.limits.unit_timeout_seconds());
-        let mut ended = Vec::new();
-        for (id, started_at, timeout_ms) in rows {
-            if !verify_runs::is_overdue(
-                started_at.as_deref(),
-                timeout_ms,
-                default_ms,
-                grace_ms,
-                now_ms,
-            ) {
-                continue;
-            }
-            // Checked after the (slow) read above and again by the conditioned write: a unit
-            // claimed in between is owned before it is `running`, so it is seen here.
-            {
-                let state = self.lock();
-                if state.owned.contains_key(&id) || state.pending.contains_key(&id) {
+        let now_at = chrono::Utc::now();
+        let now = now_at.to_rfc3339();
+        let mut touched = 0;
+        for (id, started_at, timeout_ms) in orphans {
+            // A unit that is not live and whose own timeout plus the hard deadline (twice the
+            // grace, to be sure) is long past already ran to its end; its result was lost, so it
+            // cannot be run again as if it were interrupted: it is `errored`, never requeued.
+            let timeout_ms = if timeout_ms > 0 {
+                u64::try_from(timeout_ms).unwrap_or(u64::MAX)
+            } else {
+                self.limits.unit_timeout_seconds().saturating_mul(1000)
+            };
+            let started = started_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&chrono::Utc));
+            if let Some(started) = started {
+                let budget = Duration::from_millis(timeout_ms)
+                    .saturating_add(HARD_DEADLINE_GRACE.saturating_mul(2));
+                let elapsed = (now_at - started).to_std().unwrap_or_default();
+                if elapsed > budget {
+                    touched += sqlx::query(
+                        "UPDATE verify_runs SET status = 'errored', finished_at = ?, \
+                         duration_ms = ?, output_tail = ?, interruptions = interruptions + 1 \
+                         WHERE id = ? AND status = 'running'",
+                    )
+                    .bind(&now)
+                    .bind(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+                    .bind("orphaned: still running long past its timeout; the result was lost")
+                    .bind(id)
+                    .execute(&self.writes())
+                    .await?
+                    .rows_affected();
                     continue;
                 }
             }
-            let pool = self.writes();
-            let result = crate::execution::runs::transient::retry_transient(|| {
-                verify_runs::end_unit(&pool, id, verify_runs::STATUS_RUNNING, STUCK_REASON)
-            })
-            .await;
-            match result {
-                Ok(true) => {
-                    tracing::warn!(
-                        id,
-                        "verify executor: ended a running unit whose result was lost"
-                    );
-                    ended.push(id);
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(%error, id, "verify executor: cannot end a stuck unit");
-                }
-            }
-        }
-        ended
-    }
-
-    /// Cancels units by id, each in whichever state it is: queued, ended at once; running here,
-    /// told to stop (its task drops the run, which kills the process tree, and records `errored`
-    /// with `reason`); running with no owner, ended directly. Terminal, being written or unknown
-    /// units are left alone.
-    pub async fn cancel_units(&self, ids: &[i64], reason: &str) -> sqlx::Result<Cancelled> {
-        use crate::execution::runs::transient::retry_transient;
-        let mut cancelled = Cancelled::default();
-        for &id in ids {
-            let pool = self.writes();
-            if retry_transient(|| {
-                verify_runs::end_unit(&pool, id, verify_runs::STATUS_QUEUED, reason)
-            })
+            touched += sqlx::query(
+                "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ?, \
+                 interruptions = interruptions + 1 \
+                 WHERE id = ? AND status = 'running' AND interruptions + 1 >= ?",
+            )
+            .bind(&now)
+            .bind("orphaned: no process or task owned this unit")
+            .bind(id)
+            .bind(verify_runs::MAX_INTERRUPTIONS)
+            .execute(&self.writes())
             .await?
-            {
-                cancelled.queued.push(id);
-                continue;
-            }
-            let (handle, being_written) = {
-                let state = self.lock();
-                (
-                    state.owned.get(&id).cloned(),
-                    state.pending.contains_key(&id),
-                )
-            };
-            if being_written {
-                cancelled.skipped.push(id);
-            } else if let Some(handle) = handle {
-                handle.cancel(reason);
-                cancelled.running.push(id);
-            } else if retry_transient(|| {
-                verify_runs::end_unit(&pool, id, verify_runs::STATUS_RUNNING, reason)
-            })
+            .rows_affected();
+            touched += sqlx::query(
+                "UPDATE verify_runs SET status = 'queued', started_at = NULL, \
+                 interruptions = interruptions + 1 WHERE id = ? AND status = 'running'",
+            )
+            .bind(id)
+            .execute(&self.writes())
             .await?
-            {
-                cancelled.running.push(id);
-            } else {
-                cancelled.skipped.push(id);
-            }
+            .rows_affected();
         }
-        Ok(cancelled)
-    }
-
-    /// [`Self::cancel_units`] for every unit of a `verify` ticket that is not terminal yet.
-    pub async fn cancel_ticket(&self, ticket: i64, reason: &str) -> sqlx::Result<Cancelled> {
-        let ids = verify_runs::ticket_open_units(&self.pool, ticket).await?;
-        self.cancel_units(&ids, reason).await
+        if touched > 0 {
+            self.wake.notify_one();
+        }
+        Ok(touched)
     }
 
     /// The env a unit's warm state contributes. Empty when there is no machine root, no project,
@@ -804,13 +641,7 @@ impl Executor {
 }
 
 /// Runs one claimed unit to its terminal row. The reservation is released when it drops.
-async fn run_unit(
-    executor: Arc<Executor>,
-    claimed: Claimed,
-    mut reservation: Reservation,
-    owned: Owned,
-    cancel: Arc<CancelHandle>,
-) {
+async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Reservation) {
     if let (Some(root), Some(project)) = (&executor.warm_home, &claimed.project_id) {
         // Lexical, no filesystem access; an invalid project id has no warm state to hold.
         if let Ok(dir) = warm::worktree_dir(root, project, Path::new(&claimed.worktree)) {
@@ -834,32 +665,39 @@ async fn run_unit(
         }
         _ => crate::sandbox::RunMode::RunGate,
     };
-    // Dropping the run future on a cancel kills the process tree; nothing after the select needs it.
-    let outcome = tokio::select! {
-        outcome = crate::sandbox::gate::run_argv(
+    // The ceiling is the runner's own; this hard deadline (ceiling + grace) catches a runner that
+    // hangs past it, so a row never stays `running` for ever.
+    let started = Instant::now();
+    let run = tokio::time::timeout(
+        Duration::from_millis(timeout_ms).saturating_add(HARD_DEADLINE_GRACE),
+        crate::sandbox::gate::run_argv(
             mode,
             &argv,
             Path::new(&claimed.worktree),
             &env,
             Duration::from_millis(timeout_ms),
-        ) => outcome,
-        () = cancel.notify.notified() => {
-            let reason = cancel.reason();
-            executor
-                .finish_unit(
-                    claimed.id,
-                    PendingFinish {
-                        status: verify_runs::STATUS_ERRORED,
-                        exit_code: None,
-                        duration_ms: 0,
-                        tail: Some(reason),
-                    },
-                )
-                .await;
-            drop(owned);
-            drop(reservation);
-            return;
-        }
+        ),
+    );
+    // A cancel drops the runner future, which kills the process tree like the timeout does. The
+    // canceller has already closed the row (`verify/cancel.rs`), so nothing is written here.
+    let cancel = Arc::clone(&reservation.cancel);
+    let ran = tokio::select! {
+        ran = run => Some(ran),
+        () = cancel.notified() => None,
+    };
+    let Some(ran) = ran else {
+        drop(reservation);
+        return;
+    };
+    let outcome = match ran {
+        Ok(outcome) => outcome,
+        Err(_) => ArgvOutcome {
+            exit_code: None,
+            tail: String::new(),
+            duration: started.elapsed(),
+            timed_out: true,
+            error: None,
+        },
     };
     let (status, exit_code) = status_of(&outcome, !executor.config.broker_prefix.is_empty());
     let tail = tail_of(&outcome);
@@ -874,19 +712,22 @@ async fn run_unit(
         tracing::warn!(%error, id = claimed.id, "verify executor: cannot record the failed test ids");
     }
     let duration_ms = i64::try_from(outcome.duration.as_millis()).unwrap_or(i64::MAX);
-    executor
-        .finish_unit(
-            claimed.id,
-            PendingFinish {
-                status,
-                exit_code,
-                duration_ms,
-                tail: (!tail.is_empty()).then_some(tail),
-            },
-        )
-        .await;
-    // Ownership ends only now: until the result is written or kept, the sweep leaves the row alone.
-    drop(owned);
+    if let Err(error) = crate::verify::finish_retry::finish(
+        &executor.writes(),
+        claimed.id,
+        status,
+        exit_code,
+        duration_ms,
+        (!tail.is_empty()).then_some(tail.as_str()),
+    )
+    .await
+    {
+        tracing::warn!(
+            %error,
+            id = claimed.id,
+            "verify executor: cannot record a finished unit"
+        );
+    }
     drop(reservation);
 }
 
@@ -987,11 +828,6 @@ pub async fn run_executor(executor: Arc<Executor>) {
     let first_sweep = tokio::time::Instant::now() + SWEEP_EVERY;
     let mut sweep = tokio::time::interval_at(first_sweep, SWEEP_EVERY);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut housekeeping = tokio::time::interval_at(
-        tokio::time::Instant::now() + HOUSEKEEPING_EVERY,
-        HOUSEKEEPING_EVERY,
-    );
-    housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Rows queued before this worker existed (e.g. requeued after a restart) start now, not
     // after the first idle poll.
     executor.start_ready().await;
@@ -1000,13 +836,6 @@ pub async fn run_executor(executor: Arc<Executor>) {
         tokio::select! {
             _ = executor.wake.notified() => {}
             _ = tokio::time::sleep(interval) => {}
-            _ = housekeeping.tick() => {
-                let pool = executor.writes();
-                executor
-                    .flush_pending(|id, result| write_finish(pool.clone(), id, result))
-                    .await;
-                executor.sweep_stuck(now_ms(), STUCK_GRACE_MS).await;
-            }
             _ = sweep.tick() => {
                 // A sweep still walking from the last tick is left to finish.
                 if let Some(running) = Sweeping::start(&executor) {
@@ -1131,6 +960,72 @@ mod tests {
         let state = wait_terminal(&ex, submitted.id).await;
         assert_eq!(state.status, verify_runs::STATUS_PASSED);
         assert_eq!(state.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn an_orphaned_running_row_is_requeued_then_errored() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        // A `running` row with no task behind it: claimed, then the task was lost.
+        let id = ex
+            .submit(request(wt.path(), &["git", "--version"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        verify_runs::claim(&ex.pool, id).await.unwrap().unwrap();
+        assert_eq!(ex.reap_orphans().await.unwrap(), 1);
+        let state = ex.get(id).await.unwrap().unwrap();
+        assert_eq!(state.status, verify_runs::STATUS_QUEUED);
+        assert_eq!(state.interruptions, 1);
+        // A row this executor owns is left alone.
+        ex.lock().live.insert(id);
+        verify_runs::claim(&ex.pool, id).await.unwrap().unwrap();
+        assert_eq!(ex.reap_orphans().await.unwrap(), 0);
+        ex.lock().live.remove(&id);
+        // Past the interruption limit it ends errored, never failed.
+        sqlx::query("UPDATE verify_runs SET interruptions = ? WHERE id = ?")
+            .bind(verify_runs::MAX_INTERRUPTIONS - 1)
+            .bind(id)
+            .execute(&ex.pool)
+            .await
+            .unwrap();
+        assert_eq!(ex.reap_orphans().await.unwrap(), 1);
+        let state = ex.get(id).await.unwrap().unwrap();
+        assert_eq!(state.status, verify_runs::STATUS_ERRORED);
+    }
+
+    #[tokio::test]
+    async fn a_long_expired_orphan_is_errored_and_a_recent_one_requeued() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let old = ex
+            .submit(request(wt.path(), &["git", "--version"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        let recent = ex
+            .submit(request(wt.path(), &["git", "--status"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        verify_runs::claim(&ex.pool, old).await.unwrap().unwrap();
+        verify_runs::claim(&ex.pool, recent).await.unwrap().unwrap();
+        let twelve_hours_ago = (chrono::Utc::now() - chrono::Duration::hours(12)).to_rfc3339();
+        sqlx::query("UPDATE verify_runs SET started_at = ? WHERE id = ?")
+            .bind(twelve_hours_ago)
+            .bind(old)
+            .execute(&ex.pool)
+            .await
+            .unwrap();
+        assert_eq!(ex.reap_orphans().await.unwrap(), 2);
+        let old = ex.get(old).await.unwrap().unwrap();
+        assert_eq!(old.status, verify_runs::STATUS_ERRORED);
+        assert!(old.duration_ms.unwrap_or(0) > 0);
+        assert!(old.output_tail.unwrap_or_default().contains("orphaned"));
+        let recent = ex.get(recent).await.unwrap().unwrap();
+        assert_eq!(recent.status, verify_runs::STATUS_QUEUED);
     }
 
     #[tokio::test]
@@ -1379,232 +1274,6 @@ mod tests {
             .collect();
         let picked = verify_sched::pick(&candidates, 4, &HashMap::new(), now_ms(), 3_600_000);
         assert_eq!(picked, Some(follow_up.id));
-    }
-
-    /// A `running` row started an hour ago with a one-second timeout: long past any deadline.
-    async fn long_overdue_running_unit(ex: &Arc<Executor>, wt: &Path) -> i64 {
-        let id = ex
-            .submit(request(wt, &["git", "--version"], None, 0))
-            .await
-            .unwrap()
-            .id;
-        verify_runs::claim(&ex.pool, id).await.unwrap().unwrap();
-        let hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-        sqlx::query("UPDATE verify_runs SET started_at = ?, timeout_ms = 1000 WHERE id = ?")
-            .bind(hour_ago)
-            .bind(id)
-            .execute(&ex.pool)
-            .await
-            .unwrap();
-        id
-    }
-
-    #[tokio::test]
-    async fn an_unowned_unit_past_timeout_plus_grace_is_ended_as_lost() {
-        let root = tempfile::tempdir().unwrap();
-        let wt = tempfile::tempdir().unwrap();
-        let ex = executor(4, root.path()).await;
-        let id = long_overdue_running_unit(&ex, wt.path()).await;
-
-        let ended = ex.sweep_stuck(now_ms(), STUCK_GRACE_MS).await;
-
-        assert_eq!(ended, vec![id]);
-        let state = ex.get(id).await.unwrap().unwrap();
-        assert_eq!(state.status, verify_runs::STATUS_ERRORED);
-        assert_eq!(state.output_tail.as_deref(), Some(STUCK_REASON));
-    }
-
-    /// Review point 1: ownership by a live executor always wins, however far past its deadline the
-    /// unit is. Both ways a unit is owned (its task, and a result waiting to be written) are held.
-    #[tokio::test]
-    async fn a_slow_but_live_unit_is_never_swept() {
-        let root = tempfile::tempdir().unwrap();
-        let wt = tempfile::tempdir().unwrap();
-        let ex = executor(4, root.path()).await;
-        let running = long_overdue_running_unit(&ex, wt.path()).await;
-        ex.lock()
-            .owned
-            .insert(running, Arc::new(CancelHandle::default()));
-        let waiting = {
-            let other = tempfile::tempdir().unwrap();
-            let id = long_overdue_running_unit(&ex, other.path()).await;
-            ex.lock().pending.insert(
-                id,
-                PendingFinish {
-                    status: verify_runs::STATUS_PASSED,
-                    exit_code: Some(0),
-                    duration_ms: 1,
-                    tail: None,
-                },
-            );
-            id
-        };
-
-        // A year past the deadline, with no grace at all: still owned, so still untouched.
-        let far_future = now_ms() + 365 * 24 * 3_600_000;
-        assert!(ex.sweep_stuck(far_future, 0).await.is_empty());
-
-        for id in [running, waiting] {
-            let state = ex.get(id).await.unwrap().unwrap();
-            assert_eq!(state.status, verify_runs::STATUS_RUNNING, "unit {id}");
-        }
-    }
-
-    /// A unit a real task owns is released only after its terminal write, so a sweep that runs while
-    /// the task is alive finds it owned, and one that runs after it has ended finds a terminal row.
-    #[tokio::test]
-    async fn a_started_unit_is_owned_until_it_is_terminal() {
-        let root = tempfile::tempdir().unwrap();
-        let wt = tempfile::tempdir().unwrap();
-        let ex = executor(4, root.path()).await;
-        let id = ex
-            .submit(request(wt.path(), &["git", "--version"], None, 0))
-            .await
-            .unwrap()
-            .id;
-        assert_eq!(ex.start_ready().await, 1);
-        // Claimed means owned: the registration precedes the claim.
-        assert!(
-            ex.lock().owned.contains_key(&id) || {
-                let state = ex.get(id).await.unwrap().unwrap();
-                state.status != verify_runs::STATUS_RUNNING
-            }
-        );
-        let state = wait_terminal(&ex, id).await;
-        assert_eq!(state.status, verify_runs::STATUS_PASSED);
-        wait_idle(&ex).await;
-        assert!(!ex.lock().owned.contains_key(&id), "released once terminal");
-    }
-
-    #[tokio::test]
-    async fn a_unit_still_inside_its_grace_is_left_running() {
-        let root = tempfile::tempdir().unwrap();
-        let wt = tempfile::tempdir().unwrap();
-        let ex = executor(4, root.path()).await;
-        let id = long_overdue_running_unit(&ex, wt.path()).await;
-        // Started an hour ago, timeout 1 s: a two-hour grace still covers it.
-        assert!(ex.sweep_stuck(now_ms(), 2 * 3_600_000).await.is_empty());
-        assert_eq!(status_of_unit(&ex, id).await, verify_runs::STATUS_RUNNING);
-    }
-
-    #[tokio::test]
-    async fn a_busy_database_is_waited_out_and_the_result_lands() {
-        let root = tempfile::tempdir().unwrap();
-        let ex = executor(4, root.path()).await;
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = Arc::clone(&attempts);
-        ex.record_terminal(7, passed_result(), &[0, 0, 0, 0], move |_, _| {
-            let seen = Arc::clone(&seen);
-            async move {
-                if seen.fetch_add(1, Ordering::SeqCst) < 2 {
-                    Err(sqlx::Error::PoolTimedOut)
-                } else {
-                    Ok(())
-                }
-            }
-        })
-        .await;
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-        assert!(ex.lock().pending.is_empty(), "nothing left to retry");
-    }
-
-    fn passed_result() -> PendingFinish {
-        PendingFinish {
-            status: verify_runs::STATUS_PASSED,
-            exit_code: Some(0),
-            duration_ms: 5,
-            tail: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn a_result_that_never_lands_is_kept_and_flushed_later() {
-        let root = tempfile::tempdir().unwrap();
-        let wt = tempfile::tempdir().unwrap();
-        let ex = executor(4, root.path()).await;
-        let id = long_overdue_running_unit(&ex, wt.path()).await;
-        ex.record_terminal(id, passed_result(), &[0, 0], |_, _| async {
-            Err(sqlx::Error::PoolTimedOut)
-        })
-        .await;
-        assert!(ex.lock().pending.contains_key(&id), "kept in memory");
-        assert_eq!(status_of_unit(&ex, id).await, verify_runs::STATUS_RUNNING);
-
-        let pool = ex.writes();
-        ex.flush_pending(|id, result| write_finish(pool.clone(), id, result))
-            .await;
-
-        assert!(ex.lock().pending.is_empty());
-        assert_eq!(status_of_unit(&ex, id).await, verify_runs::STATUS_PASSED);
-    }
-
-    #[tokio::test]
-    async fn a_failed_flush_keeps_the_result_for_the_next_tick() {
-        let root = tempfile::tempdir().unwrap();
-        let ex = executor(4, root.path()).await;
-        ex.lock().pending.insert(3, passed_result());
-        ex.flush_pending(|_, _| async { Err(sqlx::Error::PoolTimedOut) })
-            .await;
-        assert!(ex.lock().pending.contains_key(&3));
-    }
-
-    #[tokio::test]
-    async fn cancelling_a_queued_unit_ends_it_and_a_terminal_one_is_left_alone() {
-        let root = tempfile::tempdir().unwrap();
-        let wt = tempfile::tempdir().unwrap();
-        let ex = executor(4, root.path()).await;
-        let queued = ex
-            .submit(request(wt.path(), &["git", "--version"], None, 0))
-            .await
-            .unwrap()
-            .id;
-        let cancelled = ex
-            .cancel_units(&[queued, 99_999], "no longer needed")
-            .await
-            .unwrap();
-        assert_eq!(cancelled.queued, vec![queued]);
-        assert_eq!(cancelled.skipped, vec![99_999]);
-        let state = ex.get(queued).await.unwrap().unwrap();
-        assert_eq!(state.status, verify_runs::STATUS_ERRORED);
-        assert_eq!(state.output_tail.as_deref(), Some("no longer needed"));
-
-        let again = ex.cancel_units(&[queued], "twice").await.unwrap();
-        assert_eq!(again.skipped, vec![queued]);
-    }
-
-    #[tokio::test]
-    async fn cancelling_an_unowned_running_unit_ends_it_directly() {
-        let root = tempfile::tempdir().unwrap();
-        let wt = tempfile::tempdir().unwrap();
-        let ex = executor(4, root.path()).await;
-        let id = long_overdue_running_unit(&ex, wt.path()).await;
-        let cancelled = ex.cancel_units(&[id], "owner asked").await.unwrap();
-        assert_eq!(cancelled.running, vec![id]);
-        assert_eq!(status_of_unit(&ex, id).await, verify_runs::STATUS_ERRORED);
-    }
-
-    #[tokio::test]
-    async fn cancelling_an_owned_running_unit_wakes_its_task() {
-        let root = tempfile::tempdir().unwrap();
-        let wt = tempfile::tempdir().unwrap();
-        let ex = executor(4, root.path()).await;
-        let id = long_overdue_running_unit(&ex, wt.path()).await;
-        let handle = Arc::new(CancelHandle::default());
-        ex.lock().owned.insert(id, Arc::clone(&handle));
-
-        let cancelled = ex.cancel_units(&[id], "owner asked").await.unwrap();
-
-        assert_eq!(cancelled.running, vec![id]);
-        // The permit is kept: the task that waits afterwards still wakes, with the reason.
-        tokio::time::timeout(Duration::from_secs(5), handle.notify.notified())
-            .await
-            .expect("the cancel wakes the task");
-        assert_eq!(handle.reason(), "owner asked");
-        assert_eq!(
-            status_of_unit(&ex, id).await,
-            verify_runs::STATUS_RUNNING,
-            "the task, not the canceller, writes the terminal row"
-        );
     }
 
     async fn stored_enqueued_ms(ex: &Arc<Executor>, id: i64) -> i64 {

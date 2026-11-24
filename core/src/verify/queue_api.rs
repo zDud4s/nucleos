@@ -1,14 +1,14 @@
-//! `POST /verify/queue` and `POST /verify/cancel`: the owner's diagnostic view of the verify queue,
-//! and the way to end a unit or a whole ticket. Both are owner-only (absent from the `auth.rs` scope
-//! tables, like `/verify/box/beat`): a run key must not see or cancel another run's units.
+//! `POST /verify/queue`: the owner's diagnostic view of the verify queue. Owner-only (absent from
+//! the `auth.rs` scope tables, like `/verify/box/beat`): a run key must not see another run's units.
+//! Ending a unit is `verify/cancel.rs`.
 //!
 //! **Ids.** `unit` is the `verify_runs` id (what `verify_cancel` takes). `ticket` is the
 //! `verify_requests` id, the one `verify_status` takes, and is present only for a unit whose origin
 //! is `verify`; a unit of another origin (`job_item`, `job_node`, `run`, `merge`) has `origin_id` in
 //! another table, so its `ticket` is `null` ("no ticket").
 //!
-//! **`overdue`** is the stuck sweep's own test (`started_at + timeout + STUCK_GRACE_MS`), not a
-//! stricter one: a unit shown as overdue is one the sweep ends the next time nothing in the daemon
+//! **`overdue`** is the orphan reaper's own test (`started_at + timeout + STUCK_GRACE_MS`), not a
+//! stricter one: a unit shown as overdue is one the reaper ends the next time nothing in the daemon
 //! owns it. A unit past its timeout but inside the grace is not overdue yet.
 
 use axum::Json;
@@ -28,8 +28,6 @@ use crate::verify::runs::{self as verify_runs, QueueFilter, QueueRow};
 const DEFAULT_LIMIT: i64 = 50;
 /// Longest command text a row shows.
 const COMMAND_CHARS: usize = 200;
-/// Why an owner's cancel ended a unit; the unit's `output_tail`.
-const CANCEL_REASON: &str = "cancelled by the owner";
 
 /// The body of `POST /verify/queue`.
 #[derive(Debug, Default, Deserialize)]
@@ -40,13 +38,6 @@ pub struct QueueArgs {
     #[serde(default)]
     pub include_finished: bool,
     pub limit: Option<i64>,
-}
-
-/// The body of `POST /verify/cancel`: one unit, or every open unit of one ticket.
-#[derive(Debug, Default, Deserialize)]
-pub struct CancelArgs {
-    pub unit: Option<i64>,
-    pub ticket: Option<i64>,
 }
 
 /// The command a row shows: its argv joined, cut to a readable length.
@@ -93,7 +84,7 @@ fn item(row: &QueueRow, default_timeout_ms: i64, now_ms: i64) -> Value {
 
 /// The queue as JSON: live units first (running, then queued), then recently finished ones when
 /// asked. `overdue` is a running unit past `started_at + timeout + STUCK_GRACE_MS`: the same bound
-/// the stuck sweep uses (which then still leaves a unit this process owns alone).
+/// `reap_orphans` uses (which still leaves a unit this process owns alone).
 pub async fn queue_view(
     pool: &SqlitePool,
     args: &QueueArgs,
@@ -157,46 +148,6 @@ pub async fn post_verify_queue(
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
 }
 
-/// `POST /verify/cancel`.
-pub async fn post_verify_cancel(
-    State(_state): State<AppState>,
-    Extension(scope): Extension<Scope>,
-    Json(args): Json<CancelArgs>,
-) -> Result<Json<Value>, (StatusCode, String)> {
-    owner_only(&scope, "cancel verification")?;
-    let executor = crate::verify::installed().ok_or_else(|| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the verify executor is not running".to_owned(),
-        )
-    })?;
-    cancel(&executor, &args).await.map(Json)
-}
-
-/// Cancels what `args` names. Exactly one of `unit` and `ticket` must be given.
-pub async fn cancel(
-    executor: &crate::verify::exec::Executor,
-    args: &CancelArgs,
-) -> Result<Value, (StatusCode, String)> {
-    let result = match (args.unit, args.ticket) {
-        (Some(unit), None) => executor.cancel_units(&[unit], CANCEL_REASON).await,
-        (None, Some(ticket)) => executor.cancel_ticket(ticket, CANCEL_REASON).await,
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "give exactly one of unit and ticket".to_owned(),
-            ));
-        }
-    };
-    let cancelled =
-        result.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    Ok(json!({
-        "cancelled_queued": cancelled.queued,
-        "cancelled_running": cancelled.running,
-        "skipped": cancelled.skipped,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,10 +173,6 @@ mod tests {
             weight: 1,
             timeout_ms,
         }
-    }
-
-    fn executor(pool: SqlitePool) -> std::sync::Arc<crate::verify::exec::Executor> {
-        crate::verify::exec::Executor::new(pool, crate::config::VerifyConfig::default(), None)
     }
 
     /// Claims a unit and backdates its start by `minutes`.
@@ -274,7 +221,7 @@ mod tests {
     }
 
     /// Review point 2: `overdue` is the sweeper's bound, grace included. A unit past its timeout but
-    /// still inside `STUCK_GRACE_MS` is not shown as overdue, since the sweep would not end it.
+    /// still inside `STUCK_GRACE_MS` is not shown as overdue, since the reaper would not end it.
     #[tokio::test]
     async fn overdue_uses_the_sweepers_grace() {
         let pool = pool().await;
@@ -282,7 +229,7 @@ mod tests {
             .await
             .unwrap()
             .id;
-        // Two minutes in with a one-second timeout: past the timeout, inside the five-minute grace.
+        // Two minutes in with a one-second timeout: past the timeout, inside the four-minute grace.
         running_since(&pool, id, 2).await;
         let now = chrono::Utc::now().timestamp_millis();
         let view = queue_view(&pool, &QueueArgs::default(), 60_000, now)
@@ -313,47 +260,6 @@ mod tests {
         let view = queue_view(&pool, &args, 60_000, 0).await.unwrap();
         assert_eq!(view["units"].as_array().unwrap().len(), 2);
         assert_eq!(view["truncated"], true);
-    }
-
-    #[tokio::test]
-    async fn a_cancel_must_name_exactly_one_target() {
-        let ex = executor(pool().await);
-        for args in [
-            CancelArgs::default(),
-            CancelArgs {
-                unit: Some(1),
-                ticket: Some(2),
-            },
-        ] {
-            let (status, _) = cancel(&ex, &args).await.unwrap_err();
-            assert_eq!(status, StatusCode::BAD_REQUEST);
-        }
-    }
-
-    #[tokio::test]
-    async fn cancelling_a_ticket_answers_which_units_it_ended() {
-        let pool = pool().await;
-        let ex = executor(pool.clone());
-        let queued = enqueue(&pool, &request(ORIGIN_VERIFY, 9, "wt", 1_000), 1)
-            .await
-            .unwrap()
-            .id;
-        let answer = cancel(
-            &ex,
-            &CancelArgs {
-                unit: None,
-                ticket: Some(9),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(answer["cancelled_queued"], json!([queued]));
-        let status: String = sqlx::query_scalar("SELECT status FROM verify_runs WHERE id = ?")
-            .bind(queued)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(status, verify_runs::STATUS_ERRORED);
     }
 
     /// A run key (or any non-owner scope) is refused: the 403 stays as defence even though the

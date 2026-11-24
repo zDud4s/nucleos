@@ -735,6 +735,19 @@ impl NucleosTools {
     }
 
     #[tool(
+        description = "Cancel one verification unit by its id. A queued unit is ended before it \
+                       runs; a running one has its process tree killed; a running row nothing \
+                       drives is closed. Every case ends `errored` with a `cancelled:` note. A \
+                       unit that already finished is refused with its status."
+    )]
+    pub(super) async fn verify_cancel(
+        &self,
+        Parameters(VerifyCancelParams { id }): Parameters<VerifyCancelParams>,
+    ) -> String {
+        json_result(self.client.verify_cancel(id).await)
+    }
+
+    #[tool(
         description = "Read a verification ticket once: per-unit status, durations and output \
                        tails. It returns within seconds, finished or not. It is for reading a \
                        ticket, not for waiting: do not call it in a loop. A ticket that is not \
@@ -758,8 +771,8 @@ impl NucleosTools {
                        ticket (null for a unit that did not come from `verify`), project, \
                        worktree, command, status, age and `overdue`. Only queued and running \
                        units unless include_finished. `overdue` means running past its timeout \
-                       PLUS the stuck sweeper's grace (5 minutes): it is exactly the units the \
-                       sweeper would mark errored (\"timed out; result lost\") if no live \
+                       PLUS the orphan reaper's grace (4 minutes): it is exactly the units the \
+                       reaper would mark errored (\"the result was lost\") if no live \
                        executor owns them, not merely units past their own timeout. The list is \
                        bounded (default 50, at most 200); `truncated` says there are more. Owner \
                        only."
@@ -783,23 +796,6 @@ impl NucleosTools {
                     "include_finished": include_finished.unwrap_or(false),
                     "limit": limit,
                 }))
-                .await,
-        )
-    }
-
-    #[tool(
-        description = "End verify units by unit id (from `verify_queue`) or by ticket. A queued \
-                       unit is ended at once; a running unit has its process tree killed and is \
-                       marked errored. Answers which units were cancelled and which were skipped \
-                       (already finished). Owner only."
-    )]
-    pub(super) async fn verify_cancel(
-        &self,
-        Parameters(VerifyCancelParams { unit, ticket }): Parameters<VerifyCancelParams>,
-    ) -> String {
-        json_result(
-            self.client
-                .verify_cancel(&serde_json::json!({ "unit": unit, "ticket": ticket }))
                 .await,
         )
     }

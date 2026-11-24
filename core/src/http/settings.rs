@@ -1498,6 +1498,9 @@ mod tests {
         ) -> (StatusCode, Value) {
             let device = RemoteDevice {
                 id: DEVICE,
+                device_id: DEVICE,
+                node: false,
+                machine_id: None,
                 owner: false,
                 stepped_up: false,
             };
@@ -1642,6 +1645,9 @@ mod tests {
             let new = json!({ "capacity": 2, "broker_prefix": ["python", "other.py"] });
             let device = |owner, stepped_up| RemoteDevice {
                 id: DEVICE,
+                device_id: DEVICE,
+                node: false,
+                machine_id: None,
                 owner,
                 stepped_up,
             };

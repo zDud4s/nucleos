@@ -2,8 +2,9 @@
 //! "this ticket is yours").
 //!
 //! An offer is not a status: an offered ticket is an `open` ticket whose `offered_to` names a holder.
-//! It is advisory -- anyone may still claim, the first claim wins and clears the offer
-//! (`store::take`). `route` picks the best candidate of `competence` that has not declined; `decline`
+//! It is binding for interactive claimers while it is live (`assignment::check`, `OFFER_TTL_SECONDS`
+//! and a live offeree): only the offeree's claim wins, and it clears the offer (`store::take`); the
+//! postgate and verify claims are never refused. `route` picks the best candidate of `competence` that has not declined; `decline`
 //! records a refusal (`declined`) or a hand-over (`ceded`, with a suggested holder) and, when the
 //! decliner was the offeree, moves the offer on. Every offer writes an `offered` event whose holder is
 //! the OFFEREE, which `sessions::take_notices` delivers once. A run has no session of its own, so an
@@ -444,18 +445,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_claim_by_anyone_clears_the_offer() {
+    async fn only_the_offeree_claim_wins_and_clears_the_offer() {
         let pool = crate::testdb::fresh_pool().await;
         let id = ticket(&pool).await;
         competent_session(&pool, "s1", "2026-11-07T09:00:00Z").await;
         route(&pool, id, t0()).await.unwrap();
         assert_eq!(offered_to(&pool, id).await, Some(session("s1")));
 
-        let outcome = store::claim_by_id(&pool, id, &session("stranger"), t0())
+        let refused = store::claim_by_id(&pool, id, &session("stranger"), t0())
+            .await
+            .unwrap();
+        assert!(
+            matches!(refused, ClaimOutcome::Lost { .. }),
+            "a live offer binds"
+        );
+        assert_eq!(offered_to(&pool, id).await, Some(session("s1")));
+
+        let outcome = store::claim_by_id(&pool, id, &session("s1"), t0())
             .await
             .unwrap();
         let ClaimOutcome::Won { task, .. } = outcome else {
-            panic!("an offer is advisory: anyone may claim")
+            panic!("the offeree claims")
         };
         assert_eq!(task.offered_to, None);
         assert_eq!(task.offered_at, None);

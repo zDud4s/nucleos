@@ -16,6 +16,7 @@ import { DetailPanel, MetricCard, QuotaSection, TopRunsSection, metrics, unreach
 import { PipelineSection } from "./PipelineSection";
 import { DevtimeSection } from "./DevtimeSection";
 import { ContextFitSection } from "./ContextFitSection";
+import { MachineFilter } from "../ui/MachineFilter";
 import "./analytics.css";
 
 /**
@@ -39,6 +40,9 @@ export interface AnalyticsViewProps {
   onDaysChange?: (days: AnalyticsDays) => void;
   section?: AnalyticsSection;
   onSectionChange?: (section: AnalyticsSection) => void;
+  /** One machine's id; absent is every machine. Controlled with `onMachineChange`, else local. */
+  machine?: string;
+  onMachineChange?: (machine: string | undefined) => void;
 }
 
 const SECTION_OPTIONS: { value: AnalyticsSection; label: string }[] = [
@@ -55,7 +59,10 @@ const SECTION_OPTIONS: { value: AnalyticsSection; label: string }[] = [
 const COVERAGE =
   "Every run counts here, in every mode. The global autonomy ceiling counts only some modes, so these totals can be higher than its. Run cost is dated by when a run finished; the ceiling dates it by when it started. The judge's cost is included as its own part, dated by its verdict.";
 
-export function AnalyticsView({ projectId, days: asked, onDaysChange, section: askedSection, onSectionChange }: AnalyticsViewProps) {
+export function AnalyticsView({ projectId, days: asked, onDaysChange, section: askedSection, onSectionChange, machine: askedMachine, onMachineChange }: AnalyticsViewProps) {
+  const [localMachine, setLocalMachine] = useState<string | undefined>(undefined);
+  const machine = onMachineChange === undefined ? localMachine : askedMachine;
+  const chooseMachine = onMachineChange ?? setLocalMachine;
   const [local, setLocal] = useState<AnalyticsDays>(DEFAULT_DAYS);
   // Kept across a window change and a refetch: switching 30 to 7 days keeps the chart being read.
   const [open, setOpen] = useState<MetricKey>("cost");
@@ -65,8 +72,8 @@ export function AnalyticsView({ projectId, days: asked, onDaysChange, section: a
   const section = askedSection ?? localSection;
   const chooseSection = onSectionChange ?? setLocalSection;
   const global = projectId === undefined;
-  const report = useAnalytics(projectId, days);
-  const quota = useQuotaHistory(days, global);
+  const report = useAnalytics(projectId, days, machine);
+  const quota = useQuotaHistory(days, global, machine);
   const data = report.data;
   const base = `an-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const runsId = `${base}-runs`;
@@ -82,6 +89,7 @@ export function AnalyticsView({ projectId, days: asked, onDaysChange, section: a
             if (option !== section) chooseSection(option);
           }}
         />
+        <MachineFilter value={machine} onChange={chooseMachine} />
         <div className="an-range">
           <Segmented
             label="Window"
@@ -130,7 +138,7 @@ export function AnalyticsView({ projectId, days: asked, onDaysChange, section: a
       {/* Its own query and its own failure: the pipeline never goes down with the run analytics. */}
       {section === "pipeline" ? <PipelineSection projectId={projectId} days={days} /> : null}
       {/* Likewise development time. */}
-      {section === "devtime" ? <DevtimeSection projectId={projectId} days={days} /> : null}
+      {section === "devtime" ? <DevtimeSection projectId={projectId} days={days} machine={machine} /> : null}
       {/* Likewise context fit; its route is global, so a project's view has no such section. */}
       {section === "context-fit" && global ? <ContextFitSection days={days} /> : null}
     </div>

@@ -3611,6 +3611,7 @@ mod tests {
         assert_eq!(tool_effect("verify"), ToolEffect::WritesOwn);
         assert_eq!(tool_effect("record"), ToolEffect::WritesOwn);
         assert_eq!(tool_effect("verify_status"), ToolEffect::ReadsOwn);
+        assert_eq!(tool_effect("verify_cancel"), ToolEffect::WritesOwn);
     }
 
     /// `record` announces the fixed interface other workflow phases rely on, takes its payload as

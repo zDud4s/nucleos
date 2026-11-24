@@ -37,7 +37,9 @@ use super::landing::{
 };
 use super::merge_recovery;
 use super::model::{JOB_TERMINAL_STATE, Manifest};
-use super::no_change::{NO_CHANGE_KEY, parked_as_no_change};
+#[cfg(test)]
+use super::no_change::NO_CHANGE_KEY;
+use super::no_change::parked_as_no_change;
 use super::open::{FIX_PREFIX, relaunch_node, run_is_live};
 use super::relaunch::{budget_refusal, refusal_question};
 use super::rescue;
@@ -49,6 +51,10 @@ use crate::state::AppState;
 use crate::tree_cost::budget::{self as tree_budget, Permit};
 use crate::verify::ScopeVerdict;
 use crate::work_nodes::{self, CLOSE_STATUSES, CloseArgs, NodeLimits};
+
+mod catchup;
+#[cfg(test)]
+mod catchup_tests;
 
 /// How long the production gate waits for the verify queue.
 const GATE_WAIT: Duration = Duration::from_secs(900);
@@ -760,6 +766,19 @@ async fn red(
         return persist(pool, job).await;
     }
 
+    // A branch that lacks the feature branch's head may be red on what a sibling already fixed
+    // there: merge the feature branch in and re-gate, with no fix counted.
+    if matches!(
+        catchup::catch_up(state, job, name, &node, parks).await?,
+        catchup::Outcome::Handled
+    ) {
+        return Ok(());
+    }
+    // The same failed tests twice in a row, outside the fix's diff: not another fix.
+    if catchup::repeated_red(state, job, name, &node, parks).await? {
+        return Ok(());
+    }
+
     let key = format!("{FIX_PREFIX}{run}");
     // The key being replayed is not a prior link. Only fixes after the owner's last answer
     // (`decision-<id>` launch) count: an answer is a fresh allowance.
@@ -1185,6 +1204,8 @@ pub(super) async fn finish_held(pool: &SqlitePool, job: &mut TreeJob) -> Result<
         .insert("landing".to_owned(), Value::String("held".to_owned()));
     persist(pool, job).await?;
     super::obsolete::close_tree_logged(pool, &job.id, &super::obsolete::tree_end_reason(job)).await;
+    // A held `fix/ticket-N` tree gives ticket N back to the launcher.
+    super::ticket_end::on_tree_held(pool, job).await;
     Ok(())
 }
 
@@ -4292,7 +4313,7 @@ pub(super) mod tests {
         assert_eq!(status, decisions::STATUS_ANSWERED);
         assert_eq!(origin.as_deref(), Some("driver"));
         assert!(
-            answer.as_deref().unwrap_or_default().contains("disk freed"),
+            answer.as_deref().unwrap_or_default().contains("freed"),
             "{answer:?}"
         );
         assert!(fx.open_questions(JOB, &root_node_of(JOB)).await.is_empty());
@@ -4698,7 +4719,8 @@ pub(super) mod tests {
             &pending_body(job),
         )
         .await;
-        assert!(refused.is_err(), "the disk refuses the start: {refused:?}");
+        let queued = refused.expect("the disk refusal queues the start");
+        assert_eq!(queued["pending"], json!(true), "{queued:?}");
     }
 
     async fn decisions_of(fx: &Fixture, job: &str) -> Vec<(String, String)> {
@@ -4734,67 +4756,37 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_disk_refusal_after_an_admission_asks_the_owner_again() {
+    async fn a_second_disk_refusal_after_an_admission_queues_again_without_asking() {
         const JOB: &str = "drv-pending-second";
         let fx = Fixture::new().await;
         job_the_disk_refuses(&fx, JOB).await;
         let gate = FakeGate::answering(vec![]);
-        let first_id = crate::tree_job::branch_start::pending_decision_id(JOB, PENDING_NAME, 1);
-        let second_id = crate::tree_job::branch_start::pending_decision_id(JOB, PENDING_NAME, 2);
-        assert_eq!(first_id, format!("pending-{JOB}-{PENDING_NAME}-1"));
-        assert_ne!(first_id, second_id);
 
+        // A disk refusal is a congestion wait: it queues and asks the owner nothing.
         refuse_the_start(&fx, JOB).await;
-        assert_eq!(
-            decisions_of(&fx, JOB).await,
-            vec![(first_id.clone(), decisions::STATUS_OPEN.to_owned())]
-        );
-        assert_eq!(
-            recorded_decision(&fx.job(JOB).await),
-            Some(first_id.clone())
-        );
+        assert!(decisions_of(&fx, JOB).await.is_empty(), "no owner decision");
+        assert_eq!(recorded_decision(&fx.job(JOB).await), None);
 
         admit_and_end_the_branch(&fx, JOB, &gate).await;
-        assert_eq!(
-            decision_row(&fx, &first_id).await.0,
-            decisions::STATUS_ANSWERED
-        );
-
         refuse_the_start(&fx, JOB).await;
 
-        let mut expected = vec![
-            (first_id.clone(), decisions::STATUS_ANSWERED.to_owned()),
-            (second_id.clone(), decisions::STATUS_OPEN.to_owned()),
-        ];
-        expected.sort();
-        assert_eq!(
-            decisions_of(&fx, JOB).await,
-            expected,
-            "two distinct decisions, the second one open"
-        );
-        assert_eq!(
-            feed_lines_naming(&fx, &second_id).await,
-            1,
-            "the owner is told in the feed"
-        );
-        assert_eq!(
-            recorded_decision(&fx.job(JOB).await),
-            Some(second_id),
-            "the new record names the new decision"
+        assert!(decisions_of(&fx, JOB).await.is_empty(), "still no decision");
+        assert!(
+            pending_starts(&fx.job(JOB).await)
+                .get(PENDING_NAME)
+                .is_some(),
+            "the second refusal is queued again"
         );
     }
 
     #[tokio::test]
-    async fn a_repeated_refusal_while_the_start_is_pending_asks_nothing_more() {
+    async fn a_repeated_refusal_while_the_start_is_pending_changes_nothing() {
         const JOB: &str = "drv-pending-repeat";
         let fx = Fixture::new().await;
         job_the_disk_refuses(&fx, JOB).await;
         let gate = FakeGate::answering(vec![]);
 
         refuse_the_start(&fx, JOB).await;
-        admit_and_end_the_branch(&fx, JOB, &gate).await;
-        refuse_the_start(&fx, JOB).await;
-        let decisions_before = decisions_of(&fx, JOB).await;
         let record_before = pending_starts(&fx.job(JOB).await);
         let feed_before = count_of(&fx, "feed").await;
 
@@ -4802,64 +4794,13 @@ pub(super) mod tests {
         fx.tick(JOB, &gate).await;
         refuse_the_start(&fx, JOB).await;
 
-        assert_eq!(decisions_of(&fx, JOB).await, decisions_before);
+        assert!(decisions_of(&fx, JOB).await.is_empty());
         assert_eq!(
             pending_starts(&fx.job(JOB).await),
             record_before,
-            "the record keeps its generation"
+            "the record keeps its place in the queue"
         );
         assert_eq!(count_of(&fx, "feed").await, feed_before);
-    }
-
-    #[tokio::test]
-    async fn the_heal_of_a_record_with_no_decision_asks_with_the_records_generation() {
-        const JOB: &str = "drv-pending-heal-generation";
-        let fx = Fixture::new().await;
-        job_the_disk_refuses(&fx, JOB).await;
-        let gate = FakeGate::answering(vec![]);
-        refuse_the_start(&fx, JOB).await;
-        admit_and_end_the_branch(&fx, JOB, &gate).await;
-        refuse_the_start(&fx, JOB).await;
-        let second_id = crate::tree_job::branch_start::pending_decision_id(JOB, PENDING_NAME, 2);
-        assert_eq!(
-            recorded_decision(&fx.job(JOB).await),
-            Some(second_id.clone())
-        );
-
-        // The crash between the record and the ask: no decision, and the record has no id.
-        sqlx::query("DELETE FROM decisions WHERE id = ?")
-            .bind(&second_id)
-            .execute(&fx.state.pool)
-            .await
-            .unwrap();
-        let mut stored = fx.job(JOB).await;
-        stored
-            .manifest
-            .extra
-            .get_mut("pending_starts")
-            .and_then(Value::as_object_mut)
-            .and_then(|pending| pending.get_mut(PENDING_NAME))
-            .and_then(Value::as_object_mut)
-            .expect("the record is there")
-            .remove("decision_id");
-        store::update(&fx.state.pool, &stored).await.unwrap();
-
-        fx.tick(JOB, &gate).await;
-
-        assert_eq!(
-            recorded_decision(&fx.job(JOB).await),
-            Some(second_id.clone()),
-            "the heal asks under the record's generation"
-        );
-        assert_eq!(
-            decision_row(&fx, &second_id).await.0,
-            decisions::STATUS_OPEN
-        );
-        assert_eq!(
-            decisions_of(&fx, JOB).await.len(),
-            2,
-            "one answered, one open"
-        );
     }
 
     #[tokio::test]

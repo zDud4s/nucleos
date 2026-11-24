@@ -170,22 +170,25 @@ impl OllamaEmbedder {
     /// The one HTTP call to `/api/embed`: `input` is a string or an array of strings. Returns the
     /// parsed response body.
     async fn request(&self, input: serde_json::Value) -> std::io::Result<serde_json::Value> {
-        let response = self
-            .client
-            .post(format!("{}/api/embed", self.base_url))
-            .json(&serde_json::json!({"model": self.model, "input": input}))
-            .send()
-            .await
-            .map_err(classify)?;
-        let status = response.status();
-        if !status.is_success() {
-            let detail = response.text().await.unwrap_or_default();
-            return Err(std::io::Error::other(format!(
-                "Ollama returned {status}: {}",
-                detail.trim()
-            )));
-        }
-        response.json::<serde_json::Value>().await.map_err(classify)
+        crate::models::local_gate::run(async {
+            let response = self
+                .client
+                .post(format!("{}/api/embed", self.base_url))
+                .json(&serde_json::json!({"model": self.model, "input": input}))
+                .send()
+                .await
+                .map_err(classify)?;
+            let status = response.status();
+            if !status.is_success() {
+                let detail = response.text().await.unwrap_or_default();
+                return Err(std::io::Error::other(format!(
+                    "Ollama returned {status}: {}",
+                    detail.trim()
+                )));
+            }
+            response.json::<serde_json::Value>().await.map_err(classify)
+        })
+        .await
     }
 }
 
@@ -444,19 +447,28 @@ pub async fn backfill(
         // One batched request per chunk; if it fails, the rows go one by one so the bad one is
         // found and the rest still embed.
         let texts: Vec<String> = chunk.iter().map(|(_, text)| text.clone()).collect();
-        let mut batched = embedder.embed_many(&texts).await.ok().map(Vec::into_iter);
+        let mut batched = match embedder.embed_many(&texts).await {
+            Ok(vectors) => Some(vectors.into_iter()),
+            // An interactive call took the model: end the pass, no fallback and no blame.
+            Err(error) if crate::models::local_gate::is_preempted(&error) => break 'pass,
+            Err(_) => None,
+        };
         for (id, text) in chunk {
             let id = *id;
             let vector = match batched.as_mut().and_then(Iterator::next) {
                 Some(vector) => Ok(vector),
                 None => embedder.embed(text).await,
             };
-            let Ok(vector) = vector else {
-                failing.push(id);
-                if failing.len() >= DOWN_AFTER {
-                    break 'pass;
+            let vector = match vector {
+                Ok(vector) => vector,
+                Err(error) if crate::models::local_gate::is_preempted(&error) => break 'pass,
+                Err(_) => {
+                    failing.push(id);
+                    if failing.len() >= DOWN_AFTER {
+                        break 'pass;
+                    }
+                    continue;
                 }
-                continue;
             };
             let mut conn = pool.acquire().await?;
             for failed in failing.drain(..) {
@@ -1112,6 +1124,46 @@ mod tests {
             }
             Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
         }
+    }
+
+    /// An embedder whose every call is preempted by an interactive call.
+    struct Preempted {
+        singles: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for Preempted {
+        fn model(&self) -> &str {
+            "m"
+        }
+
+        async fn embed(&self, _text: &str) -> std::io::Result<Vec<f32>> {
+            *self.singles.lock().unwrap() += 1;
+            Err(crate::models::local_gate::preempted_error())
+        }
+
+        async fn embed_many(&self, _texts: &[String]) -> std::io::Result<Vec<Vec<f32>>> {
+            Err(crate::models::local_gate::preempted_error())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preempted_batch_ends_the_pass_without_singles_or_failure_records() {
+        let pool = test_pool().await;
+        seed(&pool, "alpha", "active", "one").await;
+        seed(&pool, "alpha", "active", "two").await;
+        let embedder = Preempted {
+            singles: Mutex::default(),
+        };
+
+        assert_eq!(backfill(&pool, &embedder, 10).await.unwrap(), 0);
+
+        assert_eq!(*embedder.singles.lock().unwrap(), 0);
+        let failures: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_embed_failures")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(failures, 0);
     }
 
     #[tokio::test]

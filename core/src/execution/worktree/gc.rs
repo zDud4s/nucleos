@@ -25,6 +25,19 @@ pub const GC_CANDIDATES_SQL: &str =
            AND COALESCE(r.completed_at, w.created_at) <= ?
            AND NOT EXISTS (SELECT 1 FROM verify_wakes v
                            WHERE v.run_id = w.owner_id AND v.state = 'pending')
+           -- A resume child takes the worktree over, so an unhandled escalation's resolution run
+           -- is found by cwd, not by owner. Only a request the resolver still works on counts:
+           -- the same predicates as `resolver::land_finished_with`, so a settled request or one
+           -- a later identical merge already landed releases the tree.
+           AND NOT EXISTS (SELECT 1 FROM vcs_requests q
+                           JOIN runs rr ON rr.id = q.resolution_run_id
+                           WHERE q.status = 'escalated' AND q.op = 'merge'
+                             AND q.from_resolution = 0
+                             AND q.resolved_by IS NULL AND q.settled_at IS NULL
+                             AND rr.cwd = w.path
+                             AND NOT EXISTS (SELECT 1 FROM vcs_requests s
+                                             WHERE s.project_id = q.project_id AND s.args = q.args
+                                               AND s.status = 'succeeded' AND s.id > q.id))
          UNION ALL
          SELECT w.owner_kind, w.owner_id, w.project_id, w.project_root, w.path, w.branch
          FROM worktrees w
@@ -107,6 +120,24 @@ pub async fn gc_pass(
         };
         let feed_run_id = owner.feed_run_id();
         let subject = feed_subject(pool, owner).await;
+
+        // A conflict-resolver run that ended before finishing leaves its merge staged, and
+        // `preserve_uncommitted` refuses such a tree, so it would never be collected. The owner is
+        // terminal and past retention, so drop the unfinished merge first.
+        match abort_stale_merge(Path::new(&worktree.path)).await {
+            Ok(true) => tracing::info!(
+                owner_id = owner.id(),
+                path = %worktree.path,
+                "aborted a stale merge left by a finished owner"
+            ),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                owner_id = owner.id(),
+                path = %worktree.path,
+                %error,
+                "failed to abort a stale merge; leaving it to the removal path"
+            ),
+        }
 
         match remove(
             Path::new(&worktree.project_root),
@@ -415,6 +446,28 @@ pub(super) async fn collect_by_hand(project_root: &Path, orphan: &Path, cause: &
             );
             return false;
         }
+    }
+
+    // A tree born by `create_at` may hold a `shell/node_modules` link to the project's own; unlink
+    // before deleting so no delete can reach through it into the main checkout.
+    let tree = orphan.to_path_buf();
+    let unlinked = tokio::task::spawn_blocking(move || {
+        if tree.is_dir() {
+            unlink_links(&tree).map(|_| ())
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .unwrap_or_else(|error| Err(io::Error::other(error)));
+    if let Err(error) = unlinked {
+        tracing::warn!(
+            path = %orphan.display(),
+            %cause,
+            %error,
+            "refusing to delete an orphaned worktree directory: a link inside it could not be unlinked"
+        );
+        return false;
     }
 
     if let Err(error) = tokio::fs::remove_dir_all(orphan).await {

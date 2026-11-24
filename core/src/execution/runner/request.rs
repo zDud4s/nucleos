@@ -65,21 +65,10 @@ pub struct TurnCounter {
 impl TurnCounter {
     /// Folds one line in, and answers whether it began a response this counter had not seen yet.
     pub fn line(&mut self, line: &str) -> bool {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-            return false;
-        };
-        let began = match value.get("type").and_then(serde_json::Value::as_str) {
-            Some("turn.completed") => true,
-            Some("assistant") => match value
-                .get("message")
-                .and_then(|message| message.get("id"))
-                .and_then(serde_json::Value::as_str)
-            {
-                Some(id) => self.seen.insert(id.to_string()),
-                None => true,
-            },
-            _ => false,
-        };
+        // Read through the engine's own parser: what counts as a response is a fact about its events
+        // (`fold::began_a_response`), so an engine with a parser is under the ceiling with no edit here.
+        let (engine, events) = super::fold::events_of(line);
+        let began = super::fold::began_a_response(engine, &events, line, &mut self.seen);
         if began {
             self.count = self.count.saturating_add(1);
         }

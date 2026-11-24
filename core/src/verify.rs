@@ -9,6 +9,7 @@
 
 pub mod batch;
 pub mod bisect;
+pub mod cancel;
 pub mod exec;
 pub mod failures;
 pub mod fingerprint;
@@ -31,6 +32,7 @@ pub mod store;
 pub mod supersede;
 
 mod caller;
+mod finish_retry;
 mod live;
 mod resolve;
 mod scope_gate;

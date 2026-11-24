@@ -2170,6 +2170,8 @@ mod tests {
 
     /// An unchanged reading must not be written again, and a changed one must be. A trigger counts
     /// the writes that reach the row, since the stored values alone cannot tell a skip from a rewrite.
+    /// It watches the reading's own columns only: the insert-time `machine_id` stamp is an UPDATE too,
+    /// but it is not a rewrite of the reading.
     #[tokio::test]
     async fn an_unchanged_reading_is_not_rewritten_and_a_changed_one_is() {
         let pool = pool().await;
@@ -2178,7 +2180,8 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "CREATE TRIGGER count_quota_writes AFTER UPDATE ON quota_readings
+            "CREATE TRIGGER count_quota_writes AFTER UPDATE OF
+                 used_fraction, resets_at, fidelity, stale, read_at ON quota_readings
              BEGIN INSERT INTO quota_writes VALUES (1); END",
         )
         .execute(&pool)

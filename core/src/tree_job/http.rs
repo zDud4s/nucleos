@@ -182,6 +182,7 @@ pub fn branch_admission(
     }
     let checked = check_admission(book, manifest, layer, free_disk_gb - growth_gb, floor_gb);
     let disk_only = checked.disk_only && !capped;
+    let waitable = checked.waitable && !capped; // the cap lifts only when a branch ends
     reasons.extend(checked.reasons);
     if !reasons.is_empty() && growth_gb > 0.0 {
         reasons.push(format!(
@@ -193,6 +194,7 @@ pub fn branch_admission(
         cost_gb: checked.cost_gb,
         reasons,
         disk_only,
+        waitable,
     }
 }
 
@@ -654,6 +656,7 @@ async fn get_tree(
         "manifest": manifest,
         "nodes": nodes,
         "start_refusals": start_refusals,
+        "pending_starts": crate::tree_job::start_log::pending_starts_view(&job.manifest),
         "open_decisions": open_decisions,
     })))
 }
@@ -755,6 +758,8 @@ async fn post_abandon(
         .map_err(store_refusal)?;
     super::obsolete::close_tree_logged(&state.pool, &id, &super::obsolete::tree_end_reason(&job))
         .await;
+    // An abandoned `fix/ticket-N` tree gives ticket N back to the launcher.
+    super::ticket_end::on_tree_abandoned(&state.pool, &job).await;
     Ok(Json(json!({
         "id": id, "state": job.state, "finish": finish,
         "dropped_branches": dropped, "dropped_pending_starts": pending,
@@ -887,7 +892,9 @@ async fn post_branch(
     );
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
-        let mut refusal = json!({ "error": error, "reasons": admission.reasons });
+        let waitable = admission.waitable;
+        let mut refusal =
+            json!({"error": error, "reasons": admission.reasons, "waitable": waitable});
         if admission.disk_only {
             // `branch_start` reads this to remember the start for the driver to retry.
             refusal["disk_only"] = json!(true);
@@ -3070,6 +3077,35 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK, "{body:?}");
         assert_eq!(body["start_refusals"], json!([refusal]));
+        assert_eq!(body["pending_starts"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn get_tree_lists_pending_starts_oldest_first() {
+        let state = test_state().await;
+        seed_one_branch(&state.pool, "queued").await;
+        let mut job = loaded(&state.pool, JOB).await;
+        job.manifest.extra.insert(
+            "pending_starts".to_owned(),
+            json!({
+                "no-stamp": { "layer": "code" },
+                "late": { "queued_at": "2026-11-21T10:00:00Z", "reason": "no free slot" },
+                "early": { "queued_at": "2026-11-21T09:00:00Z" },
+            }),
+        );
+        store::update(&state.pool, &job).await.unwrap();
+
+        let (status, body) = get(&app(&state), &format!("/trees/{JOB}")).await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(
+            body["pending_starts"],
+            json!([
+                { "name": "early", "since": "2026-11-21T09:00:00Z", "reason": null },
+                { "name": "late", "since": "2026-11-21T10:00:00Z", "reason": "no free slot" },
+                { "name": "no-stamp", "since": null, "reason": null },
+            ])
+        );
     }
 
     async fn seed_decision(pool: &SqlitePool, id: &str, node: &str, question: &str, status: &str) {
@@ -3795,10 +3831,10 @@ mod tests {
             .unwrap()
     }
 
-    /// Gap 3. A start the disk alone refuses is remembered and asked about once, without parking
-    /// the caller; the agent still gets its 409.
+    /// A start the disk alone refuses is a congestion wait: remembered and answered 200 `pending`,
+    /// with no owner decision and nobody parked.
     #[tokio::test]
-    async fn branch_start_refused_for_disk_alone_records_a_pending_start_and_asks_once() {
+    async fn branch_start_refused_for_disk_alone_records_a_pending_start_without_asking() {
         let state = test_state().await;
         seed_job(
             &state.pool,
@@ -3817,7 +3853,8 @@ mod tests {
             branch_start_body("big", HUGE_LAYER),
         )
         .await;
-        assert_error(&first, StatusCode::CONFLICT);
+        assert_eq!(first.0, StatusCode::OK, "{:?}", first.1);
+        assert_eq!(first.1["pending"], json!(true), "{:?}", first.1);
 
         // The pending start is stored under the manifest, with the body to replay.
         let job = loaded(&state.pool, JOB).await;
@@ -3829,33 +3866,18 @@ mod tests {
         assert_eq!(record["prompt"], json!("Do not run."), "{record}");
         assert_eq!(record["paths"], json!([CODE_PATH]), "{record}");
 
-        // One open decision on this tree and one feed line; nobody is parked.
-        assert_eq!(
-            table_rows(&state.pool, "decisions").await,
-            decisions_before + 1
-        );
-        let open: Vec<(String, String)> =
-            sqlx::query_as("SELECT tree_id, status FROM decisions WHERE tree_id IS NOT NULL")
-                .fetch_all(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(open, vec![(JOB.to_owned(), "open".to_owned())]);
-        let lines: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM feed WHERE kind = 'work_tree_parked'")
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(lines, 1);
+        // No decision is opened and nobody is parked.
+        assert_eq!(table_rows(&state.pool, "decisions").await, decisions_before);
         assert!(job.manifest.branches.values().all(|b| b.state != "parked"));
 
-        // The same refusal again keeps one record and asks no second time.
+        // The same refusal again keeps one record.
         let again = post(
             &app,
             &branch_start_uri(JOB),
             branch_start_body("big", HUGE_LAYER),
         )
         .await;
-        assert_error(&again, StatusCode::CONFLICT);
+        assert_eq!(again.0, StatusCode::OK, "{:?}", again.1);
         let job = loaded(&state.pool, JOB).await;
         assert_eq!(
             job.manifest.extra["pending_starts"]
@@ -3864,10 +3886,7 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(
-            table_rows(&state.pool, "decisions").await,
-            decisions_before + 1
-        );
+        assert_eq!(table_rows(&state.pool, "decisions").await, decisions_before);
     }
 
     /// A refusal that is not the disk's alone stays exactly as it is today: nothing is stored.

@@ -604,6 +604,12 @@ pub(super) struct RecordParams {
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VerifyCancelParams {
+    /// The verify unit's id (a `verify_runs` row, as listed in a ticket's units).
+    pub(super) id: i64,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct VerifyStatusParams {
     /// The ticket `verify` gave back.
     pub(super) ticket: i64,
@@ -623,14 +629,6 @@ pub(super) struct VerifyQueueParams {
     pub(super) include_finished: Option<bool>,
     /// At most this many units (default 50, at most 200).
     pub(super) limit: Option<i64>,
-}
-
-#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub(super) struct VerifyCancelParams {
-    /// A unit id, as `verify_queue` lists it under `unit`.
-    pub(super) unit: Option<i64>,
-    /// A ticket id (what `verify_status` takes): cancels every open unit of it.
-    pub(super) ticket: Option<i64>,
 }
 
 /// Shared shape of three of the four project reads: a listing, a file's contents, and a diff all
@@ -779,6 +777,14 @@ pub(super) struct NodeActiveParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct TaskListParams {
+    /// A task id: only that task, in full (parked ones too).
+    pub(super) id: Option<i64>,
+    /// `true`: full rows (detail cut to 2000 chars) instead of one line each.
+    pub(super) detail: Option<bool>,
+    /// Comma-separated extras: `tasks` adds the declared tasks, `parked` the parked tickets.
+    pub(super) include: Option<String>,
+    /// At most this many lines or rows (default 50).
+    pub(super) limit: Option<u32>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
 }

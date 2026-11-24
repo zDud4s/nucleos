@@ -36,12 +36,32 @@ fn engine_or_active(runner: Option<String>) -> String {
     })
 }
 
+/// The limit a run's stream ended on: the engine's own classification (window and reset as the
+/// provider words them), else the normalised `RateLimited` event, which an engine's parser may
+/// raise without the provider adapter knowing the wording. The event carries no window, so it is
+/// a plain rate-limit mark, or a usage-sized one when it names a reset.
+pub(super) fn limit_hit(engine: &str, stdout: &str) -> Option<crate::accounts::provider::LimitHit> {
+    use crate::accounts::adapters::RATE_LIMIT_WINDOW;
+    if let Some(hit) = crate::accounts::adapters::adapter_for(engine)
+        .and_then(|adapter| adapter.classify_failure(stdout, ""))
+    {
+        return Some(hit);
+    }
+    crate::engines::fold::rate_limited(engine, stdout).map(|reset_at| {
+        crate::accounts::provider::LimitHit {
+            window: reset_at.is_none().then(|| RATE_LIMIT_WINDOW.to_owned()),
+            resets_at: reset_at,
+        }
+    })
+}
+
 /// Whether a failed node's stream says the account hit a usage limit (on the active engine). Such a
 /// node judged nothing, like one that never reached the API, so a sequential node owes a retry,
 /// on another account or after the reset.
 pub(super) fn failed_on_account_limit(stdout: &str) -> bool {
-    crate::accounts::adapters::adapter_for(&engine_or_active(None))
-        .is_some_and(|adapter| adapter.classify_failure(stdout, "").is_some())
+    let engine = engine_or_active(None);
+    crate::accounts::adapters::adapter_for(&engine).is_some()
+        && limit_hit(&engine, stdout).is_some()
 }
 
 /// A sequential node (the review) is owed a retry after failing: a transient API error, or an
@@ -99,10 +119,10 @@ pub(super) async fn note_limit_of_run(
         return Ok(LimitOutcome::NotALimit);
     };
     let engine = engine_or_active(runner);
-    let Some(adapter) = crate::accounts::adapters::adapter_for(&engine) else {
+    if crate::accounts::adapters::adapter_for(&engine).is_none() {
         return Ok(LimitOutcome::NotALimit);
-    };
-    let Some(hit) = adapter.classify_failure(&stdout, "") else {
+    }
+    let Some(hit) = limit_hit(&engine, &stdout) else {
         return Ok(LimitOutcome::NotALimit);
     };
     let outcome = exhaust_and_repick(

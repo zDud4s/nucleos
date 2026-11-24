@@ -1,0 +1,77 @@
+import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+const daemon = vi.hoisted(() => ({ apiFetch: vi.fn() }));
+vi.mock("../data/client", async (original) => ({
+  ...(await original<typeof import("../data/client")>()),
+  ...daemon,
+}));
+
+import { renderWithQuery } from "../test/harness";
+import { CentralProjects } from "./CentralProjects";
+
+const answer = (over: Record<string, unknown> = {}) => ({
+  projects: [
+    {
+      project_uid: "u1",
+      slug: "alpha",
+      remote: null,
+      machines: [
+        { machine_id: "m1", name: "laptop" },
+        { machine_id: "m2", name: "desk" },
+      ],
+    },
+    { project_uid: "u2", slug: "bravo", remote: null, machines: [{ machine_id: "m1", name: "laptop" }] },
+  ],
+  synced_at: "2026-11-21T10:00:00Z",
+  pending: 3,
+  outdated: false,
+  ...over,
+});
+
+describe("CentralProjects", () => {
+  it("lists_each_project_once_with_one_label_per_machine", async () => {
+    daemon.apiFetch.mockResolvedValue(answer());
+    renderWithQuery(<CentralProjects />);
+    expect(await screen.findAllByText("alpha")).toHaveLength(1);
+    expect(screen.getAllByText("bravo")).toHaveLength(1);
+    expect(screen.getAllByText("laptop")).toHaveLength(2);
+    expect(screen.getAllByText("desk")).toHaveLength(1);
+  });
+
+  it("shows_no_prose_only_labels_and_the_sync_time_in_a_tip", async () => {
+    daemon.apiFetch.mockResolvedValue(answer());
+    renderWithQuery(<CentralProjects />);
+    await screen.findByText("alpha");
+    expect(screen.queryByText(/pending/)).toBeNull();
+    fireEvent.focus(screen.getByRole("button", { name: "Sync state" }));
+    expect(await screen.findByText(/3 pending/)).toBeTruthy();
+    expect(screen.getByText(/Synced/)).toBeTruthy();
+  });
+
+  it("renders_nothing_for_a_node_that_never_joined", async () => {
+    daemon.apiFetch.mockResolvedValue(answer({ projects: [], synced_at: null, pending: 0 }));
+    const { container } = renderWithQuery(<CentralProjects />);
+    await waitFor(() => expect(daemon.apiFetch).toHaveBeenCalled());
+    expect(container.textContent).toBe("");
+  });
+
+  it("an_outdated_node_shows_a_label_and_the_reason_in_a_keyboard_reachable_tip", async () => {
+    daemon.apiFetch.mockResolvedValue(answer({ outdated: true, outdated_reason: "protocol 1 is outside 2..=3" }));
+    renderWithQuery(<CentralProjects />);
+    const label = await screen.findByText("Outdated");
+    expect(label.getAttribute("title")).toBeNull();
+    act(() => label.parentElement!.focus());
+    expect(await screen.findByText("protocol 1 is outside 2..=3")).toBeTruthy();
+  });
+
+  it("keeps_the_last_list_while_a_refetch_fails", async () => {
+    daemon.apiFetch.mockResolvedValueOnce(answer());
+    const { queryClient } = renderWithQuery(<CentralProjects />);
+    await screen.findByText("alpha");
+    daemon.apiFetch.mockRejectedValue(new Error("down"));
+    await queryClient.refetchQueries({ queryKey: ["central", "projects"] });
+    expect(screen.getByText("alpha")).toBeTruthy();
+  });
+});
