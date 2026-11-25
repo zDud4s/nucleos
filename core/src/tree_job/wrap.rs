@@ -1934,6 +1934,8 @@ mod tests {
             seed_launch(&state, NODE).await;
             chain_links(&state, NODE, "died-old", retry_cap(Kind::Died)).await;
             answered_launch(&state, status, origin).await;
+            // The diagnose run was spent too, so the capped chain parks instead of diagnosing.
+            prior_link(&state, NODE, "rescue-old").await;
             seed_run(&state, 64, "interrupted").await;
 
             tick(&state).await;
