@@ -259,13 +259,12 @@ async fn step(
 /// Whether a tree launched for ticket `id` (`ticket-<id>-<attempt>`) has not finished yet. Every end
 /// of a tree (landing, abandon, held) sets its state to `finished`.
 async fn ticket_tree_is_live(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
-    let found: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM tree_jobs WHERE id GLOB ? AND state != ?)",
-    )
-    .bind(format!("ticket-{id}-[0-9]*"))
-    .bind(crate::tree_job::model::JOB_TERMINAL_STATE)
-    .fetch_one(pool)
-    .await?;
+    let found: i64 =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tree_jobs WHERE id GLOB ? AND state != ?)")
+            .bind(format!("ticket-{id}-[0-9]*"))
+            .bind(crate::tree_job::model::JOB_TERMINAL_STATE)
+            .fetch_one(pool)
+            .await?;
     Ok(found != 0)
 }
 
