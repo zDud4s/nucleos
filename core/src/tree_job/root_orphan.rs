@@ -11,8 +11,151 @@
 
 use std::path::{Path, PathBuf};
 
-use super::open;
+use sqlx::SqlitePool;
+
+use super::model::{JOB_TERMINAL_STATE, Manifest};
+use super::open::{self, WORKTREES_DIR};
 use super::root::ROOT_BRANCH;
+
+/// Most worktrees one sweep removes: a backlog of leaks drains over a few passes instead of
+/// holding the GC task for one long one.
+const SWEEP_LIMIT: usize = 100;
+
+/// True when `git status --porcelain` shows a change that is the branch's own work. What the daemon
+/// itself writes into a worktree (`TREE_EXCLUDES`, which a tracked file keeps showing) and the
+/// project's links (`links`) do not count.
+pub(super) fn has_work_changes(porcelain: &str, links: &[String]) -> bool {
+    porcelain.lines().any(|line| {
+        let path = line.get(3..).unwrap_or("").trim().trim_matches('"');
+        let path = path.trim_end_matches('/');
+        let daemon_file = (path.starts_with(".nucleos-") && path.ends_with("report.md"))
+            || path == ".agents"
+            || path.starts_with(".agents/")
+            || path == "AGENTS.md"
+            || path == ".claude/settings.json"
+            || path == ".claude/hooks/ask_daemon.py"
+            || links.iter().any(|link| link.trim_end_matches('/') == path);
+        !daemon_file
+    })
+}
+
+/// Whether the worktree at `path` may go: its HEAD is `git_branch`, the branch is contained in the
+/// tree's feature branch or the project's current HEAD, and its status holds no work of its own.
+async fn finished_and_clean(
+    root: &str,
+    path: &Path,
+    git_branch: &str,
+    feature: &str,
+    links: &[String],
+) -> bool {
+    let text = open::path_text(path);
+    match open::git(&text, &["symbolic-ref", "--short", "HEAD"]).await {
+        Ok(head) if head == git_branch => {}
+        _ => return false,
+    }
+    match open::git(&text, &["status", "--porcelain"]).await {
+        Ok(porcelain) if !has_work_changes(&porcelain, links) => {}
+        _ => return false,
+    }
+    let reference = format!("refs/heads/{git_branch}");
+    for target in [format!("refs/heads/{feature}"), "HEAD".to_owned()] {
+        if open::git(root, &["merge-base", "--is-ancestor", &reference, &target])
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Removes the worktrees under `<project>/.claude/worktrees` that a tree is finished with: the
+/// branch is `merged` (or the tree is `finished`, which also takes its root worktree), git says
+/// the branch is contained in the feature branch or the project's HEAD, nothing but daemon files
+/// has changed in it, and it is at least `min_age` old. A worktree of a branch that is still
+/// moving (`open`, `building`, ...), a dirty one, an unmerged one and one with unreadable state
+/// all stay. Returns how many were removed. Fail open: every doubt leaves the directory, and a
+/// failure is logged and goes on to the next.
+///
+/// `tree_jobs` is the only registry of these worktrees (they have no `worktrees` row), so
+/// `gc_pass` never sees them; `run_gc` calls this beside it.
+pub async fn sweep_finished_worktrees(pool: &SqlitePool, min_age: std::time::Duration) -> usize {
+    let rows: Vec<(String, String, String)> =
+        match sqlx::query_as("SELECT id, state, manifest FROM tree_jobs")
+            .fetch_all(pool)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "tree worktree sweep: tree jobs unreadable");
+                return 0;
+            }
+        };
+    let mut removed = 0;
+    for (tree_id, job_state, manifest) in rows {
+        let Ok(manifest) = serde_json::from_str::<Manifest>(&manifest) else {
+            continue;
+        };
+        let finished = job_state == JOB_TERMINAL_STATE;
+        let root = PathBuf::from(&manifest.project_root);
+        let fence = root.join(WORKTREES_DIR);
+        // (worktree path, git branch) of each candidate.
+        let mut candidates: Vec<(PathBuf, String)> = manifest
+            .branches
+            .values()
+            .filter(|branch| finished || branch.state == "merged")
+            .filter_map(|branch| {
+                Some((
+                    PathBuf::from(branch.worktree.as_ref()?),
+                    branch.git_branch.clone()?,
+                ))
+            })
+            .collect();
+        if finished {
+            candidates.push((
+                open::worktree_path(&root, &tree_id, ROOT_BRANCH),
+                open::git_branch_name(&tree_id, ROOT_BRANCH),
+            ));
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        let root_text = open::path_text(&root);
+        let (_, links) = open::project_tree_config(&root_text).await;
+        let links: Vec<String> = links
+            .into_iter()
+            .filter(|name| open::safe_relative(name))
+            .collect();
+        let feature = manifest.feature_branch.as_str();
+        for (path, git_branch) in candidates {
+            if removed >= SWEEP_LIMIT {
+                return removed;
+            }
+            // Only a directory directly under this project's tree worktrees is ours to remove.
+            if path.parent() != Some(fence.as_path()) || path.symlink_metadata().is_err() {
+                continue;
+            }
+            let old_enough = path
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= min_age);
+            if !old_enough
+                || !finished_and_clean(&root_text, &path, &git_branch, feature, &links).await
+            {
+                continue;
+            }
+            open::discard_unbound_worktree(&root_text, &open::path_text(&path), Some(&git_branch))
+                .await;
+            if path.symlink_metadata().is_err() {
+                removed += 1;
+                tracing::info!(worktree = %path.display(), %git_branch, "removed a finished tree worktree");
+            }
+        }
+    }
+    removed
+}
 
 /// Removes the leftover root worktree of `tree_id` under `project_root`, then its git branch.
 /// Nothing is done when no worktree stands at the path. Best effort: a step that fails is logged
