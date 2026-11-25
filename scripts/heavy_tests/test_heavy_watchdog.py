@@ -98,7 +98,23 @@ class WatchdogCase(unittest.TestCase):
         return f"pathlib.Path({str(self.tmp / name)!r}).write_text(str(os.getpid()))\n"
 
     def read_pid(self, name: str) -> int:
-        return int((self.tmp / name).read_text())
+        # Under gate load the child may not have written its pid yet (or the file exists but is
+        # still empty, as write_text truncates before it writes): wait for it, don't assume it.
+        path = self.tmp / name
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                text = path.read_text().strip()
+            except FileNotFoundError:
+                text = ""
+            if text:
+                try:
+                    return int(text)
+                except ValueError:
+                    pass  # half-written; poll again
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{name} was not written with a pid within 30s in {self.tmp}")
+            time.sleep(0.05)
 
     def sleeper(self, before: str = "") -> Path:
         """A child that blocks at 0 CPU past any assertion, then exits with CHILD_EXIT."""
