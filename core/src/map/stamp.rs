@@ -1765,10 +1765,36 @@ mod tests {
             .expect("create a temporary directory")
     }
 
-    fn git_in(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
+    /// A git command isolated from the machine it runs on: no system or global config (no
+    /// `fsmonitor`, hooks, `gc` or template directory of whoever runs the suite), a fixed identity
+    /// and commit date from the environment, so the fixture needs no `git config` spawns and two
+    /// runs make the same commit ids.
+    fn isolated_git(dir: &Path) -> Command {
+        let mut command = Command::new("git");
+        command
             .arg("-C")
             .arg(dir)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.join(".no-global-gitconfig"))
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@x")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@x")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000");
+        command
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let status = isolated_git(dir)
             .args(args)
             .status()
             .expect("git should start");
@@ -1778,9 +1804,7 @@ mod tests {
     /// What one git command printed, for the assertions that check this module's answer against a
     /// **second, independent** computation of the same hash rather than against its own output.
     fn git_says(dir: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(dir)
+        let output = isolated_git(dir)
             .args(args)
             .output()
             .expect("git should start");
@@ -1801,9 +1825,12 @@ mod tests {
     fn repository(prefix: &str) -> tempfile::TempDir {
         let dir = scratch(prefix);
         git_in(dir.path(), &["init", "-q"]);
-        git_in(dir.path(), &["config", "user.email", "test@x"]);
-        git_in(dir.path(), &["config", "user.name", "test"]);
-        git_in(dir.path(), &["config", "core.autocrlf", "false"]);
+        // The repository-local config, written directly: three `git config` spawns saved per fixture,
+        // and the digest under test (which runs git with the ambient environment) still sees it.
+        let config = dir.path().join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).expect("read the new repository's config");
+        text.push_str("[user]\n\temail = test@x\n\tname = test\n[core]\n\tautocrlf = false\n");
+        std::fs::write(&config, text).expect("write the repository's config");
         dir
     }
 
