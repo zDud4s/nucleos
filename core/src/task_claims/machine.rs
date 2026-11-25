@@ -222,6 +222,35 @@ pub async fn open_conflict_tickets(
     Ok(reported)
 }
 
+/// Opens `conflict:<source>-><target>` for a tree landing that conflicts and that no resolver took
+/// within the grace. The detail carries the landing's `request_id`; the same request seen again
+/// adds no new report (`sig`). Fail-soft on keys: branches that make no key open nothing.
+pub async fn open_landing_conflict(
+    pool: &SqlitePool,
+    project_id: &str,
+    source: &str,
+    target: &str,
+    request_id: i64,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let Some(key) = conflict_key(source, target) else {
+        return Ok(false);
+    };
+    let ids = format!("[{request_id}]");
+    let sig = report_gate::sig_of(&[project_id, source, target, ids.as_str()]);
+    open_machine_ticket(
+        pool,
+        project_id,
+        key,
+        format!("landing {source} into {target} conflicts and no resolver took it"),
+        json!({ "request_ids": [request_id], "request_id": request_id, "sig": sig }),
+        Vec::new(),
+        now,
+    )
+    .await?;
+    Ok(true)
+}
+
 /// Closes `conflict:<source>-><target>` after a merge of exactly those branches succeeded.
 /// `false` when there was no live ticket for it.
 pub async fn close_conflict(
@@ -235,6 +264,68 @@ pub async fn close_conflict(
         return Ok(false);
     };
     close_machine_ticket(pool, project_id, &key, "merge succeeded", now).await
+}
+
+/// The `(project, source, target)` of the merge request `request_id`, when it is a merge.
+pub async fn merge_of_request(
+    pool: &SqlitePool,
+    request_id: i64,
+) -> sqlx::Result<Option<(String, String, String)>> {
+    let row: Option<(String, String, String)> =
+        sqlx::query_as("SELECT project_id, op, args FROM vcs_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(
+        row.and_then(|(project, op, args)| match Op::from_stored(&op, &args) {
+            Ok(Op::Merge { source, target }) => Some((
+                project,
+                source.as_str().to_owned(),
+                target.as_str().to_owned(),
+            )),
+            _ => None,
+        }),
+    )
+}
+
+/// Opens `conflict:<source>-><target>` for one landing the tree gave up waiting on a resolver for.
+/// It runs before the row is settled (a settled row is no longer an escalated merge, so
+/// [`open_conflict_tickets`] would never see it). `false` when the request is not a merge.
+pub async fn open_land_conflict(
+    pool: &SqlitePool,
+    request_id: i64,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let Some((project_id, source, target)) = merge_of_request(pool, request_id).await? else {
+        return Ok(false);
+    };
+    let Some(key) = conflict_key(&source, &target) else {
+        return Ok(false);
+    };
+    let sig = report_gate::sig_of(&[project_id.as_str(), source.as_str(), target.as_str()]);
+    open_machine_ticket(
+        pool,
+        &project_id,
+        key,
+        format!("landing {source} into {target} conflicts and no resolver took it"),
+        json!({ "request_ids": [request_id], "landing": true, "sig": sig }),
+        Vec::new(),
+        now,
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Closes the conflict ticket of the landing request `request_id` once it landed.
+pub async fn close_land_conflict(
+    pool: &SqlitePool,
+    request_id: i64,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let Some((project_id, source, target)) = merge_of_request(pool, request_id).await? else {
+        return Ok(false);
+    };
+    close_conflict(pool, &project_id, &source, &target, now).await
 }
 
 /// `group` as the crate part of a `fmt:` key: lowercased, and every character outside

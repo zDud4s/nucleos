@@ -424,6 +424,7 @@ the contract, not a snapshot.
 | `tree_job/after.rs` | A tree job that waits for another tree to land (`after` in `POST /trees`): the mark in `manifest.extra`, the pure evaluation of a predecessor, the D5 launch rules and `release`, called by the driver before `root_pending::retry`. |
 | `tree_job/ghosts.rs` | The branches a refused start left behind: `is_ghost_of` (PURE), `same_shape`, and `clear_ghosts`, which takes them out of the way of a later start by the same caller. |
 | `tree_job/driver.rs` | The tree-job driver tick: advances every unfinished job one step per pass (gate a reported branch, fix a red one, queue or settle a merge, close finished nodes, land). |
+| `tree_job/land_conflict.rs` | A tree landing that conflicts with the integration branch (ticket #245): the grace keyed to the land request id, one attempt plus an in-tree resolve-conflict run when it runs out, and the `conflict:<feature>-><integration>` ticket. |
 | `tree_job/ticket_end.rs` | The end of a ticket's tree: closes the ticket (fixed by <tree id>) when its tree lands, reopens it when the tree is abandoned or its landing is held. Fail-open. |
 | `tree_job/no_change_auto_tests.rs` | Tests for dropping a branch whose work is already on its merge target (`present_on_base`). |
 | `tree_job/wrap_auto_tests.rs` | Tests for closing a node that kept ending as done when its branch has commits and a report (`finished_despite_ending`). |
