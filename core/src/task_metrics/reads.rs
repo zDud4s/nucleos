@@ -64,6 +64,10 @@ fn median(sorted: &[f64]) -> f64 {
     }
 }
 
+/// One `task_metrics` row as selected: id, size class, requested_at, integrated_at, tokens,
+/// cost_usd, memory_in_budget.
+type RawRow = (String, String, String, String, i64, f64, Option<i64>);
+
 /// The metrics of `project_id`'s tasks integrated in `[from, to)`, grouped by size class. A task
 /// with an unreadable timestamp or an unknown class is left out rather than guessed.
 pub async fn window_metrics(
@@ -72,7 +76,7 @@ pub async fn window_metrics(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> sqlx::Result<WindowMetrics> {
-    let rows: Vec<(String, String, String, String, i64, f64, Option<i64>)> = sqlx::query_as(
+    let rows: Vec<RawRow> = sqlx::query_as(
         "SELECT id, size_class, requested_at, integrated_at, tokens, cost_usd, memory_in_budget \
          FROM task_metrics WHERE project_id = ? AND integrated_at IS NOT NULL",
     )
