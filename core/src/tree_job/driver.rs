@@ -1086,6 +1086,12 @@ async fn merge(
         return Ok(());
     }
     let repo = repo_of(pool, job).await?;
+    if matches!(
+        super::merge_gate::before_submit(state, job, name, node.as_deref(), &repo, parks).await?,
+        super::merge_gate::Gate::Done
+    ) {
+        return Ok(());
+    }
     submit_merge(pool, &repo, job, name, Origin::Daemon)
         .await
         .map_err(|e| e.to_string())?;
