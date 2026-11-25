@@ -477,6 +477,8 @@ the contract, not a snapshot.
 | `conductor/unresolved.rs` | Counts the sweep ticks a handoff continuation's launch key stays reserved without a run (`node_watchdog.unresolved_ticks`); at 3 it clears the reservation and writes a feed line. |
 | `conductor/http.rs` | Stub, not implemented yet: the conductor's HTTP routes. |
 | `spec_backlog/mod.rs` | Spec backlog (migration 0264): a registry of spec files, their criteria, dependencies and owner questions. Module root; declares the submodules. |
+| `backoff_store.rs` | Durable backoff state (`backoff_state`, migration 0334), keyed by (kind, key) with `attempts` and a wall-clock `next_allowed_at`: `get`, `record_failure` (upsert), `clear` and `BackoffState::backing_off(now)`. Kinds `spec_backlog`, `resolver`, `fix`. Owns that table's SQL; the delay math stays with each caller. |
+| `spec_backlog/backoff.rs` | The sweep's per-project backoff after a failed finish pass, on `backoff_store` (kind `spec_backlog`, key project id): 60 s doubling to 1 h, so a restart keeps it. |
 | `spec_backlog/model.rs` | The spec backlog's closed vocabularies, the stable spec id and the registry's row types. |
 | `spec_backlog/store.rs` | The spec backlog's storage: reads and writes over the registry tables and the owner's decisions. |
 | `spec_backlog/scan.rs` | Discovery of spec files, which are read-only inputs to the backlog. |
