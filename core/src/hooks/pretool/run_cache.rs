@@ -61,6 +61,8 @@ pub(super) struct RunFacts {
     pub node: Option<NodeFacts>,
     /// The run's job was asked for by the owner (`jobs.rule_name IS NULL`).
     pub job_requested: bool,
+    /// The run is the conflict resolver of an escalated merge (`vcs_requests.resolution_run_id`).
+    pub resolution: bool,
 }
 
 struct Entry {
@@ -179,7 +181,8 @@ async fn load(pool: &SqlitePool, run_id: i64) -> Result<Option<RunFacts>, sqlx::
                 r.context_fill,
                 n.id AS node_id, n.root_id AS node_root, n.kind AS node_kind,
                 n.project_id AS node_project,
-                (SELECT 1 FROM jobs j WHERE j.id = r.job_id AND j.rule_name IS NULL) AS requested
+                (SELECT 1 FROM jobs j WHERE j.id = r.job_id AND j.rule_name IS NULL) AS requested,
+                (SELECT 1 FROM vcs_requests v WHERE v.resolution_run_id = r.id LIMIT 1) AS resolving
          FROM runs r LEFT JOIN work_nodes n ON n.run_id = CAST(r.id AS TEXT)
          WHERE r.id = ?",
     )
@@ -212,17 +215,21 @@ async fn load(pool: &SqlitePool, run_id: i64) -> Result<Option<RunFacts>, sqlx::
         context_fill: row.try_get("context_fill")?,
         node,
         job_requested: row.try_get::<Option<i64>, _>("requested")?.is_some(),
+        resolution: row.try_get::<Option<i64>, _>("resolving")?.is_some(),
     }))
 }
 
 /// `posttool::unrecognized_policy_for` over facts already read: the same two conditions, an
-/// unattended mode and a job the owner asked for, and `AsksAPerson` for everything else.
+/// unattended mode and a job the owner asked for, and `AsksAPerson` for everything else. A conflict
+/// resolver run counts as requested work too: the daemon started it for a merge the owner asked for.
 pub(super) fn unrecognized(
     facts: Option<&RunFacts>,
     mode: &str,
 ) -> crate::governance::classifier::Unrecognized {
     use crate::governance::classifier::Unrecognized;
-    if crate::execution::runs::runs_unattended(mode) && facts.is_some_and(|f| f.job_requested) {
+    if crate::execution::runs::runs_unattended(mode)
+        && facts.is_some_and(|f| f.job_requested || f.resolution)
+    {
         Unrecognized::MayBeConfined
     } else {
         Unrecognized::AsksAPerson
