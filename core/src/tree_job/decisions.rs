@@ -49,6 +49,89 @@ pub struct Decision {
     pub status: String,
 }
 
+/// Origins that never stand for the owner: the row's own default until somebody answers, and the
+/// automatic channels (the driver, the tree's orchestrator, the `auto_default` timer, a conflict
+/// resolver, the judge).
+const NON_OWNER_ORIGINS: &[&str] = &[
+    ORIGIN_AGENT,
+    "auto",
+    "driver",
+    "auto_default",
+    "resolver",
+    "judge",
+];
+
+/// THE predicate for "the owner answered": only a row that is `answered` by a human channel (the
+/// shell, the `decision_answer` MCP tool, the owner, telegram…) may hand an attempt ladder back as
+/// a fresh allowance. An open, obsolete (stale or superseded) or deleted decision, and one answered
+/// automatically, leave every ladder counter where it was. Every reset on a decision's status goes
+/// through here.
+pub fn is_owner_answer(decision: &Decision) -> bool {
+    decision.status == STATUS_ANSWERED
+        && decision
+            .origin
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|origin| !origin.is_empty() && !NON_OWNER_ORIGINS.contains(&origin))
+}
+
+/// [`is_owner_answer`] for the decision `id`; a decision that is gone is not an owner's answer.
+pub async fn owner_answered(pool: &SqlitePool, id: &str) -> Result<bool, String> {
+    let found: Option<Decision> = sqlx::query_as(
+        "SELECT id, tree_id, node_id, question, answer, origin, at, status FROM decisions \
+         WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(found.as_ref().is_some_and(is_owner_answer))
+}
+
+/// The `seq` of the node's latest `decision-<id>` launch whose decision the owner really answered,
+/// or 0. A launch an automatic answer, a stale decision or a deleted one started is skipped: the
+/// attempt ladders count the links after this seq.
+pub async fn last_owner_answer_seq(pool: &SqlitePool, node_id: &str) -> Result<i64, String> {
+    let launches: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT seq, key FROM tree_launches WHERE node_id = ? AND key LIKE 'decision-%' \
+         ORDER BY seq DESC",
+    )
+    .bind(node_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    for (seq, key) in launches {
+        if let Some(id) = key.strip_prefix("decision-")
+            && owner_answered(pool, id).await?
+        {
+            return Ok(seq);
+        }
+    }
+    Ok(0)
+}
+
+/// How many of the node's links keyed `<prefix>…` came after the owner's last real answer, the
+/// link `key` being replayed excluded: what an attempt ladder has already spent since then.
+pub async fn links_since_owner_answer(
+    pool: &SqlitePool,
+    node_id: &str,
+    prefix: &str,
+    key: &str,
+) -> Result<i64, String> {
+    let since = last_owner_answer_seq(pool, node_id).await?;
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tree_launches \
+         WHERE node_id = ? AND key LIKE ? AND key <> ? AND seq > ?",
+    )
+    .bind(node_id)
+    .bind(format!("{prefix}%"))
+    .bind(key)
+    .bind(since)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
 #[derive(Debug)]
 pub enum DecisionError {
     /// No row has this decision id.
@@ -2034,5 +2117,89 @@ mod tests {
         let branch = branch_of(&pool, BRANCH).await;
         assert_eq!(branch.state, "parked");
         assert_eq!(branch.park.unwrap()["decision_id"], json!(first.id));
+    }
+
+    // ----- the owner-answer predicate -----
+
+    /// A launch row under `key` for `NODE`, in the order of the calls.
+    async fn seed_launch(pool: &SqlitePool, key: &str) {
+        sqlx::query(
+            "INSERT INTO tree_launches (node_id, key, prompt, project_id, cwd, mode, created_at)
+             VALUES (?, ?, 'p', NULL, NULL, 'work', ?)",
+        )
+        .bind(NODE)
+        .bind(key)
+        .bind(CREATED)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn only_a_hand_answer_is_an_owner_answer() {
+        let answered = |origin: Option<&str>| row("d", T1, STATUS_ANSWERED, Some("x"), origin);
+        for owner in ["owner", "shell", "telegram", "browser", ORIGIN_CONDUCTOR] {
+            assert!(is_owner_answer(&answered(Some(owner))), "{owner}");
+        }
+        for auto in [
+            ORIGIN_AGENT,
+            "auto",
+            "driver",
+            "auto_default",
+            "resolver",
+            "judge",
+            "",
+            "  ",
+        ] {
+            assert!(!is_owner_answer(&answered(Some(auto))), "{auto:?}");
+        }
+        assert!(!is_owner_answer(&answered(None)));
+        // Whatever the origin, a decision that is not answered is no answer.
+        let open = row("d", T1, STATUS_OPEN, None, Some("owner"));
+        assert!(!is_owner_answer(&open));
+        let stale = row("d", T1, "obsolete", Some("x"), Some("owner"));
+        assert!(!is_owner_answer(&stale));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_decision_is_not_an_owner_answer() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[(BRANCH, "running", NODE)]).await;
+        seed_decision(
+            &pool,
+            &row("d-1", T1, STATUS_ANSWERED, Some("x"), Some("owner")),
+        )
+        .await;
+        assert!(owner_answered(&pool, "d-1").await.unwrap());
+
+        sqlx::query("DELETE FROM decisions WHERE id = 'd-1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!owner_answered(&pool, "d-1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_last_owner_answer_skips_auto_stale_and_deleted_launches() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[(BRANCH, "running", NODE)]).await;
+        assert_eq!(last_owner_answer_seq(&pool, NODE).await.unwrap(), 0);
+
+        for (id, status, origin) in [
+            ("d-owner", STATUS_ANSWERED, "shell"),
+            ("d-auto", STATUS_ANSWERED, "auto"),
+            ("d-stale", "obsolete", "owner"),
+        ] {
+            seed_decision(&pool, &row(id, T1, status, Some("x"), Some(origin))).await;
+        }
+        seed_launch(&pool, "decision-d-owner").await;
+        let owner_seq = last_owner_answer_seq(&pool, NODE).await.unwrap();
+        assert!(owner_seq > 0);
+
+        // Later launches of an automatic, a stale and a deleted decision do not move it.
+        seed_launch(&pool, "decision-d-auto").await;
+        seed_launch(&pool, "decision-d-stale").await;
+        seed_launch(&pool, "decision-d-gone").await;
+        assert_eq!(last_owner_answer_seq(&pool, NODE).await.unwrap(), owner_seq);
     }
 }

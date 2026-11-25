@@ -13,7 +13,7 @@
 # it on its own: a running copy refuses (exit 3) unless -Restart says to close it.
 #
 # Exit codes: 3 the shell is running and -Restart was not given, 4 build output missing,
-# 5 the copy stayed locked (retries and the rename-aside both failed);
+# 5 the copy stayed locked (retries and the rename-aside both failed), 6 the new shell exited at start;
 # a build failure exits with the build's own code; otherwise 0.
 #
 # Usage: powershell -File scripts/update-shell.ps1 [-RunDir D] [-Restart] [-NoBuild] [-NoStart]
@@ -128,12 +128,9 @@ if ($running.Count -gt 0) {
         Fail 3 "the shell is running from $Copy (pid $pids$byName); close it, or pass -Restart to close it here"
     }
     Write-Host "update-shell: closing the shell (pid $pids$byName)"
+    # No polite close first: on Windows closing the window only hides it to the tray (lib.rs,
+    # CloseAction::Hide), so CloseMainWindow never ends the process and only cost a 10 s wait.
     foreach ($r in $running) {
-        $proc = Get-Process -Id $r.ProcessId -ErrorAction SilentlyContinue
-        if ($null -ne $proc) { try { $proc.CloseMainWindow() | Out-Null } catch { } }
-    }
-    foreach ($r in $running) {
-        if (Wait-ProcessExit $r.ProcessId 10000) { continue }
         Stop-Process -Id $r.ProcessId -Force -ErrorAction SilentlyContinue
         # Stop-Process returns before the process is gone and the image lock released.
         if (-not (Wait-ProcessExit $r.ProcessId 10000)) {
@@ -189,5 +186,21 @@ Write-Host "update-shell: $Copy updated from $commit$dirty"
 
 # --- 4. start it ------------------------------------------------------------------------------
 if ($NoStart) { exit 0 }
-Start-Process -FilePath $Copy -WorkingDirectory $RunDir
+# The script stays until the new shell has its window: started from a freshly copied image, a
+# shell whose launcher exited while it was still loading quit at once with code 0 (seen
+# 2026-11-25, every time). Waiting for the window also catches a shell that dies at load.
+$started = Start-Process -FilePath $Copy -WorkingDirectory $RunDir -PassThru
+$deadline = [DateTime]::UtcNow.AddSeconds(30)
+while ([DateTime]::UtcNow -lt $deadline) {
+    Start-Sleep -Milliseconds 250
+    $started.Refresh()
+    if ($started.HasExited) {
+        Fail 6 ("the new shell (pid {0}) exited at start with code 0x{1:X}" -f $started.Id, $started.ExitCode)
+    }
+    if ($started.MainWindowHandle -ne [IntPtr]::Zero) {
+        Write-Host "update-shell: started the shell (pid $($started.Id))"
+        exit 0
+    }
+}
+Write-Warning "update-shell: the shell (pid $($started.Id)) is running but showed no window within 30 s"
 exit 0

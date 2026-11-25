@@ -14,7 +14,8 @@ use super::decisions::{ROOT_PARK_KEY, STATUS_OPEN};
 use super::driver::{GateVerdict, NotMeasured, Park, RESOLVER_GRACE};
 use super::final_verify::{FINAL_FIX_KEY, is_gate_red};
 use super::ladder::{self, Kind, Spent, Step};
-use super::landing::{LandSettlement, apply_gate_verdict, claim_land};
+use super::land_conflict;
+use super::landing::{LandSettlement, apply_gate_verdict};
 use super::model::JOB_TERMINAL_STATE;
 use super::store::{self, TreeJob};
 use crate::gate::GateOutcome;
@@ -36,6 +37,9 @@ pub(super) const LAND_ATTEMPTS_KEY: &str = "land_attempts";
 /// The key of `Manifest.extra` stamping (RFC 3339) when an escalated landing was first seen
 /// waiting on the conflict resolver.
 pub(super) const LAND_ESCALATED_SINCE: &str = "land_escalated_since";
+/// The key of `Manifest.extra` naming the landing request (`land_id`) the stamp above belongs to: a
+/// stamp of another request is a stale one and starts the grace again.
+pub(super) const LAND_ESCALATED_REQUEST: &str = "land_escalated_request";
 /// The key of `Branch.extra` naming the base's park decision a green dependent was announced for.
 pub(super) const BASE_WAIT_KEY: &str = "base_wait_noted";
 
@@ -372,7 +376,7 @@ pub(super) async fn apply_gate_answer(
 // ---- landing -----------------------------------------------------------------------------------
 
 /// The landing's attempt record, or an empty one.
-fn land_record(job: &TreeJob) -> serde_json::Map<String, Value> {
+pub(super) fn land_record(job: &TreeJob) -> serde_json::Map<String, Value> {
     job.manifest
         .extra
         .get(LAND_ATTEMPTS_KEY)
@@ -459,17 +463,22 @@ pub(super) async fn land_allowed(
         .and_then(Value::as_str)
         .map(str::to_owned);
     if let Some(asked) = asked {
-        match decision_status(pool, &asked).await?.as_deref() {
+        let status = decision_status(pool, &asked).await?;
+        match status.as_deref() {
             Some(STATUS_OPEN) => {}
-            Some(_) => {
+            Some(_) if super::decisions::owner_answered(pool, &asked).await? => {
                 job.manifest.extra.remove(LAND_ATTEMPTS_KEY);
                 // The answer is a fresh allowance for the fix of the integrated tip too.
                 job.manifest.extra.remove(FINAL_FIX_KEY);
+                // ... and for the grace of the next escalated landing: the grace of the answered
+                // park does not carry into the fresh allowance.
+                land_conflict::clear_grace(job);
                 persist(pool, job).await?;
                 return Ok(true);
             }
-            None => {
-                // The decision is gone: ask again.
+            // Gone, stale or answered automatically: no owner answered, so the counters stay.
+            Some(_) | None => {
+                // The decision is not the owner's answer: ask again.
                 record.remove("decision_id");
                 job.manifest
                     .extra
@@ -526,51 +535,24 @@ pub(super) async fn after_settle(
     let waiting = job.manifest.extra.contains_key("land_id");
     let outcome = match settled {
         LandSettlement::NotLanded { reason } if waiting => {
-            let since = job
-                .manifest
-                .extra
-                .get(LAND_ESCALATED_SINCE)
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            match since {
+            // The stamp belongs to one request id: another landing's stamp is no stamp.
+            match land_conflict::grace_since(job) {
                 None => {
-                    job.manifest
-                        .extra
-                        .insert(LAND_ESCALATED_SINCE.to_owned(), json!(now()));
+                    land_conflict::start_grace(job);
                     persist(pool, job).await
                 }
                 Some(since) if overdue(&since, RESOLVER_GRACE) => {
-                    match claim_land(pool, job).await.map_err(|e| e.to_string())? {
-                        LandSettlement::NotLanded { .. } => {
-                            job.manifest.extra.remove(LAND_ESCALATED_SINCE);
-                            let reason = format!(
-                                "the landing conflicts and no conflict resolver picked it up within {} minutes: {reason}",
-                                RESOLVER_GRACE.as_secs() / 60
-                            );
-                            set_land_record(job, LAND_ATTEMPTS, &reason);
-                            persist(pool, job).await?;
-                            parks.push((
-                                job.root_node_id.clone(),
-                                land_question(LAND_ATTEMPTS, &reason),
-                            ));
-                            Ok(())
-                        }
-                        // The resolver claimed it first, or it landed meanwhile.
-                        LandSettlement::Pending | LandSettlement::Finished { .. } => {
-                            job.manifest.extra.remove(LAND_ESCALATED_SINCE);
-                            persist(pool, job).await
-                        }
-                    }
+                    land_conflict::on_overdue(state, job, &reason, parks).await
                 }
                 Some(_) => Ok(()),
             }
         }
         LandSettlement::NotLanded { reason } => {
-            job.manifest.extra.remove(LAND_ESCALATED_SINCE);
+            land_conflict::clear_grace(job);
             count_land_attempt(pool, job, &reason, parks).await
         }
         LandSettlement::Pending => {
-            if job.manifest.extra.remove(LAND_ESCALATED_SINCE).is_some() {
+            if land_conflict::clear_grace(job) {
                 persist(pool, job).await?;
             }
             Ok(())
@@ -869,5 +851,97 @@ mod tests {
         assert!(waited <= GATE_LOAD_CAP_SECS);
         assert!(waited > GATE_LOAD_CAP_SECS - 600, "{waited}");
         assert_eq!(load_step(waits, waited), LoadStep::CapReached);
+    }
+
+    const AT: &str = "2026-11-24T10:00:00+00:00";
+
+    /// A spent landing ladder whose question is the decision `d-land`, stored in `status` with
+    /// `origin`; `None` for either leaves the decision out (deleted).
+    async fn spent_land_job(pool: &SqlitePool, decision: Option<(&str, &str)>) -> TreeJob {
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, parent_id, depth, kind, title, goal, status,
+                                     tree_job_id, created_at, updated_at)
+             VALUES ('root-1', 'root-1', NULL, 0, 'root', 'Root', 'goal', 'running', 'job-1', ?, ?)",
+        )
+        .bind(AT)
+        .bind(AT)
+        .execute(pool)
+        .await
+        .unwrap();
+        if let Some((status, origin)) = decision {
+            sqlx::query(
+                "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
+                 VALUES ('d-land', 'job-1', 'root-1', 'q', 'x', ?, ?, ?)",
+            )
+            .bind(origin)
+            .bind(AT)
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let mut manifest =
+            super::super::model::Manifest::new("job-1", "feat/tree", "Ship it", "C:/p", &[]);
+        manifest.extra.insert(
+            LAND_ATTEMPTS_KEY.to_owned(),
+            json!({ "count": LAND_ATTEMPTS, "at": AT, "reason": "r", "decision_id": "d-land" }),
+        );
+        manifest
+            .extra
+            .insert(FINAL_FIX_KEY.to_owned(), json!({ "count": 1 }));
+        let job = TreeJob {
+            id: "job-1".to_owned(),
+            root_node_id: "root-1".to_owned(),
+            project_id: None,
+            feature_branch: Some("feat/tree".to_owned()),
+            goal: "Ship it".to_owned(),
+            state: "open".to_owned(),
+            manifest,
+            contract: None,
+            created_at: AT.to_owned(),
+            updated_at: AT.to_owned(),
+        };
+        store::save(pool, &job).await.unwrap();
+        job
+    }
+
+    #[tokio::test]
+    async fn only_an_owner_answer_gives_the_landing_ladder_back() {
+        // Stale, deleted and automatically answered: the count stays and the owner is asked again.
+        for decision in [
+            Some(("obsolete", "owner")),
+            None,
+            Some(("answered", "auto")),
+            Some(("answered", "driver")),
+            Some(("answered", "auto_default")),
+        ] {
+            let pool = crate::testdb::fresh_pool().await;
+            let mut job = spent_land_job(&pool, decision).await;
+            let mut parks = Vec::new();
+            assert!(!land_allowed(&pool, &mut job, &mut parks).await.unwrap());
+            assert_eq!(
+                land_record(&job)["count"],
+                json!(LAND_ATTEMPTS),
+                "{decision:?}"
+            );
+            assert!(
+                job.manifest.extra.contains_key(FINAL_FIX_KEY),
+                "{decision:?}"
+            );
+            assert_eq!(parks.len(), 1, "{decision:?}");
+        }
+        // An answer by hand is a fresh allowance, for the final fix too.
+        for origin in ["owner", "shell"] {
+            let pool = crate::testdb::fresh_pool().await;
+            let mut job = spent_land_job(&pool, Some(("answered", origin))).await;
+            let mut parks = Vec::new();
+            assert!(land_allowed(&pool, &mut job, &mut parks).await.unwrap());
+            assert!(
+                !job.manifest.extra.contains_key(LAND_ATTEMPTS_KEY),
+                "{origin}"
+            );
+            assert!(!job.manifest.extra.contains_key(FINAL_FIX_KEY), "{origin}");
+            assert!(parks.is_empty(), "{origin}");
+        }
     }
 }

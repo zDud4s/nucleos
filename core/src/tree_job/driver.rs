@@ -510,7 +510,19 @@ async fn at_work(
                 return Ok(());
             }
         }
-        _ => return Ok(()),
+        // No report and no run yet: nothing to do until the node's run starts.
+        None => return Ok(()),
+        // A result this driver has no step for must not stall the branch silently.
+        Some(other) => {
+            tracing::warn!(
+                job = %job.id,
+                branch = name,
+                node = %node,
+                state = other,
+                "tree driver has no step for this node result: the branch is left as it is"
+            );
+            return Ok(());
+        }
     }
     // Rust the branch owns is formatted before its gate, so a rustfmt red does not happen.
     let owned_ctx = super::checkpoint_ctx::for_branch(job, name, false);
@@ -814,20 +826,8 @@ async fn red(
 
     let key = format!("{FIX_PREFIX}{run}");
     // The key being replayed is not a prior link. Only fixes after the owner's last answer
-    // (`decision-<id>` launch) count: an answer is a fresh allowance.
-    let prior: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tree_launches \
-         WHERE node_id = ? AND key LIKE ? AND key <> ? \
-           AND seq > COALESCE((SELECT MAX(seq) FROM tree_launches \
-                               WHERE node_id = ? AND key LIKE 'decision-%'), 0)",
-    )
-    .bind(&node)
-    .bind(format!("{FIX_PREFIX}%"))
-    .bind(&key)
-    .bind(&node)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    // (a `decision-<id>` launch of an owner answer) count: an answer is a fresh allowance.
+    let prior = decisions::links_since_owner_answer(pool, &node, FIX_PREFIX, &key).await?;
     let step = ladder::next_step(
         Kind::Fix,
         Spent {
@@ -1084,6 +1084,10 @@ async fn landing_step(
         }
         return super::retry::after_settle(state, job, settled, parks).await;
     }
+    // The resolve-conflict run of a conflicting landing is on: the landing waits for it.
+    if super::land_conflict::resolver_running(pool, job).await? {
+        return Ok(());
+    }
     if !root_is_done(pool, &job.root_node_id).await? {
         // A root that will never report `done` (dropped) with its work already on the
         // integration branch another way: the tree finishes as landed instead of waiting forever.
@@ -1231,8 +1235,8 @@ pub(super) mod tests {
     use crate::tree_job::node_run;
     use crate::tree_job::open::{self, StoredLaunch};
     use crate::tree_job::retry::{
-        GATE_ATTEMPTS, GATE_FAILURES, LAND_ATTEMPTS, LAND_ATTEMPTS_KEY, LAND_ESCALATED_SINCE,
-        gate_backing_off,
+        GATE_ATTEMPTS, GATE_FAILURES, LAND_ATTEMPTS, LAND_ATTEMPTS_KEY, LAND_ESCALATED_REQUEST,
+        LAND_ESCALATED_SINCE, gate_backing_off,
     };
     use crate::tree_job::store::{self, TreeJob};
     use crate::work_nodes;
@@ -2856,7 +2860,7 @@ pub(super) mod tests {
     }
 
     /// The `count` of the job's `land_attempts`.
-    async fn land_attempts(fx: &Fixture, job: &str) -> Option<i64> {
+    pub(crate) async fn land_attempts(fx: &Fixture, job: &str) -> Option<i64> {
         fx.job(job)
             .await
             .manifest
@@ -2926,7 +2930,7 @@ pub(super) mod tests {
     }
 
     /// An integration job whose landing the queue admits: `api` merged, the root done.
-    async fn landable_job(fx: &Fixture, job: &str) {
+    pub(crate) async fn landable_job(fx: &Fixture, job: &str) {
         assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
         fx.seed_job(job, vec![merged_branch("api", None)], Some("integration"))
             .await;
@@ -2934,7 +2938,7 @@ pub(super) mod tests {
     }
 
     /// Ends the job's queued landing as `status` with `reason`, as the queue would.
-    async fn end_the_landing(fx: &Fixture, job: &str, status: &str, reason: &str) {
+    pub(crate) async fn end_the_landing(fx: &Fixture, job: &str, status: &str, reason: &str) {
         let id = fx
             .job(job)
             .await
@@ -3027,11 +3031,26 @@ pub(super) mod tests {
             .manifest
             .extra
             .insert(LAND_ESCALATED_SINCE.to_owned(), json!(aged));
+        assert_eq!(
+            stored.manifest.extra[LAND_ESCALATED_REQUEST], stored.manifest.extra["land_id"],
+            "the stamp is keyed to the landing request"
+        );
         store::update(&fx.state.pool, &stored).await.unwrap();
         for _ in 0..3 {
             fx.tick(JOB, &gate).await;
         }
 
+        let tickets: Vec<String> =
+            sqlx::query_scalar("SELECT task_key FROM task_claims WHERE task_key LIKE 'conflict:%'")
+                .fetch_all(&fx.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            tickets.len(),
+            1,
+            "a conflict ticket was opened: {tickets:?}"
+        );
+        // No launch is stored for the root, so no tree resolver can start: the owner is asked.
         let questions = fx.open_questions(JOB, &root).await;
         assert_eq!(questions.len(), 1, "the owner is asked once: {questions:?}");
         assert!(
@@ -3053,6 +3072,45 @@ pub(super) mod tests {
         let parked = fx.job(JOB).await;
         assert!(!parked.manifest.extra.contains_key("land_id"));
         assert_eq!(parked.state, "open");
+    }
+
+    #[tokio::test]
+    async fn a_grace_stamped_for_another_landing_request_starts_again() {
+        const JOB: &str = "drv-land-stale-grace";
+        let fx = Fixture::new().await;
+        landable_job(&fx, JOB).await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        fx.tick(JOB, &gate).await;
+        end_the_landing(&fx, JOB, "escalated", "the landing conflicts").await;
+        fx.tick(JOB, &gate).await;
+        fx.tick(JOB, &gate).await;
+
+        // An overdue stamp left by an earlier landing request must not burn this one's grace.
+        let mut stored = fx.job(JOB).await;
+        let land_id = stored.manifest.extra["land_id"].as_i64().unwrap();
+        let aged = (chrono::Utc::now() - chrono::Duration::minutes(16)).to_rfc3339();
+        stored
+            .manifest
+            .extra
+            .insert(LAND_ESCALATED_SINCE.to_owned(), json!(aged));
+        stored
+            .manifest
+            .extra
+            .insert(LAND_ESCALATED_REQUEST.to_owned(), json!(land_id + 1000));
+        store::update(&fx.state.pool, &stored).await.unwrap();
+        for _ in 0..3 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        assert!(fx.open_questions(JOB, &root).await.is_empty());
+        let waiting = fx.job(JOB).await;
+        assert!(waiting.manifest.extra.contains_key("land_id"));
+        assert_eq!(
+            waiting.manifest.extra[LAND_ESCALATED_REQUEST],
+            json!(land_id)
+        );
+        assert_ne!(waiting.manifest.extra[LAND_ESCALATED_SINCE], json!(aged));
     }
 
     // ---- restart, connections, gates -------------------------------------------------------------

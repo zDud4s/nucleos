@@ -564,10 +564,38 @@ mod tests {
             .expect("create a temporary directory")
     }
 
-    fn git_in(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
+    /// A git command isolated from the machine it runs on: no system or global config (so no
+    /// `fsmonitor`, hooks, `gc`, `autocrlf` or template directory of whoever runs the suite), and an
+    /// identity and a fixed date from the environment, so no `git config` spawns are needed.
+    fn isolated_git(dir: &Path, when: i64) -> Command {
+        let stamp = format!("{when} +0000");
+        let mut command = Command::new("git");
+        command
             .arg("-C")
             .arg(dir)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.join(".no-global-gitconfig"))
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@x")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@x")
+            .env("GIT_AUTHOR_DATE", &stamp)
+            .env("GIT_COMMITTER_DATE", &stamp);
+        command
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let status = isolated_git(dir, OLD)
             .args(args)
             .status()
             .expect("git should start");
@@ -577,9 +605,6 @@ mod tests {
     fn repository(prefix: &str) -> tempfile::TempDir {
         let dir = scratch(prefix);
         git_in(dir.path(), &["init", "-q"]);
-        git_in(dir.path(), &["config", "user.email", "test@x"]);
-        git_in(dir.path(), &["config", "user.name", "test"]);
-        git_in(dir.path(), &["config", "core.autocrlf", "false"]);
         dir
     }
 
@@ -600,13 +625,8 @@ mod tests {
     /// disagree and mislead whoever reads the fixture with `git log` in hand.
     fn commit_at(root: &Path, message: &str, when: i64) {
         git_in(root, &["add", "-A"]);
-        let stamp = format!("{when} +0000");
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(root)
+        let status = isolated_git(root, when)
             .args(["commit", "-q", "-m", message])
-            .env("GIT_COMMITTER_DATE", &stamp)
-            .env("GIT_AUTHOR_DATE", &stamp)
             .status()
             .expect("git should start");
         assert!(status.success(), "commit {message} failed");
