@@ -392,13 +392,16 @@ export function AgentCard({
       as={as}
       className="agents-card"
       tier={tierOf(agent)}
-      provider={agent.engine}
+      provider={agent.engine ?? undefined}
       size={hero ? "hero" : "grid"}
       interactive={linked}
       mark={
-        <span role="img" title={`Engine: ${engineName(agent.engine)}`} aria-label={`Engine: ${engineName(agent.engine)}`}>
-          <ProviderMark provider={agent.engine} size={22} tone="brand" />
-        </span>
+        // A null engine means the router decides: there is no house to mark.
+        agent.engine === null ? undefined : (
+          <span role="img" title={`Engine: ${engineName(agent.engine)}`} aria-label={`Engine: ${engineName(agent.engine)}`}>
+            <ProviderMark provider={agent.engine} size={22} tone="brand" />
+          </span>
+        )
       }
       art={<span aria-hidden="true">{monogramOf(agent.name)}</span>}
       name={
@@ -646,7 +649,7 @@ export function draftFromAgent(agent: Agent): AgentDraft {
   };
 }
 
-function isAgentEngine(value: string): value is AgentEngine {
+function isAgentEngine(value: string | null): value is AgentEngine {
   return value === "claude" || value === "codex" || value === "local";
 }
 

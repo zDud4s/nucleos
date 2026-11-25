@@ -71,7 +71,8 @@ export interface Agent {
   /** One line. What a director reads to decide who gets the work. */
   speciality: string;
   prompt: string;
-  engine: string;
+  /** `null` when the router decides (package rows, or a user row that pins nothing). */
+  engine: string | null;
   /** `null` reads as the engine's default, never as a blank. */
   model: string | null;
   /** Capability ids the agent holds. */
