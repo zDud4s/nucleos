@@ -70,6 +70,7 @@ pub async fn close_settled_conflicts_at(
           WHERE settled.op = 'merge'
             AND settled.from_resolution = 0
             AND settled.settled_at IS NOT NULL
+            AND COALESCE(settled.settled_reason,'') <> 'tree-merge'
             AND NOT EXISTS (
                 SELECT 1 FROM vcs_requests AS open
                  WHERE open.project_id = settled.project_id
@@ -235,6 +236,27 @@ mod tests {
         .await
         .expect("the closed ticket's note");
         assert!(note.contains("settled:target-dead"), "note was {note:?}");
+    }
+
+    /// Ticket #250: a landing's conflict ticket stays open until the merge lands.
+    #[tokio::test]
+    async fn a_tree_merge_settled_conflict_keeps_its_ticket_while_an_ordinary_one_closes() {
+        let pool = crate::testdb::fresh_pool().await;
+        let tree_id = escalated_merge(&pool, "master", "nucleos/run-20").await;
+        let plain_id = escalated_merge(&pool, "master", "nucleos/run-21").await;
+        machine::open_conflict_tickets(&pool, 3, Utc::now())
+            .await
+            .unwrap();
+        let tree_key = conflict_key("master", "nucleos/run-20").unwrap();
+        let plain_key = conflict_key("master", "nucleos/run-21").unwrap();
+
+        vcs::settle(&pool, tree_id, "tree-merge").await.unwrap();
+        vcs::settle(&pool, plain_id, "target-dead").await.unwrap();
+        let closed = close_settled_conflicts_at(&pool, Utc::now()).await.unwrap();
+
+        assert_eq!(closed, 1);
+        assert!(live(&pool, &tree_key).await, "tree-merge keeps its ticket");
+        assert!(!live(&pool, &plain_key).await, "an ordinary settle closes");
     }
 
     #[tokio::test]
