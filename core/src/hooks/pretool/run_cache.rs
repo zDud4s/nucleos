@@ -222,6 +222,10 @@ pub(super) fn unrecognized(
     mode: &str,
 ) -> crate::governance::classifier::Unrecognized {
     use crate::governance::classifier::Unrecognized;
+    // A tree node runs unattended and cannot wait for a person, so it gets the node allowances.
+    if crate::execution::runs::runs_unattended(mode) && facts.is_some_and(|f| f.node.is_some()) {
+        return Unrecognized::TreeNode;
+    }
     if crate::execution::runs::runs_unattended(mode) && facts.is_some_and(|f| f.job_requested) {
         Unrecognized::MayBeConfined
     } else {

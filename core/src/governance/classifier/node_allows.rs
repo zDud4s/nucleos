@@ -16,7 +16,7 @@
 //! - `git fetch` of a named remote, which updates remote-tracking refs and nothing else;
 //! - a substitution that only looks up a ref (`$(git merge-base A B)`) inside a read-only git line.
 
-use super::leaf_allows::{heredoc_parts, write_target_ok};
+use super::leaf_allows::{has_ansi_c_or_locale_quote_outside_body, heredoc_parts, write_target_ok};
 use super::*;
 
 fn is_python(program: &str) -> bool {
@@ -97,7 +97,46 @@ pub(super) fn own_heavy_inner(segment: &str, cwd: Option<&Path>) -> Option<Strin
     if !plain || !only_simple_variables(options) {
         return None;
     }
+    // The broker is trusted to run commands, not another script of the workspace: the only python
+    // script it wraps is the invariant checker, judged on its own.
+    let wrapped = shell_words(inner);
+    if let [program, script, ..] = wrapped.as_slice()
+        && is_python(program)
+        && script.ends_with(".py")
+        && !is_own_invariants_run(inner, Some(cwd))
+    {
+        return None;
+    }
     leaf_self_check_scripts_intact(cwd, segment).then(|| inner.to_owned())
+}
+
+/// Whether `segment` is a python run of the worktree's own broker or invariant checker. A line that
+/// is one of those and was not admitted above (the copy differs from the main checkout's, or the
+/// options are not plain) must not fall back to the confinement rule, which sees a script inside
+/// the workspace.
+pub(super) fn runs_own_script(segment: &str, cwd: Option<&Path>) -> bool {
+    let Some(cwd) = cwd else {
+        return false;
+    };
+    let Some((program, rest)) = split_first_token(segment) else {
+        return false;
+    };
+    let Some((script, _)) = split_first_token(rest) else {
+        return false;
+    };
+    is_python(&program)
+        && (is_own_script(&script, cwd, "heavy.py")
+            || is_own_script(&script, cwd, "check_invariants.py"))
+}
+
+/// Whether `segment` is a `git fetch` (after an optional `-C <dir>`), whatever its arguments.
+pub(super) fn is_git_fetch(segment: &str) -> bool {
+    let words = shell_words(segment);
+    let strs: Vec<&str> = words.iter().map(String::as_str).collect();
+    matches!(
+        strs.as_slice(),
+        ["git", "fetch", ..] | ["git", "-C", _, "fetch", ..]
+    )
 }
 
 /// `python scripts/check_invariants.py` and nothing else on the line, the script being the
@@ -193,6 +232,10 @@ pub(super) fn without_inside_redirects(
         at += 1;
         let digits = token.len() - token.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         let after_fd = &token[digits..];
+        // An input redirect is never part of the shapes admitted here.
+        if !token.starts_with(['"', '\'']) && token.contains('<') {
+            return None;
+        }
         let Some(operator_end) = after_fd
             .starts_with(">>")
             .then_some(2)
@@ -227,7 +270,8 @@ pub(super) fn without_inside_redirects(
         }
         removed += 1;
     }
-    (removed > 0 && !kept.is_empty()).then(|| kept.join(" "))
+    // One file target per command: a second `>` is how a line hides a write behind the first.
+    (removed == 1 && !kept.is_empty()).then(|| kept.join(" "))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -246,8 +290,7 @@ pub(super) fn edit_verdict(
 ) -> Option<Segment> {
     let cwd = cwd?;
     if !matches!(shell, crate::command_reader::Shell::Posix)
-        || has_ansi_c_or_locale_quote(segment)
-        || has_ansi_c_or_locale_quote(command)
+        || has_ansi_c_or_locale_quote_outside_body(segment, command)
     {
         return None;
     }
@@ -264,11 +307,26 @@ pub(super) fn edit_verdict(
     let words = shell_words(segment);
     match words.first().map(String::as_str)? {
         "sed" => {
-            let files = sed_files(&words)?;
-            files
-                .iter()
-                .all(|path| write_target_ok(path, cwd, rules))
-                .then_some(Segment::ReadLocal)
+            let in_place = words[1..].iter().any(|word| {
+                word == "--in-place"
+                    || word.starts_with("--in-place=")
+                    || word.starts_with("-i")
+                    || (word.starts_with('-') && !word.starts_with("--") && word.contains('i'))
+            });
+            let refused = || {
+                Segment::Unrecognized(format!(
+                    "`{segment}` edits files in place with a script or target a node may not use"
+                ))
+            };
+            match sed_files(&words) {
+                Some(files) if files.iter().all(|path| write_target_ok(path, cwd, rules)) => {
+                    Some(Segment::ReadLocal)
+                }
+                // An in-place edit that is not the plain shape must not fall back to the
+                // confinement rule, which reads `s/a/b/e` or `-f script` as a path inside.
+                _ if in_place => Some(refused()),
+                _ => None,
+            }
         }
         program if is_python(program) => {
             let code = match words.as_slice() {
@@ -347,7 +405,10 @@ fn sed_script_is_plain(script: &str) -> bool {
     };
     let mut commands = 0;
     loop {
-        while chars.get(at).is_some_and(|c| c.is_whitespace() || *c == ';') {
+        while chars
+            .get(at)
+            .is_some_and(|c| c.is_whitespace() || *c == ';')
+        {
             at += 1;
         }
         if at >= chars.len() {
@@ -552,9 +613,9 @@ pub(super) fn substitution_is_a_ref_lookup(command: &str, segment: &str) -> bool
             return false;
         };
         let inner = &after[..end];
-        let plain = inner
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '/' | '~' | '^' | '@'));
+        let plain = inner.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '/' | '~' | '^' | '@')
+        });
         let lookup = inner.starts_with("git merge-base ") || inner.starts_with("git rev-parse ");
         if !plain || !lookup {
             return false;
@@ -638,13 +699,21 @@ mod tests {
         ] {
             allowed(&tree, command);
         }
-        asked_of_everyone_else(&tree, "python scripts/heavy.py -- cargo fmt -p core");
+        // `MayBeConfined` already allows any script that lies in the workspace (the confinement
+        // rule, unchanged), so only an interactive session is asked, and the helper's second
+        // verdict is not a fit here.
+        let (decision, class) = judge(
+            &tree,
+            "python scripts/heavy.py -- cargo fmt -p core",
+            Unrecognized::AsksAPerson,
+        );
+        assert_ne!(decision, "allow", "{class}");
         for command in [
             "python scripts/heavy.py -- python scripts/other.py",
             "python scripts/heavy.py --agent $(id) -- cargo fmt -p core",
             "python scripts/heavy.py --agent leaf-$N;x -- cargo fmt -p core",
             "python scripts/check_invariants.py --fix",
-            "python scripts/heavy.py -- cargo fmt -p core; echo $HOME",
+            "python scripts/heavy.py -- cargo fmt -p core; echo $(id)",
         ] {
             refused(&tree, command);
         }
@@ -792,10 +861,7 @@ mod tests {
         ] {
             allowed(&tree, command);
         }
-        asked_of_everyone_else(
-            &tree,
-            "git diff $(git merge-base origin/master HEAD)..HEAD",
-        );
+        asked_of_everyone_else(&tree, "git diff $(git merge-base origin/master HEAD)..HEAD");
         for command in [
             "git diff $(cat refs.txt)..HEAD",
             "git diff $(git merge-base a b; rm -rf x)..HEAD",
@@ -831,7 +897,15 @@ mod tests {
             assert!(sed_script_is_plain(script), "{script}");
         }
         for script in [
-            "", "s/a/b/e", "s/a/b/w f", "w f", "e ls", "r f", "s/a/b", "s/a/b/;w f", "y/a/b/",
+            "",
+            "s/a/b/e",
+            "s/a/b/w f",
+            "w f",
+            "e ls",
+            "r f",
+            "s/a/b",
+            "s/a/b/;w f",
+            "y/a/b/",
             "1,d",
         ] {
             assert!(!sed_script_is_plain(script), "{script}");

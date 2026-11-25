@@ -1735,17 +1735,32 @@ fn classify_segment(
         {
             return Segment::ReadLocal;
         }
+        // Not admitted above, so the copy differs from the main checkout's or the options are not
+        // plain: never let the confinement rule run it for pointing at a file in the workspace.
+        if node_allows::runs_own_script(segment, cwd) {
+            return Segment::Unrecognized(format!(
+                "`{segment}` runs a broker or checker script that is not the main checkout's"
+            ));
+        }
+        // `git fetch <remote>` for a tree node: remote-tracking refs only (`node_allows`). Asked
+        // before the worktree guard below, which refuses `git -C . fetch` for pointing elsewhere
+        // (`is_plain_git_fetch` keeps `-C` inside the workspace). Any other fetch (a refspec, a
+        // URL, a local path) is refused here rather than left to the confinement rule.
+        if node_allows::is_git_fetch(segment) {
+            return if node_allows::is_plain_git_fetch(segment, cwd) {
+                Segment::Confined
+            } else {
+                Segment::Unrecognized(format!(
+                    "`{segment}` fetches something other than a named remote"
+                ))
+            };
+        }
     }
 
     // Ticket #53: git aimed at another checkout, or committing on the main branch, from a node
     // worktree. Raw segment: `-C` and `-c` differ only by case.
     if let Some(why) = git_escapes_the_worktree(segment, cwd) {
         return Segment::Unrecognized(why);
-    }
-
-    // `git fetch <remote>` for a tree node: remote-tracking refs only (`node_allows`).
-    if unrecognized.is_tree_node() && node_allows::is_plain_git_fetch(segment, cwd) {
-        return Segment::Confined;
     }
 
     // Raw, not normalized: `normalize_command` lowercases, and a `cd` target is a path. Folding it
