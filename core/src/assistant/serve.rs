@@ -452,6 +452,7 @@ pub(super) fn spawn_live_process(
 }
 
 /// Starts a conversation's process, gathers the turn it was started with, and keeps it for the next.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn start_live_chat(
     runner: &std::sync::Arc<dyn crate::execution::runner::CommandRunner>,
     request: crate::execution::runner::RunRequest,
