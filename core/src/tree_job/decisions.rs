@@ -110,6 +110,28 @@ pub async fn last_owner_answer_seq(pool: &SqlitePool, node_id: &str) -> Result<i
     Ok(0)
 }
 
+/// How many of the node's links keyed `<prefix>…` came after the owner's last real answer, the
+/// link `key` being replayed excluded: what an attempt ladder has already spent since then.
+pub async fn links_since_owner_answer(
+    pool: &SqlitePool,
+    node_id: &str,
+    prefix: &str,
+    key: &str,
+) -> Result<i64, String> {
+    let since = last_owner_answer_seq(pool, node_id).await?;
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tree_launches \
+         WHERE node_id = ? AND key LIKE ? AND key <> ? AND seq > ?",
+    )
+    .bind(node_id)
+    .bind(format!("{prefix}%"))
+    .bind(key)
+    .bind(since)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())
+}
+
 #[derive(Debug)]
 pub enum DecisionError {
     /// No row has this decision id.
