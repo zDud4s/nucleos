@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// The configured role controls shared-machine work, independently of development-instance mode.
+pub(super) fn starts_channel_sidecar(
+    is_primary_instance: bool,
+    machine: &config::MachineConfig,
+) -> bool {
+    is_primary_instance && machine.role == config::MachineRole::Primary
+}
+
+/// Scheduled routine loops belong to the configured primary machine, not the development instance.
+pub(super) fn runs_scheduled_routine(machine: &config::MachineConfig) -> bool {
+    machine.role == config::MachineRole::Primary
+}
+
 /// The workflow library, with the built-in autopilot in it.
 ///
 /// **Seeding failing does not stop the daemon**, and that is the whole of the error handling here.

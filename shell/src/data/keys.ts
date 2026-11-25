@@ -179,6 +179,7 @@ export const keys = {
   central: {
     projects: ["central", "projects"] as const,
     machines: ["central", "machines"] as const,
+    cloneDefault: ["central", "clone-default"] as const,
   },
 
   notifications: {

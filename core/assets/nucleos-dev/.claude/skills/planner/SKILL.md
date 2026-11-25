@@ -96,7 +96,7 @@ Output caps by Size: small ≤40, medium ≤80, large ≤120 lines. Need more �
 - Smallest safe plan
 - Execution packet(s) — schema from `.nucleos/workflow/packets/execute.md`
 - Escalation trigger
-- Memory candidates — facts worth persisting to `<state_dir>/memory.md`
+- Memory candidates — facts worth recording with `memory_append`
 - Memory tags — own line: `Memory tags: [tag1, tag2]`. **Every tag must come from the closed
   `## Topic vocabulary` block at the top of `<state_dir>/memory.md`** — the orchestrator greps for
   exactly these, so an invented tag matches nothing and hands the next phase an empty memory

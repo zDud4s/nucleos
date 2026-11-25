@@ -8,7 +8,7 @@
 2. **Plan**: planner produces execution packet(s) using the schemas in `.nucleos/workflow/packets/`
 3. **Execute**: executor follows packet steps literally, fills Handoff section when done
 4. **Review**: reviewer checks Handoff output after the controller's single final verification (runs when Risk is `elevated` or Size is `medium`/`large` — see Rules 3 and 6)
-5. **Maintain**: update `<state_dir>/memory.md` and `<state_dir>/decisions.md` with discoveries
+5. **Maintain**: record discoveries with the `memory_append` and `decision_append` tools
 
 When an intent was required, review compares the execution Handoff against its `Outcome`. Any deviation is recorded as a `scope_creep` rework row (`mcp__nucleos__record`, kind `rework`) before the reviewer returns its verdict.
 
@@ -39,7 +39,7 @@ Two paths are not fixed in this text and are read from `.nucleos/workflow/projec
 |---|---|---|
 | **Workflow core** | `.nucleos/workflow/*.md` and `*.yaml`, `.claude/skills/*/SKILL.md`, `.claude/agents/wf-*.md` (the phase cockpits — the `tools:` line in each is the wall the harness enforces), `.agents/skills/*/SKILL.md` (the mirror a Codex controller reads FIRST, generated from `.claude/skills/` when the bundle is packaged; bridge skills `codex`/`claude` intentionally differ) | Read-only — materialized by the daemon from the bundle; changes only when the bundle version changes. |
 | **Packet schemas** | `.nucleos/workflow/packets/*.md` | **Read-only templates.** Phases READ + EMIT filled copies; never edit. |
-| **Project state** | `<state_dir>/project.yaml`, `<state_dir>/models.yaml`, `<state_dir>/pricing.yaml`, `<state_dir>/memory.md`, `<state_dir>/decisions.md` (+ `<state_dir>/memory-archive.md`, append-only by consolidation, never read by phases) | Mutable per task by `maintenance` + human edits. |
+| **Project state** | `<state_dir>/project.yaml`, `<state_dir>/models.yaml`, `<state_dir>/pricing.yaml`, `<state_dir>/memory.md`, `<state_dir>/decisions.md` (`memory.md`, `decisions.md` and `memory-archive.md` are generated from the entries store; the only writers are the `memory_append` and `decision_append` tools; the archive is never read by phases) | Mutable per task by `maintenance` + human edits (memory and decisions only through the tools). |
 | **Task instances** | `<state_dir>/plans/<date>-<slug>.md`, `<state_dir>/specs/<date>-<slug>.md` | New-file persistent copies for medium/large tasks; never overwrite. |
 
 Filled packets flow via stdin/temp files (see `dispatch.md`); never Edit/Write `.nucleos/workflow/packets/*.md` during a task — workflow violation.
