@@ -1181,7 +1181,7 @@ mod tests {
     use crate::verify::runs::PRIORITY_POSTGATE;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// How long a gate may show no progress before it is called hung. Each step is real work (git
     /// subprocesses, worktrees, SQLite) and the module's ~40 tests run in parallel, so on a loaded
