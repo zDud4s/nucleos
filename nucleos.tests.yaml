@@ -13,6 +13,8 @@ tests:
       # the gate, narrowed to that module's tests (their names start with the module path).
       select: cargo nextest run -p nucleos-base -p nucleos-core -p nucleos-app -p nucleos-daemon --no-fail-fast -E {filter}
       filters:
+        - paths: [sidecars/lib/channelkit/contract/**]
+          expr: 'test(/^channels::contract::conformance::/) | test(/^channels::conformance::/)'
         - paths: [core/src/channels/**]
           expr: 'test(/^channels::/)'
         - paths: [core/src/execution/job/**]
@@ -42,6 +44,7 @@ tests:
         - scripts/test-hook-filter.py
         - scripts/test-conductor-hook.py
         - scripts/test-agent-model-hook.py
+        - scripts/test-generated-context-hook.py
         - scripts/test-gates-summary.py
         - scripts/own-cargo-target.sh
         - scripts/test-own-cargo-target.py

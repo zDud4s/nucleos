@@ -55,6 +55,26 @@ pub(super) fn default_run_mode() -> String {
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CreateRunResponse {
     pub id: i64,
+    /// Things the caller should know about the run it just made; absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Warnings for a run asked for with `prompt` in `mode`: the prompt names the NucleOS verify tool
+/// but a run of this mode is launched without an MCP box, so the call would fail.
+pub(super) fn create_run_warnings(prompt: &str, mode: &str) -> Vec<String> {
+    let names_the_tool = prompt.contains("mcp__nucleos__")
+        || prompt.contains("`verify`")
+        || prompt.contains("verify_status");
+    if names_the_tool && !mode_has_verify_tool(mode) {
+        vec![format!(
+            "the prompt mentions the NucleOS verify tool, but a `{mode}` run has no MCP tools: \
+             the daemon runs the project gate after the run exits, and the run may run the \
+             project's own check commands directly"
+        )]
+    } else {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
@@ -604,6 +624,14 @@ pub async fn create_run(
         }
     }
 
+    // Another machine holds the project: this one is read-only for it (`central/readonly.rs`). A
+    // database that cannot answer must not stop local work on a guess.
+    if let Some(project) = req.project_id.as_deref()
+        && let Ok(Some(reason)) = crate::central::readonly::refusal(&state.pool, project).await
+    {
+        return Err((StatusCode::CONFLICT, reason));
+    }
+
     // **The project's autopilot mode, asked at the door — and until this line nothing here asked
     // it.** `grep -n 'autopilot::Mode' core/src/execution/runs.rs` returned nothing, while `POST /jobs` has
     // always refused a job for a project whose mode does not permit one. A job IS a chain of
@@ -680,6 +708,9 @@ pub async fn create_run(
         }
     }
 
+    // Computed before the request is moved into the run below.
+    let warnings = create_run_warnings(&req.prompt, &req.mode);
+
     // Uncancellable: the run row is INSERTed `running` before the worktree is provisioned, so
     // `git worktree add` holds that window open for as long as git takes. A request dropped inside
     // it strands a `running` worktree row with no task and no abort handle — `/cancel` answers 404,
@@ -721,7 +752,7 @@ pub async fn create_run(
         )
     })?;
 
-    Ok(Json(CreateRunResponse { id }))
+    Ok(Json(CreateRunResponse { id, warnings }))
 }
 
 /// Tags run `id` with the conversation that asked for it, when the request came from a chat turn.

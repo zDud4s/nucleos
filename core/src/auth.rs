@@ -104,9 +104,11 @@ pub enum Scope {
     /// worktree and read the ticket back, and the last files one workflow ledger record against
     /// that same worktree.
     ///
-    /// Nothing is lost by keeping it that narrow — only orchestrator turns are given an
-    /// `--mcp-config`, so a `worktree`, `shadow` or triage run has no daemon tool to call in the
-    /// first place. Everything such a run wants to do goes through the gate, which is the point.
+    /// Nothing is lost by keeping it that narrow — an `--mcp-config` goes only to orchestrator
+    /// turns, job and tree-node runs (their own box) and plain `worktree` runs (a restricted box:
+    /// `record`, `verify`, `verify_status`), so a `shadow`, `real`, triage or non-worktree run has
+    /// no daemon tool to call in the first place. Everything such a run wants to do goes through
+    /// the gate, which is the point.
     Run(i64),
     /// A sidecar's key, good for the routes that sidecar's pillar owns and nothing else.
     Service(Service),
@@ -202,6 +204,11 @@ const VERIFY_STATUS_ROUTE: &str = "/verify/status";
 /// `/verify`: the record is filed against the run's own worktree, which the daemon resolves and
 /// fences exactly as it does for verification — this table only lets the request in.
 const WORKFLOW_RECORD_ROUTE: &str = "/workflow/records";
+
+/// Append to the project's memory or decisions, or list them (`memory_append`, `decision_append`,
+/// `context_list`). Reached by a run for the reason it reaches `/workflow/records`: the daemon
+/// resolves the project from the run's own worktree.
+const CONTEXT_ROUTE: &str = crate::central::context::api::CONTEXT_ROUTE;
 
 /// The task-claim routes (`task_list`, `task_claim`, `task_release`, `task_done`, `task_report`,
 /// `task_decline`). A run reaches them for the reason it reaches `/verify`: the holder is the run
@@ -603,6 +610,7 @@ fn grants(scope: &Scope, method: &Method, path: &str, target: Target) -> bool {
                     || path == VERIFY_ROUTE
                     || path == VERIFY_STATUS_ROUTE
                     || path == WORKFLOW_RECORD_ROUTE
+                    || path == CONTEXT_ROUTE
                     || TASK_ROUTES.contains(&path))
         }
         Scope::Service(Service::Email) => listed(EMAIL_ROUTES),
@@ -810,7 +818,7 @@ const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
     ),
     (
         "central",
-        "the central role and node replication surface, control token or a node device only",
+        "the central role and node replication surface: the control token or a node device, plus an owner device on the two routes in `REMOTE_OWNER_ROUTES`",
     ),
     (
         "chats",
@@ -866,10 +874,10 @@ const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
 ];
 
 mod remote;
-#[cfg(test)]
-use remote::REMOTE_DEVICE_REFUSED_ROUTES;
 use remote::REMOTE_GATEWAY_ROUTES;
 pub use remote::{DEVICE_SESSION_HEADER, RemoteDevice, remote_device_permits};
+#[cfg(test)]
+use remote::{REMOTE_DEVICE_REFUSED_ROUTES, REMOTE_OWNER_ROUTES};
 mod grave;
 pub use grave::{GRAVE_ROUTES, is_grave};
 mod chat_door;
@@ -2640,6 +2648,31 @@ mod tests {
                 "vcs",
             ]
         );
+    }
+
+    /// The owner-device exception under `central` is exactly two routes, and `central` stays a
+    /// denied segment: the exception is the only way in.
+    #[test]
+    fn remote_owner_routes_are_exactly_the_two_and_sit_in_agent_only_central() {
+        assert_eq!(
+            REMOTE_OWNER_ROUTES,
+            [
+                (Method::POST, "/central/projects/{uid}/take"),
+                (Method::GET, "/central/clone-default"),
+            ]
+        );
+        for (_, route) in REMOTE_OWNER_ROUTES {
+            assert_eq!(
+                route.trim_start_matches('/').split('/').next(),
+                Some("central")
+            );
+        }
+        assert!(
+            REMOTE_AGENT_ONLY_SEGMENTS
+                .iter()
+                .any(|(segment, _)| *segment == "central")
+        );
+        assert!(REMOTE_DENIED_SEGMENTS.contains(&"central"));
     }
 
     /// `vcs` is open to devices (owner's call 2026-10-28) but still graded by level: a read-only
@@ -5315,6 +5348,24 @@ mod tests {
         assert!(!permits(&run, &Method::POST, "/verify/other"));
         assert!(!permits(&run, &Method::POST, "/verify/status/1"));
         assert!(!permits(&run, &Method::POST, "/workflow/records/1"));
+    }
+
+    /// A plain worktree run's box is pre-approved for `verify`, `verify_status` and `record` only,
+    /// and its key is what the box's daemon calls carry: the doors of the launch and work-node tools
+    /// that the same server still announces stay shut to it.
+    #[test]
+    fn a_run_key_is_refused_on_the_routes_a_plain_worktree_runs_box_may_not_use() {
+        let run = Scope::Run(1);
+        for (method, route) in [
+            (Method::POST, "/runs"),
+            (Method::GET, "/runs"),
+            (Method::POST, "/jobs"),
+            (Method::GET, "/jobs"),
+            (Method::POST, "/nodes/open"),
+            (Method::POST, "/verify/box/beat"),
+        ] {
+            assert!(!permits(&run, &method, route), "{method} {route}");
+        }
     }
 
     /// Ordering a verification spends the machine's CPU, so the keys that are read-only or

@@ -9492,6 +9492,23 @@ mod tests {
         assert_eq!(text.matches("verify_status").count(), 1, "{text}");
     }
 
+    /// A run launched with the verify tool is told to call it; a run without it is told the daemon
+    /// gates after it exits and that it may run the project's own checks, and is never pointed at
+    /// a tool it cannot call.
+    #[test]
+    fn refusal_text_follows_whether_the_run_has_the_verify_tool() {
+        let with_tool = verify_guard_refusal("worktree");
+        assert_eq!(with_tool, VERIFY_GUARD_REFUSAL);
+        assert!(with_tool.contains("mcp__nucleos__verify"), "{with_tool}");
+        for mode in ["shadow", "real", "triage"] {
+            let without = verify_guard_refusal(mode);
+            assert_eq!(without, VERIFY_GUARD_REFUSAL_NO_TOOL, "{mode}");
+            assert!(!without.contains("mcp__nucleos__"), "{without}");
+            assert!(without.contains("after you exit"), "{without}");
+            assert!(without.contains("check commands"), "{without}");
+        }
+    }
+
     /// Rule 3 of the shipped workflow bundle tells a session not to poll `verify_status`.
     #[test]
     fn bundle_rule3_has_no_poll_instruction() {

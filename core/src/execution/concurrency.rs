@@ -43,6 +43,9 @@ pub enum NoRoom {
     /// later push is accepted. The scheduler, jobs and resumes claim slots without HTTP, so the
     /// gate has to live here too.
     ProtocolOutdated,
+    /// Another machine holds this project (`central/readonly.rs`): this one is read-only for it
+    /// until the owner takes it back. The same reasoning as `ProtocolOutdated` puts it here.
+    ReadOnlyNode,
 }
 
 impl NoRoom {
@@ -58,6 +61,9 @@ impl NoRoom {
             Self::Draining => "the daemon is draining to install an update".to_owned(),
             Self::ProtocolOutdated => {
                 "this node's protocol is outdated for its central; update NucleOS".to_owned()
+            }
+            Self::ReadOnlyNode => {
+                "another machine holds this project, so this one is read-only for it".to_owned()
             }
         }
     }
@@ -230,6 +236,12 @@ async fn room_for_on(
         .is_some()
     {
         return Ok(Some(NoRoom::ProtocolOutdated));
+    }
+    if crate::central::readonly::refusal_on(&mut *conn, project_id)
+        .await?
+        .is_some()
+    {
+        return Ok(Some(NoRoom::ReadOnlyNode));
     }
     let house = house_limit_on(conn).await?;
     if slots_in_flight_on(conn).await? >= house {

@@ -2408,6 +2408,43 @@ def agent_model_decision(payload: dict):
     return None
 
 
+GENERATED_CONTEXT_FILES = ("memory.md", "decisions.md", "memory-archive.md")
+
+# The same sentence as `hooks/pretool/generated_context.rs`, which refuses a governed run's edit.
+GENERATED_CONTEXT_REFUSAL = (
+    "memory.md, decisions.md and memory-archive.md are generated from the project's context "
+    "entries and take no direct edits. Add a fact with the `memory_append` tool and a decision "
+    "with the `decision_append` tool; a correction is an append with `supersedes` (find the ids "
+    "with `context_list`)."
+)
+
+
+def generated_context_refusal(payload):
+    """The refusal sentence when a file-writing tool names one of the three generated files directly
+    under the project's state dir, else None. Every failure (no pointer, odd input) is no refusal."""
+    try:
+        if payload.get("tool_name") not in SCOPE_FENCED_TOOLS:
+            return None
+        tool_input = payload.get("tool_input")
+        cwd = payload.get("cwd")
+        if not isinstance(tool_input, dict) or not isinstance(cwd, str):
+            return None
+        state_dir = _workflow_state_dir(cwd)
+        if not state_dir:
+            return None
+        want = os.path.normcase(os.path.abspath(state_dir))
+        for key in ("file_path", "notebook_path"):
+            path = tool_input.get(key)
+            if not isinstance(path, str) or not path:
+                continue
+            full = os.path.normcase(os.path.abspath(os.path.join(cwd, path)))
+            if os.path.dirname(full) == want and os.path.basename(full) in GENERATED_CONTEXT_FILES:
+                return GENERATED_CONTEXT_REFUSAL
+    except Exception:
+        return None
+    return None
+
+
 def interactive_session(payload: dict) -> None:
     """A session a person opened. Answers to the conductor policy first (`conductor_gate`), then
     refuses queue operations; may add context. The one thing it ever approves is a call to one of the
@@ -2419,6 +2456,9 @@ def interactive_session(payload: dict) -> None:
     tool = payload.get("tool_name")
     session_id = payload.get("session_id")
     tool_input = payload.get("tool_input")
+    generated = generated_context_refusal(payload)
+    if generated:
+        deny(generated)
     # The node fence: an edit outside the paths of the work node this session drives is refused
     # with the daemon's sentence. Only the file-writing tools ask, and every failure lets it through.
     if tool in SCOPE_FENCED_TOOLS:

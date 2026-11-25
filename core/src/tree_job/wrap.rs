@@ -25,8 +25,8 @@ use super::ladder::{Kind, Spent, Step, next_step, retry_cap};
 use super::model::JOB_TERMINAL_STATE;
 use super::open::{DIED_PREFIX, WRAP_PREFIX, latest_launch, relaunch_node, run_is_live};
 use super::relaunch::{
-    BudgetGate, DECISION_PREFIX, QUOTA_PREFIX, TRANSIENT_PREFIX, WATCHDOG_PREFIX, budget_gate,
-    refusal_question, successor_key,
+    BudgetGate, QUOTA_PREFIX, TRANSIENT_PREFIX, WATCHDOG_PREFIX, budget_gate, refusal_question,
+    successor_key,
 };
 use super::rescue;
 use super::store;
@@ -427,17 +427,15 @@ async fn links_since_answer(
     prefix: &str,
     key: &str,
 ) -> Result<i64, String> {
+    let since = super::decisions::last_owner_answer_seq(pool, node_id).await?;
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM tree_launches \
-         WHERE node_id = ? AND key LIKE ? AND key <> ? \
-           AND seq > COALESCE((SELECT MAX(seq) FROM tree_launches \
-                               WHERE node_id = ? AND key LIKE ?), 0)",
+         WHERE node_id = ? AND key LIKE ? AND key <> ? AND seq > ?",
     )
     .bind(node_id)
     .bind(format!("{prefix}%"))
     .bind(key)
-    .bind(node_id)
-    .bind(format!("{DECISION_PREFIX}%"))
+    .bind(since)
     .fetch_one(pool)
     .await
     .map_err(|e| e.to_string())
@@ -1867,6 +1865,24 @@ mod tests {
         );
     }
 
+    /// Stores the decision `d-answered` of `NODE` as answered by `origin` (`None`: it is gone, no
+    /// row at all) and its `decision-` launch, the one `relaunch_after_answer` leaves.
+    async fn answered_launch(state: &AppState, status: &str, origin: Option<&str>) {
+        if let Some(origin) = origin {
+            sqlx::query(
+                "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
+                 VALUES ('d-answered', NULL, ?, 'q', 'x', ?, '2026-11-24T10:00:00+00:00', ?)",
+            )
+            .bind(NODE)
+            .bind(origin)
+            .bind(status)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        prior_link(state, NODE, "decision-d-answered").await;
+    }
+
     /// The owner's answer is a fresh allowance, as it is for the fix cap: died links from before
     /// the answer (the `decision-` launch) do not count, so the answered node is not parked again
     /// at its first death.
@@ -1876,7 +1892,7 @@ mod tests {
         seed_node(&state, Some("building"), "open", NODE, Some(64)).await;
         seed_launch(&state, NODE).await;
         chain_links(&state, NODE, "died-old", retry_cap(Kind::Died)).await;
-        prior_link(&state, NODE, "decision-d-answered").await;
+        answered_launch(&state, "answered", Some("owner")).await;
         seed_run(&state, 64, "interrupted").await;
 
         tick(&state).await;
@@ -1892,7 +1908,7 @@ mod tests {
         seed_node(&state, Some("building"), "open", NODE, Some(65)).await;
         seed_launch(&state, NODE).await;
         chain_links(&state, NODE, "wrap-old", retry_cap(Kind::Wrapped)).await;
-        prior_link(&state, NODE, "decision-d-answered").await;
+        answered_launch(&state, "answered", Some("shell")).await;
         seed_run(&state, 65, "interrupted").await;
         report(&state, NODE, 65, "handoff").await;
 
@@ -1901,6 +1917,62 @@ mod tests {
         assert_eq!(launches(&state, NODE, "wrap-65").await, 1);
         let (branch, asked) = parked_and_asked(&state).await;
         assert_eq!(branch, "building", "not parked again: {asked:?}");
+    }
+
+    /// A `decision-` launch of a decision nobody answered by hand (answered automatically, stale
+    /// or deleted) is no fresh allowance: the died links before it still count.
+    #[tokio::test]
+    async fn a_decision_nobody_answered_by_hand_keeps_the_died_links_counting() {
+        for (status, origin) in [
+            ("answered", Some("auto")),
+            ("answered", Some("driver")),
+            ("obsolete", Some("owner")),
+            ("answered", None),
+        ] {
+            let state = state().await;
+            seed_node(&state, Some("building"), "open", NODE, Some(64)).await;
+            seed_launch(&state, NODE).await;
+            chain_links(&state, NODE, "died-old", retry_cap(Kind::Died)).await;
+            answered_launch(&state, status, origin).await;
+            // The diagnose run was spent too, so the capped chain parks instead of diagnosing.
+            prior_link(&state, NODE, "rescue-old").await;
+            seed_run(&state, 64, "interrupted").await;
+
+            tick(&state).await;
+
+            assert_eq!(
+                launches(&state, NODE, "died-64").await,
+                0,
+                "{status} {origin:?}"
+            );
+            let (branch, _) = parked_and_asked(&state).await;
+            assert_eq!(branch, "parked", "{status} {origin:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_decision_nobody_answered_by_hand_keeps_the_wrap_links_counting() {
+        for (status, origin) in [("answered", Some("auto")), ("obsolete", Some("owner"))] {
+            let state = state().await;
+            seed_node(&state, Some("building"), "open", NODE, Some(65)).await;
+            seed_launch(&state, NODE).await;
+            chain_links(&state, NODE, "wrap-old", retry_cap(Kind::Wrapped)).await;
+            answered_launch(&state, status, origin).await;
+            // The diagnose run was spent too, so the capped chain parks instead of diagnosing.
+            prior_link(&state, NODE, "rescue-old").await;
+            seed_run(&state, 65, "interrupted").await;
+            report(&state, NODE, 65, "handoff").await;
+
+            tick(&state).await;
+
+            assert_eq!(
+                launches(&state, NODE, "wrap-65").await,
+                0,
+                "{status} {origin:?}"
+            );
+            let (branch, _) = parked_and_asked(&state).await;
+            assert_eq!(branch, "parked", "{status} {origin:?}");
+        }
     }
 
     /// A root that tops no branch has nothing to park, but its chain stopping must still reach the

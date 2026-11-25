@@ -6,7 +6,7 @@
 use sqlx::SqlitePool;
 
 /// `schema_meta` key holding the id.
-const KEY: &str = "machine.id";
+pub(crate) const KEY: &str = "machine.id";
 
 /// The machine id, generated and stored on first use. Later calls (and restarts on the same db)
 /// return the same value; two racing first calls agree because the insert keeps the first row.

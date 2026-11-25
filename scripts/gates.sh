@@ -666,6 +666,7 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     run "hooks: filter"   . "$py" scripts/test-hook-filter.py
     run "hooks: conductor" . "$py" scripts/test-conductor-hook.py
     run "hooks: agent model" . "$py" scripts/test-agent-model-hook.py
+    run "hooks: generated context" . "$py" scripts/test-generated-context-hook.py
     run "gates: summary"  . "$py" scripts/test-gates-summary.py
     run "gates: own target" . "$py" scripts/test-own-cargo-target.py
     run "gates: warm seed" . "$py" scripts/test-gate-seed.py
