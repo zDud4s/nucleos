@@ -553,12 +553,13 @@ async fn settle_escalated(
     reason: String,
     claim_conflict: bool,
 ) -> Result<RequestEnd, LandingError> {
-    let row: Option<(String, String, Option<i64>)> =
-        sqlx::query_as("SELECT project_id, args, resolution_run_id FROM vcs_requests WHERE id = ?")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-    let Some((project_id, args, resolution_run)) = row else {
+    let row: Option<(String, String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT project_id, args, resolution_run_id, settled_reason FROM vcs_requests WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((project_id, args, resolution_run, settled_reason)) = row else {
         return Ok(RequestEnd::Failed {
             reason,
             escalated: true,
@@ -578,6 +579,16 @@ async fn settle_escalated(
     .await?;
     if let Some(sha) = later {
         return Ok(RequestEnd::Succeeded(sha));
+    }
+
+    // The resolver staged the merge and found it clean: the conflict is gone. That is not a
+    // failure of a resolution and not a question for a person — the id is dropped (`escalated:
+    // false`) so the caller submits the merge again.
+    if settled_reason.as_deref() == Some(crate::resolver::CONFLICT_GONE) {
+        return Ok(RequestEnd::Failed {
+            reason: format!("the conflict is gone; the merge is retried ({reason})"),
+            escalated: false,
+        });
     }
 
     match resolution_run {
@@ -2442,6 +2453,47 @@ mod tests {
         let (_, settled_at, settled_reason) = request_row(&h.pool, request_id).await;
         assert!(settled_at.is_some(), "the free conflict was claimed");
         assert_eq!(settled_reason.as_deref(), Some("tree-merge"));
+    }
+
+    /// A row the resolver settled as `conflict-gone` ends as a plain failure that drops the request
+    /// id, so the caller submits the merge again instead of waiting or asking a person.
+    #[tokio::test]
+    async fn a_conflict_gone_row_ends_as_a_failure_that_retries_the_merge() {
+        let _lock = test_env_lock();
+        let (_container, repo) = repo_with_a_conflicting_tree_branch("nucleos-landing-gone-");
+        let h = harness(&repo).await;
+        let mut job = saved_job(
+            &h.pool,
+            manifest_for_repo(&repo, vec![branch_at("api", "green")]),
+        )
+        .await;
+        submit_merge(&h.pool, &h.resolved, &mut job, "api", Origin::Daemon)
+            .await
+            .unwrap();
+        let request_id = job.manifest.branches["api"].extra["merge_request_id"]
+            .as_i64()
+            .unwrap();
+        drain(&h.pool).await;
+        assert!(
+            crate::execution::vcs::settle(&h.pool, request_id, crate::resolver::CONFLICT_GONE)
+                .await
+                .unwrap()
+        );
+
+        let end = settle_request(&h.pool, request_id, Duration::ZERO, false)
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(
+                end,
+                RequestEnd::Failed {
+                    escalated: false,
+                    ..
+                }
+            ),
+            "{end:?}"
+        );
     }
 
     /// Gap 4. With `claim_conflict = false` the escalated row stays the resolver's to pick up, the

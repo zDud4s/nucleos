@@ -142,7 +142,34 @@ impl JobNodeMcp {
             schema_diet: Vec::new(),
         })
     }
+
+    /// The restricted worktree box of a plain (non-job, non-tree) `worktree` run: the same server
+    /// and per-run config file as [`Self::for_worktree_box`], but the CLI is pre-approved for the
+    /// verification tools and the ledger only. The run's own key reaches no broader route than
+    /// `/verify`, `/verify/status` and `/workflow/records` for these (see `auth::grants`).
+    pub fn for_plain_worktree(run_id: i64, cwd: Option<&std::path::Path>) -> Option<Self> {
+        Self::for_worktree_box(run_id, cwd).map(|mut mcp| {
+            mcp.allowed = PLAIN_WORKTREE_TOOLS
+                .iter()
+                .map(|tool| (*tool).to_owned())
+                .collect();
+            mcp
+        })
+    }
 }
+
+/// Whether a run of this `mode` is launched with the `verify` tool on an MCP box: every `worktree`
+/// run is (a tree node and a job node through their box, a plain run through
+/// [`JobNodeMcp::for_plain_worktree`]); shadow, real, triage and the other modes keep no MCP server.
+/// The one predicate behind the box choice in `create_run` and the wording of the verification
+/// guard's refusal, so the two cannot drift apart.
+pub fn mode_has_verify_tool(mode: &str) -> bool {
+    mode == "worktree"
+}
+
+/// What a plain `worktree` run is allowed to call on the worktree box. A subset of
+/// `WORKTREE_BOX_TOOLS`; nothing that launches or steers work.
+pub const PLAIN_WORKTREE_TOOLS: [&str; 3] = ["record", "verify", "verify_status"];
 
 impl Drop for JobNodeMcp {
     fn drop(&mut self) {

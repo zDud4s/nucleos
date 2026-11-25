@@ -244,6 +244,7 @@ pub(super) fn settled_words(reason: &str) -> &str {
         "source-gone" => "its source branch is gone",
         "target-gone" => "its target branch is gone",
         "dismissed" => "dismissed",
+        "conflict-gone" => "its conflict is gone, so the merge is run again",
         other => other,
     }
 }

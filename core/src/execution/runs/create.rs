@@ -1209,6 +1209,10 @@ async fn create_run_with_policy(
     }
     let job_mcp = if worktree_mcp_box {
         JobNodeMcp::for_worktree_box(id, spawn_cwd.as_deref())
+    } else if standalone && mode_has_verify_tool(mode) {
+        // A plain worktree run (not a job, item or tree node): a restricted box bound to its own
+        // worktree. Shadow, real and triage runs keep no MCP server.
+        JobNodeMcp::for_plain_worktree(id, spawn_cwd.as_deref())
     } else {
         JobNodeMcp::for_run(
             id,
