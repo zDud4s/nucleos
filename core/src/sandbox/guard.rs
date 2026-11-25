@@ -127,6 +127,77 @@ fn nothing_outside_the_sandbox_names_the_switch() {
     );
 }
 
+/// Names that only a sandbox repository's folder goes by. The owner's git must never be given one
+/// as its working directory: a repository the sandbox account wrote may carry config, hooks and
+/// attributes that name programs, and the owner's git would run them as the owner (D11).
+const SANDBOX_REPO_MARKERS: &[&str] = &[
+    "unit_dir",
+    "queue_repo",
+    "sandbox_repo",
+    "create_unit_repo",
+    "create_queue_repo",
+    "nucleos-sbx",
+];
+
+/// The statement (up to its `;`) of every `Command::new("git")` in `source`.
+fn git_statements(source: &str) -> Vec<&str> {
+    source
+        .match_indices("Command::new(\"git\")")
+        .map(|(at, _)| {
+            let rest = &source[at..];
+            &rest[..rest.find(';').unwrap_or(rest.len())]
+        })
+        .collect()
+}
+
+#[test]
+fn the_detector_sees_a_git_pointed_at_a_sandbox_repo() {
+    let bad = "let out = Command::new(\"git\").arg(\"-C\").arg(&unit_dir).output();";
+    let good = "let out = Command::new(\"git\").arg(\"-C\").arg(root).output();";
+    let marked = |source: &str| {
+        git_statements(source)
+            .iter()
+            .any(|s| SANDBOX_REPO_MARKERS.iter().any(|m| s.contains(m)))
+    };
+    assert!(marked(bad));
+    assert!(!marked(good));
+}
+
+/// D11: the owner never runs git in a sandbox repository. Outside `sandbox/` (where git goes
+/// through the door) no production `Command::new("git")` names a sandbox repo's folder, and the
+/// transport git stays on the list of spawners that are neither agent nor gate.
+#[test]
+fn the_owner_never_runs_git_in_a_sandbox_repo() {
+    let mut offenders = Vec::new();
+    for path in source_scan::rust_files() {
+        let module = source_scan::module_path(&path);
+        if is_door_or_primitive(&module) || source_scan::is_test_only_module(&path) {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("a source file should be readable");
+        let production = source_scan::production_code(&source);
+        for statement in git_statements(&production) {
+            if let Some(marker) = SANDBOX_REPO_MARKERS
+                .iter()
+                .find(|m| statement.contains(**m))
+            {
+                offenders.push(format!("{module}: git names `{marker}`"));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the owner's git is pointed at a sandbox repo: {offenders:?}\n\
+         Go through `sandbox::repo::git_output` (the door), spec 2026-09-14 D11."
+    );
+    assert!(
+        NOT_AGENT_OR_GATE
+            .iter()
+            .any(|(file, _)| *file == "execution/git_exec/transport.rs"),
+        "transport git is the one owner-side spawner that stays on the list"
+    );
+}
+
 #[test]
 fn every_allow_list_entry_still_spawns() {
     let current = spawners();

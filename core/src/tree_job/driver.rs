@@ -1074,11 +1074,7 @@ fn is_empty_tree(manifest: &Manifest) -> bool {
         && manifest
             .branches
             .values()
-            .all(|branch| match branch.state.as_str() {
-                "dropped" => true,
-                "done" => branch.layer == "docs",
-                _ => false,
-            })
+            .all(|b| b.state == "dropped" || (b.state == "done" && b.layer == "docs"))
 }
 
 async fn landing_step(

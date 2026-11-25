@@ -17,6 +17,27 @@ const CHANGED_PATHS_TIMEOUT_SECS: u64 = 20;
 /// A ceiling on the output, in bytes. ~1 MiB of path names is tens of thousands of files; past
 /// that is a repository this measurement does not serve.
 const CHANGED_PATHS_CAP: usize = 1024 * 1024;
+/// How a git over a live tree is started. This crate sits below the sandbox door, so it cannot name
+/// it (the gate runner has the same shape): the daemon installs the launcher that goes through the
+/// door, and every git here (`diff`, `changed_paths`, the log and blame readers) is started by it.
+/// Without one the command spawns directly, as before.
+pub type GitLauncher = fn(&mut std::process::Command) -> std::io::Result<std::process::Child>;
+
+static GIT_LAUNCHER: std::sync::Mutex<Option<GitLauncher>> = std::sync::Mutex::new(None);
+
+/// Installs (or, with `None`, removes) the launcher for the git of this module.
+pub fn set_git_launcher(launcher: Option<GitLauncher>) {
+    *GIT_LAUNCHER.lock().unwrap_or_else(|e| e.into_inner()) = launcher;
+}
+
+fn launch_git(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let launcher = *GIT_LAUNCHER.lock().unwrap_or_else(|e| e.into_inner());
+    match launcher {
+        Some(launch) => launch(command),
+        None => command.spawn(),
+    }
+}
+
 const SKIP_DIRS: [&str; 4] = [".git", "node_modules", "target", "__pycache__"];
 
 #[derive(Debug)]
@@ -293,7 +314,8 @@ pub fn diff_since(root: &Path, base: &str, rel: &str) -> Result<String, InspectE
 fn diff_with(root: &Path, extra: &[&str]) -> Result<String, InspectError> {
     use std::io::Read;
 
-    let mut child = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         // `-c` beats anything the repository's own config sets.
@@ -306,9 +328,8 @@ fn diff_with(root: &Path, extra: &[&str]) -> Result<String, InspectError> {
         .arg("--no-textconv")
         .args(extra)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(InspectError::Io)?;
+        .stderr(std::process::Stdio::null());
+    let mut child = launch_git(&mut command).map_err(InspectError::Io)?;
 
     let mut stdout = child.stdout.take().expect("stdout was piped");
     let mut bytes = Vec::new();
@@ -837,14 +858,14 @@ pub fn parse_distance(output: &[u8]) -> (i64, i64, bool) {
 fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, InspectError> {
     use std::io::Read;
 
-    let mut child = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         .args(args)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(InspectError::Io)?;
+        .stderr(std::process::Stdio::null());
+    let mut child = launch_git(&mut command).map_err(InspectError::Io)?;
 
     let mut stdout = child.stdout.take().expect("stdout was piped");
     let mut bytes = Vec::new();
@@ -936,6 +957,38 @@ pub mod tests {
     use super::test_support::{git_in_repo, seeded_repo};
     use super::*;
     use tempfile::tempdir;
+
+    static LAUNCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn counting_launcher(
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::Child> {
+        LAUNCHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        command.spawn()
+    }
+
+    /// Every git over a live tree is started by the installed launcher (the sandbox door in the
+    /// daemon), not by a `spawn` of this module's own.
+    #[test]
+    fn git_on_a_live_tree_goes_through_the_door() {
+        use std::sync::atomic::Ordering;
+        let (repo, base) = seeded_repo();
+        set_git_launcher(Some(counting_launcher));
+        let before = LAUNCHED.load(Ordering::SeqCst);
+        std::fs::write(repo.path().join("seed.txt"), "changed\n").unwrap();
+        let after_diff = {
+            let _ = diff(repo.path());
+            LAUNCHED.load(Ordering::SeqCst)
+        };
+        let paths = changed_paths(repo.path(), &base);
+        set_git_launcher(None);
+        assert!(after_diff > before, "diff did not use the launcher");
+        assert!(
+            LAUNCHED.load(Ordering::SeqCst) > after_diff,
+            "changed_paths did not use the launcher"
+        );
+        assert!(paths.is_ok(), "the launcher must still run git: {paths:?}");
+    }
 
     /* --------------------------------------------------- the write target -- */
 

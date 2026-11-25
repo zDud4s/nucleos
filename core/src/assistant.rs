@@ -2304,6 +2304,166 @@ mod tests {
         let _ = std::fs::remove_dir_all(config.parent().unwrap());
     }
 
+    /// An owner repo with one commit, a sandbox-less profile that sees only `global` as git
+    /// config, and the objects dir: what a chat repo needs to be made.
+    fn chat_repo_fixture(
+        scratch: &std::path::Path,
+    ) -> (std::path::PathBuf, String, crate::sandbox::Profile) {
+        let owner = scratch.join("owner");
+        std::fs::create_dir_all(&owner).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&owner)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false", "-c", "filter.lfs.clean="])
+                .args(["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process="])
+                .args(["-c", "filter.lfs.required=false"])
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(owner.join("a.txt"), "base").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "--quiet", "-m", "base"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let global = scratch.join("global.conf");
+        std::fs::write(&global, "").unwrap();
+        let mut env = std::collections::BTreeMap::new();
+        for key in [
+            "PATH",
+            "SystemRoot",
+            "windir",
+            "ComSpec",
+            "TEMP",
+            "TMP",
+            "HOME",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                env.insert(key.to_owned(), value);
+            }
+        }
+        env.insert("GIT_CONFIG_GLOBAL".to_owned(), global.display().to_string());
+        env.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
+        let profile = crate::sandbox::Profile {
+            writable: Vec::new(),
+            readable: Vec::new(),
+            egress: crate::sandbox::Egress::Closed,
+            env,
+            env_applied: true,
+        };
+        (owner.join(".git").join("objects"), sha, profile)
+    }
+
+    #[tokio::test]
+    async fn a_project_chat_gets_its_own_repo_and_config_dir() {
+        use crate::sandbox::chat_repo::ChatRepos;
+        let scratch = crate::execution::git_exec::testkit::space_free_tempdir("nucleos-chat-repo-");
+        let (objects, sha, profile) = chat_repo_fixture(scratch.path());
+        let repos = ChatRepos::new(
+            scratch.path().join("chats"),
+            crate::config::SandboxLimits::default(),
+        );
+        let chat_a = a_chat("repo-a");
+        let chat_b = a_chat("repo-b");
+
+        let repo_a = repos
+            .ensure("proj-1", &chat_a, &objects, &sha, &profile)
+            .await
+            .unwrap();
+        let repo_b = repos
+            .ensure("proj-1", &chat_b, &objects, &sha, &profile)
+            .await
+            .unwrap();
+
+        assert_ne!(repo_a, repo_b, "one repo per chat");
+        assert!(repo_a.join(".git").is_dir() && repo_b.join(".git").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(repo_a.join("a.txt")).unwrap(),
+            "base"
+        );
+        // Another project, same chat id: its own repo again.
+        let other = repos.repo_dir("proj-2", &chat_a);
+        assert_ne!(other, repo_a);
+        // The config dir is the chat's own and never inside its repo.
+        let config_a = crate::engines::unit_config::chat_config_dir(&chat_a);
+        assert_ne!(
+            config_a,
+            crate::engines::unit_config::chat_config_dir(&chat_b)
+        );
+        assert!(!config_a.starts_with(&repo_a) && !repo_a.starts_with(&config_a));
+        // A second turn finds the same repo and what the chat left in it.
+        std::fs::write(repo_a.join("note.txt"), "kept").unwrap();
+        let again = repos
+            .ensure("proj-1", &chat_a, &objects, &sha, &profile)
+            .await
+            .unwrap();
+        assert_eq!(again, repo_a);
+        assert_eq!(
+            std::fs::read_to_string(again.join("note.txt")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_chat_is_closed_and_recreated_with_its_transcripts() {
+        use crate::sandbox::chat_repo::ChatRepos;
+        let scratch = crate::execution::git_exec::testkit::space_free_tempdir("nucleos-chat-idle-");
+        let (objects, sha, profile) = chat_repo_fixture(scratch.path());
+        let limits = crate::config::SandboxLimits::from_values(Some("2"), Some("1"));
+        assert_eq!(limits.chat_idle_days, 1);
+        let repos = ChatRepos::new(scratch.path().join("chats"), limits);
+        let chat = a_chat("idle");
+        let repo = repos
+            .ensure("proj-1", &chat, &objects, &sha, &profile)
+            .await
+            .unwrap();
+        // The transcript lives in the chat's config dir, outside the repo.
+        let config = crate::engines::unit_config::chat_config_dir(&chat);
+        std::fs::create_dir_all(&config).unwrap();
+        let transcript = config.join("transcript.jsonl");
+        std::fs::write(&transcript, "{\"turn\":1}\n").unwrap();
+
+        // Fresh: nothing expires. Two days on: closed.
+        let now = std::time::SystemTime::now();
+        assert!(repos.expire_idle(now).unwrap().is_empty());
+        assert!(repo.join(".git").is_dir());
+        let later = now + Duration::from_secs(2 * 86_400);
+        assert_eq!(repos.expire_idle(later).unwrap(), vec![repo.clone()]);
+        assert!(!repo.exists());
+        assert_eq!(
+            std::fs::read_to_string(&transcript).unwrap(),
+            "{\"turn\":1}\n"
+        );
+
+        // The next turn makes it again, transcripts intact.
+        let recreated = repos
+            .ensure("proj-1", &chat, &objects, &sha, &profile)
+            .await
+            .unwrap();
+        assert_eq!(recreated, repo);
+        assert!(recreated.join(".git").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(&transcript).unwrap(),
+            "{\"turn\":1}\n"
+        );
+
+        // The pool is bounded: a third repo closes the least recently used.
+        repos
+            .ensure("proj-1", &a_chat("p2"), &objects, &sha, &profile)
+            .await
+            .unwrap();
+        repos
+            .ensure("proj-1", &a_chat("p3"), &objects, &sha, &profile)
+            .await
+            .unwrap();
+        assert!(!repo.exists(), "the oldest repo made room");
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
+    }
+
     #[test]
     fn a_hostile_chat_id_cannot_escape_the_chat_config_dir() {
         // `chat_id` arrives from a sidecar and is opaque to us. Interpolated raw it reached
