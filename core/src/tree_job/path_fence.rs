@@ -21,6 +21,9 @@ pub(super) const REFUSAL: &str = "fence_refusal";
 pub(super) const DECISION: &str = "fence_decision_id";
 pub(super) const HEAD: &str = "fence_head";
 
+/// The rule a leaf is reminded of when its diff leaves its owned paths.
+const OUT_OF_PATHS_RULE: &str = "Rule: a problem outside your owned paths is not yours to fix; report it with task_report, do not fix it";
+
 /// The numeric prefix of a migration file (`core/migrations/0302_x.sql` -> `0302`).
 fn migration_number(path: &str) -> Option<&str> {
     let name = path.rsplit('/').next()?;
@@ -64,7 +67,7 @@ pub(super) fn check_leaf_diff(
     let mut reasons = Vec::new();
     if !outside.is_empty() {
         reasons.push(format!(
-            "it changed files outside its declared paths [{}]: {}. Move that change to the branch that owns those paths, or have the parent widen this branch's paths",
+            "it changed files outside its declared paths [{}]: {}. Move that change to the branch that owns those paths, or have the parent widen this branch's paths. {OUT_OF_PATHS_RULE}",
             paths.join(", "),
             outside.join(", ")
         ));
@@ -386,6 +389,44 @@ mod tests {
         let reason = check_leaf_diff(&owned(), &changed, &[]).unwrap_err();
         assert!(reason.contains("core/src/role_policy.rs"), "{reason}");
         assert!(!reason.contains("execution/a.rs"), "{reason}");
+        assert!(
+            reason.contains("report it with task_report, do not fix it"),
+            "{reason}"
+        );
+        assert_eq!(files_named_in(&reason), s(&["core/src/role_policy.rs"]));
+    }
+
+    #[test]
+    fn two_files_outside_the_paths_are_both_named_with_the_rule() {
+        let changed = s(&[
+            "core/src/execution/a.rs",
+            "core/src/role_policy.rs",
+            "shell/src/x.ts",
+        ]);
+        let reason = check_leaf_diff(&owned(), &changed, &[]).unwrap_err();
+        assert!(reason.contains("core/src/role_policy.rs"), "{reason}");
+        assert!(reason.contains("shell/src/x.ts"), "{reason}");
+        assert!(
+            reason.contains("report it with task_report, do not fix it"),
+            "{reason}"
+        );
+        assert_eq!(
+            files_named_in(&reason),
+            s(&["core/src/role_policy.rs", "shell/src/x.ts"])
+        );
+    }
+
+    #[test]
+    fn the_refusal_names_every_offending_file_and_repeats_the_rule() {
+        let changed = s(&["core/src/x.rs", "core/src/execution/a.rs", "shell/y.ts"]);
+        let reason = check_leaf_diff(&owned(), &changed, &[]).unwrap_err();
+        assert!(reason.contains("core/src/x.rs"), "{reason}");
+        assert!(reason.contains("shell/y.ts"), "{reason}");
+        assert!(
+            reason.contains("report it with task_report, do not fix it"),
+            "{reason}"
+        );
+        assert_eq!(files_named_in(&reason), s(&["core/src/x.rs", "shell/y.ts"]));
     }
 
     #[test]
