@@ -77,6 +77,7 @@ pub fn yaml_to_body(name: &str, text: &str) -> Result<Value, String> {
         "browser_project" => Err("browser_project has no legacy file".into()),
         "keep_awake" => to_json(config::parse_keep_awake_config(text)?),
         "git" => to_json(config::parse_git_config(text)?),
+        "central" => to_json(config::parse_central_config(text)?),
         "background" => to_json(config::parse_background_config(text)?),
         channel if channel.starts_with("channels/") => {
             // A blank file means the defaults, as the old reader did.

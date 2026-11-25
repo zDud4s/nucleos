@@ -417,11 +417,32 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "post_capture_dismiss",
     },
     RouteEntry {
+        method: "GET",
+        path: "/central/clone-default",
+        purpose: "Get clone default.",
+        body: Body::None,
+        handler: "get_clone_default",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/central/context",
+        purpose: "Get context.",
+        body: Body::None,
+        handler: "get_context",
+    },
+    RouteEntry {
         method: "POST",
         path: "/central/hello",
         purpose: "Post hello.",
         body: Body::Shapeless("HelloBody"),
         handler: "post_hello",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/central/holder/move",
+        purpose: "Post holder move.",
+        body: Body::Shapeless("MoveBody"),
+        handler: "post_holder_move",
     },
     RouteEntry {
         method: "POST",
@@ -457,6 +478,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Get projects.",
         body: Body::None,
         handler: "get_projects",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/central/projects/{uid}/take",
+        purpose: "Post take.",
+        body: Body::Shapeless("TakeBody"),
+        handler: "post_take",
     },
     RouteEntry {
         method: "GET",
@@ -800,6 +828,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Update ref note.",
         body: Body::Shapeless("NoteRequest"),
         handler: "update_ref_note",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/context/entries",
+        purpose: "The memory and decision tools' route: appends an entry for the caller's own project and regenerates its files; POST for the same literal-path reason.",
+        body: Body::Shapeless("ContextArgs"),
+        handler: "post_context",
     },
     RouteEntry {
         method: "POST",

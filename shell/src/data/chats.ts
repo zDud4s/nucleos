@@ -231,6 +231,8 @@ export interface ChatTransferPreview {
   running: boolean;
   target_ok: boolean;
   target_problem: string | null;
+  /** Who holds the chat's project, when the registry knows it. */
+  project_holder?: { project_uid: string; machine_id: string; name: string } | null;
 }
 
 /** `POST /assistant/chats/{chat_id}/transfer/begin`. */
