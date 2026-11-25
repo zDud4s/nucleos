@@ -146,10 +146,9 @@ fn tee_targets(words: &[String]) -> Option<Vec<String>> {
     if files.is_empty() { None } else { Some(files) }
 }
 
-/// A segment holding a heredoc opener: `cat > f <<EOF` (and `>>`, and `cat <<EOF > f`) or
-/// `python - <<EOF`.
-fn heredoc_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
-    // One heredoc on the line, so the body is unambiguous.
+/// The words of a heredoc segment (opener included), its body, and whether the delimiter was
+/// quoted (so the body is not expanded). One heredoc on the line, so the body is unambiguous.
+pub(super) fn heredoc_parts(segment: &str, command: &str) -> Option<(Vec<String>, String, bool)> {
     if command.matches("<<").count() != 1 || segment.matches("<<").count() != 1 {
         return None;
     }
@@ -165,8 +164,8 @@ fn heredoc_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
     let after = after.trim_start();
     let token_end = after.find(char::is_whitespace).unwrap_or(after.len());
     let token = &after[..token_end];
-    let quoted = token.starts_with(['\'', '"']);
-    let delimiter = token.trim_matches(['\'', '"']);
+    let quoted = token.starts_with([''', '"']);
+    let delimiter = token.trim_matches([''', '"']);
     if delimiter.is_empty()
         || !delimiter
             .chars()
@@ -177,6 +176,13 @@ fn heredoc_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
     let mut words = shell_words(&segment[..at]);
     words.extend(shell_words(&after[token_end..]));
     let body = heredoc_body(command, delimiter, dash)?;
+    Some((words, body, quoted))
+}
+
+/// A segment holding a heredoc opener: `cat > f <<EOF` (and `>>`, and `cat <<EOF > f`) or
+/// `python - <<EOF`.
+fn heredoc_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
+    let (words, body, quoted) = heredoc_parts(segment, command)?;
     match words.first().map(String::as_str)? {
         "cat" => {
             if !quoted && body.contains(['$', '`']) {

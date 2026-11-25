@@ -18,6 +18,7 @@ mod grammar;
 mod judge_guard;
 mod leaf_allows;
 mod leaf_self_check;
+mod node_allows;
 mod paths;
 mod reads;
 mod shell_shape;
@@ -1238,6 +1239,12 @@ fn classify_shell_command(
                 outside.contains(crate::command_reader::SUBSTITUTION_PLACEHOLDER)
             });
         let verdict = leaf_allows::shell_edit_verdict(command, &segment, cwd, rules, shell)
+            .or_else(|| {
+                unrecognized
+                    .is_tree_node()
+                    .then(|| node_allows::edit_verdict(command, &segment, cwd, rules, shell))
+                    .flatten()
+            })
             .unwrap_or_else(|| classify_segment(&segment, cwd, policy, rules, shell, unrecognized));
         // A `cd` out of the workspace followed only by pure reads: the `cd` is held back here and
         // settled below (`cd_elsewhere`), so `cd C:/x && git status` reads and a bare `cd C:/x`
@@ -1280,7 +1287,10 @@ fn classify_shell_command(
                 return classification("pending_approval", "unrecognized", &unrecognized_reason())
                     .with_culprit(&shown, why.replace(raw_segment.as_str(), &shown));
             }
-            _ if unquoted_substitution => {
+            _ if unquoted_substitution
+                && !(unrecognized.is_tree_node()
+                    && node_allows::substitution_is_a_ref_lookup(command, &segment)) =>
+            {
                 let raw_segment = &original_segment_text(command, raw_segment);
                 return classification(
                     "pending_approval",
@@ -1499,6 +1509,23 @@ pub enum Unrecognized {
     /// May run, if the line names at least one path and names nothing outside the workspace. See
     /// `confined_to_workspace`, which is the whole of the judgement.
     MayBeConfined,
+    /// A tree node's run in its own worktree: everything `MayBeConfined` allows, plus the ordinary
+    /// workspace shapes of `node_allows` (the worktree's own broker scripts, redirects and `sed -i`
+    /// into the workspace, a python body that stays inside it, `git fetch`, a ref-lookup
+    /// substitution). Granted by the hook from the run's node row, never inferred from a path.
+    TreeNode,
+}
+
+impl Unrecognized {
+    /// Whether the confinement rule (`confined_to_workspace`) may allow an unrecognized line.
+    fn may_be_confined(self) -> bool {
+        matches!(self, Self::MayBeConfined | Self::TreeNode)
+    }
+
+    /// Whether the run is a tree node, which the `node_allows` shapes are for.
+    fn is_tree_node(self) -> bool {
+        self == Self::TreeNode
+    }
 }
 
 /// The alternative every refusal of a substitution names: bind the value to a variable on its own
@@ -1680,6 +1707,13 @@ fn classify_segment(
     // the semicolon after it, and refusing the whole line was the only answer available to it. By
     // this point the separators have been cut away and the token stands on its own.
     if redirects_a_file(segment) {
+        // A tree node's redirect into its own workspace is judged as the command without it, and
+        // the target through the Write chain's guards.
+        if unrecognized.is_tree_node()
+            && let Some(rest) = node_allows::without_inside_redirects(segment, cwd, rules)
+        {
+            return classify_segment(&rest, cwd, policy, rules, shell, unrecognized);
+        }
         return Segment::Unrecognized(format!("`{segment}` redirects output to a file"));
     }
     // Only now, and only inside one command: what is left of a `>` here cannot reach a file, so it
@@ -1691,11 +1725,27 @@ fn classify_segment(
     if let Some(inner) = heavy_wrapper_inner(segment, cwd) {
         return classify_segment(&inner, cwd, policy, rules, shell, unrecognized);
     }
+    // A tree node's own copy of the broker and of the invariant checker, trusted only while it is
+    // byte-identical to the main checkout's, and the tail it prints (`node_allows`).
+    if unrecognized.is_tree_node() {
+        if let Some(inner) = node_allows::own_heavy_inner(segment, cwd) {
+            return classify_segment(&inner, cwd, policy, rules, shell, unrecognized);
+        }
+        if node_allows::is_own_invariants_run(segment, cwd) || node_allows::is_status_echo(segment)
+        {
+            return Segment::ReadLocal;
+        }
+    }
 
     // Ticket #53: git aimed at another checkout, or committing on the main branch, from a node
     // worktree. Raw segment: `-C` and `-c` differ only by case.
     if let Some(why) = git_escapes_the_worktree(segment, cwd) {
         return Segment::Unrecognized(why);
+    }
+
+    // `git fetch <remote>` for a tree node: remote-tracking refs only (`node_allows`).
+    if unrecognized.is_tree_node() && node_allows::is_plain_git_fetch(segment, cwd) {
+        return Segment::Confined;
     }
 
     // Raw, not normalized: `normalize_command` lowercases, and a `cd` target is a path. Folding it
@@ -1808,7 +1858,7 @@ fn classify_segment(
     // `.claude/hooks/ask_daemon.py` is inside the workspace. A `Write` there asks the owner
     // (`self-governing-file`); a `cp` onto it may not be allowed for pointing nowhere else. That
     // refusal is asked above, ahead of every widening, so it binds this one too.
-    if unrecognized == Unrecognized::MayBeConfined
+    if unrecognized.may_be_confined()
         && shell_form_is_readable(&normalized)
         && crate::execution::vcs::unqueueable_but_shared(segment).is_none()
         && crate::execution::vcs::unqueueable_but_shared(&flag_words(segment).join(" ")).is_none()
