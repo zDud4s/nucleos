@@ -104,9 +104,11 @@ pub enum Scope {
     /// worktree and read the ticket back, and the last files one workflow ledger record against
     /// that same worktree.
     ///
-    /// Nothing is lost by keeping it that narrow — only orchestrator turns are given an
-    /// `--mcp-config`, so a `worktree`, `shadow` or triage run has no daemon tool to call in the
-    /// first place. Everything such a run wants to do goes through the gate, which is the point.
+    /// Nothing is lost by keeping it that narrow — an `--mcp-config` goes only to orchestrator
+    /// turns, job and tree-node runs (their own box) and plain `worktree` runs (a restricted box:
+    /// `record`, `verify`, `verify_status`), so a `shadow`, `real`, triage or non-worktree run has
+    /// no daemon tool to call in the first place. Everything such a run wants to do goes through
+    /// the gate, which is the point.
     Run(i64),
     /// A sidecar's key, good for the routes that sidecar's pillar owns and nothing else.
     Service(Service),
@@ -5315,6 +5317,24 @@ mod tests {
         assert!(!permits(&run, &Method::POST, "/verify/other"));
         assert!(!permits(&run, &Method::POST, "/verify/status/1"));
         assert!(!permits(&run, &Method::POST, "/workflow/records/1"));
+    }
+
+    /// A plain worktree run's box is pre-approved for `verify`, `verify_status` and `record` only,
+    /// and its key is what the box's daemon calls carry: the doors of the launch and work-node tools
+    /// that the same server still announces stay shut to it.
+    #[test]
+    fn a_run_key_is_refused_on_the_routes_a_plain_worktree_runs_box_may_not_use() {
+        let run = Scope::Run(1);
+        for (method, route) in [
+            (Method::POST, "/runs"),
+            (Method::GET, "/runs"),
+            (Method::POST, "/jobs"),
+            (Method::GET, "/jobs"),
+            (Method::POST, "/nodes/open"),
+            (Method::POST, "/verify/box/beat"),
+        ] {
+            assert!(!permits(&run, &method, route), "{method} {route}");
+        }
     }
 
     /// Ordering a verification spends the machine's CPU, so the keys that are read-only or
