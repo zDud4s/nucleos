@@ -724,6 +724,13 @@ async fn mcp_tools() {
             std::process::exit(1);
         }
     };
+    let only = match mcp_tools::only_from_args(&args) {
+        Ok(only) => only,
+        Err(e) => {
+            eprintln!("mcp-tools failed: {e}");
+            std::process::exit(1);
+        }
+    };
     // Only the worktree box may fall back to the stored daemon token (an IDE session has no
     // NUCLEOS_DAEMON_TOKEN); every other box fails as it always did.
     let client =
@@ -736,7 +743,7 @@ async fn mcp_tools() {
                 std::process::exit(1);
             }
         };
-    if let Err(e) = mcp_tools::run_stdio(served, client).await {
+    if let Err(e) = mcp_tools::run_stdio(served, only, client).await {
         eprintln!("mcp-tools failed: {e}");
         std::process::exit(1);
     }
