@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
 
+use super::holder::HolderView;
 use super::meta_get;
 
 /// `schema_meta` key holding when a node last stored the central's registry.
@@ -25,6 +26,9 @@ pub struct RegistryProject {
     pub slug: String,
     pub remote: Option<String>,
     pub machines: Vec<MachineLabel>,
+    /// The machine holding the project now; `None` for a registry from before holders existed.
+    #[serde(default)]
+    pub holder: Option<HolderView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -163,7 +167,99 @@ pub(crate) async fn assign_in(
     .bind(now)
     .execute(&mut *conn)
     .await?;
+    // The first machine to register a uid holds it at epoch 1; a later one never changes it.
+    sqlx::query(
+        "INSERT INTO project_holders (project_uid, machine_id, epoch) VALUES (?, ?, 1)
+         ON CONFLICT (project_uid) DO NOTHING",
+    )
+    .bind(&uid)
+    .bind(machine_id)
+    .execute(&mut *conn)
+    .await?;
     Ok(uid)
+}
+
+/// The slug and normalized remote the central registered under `project_uid`.
+pub(crate) async fn slug_and_remote(
+    conn: &mut SqliteConnection,
+    project_uid: &str,
+) -> sqlx::Result<Option<(String, Option<String>)>> {
+    sqlx::query_as("SELECT slug, remote FROM central_projects WHERE project_uid = ?")
+        .bind(project_uid)
+        .fetch_optional(conn)
+        .await
+}
+
+/// On a node: the uid in the registry copy of the project with slug `slug` that lists machine `own`.
+/// Two nodes may each have a remoteless project of one slug under distinct uids; only the one this
+/// machine registered is its own. The lowest uid wins when this machine registered several.
+pub(crate) async fn copy_uid_for_slug(
+    conn: &mut sqlx::SqliteConnection,
+    slug: &str,
+    own: &str,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT r.project_uid FROM registry_copy r
+         WHERE r.slug = ?
+           AND EXISTS (SELECT 1 FROM json_each(r.machines)
+                       WHERE json_extract(value, '$.machine_id') = ?)
+         ORDER BY r.project_uid LIMIT 1",
+    )
+    .bind(slug)
+    .bind(own)
+    .fetch_optional(conn)
+    .await
+}
+
+/// The uid already registered for `project_id` on this machine, or `None`. Never writes, so a read
+/// path can use it. Keyed on slug and own machine only: two own-machine projects of one slug
+/// (one with a remote, one without) resolve to the one seen last, since telling them apart needs
+/// the project's remote, which only a git call on its root yields (the mint path does that).
+pub(crate) async fn known_uid_for_local_project(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> sqlx::Result<Option<String>> {
+    let own = crate::machine_id::get_or_create(pool).await?;
+    sqlx::query_scalar(
+        "SELECT p.project_uid FROM central_projects p
+         JOIN central_project_nodes n ON n.project_uid = p.project_uid
+         WHERE p.slug = ? AND n.machine_id = ?
+         ORDER BY n.last_seen DESC, p.project_uid LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(&own)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The uid of a project of this daemon when it is the central: the one registered for its own
+/// machine under that slug (a project with a remote shares the uid every node holding the same
+/// remote has), else minted now from the project's own remote (none: a `(slug, NULL)` project of
+/// this machine only). `None` only for an empty `project_id`.
+pub async fn uid_for_local_project(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> sqlx::Result<Option<String>> {
+    if project_id.is_empty() {
+        return Ok(None);
+    }
+    let own = crate::machine_id::get_or_create(pool).await?;
+    let known = known_uid_for_local_project(pool, project_id).await?;
+    if known.is_some() {
+        return Ok(known);
+    }
+    let root: Option<Option<String>> =
+        sqlx::query_scalar("SELECT project_root FROM autopilot_state WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await?;
+    let remote = match root.flatten() {
+        Some(root) => super::origin::roster_origin(&root).await,
+        None => None,
+    };
+    assign(pool, project_id, remote.as_deref(), &own, &now())
+        .await
+        .map(Some)
 }
 
 /// This machine's name when it is the central: the configured name, else the host name.
@@ -202,11 +298,13 @@ pub async fn snapshot(pool: &SqlitePool) -> sqlx::Result<RegistryView> {
                 machine_id,
             })
             .collect();
+        let holder = super::holder::central_holder(pool, &project_uid).await?;
         out.push(RegistryProject {
             project_uid,
             slug,
             remote,
             machines,
+            holder,
         });
     }
     Ok(RegistryView {
@@ -228,6 +326,9 @@ pub async fn store_copy(pool: &SqlitePool, view: &RegistryView, now: &str) -> sq
     sqlx::query("DELETE FROM registry_copy")
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM holder_copy")
+        .execute(&mut *tx)
+        .await?;
     for project in &view.projects {
         let machines = serde_json::to_string(&project.machines)
             .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
@@ -241,6 +342,7 @@ pub async fn store_copy(pool: &SqlitePool, view: &RegistryView, now: &str) -> sq
         .execute(&mut *tx)
         .await?;
     }
+    super::holder::store_copies(&mut tx, &view.projects, now).await?;
     sqlx::query(
         "INSERT INTO schema_meta (key, value) VALUES (?, ?)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -259,15 +361,17 @@ pub async fn read_copy(pool: &SqlitePool) -> sqlx::Result<RegistryView> {
     )
     .fetch_all(pool)
     .await?;
-    let projects = rows
-        .into_iter()
-        .map(|(project_uid, slug, remote, machines)| RegistryProject {
+    let mut projects = Vec::with_capacity(rows.len());
+    for (project_uid, slug, remote, machines) in rows {
+        let holder = super::holder::copy_holder(pool, &project_uid).await?;
+        projects.push(RegistryProject {
             project_uid,
             slug,
             remote,
             machines: serde_json::from_str(&machines).unwrap_or_default(),
-        })
-        .collect();
+            holder,
+        });
+    }
     Ok(RegistryView {
         projects,
         synced_at: meta_get(pool, SYNCED_AT_KEY).await?,
@@ -528,6 +632,10 @@ mod tests {
                     machine_id: "m1".into(),
                     name: "tower".into(),
                 }],
+                holder: Some(HolderView {
+                    machine_id: "m1".into(),
+                    epoch: 1,
+                }),
             }],
             synced_at: None,
         }
@@ -551,5 +659,37 @@ mod tests {
         let read = read_copy(&pool).await.unwrap();
         assert!(read.projects.is_empty());
         assert_eq!(read.synced_at, None);
+    }
+
+    #[tokio::test]
+    async fn uid_for_local_project_resolves_by_remote_or_creates_one_for_the_central_machine() {
+        let pool = crate::testdb::fresh_pool().await;
+        let own = crate::machine_id::get_or_create(&pool).await.unwrap();
+        assert_eq!(uid_for_local_project(&pool, "").await.unwrap(), None);
+
+        // A project with a remote: the uid a node holding the same remote already has.
+        let node = assign(&pool, "app", Some("https://h/x/app.git"), "node-a", T)
+            .await
+            .unwrap();
+        let central = assign(&pool, "app", Some("https://h/x/app.git"), &own, T)
+            .await
+            .unwrap();
+        assert_eq!(node, central);
+        assert_eq!(
+            uid_for_local_project(&pool, "app").await.unwrap(),
+            Some(central)
+        );
+
+        // A remote-less one: minted for the central's own machine once, apart from a node's.
+        let theirs = assign(&pool, "notes", None, "node-a", T).await.unwrap();
+        let mine = uid_for_local_project(&pool, "notes")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(mine, theirs);
+        assert_eq!(
+            uid_for_local_project(&pool, "notes").await.unwrap(),
+            Some(mine)
+        );
     }
 }

@@ -206,7 +206,7 @@ If accepted without changes, surface unresolved findings under `Risks` with "Rev
 ## Phase 4 - Wrap up
 
 1. **Pending deletions.** Ask for confirmation before any deletion; report declined deletions as unresolved.
-2. **Memory updates.** Collect executor/reviewer updates and append them to `<state_dir>/memory.md`. Maintenance auto-detects whether a consolidation pass is needed (size, contradictions, density triggers in its SKILL — no flag from the orchestrator). Dispatch maintenance only when there are pending updates to apply.
+2. **Memory updates.** Collect executor/reviewer updates and record them with the `memory_append` tool. Maintenance auto-detects whether a consolidation pass is needed (size, contradictions, density triggers in its SKILL — no flag from the orchestrator). Dispatch maintenance only when there are pending updates to apply.
 3. **Report to user:** Summary, Files changed, Validation, Risks, Memory updates applied, and Phase execution log. Per-phase log line columns: `tool`, `model`, `source=auto|config` (`auto` when the value came from the planner's `## Selected models` block, `config` when from `<state_dir>/models.yaml`), and when `source=auto`, the `reason` from the planner. `configured`, `resolved`, and `command` columns are unchanged.
 
 Examples:

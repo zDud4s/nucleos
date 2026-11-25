@@ -204,6 +204,8 @@ function writtenFeedKinds(): { kinds: Set<string>; files: number; unresolved: st
       for (const match of body.matchAll(call)) {
         const open = match.index! + match[0].length - 1;
         if (/fn\s+$/.test(body.slice(Math.max(0, match.index! - 8), match.index!))) continue;
+        // `entries::append` writes a central context entry (memory/decision), not a feed line.
+        if (body.slice(Math.max(0, match.index! - 9), match.index!) === "entries::") continue;
         const argument = argumentAt(body, open, writer.position);
         if (argument === null) continue;
         if (argument.startsWith('"')) {

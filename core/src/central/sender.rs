@@ -11,6 +11,9 @@ use async_trait::async_trait;
 use sqlx::SqlitePool;
 
 use super::PROTOCOL_VERSION;
+pub use super::context::pull::ContextPage;
+use super::context::pull::context_step;
+use super::holder::HolderView;
 use super::ingest::{Item, PushReply};
 use super::link::{NodeCredentials, NodeLink, OsNodeCredentials, node_headers};
 use super::outbox::{self, Pending};
@@ -85,6 +88,15 @@ pub enum PushError {
     Refused(u16),
 }
 
+/// Why a holder move did not happen.
+#[derive(Debug)]
+pub enum MoveFailure {
+    /// The epoch was not the current one; carries the central's current holder.
+    Stale(HolderView),
+    /// The call itself failed: no answer, or any other refusal.
+    Failed(PushError),
+}
+
 /// What the sender needs from the central.
 #[async_trait]
 pub trait Central: Send + Sync {
@@ -92,6 +104,21 @@ pub trait Central: Send + Sync {
     async fn rules(&self) -> Result<Rules, PushError>;
     /// The central's project registry, as this node's device may read it.
     async fn registry(&self) -> Result<RegistryView, PushError>;
+    /// One page of a project's context log after `after` (`GET /central/context`).
+    async fn context(
+        &self,
+        project_uid: &str,
+        after: i64,
+        limit: u32,
+    ) -> Result<ContextPage, PushError>;
+    /// Names `to_machine_id` the holder of `project_uid` when its epoch is still `expected_epoch`
+    /// (`POST /central/holder/move`; a node may only name its own machine).
+    async fn move_holder(
+        &self,
+        project_uid: &str,
+        to_machine_id: &str,
+        expected_epoch: i64,
+    ) -> Result<HolderView, MoveFailure>;
 }
 
 /// The real central, over the node's link and the remote gateway.
@@ -180,6 +207,71 @@ impl Central for HttpCentral {
             .await
             .map_err(|_| PushError::Refused(status.as_u16()))
     }
+
+    async fn context(
+        &self,
+        project_uid: &str,
+        after: i64,
+        limit: u32,
+    ) -> Result<ContextPage, PushError> {
+        let mut url = reqwest::Url::parse(&format!("{}/api/central/context", self.link.origin))
+            .map_err(|_| PushError::Unreachable)?;
+        url.query_pairs_mut()
+            .append_pair("project_uid", project_uid)
+            .append_pair("after", &after.to_string())
+            .append_pair("limit", &limit.to_string());
+        let response = self
+            .http
+            .get(url)
+            .headers(self.headers()?)
+            .send()
+            .await
+            .map_err(|_| PushError::Unreachable)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(PushError::Refused(status.as_u16()));
+        }
+        response
+            .json()
+            .await
+            .map_err(|_| PushError::Refused(status.as_u16()))
+    }
+
+    async fn move_holder(
+        &self,
+        project_uid: &str,
+        to_machine_id: &str,
+        expected_epoch: i64,
+    ) -> Result<HolderView, MoveFailure> {
+        let response = self
+            .http
+            .post(format!("{}/api/central/holder/move", self.link.origin))
+            .headers(self.headers().map_err(MoveFailure::Failed)?)
+            .json(&serde_json::json!({
+                "project_uid": project_uid,
+                "to_machine_id": to_machine_id,
+                "expected_epoch": expected_epoch,
+            }))
+            .send()
+            .await
+            .map_err(|_| MoveFailure::Failed(PushError::Unreachable))?;
+        let status = response.status();
+        if status.is_success() {
+            return response
+                .json()
+                .await
+                .map_err(|_| MoveFailure::Failed(PushError::Refused(status.as_u16())));
+        }
+        if status == reqwest::StatusCode::CONFLICT {
+            let body: serde_json::Value = response.json().await.unwrap_or_default();
+            if body["refusal"] == "stale_epoch"
+                && let Ok(current) = serde_json::from_value(body["holder"].clone())
+            {
+                return Err(MoveFailure::Stale(current));
+            }
+        }
+        Err(MoveFailure::Failed(PushError::Refused(status.as_u16())))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -211,6 +303,10 @@ async fn tick_limited(
     max_bytes: usize,
 ) -> sqlx::Result<TickOutcome> {
     backoff.ticks += 1;
+
+    // Version what changed on disk, pull the followed projects and settle the local ones: every
+    // tick, whatever the outbox holds.
+    context_step(pool, central).await;
 
     // After an `Outdated` verdict nothing is pushed until the central's rules accept this protocol.
     if rules::stored_verdict(pool).await? == Some(Verdict::Outdated) {
@@ -497,6 +593,24 @@ mod tests {
                 .clone()
                 .ok_or(PushError::Unreachable)
         }
+
+        async fn context(
+            &self,
+            _project_uid: &str,
+            _after: i64,
+            _limit: u32,
+        ) -> Result<ContextPage, PushError> {
+            Err(PushError::Unreachable)
+        }
+
+        async fn move_holder(
+            &self,
+            _project_uid: &str,
+            _to_machine_id: &str,
+            _expected_epoch: i64,
+        ) -> Result<HolderView, MoveFailure> {
+            Err(MoveFailure::Failed(PushError::Unreachable))
+        }
     }
 
     async fn joined_pool() -> SqlitePool {
@@ -561,6 +675,7 @@ mod tests {
                 slug: "app".into(),
                 remote: None,
                 machines: Vec::new(),
+                holder: None,
             }],
             synced_at: None,
         });
@@ -721,11 +836,11 @@ mod tests {
         let pool = joined_pool().await;
         insert_run(&pool).await;
         let fake = Fake::new();
-        *fake.rules.lock().unwrap() = rules_window(2, 2);
+        *fake.rules.lock().unwrap() = rules_window(3, 3);
         fake.script
             .lock()
             .unwrap()
-            .push_back(Err(PushError::Outdated(rules_window(2, 2))));
+            .push_back(Err(PushError::Outdated(rules_window(3, 3))));
         let mut backoff = Backoff::default();
         assert_eq!(
             tick(&pool, &fake, &mut backoff).await.unwrap(),
@@ -735,7 +850,7 @@ mod tests {
             rules::stored_verdict(&pool).await.unwrap(),
             Some(Verdict::Outdated)
         );
-        assert_eq!(rules::stored_copy(&pool).await, Some(rules_window(2, 2)));
+        assert_eq!(rules::stored_copy(&pool).await, Some(rules_window(3, 3)));
 
         assert_eq!(
             tick(&pool, &fake, &mut backoff).await.unwrap(),
@@ -748,7 +863,7 @@ mod tests {
         );
         assert_eq!(outbox_rows(&pool).await.len(), 1);
 
-        *fake.rules.lock().unwrap() = rules_window(1, 2);
+        *fake.rules.lock().unwrap() = rules_window(2, 3);
         assert_eq!(
             tick(&pool, &fake, &mut backoff).await.unwrap(),
             TickOutcome::Sent { acked: 1 }
@@ -835,6 +950,7 @@ mod tests {
                 slug: "app".into(),
                 remote: None,
                 machines: Vec::new(),
+                holder: None,
             }],
             synced_at: None,
         });

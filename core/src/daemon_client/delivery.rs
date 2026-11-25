@@ -142,6 +142,12 @@ impl DaemonClient {
         self.verify_request("/workflow/records", body).await
     }
 
+    /// `POST /context/entries`: one of `memory_append`, `decision_append` and `list`, with the
+    /// worktree the box resolved. The daemon picks the project.
+    pub async fn context_call(&self, body: &Value) -> Result<Value, String> {
+        self.verify_request("/context/entries", body).await
+    }
+
     /// `POST /tasks/{op}`: the body is the tool's arguments as the box resolved them (the worktree,
     /// the hook-stamped session id). The daemon picks the project and the holder.
     pub async fn task_call(&self, op: &str, body: &Value) -> Result<Value, String> {

@@ -4,7 +4,10 @@
 //! only reads and settles the queue. A row is identified by `(kind, source_id)` and carries a `seq`
 //! that grows on every change, so an ack of an older push never deletes a newer change.
 
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
+
+/// The outbox kind of a context entry (`central::context::entries`); its source id is the entry id.
+pub const CONTEXT_ENTRY_KIND: &str = "context_entry";
 
 /// Queues changed project descriptors (kind `project`); the logic lives with the registry.
 pub use super::registry::enqueue_projects;
@@ -87,10 +90,35 @@ pub async fn fail(pool: &SqlitePool, rows: &[Pending], error: &str) -> sqlx::Res
     Ok(())
 }
 
+/// Queues one row from Rust, bumping `seq` as the triggers do. The caller's transaction decides
+/// whether it lands: a rolled-back write leaves no outbox row. Context entries are queued this way,
+/// not by a trigger: only the writer knows whether the entry is its own (R-J).
+pub async fn enqueue_in(
+    conn: &mut SqliteConnection,
+    kind: &str,
+    source_id: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO outbox (kind, source_id, seq, enqueued_at)
+         VALUES (?, ?, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER),
+                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         ON CONFLICT (kind, source_id) DO UPDATE SET
+             seq = MAX(seq + 1, excluded.seq), attempts = 0",
+    )
+    .bind(kind)
+    .bind(source_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Queues the rows that already exist, once, when the node joins: the triggers only see changes made
 /// after the join. `INSERT OR IGNORE`, so a second call (or a row a trigger already queued) adds
-/// nothing. Covers the four replicated tables and `quota_history`. Returns how many rows it queued.
+/// nothing. Covers the four replicated tables, `quota_history` and the context entries this machine
+/// wrote (an entry pulled from another machine is not queued). Returns how many rows it queued.
 pub async fn enqueue_history(pool: &SqlitePool) -> sqlx::Result<u64> {
+    // Read before the transaction opens: a one-connection pool would wait on itself.
+    let machine = crate::machine_id::get_or_create(pool).await?;
     let mut tx = pool.begin().await?;
     let mut queued = 0;
     queued += sqlx::query(
@@ -134,6 +162,16 @@ pub async fn enqueue_history(pool: &SqlitePool) -> sqlx::Result<u64> {
                 strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          FROM quota_history",
     )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    queued += sqlx::query(
+        "INSERT OR IGNORE INTO outbox (kind, source_id, seq, enqueued_at)
+         SELECT 'context_entry', entry_id, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER),
+                strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         FROM context_entries WHERE origin_machine_id = ?",
+    )
+    .bind(machine)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -521,5 +559,143 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(attempts, 0);
+    }
+
+    mod context_entries {
+        use super::*;
+        use crate::central::context::entries::{self, Entry, EntryKind, insert_local_in};
+
+        fn entry(id: &str, origin: &str) -> Entry {
+            Entry {
+                entry_id: id.to_owned(),
+                project_id: "app".to_owned(),
+                kind: EntryKind::Memory,
+                origin_machine_id: origin.to_owned(),
+                topic: "t".to_owned(),
+                body: format!("body {id}"),
+                supersedes: Vec::new(),
+                created_at: "2026-11-22T10:00:00.000Z".to_owned(),
+            }
+        }
+
+        async fn local_machine(pool: &SqlitePool) -> String {
+            crate::machine_id::get_or_create(pool).await.unwrap()
+        }
+
+        #[tokio::test]
+        async fn an_entry_is_enqueued_in_the_same_transaction_after_joining() {
+            let pool = crate::testdb::fresh_pool().await;
+            join(&pool).await;
+            let machine = local_machine(&pool).await;
+            let e = entry("e1", &machine);
+
+            let mut tx = pool.begin().await.unwrap();
+            insert_local_in(&mut tx, &e, &machine).await.unwrap();
+            tx.rollback().await.unwrap();
+            assert_eq!(outbox_count(&pool).await, 0);
+            assert!(entries::get(&pool, "e1").await.unwrap().is_none());
+
+            let mut tx = pool.begin().await.unwrap();
+            insert_local_in(&mut tx, &e, &machine).await.unwrap();
+            tx.commit().await.unwrap();
+            let batch = next_batch(&pool, 10).await.unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(
+                (batch[0].kind.as_str(), batch[0].source_id.as_str()),
+                ("context_entry", "e1")
+            );
+        }
+
+        #[tokio::test]
+        async fn nothing_is_enqueued_before_joining() {
+            let pool = crate::testdb::fresh_pool().await;
+            entries::append(&pool, "app", EntryKind::Memory, "t", "fact", &[])
+                .await
+                .unwrap();
+            assert_eq!(outbox_count(&pool).await, 0);
+        }
+
+        #[tokio::test]
+        async fn a_local_append_enqueues_exactly_one_outbox_item() {
+            let pool = crate::testdb::fresh_pool().await;
+            join(&pool).await;
+            let e = entries::append(&pool, "app", EntryKind::Memory, "t", "fact", &[])
+                .await
+                .unwrap();
+            let batch = next_batch(&pool, 10).await.unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].source_id, e.entry_id);
+        }
+
+        #[tokio::test]
+        async fn an_entry_pulled_from_another_origin_is_not_enqueued() {
+            let pool = crate::testdb::fresh_pool().await;
+            join(&pool).await;
+            let machine = local_machine(&pool).await;
+            let foreign = entry("e1", "m-other");
+
+            let mut tx = pool.begin().await.unwrap();
+            insert_local_in(&mut tx, &foreign, &machine).await.unwrap();
+            tx.commit().await.unwrap();
+            entries::insert_remote(&pool, &entry("e2", "m-other"))
+                .await
+                .unwrap();
+            assert_eq!(outbox_count(&pool).await, 0);
+        }
+
+        #[tokio::test]
+        async fn history_queues_only_the_entries_this_machine_wrote() {
+            let pool = crate::testdb::fresh_pool().await;
+            let own = entries::append(&pool, "app", EntryKind::Memory, "t", "mine", &[])
+                .await
+                .unwrap();
+            entries::insert_remote(&pool, &entry("e2", "m-other"))
+                .await
+                .unwrap();
+            join(&pool).await;
+            assert_eq!(enqueue_history(&pool).await.unwrap(), 1);
+            let batch = next_batch(&pool, 10).await.unwrap();
+            assert_eq!(batch[0].source_id, own.entry_id);
+        }
+
+        #[tokio::test]
+        async fn an_entry_payload_never_carries_a_path() {
+            let pool = crate::testdb::fresh_pool().await;
+            join(&pool).await;
+            sqlx::query(
+                "INSERT INTO project_descriptors (project_id, slug, remote, hash)
+                 VALUES ('app', 'app', 'https://user:pw@h/x/app.git', 'h')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            entries::append(&pool, "app", EntryKind::Memory, "t", "fact", &[])
+                .await
+                .unwrap();
+            let batch = next_batch(&pool, 10).await.unwrap();
+            let json = payload::build(&pool, &batch[0]).await.unwrap().unwrap();
+            let mut keys: Vec<&str> = json
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                [
+                    "body",
+                    "created_at",
+                    "entry_id",
+                    "kind",
+                    "remote",
+                    "slug",
+                    "supersedes",
+                    "topic"
+                ]
+            );
+            assert_eq!(json["slug"], "app");
+            assert!(!json.to_string().contains("pw@"), "credentials leaked");
+        }
     }
 }
