@@ -120,6 +120,18 @@ impl DaemonClient {
         json_or_refusal(response, "finishing a spec").await
     }
 
+    /// `GET /trees/{id}/cost`, as the daemon answers it (`{spent_usd, budget}`). A caller that can
+    /// do without it (the `tree_status` summary) treats an `Err` as "no cost known".
+    pub async fn tree_cost(&self, id: &str) -> Result<Value, String> {
+        let path = format!("/trees/{}/cost", super::nodes::encode_segment(id));
+        let response = self
+            .request(reqwest::Method::GET, &path)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        json_or_refusal(response, &format!("reading the cost of tree job {id}")).await
+    }
+
     /// `GET /cost/wait-advice`.
     pub async fn wait_advice(&self) -> Result<Value, String> {
         let response = self
