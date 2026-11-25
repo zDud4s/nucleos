@@ -60,15 +60,99 @@ def mapped_files(text):
     return found
 
 
+def map_block(lines):
+    """`(start, end)` line indexes (end exclusive) of the row block of the `## Module map` section:
+    from its first `| `...` row to its last. None when the section has no row."""
+    in_map = False
+    first = last = None
+    for index, line in enumerate(lines):
+        line = line.rstrip("\r")
+        if line.startswith("## "):
+            in_map = line[3:].startswith("Module map")
+        if in_map and line.startswith("| `"):
+            first = index if first is None else first
+            last = index
+    if first is None:
+        return None
+    end = last + 1  # the tail of a last row broken over lines belongs to the block
+    while end < len(lines) and lines[end].strip() and not lines[end].startswith("#"):
+        end += 1
+    return first, end
+
+
+def row_key(line):
+    return line[3:].partition("` |")[0]
+
+
+def normalize_map(text):
+    """The map text with its row block joined to one row per line, deduped and sorted by path.
+
+    A row broken over several lines is joined with a space; a blank line inside the block is
+    dropped; of rows sharing a path the longest wins (the later one on a tie). Text outside the row
+    block is untouched. This is what `scripts/fix_module_map.py` writes."""
+    lines = text.split("\n")
+    block = map_block(lines)
+    if block is None:
+        return text
+    start, end = block
+    rows = []
+    for line in lines[start:end]:
+        line = line.rstrip("\r")
+        if line.startswith("| `"):
+            rows.append(line)
+        elif line.strip():
+            rows[-1] += " " + line.strip()
+    best = {}
+    for row in rows:
+        key = row_key(row)
+        if key not in best or len(row) >= len(best[key]):
+            best[key] = row
+    return "\n".join(lines[:start] + [best[key] for key in sorted(best)] + lines[end:])
+
+
+def map_shape_problems(text):
+    """Order problems that make concurrent row additions conflict: broken, duplicate or unsorted rows.
+
+    Rows are one line each, unique per path and sorted by path, so two branches adding different
+    rows merge cleanly (`merge=union` in .gitattributes)."""
+    lines = text.split("\n")
+    block = map_block(lines)
+    if block is None:
+        return []
+    fix = "run `python scripts/fix_module_map.py` to join, dedupe and sort the rows"
+    problems = []
+    keys = []
+    for line in lines[block[0] : block[1]]:
+        line = line.rstrip("\r")
+        if not line.startswith("| `"):
+            if line.strip():
+                problems.append(f"core/MODULE_MAP.md has a row broken over several lines ({line[:40]!r}): {fix}")
+            continue
+        if not line.endswith("|"):
+            problems.append(f"core/MODULE_MAP.md row `{row_key(line)}` does not end with `|`: {fix}")
+        keys.append(row_key(line))
+    seen = set()
+    for key in keys:
+        if key in seen:
+            problems.append(f"core/MODULE_MAP.md has more than one row for `{key}`: {fix}")
+        seen.add(key)
+    for before, after in zip(keys, keys[1:]):
+        if after < before:
+            problems.append(f"core/MODULE_MAP.md rows are not sorted by path (`{after}` after `{before}`): {fix}")
+            break
+    return problems
+
+
 def module_map_problems(core):
     map_path = core / "MODULE_MAP.md"
     if not map_path.is_file():
         return [f"{map_path} is missing: restore core/MODULE_MAP.md from git"]
-    mapped = mapped_files(map_path.read_text(encoding="utf-8", errors="replace"))
+    map_text = map_path.read_text(encoding="utf-8", errors="replace")
+    mapped = mapped_files(map_text)
     on_disk = {
         prefix + name for prefix, directory in source_dirs(core) for name, _ in rust_files(directory)
     }
-    problems = []
+    problems = map_shape_problems(map_text)
     for name in sorted(on_disk - mapped):
         where = name if name.startswith("crates/") else f"src/{name}"
         problems.append(
