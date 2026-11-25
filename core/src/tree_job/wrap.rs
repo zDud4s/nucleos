@@ -1956,6 +1956,8 @@ mod tests {
             seed_launch(&state, NODE).await;
             chain_links(&state, NODE, "wrap-old", retry_cap(Kind::Wrapped)).await;
             answered_launch(&state, status, origin).await;
+            // The diagnose run was spent too, so the capped chain parks instead of diagnosing.
+            prior_link(&state, NODE, "rescue-old").await;
             seed_run(&state, 65, "interrupted").await;
             report(&state, NODE, 65, "handoff").await;
 
