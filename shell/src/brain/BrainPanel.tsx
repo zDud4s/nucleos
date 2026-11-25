@@ -84,7 +84,13 @@ function Failure({ error, sentences }: { error: unknown; sentences?: Record<stri
 
 export function BrainPanel({ nodeId, graph, model, onSelect }: BrainPanelProps) {
   const wide = useNotesGraph(true);
-  if (nodeId === null) return <Quiet says="Select a node to see what it is linked to." />;
+  if (nodeId === null) {
+    return (
+      <Quiet says="Select a node">
+        <p>Select a node to see what it is linked to.</p>
+      </Quiet>
+    );
+  }
   // The archived-inclusive graph decides whether a note exists; the global one stands in while it loads.
   const known = wide.data ?? graph;
   const item = itemOfNode(nodeId);
@@ -108,7 +114,11 @@ export function BrainPanel({ nodeId, graph, model, onSelect }: BrainPanelProps) 
     };
     return <OtherPanel node={gone} model={model} onSelect={onSelect} />;
   }
-  return <Quiet says="That node is not in the graph as filtered." />;
+  return (
+    <Quiet says="Not in this filter">
+      <p>That node is not in the graph as filtered.</p>
+    </Quiet>
+  );
 }
 
 /** An entity, a knowledge row, or a note that is gone: a label and who points at it. */
@@ -366,6 +376,15 @@ function LocalGraph({
 
 function TargetName({ link, graph }: { link: NoteLink; graph: NotesGraph }) {
   const target = graph.targets.find((t) => t.kind === link.target_kind && t.ref === link.target_ref);
+  if (link.target_kind === "job") {
+    // The label arrives resolved ("job #N — <first line>"); a job that is gone falls back to its number.
+    return (
+      <span>
+        <Link to="/fleet">{target?.label ?? `job #${link.target_ref}`}</Link>
+        {target?.missing === true && <span className="brain-node-tag">gone</span>}
+      </span>
+    );
+  }
   return (
     <span>
       {link.target_kind}: {target?.label ?? link.target_ref}
@@ -374,7 +393,7 @@ function TargetName({ link, graph }: { link: NoteLink; graph: NotesGraph }) {
   );
 }
 
-/** Turns an active note into a pending lesson; the owner answers it in Learned. */
+/** Turns an active note into a pending lesson; the owner answers it in the Brain. */
 function Teach({ id }: { id: number }) {
   const teach = useTeachNote();
   const [kind, setKind] = useState<TeachKind>("memory");

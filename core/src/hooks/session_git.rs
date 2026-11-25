@@ -349,9 +349,24 @@ pub(super) async fn session_git_decision_within(
             };
             let settled =
                 crate::execution::vcs::TERMINAL_STATUSES.contains(&ticket.status.as_str());
+            // Only an escalated request can have a resolver run working on it; read it so the
+            // sentence does not claim a person has it while a run is already resolving it.
+            let resolver_run = if ticket.status == "escalated" {
+                sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT resolution_run_id FROM vcs_requests WHERE id = ?",
+                )
+                .bind(id)
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+            } else {
+                None
+            };
             Json(SessionGitDecision {
                 decision: "deny".to_owned(),
-                reason: session_git_reason(id, op.kind(), &ticket, settled),
+                reason: session_git_reason_with(id, op.kind(), &ticket, settled, resolver_run),
                 request_id: Some(id),
                 settled: Some(settled),
             })
@@ -378,6 +393,18 @@ pub(super) fn session_git_reason(
     ticket: &crate::execution::vcs::Ticket,
     settled: bool,
 ) -> String {
+    session_git_reason_with(id, kind, ticket, settled, None)
+}
+
+/// `session_git_reason` for a caller that knows the request's `resolution_run_id`: an escalated
+/// request with a resolver run is being resolved by that run, not waiting on a person.
+pub(super) fn session_git_reason_with(
+    id: i64,
+    kind: &str,
+    ticket: &crate::execution::vcs::Ticket,
+    settled: bool,
+    resolver_run: Option<i64>,
+) -> String {
     let head = format!("queued as vcs request #{id} ({kind}) — ");
     let why = ticket
         .failure_reason
@@ -389,9 +416,15 @@ pub(super) fn session_git_reason(
              moved under you, so re-read `git status`/`git log` before going on.",
             ticket.result_sha.as_deref().unwrap_or("an unrecorded sha")
         ),
-        "escalated" => "it hit a conflict and was escalated to a person. Do not retry it or \
-                        resolve it by hand; the resolution arrives as a new request."
-            .to_owned(),
+        "escalated" => match resolver_run {
+            Some(run) => format!(
+                "it hit a conflict; resolver run {run} is resolving it. Do not retry it or \
+                 resolve it by hand; the resolution arrives as a new request."
+            ),
+            None => "it hit a conflict and was escalated to a person. Do not retry it or \
+                     resolve it by hand; the resolution arrives as a new request."
+                .to_owned(),
+        },
         // A session's rebase always names the branch its own worktree has checked out. Unless the
         // project granted `rebase-own-worktree` (and the worktree is clean) the executor never
         // rewrites a checked-out branch, so this blocks: retrying the same command cannot help
@@ -460,5 +493,33 @@ pub(super) fn judge_asked(
         cwd: cwd.to_owned(),
         action_class: classification.action_class,
         classifier_decision: classification.decision.decision.clone(),
+    }
+}
+
+#[cfg(test)]
+mod escalated_wording_tests {
+    use super::*;
+
+    fn escalated() -> crate::execution::vcs::Ticket {
+        crate::execution::vcs::Ticket {
+            id: 7,
+            status: "escalated".into(),
+            result_sha: None,
+            failure_reason: None,
+        }
+    }
+
+    #[test]
+    fn escalated_with_a_resolver_run_names_the_run() {
+        let text = session_git_reason_with(7, "merge", &escalated(), true, Some(6607));
+        assert!(text.contains("resolver run 6607 is resolving it"), "{text}");
+        assert!(!text.contains("a person"), "{text}");
+    }
+
+    #[test]
+    fn escalated_without_a_resolver_run_keeps_the_person_wording() {
+        let text = session_git_reason_with(7, "merge", &escalated(), true, None);
+        assert!(text.contains("escalated to a person"), "{text}");
+        assert_eq!(text, session_git_reason(7, "merge", &escalated(), true));
     }
 }

@@ -10,6 +10,7 @@ describe("TurnEfficiencyPanel", () => {
   it("tables the turns by size, labelled by call range, with a dash for no per-call time", () => {
     render(<TurnEfficiencyPanel classes={devtimeTurnClasses()} unexplained={devtimeUnexplained()} showProject />);
     const panel = screen.getByRole("region", { name: "Turn efficiency" });
+    expect(within(panel).getByText("Turn efficiency").getAttribute("title")).toBe("This machine only");
     const table = within(panel).getByRole("table", { name: "Turns by size" });
     const headers = within(table).getAllByRole("columnheader").map((cell) => cell.textContent);
     expect(headers).toEqual(["Size", "Turns", "Median active", "Per call", "Explained", "Slow"]);

@@ -27,16 +27,19 @@ import {
   ErrorNote,
   PageHeader,
   Panel,
-  Quiet,
   RefusalNote,
   RelativeTime,
   Row,
   Rows,
   Section,
+  Segmented,
   Skeleton,
+  StateView,
   StaleNote,
+  useDelayedLoading,
   usePaletteGroup,
   type PaletteGroup,
+  Tip,
 } from "../ui";
 import "./calendar.css";
 
@@ -174,7 +177,12 @@ export function headline(
       ? rows
       : rows.filter((row) => placementOf(row).day.getMonth() === anchor.getMonth());
   const period = view === "week" ? "this week" : "this month";
-  return `${plural(inPeriod.length, "occurrence")} ${period} · working hours ${config.working_hours_start}–${config.working_hours_end}, ${config.default_tz}`;
+  return `${plural(inPeriod.length, "occurrence")} ${period}`;
+}
+
+/** The working-hours reading the headline's info icon carries, so the line itself stays a count. */
+export function workingHours(config: CalendarConfigView): string {
+  return `Working hours ${config.working_hours_start}–${config.working_hours_end}, ${config.default_tz}`;
 }
 
 export function Calendar() {
@@ -279,6 +287,7 @@ export function Calendar() {
   const busy = useBusy();
   const config = useCalendarConfig();
   const rows = events.data ?? [];
+  const showSkeleton = useDelayedLoading(events.data === undefined && !events.isError);
   const byDay = groupByLocalDay(rows);
 
   /**
@@ -374,10 +383,6 @@ export function Calendar() {
 
   return (
     <>
-      {/* The page's kind, not a link: this IS the calendar, and a crumb that points at
-          the page you are on is a door to the room you are standing in. It is here so
-          that the heading can be spent on the period, which is the thing that changes. */}
-      <p className="mb-2 text-xs text-text-faint">Calendar</p>
       <PageHeader
         /*
           "August 2026" and not "Calendar". Paging is the gesture this page is used
@@ -386,29 +391,33 @@ export function Calendar() {
           is what the press changed, so the period takes the rank.
         */
         title={label}
-        headline={headline(rows, anchor, view, config.data)}
+        headline={
+          config.data === undefined ? undefined : (
+            <>
+              {headline(rows, anchor, view, config.data)}
+              <Tip name="Working hours" tip={workingHours(config.data)} />
+            </>
+          )
+        }
         reserveHeadline={config.data === undefined && !config.isError}
         actions={
           <div className="calendar-nav">
             <BusyIndicator busy={busy.data?.busy} />
-            <div className="calendar-views" role="group" aria-label="Calendar view">
-              <button
-                type="button"
-                className={view === "month" ? "calendar-view calendar-view-on" : "calendar-view"}
-                aria-pressed={view === "month"}
-                onClick={() => switchTo("month")}
-              >
-                Month
-              </button>
-              <button
-                type="button"
-                className={view === "week" ? "calendar-view calendar-view-on" : "calendar-view"}
-                aria-pressed={view === "week"}
-                onClick={() => switchTo("week")}
-              >
-                Week
-              </button>
-            </div>
+            {busy.data?.busy !== undefined && (
+              <Tip
+                name="About busy"
+                tip="If the calendar cannot be read, you count as free, so a notification is never held back by mistake."
+              />
+            )}
+            <Segmented
+              label="Calendar view"
+              value={view}
+              options={[
+                { value: "month", label: "Month" },
+                { value: "week", label: "Week" },
+              ]}
+              onChange={switchTo}
+            />
             <div className="calendar-step" role="group" aria-label="Change period">
               {/* aria-label and not title: a title is no accessible name. Each one still
                   contains its visible word, so the spoken name matches what is on screen. */}
@@ -437,7 +446,7 @@ export function Calendar() {
         )}
         {/* Last good data stays up when a refetch fails, but now says how old it is. */}
         {events.isError && rows.length > 0 && <StaleNote dataUpdatedAt={events.dataUpdatedAt} />}
-        {events.data === undefined && !events.isError && (
+        {showSkeleton && (
           // The grid's own geometry: the week's heads plus its 48rem body, or the month's
           // weekday strip over six rows of 7 day cells at the cell height.
           view === "week" ? (
@@ -545,9 +554,12 @@ function weekLabel(days: Date[]): string {
 function EventsError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote onRetry={onRetry}>
-      Could not reach the {DAEMON_NAME}: nothing is known about this period
-    </ErrorNote>
+    <StateView
+      kind="error"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about this period"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 
@@ -599,19 +611,18 @@ export function BusyIndicator({ busy }: { busy: boolean | undefined }) {
  */
 export function HeldNotifications() {
   const pending = usePendingNotifications();
+  const showPending = useDelayedLoading(pending.data === undefined && !pending.isError);
   const rows = pending.data ?? [];
   const held = rows.filter(isHeld);
   const released = rows.filter((row) => !isHeld(row));
 
   return (
     <Panel title="Held notifications" variant="dim">
-      <p className="calendar-note">
-        If the calendar cannot be read, you count as free, so a notification is never held back by
-        mistake.
-      </p>
       {pending.isError && rows.length === 0 && <NotificationsError error={pending.error} />}
-      {pending.data !== undefined && rows.length === 0 && <Quiet says="nothing has been held." />}
-      {pending.data === undefined && !pending.isError && <NotificationsSkeleton />}
+      {pending.data !== undefined && rows.length === 0 && (
+        <StateView kind="empty" size="inline" title="Nothing has been held" />
+      )}
+      {showPending && <NotificationsSkeleton />}
       {/*
         `level={3}`, because the `Panel` above already titles this region with
         an `h2`. A section heading announced as a sibling of the panel that
@@ -681,14 +692,23 @@ function NotificationsSkeleton() {
 
 function NotificationsError({ error }: { error: unknown }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
-  return <ErrorNote>Could not reach the {DAEMON_NAME}: nothing is known about held notifications</ErrorNote>;
+  return (
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about held notifications"
+    />
+  );
 }
 
 function NotificationRow({ row }: { row: PendingNotification }) {
   return (
     <Row className="calendar-notification">
       <span className="calendar-notification-kind">{row.kind}</span>
-      <p className="calendar-notification-summary">{row.summary}</p>
+      <p className="calendar-notification-summary" title={row.summary}>
+        {row.summary}
+      </p>
       <RelativeTime at={row.queued_at} />
     </Row>
   );

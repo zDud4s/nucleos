@@ -903,7 +903,10 @@ pub(super) async fn get_assistant_chat(
     // conversation, and forty rows asking the same question of the same row is thirty-nine
     // round trips nobody needs. A failure reads as the default, which is what every conversation
     // that never touched this column runs in anyway.
-    let context_window = crate::assistant::window_of(
+    let context_window = crate::assistant::window_for(
+        crate::chats::brain_of(&state.pool, &chat_id)
+            .await
+            .unwrap_or_default(),
         crate::chats::answering(&state.pool, &chat_id)
             .await
             .map(|answering| answering.context_window)

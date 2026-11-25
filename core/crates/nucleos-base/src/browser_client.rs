@@ -62,9 +62,29 @@ pub struct Placement {
     /// login in it, so there is nobody for a form to be submitted AS.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writable: Vec<String>,
+    /// Loopback origins (`http://localhost:5173`) the owner allowed this project's agent to open.
+    /// Empty for no project. The sidecar's fence refuses the machine's own address otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_origins: Vec<String>,
+    /// Ports on this machine the agent may never reach, whatever `local_origins` says: the daemon's
+    /// HTTP port, every sidecar port and the shell's CDP ports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_ports: Vec<u16>,
 }
 
 impl Placement {
+    /// The same placement, carrying the project's allowed loopback origins (set by the núcleo).
+    pub fn with_local_origins(mut self, local_origins: Vec<String>) -> Self {
+        self.local_origins = local_origins;
+        self
+    }
+
+    /// The same placement, carrying the ports that stay forbidden.
+    pub fn with_forbidden_ports(mut self, forbidden_ports: Vec<u16>) -> Self {
+        self.forbidden_ports = forbidden_ports;
+        self
+    }
+
     /// The placement for a project profile and the sites it admits, none of which it may write to.
     ///
     /// Read-only by default, and every caller that means otherwise says so with
@@ -79,6 +99,8 @@ impl Placement {
             },
             origins,
             writable: Vec::new(),
+            local_origins: Vec::new(),
+            forbidden_ports: Vec::new(),
         }
     }
 
@@ -99,6 +121,8 @@ impl Placement {
             },
             origins: Vec::new(),
             writable: Vec::new(),
+            local_origins: Vec::new(),
+            forbidden_ports: Vec::new(),
         }
     }
 }
@@ -129,6 +153,32 @@ pub struct Refusal {
     pub consequence: String,
     #[serde(default)]
     pub detail: String,
+}
+
+/// The reply of `/owner/attach`: the session (driven through the ordinary session routes) and the
+/// registrable domain (eTLD+1) of the tab at attach time.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OwnerAttached {
+    pub session: Session,
+    #[serde(default)]
+    pub site: String,
+}
+
+/// One cross-site top-level navigation the owner-tab fence is holding (`/owner/navigations`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SuspendedNavigation {
+    pub id: String,
+    #[serde(default)]
+    pub session_id: String,
+    pub url: String,
+    #[serde(default)]
+    pub site: String,
+}
+
+/// Whether an attach failure is the sidecar's 409 `tab_busy` (the tab already has a lease there);
+/// the one place that knows how that refusal is spelled in the `Failed` text.
+pub fn is_tab_busy(error: &BrowserError) -> bool {
+    matches!(error, BrowserError::Failed(why) if why.starts_with("409") && why.contains("tab_busy"))
 }
 
 /// One browsing session.
@@ -850,6 +900,93 @@ impl BrowserClient {
         Ok(reattached.chain)
     }
 
+    /// Attaches to one of the OWNER's own tabs, by its CDP `target_id`, in the owner browser
+    /// reachable at `cdp_http` (`POST /owner/attach`). The sidecar checks the id against that
+    /// browser's `/json/list`: an id it does not list, or one that is not a page, answers 404 and
+    /// arrives here as `NoSuchSession`. A tab another lease already holds answers 409
+    /// `{"error":"tab_busy"}`, which [`is_tab_busy`] recognizes in the `Failed` text.
+    pub async fn owner_attach(
+        &self,
+        cdp_http: &str,
+        target_id: &str,
+    ) -> Result<OwnerAttached, BrowserError> {
+        self.call(
+            "/owner/attach",
+            &serde_json::json!({ "cdp_http": cdp_http, "target_id": target_id }),
+        )
+        .await
+    }
+
+    /// Lets go of an owner-tab session without closing the tab (204).
+    pub async fn owner_detach(&self, session_id: &str) -> Result<(), BrowserError> {
+        let response = self
+            .post(
+                "/owner/detach",
+                &serde_json::json!({ "session_id": session_id }),
+            )
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(self.read_error(status, response).await)
+    }
+
+    /// The cross-site navigations the fence suspended since the last call (`POST /owner/navigations`).
+    /// `wait_ms` 0 answers at once; each navigation is returned once.
+    pub async fn owner_navigations(
+        &self,
+        session_id: &str,
+        wait_ms: u64,
+    ) -> Result<Vec<SuspendedNavigation>, BrowserError> {
+        self.call(
+            "/owner/navigations",
+            &serde_json::json!({ "session_id": session_id, "wait_ms": wait_ms }),
+        )
+        .await
+    }
+
+    /// The owner's verdict on one suspended navigation (204). An unknown or expired id answers 404,
+    /// which arrives as `NoSuchSession`.
+    pub async fn owner_answer(
+        &self,
+        session_id: &str,
+        navigation_id: &str,
+        allow: bool,
+    ) -> Result<(), BrowserError> {
+        self.post_no_content(
+            "/owner/navigation/answer",
+            &serde_json::json!({ "session_id": session_id, "id": navigation_id, "allow": allow }),
+        )
+        .await
+    }
+
+    /// Extends the lease's authorized site set (204).
+    pub async fn owner_sites(
+        &self,
+        session_id: &str,
+        sites: &[String],
+    ) -> Result<(), BrowserError> {
+        self.post_no_content(
+            "/owner/sites",
+            &serde_json::json!({ "session_id": session_id, "sites": sites }),
+        )
+        .await
+    }
+
+    async fn post_no_content(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), BrowserError> {
+        let response = self.post(path, body).await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(self.read_error(status, response).await)
+    }
+
     async fn call<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
@@ -979,6 +1116,19 @@ mod tests {
         assert_eq!(json["profile"]["kind"], "project");
         assert_eq!(json["profile"]["id"], "42");
         assert_eq!(json["origins"][0], "https://jira.example.org");
+    }
+
+    /// The two loopback fields use the names the sidecar reads, and are absent while empty.
+    #[test]
+    fn the_placement_carries_local_origins_and_forbidden_ports() {
+        let placement = Placement::project("42", vec![])
+            .with_local_origins(vec!["http://localhost:5173".into()])
+            .with_forbidden_ports(vec![7000, 9222]);
+        let json = serde_json::to_value(&placement).expect("serialisable");
+        assert_eq!(json["local_origins"][0], "http://localhost:5173");
+        assert_eq!(json["forbidden_ports"][1], 9222);
+        let bare = serde_json::to_value(Placement::ephemeral("r1")).expect("serialisable");
+        assert!(bare.get("local_origins").is_none() && bare.get("forbidden_ports").is_none());
     }
 
     /// An ephemeral placement carries no list at all — not an empty one, not a null. The sidecar's

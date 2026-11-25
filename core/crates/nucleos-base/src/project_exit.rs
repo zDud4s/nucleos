@@ -45,6 +45,9 @@ const CHAT_OBSERVATIONS: &str = "SELECT id FROM knowledge
 /// or not the history does.
 const PROJECT_SCOPED: &[&str] = &[
     "attention_heartbeats",
+    // Firings of the project's automation rules (migration 0313): part of its history, so they go
+    // with it.
+    "automation_firings",
     "browser_profiles",
     "browser_sessions",
     "browser_sites",
@@ -53,6 +56,8 @@ const PROJECT_SCOPED: &[&str] = &[
     "capture_requests",
     // `capture_digests` has no `project_id`: it is not here on purpose; `remove` deletes it
     // through `json_each(job_ids)`.
+    // The project's CI watch rows (migration 0315): history of its runs, gone with the project.
+    "ci_watch",
     // Dev time is project history, and it goes with the project. Its file offsets in
     // `devtime_files` are deliberately KEPT (owner's decision, 2026-10-05): re-adding the folder
     // then counts time from that moment on, instead of resurrecting the old time from transcripts
@@ -93,6 +98,9 @@ const PROJECT_SCOPED: &[&str] = &[
     // take it, and a re-added folder must not show red streaks from a repository nobody has now.
     "postgate_transitions",
     "project_commands",
+    // What this node last told its central about the project (migration 0325): it goes with the
+    // project, and re-adding the folder sends a fresh one.
+    "project_descriptors",
     // The same species as its neighbours, and the resurrection argument below bites hardest here:
     // a row in this table is a standing grant to perform a git operation — a push, a merge — for an
     // autonomous run without asking anybody. Forgetting a project and adding the folder back must

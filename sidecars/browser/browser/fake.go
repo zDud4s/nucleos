@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"nucleosbrowser/profile"
 )
@@ -71,6 +72,18 @@ type Fake struct {
 	// EmbeddedErr, if set, is what all three embedded methods fail with.
 	EmbeddedErr   error
 	EmbeddedChain []string // what ReattachEmbedded answers
+
+	// Owner-tab attach (ownertab.go): what the five owner methods saw, and what they answer.
+	OwnerAttached  []OwnerAttachRequest
+	OwnerDetached  []SessionID
+	OwnerPolled    []time.Duration
+	OwnerAnswered  []OwnerAnswerRequest
+	OwnerSites     []OwnerSitesRequest
+	OwnerHuman     []SessionID
+	OwnerSuspended []SuspendedNavigation // what OwnerNavigations answers, once
+	OwnerSite      string                // the site AttachOwner reports
+	// OwnerErr, if set, is what all five owner methods fail with.
+	OwnerErr error
 
 	sessions map[SessionID]Session
 	counter  int

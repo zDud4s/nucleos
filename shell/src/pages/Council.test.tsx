@@ -275,7 +275,7 @@ describe("Council - the empty catalogue", () => {
 
     await renderCouncil("/council");
 
-    expect(await screen.findByRole("heading", { level: 3, name: "No council has met yet" })).toBeDefined();
+    expect(await screen.findByText("No council has met yet")).toBeDefined();
     expect(screen.queryByRole("region", { name: "Councils" })).toBeNull();
   });
 
@@ -1356,7 +1356,7 @@ describe("Council - the list row and the config", () => {
     expect(daemon.apiFetch.mock.calls.map((call) => call[0])).not.toContain("/council/c-1");
   });
 
-  it("reads the outcome of at most the ten newest settled councils", async () => {
+  it("lists the five newest councils and opens the whole history in a dialog", async () => {
     const summaries = Array.from({ length: 12 }, (_, i) =>
       councilSummary({ id: `c-${i + 1}`, status: "done", question: `question number ${i + 1}` }),
     );
@@ -1366,14 +1366,14 @@ describe("Council - the list row and the config", () => {
 
     await renderCouncil("/council");
 
-    await screen.findByRole("link", { name: /question number 12/ });
-    await waitFor(() =>
-      expect(screen.getAllByText(/high confidence/).length).toBeGreaterThanOrEqual(10),
-    );
+    await screen.findByText("question number 1");
+    expect(screen.queryByRole("link", { name: /question number 12/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "View all" }));
+    const dialog = await screen.findByRole("dialog", { name: "All councils" });
+    expect(within(dialog).getByRole("link", { name: /question number 12/ })).toBeTruthy();
     const details = daemon.apiFetch.mock.calls
       .map((call) => String(call[0]))
       .filter((path) => /^\/council\/c-\d+$/.test(path));
-    expect(new Set(details).size).toBeGreaterThan(0);
     expect(new Set(details).size).toBeLessThanOrEqual(10);
   });
 
@@ -1383,7 +1383,7 @@ describe("Council - the list row and the config", () => {
     await renderCouncil("/council");
 
     await screen.findByRole("link", { name: /should we ship the frontend rewrite\?/ });
-    expect(screen.queryByRole("heading", { level: 3, name: "No council has met yet" })).toBeNull();
+    expect(screen.queryByText("No council has met yet")).toBeNull();
     expect(screen.queryByRole("heading", { level: 3, name: "Choose a council" })).toBeNull();
   });
 });

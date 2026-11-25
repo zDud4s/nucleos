@@ -4,7 +4,7 @@
 //
 // # The fence is a constructor, not a flag
 //
-// Spec §6.2a: "se o interceptor não estiver atado, o separador não navega." The strongest way to say
+// Spec §6.2a: "if the interceptor is not attached, the tab does not navigate." The strongest way to say
 // that in Go is to make an unfenced Driver impossible to hold. [Connect] attaches the interception
 // and returns an error if it cannot; there is no exported way to build a Driver otherwise. So there
 // is no `if !d.fenced` to forget, and no window between construction and arming.
@@ -110,6 +110,9 @@ type Driver struct {
 	embedded bool
 	// onGone is told which session's tab the person closed (embedded only), guarded by mu.
 	onGone func(browser.SessionID)
+	// owner is set on a driver that works in a tab of the OWNER's browser (see ConnectOwner), and
+	// nil on every other driver. It is read-only after construction.
+	owner *ownerState
 }
 
 type session struct {
@@ -609,7 +612,7 @@ func (d *Driver) arm(ctx context.Context, targetID string, cdpSession cdp.Sessio
 				ID:           id,
 				Mode:         entry.mode,
 				RequestedURL: entry.requested,
-				Refusal:      &browser.Refusal{Consequence: refused.Consequence, Detail: refused.Detail},
+				Refusal:      &browser.Refusal{Consequence: refused.Consequence, Detail: refused.Detail, Origin: refused.Origin},
 			}, nil
 		}
 		return browser.Session{}, fmt.Errorf("navigating to %s: %s", url, outcome.ErrorText)
@@ -776,6 +779,9 @@ func (d *Driver) lookup(id browser.SessionID) (*session, error) {
 	if !ok {
 		return nil, browser.ErrNoSuchSession
 	}
+	if d.owner != nil {
+		d.owner.touch()
+	}
 	return entry, nil
 }
 
@@ -833,6 +839,10 @@ func (d *Driver) Handoff(ctx context.Context, id browser.SessionID, reason strin
 
 // Close ends one session's target.
 func (d *Driver) Close(ctx context.Context, id browser.SessionID) error {
+	// The owner's tab is not ours to close: closing the session lets go of it, human-marked or not.
+	if d.owner != nil {
+		return d.detachOwner(ctx, id)
+	}
 	entry, err := d.lookup(id)
 	if err != nil {
 		return err

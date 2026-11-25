@@ -141,6 +141,13 @@ describe("Sidebar", () => {
     expect(screen.getByRole("link", { name: "Brain, 3 to answer" })).toBeDefined();
   });
 
+  it("points the Brain entry at the most urgent open request", async () => {
+    await renderWithRouter(<Sidebar badges={{ captures: 2 }} urgentCapture="capture:9" />);
+
+    const href = screen.getByRole("link", { name: "Brain, 2 to answer" }).getAttribute("href") ?? "";
+    expect(decodeURIComponent(href)).toContain("item=capture:9");
+  });
+
   it("renders no badge at all for a count the shell has no source for", async () => {
     await renderWithRouter(<Sidebar badges={{ proposals: 3 }} />);
 
@@ -210,6 +217,27 @@ describe("Sidebar", () => {
       // The mode in words under the name, and the initial in the lead box.
       expect(button.textContent).toContain("active");
       expect(button.querySelector(".nav-switch-initial")?.textContent).toBe("B");
+    });
+
+    it("carries the project count on the band's second line", async () => {
+      const note = () => document.querySelector(".nav-switch-note")?.textContent;
+
+      const away = await renderWithRouter(<Sidebar projects={roster} />, { initialPath: "/feed" });
+      expect(note()).toBe("3 projects");
+      away.unmount();
+
+      const inside = await renderWithRouter(<Sidebar projects={roster} />, {
+        initialPath: "/projects/bravo/workflows",
+      });
+      expect(note()).toBe("active · 3 projects");
+      inside.unmount();
+
+      const one = await renderWithRouter(<Sidebar projects={[roster[0]]} />, { initialPath: "/feed" });
+      expect(note()).toBe("1 project");
+      one.unmount();
+
+      await renderWithRouter(<Sidebar />, { initialPath: "/feed" });
+      expect(note()).toBeUndefined();
     });
 
     it("does not take the wizard for a project called new", async () => {

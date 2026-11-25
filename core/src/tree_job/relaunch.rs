@@ -316,11 +316,20 @@ async fn resumable_session(
     // which the default claude runner served), so it still resumes. The account is not compared: the
     // relaunch re-picks it at launch, after this decision, and a session id is looked up in whichever
     // account's config dir the new run lands in.
-    if runner.as_deref().is_some_and(|runner| runner != "claude") {
+    if !session_resumes_here(runner.as_deref()) {
         return None;
     }
     let limits = crate::node_scope::project_limits(&state.pool, launch.project_id.as_deref()).await;
     fits_for_resume(fill?, limits.leaf_budget).then_some(session)
+}
+
+/// Whether a session written by `runner` can be continued by the launch path that serves resumed
+/// tree runs: the engine must declare `resume`, and it must be the runner that path starts (the
+/// default one, which a run with no recorded runner also ran on). `codex` declares `resume` too, but
+/// `create_tree_node_run_resuming` starts the default runner, which cannot read its session ids.
+fn session_resumes_here(runner: Option<&str>) -> bool {
+    let engine = runner.unwrap_or(crate::engines::CLAUDE);
+    engine == crate::engines::CLAUDE && crate::agents::capabilities::can_resume(engine)
 }
 
 async fn cached_job<'a>(
@@ -661,6 +670,40 @@ pub struct Answered {
     pub decision: decisions::Decision,
     /// The run started for the node of the resumed branch, if one was.
     pub relaunched: Option<i64>,
+    /// The paths the answer added to the branch's fence, when the decision was a fence refusal
+    /// (`Some(vec![])` when it widened nothing); `None` for every other decision.
+    pub widened: Option<Vec<String>>,
+}
+
+/// Whether this open decision is the one a path-fence refusal parked a branch on, read before
+/// `answer` moves it (the refusal record is cleared once the branch resumes).
+async fn is_fence_refusal(pool: &SqlitePool, decision_id: &str) -> bool {
+    let Some(decision) = sqlx::query_as::<_, decisions::Decision>(sqlx::AssertSqlSafe(format!(
+        "{DECISION_COLUMNS} WHERE id = ?"
+    )))
+    .bind(decision_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten() else {
+        return false;
+    };
+    let Some(tree_id) = decision.tree_id else {
+        return false;
+    };
+    let Some(job) = store::load(pool, &tree_id).await.ok().flatten() else {
+        return false;
+    };
+    job.manifest.branches.values().any(|branch| {
+        branch.state == PARKED
+            && branch.extra.contains_key(super::path_fence::REFUSAL)
+            && branch
+                .park
+                .as_ref()
+                .and_then(|record| record.get("decision_id"))
+                .and_then(Value::as_str)
+                == Some(decision_id)
+    })
 }
 
 const DECISION_COLUMNS: &str =
@@ -680,7 +723,14 @@ async fn node_waiting_on(pool: &SqlitePool, decision_id: &str) -> Option<String>
     let (tree_id, node_id) = (decision.tree_id?, decision.node_id?);
     let job = store::load(pool, &tree_id).await.ok().flatten()?;
     // A root without a branch waits on the decision its `root_park` record names.
+    // A root whose branch ended (dropped/merged/done) was asked only so the land cap could reset:
+    // its answer must not start that root again.
+    let root_ended = job.manifest.branches.values().any(|branch| {
+        branch.node_id.as_deref() == Some(node_id.as_str())
+            && matches!(branch.state.as_str(), "merged" | "dropped" | "done")
+    });
     let root_waits = job.root_node_id == node_id
+        && !root_ended
         && job
             .manifest
             .extra
@@ -714,19 +764,46 @@ pub async fn answer_and_relaunch(
     text: &str,
     origin: &str,
 ) -> Result<Answered, DecisionError> {
+    answer_and_relaunch_widening(state, decision_id, text, origin, None).await
+}
+
+/// [`answer_and_relaunch`] for an answer that may also widen the paths of a fence-parked branch
+/// (`widen_paths` on the HTTP body, or a text starting with `widen`). A widening answer does not
+/// relaunch the node: the branch goes back to `green` and the driver retries the merge.
+pub async fn answer_and_relaunch_widening(
+    state: &AppState,
+    decision_id: &str,
+    text: &str,
+    origin: &str,
+    widen: Option<&[String]>,
+) -> Result<Answered, DecisionError> {
     let pool = &state.pool;
     let waiting = node_waiting_on(pool, decision_id).await;
-    let decision = decisions::answer(pool, decision_id, text, origin).await?;
+    let fenced = is_fence_refusal(pool, decision_id).await;
+    let (decision, widened) =
+        decisions::answer_widening(pool, decision_id, text, origin, widen).await?;
+    if widened.is_some() {
+        return Ok(Answered {
+            decision,
+            relaunched: None,
+            widened,
+        });
+    }
+    // A fence refusal answered without widening: say so, rather than leave the next refusal to
+    // reopen the same decision.
+    let widened = fenced.then(Vec::new);
     let Some(node) = waiting else {
         return Ok(Answered {
             decision,
             relaunched: None,
+            widened,
         });
     };
     let relaunched = relaunch_after_answer(state, &decision, &node, text).await;
     Ok(Answered {
         decision,
         relaunched,
+        widened,
     })
 }
 
@@ -1072,6 +1149,14 @@ mod tests {
         assert!(asked[0].to_lowercase().contains("budget"), "{:?}", asked[0]);
         let stored = store::load(pool, JOB).await.unwrap().unwrap();
         assert_eq!(stored.manifest.branches["branch"].state, "parked");
+    }
+
+    #[test]
+    fn only_the_default_runners_sessions_resume_here() {
+        assert!(session_resumes_here(None));
+        assert!(session_resumes_here(Some("claude")));
+        assert!(!session_resumes_here(Some("codex")));
+        assert!(!session_resumes_here(Some("agy")));
     }
 
     #[test]

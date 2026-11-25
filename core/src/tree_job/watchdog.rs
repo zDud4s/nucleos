@@ -173,8 +173,19 @@ async fn reset_if_answered(pool: &SqlitePool, node_id: &str) -> Result<(), Strin
         .fetch_optional(pool)
         .await
         .map_err(|e| e.to_string())?;
-    if status.as_deref() != Some(decisions::STATUS_OPEN) {
+    if status.as_deref() == Some(decisions::STATUS_OPEN) {
+        return Ok(());
+    }
+    if decisions::owner_answered(pool, &decision_id).await? {
         record_success(pool, node_id).await;
+    } else {
+        // Gone, stale or answered automatically: the failures stay where they were. Only the dead
+        // decision is forgotten, so the ladder asks again when it is spent.
+        sqlx::query("UPDATE node_watchdog SET decision_id = NULL WHERE node_id = ?")
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -271,6 +282,9 @@ pub(super) async fn record_failure(
 /// One pass over the running branch nodes of unfinished jobs. A failure on one node is logged and
 /// stops no other. Safe to call again at any time.
 pub async fn sweep(state: &AppState) {
+    // A park the driver can settle itself (a locked database, a stale base) is answered before
+    // the owner would see it; the node it relaunches is then looked at below.
+    super::retry::resolve_all_open_parks(state).await;
     let rows: Result<Vec<(String, String)>, _> = sqlx::query_as(
         "SELECT n.id, n.tree_job_id FROM work_nodes n JOIN tree_jobs j ON j.id = n.tree_job_id \
          WHERE n.status = 'running' AND j.state <> ? ORDER BY n.created_at, n.id",
@@ -650,15 +664,47 @@ mod tests {
         let state = state().await;
         seed_node(&state, None).await;
         fail_until_parked(&state).await;
-        sqlx::query("UPDATE decisions SET status = 'answered', answer = 'retry' WHERE node_id = ?")
-            .bind(NODE)
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE decisions SET status = 'answered', answer = 'retry', origin = 'shell' \
+             WHERE node_id = ?",
+        )
+        .bind(NODE)
+        .execute(&state.pool)
+        .await
+        .unwrap();
 
         sweep(&state).await;
 
         assert_eq!(failures(&state).await, 0);
+    }
+
+    /// A decision that went stale, was deleted or was answered automatically is not the owner's
+    /// answer: the failures stay where they were.
+    #[tokio::test]
+    async fn a_decision_nobody_answered_by_hand_leaves_the_failures_alone() {
+        for update in [
+            "UPDATE decisions SET status = 'obsolete' WHERE node_id = ?",
+            "UPDATE decisions SET status = 'answered', answer = 'retry', origin = 'auto' \
+             WHERE node_id = ?",
+            "UPDATE decisions SET status = 'answered', answer = 'retry', origin = 'driver' \
+             WHERE node_id = ?",
+            "DELETE FROM decisions WHERE node_id = ?",
+        ] {
+            let state = state().await;
+            seed_node(&state, None).await;
+            fail_until_parked(&state).await;
+            let before = failures(&state).await;
+            assert!(before > 0, "{update}");
+            sqlx::query(update)
+                .bind(NODE)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+
+            sweep(&state).await;
+
+            assert!(failures(&state).await >= before, "{update}");
+        }
     }
 
     #[tokio::test]

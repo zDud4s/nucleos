@@ -26,6 +26,10 @@ export interface RingProps {
   tracks: RingTrack[];
   /** Outer diameter in pixels. */
   size?: number;
+  /** Track thickness in pixels; defaults to the standard ring's. The notch draws a finer one. */
+  stroke?: number;
+  /** Gap between two tracks in pixels. */
+  gap?: number;
   /**
    * Drawn at the centre, inside the innermost track.
    *
@@ -75,12 +79,12 @@ const GAP = 3;
  * 99.6% is not drawn full — being near the cap and being at it are different facts, and this is the
  * second place that distinction has to survive.
  */
-export function Ring({ label, tracks, size = SIZE, mark }: RingProps) {
+export function Ring({ label, tracks, size = SIZE, stroke = STROKE, gap = GAP, mark }: RingProps) {
   const drawn = tracks.map((track, index) => {
     const reading = readState(track.domain, track.state);
     const used = Math.min(1, Math.max(0, track.used));
     // Each track sits one stroke and one gap inside the last, so the outermost is the first given.
-    const radius = size / 2 - STROKE / 2 - index * (STROKE + GAP);
+    const radius = size / 2 - stroke / 2 - index * (stroke + gap);
     const circumference = 2 * Math.PI * radius;
     return {
       key: `${track.name}-${index}`,
@@ -121,7 +125,7 @@ export function Ring({ label, tracks, size = SIZE, mark }: RingProps) {
               cx={size / 2}
               cy={size / 2}
               r={track.radius}
-              strokeWidth={STROKE}
+              strokeWidth={stroke}
             />
             {track.measured && (
               <circle
@@ -129,7 +133,7 @@ export function Ring({ label, tracks, size = SIZE, mark }: RingProps) {
                 cx={size / 2}
                 cy={size / 2}
                 r={track.radius}
-                strokeWidth={STROKE}
+                strokeWidth={stroke}
                 strokeDasharray={track.dash}
                 // What the arc sweeps out from (`.ui-ring-arc`): an empty dash the length of the
                 // whole track, so the first frame draws nothing rather than a full ring.

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Link } from "@tanstack/react-router";
+import { MoreHorizontal } from "lucide-react";
 import { DAEMON_NAME } from "../copy";
 import { isApiRefusal } from "../data/client";
 import {
@@ -13,11 +13,14 @@ import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Callout } from "../ui/Callout";
 import { ErrorNote } from "../ui/ErrorNote";
+import { IconButton } from "../ui/IconButton";
 import { Modal } from "../ui/Modal";
 import { Quiet } from "../ui/Quiet";
 import { RefusalNote } from "../ui/RefusalNote";
-import { Section } from "../ui/Section";
+import { Row, Rows } from "../ui/Rows";
 import { Skeleton } from "../ui/Skeleton";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../ui/vendor/dropdown-menu";
+import { ChannelCardBox } from "./ChannelDetail";
 import "./identities.css";
 
 const SENTENCES: Record<string, string> = {
@@ -36,6 +39,9 @@ interface Removal {
 
 /**
  * Who is paired on a channel and where (annex E.5, E.8).
+ *
+ * Drawn as cards ("Paired", then "Projects" when there are any) that are direct grid items of the
+ * detail's `ChannelCards`: the wrapper is `display: contents`.
  *
  * Grouped by sender, conversations in the order the daemon sends them. A
  * `group` conversation covers every topic in it, which is what "all topics"
@@ -60,15 +66,24 @@ export function IdentitiesPanel({ channel, primary = false }: { channel: Channel
   const busy = setHome.isPending || remove.isPending;
 
   if (identities.isPending) {
-    return <Skeleton label="Reading the identities" lines={3} />;
+    return (
+      <ChannelCardBox title="Paired">
+        <Skeleton label="Reading the identities" lines={3} />
+      </ChannelCardBox>
+    );
   }
   if (identities.isError) {
     const error = identities.error;
-    if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
     return (
-      <ErrorNote onRetry={() => void identities.refetch()}>
-        Could not reach the {DAEMON_NAME}: the paired identities are not known
-      </ErrorNote>
+      <ChannelCardBox title="Paired">
+        {isApiRefusal(error) ? (
+          <RefusalNote refusal={error} />
+        ) : (
+          <ErrorNote onRetry={() => void identities.refetch()}>
+            Could not reach the {DAEMON_NAME}: the paired identities are not known
+          </ErrorNote>
+        )}
+      </ChannelCardBox>
     );
   }
 
@@ -163,44 +178,43 @@ export function IdentitiesPanel({ channel, primary = false }: { channel: Channel
             <ErrorNote>Could not reach the {DAEMON_NAME}: nothing was removed</ErrorNote>
           ))}
       </Modal>
-      <Section label="Paired" level={3}>
+      <ChannelCardBox title="Paired">
         {senders.length === 0 ? (
-          <Quiet compact says="nobody is paired on this channel yet" />
+          <Quiet compact says="Nobody paired" />
         ) : (
-          senders.map((sender) => (
-            <SenderGroup
-              key={sender.sender_ref}
-              sender={sender}
-              busy={busy}
-              onMakeHome={(conversation_ref) => {
-                setOutcome(null);
-                setHome.mutate({ sender: sender.sender_ref, conversation_ref });
-              }}
-              onRemove={(conversation) => {
-                setOutcome(null);
-                remove.reset();
-                setRemoval({ sender, conversation });
-              }}
-            />
-          ))
+          <Rows label="Paired senders">
+            {senders.map((sender) => (
+              <SenderGroup
+                key={sender.sender_ref}
+                sender={sender}
+                busy={busy}
+                onMakeHome={(conversation_ref) => {
+                  setOutcome(null);
+                  setHome.mutate({ sender: sender.sender_ref, conversation_ref });
+                }}
+                onRemove={(conversation) => {
+                  setOutcome(null);
+                  remove.reset();
+                  setRemoval({ sender, conversation });
+                }}
+              />
+            ))}
+          </Rows>
         )}
-      </Section>
+      </ChannelCardBox>
       {projects.length > 0 && (
-        <Section label="Projects" level={3}>
-          <ul className="identities-projects">
+        <ChannelCardBox title="Projects">
+          <Rows label="Project conversations">
             {projects.map((p) => (
-              <li key={p.project_id} className="identities-project">
+              <Row key={p.project_id} layout="line" dense>
                 <span>{p.project_id}</span>
                 <span className="identities-conversation-ref">{p.conversation_ref}</span>
-              </li>
+              </Row>
             ))}
-          </ul>
-          {/* Read-only: the mapping lives in channels/<id>.yaml, edited in Machine. */}
-          <Link to="/system/$view" params={{ view: "settings" }}>
-            {`edit in Machine › channels/${channel.id}`}
-          </Link>
-        </Section>
+          </Rows>
+        </ChannelCardBox>
       )}
+      {/* Read-only here: the mapping lives in channels/<id>.yaml; the card's header links to Machine. */}
     </div>
   );
 }
@@ -218,41 +232,43 @@ function SenderGroup({
 }) {
   const named = sender.sender_name !== null;
   return (
-    <div className="identities-sender">
+    <Row>
       <div className="identities-sender-head">
         <span className="identities-sender-name">{named ? sender.sender_name : sender.sender_ref}</span>
         {named && <span className="identities-sender-ref">{sender.sender_ref}</span>}
         <span className="identities-actions">
-          <Button variant="quiet" disabled={busy} onClick={() => onRemove(null)}>
+          <Button variant="ghost" disabled={busy} onClick={() => onRemove(null)}>
             Remove sender
           </Button>
         </span>
       </div>
-      <ul className="identities-conversations">
+      <Rows label={`Conversations of ${named ? sender.sender_name : sender.sender_ref}`} className="identities-conversations">
         {sender.conversations.map((c) => (
-          <li
-            key={c.conversation_ref}
-            className="identities-conversation"
-            data-testid="identity-conversation"
-            data-ref={c.conversation_ref}
-          >
-            <span className="identities-conversation-kind">{c.kind}</span>
-            <span className="identities-conversation-ref">{c.conversation_ref}</span>
-            {c.home && <Badge tone="active">home</Badge>}
-            {c.covers_threads && <Badge tone="info">all topics</Badge>}
-            <span className="identities-actions">
-              {!c.home && (
-                <Button variant="quiet" disabled={busy} onClick={() => onMakeHome(c.conversation_ref)}>
-                  Make home
-                </Button>
-              )}
-              <Button variant="quiet" disabled={busy} onClick={() => onRemove(c)}>
-                Remove conversation
-              </Button>
-            </span>
-          </li>
+          <Row key={c.conversation_ref} dense>
+            <div className="identities-conversation" data-testid="identity-conversation" data-ref={c.conversation_ref}>
+              <span className="identities-conversation-kind">{c.kind}</span>
+              <span className="identities-conversation-ref">{c.conversation_ref}</span>
+              {c.home && <Badge tone="active">home</Badge>}
+              {c.covers_threads && <Badge tone="info">all topics</Badge>}
+              <span className="identities-actions">
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <IconButton
+                      icon={MoreHorizontal}
+                      disabled={busy}
+                      label={`More actions for conversation ${c.conversation_ref}`}
+                    />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    {!c.home && <DropdownMenuItem onSelect={() => onMakeHome(c.conversation_ref)}>Make home</DropdownMenuItem>}
+                    <DropdownMenuItem onSelect={() => onRemove(c)}>Remove conversation</DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </span>
+            </div>
+          </Row>
         ))}
-      </ul>
-    </div>
+      </Rows>
+    </Row>
   );
 }

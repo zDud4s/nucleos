@@ -124,12 +124,17 @@ struct Request {
 
 struct Registration {
     cdp_http: String,
+    /// The CDP address of the shell's OWNER webview environment, when it has one (the tabs a person
+    /// lends to the agent). Absent for a shell that only hosts agent tabs.
+    owner_cdp: Option<String>,
     last_poll: Instant,
 }
 
 #[derive(Default)]
-struct Inner {
+pub(super) struct Inner {
     registrations: HashMap<String, Registration>,
+    /// The owner-tab bindings and leases (`owner_tabs`).
+    pub(super) tabs: super::owner_tabs::TabsState,
     requests: Vec<Request>,
     /// Embedded session id -> owning project.
     sessions: HashMap<String, String>,
@@ -243,12 +248,35 @@ impl Registry {
         self.shared.open_wait + self.shared.open_wait / 2
     }
 
-    fn now(&self) -> Instant {
+    pub(super) fn now(&self) -> Instant {
         (self.shared.clock)()
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, Inner> {
         locked(&self.shared.state)
+    }
+
+    /// The owner CDP addresses of every live registration, the project's own first. The sidecar's
+    /// 404 on an attach tells which of them actually holds a given tab.
+    pub(super) fn owner_cdp_candidates(&self, project: &str) -> Vec<String> {
+        let inner = self.lock();
+        let mut out: Vec<String> = Vec::new();
+        if let Some(cdp) = inner
+            .registrations
+            .get(project)
+            .and_then(|reg| reg.owner_cdp.clone())
+        {
+            out.push(cdp);
+        }
+        for (key, reg) in &inner.registrations {
+            if key != project
+                && let Some(cdp) = &reg.owner_cdp
+                && !out.contains(cdp)
+            {
+                out.push(cdp.clone());
+            }
+        }
+        out
     }
 
     /// A live registration exists for the project (polled within the last 30 s).
@@ -261,6 +289,15 @@ impl Registry {
 
     /// Records (or refreshes) a project's registration. Counts as a heartbeat for it.
     pub fn register(&self, project: &str, cdp_http: &str) {
+        self.register_with_owner(project, cdp_http, None);
+    }
+
+    /// [`Registry::register`], also carrying the owner environment's CDP address.
+    pub fn register_with_owner(&self, project: &str, cdp_http: &str, owner_cdp: Option<&str>) {
+        // A port the shell once drove a browser on is never a dev server the owner can allow.
+        if let Some(port) = url_port(cdp_http) {
+            super::local_origins::note_cdp_port(port);
+        }
         let now = self.now();
         let mut inner = self.lock();
         // A different CDP address means the shell rebuilt its environment: the old tabs are gone.
@@ -275,6 +312,7 @@ impl Registry {
             project.to_string(),
             Registration {
                 cdp_http: cdp_http.to_string(),
+                owner_cdp: owner_cdp.map(str::to_string),
                 last_poll: now,
             },
         );
@@ -338,6 +376,18 @@ impl Registry {
                 .requests
                 .retain(|request| request.wire.project != project);
             lapsed.push(Lapsed { project, sessions });
+        }
+        if !lapsed.is_empty() {
+            // The bindings die with the registration that carried them; with no owner environment
+            // left at all, every one of them points at a tab nobody can reach.
+            let any_owner = inner
+                .registrations
+                .values()
+                .any(|reg| reg.owner_cdp.is_some());
+            let keys: Vec<&str> = lapsed.iter().map(|l| l.project.as_str()).collect();
+            inner
+                .tabs
+                .drop_where(|binding| !any_owner || keys.contains(&binding.project.as_str()));
         }
         lapsed
     }
@@ -662,6 +712,10 @@ pub struct RegisterBody {
     #[serde(default)]
     pub project: Option<String>,
     pub cdp_http: String,
+    /// The CDP address of the shell's owner webview environment for this project (the tabs a person
+    /// lends to the agent). Optional: a shell without an owner environment leaves it out.
+    #[serde(default)]
+    pub owner_cdp_http: Option<String>,
 }
 
 /// The registry key of a body's `project`: the no-project key for a missing one, the id itself
@@ -731,6 +785,11 @@ fn is_loopback_http(address: &str) -> bool {
         })
 }
 
+/// The port of a registered `http://<loopback>:<port>` CDP address.
+fn url_port(address: &str) -> Option<u16> {
+    address.rsplit(':').next()?.parse().ok()
+}
+
 /// The nonce becomes part of a URL fragment and a CDP match, so it stays a plain token.
 fn is_plain_token(nonce: &str) -> bool {
     !nonce.is_empty()
@@ -783,7 +842,15 @@ pub async fn post_register(
     if !is_loopback_http(&body.cdp_http) {
         return bad_request("cdp_http must be a loopback http address");
     }
-    state.browser.embedded.register(key, &body.cdp_http);
+    if let Some(owner) = body.owner_cdp_http.as_deref()
+        && !is_loopback_http(owner)
+    {
+        return bad_request("owner_cdp_http must be a loopback http address");
+    }
+    state
+        .browser
+        .embedded
+        .register_with_owner(key, &body.cdp_http, body.owner_cdp_http.as_deref());
     state
         .browser
         .embedded

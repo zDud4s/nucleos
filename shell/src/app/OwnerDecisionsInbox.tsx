@@ -1,6 +1,8 @@
 import { useState } from "react";
+import { Inbox } from "lucide-react";
 import {
   answerableCount,
+  fenceParkFiles,
   isAnswerable,
   useAnswerOwnerDecision,
   useOwnerDecisions,
@@ -29,9 +31,23 @@ export function OwnerDecisionsInbox() {
 
   return (
     <>
-      <Button variant="ghost" onClick={() => setOpen(true)}>
-        Decisions{count === undefined ? "" : ` ${count}`}
-      </Button>
+      {/* A boxed mark like System and Notifications: the word lives in the name and the title. */}
+      <button
+        type="button"
+        className="app-notify"
+        aria-haspopup="dialog"
+        aria-label={count === undefined || count === 0 ? "Decisions" : `Decisions, ${count} waiting`}
+        title="Decisions"
+        onClick={() => setOpen(true)}
+      >
+        <Inbox className="app-notify-glyph" strokeWidth={1.5} aria-hidden="true" />
+        <span className="app-notify-label">Decisions</span>
+        {count !== undefined && count > 0 ? (
+          <span className="app-notify-count" aria-hidden="true">
+            {count}
+          </span>
+        ) : null}
+      </button>
       <Modal open={open} onOpenChange={setOpen} title="Decisions" size="lg">
         {decisions.isError ? <ErrorNote>The open decisions could not be read.</ErrorNote> : null}
         {decisions.data !== undefined && decisions.data.length === 0 ? (
@@ -53,7 +69,8 @@ function DecisionRow({ decision }: { decision: OwnerDecision }) {
   const [text, setText] = useState("");
   const answer = useAnswerOwnerDecision();
   const answerable = isAnswerable(decision);
-  const where = [decision.tree_id, decision.node_id].filter((x) => x !== null).join(" / ");
+  const widenFiles = answerable ? fenceParkFiles(decision.question) : null;
+  const where =[decision.tree_id, decision.node_id].filter((x) => x !== null).join(" / ");
 
   return (
     <div className={answerable ? "flex flex-col gap-2" : "flex flex-col gap-2 opacity-60"}>
@@ -74,7 +91,17 @@ function DecisionRow({ decision }: { decision: OwnerDecision }) {
             onChange={(event) => setText(event.target.value)}
           />
           {answer.isError ? <ErrorNote>The answer could not be sent.</ErrorNote> : null}
-          <div>
+          <div className="flex gap-2">
+            {widenFiles === null ? null : (
+              <Button
+                disabled={answer.isPending}
+                onClick={() =>
+                  answer.mutate({ id: decision.id, answer: "widen", widen_paths: widenFiles })
+                }
+              >
+                Widen paths
+              </Button>
+            )}
             <Button
               variant="primary"
               disabled={text.trim() === "" || answer.isPending}

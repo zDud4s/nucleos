@@ -137,7 +137,7 @@ impl NucleosTools {
     // control that must not be self-served: every other brake (`budget`, the WIP ceiling, the kill
     // switch) is a limit ON an active project, and this is the gate INTO being one. The reasoning
     // is `LOCAL_TOOLS`'s, applied where it matters most — approvals "stay where the person can see
-    // what they are agreeing to". `o_veredicto_do_shadow_nao_e_uma_ferramenta` is what pins it.
+    // what they are agreeing to". `the_shadow_verdict_is_not_a_tool` is what pins it.
 
     #[tool(
         description = "The shadow scoreboard for one project: for each action class, what the \
@@ -325,6 +325,33 @@ impl NucleosTools {
     }
 
     #[tool(
+        description = "List NucleOS runs, newest first, as bounded summaries (id, project_id, \
+                       status, created_at, completed_at, job_id / tree_job_id if any, and the \
+                       first line of the prompt cut to 120 chars; no logs or transcripts). Use it \
+                       to answer what runs exist or are going, and to check whether an interrupted \
+                       `create_run` took effect BEFORE launching it again, so a run is not \
+                       duplicated. `project_id` narrows to one project and absent lists every \
+                       project's; `live` narrows to the ones still going; `limit` defaults to 20, \
+                       at most 100. Read one run in full with `get_run`."
+    )]
+    pub(super) async fn list_runs(
+        &self,
+        Parameters(RunsListParams {
+            project_id,
+            live,
+            limit,
+        }): Parameters<RunsListParams>,
+    ) -> String {
+        let limit = limit.unwrap_or(RUNS_LIST_DEFAULT).clamp(1, RUNS_LIST_MAX);
+        json_result(
+            self.client
+                .list_runs(project_id.as_deref(), live.unwrap_or(false), limit)
+                .await
+                .map(|rows| summarize_runs(&rows)),
+        )
+    }
+
+    #[tool(
         description = "Stop a NucleOS job. The item already in flight finishes and nothing else \
                        starts. It cannot be undone — the job does not resume — so say what you are \
                        about to stop and why before doing it."
@@ -336,12 +363,25 @@ impl NucleosTools {
         json_result(self.client.cancel_job(id).await)
     }
 
-    #[tool(description = "Get a NucleOS run by ID")]
+    #[tool(
+        description = "Get a NucleOS run by ID. Answers a bounded SUMMARY by default (id, status, \
+                       timestamps, outcome; long logs, transcripts and text cut, with a \
+                       `truncated` note). Pass `detail: \"full\"` for the whole run."
+    )]
     pub(super) async fn get_run(
         &self,
-        Parameters(IdParams { id }): Parameters<IdParams>,
+        Parameters(RunGetParams { id, detail }): Parameters<RunGetParams>,
     ) -> String {
-        json_result(self.client.get_run(id).await)
+        let detail = match Detail::parse(detail.as_deref()) {
+            Ok(detail) => detail,
+            Err(msg) => return error_json(msg),
+        };
+        match self.client.get_run(id).await {
+            Ok(run) if detail == Detail::Summary => {
+                json_result(Ok::<_, String>(summarize_run(run)))
+            }
+            other => json_result(other),
+        }
     }
 
     #[tool(description = "Cancel a NucleOS run by ID")]
@@ -716,11 +756,14 @@ impl NucleosTools {
                        project registered with `project_root`. `land` is `integration` (default: \
                        the finished tree lands its work into the project's integration branch) \
                        or `hold` (the work stays on `feature_branch` for the owner to land). \
-                       `contract` and `dirty_owner_files` are optional. Returns {id, \
+                       `contract` and `dirty_owner_files` are optional. `after` is optional: \
+                       the id of a tree that must land before this one starts; until then the \
+                       job waits in state `waiting_after` and no root run opens. Returns {id, \
                        root_node_id, state, replayed} plus `reason` when `state` is \
                        \"root_pending\": the root run did NOT start (the reason says why, e.g. \
                        the disk floor) and the daemon retries it on its own each sweep; \
-                       `tree_status` shows it as `root_start_failure`."
+                       `tree_status` shows it as `root_start_failure`. State \
+                       \"waiting_after\" means the tree named in `after` has not landed yet."
     )]
     pub(super) async fn tree_launch(
         &self,
@@ -737,7 +780,12 @@ impl NucleosTools {
                        (default `code`) and `base` are optional. Calling it again with the same \
                        `name` repeats nothing and finishes any step an earlier call did not reach. \
                        Refused when the job is finished, `node_id` is not a node of this tree, or \
-                       the branch is not admitted for disk or slots. `node_id` must be your OWN \
+                       the branch is refused outright. Transient congestion (no free slot, disk) \
+                       is NOT a refusal: it answers 200 {queued:true, pending:true, \
+                       state:\"pending\", reason} and the daemon starts the branch itself when a \
+                       slot frees. `pending` is success: end your turn and wait for the child's \
+                       notification; never `node_close` blocked over it and never sleep or poll \
+                       on it. `node_id` must be your OWN \
                        node (a node opens only its own children). `kind` is `leaf` (default) or \
                        `orchestrator`: start a piece as an orchestrator only when its \
                        `estimate_tokens` exceeds the leaf budget (120000); pass `estimate_tokens` \
@@ -758,6 +806,7 @@ impl NucleosTools {
             node_id,
             kind,
             estimate_tokens,
+            pointers,
         }): Parameters<TreeBranchStartParams>,
     ) -> String {
         json_result(
@@ -774,6 +823,7 @@ impl NucleosTools {
                         "node_id": node_id,
                         "kind": kind,
                         "estimate_tokens": estimate_tokens,
+                        "pointers": pointers,
                     }),
                 )
                 .await,
@@ -801,17 +851,85 @@ impl NucleosTools {
     }
 
     #[tool(
+        description = "Answer an open tree decision (`d-…`), the same way the shell does: the \
+                       parked branch resumes, or its node is relaunched with your answer. The \
+                       answer is recorded with origin `conductor`. Owner-level: refused from a \
+                       run of a tree job. Unknown id is 404, an already answered decision 409. \
+                       Pass `drop: true` (the answer is then optional) to drop the branch parked \
+                       on the decision instead: nothing is relaunched. For a decision that is a \
+                       path-fence refusal, pass `widen: [paths…]` to add those paths to the \
+                       branch's fence (or start the answer with \"widen\"); an answer that does \
+                       neither leaves the fence unchanged and the result says so \
+                       (`widened: []` plus a `note`)."
+    )]
+    pub(super) async fn decision_answer(
+        &self,
+        Parameters(DecisionAnswerParams {
+            id,
+            answer,
+            drop,
+            widen,
+        }): Parameters<DecisionAnswerParams>,
+    ) -> String {
+        if let Some(refusal) = tree_run_decision_refusal(&self.served) {
+            return json_result::<serde_json::Value>(Err(refusal));
+        }
+        json_result(
+            self.client
+                .decision_answer(&id, &answer, drop, widen.as_deref())
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "List tree decisions: [{id, tree, node, branch, question, status}]. Only \
+                       open ones by default; `status` is `open`, `answered` or `all`, `tree_id` \
+                       narrows to one tree job. Owner-level: refused from a run of a tree job."
+    )]
+    pub(super) async fn decision_list(
+        &self,
+        Parameters(DecisionListParams { tree_id, status }): Parameters<DecisionListParams>,
+    ) -> String {
+        if let Some(refusal) = tree_run_decision_refusal(&self.served) {
+            return json_result::<serde_json::Value>(Err(refusal));
+        }
+        json_result(
+            self.client
+                .decision_list(tree_id.as_deref(), status.as_deref())
+                .await,
+        )
+    }
+
+    #[tool(
         description = "Read one tree job by the id it was launched with: its state, root node \
                        and progress. `nodes[]` lists each branch's node with `nodes[].depth`, \
                        its parent and `nodes[].descent.reason` (why it became an orchestrator, \
                        or `degraded`/`kind_reason` when it opened as a leaf); `start_refusals` \
-                       lists the recent `tree_branch_start` calls that were refused and why."
+                       lists the recent `tree_branch_start` calls that were refused and why. \
+                       Answers a bounded SUMMARY by default: ids, states, `counts` per state, \
+                       every unfinished branch with its reason and latest gate/review, finished \
+                       branches collapsed to `finished_collapsed`, long text cut, and a \
+                       `truncated` note when capped. `node_id` narrows it to one node's branch. \
+                       `detail: \"full\"` answers the whole job."
     )]
     pub(super) async fn tree_status(
         &self,
-        Parameters(TreeIdParams { id }): Parameters<TreeIdParams>,
+        Parameters(TreeStatusParams {
+            id,
+            detail,
+            node_id,
+        }): Parameters<TreeStatusParams>,
     ) -> String {
-        json_result(self.client.tree_status(&id).await)
+        let detail = match Detail::parse(detail.as_deref()) {
+            Ok(detail) => detail,
+            Err(msg) => return error_json(msg),
+        };
+        match self.client.tree_status(&id).await {
+            Ok(status) if detail == Detail::Summary => {
+                json_result(Ok::<_, String>(summarize_tree(status, node_id.as_deref())))
+            }
+            other => json_result(other),
+        }
     }
 
     #[tool(

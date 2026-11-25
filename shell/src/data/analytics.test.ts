@@ -33,6 +33,17 @@ describe("analytics paths and keys", () => {
   });
 });
 
+describe("the machine filter", () => {
+  it("the_machine_is_part_of_the_query_key_and_the_path", () => {
+    expect(analyticsPath(undefined, 30, "m1")).toBe("/analytics?days=30&machine=m1");
+    expect(quotaPath(7, "m 1")).toBe("/analytics/quota?days=7&machine=m%201");
+    expect(keys.analytics.global(30, "m1")).toEqual(["analytics", "global", 30, "m1"]);
+    expect(keys.analytics.global(30)).toEqual(["analytics", "global", 30]);
+    expect(validateAnalyticsSearch({ machine: "m1" })).toEqual({ machine: "m1" });
+    expect(validateAnalyticsSearch({ machine: "" })).toEqual({});
+  });
+});
+
 describe("validateAnalyticsSearch", () => {
   it("keeps a window the route serves and drops anything else, so the page falls back to 30", () => {
     expect(validateAnalyticsSearch({ days: "7" })).toEqual({ days: 7 });

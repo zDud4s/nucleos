@@ -9,6 +9,7 @@
 
 pub mod batch;
 pub mod bisect;
+pub mod cancel;
 pub mod exec;
 pub mod failures;
 pub mod fingerprint;
@@ -23,11 +24,15 @@ pub mod postgate;
 pub mod postgate_worker;
 pub mod probe;
 pub mod provision;
+pub mod queue_api;
 pub mod render;
 pub mod runs;
+pub mod skip_clippy;
 pub mod store;
+pub mod supersede;
 
 mod caller;
+mod finish_retry;
 mod live;
 mod resolve;
 mod scope_gate;
@@ -60,6 +65,7 @@ use crate::verify::postgate as verify_postgate;
 use crate::verify::postgate_worker as verify_postgate_worker;
 use crate::verify::runs::{self as verify_runs, ORIGIN_VERIFY};
 use crate::verify::store::{self as verify_store, CacheKey, NewRequest, PlannedUnit};
+use crate::verify::supersede as verify_supersede;
 use crate::workflow_records;
 
 pub use self::caller::*;
@@ -456,6 +462,24 @@ async fn submit_with(
             .map_err(internal)?
     };
 
+    // Only the post-land gate runs the composed, targets-only command; every other caller keeps
+    // the whole `gate_command`.
+    let gate_cmd = if caller == Caller::Postgate {
+        rules.postgate_command()
+    } else {
+        rules.gate_command.clone()
+    };
+
+    // Persist the local targets this very command was composed from, from the same `rules` read,
+    // so the green that follows covers exactly them (`None` = the command runs whole). Stored
+    // before the request exists: a request never runs without its targets on record.
+    if caller == Caller::Postgate {
+        let composed = rules.gate_targets.is_some().then(|| rules.local_targets());
+        verify_postgate::set_running_targets(pool, &project_id, composed.as_deref())
+            .await
+            .map_err(internal)?;
+    }
+
     // `true` until a project can declare that it gates after landing (there is no
     // `gate_after_land` yet); the planner already knows how to refuse `full` once there is.
     let planned = match (caller, args.groups.as_deref(), terms.recheck.as_deref()) {
@@ -467,7 +491,7 @@ async fn submit_with(
             args.scope,
             &changed,
             &fillable,
-            rules.gate_command.as_deref(),
+            gate_cmd.as_deref(),
             true,
             // Filters narrow only a session's own iteration run and a tree branch's gate
             // (`submit_narrowed`). A scope run (the daemon's item and merge gates, the evidence a
@@ -492,6 +516,16 @@ async fn submit_with(
     })?;
 
     let worktree = root.to_string_lossy().into_owned();
+    if !plan.unclaimed.is_empty() {
+        tracing::warn!(
+            base = base.as_deref().unwrap_or(""),
+            worktree = %worktree,
+            caller = %caller.label(),
+            count = plan.unclaimed.len(),
+            paths = ?plan.unclaimed.iter().take(20).collect::<Vec<_>>(),
+            "verify: unclaimed paths make every group run"
+        );
+    }
     let scope = args.scope.as_str();
     let kind = args.kind.as_str();
     let priority = terms.priority(caller);
@@ -566,13 +600,7 @@ async fn submit_with(
             }
         };
         let fingerprint = content.and_then(|content| {
-            unit_fingerprint(
-                &unit,
-                group,
-                map_version,
-                rules.gate_command.as_deref(),
-                &content,
-            )
+            unit_fingerprint(&unit, group, map_version, gate_cmd.as_deref(), &content)
         });
         match fingerprint {
             Ok(fingerprint) => unit.fingerprint = Some(fingerprint),
@@ -634,23 +662,29 @@ async fn submit_with(
             }
         }
 
+        let since = terms
+            .queued_since_ms
+            .filter(|_| matches!(caller, Caller::Job(_)));
         let submitted = executor
-            .submit(verify_runs::Request {
-                project_id: Some(project_id.clone()),
-                worktree: worktree.clone(),
-                scope: scope.to_owned(),
-                origin: ORIGIN_VERIFY.to_owned(),
-                origin_id: Some(id),
-                requested_by: caller.requested_by(scope),
-                group_name: unit.group.clone(),
-                kind: Some(kind.to_owned()),
-                argv: unit.argv.clone(),
-                fingerprint: unit.fingerprint.clone(),
-                priority,
-                // Zero lets the executor derive both from the argv and its own config.
-                weight: 0,
-                timeout_ms: terms.unit_timeout_ms(caller),
-            })
+            .submit_since(
+                verify_runs::Request {
+                    project_id: Some(project_id.clone()),
+                    worktree: worktree.clone(),
+                    scope: scope.to_owned(),
+                    origin: ORIGIN_VERIFY.to_owned(),
+                    origin_id: Some(id),
+                    requested_by: caller.requested_by(scope),
+                    group_name: unit.group.clone(),
+                    kind: Some(kind.to_owned()),
+                    argv: unit.argv.clone(),
+                    fingerprint: unit.fingerprint.clone(),
+                    priority,
+                    // Zero lets the executor derive both from the argv and its own config.
+                    weight: 0,
+                    timeout_ms: terms.unit_timeout_ms(caller),
+                },
+                since,
+            )
             .await;
         let submitted = match submitted {
             Ok(submitted) => submitted,
@@ -681,6 +715,14 @@ async fn submit_with(
     verify_store::set_plan(pool, id, &units)
         .await
         .map_err(internal)?;
+    // Queued units of this caller's older requests at another fingerprint are now pointless.
+    match verify_supersede::supersede_older(pool, id, &project_id, &worktree, kind, &label, &units)
+        .await
+    {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(request = id, count, "verify: superseded older queued units"),
+        Err(error) => tracing::warn!(%error, request = id, "verify: cannot supersede older units"),
+    }
     if let Some(task_id) = args
         .task_id
         .as_deref()
@@ -1110,6 +1152,7 @@ pub async fn post_verify_status(
         .map_err(database_error)?
     {
         Some((_, owner)) if may_read(caller, &owner) => {}
+        Some((_, owner)) if run_reads_tree_gate(&state.pool, caller, &owner).await => {}
         _ => return Err(not_found()),
     }
     let wait = status_hold(args.wait, args.wait_secs);
@@ -1123,6 +1166,35 @@ pub async fn post_verify_status(
         }
         None => Err(not_found()),
     }
+}
+
+/// The tree gate files its tickets as `job:<scope_caller_id(tree_job_id)>`, not as the run that
+/// launched it, so `may_read` alone would hide a tree's own gate verdict from the node's run. A run
+/// reads such a row when a tree its work nodes belong to is the one the label names; another
+/// tree's gate, or any other `job:` row, stays unreadable.
+async fn run_reads_tree_gate(pool: &SqlitePool, caller: Caller, row_caller: &str) -> bool {
+    let Caller::Run(run_id) = caller else {
+        return false;
+    };
+    if !row_caller.starts_with("job:") {
+        return false;
+    }
+    let trees: Vec<Option<String>> = match sqlx::query_scalar(
+        "SELECT tree_job_id FROM work_nodes WHERE run_id = CAST(? AS TEXT)",
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(trees) => trees,
+        Err(error) => {
+            tracing::warn!(%error, run_id, "could not look up the tree of a run");
+            return false;
+        }
+    };
+    trees.into_iter().flatten().any(|tree| {
+        Caller::Job(crate::tree_job::landing::scope_caller_id(&tree)).label() == row_caller
+    })
 }
 
 /// A finished ticket handed back to the run that asked for it is a verdict that run has seen, so
@@ -1414,6 +1486,7 @@ tests:
             fix: false,
             unit_timeout_secs: 3600,
             recheck: None,
+            queued_since_ms: None,
         };
         assert_eq!(scoped.unit_timeout_ms(job), 3_600_000);
     }
@@ -1981,6 +2054,51 @@ tests:
         assert_eq!(ticket.units[0].why, "gate_command");
     }
 
+    /// `(argv, fingerprint)` of the gate unit a `full` request from `caller` queued under `rules`.
+    /// Nothing runs: the fixture has no worker, the queued row is what the plan decided.
+    async fn queued_gate_unit(rules: &str, caller: Caller) -> (String, Option<String>) {
+        let f = fixture(None, None, false).await;
+        crate::project::rules::testing::publish_rules("alpha", rules);
+        let request = args(Kind::Test, ScopeArg::Full, f.repo.path(), None, None);
+        let id = submit(&f.ex, caller, &request).await.unwrap();
+        sqlx::query_as(
+            "SELECT argv, fingerprint FROM verify_runs WHERE origin = 'verify' AND origin_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    }
+
+    const TARGETED: &str = "gate_command: \"git --version\"\ngate_targets: {core: local}\n";
+
+    #[tokio::test]
+    async fn a_postgate_full_unit_runs_the_composed_command() {
+        let (argv, _) = queued_gate_unit(TARGETED, Caller::Postgate).await;
+        assert!(argv.contains("gate-diff.sh"), "{argv}");
+        assert!(argv.contains("core"), "{argv}");
+        assert!(!argv.contains("--version"), "{argv}");
+    }
+
+    #[tokio::test]
+    async fn a_non_postgate_full_unit_keeps_gate_command() {
+        let (argv, _) = queued_gate_unit(TARGETED, Caller::Owner).await;
+        assert!(argv.contains("--version"), "{argv}");
+        assert!(!argv.contains("gate-diff.sh"), "{argv}");
+    }
+
+    #[tokio::test]
+    async fn the_fingerprint_follows_the_composed_command() {
+        let (_, core_only) = queued_gate_unit(TARGETED, Caller::Postgate).await;
+        let (_, with_hooks) = queued_gate_unit(
+            "gate_command: \"git --version\"\ngate_targets: {core: local, hooks: local}\n",
+            Caller::Postgate,
+        )
+        .await;
+        assert!(core_only.is_some() && with_hooks.is_some());
+        assert_ne!(core_only, with_hooks);
+    }
+
     #[tokio::test]
     async fn scope_on_a_project_without_a_map_runs_the_gate_command() {
         let f = fixture(None, Some("git --version"), true).await;
@@ -2400,6 +2518,136 @@ tests:
         const RUN: i64 = 987_001;
         let f = fixture(Some(&plain_map()), None, true).await;
         let id = submit(&f.ex, Caller::Owner, &own_core(&f)).await.unwrap();
+        let state = test_state(f.pool.clone());
+        wake::spawn_watch(state, id, RUN);
+        finished(&f.pool, id).await;
+
+        let delivered = || {
+            DELIVERED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|entry| **entry == (RUN, id))
+                .count()
+        };
+        let started = Instant::now();
+        while delivered() == 0 {
+            assert!(started.elapsed() < WAIT, "the verdict was never delivered");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Long enough for a second delivery, were the watcher to loop past a done ticket.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(delivered(), 1);
+    }
+
+    fn test_state(pool: SqlitePool) -> AppState {
+        AppState {
+            startup_config: Default::default(),
+            token: crate::auth::Token("test-token".into()),
+            pool,
+            channels: Default::default(),
+            runner: Arc::new(crate::execution::runner::FakeCommandRunner::default()),
+            triage_runner: None,
+            local_triage_disabled: None,
+            utility_model: None,
+            assistants: Arc::new(crate::assistants::NoAssistants),
+            run_handles: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            run_messages: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            files_root: None,
+            files_trash: None,
+            workflow_library: None,
+            machine_config_root: None,
+            secrets: Arc::new(crate::secrets::InMemorySecrets::default()),
+            email: Arc::new(crate::state::EmailRuntime::default()),
+            voice: Arc::new(crate::integrations::voice::VoiceRuntime::default()),
+            browser: Arc::new(crate::browser::BrowserRuntime::disabled()),
+            github: Arc::new(crate::integrations::github::GithubRuntime::default()),
+            web: Arc::new(crate::integrations::web::WebRuntime::disabled()),
+            quota: Arc::new(crate::quota::QuotaRuntime::disabled()),
+            judge: Arc::new(crate::judge::JudgeRuntime::disabled()),
+            calendar: Arc::new(crate::integrations::calendar::CalendarRuntime::default()),
+            council: Arc::new(crate::council::CouncilRuntime::default()),
+            run_tails: Default::default(),
+            fleet: Default::default(),
+            turns: Default::default(),
+            progress_timeout: crate::state::DEFAULT_PROGRESS_TIMEOUT,
+            run_timeout: crate::state::DEFAULT_RUN_TIMEOUT,
+        }
+    }
+
+    async fn link_node(pool: &SqlitePool, node: &str, run: i64, tree: &str) {
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id, \
+             tree_job_id, created_at, updated_at) \
+             VALUES (?, ?, 1, 'leaf', 't', 'g', 'running', ?, ?, '2026-11-14T00:00:00Z', \
+             '2026-11-14T00:00:00Z')",
+        )
+        .bind(node)
+        .bind(tree)
+        .bind(run.to_string())
+        .bind(tree)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn status_as(state: &AppState, run: i64, ticket: i64) -> Result<(), StatusCode> {
+        post_verify_status(
+            State(state.clone()),
+            Extension(Scope::Run(run)),
+            Json(StatusArgs {
+                ticket,
+                wait: false,
+                wait_secs: None,
+            }),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|(status, _)| status)
+    }
+
+    #[tokio::test]
+    async fn a_run_reads_the_gate_ticket_of_its_own_tree_only() {
+        let f = fixture(Some(&plain_map()), None, true).await;
+        let tree = "tree-37-a";
+        let label = Caller::Job(crate::tree_job::landing::scope_caller_id(tree));
+        let id = submit(&f.ex, label, &own_core(&f)).await.unwrap();
+        finished(&f.pool, id).await;
+        link_node(&f.pool, "node-own", 501, tree).await;
+        link_node(&f.pool, "node-other", 502, "tree-37-b").await;
+        let state = test_state(f.pool.clone());
+
+        assert_eq!(status_as(&state, 501, id).await, Ok(()));
+        assert_eq!(status_as(&state, 502, id).await, Err(StatusCode::NOT_FOUND));
+        // A run with no work node is no tree's run.
+        assert_eq!(status_as(&state, 503, id).await, Err(StatusCode::NOT_FOUND));
+    }
+
+    #[tokio::test]
+    async fn a_tree_nodes_run_reads_its_own_trees_gate_ticket_and_no_other() {
+        let f = fixture(Some(&plain_map()), None, true).await;
+        let tree = "tree-gate-a";
+        let id = submit(
+            &f.ex,
+            Caller::Job(crate::tree_job::landing::scope_caller_id(tree)),
+            &own_core(&f),
+        )
+        .await
+        .unwrap();
+        for (node, run, job) in [("n-a", 501, tree), ("n-b", 502, "tree-gate-b")] {
+            sqlx::query(
+                "INSERT INTO work_nodes (id, root_id, depth, kind, title, goal, status, run_id, \
+                 tree_job_id, created_at, updated_at) \
+                 VALUES (?, ?, 2, 'leaf', 't', 'g', 'running', ?, ?, 'x', 'x')",
+            )
+            .bind(node)
+            .bind(node)
+            .bind(run.to_string())
+            .bind(job)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        }
         let state = AppState {
             startup_config: Default::default(),
             token: crate::auth::Token("test-token".into()),
@@ -2432,25 +2680,21 @@ tests:
             progress_timeout: crate::state::DEFAULT_PROGRESS_TIMEOUT,
             run_timeout: crate::state::DEFAULT_RUN_TIMEOUT,
         };
-        wake::spawn_watch(state, id, RUN);
-        finished(&f.pool, id).await;
-
-        let delivered = || {
-            DELIVERED
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|entry| **entry == (RUN, id))
-                .count()
+        let status = |run: i64| {
+            let state = state.clone();
+            async move {
+                let args: StatusArgs =
+                    serde_json::from_str(&format!(r#"{{"ticket": {id}, "wait": false}}"#)).unwrap();
+                post_verify_status(State(state), Extension(Scope::Run(run)), Json(args)).await
+            }
         };
-        let started = Instant::now();
-        while delivered() == 0 {
-            assert!(started.elapsed() < WAIT, "the verdict was never delivered");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        // Long enough for a second delivery, were the watcher to loop past a done ticket.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert_eq!(delivered(), 1);
+        assert!(status(501).await.is_ok(), "the tree's own node reads it");
+        let refused = status(502)
+            .await
+            .expect_err("another tree's node is refused");
+        assert_eq!(refused.0, StatusCode::NOT_FOUND);
+        let unlinked = status(503).await.expect_err("a run in no tree is refused");
+        assert_eq!(unlinked.0, StatusCode::NOT_FOUND);
     }
 
     async fn insert_run(pool: &SqlitePool, project: &str, cwd: Option<&str>) -> i64 {

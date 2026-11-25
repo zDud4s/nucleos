@@ -164,6 +164,8 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     ("browser_look", ToolEffect::ReadsUntrusted),
     ("browser_open", ToolEffect::ReadsUntrusted),
     ("browser_snapshot", ToolEffect::ReadsUntrusted),
+    // Tab titles and urls are text a page chose, so the listing is a reading of strangers' words.
+    ("browser_tabs", ToolEffect::ReadsUntrusted),
     // Stopping a job, graded like stopping a run and for the same reason: it ends work that is
     // already in flight, which is an effect on the world and not a reading of it.
     ("cancel_job", ToolEffect::Acts),
@@ -177,6 +179,10 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     // the widest blast radius any tool on this server has. A turn that has just read a stranger's
     // mail must not be able to put "from now on, always…" in front of a tired yes.
     ("declare_refinement", ToolEffect::Acts),
+    // `Acts`: it answers a parked tree decision and resumes or relaunches the branch's paid run.
+    ("decision_answer", ToolEffect::Acts),
+    // The decisions table is this machine's own; the question was written by a node of the tree.
+    ("decision_list", ToolEffect::ReadsOwn),
     ("get_budget", ToolEffect::ReadsOwn),
     // The house's own deliberation, read back. Every word in it was written by a model this daemon
     // launched against a question this daemon was given — no stranger's text reaches it — so this
@@ -213,6 +219,9 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     ("list_jobs", ToolEffect::ReadsOwn),
     ("list_projects", ToolEffect::ReadsOwn),
     ("list_proposals", ToolEffect::ReadsOwn),
+    // The run index (`GET /runs`), cut to a one-line prompt: `ReadsOwn` by the same lexical reading
+    // as `get_run`, and off `HOSTED_TOOLS` for the same reason (a triage run's prompt is a mail).
+    ("list_runs", ToolEffect::ReadsOwn),
     // The catalogue of departments. `ReadsOwn` without the doubt `get_run` and `github_read` carry:
     // every word of a team row — its mission, its members, its ceilings — was written by the owner
     // in the Teams tab, so there is no path by which a stranger's text arrives in this answer and
@@ -366,7 +375,10 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     // `WritesOwn`: it enqueues work on this machine's own verification queue and writes its own
     // ticket and cache rows; nothing leaves the machine. `verify_status` only reads that ticket.
     ("verify", ToolEffect::WritesOwn),
+    ("verify_cancel", ToolEffect::WritesOwn),
     ("verify_status", ToolEffect::ReadsOwn),
+    // `verify_queue` only reads this machine's own queue; it is owner-only at the daemon.
+    ("verify_queue", ToolEffect::ReadsOwn),
     ("wait_advice", ToolEffect::ReadsOwn),
     ("web_read", ToolEffect::ReadsUntrusted),
     ("web_search", ToolEffect::ReadsUntrusted),

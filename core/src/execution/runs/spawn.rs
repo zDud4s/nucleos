@@ -2,6 +2,8 @@
 
 use super::*;
 
+use super::transient::account_park::{self, relaunch_after_limit};
+
 /// Releases a run's abort handle when its task ends — by returning, by panicking, or by being
 /// aborted, including aborted before its first poll, when the task drops its captured state without
 /// running a line of the body.
@@ -163,8 +165,49 @@ pub fn warn_on_terminal_write_err(
 
 /// Stores the runner's complete event stream without making observability part of run correctness.
 pub(super) async fn append_run_events(pool: &sqlx::SqlitePool, run_id: i64, stdout: &str) {
+    // The write queue's own connection when `main` installed it, else the given pool: a run's
+    // events are hundreds of writes at once and must not hold a connection the readers share.
+    let writes = crate::write_pool::for_writes(pool);
+    append_run_events_in_batches(&writes, run_id, stdout, RUN_EVENT_BATCH).await;
+}
+
+/// Rows per transaction: one write-lock hold and one fsync per batch, not per stdout line, while
+/// no single hold grows with the length of the run.
+const RUN_EVENT_BATCH: usize = 500;
+
+/// Writes the events `batch` rows per transaction and returns how many transactions it committed.
+async fn append_run_events_in_batches(
+    pool: &sqlx::SqlitePool,
+    run_id: i64,
+    stdout: &str,
+    batch: usize,
+) -> usize {
     let created_at = chrono::Utc::now().to_rfc3339();
-    for (seq, payload) in stdout.lines().enumerate() {
+    let lines: Vec<(usize, &str)> = stdout.lines().enumerate().collect();
+    let mut committed = 0;
+    for chunk in lines.chunks(batch.max(1)) {
+        // Best-effort like every row below: a batch that cannot start or commit is skipped.
+        let Ok(mut tx) = pool.begin().await else {
+            continue;
+        };
+        for &(seq, payload) in chunk {
+            insert_run_event(&mut tx, run_id, seq, payload, &created_at).await;
+        }
+        if tx.commit().await.is_ok() {
+            committed += 1;
+        }
+    }
+    committed
+}
+
+async fn insert_run_event(
+    tx: &mut sqlx::SqliteConnection,
+    run_id: i64,
+    seq: usize,
+    payload: &str,
+    created_at: &str,
+) {
+    {
         let kind = serde_json::from_str::<serde_json::Value>(payload)
             .ok()
             .and_then(|event| {
@@ -190,10 +233,10 @@ pub(super) async fn append_run_events(pool: &sqlx::SqlitePool, run_id: i64, stdo
         .bind(seq as i64)
         .bind(kind)
         .bind(payload)
-        .bind(&created_at)
+        .bind(created_at)
         .bind(run_id)
         .bind(seq as i64)
-        .execute(pool)
+        .execute(tx)
         .await;
     }
 }
@@ -548,6 +591,17 @@ pub(super) fn spawn_run(
             tracing::warn!(run_id = id, %error, "could not record that a resume has launched");
         }
         let mut attempt: u32 = 1;
+        // The launch env before the account added its own: a re-pick starts from this, so a
+        // switch never carries the exhausted account's credentials along.
+        let mut account = account;
+        let base_env = {
+            let held = account.as_ref().map_or(0, |held| held.env_len);
+            env[..env.len() - held].to_vec()
+        };
+        let mut env = env;
+        // Cold after a switch: a session belongs to the account that opened it.
+        let mut resume_for_attempt = resume_session_id.clone();
+        let mut limit_counts = account_park::LimitCounts::default();
         loop {
             // A fresh session channel per attempt: persist session_id the instant the runner parses it
             // (spec §3.3), in a separate task so it lands even if the run is terminated mid-flight.
@@ -603,7 +657,7 @@ pub(super) fn spawn_run(
                 env: env.clone(),
                 cwd: spawn_cwd.clone(),
                 permission,
-                resume_session_id: resume_session_id.clone(),
+                resume_session_id: resume_for_attempt.clone(),
                 mcp_config: job_mcp.as_ref().map(|mcp| mcp.path.clone()),
                 mcp_job: job_mcp
                     .as_ref()
@@ -642,6 +696,10 @@ pub(super) fn spawn_run(
                 agents: Vec::new(),
                 append_system_prompt: None,
                 denied_tools: Vec::new(),
+                schema_diet: job_mcp
+                    .as_ref()
+                    .map(|mcp| mcp.schema_diet.clone())
+                    .unwrap_or_default(),
                 session_name: None,
                 context_window: None,
                 // A job node sees exactly the tools its loadout lists (the box's fixed list when it
@@ -735,19 +793,34 @@ pub(super) fn spawn_run(
                         };
                     let context_fill = observed_context_fill(&context_fill, &o.stdout);
                     // A limit error marks the account's window exhausted, so the next pick skips it.
-                    if o.exit_code != 0
-                        && let Some(held) = account.as_ref()
-                    {
-                        crate::accounts::launch_chat::note_limit_and_announce(
+                    // The run is not finished by it: it relaunches cold on another account, or
+                    // parks until the earliest reset when none has room (never a blind retry on
+                    // the exhausted one).
+                    // When switches or parks run out the limit error stands as the run's failure
+                    // (`account` is gone, so nothing below touches the pool).
+                    if o.exit_code != 0 {
+                        let output = (o.stdout.as_str(), o.stderr.as_str());
+                        match relaunch_after_limit(
                             &pool,
+                            id,
                             feed_project_id.as_deref(),
-                            &held.engine,
-                            held.reservation.account(),
-                            &o.stdout,
-                            &o.stderr,
-                            chrono::Utc::now(),
+                            &transcript,
+                            &mut account,
+                            output,
+                            &base_env,
+                            &mut limit_counts,
                         )
-                        .await;
+                        .await
+                        {
+                            Err(()) => return,
+                            Ok(Some(next)) => {
+                                account = Some(next.account);
+                                env = next.env;
+                                resume_for_attempt = None;
+                                continue;
+                            }
+                            Ok(None) => {}
+                        }
                     }
                     // Read from the same stream everything else came from, and kept here because
                     // here is where an agent run ends. `assistant.rs` does the equivalent in its
@@ -763,6 +836,7 @@ pub(super) fn spawn_run(
                     // more exact of the two.
                     let context_peak = peak_of(&o.stdout);
                     append_run_events(&pool, id, &o.stdout).await;
+                    super::context_given::record(&pool, id, &o.stdout).await;
                     // `run_prompt` does not return until the CLI process is dead and reaped. The
                     // gate belongs after that boundary: an orphaned build can otherwise retain file
                     // locks in the worktree for the lifetime of every later cleanup retry.
@@ -930,14 +1004,24 @@ pub(super) fn spawn_run(
                                 .await;
                             }
                             Some(crate::gate::GateOutcome::Errored { reason }) => {
-                                let _ = crate::feed::append(
-                                    &pool,
-                                    feed_project_id.as_deref(),
+                                // A gate that could not read its ticket for a locked database or
+                                // an exhausted pool measured nothing: held, not a danger line.
+                                let kind = super::transient::feed_kind_for(
                                     "worktree_gate_failed",
-                                    &format!("worktree gate errored: {reason}"),
-                                    Some(id),
-                                    Some(&crate::feed::run_subject(&pool, id).await),
-                                )
+                                    &reason,
+                                );
+                                let summary = format!("worktree gate errored: {reason}");
+                                let subject = crate::feed::run_subject(&pool, id).await;
+                                let _ = super::transient::retry_transient(|| {
+                                    crate::feed::append(
+                                        &pool,
+                                        feed_project_id.as_deref(),
+                                        kind,
+                                        &summary,
+                                        Some(id),
+                                        Some(&subject),
+                                    )
+                                })
                                 .await;
                             }
                             Some(crate::gate::GateOutcome::Passed) | None => {
@@ -1164,6 +1248,7 @@ pub(super) fn spawn_run(
                     let context_peak = peak_of(&seen);
                     let tools_used = tools_of(&seen);
                     append_run_events(&pool, id, &seen).await;
+                    super::context_given::record(&pool, id, &seen).await;
                     // A timeout is not a launch failure — retrying would likely time out again.
                     let timed_out = sqlx::query(
                         "UPDATE runs SET status = 'timed_out', stdout = ?, context_fill = ?, context_peak = ?, tools_used = ?, completed_at = ?, attempt = ? WHERE id = ? AND status = 'running'",
@@ -1226,15 +1311,17 @@ pub(super) fn spawn_run(
 }
 
 /// The account slot a run holds until its task ends, and the engine it was picked for.
-struct HeldAccount {
-    engine: String,
-    reservation: crate::accounts::pool::Reservation,
+pub(in crate::execution::runs) struct HeldAccount {
+    /// How many entries of the launch env the account added (so a re-pick can strip them).
+    pub(in crate::execution::runs) env_len: usize,
+    pub(in crate::execution::runs) engine: String,
+    pub(in crate::execution::runs) reservation: crate::accounts::pool::Reservation,
 }
 
 /// Picks the run's account and records it. `Err(())` means the run was failed here because its
 /// pinned account cannot take work: a pin is never replaced silently (R1/R2). Any other outcome
 /// without an account launches as today.
-async fn account_for_launch(
+pub(in crate::execution::runs) async fn account_for_launch(
     pool: &sqlx::SqlitePool,
     id: i64,
     resume_session_id: Option<&str>,
@@ -1315,9 +1402,12 @@ async fn account_for_launch(
         tracing::warn!(run_id = id, %error, "could not record the account a run launched under");
     }
     let mut env = env;
-    env.extend(std::mem::take(&mut pick.env));
+    let added = std::mem::take(&mut pick.env);
+    let env_len = added.len();
+    env.extend(added);
     Ok((
         Some(HeldAccount {
+            env_len,
             engine,
             reservation,
         }),
@@ -1337,23 +1427,101 @@ pub(super) async fn fail_provisioning(
     project_id: Option<&str>,
     summary: &str,
 ) {
-    let failed = sqlx::query(
-        "UPDATE runs SET status = 'failed', completed_at = ? WHERE id = ? AND status = 'running'",
-    )
-    .bind(chrono::Utc::now().to_rfc3339())
-    .bind(id)
-    .execute(&state.pool)
+    use super::transient::{feed_kind_for, retry_transient};
+    let completed_at = chrono::Utc::now().to_rfc3339();
+    // A burst of writers ("database is locked", "pool timed out") is ridden out with a short retry;
+    // both statements are safe to repeat (compare-and-set, and an append that never landed).
+    let failed = retry_transient(|| {
+        sqlx::query(
+            "UPDATE runs SET status = 'failed', completed_at = ? WHERE id = ? AND status = 'running'",
+        )
+        .bind(&completed_at)
+        .bind(id)
+        .execute(&state.pool)
+    })
     .await;
     warn_on_terminal_write_err(&failed, id, "failed");
-    let _ = crate::feed::append(
-        &state.pool,
-        project_id,
-        "worktree_provision_failed",
-        summary,
-        Some(id),
-        Some(&crate::feed::run_subject(&state.pool, id).await),
-    )
+    let subject = crate::feed::run_subject(&state.pool, id).await;
+    // Still locked after the retries: that is the database being busy, not the worktree being
+    // impossible, so it goes out as the held kind rather than a danger line.
+    let kind = feed_kind_for("worktree_provision_failed", summary);
+    let _ = retry_transient(|| {
+        crate::feed::append(
+            &state.pool,
+            project_id,
+            kind,
+            summary,
+            Some(id),
+            Some(&subject),
+        )
+    })
     .await;
+}
+
+#[cfg(test)]
+mod run_event_batch_tests {
+    use super::{append_run_events, append_run_events_in_batches};
+
+    async fn seed_run(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query(
+            "INSERT INTO runs (prompt, status, mode, created_at)
+             VALUES ('x', 'running', 'real', '2026-11-13T00:00:00Z')",
+        )
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid()
+    }
+
+    fn stream(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("{{\"type\":\"t{i}\",\"n\":{i}}}\n"))
+            .collect()
+    }
+
+    async fn rows(pool: &sqlx::SqlitePool, id: i64) -> Vec<(i64, String, String)> {
+        sqlx::query_as("SELECT seq, kind, payload FROM run_events WHERE run_id = ? ORDER BY seq")
+            .bind(id)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn run_events_land_with_the_same_rows_and_order() {
+        let state = crate::channels::testkit::state().await;
+        let id = seed_run(&state.pool).await;
+        append_run_events(&state.pool, id, &stream(7)).await;
+        let got = rows(&state.pool, id).await;
+        assert_eq!(got.len(), 7);
+        for (i, (seq, kind, payload)) in got.iter().enumerate() {
+            assert_eq!(*seq, i as i64);
+            assert_eq!(kind, &format!("t{i}"));
+            assert_eq!(payload, &format!("{{\"type\":\"t{i}\",\"n\":{i}}}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_events_reappended_stay_deduped() {
+        let state = crate::channels::testkit::state().await;
+        let id = seed_run(&state.pool).await;
+        append_run_events(&state.pool, id, &stream(5)).await;
+        append_run_events(&state.pool, id, &stream(8)).await;
+        let got = rows(&state.pool, id).await;
+        assert_eq!(got.len(), 8);
+        assert_eq!(got[2].1, "t2");
+    }
+
+    #[tokio::test]
+    async fn run_events_large_batch_is_split_into_several_transactions() {
+        let state = crate::channels::testkit::state().await;
+        let id = seed_run(&state.pool).await;
+        let committed = append_run_events_in_batches(&state.pool, id, &stream(25), 10).await;
+        assert_eq!(committed, 3);
+        let got = rows(&state.pool, id).await;
+        assert_eq!(got.len(), 25);
+        assert!(got.iter().enumerate().all(|(i, r)| r.0 == i as i64));
+    }
 }
 
 #[cfg(test)]

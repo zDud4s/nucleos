@@ -6,7 +6,7 @@ import { useConcurrency } from "../data/fleet";
 import { useProjects } from "../data/system";
 import { useProjectWorkflows } from "../data/workflows";
 import { editorRemoteNote, openInVscode } from "../lib/vscode";
-import { Button, Count, CopyButton, ErrorNote, PageHeader, QuietTips, StateBadge, Tip } from "../ui";
+import { Button, Count, CopyButton, ErrorNote, PageHeader, QuietTips, StateBadge, StateView, Tip } from "../ui";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -416,11 +416,15 @@ export function Workspace() {
 
       {missing ? (
         <section className="ws-missing" aria-label="Project not found">
-          <p className="ui-note">
-            No project called <code>{projectId}</code> is registered. It may have been removed, or the link
-            is out of date.
-          </p>
-          <Link to="/projects">Back to Projects</Link>
+          <StateView
+            kind="empty"
+            title={`No project called ${projectId}`}
+            action={
+              <Link className="ui-button" to="/projects">
+                Back to Projects
+              </Link>
+            }
+          />
         </section>
       ) : (
         <>

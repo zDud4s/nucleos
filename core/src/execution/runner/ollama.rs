@@ -18,7 +18,12 @@ impl OllamaRunner {
     /// when configuration uses either `http://localhost:11434` spelling.
     pub fn new(base_url: String, model: String) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            // A batch of local triage answers in minutes, not hours; without a bound a hung
+            // connection would hold the single background slot of `local_gate` for ever.
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(300))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             base_url: base_url.trim_end_matches('/').to_string(),
             model,
         }
@@ -155,30 +160,32 @@ pub async fn ollama_message(
         }
     }
 
-    let response = client
-        .post(format!("{base_url}/api/chat"))
-        .json(&body)
-        .send()
-        .await
-        .map_err(classify)?;
+    // The whole exchange (request, status, body) is one gated call: a background caller's future
+    // is dropped as a unit when an interactive call preempts it.
+    let response = crate::models::local_gate::run(async {
+        let response = client
+            .post(format!("{base_url}/api/chat"))
+            .json(&body)
+            .send()
+            .await
+            .map_err(classify)?;
 
-    // The BODY, not just the status. `error_for_status` throws it away, and it is where Ollama says
-    // what was wrong — "this model does not support thinking", say. Without it a configuration
-    // mistake is indistinguishable from a network one in the log, and the caller that wants to tell
-    // an operator which of the two it is has nothing to read.
-    let status = response.status();
-    if !status.is_success() {
-        let detail = response.text().await.unwrap_or_default();
-        return Err(std::io::Error::other(format!(
-            "Ollama returned {status}: {}",
-            detail.trim()
-        )));
-    }
+        // The BODY, not just the status. `error_for_status` throws it away, and it is where Ollama says
+        // what was wrong — "this model does not support thinking", say. Without it a configuration
+        // mistake is indistinguishable from a network one in the log, and the caller that wants to tell
+        // an operator which of the two it is has nothing to read.
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response.text().await.unwrap_or_default();
+            return Err(std::io::Error::other(format!(
+                "Ollama returned {status}: {}",
+                detail.trim()
+            )));
+        }
 
-    let response = response
-        .json::<serde_json::Value>()
-        .await
-        .map_err(classify)?;
+        response.json::<serde_json::Value>().await.map_err(classify)
+    })
+    .await?;
 
     response
         .get("message")
@@ -237,7 +244,7 @@ impl crate::models::local_agent::LocalChat for OllamaChat {
             messages,
             // No sampling grammar, unlike triage: an answer here is prose for a person, and a
             // grammar is also what would stop the model emitting a tool call at all.
-            serde_json::json!({"num_ctx": crate::models::local_agent::TURN_NUM_CTX}),
+            serde_json::json!({"num_ctx": crate::models::local_ctx::local_num_ctx()}),
             None,
             false,
             tools.map(serde_json::Value::from),
@@ -302,18 +309,20 @@ impl CommandRunner for OllamaRunner {
         // `request.prompt`, and the body this builds is pinned by
         // `ollama_request_body_carries_ctx_grammar_and_think` so the wire format could not drift
         // while being moved out of here.
-        let answer = ollama_chat(
+        // Batch work: yields the GPU to interactive calls. A preempted batch surfaces as an
+        // `Interrupted` io error, like any other transient failure of the run.
+        let answer = crate::models::local_gate::background(ollama_chat(
             &self.client,
             &self.base_url,
             &self.model,
             &request.prompt,
             serde_json::json!({
-                "num_ctx": crate::governance::triage::LOCAL_NUM_CTX,
+                "num_ctx": crate::models::local_ctx::local_num_ctx(),
                 "temperature": 0
             }),
             Some(format),
             false,
-        )
+        ))
         .await?;
 
         // One shot, so there is no streaming to mirror — but a caller that reads the transcript
