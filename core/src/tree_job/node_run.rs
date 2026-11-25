@@ -186,6 +186,8 @@ pub enum NodeRunError {
         node_id: String,
         key: String,
     },
+    /// The node's worktree is gone and could not be made again.
+    Worktree(String),
 }
 
 impl fmt::Display for NodeRunError {
@@ -195,6 +197,7 @@ impl fmt::Display for NodeRunError {
             NodeRunError::Store(error) => write!(f, "{error}"),
             NodeRunError::Create(error) => write!(f, "could not create the run: {error}"),
             NodeRunError::NodeNotFound(id) => write!(f, "work node {id} not found"),
+            NodeRunError::Worktree(reason) => write!(f, "{reason}"),
             NodeRunError::Unresolved { node_id, key } => write!(
                 f,
                 "launch key {key} of node {node_id} is reserved but holds no run"
@@ -399,6 +402,22 @@ async fn tree_launch_context(
                 .unwrap_or_else(|| branch.name.clone())
         })
         .unwrap_or_else(|| node_id.to_owned());
+    // A worktree removed since the node was handed it is made again; a spawn in a missing
+    // directory only fails with os error 267 and costs an attempt.
+    let git_branch = job
+        .manifest
+        .branches
+        .values()
+        .find(|branch| branch.node_id.as_deref() == Some(node_id))
+        .and_then(|branch| branch.git_branch.as_deref());
+    super::worktree_heal::ensure(
+        &job.manifest.project_root,
+        worktree,
+        git_branch,
+        &job.manifest.feature_branch,
+    )
+    .await
+    .map_err(NodeRunError::Worktree)?;
     Ok(Some((
         project_id.to_owned(),
         job.manifest.project_root,
