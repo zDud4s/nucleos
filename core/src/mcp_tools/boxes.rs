@@ -726,6 +726,7 @@ mod tests {
             ),
             ("set_kill", Method::POST, "/autopilot/kill", false),
             ("vcs_request", Method::POST, "/vcs/requests", false),
+            ("vcs_discard", Method::POST, "/vcs/requests", false),
             ("vcs_ticket", Method::GET, "/vcs/requests/{id}", false),
             ("github_read", Method::POST, "/github/requests", false),
             // Owner-level: answering (and reading) a tree decision is the conductor's act.

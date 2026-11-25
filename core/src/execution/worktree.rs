@@ -14,7 +14,7 @@ mod gc;
 mod links;
 mod registry;
 mod tree_state;
-pub(crate) use tree_state::{StaleMerge, abort_stale_merge, git_text, snapshot_worktree};
+pub(crate) use tree_state::{StaleMerge, abort_stale_merge, snapshot_worktree};
 use tree_state::{is_worktree_root, operation_in_progress};
 
 pub use gc::*;
@@ -737,7 +737,7 @@ fn component_eq(left: &std::path::Component<'_>, right: &std::path::Component<'_
 /// String comparison gets this wrong in both directions here: git prints `C:/x/y` where we hold
 /// `C:\x\y`, and Windows paths differ in case without differing. Components normalise the
 /// separator; `component_eq` handles the case rule.
-fn paths_equal(left: &Path, right: &Path) -> bool {
+pub(crate) fn paths_equal(left: &Path, right: &Path) -> bool {
     let left: Vec<_> = left.components().collect();
     let right: Vec<_> = right.components().collect();
     left.len() == right.len() && left.iter().zip(&right).all(|(a, b)| component_eq(a, b))
@@ -791,7 +791,7 @@ fn is_dangerous_removal_path(path: &Path, project_root: &Path) -> bool {
 
 /// What git's own bookkeeping says about a worktree path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Registration {
+pub(crate) enum Registration {
     Absent,
     Present,
 }
@@ -803,7 +803,7 @@ enum Registration {
 /// actually matters — did git refuse, or did it start and not finish — lives in its worktree list,
 /// not in its prose. A failure to ask is an error and never `Absent`: "we could not find out" must
 /// not be allowed to read as "git has nothing".
-async fn registration(project_root: &Path, path: &Path) -> io::Result<Registration> {
+pub(crate) async fn registration(project_root: &Path, path: &Path) -> io::Result<Registration> {
     let output = git()
         .arg("-C")
         .arg(project_root)
@@ -1327,6 +1327,37 @@ pub async fn remove(project_root: &Path, path: &Path, backoff: &[Duration]) -> i
     preserve_uncommitted(path, DEFAULT_PRESERVATION_BYTE_CEILING)
         .await
         .map_err(preservation_failure)?;
+    let result = retry_with_backoff(backoff, || try_remove_once(project_root, path)).await;
+    let _ = git()
+        .arg("-C")
+        .arg(project_root)
+        .arg("worktree")
+        .arg("prune")
+        .output()
+        .await;
+    result
+}
+
+/// Removes a worktree whose state a caller has ALREADY saved under a ref, without the
+/// `preserve_uncommitted` commit that [`remove`] makes first.
+///
+/// Exists for the vcs `Discard`: its snapshot is the safeguard, and `preserve_uncommitted` would
+/// commit onto a branch about to be deleted and refuse a merge in progress outright. Everything
+/// else is [`remove`]'s: the dangerous-path refusal, the retry, the `worktree prune` afterwards.
+pub(crate) async fn remove_saved(
+    project_root: &Path,
+    path: &Path,
+    backoff: &[Duration],
+) -> io::Result<()> {
+    if is_dangerous_removal_path(path, project_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to remove a worktree at a dangerous path: {}",
+                path.display()
+            ),
+        ));
+    }
     let result = retry_with_backoff(backoff, || try_remove_once(project_root, path)).await;
     let _ = git()
         .arg("-C")

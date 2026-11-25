@@ -24,6 +24,7 @@
 //! (`autopilot.rs`, `budget.rs`, `wip.rs`, `proposals.rs`), and never what a merge should contain.
 
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 mod command;
 mod drain;
 #[cfg(any(test, feature = "testkit"))]
@@ -219,6 +220,18 @@ pub enum Op {
         remote: Remote,
         branch: Branch,
         sha: CommitSha,
+    },
+    /// Throws a branch and/or its worktree away **after saving what is in them** under
+    /// `refs/nucleos/discarded/<name>-<unix secs>` (spec 2026-11-24 §4). At least one of the two is
+    /// named. The snapshot ref is created and verified BEFORE anything is deleted, so a refusal or
+    /// a failure part-way leaves the work reachable, and `git branch <name> <ref>` brings it back.
+    /// Never the master, integration or release branch, never a branch some live owner still
+    /// holds (§5) — the executor refuses those, this type only carries the names.
+    Discard {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<Branch>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<PathBuf>,
     },
 }
 /// A branch name the daemon is willing to put on a git command line.
@@ -433,6 +446,8 @@ pub const MERGE_KIND: &str = "merge";
 pub const REVERT_KIND: &str = "revert";
 /// `vcs_requests.op` for an automation's push of a green sha.
 pub const PUSH_SHA_KIND: &str = "push-sha";
+/// `vcs_requests.op` for a discard.
+pub const DISCARD_KIND: &str = "discard";
 impl Op {
     pub fn kind(&self) -> &'static str {
         match self {
@@ -445,6 +460,7 @@ impl Op {
             Op::Revert { .. } => REVERT_KIND,
             Op::Promote { .. } => "promote",
             Op::PushSha { .. } => PUSH_SHA_KIND,
+            Op::Discard { .. } => DISCARD_KIND,
         }
     }
 
@@ -504,6 +520,26 @@ impl Op {
                 onto: named_branch(target, "rebase", "target")?,
                 worktree: None,
             }),
+            // `source` is the branch and `target` the worktree path, either of them optional but
+            // not both missing. A discard names what GOES, so the pair is two things to throw away
+            // rather than a from/to.
+            "discard" => {
+                let branch = match source.map(str::trim).filter(|value| !value.is_empty()) {
+                    Some(name) => Some(named_branch(Some(name), "discard", "source")?),
+                    None => None,
+                };
+                let worktree = target
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from);
+                if branch.is_none() && worktree.is_none() {
+                    return Err(
+                        "a discard needs a branch (source), a worktree (target), or both"
+                            .to_owned(),
+                    );
+                }
+                Ok(Op::Discard { branch, worktree })
+            }
             // Neither unknown nor deferred: the daemon performs it, and only the daemon asks.
             "revert" => Err(
                 "revert is not something a caller asks for: the daemon's post-merge \
@@ -547,11 +583,11 @@ impl Op {
             other @ ("pull" | "worktree-add" | "worktree-remove" | "pr-merge") => Err(format!(
                 "{other} is not an operation this queue performs, and will not become one — see \
                  `Op::from_request` for why. It understands merge, push, tag, fetch, branch-delete \
-                 and rebase"
+                 rebase and discard"
             )),
             other => Err(format!(
                 "unknown operation: {other} — the queue understands merge, push, tag, fetch, \
-                 branch-delete and rebase"
+                 branch-delete, rebase and discard"
             )),
         }
     }
@@ -585,13 +621,14 @@ impl Op {
 /// widens what a `rebase` may do (rebase in the requester's own worktree) and is declared like an
 /// operation so the owner grants and withdraws it in the same place. It is listed in
 /// [`GRANT_ONLY_KINDS`], which is what the catalogue test subtracts.
-pub const GIT_OP_KINDS: [&str; 7] = [
+pub const GIT_OP_KINDS: [&str; 8] = [
     "merge",
     "push",
     "tag",
     "fetch",
     "rebase",
     "branch-delete",
+    DISCARD_KIND,
     REBASE_OWN_WORKTREE,
 ];
 /// The declarable grant that lets a requester's `rebase` run inside its own clean worktree. Distinct
@@ -1249,6 +1286,10 @@ mod tests {
                 branch: Branch::new("master").unwrap(),
                 sha: CommitSha::new(&"b".repeat(40)).unwrap(),
             },
+            Op::Discard {
+                branch: Some(Branch::new("a").unwrap()),
+                worktree: None,
+            },
         ];
         for op in &one_of_each {
             assert!(
@@ -1268,6 +1309,59 @@ mod tests {
             GIT_OP_KINDS.len() - GRANT_ONLY_KINDS.len() + DAEMON_OP_KINDS.len(),
             one_of_each.len()
         );
+    }
+
+    #[test]
+    fn a_discard_round_trips_through_storage_and_is_declarable() {
+        let op = Op::Discard {
+            branch: Some(Branch::new("feat/x").unwrap()),
+            worktree: Some(PathBuf::from("/tmp/wt")),
+        };
+        assert_eq!(op.kind(), "discard");
+        assert!(GIT_OP_KINDS.contains(&"discard"));
+        let back = Op::from_stored(op.kind(), &op.to_args()).expect("a stored discard parses back");
+        assert_eq!(back, op);
+        let payload: serde_json::Value = serde_json::from_str(&op.to_args()).unwrap();
+        assert_eq!(payload["op"].as_str(), Some("discard"));
+
+        // Only the branch: the worktree key is absent, not null.
+        let only_branch = Op::Discard {
+            branch: Some(Branch::new("feat/x").unwrap()),
+            worktree: None,
+        };
+        let payload: serde_json::Value = serde_json::from_str(&only_branch.to_args()).unwrap();
+        assert!(payload.get("worktree").is_none());
+        assert_eq!(
+            Op::from_stored("discard", &only_branch.to_args()).unwrap(),
+            only_branch
+        );
+        // A dashed branch cannot reach argv through a stored row either.
+        assert!(
+            Op::from_stored("discard", r#"{"op":"discard","branch":"--upload-pack=x"}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn from_request_builds_a_discard_and_refuses_an_empty_one() {
+        let op = Op::from_request("discard", Some("feat/x"), None).unwrap();
+        assert_eq!(
+            op,
+            Op::Discard {
+                branch: Some(Branch::new("feat/x").unwrap()),
+                worktree: None
+            }
+        );
+        let op = Op::from_request("Discard", None, Some("/tmp/wt")).unwrap();
+        assert_eq!(
+            op,
+            Op::Discard {
+                branch: None,
+                worktree: Some(PathBuf::from("/tmp/wt"))
+            }
+        );
+        let error = Op::from_request("discard", None, None).unwrap_err();
+        assert!(error.contains("branch"), "{error}");
+        assert!(Op::from_request("discard", Some("--x"), None).is_err());
     }
 
     /// D4 of the post-merge gate: a revert is something the daemon queues, never something a
