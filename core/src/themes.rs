@@ -33,7 +33,6 @@ impl MemberKind {
 
 pub type MemberKey = (MemberKind, i64);
 
-pub const CLUSTER_THRESHOLD: f32 = 0.70; // guess until there is data (spec 6.2)
 pub const MIN_MEMBERS: usize = 3;
 pub const MAX_MEMBERS: usize = 40;
 pub const MAX_NEW_THEMES_PER_RUN: usize = 3;
@@ -51,13 +50,14 @@ pub struct NameRow<'a> {
 }
 
 /// The only grouping call: the shared `embed::cluster` (spec B12) at the themes' threshold. Items are
-/// `(position, vector)`; the result lists positions, ordered by each group's smallest position.
-fn cluster_groups(items: &[(i64, Vec<f32>)]) -> Vec<Vec<i64>> {
+/// `(position, vector)`; the result lists positions, ordered by each group's smallest position. `threshold` is
+/// the `themes_cluster` of the model that made the vectors.
+fn cluster_groups(items: &[(i64, Vec<f32>)], threshold: f32) -> Vec<Vec<i64>> {
     let refs: Vec<(i64, &[f32])> = items.iter().map(|(i, v)| (*i, v.as_slice())).collect();
     crate::embed::cluster::cluster(
         &refs,
         crate::embed::cluster::Params {
-            threshold: CLUSTER_THRESHOLD,
+            threshold,
             min_size: MIN_MEMBERS,
             max_size: MAX_MEMBERS,
         },
@@ -72,10 +72,12 @@ fn jaccard(a: &HashSet<MemberKey>, b: &HashSet<MemberKey>) -> f64 {
 
 /// New themes for this run. `blocking` holds the member sets of every `refused` theme (spec 6.2) and,
 /// by this plan's reading, of every live `proposed`/`accepted` one too, so a week does not re-propose
-/// what the owner already has or declined. A member joins at most one NEW theme per run.
+/// what the owner already has or declined. A member joins at most one NEW theme per run. `model` is the one
+/// that made the candidates' vectors; it picks the clustering threshold.
 pub fn plan_new_themes(
     candidates: &[Candidate],
     blocking: &[HashSet<MemberKey>],
+    model: &str,
 ) -> Vec<Vec<MemberKey>> {
     let mut sorted: Vec<&Candidate> = candidates.iter().collect();
     sorted.sort_by_key(|c| c.key);
@@ -86,7 +88,8 @@ pub fn plan_new_themes(
         .collect();
     let mut taken: HashSet<MemberKey> = HashSet::new();
     let mut out = Vec::new();
-    for group in cluster_groups(&items) {
+    let threshold = crate::embed::Thresholds::for_model(model).themes_cluster;
+    for group in cluster_groups(&items, threshold) {
         let keys: Vec<MemberKey> = group
             .iter()
             .map(|i| sorted[*i as usize].key)
@@ -162,11 +165,13 @@ async fn candidates(pool: &SqlitePool, model: &str) -> sqlx::Result<Vec<Candidat
             vector,
         })
         .collect();
+    // `k.trial = 0`: only the permanent is clustered (spec §7.2).
     let rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(
         "SELECT e.knowledge_id, e.dim, e.vector
            FROM knowledge_embeddings e JOIN knowledge k ON k.id = e.knowledge_id
           WHERE e.model = ? AND k.status IN ('active', 'proposed', 'observed')
             AND k.source IN ('distiller', 'owner')
+            AND k.trial = 0
           ORDER BY e.knowledge_id",
     )
     .bind(model)
@@ -307,12 +312,13 @@ async fn absorb_and_recompute(
             }
         }
         let stamp = now.to_rfc3339();
+        let join_threshold = crate::embed::Thresholds::for_model(model).themes_cluster;
         if state == "accepted"
             && let Some(center) = blob.as_deref().and_then(|b| crate::embed::decode(b, dim))
         {
             for candidate in found {
                 let close = crate::embed::cosine(&candidate.vector, &center)
-                    .is_some_and(|c| c >= CLUSTER_THRESHOLD);
+                    .is_some_and(|c| c >= join_threshold);
                 if close && !members.contains_key(&candidate.key) {
                     sqlx::query(
                         "INSERT OR IGNORE INTO theme_members
@@ -364,7 +370,7 @@ pub async fn cluster_pass(
     let found = candidates(pool, model).await?;
     absorb_and_recompute(pool, model, &found, now).await?;
     let blocking = blocking_sets(pool).await?;
-    let planned = plan_new_themes(&found, &blocking);
+    let planned = plan_new_themes(&found, &blocking, model);
     let by_key: std::collections::HashMap<MemberKey, &Vec<f32>> =
         found.iter().map(|c| (c.key, &c.vector)).collect();
     for keys in &planned {
@@ -534,12 +540,18 @@ async fn ask_plain(
             base_url,
             model,
         } => {
+            // The knowledge and notes are the variable part: cut them, never the standing text.
+            let data = crate::models::local_ctx::fit_prompt_data(
+                &prompt,
+                SYNTHESIS_STANDING,
+                crate::models::local_ctx::local_num_ctx(),
+            );
             crate::execution::runner::ollama_chat(
                 client,
                 base_url,
                 model,
-                &format!("{SYNTHESIS_STANDING}\n\n{prompt}"),
-                serde_json::json!({"num_ctx": 32_768, "temperature": 0}),
+                &format!("{SYNTHESIS_STANDING}\n\n{data}"),
+                serde_json::json!({"num_ctx": crate::models::local_ctx::local_num_ctx(), "temperature": 0}),
                 None,
                 false,
             )
@@ -917,6 +929,9 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    const NOMIC: &str = "nomic-embed-text";
+    const QWEN: &str = "qwen3-embedding:0.6b";
+
     fn cand(kind: MemberKind, id: i64, v: [f32; 3]) -> Candidate {
         Candidate {
             key: (kind, id),
@@ -940,9 +955,29 @@ mod tests {
             near_y(MemberKind::Note, 5, 0.05),
             near_y(MemberKind::Knowledge, 6, 0.10),
         ];
-        let themes = plan_new_themes(&c, &[]);
+        let themes = plan_new_themes(&c, &[], NOMIC);
         assert_eq!(themes.len(), 2);
         assert!(themes.iter().all(|t| t.len() == 3));
+    }
+
+    #[test]
+    fn a_trio_at_cosine_065_is_a_theme_for_qwen3_but_not_for_nomic() {
+        // Pairwise cosine s^2 / (s^2 + t^2) = 0.65: between the qwen3 (0.60) and nomic (0.70) floors.
+        let (s, t) = (0.65_f32.sqrt(), 0.35_f32.sqrt());
+        let c: Vec<Candidate> = (0..3)
+            .map(|i| {
+                let mut v = vec![0.0_f32; 4];
+                v[0] = s;
+                v[i + 1] = t;
+                Candidate {
+                    key: (MemberKind::Knowledge, i as i64),
+                    vector: v,
+                }
+            })
+            .collect();
+
+        assert_eq!(plan_new_themes(&c, &[], QWEN).len(), 1);
+        assert!(plan_new_themes(&c, &[], NOMIC).is_empty());
     }
 
     #[test]
@@ -954,9 +989,9 @@ mod tests {
             .into_iter()
             .collect();
         // Jaccard {1,2}/{1,2,3,4} = 0.5: blocked. A refused set of one member is 0.25: not blocked.
-        assert!(plan_new_themes(&c, &[refused]).is_empty());
+        assert!(plan_new_themes(&c, &[refused], NOMIC).is_empty());
         let weak: HashSet<MemberKey> = [(MemberKind::Knowledge, 1)].into_iter().collect();
-        assert_eq!(plan_new_themes(&c, &[weak]).len(), 1);
+        assert_eq!(plan_new_themes(&c, &[weak], NOMIC).len(), 1);
     }
 
     #[test]
@@ -973,7 +1008,7 @@ mod tests {
                 });
             }
         }
-        let themes = plan_new_themes(&c, &[]);
+        let themes = plan_new_themes(&c, &[], NOMIC);
         assert_eq!(themes.len(), MAX_NEW_THEMES_PER_RUN);
         let all: Vec<_> = themes.iter().flatten().collect();
         assert_eq!(all.len(), all.iter().collect::<HashSet<_>>().len());
@@ -1175,6 +1210,30 @@ mod tests {
         assert_eq!(
             cluster_pass(&pool, "m", chrono::Utc::now()).await.unwrap(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn theme_candidates_leave_trial_rows_out() {
+        let pool = crate::testdb::fresh_pool().await;
+        let permanent = knowledge_row(&pool, "kept", "distiller", "active", [1.0, 0.0, 0.0]).await;
+        let on_trial = knowledge_row(&pool, "trial", "distiller", "active", [1.0, 0.1, 0.0]).await;
+        sqlx::query("UPDATE knowledge SET trial = 1, trial_started_at = ? WHERE id = ?")
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(on_trial)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let keys: Vec<(MemberKind, i64)> = candidates(&pool, "m")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.key)
+            .collect();
+        assert!(keys.contains(&(MemberKind::Knowledge, permanent)));
+        assert!(
+            !keys.contains(&(MemberKind::Knowledge, on_trial)),
+            "a lesson on trial is not themes material"
         );
     }
 
@@ -1599,5 +1658,122 @@ pub(crate) mod tests_support {
             .await
             .unwrap();
         id
+    }
+}
+
+#[cfg(test)]
+mod shared_num_ctx_tests {
+    use super::*;
+
+    /// The loopback arm sends the one process-wide `num_ctx`, so Ollama never reloads the model
+    /// between this feature and the others.
+    #[tokio::test]
+    async fn the_loopback_arm_carries_the_shared_num_ctx() {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+        let recorder = std::sync::Arc::clone(&seen);
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let recorder = std::sync::Arc::clone(&recorder);
+                async move {
+                    recorder.lock().unwrap().push(body);
+                    axum::Json(serde_json::json!({
+                        "message": {"role": "assistant", "content": "{}"},
+                        "done": true
+                    }))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base_url = format!("http://{address}");
+        let client = reqwest::Client::new();
+
+        ask_plain(
+            &crate::map::intent::Extractor::Loopback {
+                client: &client,
+                base_url: &base_url,
+                model: "qwen2",
+            },
+            "prompt".to_string(),
+        )
+        .await
+        .expect("the fake answered");
+
+        let body = seen
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("a chat request was posted");
+        assert_eq!(
+            body["options"]["num_ctx"].as_u64(),
+            Some(crate::models::local_ctx::local_num_ctx() as u64)
+        );
+        assert_eq!(body["options"]["num_ctx"].as_u64(), Some(8192));
+    }
+
+    /// A huge data part is cut to the window; the standing instruction is sent intact.
+    #[tokio::test]
+    async fn a_huge_synthesis_input_is_cut_to_the_window_and_the_standing_text_survives() {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Default::default();
+        let recorder = std::sync::Arc::clone(&seen);
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let recorder = std::sync::Arc::clone(&recorder);
+                async move {
+                    recorder.lock().unwrap().push(body);
+                    axum::Json(serde_json::json!({
+                        "message": {"role": "assistant", "content": "{}"},
+                        "done": true
+                    }))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base_url = format!("http://{address}");
+        let client = reqwest::Client::new();
+        let standing: &str = SYNTHESIS_STANDING;
+        let huge = format!(
+            "{standing}
+
+--- DATA ---
+{}",
+            "x".repeat(200_000)
+        );
+
+        ask_plain(
+            &crate::map::intent::Extractor::Loopback {
+                client: &client,
+                base_url: &base_url,
+                model: "qwen2",
+            },
+            huge,
+        )
+        .await
+        .expect("the fake answered");
+
+        let body = seen
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("a chat request was posted");
+        let sent = body["messages"].to_string();
+        assert!(
+            sent.len() < 8192 * 3 + 2048,
+            "the data part was cut to the window"
+        );
+        assert!(sent.contains("[truncated to fit the local model's context]"));
+        assert!(
+            sent.contains(&standing[..40]),
+            "the standing text is intact"
+        );
     }
 }

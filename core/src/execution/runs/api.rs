@@ -107,6 +107,10 @@ pub struct RunSearchResult {
     pub launched_by_chat_id: Option<String>,
     /// That conversation's title, read at listing time so a rename shows at once.
     pub launched_by_chat_title: Option<String>,
+    /// The job this run belongs to (`runs.job_id`); `None` for a run outside any job.
+    pub job_id: Option<i64>,
+    /// The tree job whose work node launched this run, through `work_node_runs`; `None` otherwise.
+    pub tree_job_id: Option<String>,
     /// The conversation's title. Only on a row `group_by_chat` folded; null elsewhere.
     pub chat_title: Option<String>,
     /// How many matching turns the folded conversation has. Only on a folded row; null elsewhere.
@@ -157,7 +161,7 @@ pub async fn list_awaiting_approval(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec
 
 /// The tail of the grouped shape: folds every chat turn of the filtered set into one row per
 /// conversation, and passes every other run through as it is. Both arms carry the same 24 columns.
-pub(super) const GROUPED_BY_CHAT: &str = "), g AS (SELECT chat_id AS g_chat_id, COUNT(*) AS g_turns,      SUM(status = 'running') AS g_running, SUM(cost_usd) AS g_cost, MAX(id) AS g_last      FROM f WHERE mode = 'assistant' AND chat_id IS NOT NULL GROUP BY chat_id)      SELECT * FROM (      SELECT f.*, NULL AS chat_title, NULL AS turns, NULL AS running_turns FROM f      WHERE NOT (f.mode = 'assistant' AND f.chat_id IS NOT NULL)      UNION ALL      SELECT f.id, f.project_id, f.status, f.mode, f.created_at, f.completed_at,      g.g_cost AS cost_usd, f.prompt_excerpt, f.model, f.effort, f.runner, f.route_mode,      f.route_decision_id, f.advised_runner, f.advised_model, f.advised_effort,      f.route_failed, f.account_id, f.chat_id, f.launched_by_chat_id, f.launched_by_chat_title,      (SELECT title FROM chats WHERE chats.chat_id = g.g_chat_id) AS chat_title,      g.g_turns AS turns, g.g_running AS running_turns      FROM g JOIN f ON f.id = g.g_last)";
+pub(super) const GROUPED_BY_CHAT: &str = "), g AS (SELECT chat_id AS g_chat_id, COUNT(*) AS g_turns,      SUM(status = 'running') AS g_running, SUM(cost_usd) AS g_cost, MAX(id) AS g_last      FROM f WHERE mode = 'assistant' AND chat_id IS NOT NULL GROUP BY chat_id)      SELECT * FROM (      SELECT f.*, NULL AS chat_title, NULL AS turns, NULL AS running_turns FROM f      WHERE NOT (f.mode = 'assistant' AND f.chat_id IS NOT NULL)      UNION ALL      SELECT f.id, f.project_id, f.status, f.mode, f.created_at, f.completed_at,      g.g_cost AS cost_usd, f.prompt_excerpt, f.model, f.effort, f.runner, f.route_mode,      f.route_decision_id, f.advised_runner, f.advised_model, f.advised_effort,      f.route_failed, f.account_id, f.chat_id, f.launched_by_chat_id, f.launched_by_chat_title, f.job_id, f.tree_job_id,      (SELECT title FROM chats WHERE chats.chat_id = g.g_chat_id) AS chat_title,      g.g_turns AS turns, g.g_running AS running_turns      FROM g JOIN f ON f.id = g.g_last)";
 
 /// Searches run metadata newest-first. The result is an index, so it never returns stdout or stderr.
 /// With `group_by_chat`, every chat turn folds into one row per conversation.
@@ -166,7 +170,10 @@ pub async fn search(
     filter: &SearchFilter,
 ) -> sqlx::Result<Vec<RunSearchResult>> {
     let columns = format!(
-        "id, project_id, status, mode, created_at, completed_at, cost_usd,          substr(prompt, 1, {PROMPT_EXCERPT_CHARS}) AS prompt_excerpt,          model, effort, runner, route_mode, route_decision_id,          advised_runner, advised_model, advised_effort, route_failed, account_id, chat_id,          launched_by_chat_id,          (SELECT title FROM chats WHERE chats.chat_id = runs.launched_by_chat_id)          AS launched_by_chat_title"
+        "id, project_id, status, mode, created_at, completed_at, cost_usd,          substr(prompt, 1, {PROMPT_EXCERPT_CHARS}) AS prompt_excerpt,          model, effort, runner, route_mode, route_decision_id,          advised_runner, advised_model, advised_effort, route_failed, account_id, chat_id,          launched_by_chat_id,          (SELECT title FROM chats WHERE chats.chat_id = runs.launched_by_chat_id)          AS launched_by_chat_title,
+          job_id,
+          (SELECT n.tree_job_id FROM work_node_runs r JOIN work_nodes n ON n.id = r.node_id
+           WHERE r.run_id = runs.id AND n.tree_job_id IS NOT NULL LIMIT 1) AS tree_job_id"
     );
     let mut query = if filter.group_by_chat {
         sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!(
@@ -295,6 +302,11 @@ pub enum CreateRunError {
     /// holds the project's worktree slot`; whoever reads that goes looking for the run holding it,
     /// finds none, and never learns the disk is full. The two refusals ask for different hands.
     NoRoomOnDisk(String),
+    /// The account's plan limit is hit (or the hourly claude-run cap is reached): a claude run
+    /// would only be refused by the provider. Like `NoRoomOnDisk` it is a condition that passes,
+    /// so no caller counts it as an attempt or a failure. The sentence is the one the feed line
+    /// already carries.
+    AccountLimit(String),
     Worktree(std::io::Error),
     Db(sqlx::Error),
 }
@@ -327,7 +339,9 @@ pub fn create_run_status(error: &CreateRunError) -> StatusCode {
         CreateRunError::Invalid(_) => StatusCode::BAD_REQUEST,
         // The same 409 as a held slot: both are conditions that pass, and a caller that retries
         // on one should retry on the other. What tells them apart is the sentence below.
-        CreateRunError::Busy | CreateRunError::NoRoomOnDisk(_) => StatusCode::CONFLICT,
+        CreateRunError::Busy
+        | CreateRunError::NoRoomOnDisk(_)
+        | CreateRunError::AccountLimit(_) => StatusCode::CONFLICT,
         CreateRunError::Worktree(_) | CreateRunError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -357,6 +371,11 @@ pub fn create_run_reason(error: &CreateRunError) -> String {
         CreateRunError::NoRoomOnDisk(refusal) => {
             format!("the disk is too full for another checkout, so nothing was started: {refusal}")
         }
+        CreateRunError::AccountLimit(message) => {
+            format!(
+                "the account's usage limit holds new claude runs, so nothing was started: {message}"
+            )
+        }
         CreateRunError::Worktree(_) => {
             "the run's checkout could not be provisioned; the daemon logged why".to_owned()
         }
@@ -370,6 +389,7 @@ impl std::fmt::Display for CreateRunError {
             Self::Invalid(message) => formatter.write_str(message),
             Self::Busy => formatter.write_str("run creation is busy"),
             Self::NoRoomOnDisk(refusal) => formatter.write_str(refusal),
+            Self::AccountLimit(message) => formatter.write_str(message),
             Self::Worktree(error) => write!(formatter, "worktree provisioning failed: {error}"),
             Self::Db(error) => write!(formatter, "database error: {error}"),
         }
@@ -381,7 +401,7 @@ impl std::error::Error for CreateRunError {
         match self {
             Self::Worktree(error) => Some(error),
             Self::Db(error) => Some(error),
-            Self::Invalid(_) | Self::Busy | Self::NoRoomOnDisk(_) => None,
+            Self::Invalid(_) | Self::Busy | Self::NoRoomOnDisk(_) | Self::AccountLimit(_) => None,
         }
     }
 }
@@ -411,6 +431,10 @@ pub struct RunStatusResponse {
     pub cache_read_tokens: Option<i64>,
     pub num_turns: Option<i64>,
     pub context_fill: Option<i64>,
+    /// Input-side tokens of the run's first assistant turn (what it started from).
+    pub initial_context: Option<i64>,
+    /// JSON list of the tools the run was launched with, from the stream's `init` event.
+    pub tools_given: Option<String>,
     /// Whether this run accepts `POST /runs/{id}/message`. Reported because a caller that is
     /// refused otherwise cannot tell a run that never opted in from one that has already ended.
     pub steerable: bool,
@@ -489,6 +513,18 @@ pub struct RunStatusResponse {
     /// The pool account this run launched under; `null` before the launch picks one, and for any
     /// run that ran as today (no accounts).
     pub account_id: Option<String>,
+    /// The chain of runs this one belongs to, root to newest, itself included.
+    #[sqlx(skip)]
+    #[serde(default)]
+    pub lineage: Vec<super::lineage::LineageLeg>,
+    /// True when a cycle or the cap cut the chain short.
+    #[sqlx(skip)]
+    #[serde(default)]
+    pub lineage_truncated: bool,
+    /// The tree node or job item the chain belongs to; `null` for a loose run.
+    #[sqlx(skip)]
+    #[serde(default)]
+    pub part_of: Option<super::lineage::PartOf>,
 }
 
 impl RunStatusResponse {
@@ -531,6 +567,7 @@ pub async fn create_run_route(
     let pool = state.pool.clone();
     let created = create_run(State(state), Json(req)).await?;
     tag_launching_chat(&pool, created.0.id, &headers).await;
+    tag_launching_session(&pool, created.0.id, &headers).await;
     tag_origin(&pool, created.0.id, &headers).await;
     Ok(created)
 }
@@ -665,6 +702,7 @@ pub async fn create_run(
                 permission_mode: req.permission_mode,
                 account_choice,
                 resume_session_id: None,
+                schema_diet: Vec::new(),
             },
         )
         .await
@@ -719,6 +757,36 @@ pub(super) async fn tag_launching_chat(
     }
 }
 
+/// Records on run `id` the Claude Code session that launched it, from `LAUNCH_SESSION_HEADER`.
+///
+/// The header is sent by the MCP server from the `session_id` the session's hook stamped into the
+/// `create_run` call. A value that is not a plain session id tags nothing, and a run that already
+/// has one keeps it. Best effort after the INSERT, like `tag_launching_chat`: a label, so a run
+/// left untagged is still a run.
+pub(super) async fn tag_launching_session(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+    headers: &axum::http::HeaderMap,
+) {
+    let Some(session) = headers
+        .get(crate::daemon_client::LAUNCH_SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| crate::daemon_client::valid_session_id(value))
+    else {
+        return;
+    };
+    let tagged = sqlx::query(
+        "UPDATE runs SET launching_session_id = ? WHERE id = ? AND launching_session_id IS NULL",
+    )
+    .bind(session)
+    .bind(id)
+    .execute(pool)
+    .await;
+    if let Err(error) = tagged {
+        tracing::warn!(%error, id, "the run was created but not tagged with the session that launched it");
+    }
+}
+
 /// Where a tail read should resume from. Absent is the start.
 #[derive(serde::Deserialize)]
 pub struct TailQuery {
@@ -767,14 +835,14 @@ pub async fn get_run(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<RunStatusResponse>, StatusCode> {
-    let run = sqlx::query_as::<_, RunStatusResponse>(
+    let mut run = sqlx::query_as::<_, RunStatusResponse>(
         // `cache_creation_tokens` and `authored_prompt_chars` are read and not answered: they are
         // the two inputs `with_prompt_budget` needs to derive the pair of estimates this response
         // does answer. Selecting them here rather than in a second query keeps the residual and the
         // numbers it was computed from as one read of one row.
         "SELECT id, project_id, status, mode, gate_status, gate_exit_code, gate_output, exit_code,
                 stdout, stderr, session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens,
-                num_turns, context_fill, steerable, successor_run_id, chat_id, cache_creation_tokens,
+                num_turns, context_fill, initial_context, tools_given, steerable, successor_run_id, chat_id, cache_creation_tokens,
                 authored_prompt_chars, model, effort, runner, route_mode, route_decision_id,
                 advised_runner, advised_model, advised_effort, route_failed, account_id
          FROM runs WHERE id = ?",
@@ -784,6 +852,16 @@ pub async fn get_run(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .ok_or(StatusCode::NOT_FOUND)?;
+
+    let (lineage, truncated) = super::lineage::load(&state.pool, id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let chain_ids: Vec<i64> = lineage.iter().map(|leg| leg.id).collect();
+    run.part_of = super::lineage::part_of(&state.pool, id, &chain_ids)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    run.lineage = lineage;
+    run.lineage_truncated = truncated;
 
     Ok(Json(run.with_prompt_budget()))
 }

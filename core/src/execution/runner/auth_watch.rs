@@ -30,6 +30,8 @@ pub const ON_API_KEY_KIND: &str = "run_on_api_key";
 pub const ON_SUBSCRIPTION_KIND: &str = "run_on_subscription";
 /// A turn ended on the API's 429: the credential's usage limit is reached.
 pub const RATE_LIMITED_KIND: &str = "run_rate_limited";
+/// An engine's stream said its credentials were refused.
+pub const REFUSED_KIND: &str = "run_auth_refused";
 
 /// What a run told the watch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +40,26 @@ pub enum AuthSignal {
     Source(String),
     /// A turn ended; `rate_limited` when it ended on a 429.
     TurnEnded { rate_limited: bool },
+    /// A pooled account's turn ended on a limit: the account to mark exhausted, and when the CLI
+    /// said it resets. Handled by the watch task, not by [`AuthWatch::on`].
+    AccountLimited {
+        /// The engine whose account it is: a pool holds accounts of every engine.
+        engine: &'static str,
+        account: String,
+        resets_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// A claude run ended on the subscription's plan limit; launches pause until `until`. Handled by
+    /// the watch task (it needs the pool), not by [`AuthWatch::on`].
+    UsageLimited {
+        until: chrono::DateTime<chrono::Utc>,
+    },
+    /// A claude turn ended successfully with no limit: any stored pause is over. Handled by the
+    /// watch task (it needs the pool), not by [`AuthWatch::on`].
+    UsageOk,
+    /// An engine's stream said its credentials were refused (`EngineEvent::AuthProblem`).
+    Refused { engine: &'static str, kind: String },
+    /// An engine's turn ended successfully, so its credentials work again.
+    Recovered { engine: &'static str },
 }
 
 /// The watch's memory. `on_key` is `None` until the first `init` since the daemon started.
@@ -45,6 +67,8 @@ pub enum AuthSignal {
 pub struct AuthWatch {
     on_key: Option<bool>,
     limited: bool,
+    /// Engines whose refusal was already announced and which have not succeeded since.
+    refused: Vec<&'static str>,
 }
 
 impl AuthWatch {
@@ -71,6 +95,26 @@ impl AuthWatch {
                             .to_string(),
                     )),
                 }
+            }
+            AuthSignal::AccountLimited { .. }
+            | AuthSignal::UsageLimited { .. }
+            | AuthSignal::UsageOk => None,
+            AuthSignal::Refused { engine, kind } => {
+                if self.refused.contains(engine) {
+                    return None;
+                }
+                self.refused.push(engine);
+                Some((
+                    REFUSED_KIND,
+                    format!(
+                        "{engine} refused its credentials ({kind}). Runs on it fail until you sign \
+                         in again; nothing switches credential on its own."
+                    ),
+                ))
+            }
+            AuthSignal::Recovered { engine } => {
+                self.refused.retain(|refused| refused != engine);
+                None
             }
             AuthSignal::TurnEnded {
                 rate_limited: false,
@@ -175,6 +219,44 @@ pub fn watch_claude_auth(pool: SqlitePool) {
     tokio::spawn(async move {
         let mut watch = AuthWatch::default();
         while let Some(signal) = rx.recv().await {
+            if let AuthSignal::AccountLimited {
+                engine,
+                account,
+                resets_at,
+            } = &signal
+            {
+                mark_account_limited(&pool, engine, account, *resets_at).await;
+                continue;
+            }
+            // The daemon-wide pause works with an empty account pool too: it is keyed to nothing
+            // but the clock. The one feed line is written by `limit_brake::gate` when it refuses.
+            if let AuthSignal::UsageLimited { until } = &signal {
+                match crate::execution::runs::limit_brake::record_pause(&pool, *until).await {
+                    Ok(true) => tracing::warn!(
+                        until = %until.to_rfc3339(),
+                        "claude plan limit hit; pausing claude run launches"
+                    ),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "auth watch could not record the claude limit pause");
+                    }
+                }
+                continue;
+            }
+            if matches!(signal, AuthSignal::UsageOk) {
+                use crate::execution::runs::limit_brake::{clear_plan_pause, paused_until};
+                // Only write when a pause stands: most turns find none. Only the plan-limit key is
+                // cleared; a failure-breaker pause outlives a single success.
+                if matches!(paused_until(&pool).await, Ok(Some(_))) {
+                    match clear_plan_pause(&pool).await {
+                        Ok(()) => tracing::info!("claude turn succeeded; cleared the run pause"),
+                        Err(error) => {
+                            tracing::warn!(%error, "auth watch could not clear the claude pause");
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some((kind, summary)) = watch.on(&signal) {
                 let settings_sets_key =
                     read_user_settings().is_some_and(|text| settings_env_sets_api_key(&text));
@@ -189,10 +271,72 @@ pub fn watch_claude_auth(pool: SqlitePool) {
     });
 }
 
+/// Marks a pooled Claude account exhausted after a mid-session limit, persisted like
+/// `note_limit_and_announce` (pool mark, once-per-window feed row, `account_exhaustions` row).
+/// With no known reset the mark is short, so a bare 429 does not park the account for a window.
+pub(super) async fn mark_account_limited(
+    pool: &SqlitePool,
+    engine: &str,
+    account: &str,
+    resets_at: Option<chrono::DateTime<chrono::Utc>>,
+) {
+    let now = chrono::Utc::now();
+    let hit = crate::accounts::launch_chat::mid_session_hit(resets_at, now);
+    crate::accounts::launch_chat::mark_hit_and_announce(
+        pool,
+        None,
+        engine,
+        &crate::accounts::AccountId(account.to_owned()),
+        &hit,
+        now,
+    )
+    .await;
+}
+
 /// Reports a signal. A no-op until [`watch_claude_auth`] ran, which is every test.
 pub(super) fn report(signal: AuthSignal) {
     if let Some(sink) = SINK.get() {
         let _ = sink.send(signal);
+    }
+}
+
+/// PURE: the signals one line's events call for, whichever engine wrote it.
+///
+/// A limit marks the run's pooled account (when it ran on one) and a refusal is announced once; a
+/// successful turn clears the refusal. This is the engine-neutral half of the watch: the Claude
+/// loop's own end-of-run classification (a 429 on the `result`, `usage_limit_reset`) stays as the
+/// fallback for a stream that said nothing the parser could read.
+pub(crate) fn stream_signals(
+    engine: &'static str,
+    account: Option<&str>,
+    events: &[crate::engines::events::EngineEvent],
+) -> Vec<AuthSignal> {
+    let facts = super::fold::account_signals(events);
+    let mut signals = Vec::new();
+    if let (Some(resets_at), Some(account)) = (facts.rate_limited, account) {
+        signals.push(AuthSignal::AccountLimited {
+            engine,
+            account: account.to_owned(),
+            resets_at,
+        });
+    }
+    if let Some(kind) = facts.auth_problem {
+        signals.push(AuthSignal::Refused { engine, kind });
+    }
+    if facts.turn_ok {
+        signals.push(AuthSignal::Recovered { engine });
+    }
+    signals
+}
+
+/// Reports what a line's events say about the account behind the run, for any engine.
+pub(crate) fn report_stream(
+    engine: &'static str,
+    account: Option<&str>,
+    events: &[crate::engines::events::EngineEvent],
+) {
+    for signal in stream_signals(engine, account, events) {
+        report(signal);
     }
 }
 
@@ -202,6 +346,33 @@ mod tests {
 
     fn source(s: &str) -> AuthSignal {
         AuthSignal::Source(s.to_string())
+    }
+
+    /// The `UsageOk` arm calls `clear_plan_pause`: it ends a plan-limit pause but not a breaker's.
+    #[tokio::test]
+    async fn usage_ok_clears_the_plan_pause_but_not_the_breaker_pause() {
+        use crate::execution::runs::limit_brake::{
+            BREAKER_PAUSE_KEY, clear_plan_pause, paused_until, record_pause,
+        };
+        let pool = crate::testdb::fresh_pool().await;
+        let breaker_until = chrono::Utc::now() + chrono::Duration::minutes(15);
+        sqlx::query("INSERT INTO schema_meta (key, value) VALUES (?, ?)")
+            .bind(BREAKER_PAUSE_KEY)
+            .bind(breaker_until.to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        record_pause(&pool, chrono::Utc::now() + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+
+        clear_plan_pause(&pool).await.unwrap();
+
+        let left = paused_until(&pool)
+            .await
+            .unwrap()
+            .expect("breaker pause stands");
+        assert_eq!(left.timestamp(), breaker_until.timestamp());
     }
 
     #[test]
@@ -300,6 +471,104 @@ mod tests {
             .on(&AuthSignal::TurnEnded { rate_limited: true })
             .unwrap();
         assert!(summary.contains("the API key"), "{summary}");
+    }
+
+    #[test]
+    fn an_account_limit_signal_is_not_a_feed_row_of_the_watch() {
+        let mut watch = AuthWatch::default();
+        let signal = AuthSignal::AccountLimited {
+            engine: crate::engines::CLAUDE,
+            account: "claude:a".into(),
+            resets_at: None,
+        };
+        assert_eq!(watch.on(&signal), None);
+    }
+
+    /// The same stream facts become the same signals whichever engine wrote them.
+    #[test]
+    fn a_limit_or_refusal_in_either_engines_stream_becomes_a_signal() {
+        use crate::engines::{CLAUDE, CODEX};
+        let signals = |engine: &'static str, line: &str| {
+            let events = super::super::fold::events_of(line).1;
+            stream_signals(engine, Some("acct"), &events)
+        };
+        let claude = signals(
+            CLAUDE,
+            r#"{"type":"result","is_error":true,"api_error_status":429,"result":"API Error: 429"}"#,
+        );
+        assert_eq!(
+            claude,
+            vec![AuthSignal::AccountLimited {
+                engine: CLAUDE,
+                account: "acct".into(),
+                resets_at: None
+            }]
+        );
+        let codex = signals(
+            CODEX,
+            r#"{"type":"error","message":"You've hit your usage limit. Try again in 2 days 3 hours."}"#,
+        );
+        assert!(
+            matches!(&codex[..], [AuthSignal::AccountLimited { engine, resets_at: Some(_), .. }] if *engine == CODEX),
+            "{codex:?}"
+        );
+        let refused = signals(
+            CODEX,
+            r#"{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized"}}"#,
+        );
+        assert!(
+            refused
+                .iter()
+                .any(|s| matches!(s, AuthSignal::Refused { engine, .. } if *engine == CODEX)),
+            "{refused:?}"
+        );
+        // No pooled account: nothing to mark, so no AccountLimited.
+        let events = super::super::fold::events_of(
+            r#"{"type":"error","message":"You've hit your usage limit. Try again in 2 days 3 hours."}"#,
+        )
+        .1;
+        assert!(stream_signals(CODEX, None, &events).is_empty());
+    }
+
+    #[test]
+    fn a_refusal_is_said_once_until_a_turn_succeeds() {
+        let mut watch = AuthWatch::default();
+        let refused = AuthSignal::Refused {
+            engine: crate::engines::CODEX,
+            kind: "unauthorized".into(),
+        };
+        assert_eq!(watch.on(&refused).map(|(kind, _)| kind), Some(REFUSED_KIND));
+        assert_eq!(watch.on(&refused), None);
+        watch.on(&AuthSignal::Recovered {
+            engine: crate::engines::CODEX,
+        });
+        assert!(watch.on(&refused).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_mid_session_limit_marks_the_account_and_persists_it() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(":memory:")
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        crate::storage::MIGRATOR.run(&db).await.unwrap();
+        let id = crate::accounts::AccountId("claude:authwatch".into());
+        let reset = chrono::Utc::now() + chrono::Duration::hours(2);
+        mark_account_limited(&db, crate::engines::CLAUDE, id.as_str(), Some(reset)).await;
+        let stored = crate::accounts::store::live_exhaustions(&db, chrono::Utc::now())
+            .await
+            .unwrap();
+        let mark = stored.iter().find(|m| m.account_id == id).expect("stored");
+        // Storage keeps whole seconds.
+        assert_eq!(
+            mark.resets_at.map(|t| t.timestamp()),
+            Some(reset.timestamp())
+        );
     }
 
     #[test]

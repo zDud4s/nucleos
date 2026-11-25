@@ -252,7 +252,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         method: "POST",
         path: "/projects/{id}/judge",
         purpose: "Two doors and not one PUT with a nullable field, because the three states are not a value and its absence: naming nobody is a decision, and taking the row away is withdrawing one.",
-        body: Body::None,
+        body: Body::Shapeless("JudgeRequest"),
         handler: "post_project_judge",
     },
     RouteEntry {
@@ -406,7 +406,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         method: "POST",
         path: "/projects/{id}/onboard",
         purpose: "Bringing a project under NucleOS: the GET is what a person reads before confirming (what is in the folder, the proposed gate), the POST is the confirmation.",
-        body: Body::None,
+        body: Body::Shapeless("OnboardRequest"),
         handler: "post_project_onboard",
     },
     RouteEntry {
@@ -434,14 +434,14 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         method: "POST",
         path: "/projects/{id}/repair",
         purpose: "Repairing points an existing daemon project back at its main checkout.",
-        body: Body::None,
+        body: Body::Shapeless("RepairRequest"),
         handler: "post_project_repair",
     },
     RouteEntry {
         method: "POST",
         path: "/projects/{id}/repair/begin",
         purpose: "Post project repair begin.",
-        body: Body::None,
+        body: Body::Shapeless("RepairBeginRequest"),
         handler: "post_project_repair_begin",
     },
     RouteEntry {

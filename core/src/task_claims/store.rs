@@ -8,6 +8,10 @@
 //! consumer (the claim, `task_list`, the verify, the land gate, the postgate, the hooks) asks, so an
 //! expired claim counts as free everywhere.
 
+// `task_claims.rs` is owned by another node this round, so the module is declared here; once it
+// gains `pub mod assignment;` this line becomes `use super::assignment;`.
+#[path = "assignment.rs"]
+pub mod assignment;
 use super::{
     ClaimOutcome, Closer, Holder, HolderKind, NewTask, SESSION_LEASE_SECONDS, Status, TaskKey,
     TaskKind, TaskRow,
@@ -497,6 +501,9 @@ pub async fn claim(
             // No ticket (or only a proof in flight): the refusal; the dropped `tx` rolls back.
             return Err(machine_refusal());
         };
+        if let Some(refusal) = assignment::check(&mut tx, &incident, holder, now).await? {
+            return Ok(refusal.into_outcome(incident));
+        }
         let outcome = cas(&mut tx, incident.id, holder, now).await?;
         tx.commit().await?;
         return Ok(outcome);
@@ -504,6 +511,10 @@ pub async fn claim(
     let task_id = match unresolved_by_key(&mut tx, project_id, &new.key).await? {
         None => insert_open(&mut tx, project_id, &new, now).await?,
         Some(row) => {
+            // Binding assignment: a refused claimer never reaches the adoption below.
+            if let Some(refusal) = assignment::check(&mut tx, &row, holder, now).await? {
+                return Ok(refusal.into_outcome(row));
+            }
             if row.status == Status::Probing && !is_live_on(&mut tx, &row, now).await? {
                 delete_task(&mut tx, row.id).await?;
                 insert_open(&mut tx, project_id, &new, now).await?
@@ -553,6 +564,9 @@ pub async fn claim_by_id(
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
     refuse_declared_machine(row.kind, &row.key)?;
+    if let Some(refusal) = assignment::check(&mut tx, &row, holder, now).await? {
+        return Ok(refusal.into_outcome(row));
+    }
     let outcome = cas(&mut tx, task_id, holder, now).await?;
     tx.commit().await?;
     Ok(outcome)
@@ -1807,10 +1821,48 @@ mod tests {
         .await
         .unwrap();
         assert!(!reported.created);
-        let won = claim(&pool, "p", task(key), &session("s1"), t0() + secs(2))
+        // Claiming it takes an assignment: unoffered, the claim is refused `not_assigned`.
+        let refused = claim(&pool, "p", task(key), &session("s1"), t0() + secs(2))
+            .await
+            .unwrap();
+        assert!(matches!(refused, ClaimOutcome::Lost { .. }));
+        sqlx::query("UPDATE task_claims SET offered_to = ?, offered_at = ? WHERE task_key = ?")
+            .bind(encode_holder(&session("s1")))
+            .bind(stamp(t0()))
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let won = claim(&pool, "p", task(key), &session("s1"), t0() + secs(3))
             .await
             .unwrap();
         assert!(matches!(won, ClaimOutcome::Won { .. }));
+    }
+
+    #[tokio::test]
+    async fn no_agent_can_declare_a_ci_red_ticket() {
+        let pool = test_pool().await;
+        let key = "ci-red:main";
+        let claimed = claim(&pool, "p", task(key), &session("s1"), t0()).await;
+        assert!(matches!(claimed, Err(sqlx::Error::Protocol(_))));
+        let reported = report(
+            &pool,
+            "p",
+            task(key),
+            &Reporter::Holder(&session("s1")),
+            "seen",
+            &[],
+            false,
+            None,
+            t0(),
+        )
+        .await;
+        assert!(matches!(reported, Err(sqlx::Error::Protocol(_))));
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_claims")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "neither attempt left a row");
     }
 
     #[tokio::test]

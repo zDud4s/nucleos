@@ -5,6 +5,7 @@
 mod browser;
 /// Pure helpers for the agent browser environment.
 mod browser_agent;
+mod browser_bind;
 pub mod daemon;
 /// The OS calls that carry those decisions out, and nothing else. Holds no rules.
 pub mod dictation;
@@ -295,6 +296,9 @@ pub fn run() {
             browser::browser_tab_stop,
             browser::browser_tabs_show,
             browser::browser_tab_close,
+            browser_bind::browser_tab_bind,
+            browser_bind::browser_tab_unbind,
+            browser_bind::browser_owner_cdp,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -491,7 +495,7 @@ mod tests {
             let dir = entry.expect("entry").path();
             if dir.join("go.mod").is_file() {
                 let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-                expected.push(format!("binaries/{name}-sidecar"));
+                expected.push(format!("binaries/nucleos-{name}"));
             }
         }
         expected.sort();
@@ -536,10 +540,21 @@ mod tests {
             let dir = entry.expect("entry").path();
             if dir.join("go.mod").is_file() {
                 let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-                let exe = format!("{name}-sidecar.exe");
+                let exe = format!("nucleos-{name}.exe");
                 assert!(hooks.contains(&exe), "hooks.nsh never stops {exe}");
                 let kill = format!("\"$SYSDIR\\taskkill.exe\" /F /T /IM {exe}");
                 assert!(hooks.contains(&kill), "hooks.nsh never runs: {kill}");
+                // The pre-rename name stays killed and deleted so an upgrade leaves no orphan.
+                let old = format!("{name}-sidecar.exe");
+                let old_kill = format!("\"$SYSDIR\\taskkill.exe\" /F /T /IM {old}");
+                assert!(
+                    hooks.contains(&old_kill),
+                    "hooks.nsh never runs: {old_kill}"
+                );
+                assert!(
+                    hooks.contains(&format!("Delete \"$INSTDIR\\{old}\"")),
+                    "hooks.nsh never deletes the leftover {old}"
+                );
             }
         }
     }

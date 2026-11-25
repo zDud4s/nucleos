@@ -14,17 +14,24 @@
 
 use serde::Serialize;
 
+pub mod autoclose;
+pub mod branch_gc;
 pub mod competence;
 pub mod detect;
 pub mod direct_write;
 pub mod keys;
 pub mod launch;
+pub mod list_compact;
 pub mod machine;
+pub mod offer_sweep;
 pub mod offers;
 pub mod probes;
+pub mod report_gate;
 pub mod reports;
 pub mod sessions;
+pub mod startup_cleanup;
 pub mod store;
+pub mod ticket_context;
 
 pub use keys::{KeyError, TaskKey};
 

@@ -36,6 +36,10 @@ pub const STATUS_FAILED: &str = "failed";
 pub const STATUS_ERRORED: &str = "errored";
 /// A unit that did not run because a green with the same fingerprint is still fresh (spec section 5.3).
 pub const STATUS_SKIPPED_CACHED: &str = "skipped_cached";
+/// A queued unit that never ran because the same caller asked for the same group at a newer HEAD
+/// (`verify::supersede`). Terminal and not a failure: the ticket reads `superseded`, which is
+/// neither a pass nor a red.
+pub const STATUS_SUPERSEDED: &str = "superseded";
 pub const STATUS_QUEUED: &str = "queued";
 pub const STATUS_RUNNING: &str = "running";
 
@@ -191,17 +195,32 @@ pub async fn timed_gate(
 
 /// The worktree's HEAD, or `None` when it is not a repository or git did not answer in time.
 async fn head_sha(worktree: &Path) -> Option<String> {
-    let args = [
-        std::ffi::OsStr::new("rev-parse"),
-        std::ffi::OsStr::new("HEAD"),
-    ];
-    let result = crate::execution::git_exec::run_git(worktree, &args, SHA_TIMEOUT)
+    let mut command = crate::execution::worktree::git();
+    command
+        .arg("-C")
+        .arg(worktree)
+        .args(["rev-parse", "HEAD"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    // The unit measures the checkout at `worktree`: a GIT_DIR inherited from the environment the
+    // daemon (or a gate) runs in must not point rev-parse at some other repository.
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(var);
+    }
+    let output = tokio::time::timeout(SHA_TIMEOUT, command.output())
         .await
+        .ok()?
         .ok()?;
-    if result.exit_code != Some(0) {
+    if !output.status.success() {
         return None;
     }
-    let sha = result.stdout.trim();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let sha = stdout.trim();
     (!sha.is_empty()).then(|| sha.to_owned())
 }
 
@@ -279,7 +298,13 @@ pub async fn enqueue(pool: &SqlitePool, request: &Request, now_ms: i64) -> sqlx:
     // IMMEDIATE takes the write lock up front: in a deferred transaction two equal submits could
     // both run the join SELECT, both miss, and both insert (or the second would get SQLITE_BUSY).
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(fingerprint) = &request.fingerprint {
+    // A recheck (`flake-check`) or a bisection probe exists to run again: it never joins a unit
+    // that is already in flight, whatever the fingerprint says.
+    let rerun = matches!(
+        request.requested_by.as_str(),
+        REQUESTED_BY_FLAKE_CHECK | REQUESTED_BY_BISECT | REQUESTED_BY_PROBE
+    );
+    if let Some(fingerprint) = request.fingerprint.as_ref().filter(|_| !rerun) {
         let existing: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM verify_runs WHERE status IN ('queued', 'running') \
              AND project_id IS ? AND worktree = ? AND group_name IS ? AND kind IS ? \
@@ -330,6 +355,19 @@ pub async fn enqueue(pool: &SqlitePool, request: &Request, now_ms: i64) -> sqlx:
     .last_insert_rowid();
     tx.commit().await?;
     Ok(Submitted { id, joined: false })
+}
+
+/// When a `verify` request's oldest unit was queued: the queue position a follow-up request can
+/// inherit. Cache-hit rows carry no enqueue time, so a fully cached request yields `None`.
+pub async fn ticket_queued_since(pool: &SqlitePool, request_id: i64) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar(
+        "SELECT MIN(enqueued_ms) FROM verify_runs \
+         WHERE origin = ? AND origin_id = ? AND enqueued_ms IS NOT NULL",
+    )
+    .bind(ORIGIN_VERIFY)
+    .bind(request_id)
+    .fetch_one(pool)
+    .await
 }
 
 /// Records the workflow task on the unit rows one `verify` request created: the rows it queued and
@@ -587,12 +625,332 @@ pub async fn requeue_interrupted(pool: &SqlitePool) -> sqlx::Result<(u64, u64)> 
     Ok((requeued, given_up))
 }
 
+/// Ends one row that is still in `from` (`queued` or `running`) as `errored`, with `reason` as its
+/// output tail. `false` when the row is no longer in `from`: the conditioned `UPDATE` makes it
+/// either ended here or ended by whoever got there first, never both.
+pub async fn end_unit(pool: &SqlitePool, id: i64, from: &str, reason: &str) -> sqlx::Result<bool> {
+    let finished_at = chrono::Utc::now().to_rfc3339();
+    let result = sqlx::query(
+        "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ? \
+         WHERE id = ? AND status = ?",
+    )
+    .bind(finished_at)
+    .bind(tail(reason))
+    .bind(id)
+    .bind(from)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// The `running` rows with the two columns that say when they are due: `(id, started_at,
+/// timeout_ms)`. A read, so an idle stuck-unit sweep takes no write lock.
+pub async fn running_rows(
+    pool: &SqlitePool,
+) -> sqlx::Result<Vec<(i64, Option<String>, Option<i64>)>> {
+    sqlx::query_as("SELECT id, started_at, timeout_ms FROM verify_runs WHERE status = 'running'")
+        .fetch_all(pool)
+        .await
+}
+
+/// The ids of a ticket's units that are not terminal yet, oldest first. Only a `verify` ticket has
+/// such units: another origin's `origin_id` belongs to another table.
+pub async fn ticket_open_units(pool: &SqlitePool, ticket: i64) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar(
+        "SELECT id FROM verify_runs WHERE origin = ? AND origin_id = ? \
+         AND status IN ('queued', 'running') ORDER BY id",
+    )
+    .bind(ORIGIN_VERIFY)
+    .bind(ticket)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether a `running` row has outlived `started_at + timeout + grace` at `now_ms`. `timeout_ms`
+/// at or below zero (or missing) means the executor's default, `default_timeout_ms`. An unreadable
+/// or missing `started_at` is never overdue: there is nothing to measure from.
+pub fn is_overdue(
+    started_at: Option<&str>,
+    timeout_ms: Option<i64>,
+    default_timeout_ms: i64,
+    grace_ms: i64,
+    now_ms: i64,
+) -> bool {
+    let Some(started) = started_at
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.timestamp_millis())
+    else {
+        return false;
+    };
+    let timeout = timeout_ms.filter(|t| *t > 0).unwrap_or(default_timeout_ms);
+    now_ms > started.saturating_add(timeout).saturating_add(grace_ms)
+}
+
+/// What the queue view selects and filters on. `status` wins over `include_finished`.
+#[derive(Debug, Default, Clone)]
+pub struct QueueFilter {
+    pub project_id: Option<String>,
+    pub worktree: Option<String>,
+    pub status: Option<String>,
+    /// Also list terminal units, the most recent first, after the live ones.
+    pub include_finished: bool,
+    pub limit: i64,
+}
+
+/// One unit as the queue view shows it.
+#[derive(Debug, Clone)]
+pub struct QueueRow {
+    pub id: i64,
+    pub origin: String,
+    pub origin_id: Option<i64>,
+    pub project_id: Option<String>,
+    pub worktree: String,
+    pub requested_by: String,
+    pub group_name: Option<String>,
+    pub kind: Option<String>,
+    pub argv: String,
+    pub status: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub timeout_ms: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+impl QueueRow {
+    /// The id `verify_status` takes: only a `verify` unit belongs to a ticket.
+    pub fn ticket(&self) -> Option<i64> {
+        (self.origin == ORIGIN_VERIFY)
+            .then_some(self.origin_id)
+            .flatten()
+    }
+}
+
+/// Units for the queue view: running first, then queued (both oldest first), then, if asked, the
+/// finished ones newest first. Bounded by `filter.limit` (1..=200).
+pub async fn queue(pool: &SqlitePool, filter: &QueueFilter) -> sqlx::Result<Vec<QueueRow>> {
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        i64,
+        String,
+        Option<i64>,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    )> = sqlx::query_as(
+        "SELECT id, origin, origin_id, project_id, worktree, requested_by, group_name, kind, argv, \
+         status, started_at, finished_at, timeout_ms, exit_code, duration_ms FROM verify_runs \
+         WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR worktree = ?2) \
+         AND (CASE WHEN ?3 IS NOT NULL THEN status = ?3 WHEN ?4 THEN 1 \
+              ELSE status IN ('queued', 'running') END) \
+         ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, \
+         CASE WHEN status IN ('running', 'queued') THEN id ELSE -id END LIMIT ?5",
+    )
+    .bind(&filter.project_id)
+    .bind(&filter.worktree)
+    .bind(&filter.status)
+    .bind(filter.include_finished)
+    .bind(filter.limit.clamp(1, 201))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| QueueRow {
+            id: r.0,
+            origin: r.1,
+            origin_id: r.2,
+            project_id: r.3,
+            worktree: r.4,
+            requested_by: r.5,
+            group_name: r.6,
+            kind: r.7,
+            argv: r.8,
+            status: r.9,
+            started_at: r.10,
+            finished_at: r.11,
+            timeout_ms: r.12,
+            exit_code: r.13,
+            duration_ms: r.14,
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
+    }
+
+    fn queue_request(origin: &str, origin_id: i64, worktree: &str, argv: &[&str]) -> Request {
+        Request {
+            project_id: Some("alpha".to_owned()),
+            worktree: worktree.to_owned(),
+            scope: SCOPE_FULL.to_owned(),
+            origin: origin.to_owned(),
+            origin_id: Some(origin_id),
+            requested_by: "agent".to_owned(),
+            group_name: Some("core".to_owned()),
+            kind: Some("test".to_owned()),
+            argv: argv.iter().map(|a| (*a).to_owned()).collect(),
+            fingerprint: None,
+            priority: PRIORITY_INTERACTIVE,
+            weight: 1,
+            timeout_ms: 60_000,
+        }
+    }
+
+    fn live_filter() -> QueueFilter {
+        QueueFilter {
+            limit: 50,
+            ..QueueFilter::default()
+        }
+    }
+
+    #[test]
+    fn a_unit_is_overdue_only_past_its_timeout_plus_the_grace() {
+        let started = "2026-11-22T02:00:00+00:00";
+        let t0 = chrono::DateTime::parse_from_rfc3339(started)
+            .unwrap()
+            .timestamp_millis();
+        // Own timeout 60 s, grace 10 s: due at +70 s.
+        assert!(!is_overdue(
+            Some(started),
+            Some(60_000),
+            999,
+            10_000,
+            t0 + 70_000
+        ));
+        assert!(is_overdue(
+            Some(started),
+            Some(60_000),
+            999,
+            10_000,
+            t0 + 70_001
+        ));
+        // No timeout of its own: the default stands in.
+        assert!(is_overdue(Some(started), None, 5_000, 0, t0 + 5_001));
+        assert!(is_overdue(Some(started), Some(0), 5_000, 0, t0 + 5_001));
+        // Nothing to measure from.
+        assert!(!is_overdue(None, Some(1), 1, 0, i64::MAX));
+        assert!(!is_overdue(Some("not a date"), Some(1), 1, 0, i64::MAX));
+    }
+
+    #[tokio::test]
+    async fn the_queue_lists_live_units_running_first_and_only_a_verify_unit_has_a_ticket() {
+        let pool = test_pool().await;
+        let queued = enqueue(&pool, &queue_request(ORIGIN_VERIFY, 41, "/wt/a", &["a"]), 1)
+            .await
+            .unwrap();
+        let running = enqueue(&pool, &queue_request(ORIGIN_RUN, 4885, "/wt/b", &["b"]), 2)
+            .await
+            .unwrap();
+        let done = enqueue(&pool, &queue_request(ORIGIN_VERIFY, 42, "/wt/c", &["c"]), 3)
+            .await
+            .unwrap();
+        claim(&pool, running.id).await.unwrap().unwrap();
+        claim(&pool, done.id).await.unwrap().unwrap();
+        finish(&pool, done.id, STATUS_PASSED, Some(0), 5, None)
+            .await
+            .unwrap();
+
+        let live = queue(&pool, &live_filter()).await.unwrap();
+        let ids: Vec<i64> = live.iter().map(|r| r.id).collect();
+        assert_eq!(
+            ids,
+            vec![running.id, queued.id],
+            "running first, finished left out"
+        );
+        assert_eq!(live[0].ticket(), None, "a run's origin_id is not a ticket");
+        assert_eq!(live[1].ticket(), Some(41));
+
+        let all = queue(
+            &pool,
+            &QueueFilter {
+                include_finished: true,
+                ..live_filter()
+            },
+        )
+        .await
+        .unwrap();
+        let ids: Vec<i64> = all.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![running.id, queued.id, done.id]);
+
+        let only = queue(
+            &pool,
+            &QueueFilter {
+                worktree: Some("/wt/a".to_owned()),
+                status: Some(STATUS_QUEUED.to_owned()),
+                ..live_filter()
+            },
+        )
+        .await
+        .unwrap();
+        let ids: Vec<i64> = only.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![queued.id]);
+
+        let bounded = queue(
+            &pool,
+            &QueueFilter {
+                include_finished: true,
+                limit: 1,
+                ..live_filter()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(bounded.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn end_unit_ends_only_a_row_still_in_the_given_status() {
+        let pool = test_pool().await;
+        let unit = enqueue(&pool, &queue_request(ORIGIN_VERIFY, 7, "/wt", &["x"]), 1)
+            .await
+            .unwrap();
+        assert!(
+            !end_unit(&pool, unit.id, STATUS_RUNNING, "r").await.unwrap(),
+            "it is queued"
+        );
+        assert!(
+            end_unit(&pool, unit.id, STATUS_QUEUED, "cancelled")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !end_unit(&pool, unit.id, STATUS_QUEUED, "again")
+                .await
+                .unwrap()
+        );
+        let state = get(&pool, unit.id).await.unwrap().unwrap();
+        assert_eq!(state.status, STATUS_ERRORED);
+        assert_eq!(state.output_tail.as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn a_ticket_lists_its_open_units_only() {
+        let pool = test_pool().await;
+        let a = enqueue(&pool, &queue_request(ORIGIN_VERIFY, 9, "/wt", &["a"]), 1)
+            .await
+            .unwrap();
+        let b = enqueue(&pool, &queue_request(ORIGIN_VERIFY, 9, "/wt", &["b"]), 2)
+            .await
+            .unwrap();
+        enqueue(&pool, &queue_request(ORIGIN_RUN, 9, "/wt", &["c"]), 3)
+            .await
+            .unwrap();
+        end_unit(&pool, b.id, STATUS_QUEUED, "x").await.unwrap();
+        assert_eq!(ticket_open_units(&pool, 9).await.unwrap(), vec![a.id]);
     }
 
     fn ctx() -> GateContext<'static> {
@@ -620,6 +978,49 @@ mod tests {
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn head_sha_reads_the_scratch_repository_whatever_git_dir_the_process_carries() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            // The gate runs this suite from inside a git-driven environment: whatever GIT_* it
+            // exports must not point these commands away from the scratch repository.
+            let mut command = std::process::Command::new("git");
+            command.args(args).current_dir(dir.path());
+            for var in [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR",
+            ] {
+                command.env_remove(var);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        let sha = head_sha(dir.path()).await;
+        assert_eq!(sha.map(|s| s.len()), Some(40));
     }
 
     #[tokio::test]
@@ -814,6 +1215,17 @@ mod tests {
         assert!(second.joined);
         assert_eq!(first.id, second.id);
         assert_eq!(row_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_recheck_never_joins_a_unit_in_flight() {
+        let pool = test_pool().await;
+        let first = enqueue(&pool, &request(Some("fp"), 1), 100).await.unwrap();
+        let mut recheck = request(Some("fp"), 1);
+        recheck.requested_by = REQUESTED_BY_FLAKE_CHECK.to_owned();
+        let second = enqueue(&pool, &recheck, 101).await.unwrap();
+        assert!(!second.joined);
+        assert_ne!(first.id, second.id);
     }
 
     #[tokio::test]
@@ -1061,6 +1473,20 @@ mod tests {
         r.argv = vec![argv.to_owned()];
         let unit = enqueue(pool, &r, 100).await.unwrap().id;
         (ticket, unit)
+    }
+
+    #[tokio::test]
+    async fn a_ticket_queued_since_is_its_oldest_unit_enqueue_time() {
+        let pool = test_pool().await;
+        for (origin_id, at) in [(7, 150), (7, 100), (8, 50)] {
+            let mut r = request(None, 1);
+            r.origin = ORIGIN_VERIFY.to_owned();
+            r.origin_id = Some(origin_id);
+            enqueue(&pool, &r, at).await.unwrap();
+        }
+        assert_eq!(ticket_queued_since(&pool, 7).await.unwrap(), Some(100));
+        assert_eq!(ticket_queued_since(&pool, 8).await.unwrap(), Some(50));
+        assert_eq!(ticket_queued_since(&pool, 99).await.unwrap(), None);
     }
 
     #[tokio::test]

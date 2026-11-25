@@ -427,11 +427,11 @@ pub enum MergeSubmission {
     },
 }
 
-fn stored_request_id(branch: &Branch, key: &str) -> Option<i64> {
+pub(super) fn stored_request_id(branch: &Branch, key: &str) -> Option<i64> {
     branch.extra.get(key).and_then(Value::as_i64)
 }
 
-async fn request_is_live(pool: &SqlitePool, id: i64) -> Result<bool, LandingError> {
+pub(super) async fn request_is_live(pool: &SqlitePool, id: i64) -> Result<bool, LandingError> {
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM vcs_requests WHERE id = ?")
         .bind(id)
         .fetch_optional(pool)
@@ -441,7 +441,7 @@ async fn request_is_live(pool: &SqlitePool, id: i64) -> Result<bool, LandingErro
 
 /// The id of a request still in the queue for exactly this operation, if any: what a daemon that
 /// died between the INSERT and the store write has left behind.
-async fn live_request_for(
+pub(super) async fn live_request_for(
     pool: &SqlitePool,
     project_id: &str,
     op: &Op,
@@ -490,7 +490,8 @@ pub async fn submit_merge(
         Some(id) => id,
         None => {
             if let Some(worktree) = held.worktree.clone() {
-                crate::execution::worktree::checkpoint(Path::new(&worktree))
+                let ctx = super::checkpoint_ctx::for_branch(job, branch, false);
+                crate::execution::worktree::checkpoint_for(Path::new(&worktree), &ctx)
                     .await
                     .map_err(|error| LandingError::Checkpoint(error.to_string()))?;
             }
@@ -511,7 +512,7 @@ pub async fn submit_merge(
 
 /// How a queued request stands.
 #[derive(Debug)]
-enum RequestEnd {
+pub(super) enum RequestEnd {
     Pending,
     Succeeded(Option<String>),
     Failed { reason: String, escalated: bool },
@@ -521,7 +522,7 @@ enum RequestEnd {
 /// `wait`. `claim_conflict` is set for a tree branch merge: an escalated row that no resolution has
 /// claimed is marked settled so `resolver::next_conflict` never picks it up. See the module doc for
 /// the race with the resolver.
-async fn settle_request(
+pub(super) async fn settle_request(
     pool: &SqlitePool,
     id: i64,
     wait: Duration,
@@ -765,7 +766,17 @@ pub async fn settle_merge(
             held.extra.insert("merged_at".to_owned(), json!(now_iso()));
             held.extra.remove("merge_request_id");
             held.extra.remove("merge_failure");
+            let recovered_node = held.node_id.clone();
+            let recovered_worktree = held.worktree.clone();
             persist(pool, job).await?;
+            // A branch that failed a verification and then passed one is a lesson; fail open.
+            if let (Some(node_id), Some(worktree)) = (recovered_node, recovered_worktree)
+                && let Err(error) =
+                    crate::distill::enqueue_branch_recovered_in(pool, &job.id, &node_id, &worktree)
+                        .await
+            {
+                tracing::warn!(tree_id = %job.id, %error, "distill: could not queue a recovered branch");
+            }
             Ok(MergeSettlement::Merged { sha })
         }
         RequestEnd::Failed { reason, .. } => {
@@ -888,12 +899,23 @@ pub async fn settle_land(
             job.manifest.state = JOB_TERMINAL_STATE.to_owned();
             job.manifest.extra.remove("land_failure");
             job.manifest.extra.remove("land_refusal");
+            super::land_conflict::clear_grace(job);
             if let Some(sha) = &sha {
                 job.manifest.extra.insert("land_sha".to_owned(), json!(sha));
             }
             persist(pool, job).await?;
+            super::obsolete::close_tree_logged(
+                pool,
+                &job.id,
+                &super::obsolete::tree_end_reason(job),
+            )
+            .await;
             // The specs this tree was opened for record that it landed (F6 option (a)).
             crate::spec_backlog::estado::record_landed(pool, &job.id, sha.as_deref()).await;
+            // A `fix/ticket-N` tree that landed on the integration branch closes ticket N.
+            super::ticket_end::on_tree_landed(pool, job).await;
+            // The conflict ticket the landing opened (if any) is resolved: the tree landed.
+            super::land_conflict::close_ticket(pool, job).await;
             Ok(LandSettlement::Finished { sha })
         }
         RequestEnd::Failed { reason, escalated } => {
@@ -1998,6 +2020,133 @@ mod tests {
         );
     }
 
+    /// Seeds one `verify_runs` row of `worktree` in `status`, started at `started`.
+    async fn seed_verify_run(pool: &SqlitePool, worktree: &str, status: &str, started: &str) {
+        sqlx::query(
+            "INSERT INTO verify_runs (project_id, worktree, scope, origin, requested_by, argv,
+                                      status, duration_ms, started_at, finished_at)
+             VALUES ('alpha', ?, 'full', 'gate', 'gate', '[]', ?, 10, ?, ?)",
+        )
+        .bind(worktree)
+        .bind(status)
+        .bind(started)
+        .bind(started)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// `(cause, tree_id, node_id, request_id, decision_id)` of a `distill_queue` row.
+    type QueuedRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    );
+
+    /// The distillation queue.
+    async fn queued_for_distillation(pool: &SqlitePool) -> Vec<QueuedRow> {
+        sqlx::query_as(
+            "SELECT cause, tree_id, node_id, request_id, decision_id FROM distill_queue ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Merges the branch `api` (checked out in its own worktree, behind the node `node-api`)
+    /// through the queue, and returns the settlement.
+    async fn merge_api_through_the_queue(
+        h: &Harness,
+        container: &tempfile::TempDir,
+        repo: &Path,
+        verify_runs: &[(&str, &str)],
+    ) -> MergeSettlement {
+        let worktree = container.path().join("api-tree");
+        assert!(git_in(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                &worktree.to_string_lossy(),
+                "tree/api"
+            ]
+        ));
+        let worktree = worktree.to_string_lossy().into_owned();
+        for (status, started) in verify_runs {
+            seed_verify_run(&h.pool, &worktree, status, started).await;
+        }
+        let mut branch = branch_at("api", "green");
+        branch.worktree = Some(worktree);
+        branch.node_id = Some("node-api".to_owned());
+        let mut job = saved_job(&h.pool, manifest_for_repo(repo, vec![branch])).await;
+
+        submit_merge(&h.pool, &h.resolved, &mut job, "api", Origin::Daemon)
+            .await
+            .unwrap();
+        drain(&h.pool).await;
+        settle_merge(&h.pool, &mut job, "api", SETTLE_WAIT, true)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn settle_merge_after_a_failed_gate_queues_branch_recovered() {
+        let _lock = test_env_lock();
+        let (container, repo) = repo_with_a_tree_branch("nucleos-landing-recovered-");
+        let h = harness(&repo).await;
+
+        let settled = merge_api_through_the_queue(
+            &h,
+            &container,
+            &repo,
+            &[
+                ("failed", "2026-10-30T10:01:00+00:00"),
+                ("passed", "2026-10-30T10:02:00+00:00"),
+            ],
+        )
+        .await;
+
+        assert!(
+            matches!(settled, MergeSettlement::Merged { .. }),
+            "{settled:?}"
+        );
+        assert_eq!(
+            queued_for_distillation(&h.pool).await,
+            vec![(
+                "branch_recovered".to_owned(),
+                Some("job-1".to_owned()),
+                Some("node-api".to_owned()),
+                None,
+                None,
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_merge_of_a_clean_branch_queues_nothing() {
+        let _lock = test_env_lock();
+        let (container, repo) = repo_with_a_tree_branch("nucleos-landing-clean-");
+        let h = harness(&repo).await;
+
+        let settled = merge_api_through_the_queue(
+            &h,
+            &container,
+            &repo,
+            &[("passed", "2026-10-30T10:02:00+00:00")],
+        )
+        .await;
+
+        assert!(
+            matches!(settled, MergeSettlement::Merged { .. }),
+            "{settled:?}"
+        );
+        let rows = queued_for_distillation(&h.pool).await;
+        assert!(rows.is_empty(), "a clean merge teaches nothing: {rows:?}");
+    }
+
     /// The pattern of `merge_item`: an implement node leaves its tree uncommitted, and a merge of
     /// the branch without a checkpoint would bring an empty branch across and call it success.
     #[tokio::test]
@@ -2627,6 +2776,52 @@ mod tests {
         assert_eq!(loaded.state, JOB_TERMINAL_STATE);
         assert_eq!(loaded.manifest.state, JOB_TERMINAL_STATE);
         assert!(listed_ids(&h.pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_landed_job_drops_the_stale_land_escalated_since() {
+        let _lock = test_env_lock();
+        let (_container, repo) = repo_with_a_feature_to_land("nucleos-landing-stale-escalated-");
+        let h = harness(&repo).await;
+        let mut job = saved_job(
+            &h.pool,
+            manifest_for_repo(&repo, vec![branch_at("api", "merged")]),
+        )
+        .await;
+
+        land_job(
+            &h.pool,
+            &h.resolved,
+            &mut job,
+            land_deadline(),
+            Origin::Daemon,
+        )
+        .await
+        .unwrap();
+        job.manifest.extra.insert(
+            crate::tree_job::retry::LAND_ESCALATED_SINCE.to_owned(),
+            json!("2026-01-01T00:00:00Z"),
+        );
+        drain(&h.pool).await;
+        let settled = settle_land(&h.pool, &mut job, SETTLE_WAIT).await.unwrap();
+
+        assert!(
+            matches!(settled, LandSettlement::Finished { .. }),
+            "{settled:?}"
+        );
+        assert!(
+            !job.manifest
+                .extra
+                .contains_key(crate::tree_job::retry::LAND_ESCALATED_SINCE)
+        );
+        let loaded = stored(&h.pool, "job-1").await;
+        assert!(
+            !loaded
+                .manifest
+                .extra
+                .contains_key(crate::tree_job::retry::LAND_ESCALATED_SINCE),
+            "persisted"
+        );
     }
 
     /// F6 option (a): a landed tree records its merge on the specs it was opened for, and only

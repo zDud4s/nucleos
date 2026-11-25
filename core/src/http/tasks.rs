@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{ApiTokenLevel, Scope};
 use crate::state::AppState;
+use crate::task_claims::list_compact::{CompactQuery, list_compact};
 use crate::task_claims::{
     ClaimOutcome, Closer, Holder, HolderKind, NewTask, Reporter, Status, TaskKind, TaskRow,
     competence, keys, offers, sessions, store,
@@ -66,6 +67,7 @@ impl CwdCache {
 }
 
 /// How an agent can name a holder when it reads who has a task.
+#[cfg(test)]
 pub(super) fn holder_label(holder: &Holder) -> String {
     match holder.kind {
         HolderKind::Run => format!("run #{}", holder.id),
@@ -76,31 +78,9 @@ pub(super) fn holder_label(holder: &Holder) -> String {
     }
 }
 
-/// The first seven characters of a sha, cut on a character boundary.
-fn short(sha: &str) -> &str {
-    sha.char_indices()
-        .nth(7)
-        .map_or(sha, |(end, _)| &sha[..end])
-}
-
 /// A notice as the agent reads it. One renderer, shared with the PreToolUse hook
 /// (`sessions::take_run_notices`), so the HTTP and hook wordings cannot drift.
 pub(super) use crate::task_claims::sessions::render_notice;
-
-/// One line of the "live incidents" list.
-pub(super) fn render_incident(task: &TaskRow) -> String {
-    let since = task
-        .detail
-        .get("red_since_sha")
-        .and_then(Value::as_str)
-        .map(|sha| format!(" since {}", short(sha)))
-        .unwrap_or_default();
-    let state = match task.holder() {
-        Some(holder) => format!("being fixed by {}", holder_label(&holder)),
-        None => "unclaimed".to_owned(),
-    };
-    format!("#{} {}{since}: {state}", task.id, task.key)
-}
 
 /// Where a request acts: the project, the worktree's canonical root, and the project's own root
 /// (what `keys::normalize` makes paths relative to).
@@ -185,15 +165,13 @@ const SESSION_REFRESH_WAIT: Duration = Duration::from_millis(500);
 
 /// The shape the hook also checks (`SESSION_ID_SHAPE` in `ask_daemon.py`).
 fn valid_session_id(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    crate::daemon_client::valid_session_id(id)
 }
 
 /// Who the caller is, as a claim holder. The run's identity comes from the key's scope, the
 /// session's from the id the hook stamped, and only if `session_seen_in` has seen it in this very
-/// worktree, which catches an id copied wrong or left over from another session.
+/// project, which catches an id copied wrong or left over from another session. The worktree is not
+/// compared: the session's last hook cwd may be another worktree of the project.
 pub(super) async fn holder_for(
     pool: &sqlx::SqlitePool,
     scope: &Scope,
@@ -229,15 +207,18 @@ pub(super) async fn holder_for(
                     "session_id has an unexpected shape".to_owned(),
                 ));
             }
-            let seen = sessions::session_seen_in(pool, session, &at.root)
+            let seen = sessions::session_seen_in(pool, session, &at.project_id)
                 .await
                 .map_err(internal)?;
             if !seen {
                 return Err((
                     StatusCode::FORBIDDEN,
                     format!(
-                        "session {session} has not been seen in {}; the first tool call registers it, retry",
-                        at.root
+                        "session not seen: no hook has registered session {session} in project {} \
+                         (its checkout is {}). Call any other tool once so the hook registers it, \
+                         then retry; if it still fails the session runs outside a registered \
+                         checkout of this project or the hooks are not installed",
+                        at.project_id, at.root
                     ),
                 ));
             }
@@ -299,6 +280,12 @@ pub(super) struct CloseBody {
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct ListBody {
     worktree: Option<String>,
+    /// The compact listing's knobs (see `task_claims::list_compact::CompactQuery`).
+    #[serde(default)]
+    detail: bool,
+    id: Option<i64>,
+    include: Option<String>,
+    limit: Option<usize>,
 }
 
 type Now = chrono::DateTime<chrono::Utc>;
@@ -722,15 +709,8 @@ pub(super) async fn session_step(
                 Ok(Ok(_)) | Err(_) => {}
             }
         }
-        store::list_live(pool, project_id, now)
-            .await?
-            .iter()
-            .filter(|task| {
-                task.kind == TaskKind::Incident
-                    && matches!(task.status, Status::Open | Status::Claimed)
-            })
-            .map(render_incident)
-            .collect()
+        // Only what this session was handed (tasks_session): never the project's whole list.
+        super::tasks_session::assigned_tickets(pool, session_id, project_id, now).await?
     } else {
         Vec::new()
     };
@@ -869,19 +849,29 @@ async fn post_list(
     Extension(scope): Extension<Scope>,
     Json(body): Json<ListBody>,
 ) -> Reply {
-    list_in(&state.pool, &scope, body.worktree.as_deref())
+    let query = CompactQuery {
+        detail: body.detail,
+        id: body.id,
+        include: body.include.clone(),
+        limit: body.limit,
+    };
+    list_in(&state.pool, &scope, body.worktree.as_deref(), &query)
         .await
         .map(Json)
 }
 
-/// A listing is a read: it needs the worktree, never a registered session or a holder.
+/// A listing is a read: it needs the worktree, never a registered session or a holder. It is the
+/// compact one (`task_claims::list_compact`); the shell's full listing is `list_tasks`.
 async fn list_in(
     pool: &sqlx::SqlitePool,
     scope: &Scope,
     worktree: Option<&str>,
+    query: &CompactQuery,
 ) -> Result<Value, Fail> {
     let at = locate(pool, scope, worktree).await?;
-    list_tasks(pool, &at.project_id, chrono::Utc::now()).await
+    list_compact(pool, &at.project_id, query, chrono::Utc::now())
+        .await
+        .map_err(internal)
 }
 
 async fn post_claim(
@@ -1210,23 +1200,6 @@ mod tests {
         assert!(text.contains("task_decline"), "{text}");
     }
 
-    #[test]
-    fn an_incident_line_names_the_red_sha_and_the_owner() {
-        let mut task = crate::task_claims::testing::row("master-red", 4);
-        task.detail = serde_json::json!({ "red_since_sha": "1234567890abcdef" });
-        task.holder_kind = Some(HolderKind::Run);
-        task.holder_id = Some("21".into());
-        let line = render_incident(&task);
-        assert_eq!(line, "#4 master-red since 1234567: being fixed by run #21");
-
-        task.holder_kind = None;
-        task.holder_id = None;
-        assert_eq!(
-            render_incident(&task),
-            "#4 master-red since 1234567: unclaimed"
-        );
-    }
-
     fn located(project: &str, root: &str) -> Located {
         Located {
             project_id: project.into(),
@@ -1292,7 +1265,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_is_only_believed_where_it_was_seen() {
+    async fn a_session_is_only_believed_in_the_project_it_was_seen_in() {
         let pool = crate::testdb::fresh_pool().await;
         let now = chrono::Utc::now();
         sessions::touch_session(&pool, "s1", "/w", "alpha", now)
@@ -1307,17 +1280,30 @@ mod tests {
             (HolderKind::Session, "s1", "/w")
         );
 
-        let elsewhere = holder_for(
+        // A session whose last hook cwd was another worktree of the project can still claim from
+        // the worktree its MCP box serves (the claim is placed in the box's worktree).
+        let sibling = holder_for(
             &pool,
             &Scope::Control,
             &located("alpha", "/other"),
             Some("s1"),
         )
-        .await;
-        assert_eq!(
-            elsewhere.unwrap_err().0,
-            StatusCode::FORBIDDEN,
-            "seen in /w, not in /other"
+        .await
+        .unwrap();
+        assert_eq!(sibling.worktree, "/other");
+        let foreign = holder_for(
+            &pool,
+            &Scope::Control,
+            &located("beta", "/other"),
+            Some("s1"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(foreign.0, StatusCode::FORBIDDEN, "seen in alpha, not beta");
+        assert!(
+            foreign.1.starts_with("session not seen"),
+            "the refusal says what to do: {}",
+            foreign.1
         );
         let unknown = holder_for(
             &pool,
@@ -1814,7 +1800,7 @@ mod tests {
         // Owner, no session: the refusal is about the checkout (not on the roster), never about a
         // missing session. Registering a project in a unit test is not available here, so this
         // pins the error `list_in` can raise.
-        let refused = list_in(&pool, &Scope::Control, Some(&cwd))
+        let refused = list_in(&pool, &Scope::Control, Some(&cwd), &CompactQuery::default())
             .await
             .unwrap_err();
         assert_eq!(refused.0, StatusCode::NOT_FOUND);
@@ -1976,7 +1962,11 @@ mod tests {
             second["notices"].as_array().unwrap().is_empty(),
             "the cursor advanced"
         );
-        assert!(sessions::session_seen_in(&pool, "s1", "/w").await.unwrap());
+        assert!(
+            sessions::session_seen_in(&pool, "s1", "alpha")
+                .await
+                .unwrap()
+        );
         assert!(
             first.get("incidents").is_none() || first["incidents"].as_array().unwrap().is_empty()
         );

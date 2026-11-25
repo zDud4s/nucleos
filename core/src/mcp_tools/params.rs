@@ -6,6 +6,8 @@ use super::*;
 pub(super) struct RunParams {
     pub(super) project_id: String,
     pub(super) prompt: String,
+    /// Filled in by the NucleOS hook. Leave empty.
+    pub(super) session_id: Option<String>,
 }
 
 /// The body of `POST /trees`, field for field (`TreeBody` in `tree_job/http.rs`).
@@ -23,6 +25,10 @@ pub(super) struct TreeLaunchParams {
     /// `integration` (the default here) lands the finished work into the project's integration
     /// branch; `hold` leaves it on `feature_branch` for the owner to land.
     pub(super) land: Option<String>,
+    /// id of the tree that must land before this one starts
+    pub(super) after: Option<String>,
+    /// Filled in by the NucleOS hook. Leave empty.
+    pub(super) session_id: Option<String>,
 }
 
 /// What `tree_launch` sends when the caller names no landing mode. Owner, 2026-11-04: a tree must
@@ -46,13 +52,32 @@ impl TreeLaunchParams {
             "contract": self.contract,
             "dirty_owner_files": self.dirty_owner_files,
             "land": land,
+            "after": self.after,
+            "launching_session_id": self.session_id,
         })
     }
 }
 
+/// `tree_status`: the tree job, how much to answer, and optionally one node.
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
-pub(super) struct TreeIdParams {
+pub(super) struct TreeStatusParams {
+    /// The tree job id it was launched with.
     pub(super) id: String,
+    /// "summary" (default): a bounded answer. "full": the whole job, uncapped.
+    #[serde(default)]
+    pub(super) detail: Option<String>,
+    /// Answer only the branch bound to this node id (or named this), finished or not.
+    #[serde(default)]
+    pub(super) node_id: Option<String>,
+}
+
+/// `get_run`: the run, and how much to answer.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct RunGetParams {
+    pub(super) id: i64,
+    /// "summary" (default): id, status, timestamps, outcome, long text cut. "full": the whole run.
+    #[serde(default)]
+    pub(super) detail: Option<String>,
 }
 
 /// The body of `POST /trees/{id}/abandon`, with the job id lifted out into the path.
@@ -64,6 +89,33 @@ pub(super) struct TreeAbandonParams {
     pub(super) reason: String,
     /// Abandon even though branches are at work; they are left as they are. Absent is false.
     pub(super) force: Option<bool>,
+}
+
+/// The body of `POST /tree-decisions/{id}/answer`, with the decision id lifted out into the path.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct DecisionAnswerParams {
+    /// The decision to answer (`d-…`, as `decision_list` or `tree_status` shows it).
+    pub(super) id: String,
+    /// The answer: it is handed to the parked branch's node when it resumes.
+    #[serde(default)]
+    pub(super) answer: String,
+    /// Drop the branch parked on the decision instead of resuming it (the answer is then optional).
+    #[serde(default)]
+    pub(super) drop: bool,
+    /// Paths to add to the `paths` of the branch parked on a path-fence refusal, so the merge is
+    /// retried with them allowed. Absent or empty widens nothing: then only an answer whose text
+    /// starts with `widen` widens, and any other answer leaves the fence unchanged.
+    #[serde(default)]
+    pub(super) widen: Option<Vec<String>>,
+}
+
+/// The query of `GET /tree-decisions`.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct DecisionListParams {
+    /// Only the decisions of this tree job. Absent is every tree.
+    pub(super) tree_id: Option<String>,
+    /// `open` (the default) or `answered`; `all` lists both.
+    pub(super) status: Option<String>,
 }
 
 /// The body of `POST /trees/{id}/branch_start`, with the job id lifted out into the path.
@@ -91,6 +143,9 @@ pub(super) struct TreeBranchStartParams {
     /// Your estimate of the tokens building this piece takes: a positive number. Pass it on every
     /// piece; it decides leaf or orchestrator and is kept on the branch.
     pub(super) estimate_tokens: Option<i64>,
+    /// Files the branch's agent should start from (paths). Default none.
+    #[serde(default)]
+    pub(super) pointers: Vec<String>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -200,6 +255,17 @@ pub(super) struct JobsListParams {
     pub(super) live: Option<bool>,
 }
 
+/// Which runs to list. All three optional; absent narrows nothing.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct RunsListParams {
+    /// Narrow to one project. Absent lists every project's runs.
+    pub(super) project_id: Option<String>,
+    /// Only the runs still going. Absent or false includes the finished ones.
+    pub(super) live: Option<bool>,
+    /// How many runs, newest first. Default 20, at most 100.
+    pub(super) limit: Option<i64>,
+}
+
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct KillParams {
     pub(super) engaged: bool,
@@ -241,14 +307,22 @@ pub(super) struct BrowserOpenParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct BrowserSessionParams {
-    /// The session id browser_open gave back.
-    pub(super) session_id: i64,
+    /// The session id browser_open gave back. Leave it out when you pass `tab`.
+    #[serde(default)]
+    pub(super) session_id: Option<i64>,
+    /// A tab id browser_tabs listed: works the person's own tab instead of a session of yours.
+    #[serde(default)]
+    pub(super) tab: Option<String>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct BrowserSnapshotParams {
-    /// The session id browser_open gave back.
-    pub(super) session_id: i64,
+    /// The session id browser_open gave back. Leave it out when you pass `tab`.
+    #[serde(default)]
+    pub(super) session_id: Option<i64>,
+    /// A tab id browser_tabs listed: reads the person's own tab instead of a session of yours.
+    #[serde(default)]
+    pub(super) tab: Option<String>,
     /// Ask for what changed since your last snapshot of this session instead of the whole page.
     /// Refs stay the same across snapshots, so what you already know stays true.
     #[serde(default)]
@@ -273,8 +347,13 @@ pub(super) struct BrowserSnapshotParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct BrowserActParams {
-    /// The session id browser_open gave back.
-    pub(super) session_id: i64,
+    /// The session id browser_open gave back. Leave it out when you pass `tab`.
+    #[serde(default)]
+    pub(super) session_id: Option<i64>,
+    /// A tab id browser_tabs listed: acts on the person's own tab instead of a session of yours.
+    /// Upload is not available there.
+    #[serde(default)]
+    pub(super) tab: Option<String>,
     /// One of: click, type, scroll, select, press, back, goto, upload.
     pub(super) kind: String,
     /// A ref from the most recent snapshot, such as "e5". Never a CSS selector, and never a ref
@@ -302,8 +381,12 @@ pub(super) struct BrowserActParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct BrowserHandoffParams {
-    /// The session id browser_open gave back.
-    pub(super) session_id: i64,
+    /// The session id browser_open gave back. Leave it out when you pass `tab`.
+    #[serde(default)]
+    pub(super) session_id: Option<i64>,
+    /// A tab id browser_tabs listed: asks a person about the person's own tab.
+    #[serde(default)]
+    pub(super) tab: Option<String>,
     /// Why a person is needed, in one sentence. They read this before deciding.
     pub(super) reason: String,
 }
@@ -521,11 +604,31 @@ pub(super) struct RecordParams {
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VerifyCancelParams {
+    /// The verify unit's id (a `verify_runs` row, as listed in a ticket's units).
+    pub(super) id: i64,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct VerifyStatusParams {
     /// The ticket `verify` gave back.
     pub(super) ticket: i64,
     /// Block until it finishes, up to about 45 seconds. Absent means block.
     pub(super) wait: Option<bool>,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VerifyQueueParams {
+    /// Only units of this project.
+    pub(super) project: Option<String>,
+    /// Only units of this worktree (absolute path).
+    pub(super) worktree: Option<String>,
+    /// Only units in this status: queued, running, passed, failed, errored or skipped.
+    pub(super) status: Option<String>,
+    /// Also list recently finished units. Absent means only queued and running ones.
+    pub(super) include_finished: Option<bool>,
+    /// At most this many units (default 50, at most 200).
+    pub(super) limit: Option<i64>,
 }
 
 /// Shared shape of three of the four project reads: a listing, a file's contents, and a diff all
@@ -604,6 +707,9 @@ pub(super) struct NodeOpenParams {
     /// Paths this node owns. They may not overlap a running sibling. Default none.
     #[serde(default)]
     pub(super) owned_paths: Vec<String>,
+    /// Files this node should start from (paths). Default none.
+    #[serde(default)]
+    pub(super) pointers: Vec<String>,
     /// The token budget for this node. Absent takes the daemon default.
     pub(super) budget_tokens: Option<i64>,
     /// The workflow task this node belongs to.
@@ -631,6 +737,8 @@ pub(super) struct NodeUpdateParams {
     /// Globs you need beyond your owned paths; accepted unless a sibling owns them. A glob you
     /// already own, or a shared file, is dropped.
     pub(super) widen_paths: Option<Vec<String>>,
+    /// Files this node should start from (paths); replaces the stored list.
+    pub(super) pointers: Option<Vec<String>>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -651,6 +759,9 @@ pub(super) struct NodeTreeParams {
     pub(super) root_id: String,
     /// "brief" (default) or "full".
     pub(super) view: Option<String>,
+    /// "summary" (default): a bounded answer, done nodes counted not listed. "full": uncapped.
+    #[serde(default)]
+    pub(super) detail: Option<String>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -666,6 +777,14 @@ pub(super) struct NodeActiveParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct TaskListParams {
+    /// A task id: only that task, in full (parked ones too).
+    pub(super) id: Option<i64>,
+    /// `true`: full rows (detail cut to 2000 chars) instead of one line each.
+    pub(super) detail: Option<bool>,
+    /// Comma-separated extras: `tasks` adds the declared tasks, `parked` the parked tickets.
+    pub(super) include: Option<String>,
+    /// At most this many lines or rows (default 50).
+    pub(super) limit: Option<u32>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
 }

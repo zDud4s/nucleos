@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { DAEMON_NAME } from "../copy";
 import { isApiRefusal } from "../data/client";
@@ -15,6 +16,7 @@ import {
   type TeamRunView,
 } from "../data/teams";
 import {
+  Button,
   ConfirmButton,
   Crumb,
   ErrorNote,
@@ -25,15 +27,19 @@ import {
   RelativeTime,
   Row,
   Rows,
-  Section,
   Skeleton,
   StaleNote,
-  StatCard,
   StateBadge,
+  StateView,
+  Tip,
   money,
+  readState,
+  relativeText,
+  useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
+import "./runs.css";
 import "./teams.css";
 
 /**
@@ -53,6 +59,7 @@ export function TeamRunDetail() {
 
   const run = useTeamRun(id);
   const detail = run.data;
+  const showSkeleton = useDelayedLoading(detail === undefined && !run.isError);
   const alive = detail !== undefined && teamRunIsAlive(detail.state);
   const actions = useTeamRunActions(id, alive);
   const cancel = useCancelTeamRun();
@@ -78,21 +85,18 @@ export function TeamRunDetail() {
         <PageHeader title="Team run" />
         {run.isError ? (
           <DetailError error={run.error} onRetry={() => void run.refetch()} />
-        ) : (
-          // The strip's own frame and tracks, then the panel under it: the run lands in place.
-          <>
-            <div className="teams-strip-frame">
-              <Skeleton
-                label="Loading the run"
-                variant="cards"
-                count={4}
-                gridClassName="teams-strip"
-                height="var(--teams-skeleton-stat, 7rem)"
-              />
+        ) : showSkeleton ? (
+          // The two columns' own frame, so the run lands in place.
+          <div className="teams-cols">
+            <div className="teams-stack">
+              <Skeleton label="Loading the run" variant="block" height="8rem" />
+              <Skeleton label="Loading the activity" variant="block" height="14rem" />
             </div>
-            <Skeleton label="Loading the rounds" variant="block" height="12rem" />
-          </>
-        )}
+            <div className="teams-stack">
+              <Skeleton label="Loading the facts" variant="block" height="12rem" />
+            </div>
+          </div>
+        ) : null}
       </>
     );
   }
@@ -111,23 +115,28 @@ export function TeamRunDetail() {
         title={shortRequest(detail.request)}
         headline={
           <>
-            {detail.team_id} · started <RelativeTime at={detail.created_at} />
+            <StateBadge domain="team_run" state={detail.state} />
+            {/* The outcome sits behind the info mark that follows the badge it explains. A stopped
+                or expired run must not carry any word or tone of failure: the badge refuses to,
+                and neither does this. `why` is shown exactly as the daemon wrote it. */}
+            {detail.why !== null && <Tip name="About the outcome" tip={detail.why} />}
+            {alive && !run.isError && run.dataUpdatedAt > 0 && (
+              <span
+                className="teams-live"
+                role="status"
+                aria-label="Live"
+                title={`Live · updated ${relativeText(run.dataUpdatedAt, Date.now())}`}
+              />
+            )}{" "}
+            · {detail.team_id} · started{" "}
+            <RelativeTime at={detail.created_at} />
           </>
         }
         /*
-          Cancel, alone. The state badge is NOT here, and that is a decision rather than
-          an omission: it is the first instrument in the strip below, and a reading drawn
-          twice on one screen is two things that can disagree.
-
-          Deleting used to stand beside it, both `intent="stop"` and both a click away —
-          two red buttons in one corner, one of which ends the work and one of which ends
-          the record of it. They are now different distances away: this is the live
-          control and belongs where a live control belongs, and the other is at the foot
-          of the page, past everything a reader would want before destroying it.
-
-          Only while live: a run that has already ended has nothing left to stop. A hold
-          rather than a click, because it ends work in progress; while the request is out the
-          page says so ("Cancelling…") instead of looking untouched.
+          Cancel, alone, and only while live: a run that has already ended has nothing left to
+          stop. A hold rather than a click, because it ends work in progress; while the request
+          is out the page says so ("Cancelling…") instead of looking untouched. The state is
+          drawn once, as the badge in the headline above.
         */
         actions={
           alive ? (
@@ -139,7 +148,17 @@ export function TeamRunDetail() {
               disabled={cancel.isPending}
               onConfirm={() => cancel.mutate(id)}
             />
-          ) : undefined
+          ) : (
+            // The run has ended: the one thing left to end is its record. Same slot, same style.
+            <ConfirmButton
+              label="Delete run"
+              confirmLabel="Delete it, and its folder"
+              variant="danger"
+              intent="stop"
+              disabled={del.isPending}
+              onConfirm={() => del.mutate(id, { onSuccess: () => void navigate({ to: "/teams" }) })}
+            />
+          )
         }
       />
 
@@ -156,48 +175,23 @@ export function TeamRunDetail() {
       {/* A poll that failed mid-run leaves the last good read on screen; say how old it is.
           The "updated" line is the one polite live region for a run that changes under you. */}
       {run.isError && <StaleNote dataUpdatedAt={run.dataUpdatedAt} />}
-      {alive && !run.isError && run.dataUpdatedAt > 0 && (
-        <p className="teams-note" role="status">
-          Live · updated <RelativeTime at={new Date(run.dataUpdatedAt).toISOString()} />
-        </p>
-      )}
+      {del.isError && <DeleteNote error={del.error} />}
 
-      {/* The outcome is the first thing a reader wants, so it sits right under the title at
-          body weight. A stopped or expired run must not carry any word or tone of failure
-          anywhere on this page — the badge already refuses to, and this must not put it
-          back. `why` renders exactly as the daemon wrote it. */}
-      {detail.why !== null && <p className="teams-why">{detail.why}</p>}
-
-      <Instruments run={detail} alive={alive} />
-
-      <div className="teams-summary">
-        <OriginLine run={detail} />
+      <div className="teams-cols">
+        <div className="teams-stack">
+          <NowCard items={detail.items} />
+          <RoundsPanel items={detail.items} />
+        </div>
+        <div className="teams-stack">
+          <FactsPanel run={detail} />
+          <MembersPanel items={detail.items} />
+          <ActionsPanel
+            actions={actions.data ?? []}
+            isError={actions.isError}
+            error={actions.isError ? actions.error : undefined}
+          />
+        </div>
       </div>
-
-      <RoundsPanel items={detail.items} />
-
-      <ActionsPanel
-        actions={actions.data ?? []}
-        isError={actions.isError}
-        error={actions.isError ? actions.error : undefined}
-      />
-
-      {/* Last on the page, under a heading that says what it is for. A destructive
-          write is not a page action here — it is the end of the thing the page is
-          about, and it is reached by scrolling past the run rather than by aiming at
-          the same corner as Cancel. `DeleteNote` stays with the control that produced
-          it. */}
-      <Section label="Ending this run">
-        <ConfirmButton
-          label="Delete run"
-          confirmLabel="Delete it, and its folder"
-          variant="danger"
-          intent="stop"
-          disabled={del.isPending}
-          onConfirm={() => del.mutate(id, { onSuccess: () => void navigate({ to: "/teams" }) })}
-        />
-        {del.isError && <DeleteNote error={del.error} />}
-      </Section>
     </>
   );
 }
@@ -219,59 +213,6 @@ function RunCrumb() {
   );
 }
 
-/**
- * The four readings of a run, on one line under the header.
- *
- * They were three stacked panels — "This run", the origin line and "Cost" — each with a
- * heading, a border and one fact in it, so the first screen of a run was mostly frames.
- * A strip says the same four things in the space one of those panels took, and puts them
- * where an instrument belongs: beside each other, in a row that is read in one movement.
- */
-function Instruments({ run, alive }: { run: TeamRunView; alive: boolean }) {
-  return (
-    // The frame is the strip's query container: a grid cannot query its own width.
-    <div className="teams-strip-frame">
-      <div className="teams-strip">
-        <StatCard label="State" value={<StateBadge domain="team_run" state={run.state} />} />
-        <StatCard
-          label="Round"
-          value={run.round}
-          detail={
-            alive
-              ? `${itemCount(run.items.length)} so far, across all rounds`
-              : `${itemCount(run.items.length)} across ${run.round === 1 ? "1 round" : `${run.round} rounds`}`
-          }
-        />
-        {/* `money` and never a raw `toFixed`: every figure in this app that is a spend is
-            written by the one formatter, so `$1.25` and `$0.004` are the same reading at
-            two magnitudes rather than two conventions. */}
-        <StatCard
-          label="Cost"
-          value={money(run.cost_usd)}
-          detail={run.root_id === run.id ? "this run's own spend" : "this run's own spend: it is part of a chain"}
-        />
-        {/* A word and not a figure, so it is set at the rank a word can be read at: the
-            display face at `--text-3xl` turned "between rounds" into two lines of headline
-            that outshouted the three readings beside it. The card's job is the same; only
-            the type is honest about what is in it. */}
-        <StatCard
-          label="Director"
-          value={
-            <span className="text-lg leading-snug" title={run.director_node}>
-              {directorNodeText(run.director_node)}
-            </span>
-          }
-          detail={alive ? "what it is doing now" : "what it was doing when it stopped"}
-        />
-      </div>
-    </div>
-  );
-}
-
-function itemCount(n: number): string {
-  return n === 1 ? "1 item" : `${n} items`;
-}
-
 /** What the daemon's director node means to a reader; the raw id stays in the tooltip. */
 const DIRECTOR_NODES: Readonly<Record<string, string>> = {
   none: "between rounds",
@@ -289,9 +230,12 @@ function DetailError({ error, onRetry }: { error: unknown; onRetry: () => void }
     return <RefusalNote refusal={error} sentences={{ not_found: "There is no run with that id.", ...daemonProse(error) }} />;
   }
   return (
-    <ErrorNote onRetry={onRetry}>
-      The {DAEMON_NAME} is not responding, so nothing is known about this run.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      title={`The ${DAEMON_NAME} is not responding`}
+      detail="Nothing is known about this run"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 
@@ -317,55 +261,169 @@ function DeleteNote({ error }: { error: unknown }) {
   return <ErrorNote>The {DAEMON_NAME} is not responding, so this run was not deleted.</ErrorNote>;
 }
 
-/* ------------------------------------------------------------------ origin -- */
+/* ------------------------------------------------------------------ facts -- */
 
-function OriginLine({ run }: { run: TeamRunView }) {
+/** One label and its value, the grammar of the run detail's facts; `hint` is the info mark after the label. */
+function Fact({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
   return (
-    <p className="teams-note">
-      <OriginText run={run} />
-      {run.root_id !== run.id && (
-        <>
-          {" "}
-          This run is part of a chain: <Link to={`/team-runs/${run.root_id}`}>see the root</Link>.
-        </>
-      )}
-    </p>
+    <div className="runs-fact">
+      <dt>
+        {label}
+        {hint}
+      </dt>
+      <dd>{children}</dd>
+    </div>
+  );
+}
+
+function FactsPanel({ run }: { run: TeamRunView }) {
+  return (
+    <Panel title="Facts">
+      <dl className="runs-kv">
+        <Fact label="Team">
+          <Link to={`/teams/${run.team_id}`}>{run.team_id}</Link>
+        </Fact>
+        <Fact label="Origin">
+          <span className="teams-kv-plain">
+            <OriginText run={run} />
+          </span>
+        </Fact>
+        {run.root_id !== run.id && (
+          <Fact label="Chain">
+            <span className="teams-kv-plain">
+              Part of a chain: <Link to={`/team-runs/${run.root_id}`}>see the root</Link>
+            </span>
+          </Fact>
+        )}
+        <Fact label="Round">{run.round}</Fact>
+        {/* `money` and never a raw `toFixed`: every spend in this app is written by the one formatter. */}
+        <Fact
+          label="Cost"
+          hint={
+            <Tip
+              name="About this cost"
+              tip={
+                run.root_id === run.id
+                  ? "This run only."
+                  : "This run only, not the chain's total: no route answers that."
+              }
+            />
+          }
+        >
+          {money(run.cost_usd)}
+        </Fact>
+        <Fact
+          label="Director"
+          hint={<Tip name="About the director" tip="What the director is doing between rounds." />}
+        >
+          <span className="teams-kv-plain" title={run.director_node}>
+            {directorNodeText(run.director_node)}
+          </span>
+        </Fact>
+      </dl>
+    </Panel>
   );
 }
 
 function OriginText({ run }: { run: TeamRunView }) {
-  if (run.parent_id === null && run.trigger_id === null) return <>Somebody asked for this run.</>;
+  if (run.parent_id === null && run.trigger_id === null) return <>Asked by you</>;
   if (run.trigger_id !== null) {
     return (
       <>
-        A <Link to={`/teams/${run.team_id}`} search={{ tab: "routines" } as never}>routine</Link> started this run.
+        A <Link to={`/teams/${run.team_id}`} search={{ tab: "routines" } as never}>routine</Link>
       </>
     );
   }
   return (
     <>
-      Another run started this one: <Link to={`/team-runs/${run.parent_id}`}>the run it came from</Link>.
+      Another run: <Link to={`/team-runs/${run.parent_id}`}>the run it came from</Link>
     </>
   );
 }
 
 /* ------------------------------------------------------------------ rounds -- */
 
-function RoundsPanel({ items }: { items: TeamItem[] }) {
-  const rounds = groupByRound(items);
+/** Newest first: the latest round, and inside it the latest item. */
+function newestFirst(items: TeamItem[]): TeamItem[] {
+  return [...items].sort((a, b) => b.round - a.round || b.ordinal - a.ordinal);
+}
+
+/**
+ * The item the run is on right now: the newest running one, else the newest of all. A run that
+ * is not live shows its last item as "Latest" rather than inventing a current one.
+ */
+function NowCard({ items }: { items: TeamItem[] }) {
+  const ordered = newestFirst(items);
+  const running = ordered.find((item) => item.state === "running");
+  const item = running ?? ordered[0];
+  if (item === undefined) return null;
+  const label = running !== undefined ? "Now" : "Latest";
   return (
-    <Panel title="Rounds">
-      {rounds.length === 0 && <Quiet says="No items yet." />}
+    <section className="teams-now" aria-label={label}>
+      <p className="teams-now-label">{label}</p>
+      <div className="teams-now-who">
+        {item.run_id !== null ? (
+          <Link className="teams-now-name" to={`/runs/${item.run_id}`}>
+            {item.agent_id}
+          </Link>
+        ) : (
+          <span className="teams-now-name">{item.agent_id}</span>
+        )}
+        <StateBadge domain="team_item" state={item.state} />
+        <span className="teams-now-round">Round {item.round}</span>
+      </div>
+      <p className="teams-item-what">{item.description}</p>
+      {item.output_path !== null && <p className="teams-item-output">{item.output_path}</p>}
+    </section>
+  );
+}
+
+/** The activity: rounds newest first, each with its items newest first. */
+function RoundsPanel({ items }: { items: TeamItem[] }) {
+  const rounds = groupByRound(items).reverse();
+  return (
+    <Panel title="Activity">
+      {rounds.length === 0 && <StateView kind="empty" size="inline" title="No items yet" />}
       {rounds.map(([round, rows]) => (
         <div className="teams-round" key={round}>
           <p className="teams-round-head">Round {round}</p>
           <Rows label={`Round ${round}`}>
-            {rows.map((item) => (
+            {[...rows].reverse().map((item) => (
               <ItemRow key={item.ordinal} item={item} />
             ))}
           </Rows>
         </div>
       ))}
+    </Panel>
+  );
+}
+
+/**
+ * Who has worked on this run, from the agents that appear in its rounds, each with the state of
+ * its newest item. Nothing here is fetched: the roster is whatever the rounds name.
+ */
+function MembersPanel({ items }: { items: TeamItem[] }) {
+  const latest = new Map<string, string>();
+  for (const item of newestFirst(items)) {
+    if (!latest.has(item.agent_id)) latest.set(item.agent_id, item.state);
+  }
+  const members = Array.from(latest.keys()).reverse();
+  if (members.length === 0) return null;
+  return (
+    <Panel title="Members" aside={<span className="teams-count">{members.length}</span>}>
+      <ul className="teams-members-list">
+        {members.map((agent) => {
+          const state = latest.get(agent) ?? "pending";
+          const reading = readState("team_item", state);
+          return (
+            <li className="teams-member" key={agent}>
+              <span className="teams-dot" data-tone={reading?.tone ?? "off"} aria-hidden="true" />
+              <span className="teams-member-name">{agent}</span>
+              <span className="teams-member-state">{reading?.label ?? state}</span>
+            </li>
+          );
+        })}
+      </ul>
     </Panel>
   );
 }
@@ -418,8 +476,13 @@ function ActionsPanel({
   error: unknown;
 }) {
   if (!isError && actions.length === 0) return null;
+  // Waiting is what needs the owner: a pending action that went through a proposal.
+  const waiting = actions.filter((a) => teamActionState(a) === "pending" && a.proposal_id !== null).length;
   return (
-    <Panel title="Actions">
+    <Panel
+      title="Actions"
+      aside={waiting > 0 ? <span className="teams-waiting">{waiting} waiting</span> : undefined}
+    >
       {isError && actions.length === 0 && <ActionsError error={error} />}
       {!isError && actions.length === 0 && <Quiet says="Nothing asked for yet." />}
       {actions.length > 0 && (

@@ -32,6 +32,14 @@ const ALLOWED = new Map<string, { reason: string; only?: string }>([
     { reason: "the System settings list's current row, the same case as the rail's", only: "var(--accent-quiet)" },
   ],
   ["contacts.css:.contacts-avatar", { reason: "the contact's initials disc, the owner's call on 2026-10-05" }],
+  // B2 sidebar, the owner's call on 2026-11-22: cyan is the theme's identity, so the
+  // current row (icon and edge) wear it. Still never a status colour.
+  ["b2.css:.nav-item-active .nav-icon", { reason: "the rail's current row: identity", only: "var(--accent)" }],
+  ["b2.css:.nav-item-active::before", { reason: "the rail's current-row edge: identity", only: "var(--accent)" }],
+  [
+    "b2.css:.nav-switch-wordmark-os",
+    { reason: "the wordmark's OS: identity, the owner's choice W2 on 2026-11-22", only: "var(--accent)" },
+  ],
 ]);
 
 function tsxFiles(dir: string): string[] {

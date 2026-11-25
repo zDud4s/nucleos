@@ -11,6 +11,7 @@
 //! the largest value per session — `session_totals`' rule (`project/readings.rs`): the token counts
 //! a resumed run reports ARE cumulative. Different bases, kept different.
 
+pub mod accounts;
 pub mod cost;
 pub mod delivered;
 pub mod devtime;
@@ -163,6 +164,8 @@ pub struct Analytics {
     pub delivered: DeliveredBlock,
     /// The ten costliest sessions of the window (spec §4.8). Runs only: the judge has no run.
     pub top_runs: Vec<TopRun>,
+    /// Tokens and cost grouped by account id; NULL account is its own group.
+    pub accounts: accounts::AccountsBlock,
 }
 
 /// Gate outcomes of finished runs. Five counters so they always add up to `runs_completed`.
@@ -241,6 +244,10 @@ pub struct TokensBlock {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TopRun {
     pub run_id: i64,
+    /// The machine that ran it. A replicated run's id is that machine's own, so the page links to
+    /// a local run page only when `local`.
+    pub machine_id: String,
+    pub local: bool,
     pub project_id: Option<String>,
     pub mode: String,
     pub completed_at: String,
@@ -254,32 +261,54 @@ pub struct TopRun {
 
 /// Everything the analytics page shows for one scope and window.
 ///
-/// `now` is a parameter so a test can state its own clock.
+/// `now` is a parameter so a test can state its own clock. `machine` narrows the runs, tokens and
+/// accounts to one machine's (this one or a node's, whose runs the central replicated); `None` is
+/// every machine. The judge and merge lines are not replicated: they belong to this machine alone,
+/// so a filter naming another machine leaves them out.
 pub async fn report(
     pool: &SqlitePool,
     scope: Scope<'_>,
     window: Window,
     now: DateTime<Utc>,
+    machine: Option<&str>,
 ) -> sqlx::Result<Analytics> {
     let previous = window.previous();
     let project = scope.project();
     let (from, to) = (previous.from_bound(), window.to_bound());
 
-    let rows = sessions::finished_runs(pool, project, &from, &to).await?;
+    let rows = sessions::finished_runs(pool, project, &from, &to, machine).await?;
     let in_flight: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM runs
-          WHERE completed_at IS NULL AND (?1 IS NULL OR project_id = ?1)",
+        "SELECT COUNT(*) FROM unified_runs
+          WHERE completed_at IS NULL AND (?1 IS NULL OR project_id = ?1)
+            AND (?2 IS NULL OR COALESCE(machine_id,
+                    (SELECT value FROM schema_meta WHERE key = 'machine.id'), '') = ?2)",
     )
     .bind(project)
+    .bind(machine)
     .fetch_one(pool)
     .await?;
+    let own: Option<String> =
+        sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'machine.id'")
+            .fetch_optional(pool)
+            .await?;
+    let own = own.unwrap_or_default();
 
     let rate = crate::governance::budget::load_budget_config(pool)
         .await?
         .time_cost_per_hour_usd;
     let priced = sessions::price(&rows, rate)?;
-    let judge = cost::judge_lines(pool, project, &from, &to).await?;
-    let merges = delivered::merge_lines(pool, project, &from, &to).await?;
+    let mut top_runs = sessions::top_sessions(&priced, window, TOP_RUNS);
+    for top in &mut top_runs {
+        top.local = top.machine_id == own;
+    }
+    let (judge, merges) = if machine.is_none_or(|machine| machine == own) {
+        (
+            cost::judge_lines(pool, project, &from, &to).await?,
+            delivered::merge_lines(pool, project, &from, &to).await?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     Ok(Analytics {
         scope: if project.is_some() {
@@ -298,7 +327,8 @@ pub async fn report(
         tokens: tokens_block(window, &rows),
         throughput: throughput_block(window, &rows, in_flight),
         delivered: delivered::delivered_block(window, &merges),
-        top_runs: sessions::top_sessions(&priced, window, TOP_RUNS),
+        top_runs,
+        accounts: accounts::accounts_block(pool, scope, window, machine).await?,
     })
 }
 
@@ -516,7 +546,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn report_of(pool: &SqlitePool, scope: Scope<'_>, days: i64) -> Analytics {
-        report(pool, scope, Window::new(days, now()).unwrap(), now())
+        report(pool, scope, Window::new(days, now()).unwrap(), now(), None)
             .await
             .unwrap()
     }
@@ -958,5 +988,232 @@ pub(crate) mod tests {
         let got: Vec<i64> = report.top_runs.iter().map(|top| top.run_id).collect();
 
         assert_eq!(got, vec![ids[1], ids[0]]);
+    }
+
+    /* ----------------------------------------------------- several machines -- */
+
+    pub(crate) const NATIVE: &str = "native-m";
+    pub(crate) const NODE: &str = "node-a";
+
+    pub(crate) async fn name_this_machine(pool: &SqlitePool) {
+        sqlx::query(
+            "INSERT INTO schema_meta (key, value) VALUES ('machine.id', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(NATIVE)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    pub(crate) fn rules() -> crate::central::rules::Rules {
+        crate::central::rules::Rules {
+            protocol: crate::central::PROTOCOL_VERSION,
+            min_protocol: crate::central::PROTOCOL_VERSION,
+            max_protocol: crate::central::PROTOCOL_VERSION,
+            workflow_bundle: String::new(),
+            central_machine_id: "central-m".into(),
+        }
+    }
+
+    /// One finished replica run, pushed by `machine` through the real ingest.
+    pub(crate) async fn replica_run(
+        pool: &SqlitePool,
+        machine: &str,
+        id: &str,
+        cost: f64,
+        extra: serde_json::Value,
+    ) {
+        let mut payload = serde_json::json!({
+            "id": id, "project_id": "alpha", "status": "completed", "cost_usd": cost,
+            "mode": "worktree", "session_id": null, "account_id": null, "imported_at": null,
+            "created_at": "2026-10-16T10:00:00Z", "completed_at": "2026-10-16T10:00:00Z",
+            "input_tokens": 400, "cache_read_tokens": 0, "cache_creation_tokens": 0,
+            "output_tokens": 40, "gate_status": null,
+        });
+        if let (Some(into), Some(from)) = (payload.as_object_mut(), extra.as_object()) {
+            into.extend(from.clone());
+        }
+        let item = crate::central::ingest::Item {
+            kind: "runs".into(),
+            source_id: id.into(),
+            seq: 1,
+            payload,
+        };
+        crate::central::ingest::apply(
+            pool,
+            &rules(),
+            machine,
+            crate::central::PROTOCOL_VERSION,
+            &[item],
+        )
+        .await
+        .unwrap();
+    }
+
+    /// One native finished run costing 1.0 and one replica costing 2.5.
+    async fn two_machines() -> SqlitePool {
+        let pool = crate::testdb::fresh_pool().await;
+        name_this_machine(&pool).await;
+        insert(&pool, done("alpha", "2026-10-16T10:00:00Z")).await;
+        replica_run(&pool, NODE, "9", 2.5, serde_json::json!({})).await;
+        pool
+    }
+
+    #[tokio::test]
+    async fn a_replica_runs_cost_appears_in_the_centrals_existing_cost_total() {
+        let pool = two_machines().await;
+        let report = report_of(&pool, Scope::Global, 30).await;
+        assert!(
+            (report.cost.total.measured_usd - 3.5).abs() < 1e-9,
+            "{:?}",
+            report.cost.total
+        );
+        // 100 + 400 input tokens: the replica's tokens are in the sum.
+        assert_eq!(report.tokens.total.input, 500);
+        assert_eq!(report.throughput.total.runs_completed, 2);
+    }
+
+    #[tokio::test]
+    async fn the_machine_filter_narrows_to_one_machine() {
+        let pool = two_machines().await;
+        let window = Window::new(30, now()).unwrap();
+        let cost = |machine: Option<&'static str>| {
+            let pool = pool.clone();
+            async move {
+                report(&pool, Scope::Global, window, now(), machine)
+                    .await
+                    .unwrap()
+                    .cost
+                    .total
+                    .measured_usd
+            }
+        };
+        assert!((cost(Some(NODE)).await - 2.5).abs() < 1e-9);
+        assert!((cost(Some(NATIVE)).await - 1.0).abs() < 1e-9);
+        assert_eq!(cost(Some("nobody")).await, 0.0);
+    }
+
+    #[tokio::test]
+    async fn another_machines_filter_leaves_out_this_machines_judge_cost_and_merges() {
+        let pool = two_machines().await;
+        let run_id: i64 = sqlx::query_scalar("SELECT MIN(id) FROM runs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO judge_verdicts
+             (run_id, tool_name, tool_input_digest, action_class, classifier_decision, judge,
+              model, questions_version, final_decision, cost_usd, created_at)
+             VALUES (?, 'Bash', 'd', 'unrecognized', 'pending_approval', 'observe', 'jev-latest',
+                     1, 'pending_approval', 0.75, '2026-10-15T08:00:00Z')",
+        )
+        .bind(run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vcs_requests (op, args, project_id, project_root, repo_key, origin,
+                                       run_id, status, created_at, finished_at)
+             VALUES ('merge', '{}', 'alpha', 'C:/repo', 'k', 'run', ?, 'succeeded',
+                     '2026-10-15T09:00:00Z', '2026-10-15T09:00:00Z')",
+        )
+        .bind(run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let window = Window::new(30, now()).unwrap();
+        let seen = |machine: Option<&'static str>| {
+            let pool = pool.clone();
+            async move {
+                let report = report(&pool, Scope::Global, window, now(), machine)
+                    .await
+                    .unwrap();
+                (report.cost.total.judge_usd, report.delivered.total.landed)
+            }
+        };
+        assert_eq!(seen(None).await, (0.75, 1));
+        assert_eq!(seen(Some(NATIVE)).await, (0.75, 1));
+        assert_eq!(seen(Some(NODE)).await, (0.0, 0));
+        assert_eq!(seen(Some("nobody")).await, (0.0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_node_with_no_replicas_shows_exactly_todays_numbers() {
+        let pool = crate::testdb::fresh_pool().await;
+        name_this_machine(&pool).await;
+        insert(&pool, done("alpha", "2026-10-16T10:00:00Z")).await;
+        insert(
+            &pool,
+            Run {
+                gate: Some("passed"),
+                ..done("beta", "2026-10-15T10:00:00Z")
+            },
+        )
+        .await;
+        let replicas: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM replica_rows")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(replicas, 0);
+        let window = Window::new(30, now()).unwrap();
+        let all = report(&pool, Scope::Global, window, now(), None)
+            .await
+            .unwrap();
+        let own = report(&pool, Scope::Global, window, now(), Some(NATIVE))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&all).unwrap(),
+            serde_json::to_value(&own).unwrap()
+        );
+        assert!((all.cost.total.measured_usd - 2.0).abs() < 1e-9);
+        assert!(all.top_runs.iter().all(|top| top.local));
+    }
+
+    #[tokio::test]
+    async fn the_same_replica_batch_twice_does_not_double_the_cost_total() {
+        let pool = two_machines().await;
+        replica_run(&pool, NODE, "9", 2.5, serde_json::json!({})).await;
+        let report = report_of(&pool, Scope::Global, 30).await;
+        assert!((report.cost.total.measured_usd - 3.5).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn an_imported_replica_run_is_excluded_like_a_native_one() {
+        let pool = two_machines().await;
+        replica_run(
+            &pool,
+            NODE,
+            "10",
+            7.0,
+            serde_json::json!({ "imported_at": "2026-10-16T12:00:00Z" }),
+        )
+        .await;
+        let report = report_of(&pool, Scope::Global, 30).await;
+        assert!((report.cost.total.measured_usd - 3.5).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn a_replica_run_with_the_same_id_as_a_native_one_stays_its_own_session_and_row() {
+        let pool = crate::testdb::fresh_pool().await;
+        name_this_machine(&pool).await;
+        let native = insert(&pool, done("alpha", "2026-10-16T10:00:00Z")).await;
+        replica_run(&pool, NODE, &native.to_string(), 2.5, serde_json::json!({})).await;
+        let report = report_of(&pool, Scope::Global, 30).await;
+        assert_eq!(report.top_runs.len(), 2);
+        let remote = report
+            .top_runs
+            .iter()
+            .find(|top| top.machine_id == NODE)
+            .unwrap();
+        assert!(!remote.local);
+        assert!(
+            report
+                .top_runs
+                .iter()
+                .any(|top| top.local && top.machine_id == NATIVE)
+        );
+        assert_eq!(report.tokens.total.measured_sessions, 2);
     }
 }

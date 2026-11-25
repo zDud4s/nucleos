@@ -6,7 +6,7 @@ use super::*;
 /// Whether a turn should read the briefing: only a Claude turn that no kept process will serve. The
 /// block travels as a per-spawn system flag, so a process already standing would discard it.
 pub(in super::super) fn briefing_wanted(cli: &str, kept: bool) -> bool {
-    cli == "claude" && !kept
+    takes_system_prompt(cli) && !kept
 }
 
 /// Whether opening a chat should start its process ahead of the first message.
@@ -296,7 +296,15 @@ async fn warm_chat(state: &crate::state::AppState, chat_id: &str) {
     // Nobody is waiting for the session id: the process announces it with its first answer, and the
     // turn that speaks to it records it then.
     let (session_tx, _) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let mut live = spawn_live_process(&runner, request, session_tx, chat_id, &fingerprint);
+    let mut live = spawn_live_process(
+        &runner,
+        request,
+        session_tx,
+        chat_id,
+        &fingerprint,
+        // Warmed ahead of any message: automated, so it is not exempt from the spend brake.
+        false,
+    );
     // Known by the name a turn's own config has, or the first turn would never fit this process.
     live.shape = live
         .shape

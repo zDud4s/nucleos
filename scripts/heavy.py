@@ -10,7 +10,7 @@ scheme and appends one telemetry line per run.
 
 Admission is a machine token queue: every request has a weight (heavy_classify) and a
 priority; the head of the queue (priority, then arrival) is admitted by the admission mode
-(`NUCLEOS_HEAVY_ADMISSION`): `dynamic` (default) while fewer than NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS (default 8) jobs are held
+(`NUCLEOS_HEAVY_ADMISSION`): `dynamic` (default) while fewer than NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS (default 12; ceiling also limited by RAM: total/6 GB, floor 4) jobs are held
 and the live probe shows room (free RAM, default min(10 GB, a quarter of total), idle cores, and
 a settle window since the last admission when that room is close to the floors),
 or nothing is held; an unreadable probe falls back to `static`, the held weights plus its own
@@ -922,7 +922,7 @@ BATCH_MAX = 8
 
 
 def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int, dyn: bool,
-                     pr: dict | None, dk: dict | None) -> int:
+                     pr: dict | None, dk: dict | None, held_ents: list | None = None) -> int:
     """Called by the Mutex holder right after it admitted the head: admit the entries behind it,
     in queue order, for as long as they fit (static capacity, then dynamic_fit with the held
     count and probe updated for each grant, which also applies the disk rule). The first that does
@@ -935,6 +935,7 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
     limit = int(_env_float("NUCLEOS_HEAVY_BATCH_MAX", float(BATCH_MAX)))
     p = dict(pr) if isinstance(pr, dict) else pr
     n, w, granted = held_n, held_w, 0
+    reserve = list(held_ents or [])  # (Path, rec) of what is held, grown with each grant
     me = os.getpid()
     sample_ts = None
     if isinstance(p, dict) and not os.environ.get("NUCLEOS_HEAVY_FAKE_PROBE"):
@@ -957,7 +958,8 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
         adm = None
         if dyn:
             try:
-                ok, adm = hc.dynamic_fit(n, p, 0.0, hc.dynamic_max_jobs(p), True, disk=dk)
+                ok, adm = hc.dynamic_fit(n, p, 0.0, hc.dynamic_max_jobs(p), True, disk=dk,
+                                         held_pred_cores=hc.held_pred_cores(reserve))
             except Exception:
                 break
             if not ok:
@@ -967,6 +969,7 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
         frec["grant"] = f.name  # the entry it replaces: the waiter recognises its own grant
         if adm:
             frec["adm"] = adm
+        frec["admitted_at"] = time.time()
         try:
             if hw is not None:
                 hw.retry_io(lambda: hpath.write_text(json.dumps(frec), encoding="utf-8"))
@@ -995,6 +998,7 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
             break
         granted += 1
         n += 1
+        reserve.append((hpath, frec))
         w += wt
         if isinstance(p, dict):
             # The probe predates this grant: charge one job budget so a batch cannot admit
@@ -1029,6 +1033,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
     qfile = queue_dir / f"{rec['prio']}-{arrival_ns or time.time_ns()}-{me}"
     queued = False
     last_report = t0
+    denials = DenialLog(directory)
     shadow = None
     dyn = False
     hc = None
@@ -1155,9 +1160,17 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                 since = time.time() - max(f.stat().st_mtime for f, _ in held_ents)
                             except (OSError, ValueError):
                                 since = float("inf")
+                            # Held records at weight 1 are past their compile (test phase):
+                            # their predicted share is no longer pending.
+                            # The class prediction is a p90 of per-run p90s (25 cores for a
+                            # core test, whose median run averages ~1): taken at face value it
+                            # empties a 32-thread machine with two jobs. Measured 2026-11-15
+                            # (log.jsonl): nextest runs ~20% slower with 4 held than alone, so
+                            # NUCLEOS_HEAVY_PRED_CORES_FACTOR (default 0.3) discounts it.
+                            held_pred = hc.held_pred_cores(held_ents)
                             fit, adm = hc.dynamic_fit(len(held_recs), pr, since,
                                                       hc.dynamic_max_jobs(pr), static_fit,
-                                                      disk=dk)
+                                                      disk=dk, held_pred_cores=held_pred)
                         except Exception:
                             fit, adm = static_fit, None
                         # Why the head is waiting, for the 30 s stderr line below.
@@ -1165,8 +1178,14 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                 if (not fit and adm and adm.get("rule") == "disk") else None)
                         if fit and adm:
                             rec["adm"] = adm
+                        if not fit and adm:
+                            try:
+                                denials.note(rec.get("cls"), adm)
+                            except Exception:
+                                pass
                     mx.mark("decision")
                     if fit:
+                        rec["admitted_at"] = time.time()
                         (held_dir / str(me)).write_text(json.dumps(rec), encoding="utf-8")
                         try:
                             _unlink(qfile)
@@ -1188,7 +1207,8 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                             try:
                                 _grant_followers(
                                     hc, directory, order, len(held_recs) + 1,
-                                    held + int(rec["weight"]), dyn and probed, pr, dk)
+                                    held + int(rec["weight"]), dyn and probed, pr, dk,
+                                    list(held_ents) + [(held_dir / str(me), rec)])
                             except Exception:
                                 pass  # the head is admitted either way
                             mx.mark("batch")
@@ -1812,7 +1832,7 @@ _FINISHED = re.compile(rb"^\s*Finished ")
 # failures: none of those counts as a failure.
 _NX_START = re.compile(rb"^\s*Starting (\d+) tests? across (\d+) binar")
 _NX_DONE = re.compile(
-    rb"^\s*(TRY \d+ )?([A-Z][A-Z-]+)\s+\[[^\]]*\]\s+\(\s*(\d+)/(\d+)\)\s+(.+?)\s*$")
+    rb"^\s*(TRY \d+ )?([A-Z][A-Z-]+)(?:\s+\d+/\d+)?\s+\[[^\]]*\]\s+\(\s*(\d+)/(\d+)\)\s+(.+?)\s*$")
 _NX_SUMMARY = re.compile(rb"^\s*Summary \[")
 # What cargo says before it builds anything, shown as the prepare phase's current step.
 _STEP = re.compile(rb"^\s*(Blocking waiting for file lock on .*|Updating .*|Locking \d+ packages?.*"
@@ -1880,9 +1900,114 @@ def _note_progress(seg: bytes, prog: dict) -> bool:
             return False
         prog.update(tests_done=int(m.group(3)), tests_total=int(m.group(4)),
                     last_test=m.group(5).decode("utf-8", "replace"))
-        if not m.group(1) and status not in ("PASS", "SKIP"):
+        if not m.group(1) and status not in ("PASS", "SKIP", "FLAKY"):
             prog["failed"] = prog.get("failed", 0) + 1
     return False
+
+
+_NX_SUM_FLAKY = re.compile(rb"\((\d+) flaky\)")
+_MAX_FACT_NAMES = 2000  # bound on the failing / flaky test ids one run keeps
+
+
+class _TestFacts:
+    """What one brokered test command's output says, kept for the log row: counts, the moment the
+    tests start (the build is over) and the first failure. Fed segment by segment from the output
+    pumps (several threads, hence the lock). Memory is bounded by `_MAX_FACT_NAMES`; failure lines
+    are read by heavy_failfirst.line_event, the same reader failed-first uses."""
+
+    def __init__(self, runner: str, line_event) -> None:
+        self.runner, self._event = runner, line_event
+        self.t0 = time.time()
+        self.lock = threading.Lock()
+        self.total: int | None = None
+        self.done: int | None = None
+        self.test_start: float | None = None
+        self.fail_t: dict[str, float] = {}  # test id -> seconds of its first failing line
+        self.recovered: set[str] = set()  # nextest tests that passed a retry
+        self.summary = False
+        self.summary_flaky: int | None = None
+        self._bin_open = False
+
+    def feed(self, seg: bytes) -> None:
+        try:
+            text = _ANSI.sub(b"", seg).rstrip(b"\r\n")
+            with self.lock:
+                self._feed(text)
+        except Exception:
+            pass  # a parse error never costs the run
+
+    def _start(self) -> None:
+        if self.test_start is None:
+            self.test_start = time.time() - self.t0
+
+    def _feed(self, text: bytes) -> None:
+        if self.runner == "nextest":
+            if self.summary:
+                m = _NX_SUM_FLAKY.search(text)
+                if m and self.summary_flaky is None:
+                    self.summary_flaky = int(m.group(1))
+                return  # nextest repeats the failures after Summary
+            if _NX_SUMMARY.match(text):
+                self.summary = True
+                m = _NX_SUM_FLAKY.search(text)
+                if m:
+                    self.summary_flaky = int(m.group(1))
+                return
+            m = _NX_START.match(text)
+            if m:
+                self.total, self.done = int(m.group(1)), 0
+                self._start()
+                return
+            m = _NX_DONE.match(text)
+            if m and m.group(2) not in (b"SLOW", b"START") and m.group(1) is None:
+                # a `TRY n` line is an attempt, not a finished test
+                self.done, self.total = int(m.group(3)), int(m.group(4))
+        elif self.runner == "cargo-test":
+            if _RUNNING_BIN.match(text) or _DOC_TESTS.match(text):
+                self._bin_open = True
+                self._start()
+                return
+            m = _RUNNING_N.match(text)
+            if m:
+                if self._bin_open:  # only the first count after a header is the binary's
+                    self.total = (self.total or 0) + int(m.group(1))
+                    self._bin_open = False
+                return
+            if _TEST_DONE.match(text):
+                self.done = (self.done or 0) + 1
+        if not any(k in text for k in (b"FAIL", b"TIMEOUT", b"SIG", b"LEAK", b"ABORT", b"FLAKY",
+                                       b"PASS")):
+            return
+        ev = self._event(self.runner, text.decode("utf-8", "replace"))
+        if ev is None:
+            return
+        kind, name = ev
+        if kind == "fail":
+            self.recovered.discard(name)
+            if name not in self.fail_t and len(self.fail_t) < _MAX_FACT_NAMES:
+                self.fail_t[name] = time.time() - self.t0
+        elif kind == "flaky" and len(self.recovered) < _MAX_FACT_NAMES:
+            self.recovered.add(name)
+
+    def fields(self, run_s: float) -> dict:
+        """The log-row fields; None where the output did not say."""
+        with self.lock:
+            failed = {n: t for n, t in self.fail_t.items() if n not in self.recovered}
+            n_flaky = None  # only nextest retries
+            if self.runner == "nextest":
+                n_flaky = max(len(self.recovered & set(self.fail_t)), self.summary_flaky or 0)
+            ts = self.test_start
+            return {
+                "tests_total": self.total, "tests_done": self.done,
+                "tests_failed": len(failed), "tests_flaky": n_flaky,
+                "first_fail_s": round(min(failed.values()), 3) if failed else None,
+                "build_s": round(ts, 3) if ts is not None else None,
+                "test_s": round(max(run_s - ts, 0.0), 3) if ts is not None else None,
+            }
+
+    def flaky_names(self) -> list[str]:
+        with self.lock:
+            return sorted(self.recovered & set(self.fail_t))
 
 
 def _segments(buf: bytes, eof: bool) -> tuple[list[bytes], bytes]:
@@ -1933,6 +2058,9 @@ def _pump(src, dst, stats: dict, show_bar: bool = True) -> None:
                     stats["test_failed"] = True
                 if b"could not compile" in seg:
                     stats["compile_error"] = True
+                facts = stats.get("facts")
+                if facts is not None:
+                    facts.feed(seg)
                 if _note_progress(seg, prog) and not show_bar:
                     continue
                 try:
@@ -2213,7 +2341,7 @@ def _watch_phase(stats: dict, cb, stop: threading.Event) -> None:
 
 def run_child(argv: list[str], env: dict | None, job, low: bool = False,
               progress: Path | None = None, yield_check=None,
-              on_test_phase=None, tap=None) -> tuple[int, dict]:
+              on_test_phase=None, tap=None, facts=None) -> tuple[int, dict]:
     """Run argv, streaming stdout/stderr through; return (exit, stats). `low` runs it at
     below-normal CPU priority (Windows) with no console window of its own. With `progress`,
     that file holds, while it runs, the CPU its tree has used and what the output says about
@@ -2224,6 +2352,8 @@ def run_child(argv: list[str], env: dict | None, job, low: bool = False,
     stats = _new_stats()
     if tap is not None:
         stats["tap"] = tap  # called with every output segment (heavy_failfirst)
+    if facts is not None:
+        stats["facts"] = facts  # fed with every output segment (the log row's test facts)
     # CreateProcess finds only `.exe` without an extension, so `npm`/`npx` (`.cmd` shims)
     # failed with WinError 2: resolve argv[0] through PATH and PATHEXT the way a shell would.
     if argv and not os.path.dirname(argv[0]):
@@ -2621,9 +2751,9 @@ def injected_target_dir(argv: list[str], root: str, cwd: str | None = None) -> s
 
 def target_slots() -> int:
     try:
-        return max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or 3))
+        return max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or 4))
     except ValueError:
-        return 3
+        return 4
 
 
 def slot_dir(k: int) -> Path:
@@ -3099,6 +3229,54 @@ def append_log(row: dict, directory: Path) -> None:
             os.close(fd)
     except Exception as exc:
         sys.stderr.write(f"heavy: could not write the log: {exc}\n")
+
+
+class DenialLog:
+    """Rate-limited record of dynamic-admission denials in `denials.jsonl`: one row when the
+    set of reasons (`adm["why"]`) changes, otherwise at most one every `every_s` seconds."""
+
+    def __init__(self, directory: Path, every_s: float = 30.0) -> None:
+        self.directory = Path(directory)
+        self.every_s = every_s
+        self._last_why = None
+        self._last_ts = None
+
+    @staticmethod
+    def _rotate(path: Path) -> None:
+        """Keep one generation: at or over the cap (`NUCLEOS_HEAVY_DENIALS_MAX_BYTES`, default
+        1 MiB), `denials.jsonl` replaces `denials.jsonl.1`. Fails open: another broker may have
+        rotated first or hold the file open, and the append goes ahead either way."""
+        try:
+            cap = _env_float("NUCLEOS_HEAVY_DENIALS_MAX_BYTES", 1048576.0)
+            if path.stat().st_size >= cap:
+                os.replace(str(path), str(path) + ".1")
+        except OSError:
+            pass
+
+    def note(self, cls, adm: dict, now: float | None = None) -> bool:
+        try:
+            now = time.time() if now is None else now
+            why = tuple(sorted(adm.get("why") or []))
+            if (why == self._last_why and self._last_ts is not None
+                    and now - self._last_ts < self.every_s):
+                return False
+            row = {"ts": now, "cls": cls, "held_n": adm.get("held_n"), "adm": adm}
+            self.directory.mkdir(parents=True, exist_ok=True)
+            path = self.directory / "denials.jsonl"
+            data = (json.dumps(row) + "\n").encode("utf-8")
+            self._rotate(path)
+            if not (os.name == "nt" and _append_whole_nt(path, data)):
+                fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                             | getattr(os, "O_BINARY", 0), 0o666)
+                try:
+                    os.write(fd, data)
+                finally:
+                    os.close(fd)
+            self._last_why = why
+            self._last_ts = now
+            return True
+        except Exception:
+            return False
 
 
 def _append_whole_nt(path: Path, data: bytes) -> bool:
@@ -3634,6 +3812,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                     stripped[k] = env.pop(k)
         ff = _failfirst_plan(argv, run_argv, directory)
         run_argv = ff.run_argv
+        facts = _test_facts(argv)
         row_tap = _join_taps(ff.tap, cplan.tap)
         eff_td = None
         if kind in ("cargo", "auto") and _is_cargo(argv):
@@ -3716,7 +3895,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         code, stats = run_child(run_argv, env, job, low=warm,
                                 progress=directory / "progress" / str(os.getpid()),
                                 yield_check=yield_check, on_test_phase=on_test_phase,
-                                tap=row_tap)
+                                tap=row_tap, facts=facts)
     except OSError as exc:
         code, stats = _spawn_failed(argv, exc), _new_stats()
         row["broker_error"] = f"spawn: {exc}"
@@ -3740,6 +3919,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                  interrupted=stalled or preempted or code == EXIT_SPAWN_FAILED,
                  run_s=row["run_s"])
     row.update(cplan.log_fields())
+    _log_test_facts(row, facts, stalled or preempted)
     if drop_at:
         row["weight_drop_s"] = round(drop_at[0], 3)
     if preempted:
@@ -3857,6 +4037,51 @@ def _failfirst_plan(argv: list[str], run_argv: list[str], directory: Path):
         return heavy_failfirst.prepare(argv, run_argv, directory, os.getcwd())
     except Exception:
         return _NoFailFirst(run_argv)
+
+
+def _test_facts(argv: list[str]):
+    """A _TestFacts for a brokered test command (cargo test / nextest, go test, vitest), else
+    None. Fail-open: no facts, the run is untouched."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import heavy_failfirst  # type: ignore
+
+        runner = heavy_failfirst.detect(argv)
+        if runner is None:
+            return None
+        return _TestFacts(runner, heavy_failfirst.line_event)
+    except Exception:
+        return None
+
+
+def _final_gate_tree() -> bool:
+    try:
+        import heavy_cache  # type: ignore
+
+        return bool(heavy_cache.final_gate_tree(os.getcwd()))
+    except Exception:
+        return False
+
+
+def _log_test_facts(row: dict, facts, interrupted: bool) -> None:
+    """Add the test-run facts to the log row, and say on stderr which nextest tests only passed on
+    a retry: a flaky test is never silently green. Additive: old readers ignore the keys."""
+    if facts is None:
+        return
+    try:
+        row.update(facts.fields(row["run_s"]))
+        env = os.environ
+        row["full"] = (env.get("NUCLEOS_HEAVY_FULL") == "1" if "NUCLEOS_HEAVY_FULL" in env
+                       else _final_gate_tree())
+        names = facts.flaky_names()
+        if names and not interrupted:
+            shown = ", ".join(names[:8]) + (f" and {len(names) - 8} more" if len(names) > 8 else "")
+            sys.stderr.write(
+                f"heavy: FLAKY: {len(names)} test(s) failed an attempt and passed on retry "
+                f"(not counted as failures; logged as tests_flaky): {shown}\n")
+            sys.stderr.flush()
+    except Exception:
+        pass
 
 
 def _record_fingerprint(directory: Path, fp, root: str, code: int, stats: dict) -> None:

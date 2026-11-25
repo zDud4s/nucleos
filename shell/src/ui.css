@@ -76,6 +76,36 @@
   padding-right: 0;
 }
 
+/* Panels side by side line up on both edges: a layout container that holds panels in a row
+   stretches them, so each fills its grid cell, and the body takes the slack so the empty space
+   falls inside the card at the bottom. A card's height never comes from its own content alone.
+   Page layouts opt in with `.ui-panel-grid` or by joining this list. */
+.ui-panel-grid,
+.ap-panel-pair,
+.sy-health-pair,
+.sy-limits,
+.sy-backups-layout {
+  align-items: stretch;
+}
+
+.ui-panel-grid > .ui-panel,
+.ap-panel-pair > .ui-panel,
+.sy-health-pair > .ui-panel,
+.sy-limits > .ui-panel,
+.sy-backups-layout > .ui-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ui-panel-grid > .ui-panel > .ui-panel-body,
+.ap-panel-pair > .ui-panel > .ui-panel-body,
+.sy-health-pair > .ui-panel > .ui-panel-body,
+.sy-limits > .ui-panel > .ui-panel-body,
+.sy-backups-layout > .ui-panel > .ui-panel-body {
+  flex: 1 1 auto;
+}
+
 /**
  * A teach block is already inside the panel's padding; it must not add its own.
  *
@@ -1060,6 +1090,34 @@ a.ui-button:not(.ui-button-link):is(:hover, :focus-visible) {
   color: var(--text-faint);
 }
 
+/* The header row of a compact section: title, count, and an action at the right. */
+.ui-section-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 1.75rem;
+}
+
+.ui-section-head-tip {
+  display: inline-flex;
+  align-items: center;
+  margin-left: calc(var(--space-1) - var(--space-2));
+}
+
+.ui-section-head-count {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-section-head-aside {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+  font-size: var(--text-sm);
+}
+
 /* ----------------------------------------------------------------- quiet -- */
 
 /**
@@ -1156,20 +1214,49 @@ a.ui-button:not(.ui-button-link):is(:hover, :focus-visible) {
   cursor: help;
 }
 
-.ui-tip-mark {
+/*
+  The one info glyph of the shell (lucide `info`, 1.6 stroke, as a mask so it takes the text colour).
+  `.ui-tip-mark` and the project pages' `why?` button both draw it; a hand-drawn "i" in a ring sat
+  off-centre and read as a typo.
+*/
+.ui-tip-mark,
+.ws-page .ui-quiet-ask {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
-  min-width: 1.25rem;
-  min-height: 1.25rem;
+  width: 1.25rem;
+  height: 1.25rem;
   padding: 0;
-  border: 1px solid var(--border-strong);
-  border-radius: 50%;
+  border: 0;
   background: transparent;
-  font-size: var(--text-xs);
-  font-style: italic;
-  color: var(--text-muted);
+  font-size: 0;
+  line-height: 1;
+  text-decoration: none;
+  color: var(--text-faint);
   cursor: help;
+  vertical-align: middle;
+}
+
+.ui-tip-mark::before,
+.ws-page .ui-quiet-ask::before {
+  content: "";
+  display: block;
+  width: 0.9375rem;
+  height: 0.9375rem;
+  background: currentColor;
+  -webkit-mask: var(--icon-info) center / contain no-repeat;
+  mask: var(--icon-info) center / contain no-repeat;
+}
+
+.ui-tip-mark:hover,
+.ws-page .ui-quiet-ask:hover,
+.ws-page .ui-quiet-ask[aria-expanded="true"] {
+  color: var(--text);
+}
+
+:root {
+  --icon-info: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpath d='M12 16v-4'/%3E%3Cpath d='M12 8h.01'/%3E%3C/svg%3E");
 }
 
 .ui-tip-pop {
@@ -1983,9 +2070,16 @@ ol.ui-well {
   fill: currentColor;
 }
 
+/* Opt-in brand colour (`tone="brand"`); the fill comes from the provider tokens. */
+.ui-provider-mark[data-brand="claude"] { fill: var(--provider-claude-ink); }
+.ui-provider-mark[data-brand="codex"] { fill: var(--provider-codex-ink); }
+.ui-provider-mark[data-brand="gemini"] { fill: var(--provider-gemini-ink); }
+.ui-provider-mark[data-brand="local"] { fill: var(--provider-local-ink); }
+
 /* The stand-in for a provider with no mark: its initial, in the face the rest of the notch uses. */
 .ui-provider-mark-initial {
-  fill: currentColor;
+  /* Inherit the svg's fill, so a brand tone (`data-brand="local"`) reaches the glyph too. */
+  fill: inherit;
   font-family: var(--font-mono);
   /* In the path data's own 24x24 box, so it scales with the glyph rather than with the page: at
      `ProviderMark`'s 14px this draws at about 10. A letter inks nothing near the corners of its
@@ -3650,6 +3744,57 @@ ol.ui-well {
   stroke-dasharray: 4 4;
 }
 
+/* The chain of runs: natural width inside a scroller, so a long chain scrolls
+   instead of shrinking its type below the size it was chosen at. */
+.ui-runchain {
+  margin: 0 0 var(--space-4);
+  overflow-x: auto;
+}
+
+.ui-runchain .ui-runpipe {
+  max-width: none;
+  margin: 0;
+}
+
+.ui-runchain-note {
+  margin: var(--space-1) 0 0;
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+}
+
+/* The leg being viewed is the one with the heavier outline; no new colour. */
+.ui-runpipe-current .ui-runpipe-box {
+  stroke-width: 2.5;
+}
+
+.ui-runpipe-leg[role="link"],
+.ui-runpipe-gap {
+  cursor: pointer;
+}
+
+.ui-runpipe-leg[role="link"]:hover .ui-runpipe-box,
+.ui-runpipe-gap:hover .ui-runpipe-box {
+  stroke: var(--border-strong);
+}
+
+.ui-runpipe-leg:focus-visible,
+.ui-runpipe-gap:focus-visible {
+  outline: none;
+}
+
+.ui-runpipe-leg:focus-visible .ui-runpipe-box,
+.ui-runpipe-gap:focus-visible .ui-runpipe-box {
+  stroke: var(--focus-ring);
+  stroke-width: 2.5;
+}
+
+/* "… N runs": an outline, like a stage not reached, because it stands for runs not drawn. */
+.ui-runpipe-gap .ui-runpipe-box {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-dasharray: 4 4;
+}
+
 /**
  * The marks travelling into the working stage, and the three dots inside it.
  *
@@ -4280,7 +4425,7 @@ span.ui-skeleton-card {
     )
     0 0 / 200% 100% no-repeat,
     var(--skeleton-fill, color-mix(in oklab, var(--text) 8%, var(--surface)));
-  animation: ui-skeleton-shimmer 1.4s linear infinite;
+  animation: ui-skeleton-shimmer var(--t3-shimmer) linear infinite;
 }
 .ui-skeleton-bar {
   height: 0.75rem;
@@ -4507,6 +4652,114 @@ span.ui-skeleton-card {
 
   .ui-switch-check:checked::after {
     background: HighlightText;
+  }
+}
+
+/* -------------------------------------------------------- checkbox / radio -- */
+
+/*
+  A real checkbox or radio, redrawn. The box is the switch's size and feel: a hairline border,
+  the neutral ink when on, the shared focus ring and disabled opacity.
+*/
+.ui-check-field {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  cursor: pointer;
+}
+
+.ui-check-field:has(> .ui-check:disabled) {
+  cursor: default;
+}
+
+.ui-check-label {
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.ui-check {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  cursor: pointer;
+  transition: background-color var(--dur-quick) var(--ease), border-color var(--dur-quick) var(--ease);
+}
+
+.ui-check-radio {
+  border-radius: 50%;
+}
+
+.ui-check::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  background: var(--surface);
+}
+
+/* The tick, cut from the box with a mask so it takes the ink colour above. */
+.ui-check:checked::after,
+.ui-check:indeterminate::after {
+  opacity: 1;
+}
+
+.ui-check:checked::after {
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.5l3 3 5-6' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+}
+
+.ui-check:indeterminate::after {
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8h8' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E") center / 100% 100% no-repeat;
+}
+
+.ui-check-radio:checked::after {
+  inset: 3px;
+  border-radius: 50%;
+  mask: none;
+}
+
+.ui-check:checked,
+.ui-check:indeterminate {
+  border-color: var(--text);
+  background: var(--text);
+}
+
+.ui-check:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.ui-check:disabled {
+  cursor: default;
+  opacity: var(--opacity-disabled);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-check {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .ui-check {
+    forced-color-adjust: none;
+    border-color: ButtonText;
+    background: Canvas;
+  }
+
+  .ui-check::after {
+    background: HighlightText;
+  }
+
+  .ui-check:checked,
+  .ui-check:indeterminate {
+    border-color: Highlight;
+    background: Highlight;
   }
 }
 
@@ -4873,4 +5126,193 @@ table,
 
 .ui-table .ui-table-muted {
   color: var(--text-muted);
+}
+
+/* ClampedText: text cut to a few lines with an in-place "Show more" toggle. */
+.ui-clamped {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.ui-clamped-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--ui-clamp-lines, 3);
+  line-clamp: var(--ui-clamp-lines, 3);
+  overflow: hidden;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* A subtle fade over the last line, only while the text is really cut. */
+.ui-clamped-text[data-clamped="true"] {
+  -webkit-mask-image: linear-gradient(to bottom, #000 65%, transparent);
+  mask-image: linear-gradient(to bottom, #000 65%, transparent);
+}
+
+.ui-clamped-text[data-expanded="true"] {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-clamp: unset;
+  overflow: visible;
+}
+
+.ui-clamped-toggle {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.ui-clamped-toggle:hover {
+  color: var(--text);
+}
+
+/* ------------------------------------------------------------------ logo -- */
+
+/*
+ * The mark's colours are baked into the inlined SVG as presentation attributes (see LogoMark.tsx):
+ * the packaged app's CSP has no `style-src 'unsafe-inline'`, which refuses both an inline <style>
+ * element and style="" attributes in injected markup. Only the big/small vertex variants need CSS.
+ */
+.ui-logo {
+  display: inline-block;
+  flex: none;
+  line-height: 0;
+  vertical-align: middle;
+}
+
+.ui-logo-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.ui-logo-s {
+  display: none;
+}
+
+.ui-logo-small .ui-logo-s {
+  display: inline;
+}
+
+.ui-logo-small .ui-logo-b {
+  display: none;
+}
+
+/* ------------------------------------------------------------ stateview -- */
+/* M4: empty, error, success. The glyph's stroke carries the kind; the words carry it too. */
+
+.ui-stateview {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  text-align: center;
+  color: var(--text-muted);
+}
+.ui-stateview-block {
+  padding: var(--space-7) var(--space-5);
+}
+.ui-stateview-inline {
+  flex-direction: row;
+  justify-content: center;
+  padding: var(--space-3);
+}
+.ui-stateview-glyph {
+  width: 3.375rem;
+  height: 3.375rem;
+  stroke: var(--text-faint);
+  animation: ui-pop var(--t3-base) var(--t3-ease) backwards;
+}
+.ui-stateview-inline .ui-stateview-glyph {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+.ui-stateview-error .ui-stateview-glyph {
+  stroke: var(--tone-danger-fg);
+  animation: ui-pop var(--t3-base) var(--t3-ease) backwards, ui-shake 400ms 120ms;
+}
+.ui-stateview-success .ui-stateview-glyph {
+  stroke: var(--tone-active-fg);
+}
+.ui-stateview-title {
+  font-family: var(--font-display);
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+.ui-stateview-detail {
+  font-size: var(--text-sm);
+  color: var(--text-faint);
+}
+.ui-stateview-action {
+  margin-top: var(--space-2);
+}
+
+@keyframes ui-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.8) translateY(6px);
+  }
+}
+@keyframes ui-shake {
+  20%,
+  60% {
+    transform: translateX(-4px);
+  }
+  40%,
+  80% {
+    transform: translateX(4px);
+  }
+}
+
+/* ------------------------------------------------------ page transition -- */
+/* T3 enter: slide in from the side and settle; exits are not animated (see PageTransition). */
+
+.ui-page-transition {
+  animation: ui-page-in var(--t3-base) var(--t3-ease-out) backwards;
+}
+@keyframes ui-page-in {
+  from {
+    opacity: 0;
+    transform: translateX(var(--t3-slide));
+  }
+}
+
+/* A list entering: each child waits its turn by `--i`, set inline by the caller. */
+.ui-enter {
+  animation: ui-enter var(--t3-base) var(--t3-ease) backwards;
+  animation-delay: calc(var(--i, 0) * var(--t3-stagger));
+}
+@keyframes ui-enter {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.98);
+  }
+}
+
+/* A card that answers the pointer: rises on hover, presses on click. */
+.ui-lift {
+  transition:
+    transform var(--t3-fast) var(--t3-ease),
+    box-shadow var(--t3-fast) var(--t3-ease),
+    border-color var(--t3-fast) var(--t3-ease);
+}
+.ui-lift:hover {
+  transform: translateY(var(--t3-lift));
+  box-shadow: var(--shadow-lift);
+  border-color: var(--border-strong);
+}
+.ui-lift:active {
+  transform: scale(var(--t3-press));
 }

@@ -71,7 +71,8 @@ describe("the accounts view", () => {
     serve([account()]);
     renderWithQuery(<AccountsView />);
     expect(await screen.findByText("Work")).toBeTruthy();
-    expect(screen.getByText("Claude")).toBeTruthy();
+    // The group heading and the card's own engine tag.
+    expect(screen.getAllByText("Claude").length).toBeGreaterThan(0);
     expect(screen.getByText("42%")).toBeTruthy();
     expect(screen.getByText("10%")).toBeTruthy();
     expect(screen.getByText("2 live sessions")).toBeTruthy();
@@ -263,7 +264,7 @@ describe("token accounts", () => {
     fireEvent.click(screen.getByRole("button", { name: "+ Add account" }));
     fireEvent.click(screen.getByRole("radio", { name: /Codex/ }));
     expect((screen.getByRole("button", { name: "Paste token" }) as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByText("Only Claude accounts can use a token.")).toBeTruthy();
+    expect(screen.getByTitle("Only Claude accounts can use a token.")).toBeTruthy();
   });
 
   it("replaces the token of a token account through the card", async () => {

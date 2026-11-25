@@ -135,7 +135,7 @@ fn fix_suffix(failing: &str) -> String {
 }
 
 /// Whether the root node's run is on.
-async fn root_run_live(pool: &SqlitePool, root: &str) -> Result<bool, String> {
+pub(super) async fn root_run_live(pool: &SqlitePool, root: &str) -> Result<bool, String> {
     let node = work_nodes::get(pool, root)
         .await
         .map_err(|e| e.to_string())?;

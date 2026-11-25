@@ -57,6 +57,7 @@ export type StateDomain =
   | "rule"
   | "folder"
   | "knowledge"
+  | "context_fit"
   | "sidecar"
   | "channel";
 
@@ -173,6 +174,12 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     // A node failed on a transient API error and its item runs again after a backoff
     // (`execution/job/ingest.rs`). Stated Blue, as `job_node_retried` is: the job retries on its own.
     job_item_retry: { tone: "info", label: "job item retried" },
+    // An account hit its usage limit: the item is retried, or a tree waits for the account to
+    // recover or switches to another one. The núcleo handles it itself, so stated Blue.
+    job_item_account_limit: { tone: "info", label: "job item hit account limit" },
+    account_limit_wait: { tone: "info", label: "waiting on account limit" },
+    // A run parked on a transient error (`execution/runs/transient.rs`); it resumes by itself.
+    run_parked: { tone: "paused", label: "run parked" },
     job_gate_failed: { tone: "danger", label: "job gate failed" },
     job_gate_scoped: { tone: "info", label: "job gated by scope" },
     // The graph walker's own lines (`execution/job/drive.rs`, `engine.rs`): a node that failed, a
@@ -224,11 +231,18 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     work_tree_corrupt: { tone: "danger", label: "node tree unreadable" },
     work_tree_root_start_failed: { tone: "danger", label: "node tree root did not start" },
     work_tree_root_started: { tone: "info", label: "node tree root started" },
+    work_tree_waiting_after: { tone: "info", label: "tree waiting" },
+    work_tree_after_released: { tone: "info", label: "tree released" },
     work_tree_relaunch_skipped: { tone: "info", label: "node relaunch skipped" },
     // A branch started as a new orchestrator, or was degraded to a leaf (`tree_job/start_log.rs`): a fact, said once.
     work_tree_descent: { tone: "info", label: "node tree descended" },
     // An expired default answer was applied to an owner question (`tree_job/auto_default.rs`): a fact, said once.
     work_tree_auto_default: { tone: "info", label: "default answer applied" },
+    // A decision the driver settled itself, an ended-N-times or no-change case (`tree_job/auto_resolve.rs`,
+    // `no_change.rs`): a fact, said once.
+    work_tree_auto_resolve: { tone: "info", label: "decision auto-resolved" },
+    // A closed node whose context did not fit (`context_fit/store.rs`): a fact, said once per node.
+    work_tree_context_fit: { tone: "info", label: "node context fit" },
     // A tree with no live run, no open decision and no change for 30 minutes (`tree_job/stalled.rs`):
     // it walks a retry ladder, then asks the owner, so it is held.
     work_tree_stalled: { tone: "paused", label: "node tree stalled" },
@@ -299,10 +313,14 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     postgate_red: { tone: "danger", label: "target went red after a merge" },
     // The post-merge gate did not run, and says why: a daemon verification already passed on the same tree, waiting for the interval, or waiting for an idle machine (`verify/postgate.rs`). A fact, not a question.
     postgate_held: { tone: "info", label: "post-merge gate held" },
+    // A project automation fired, or refused to (`automations/firings.rs`): what it did or why not. A fact.
+    automation_firing: { tone: "info", label: "an automation fired" },
     // The target branch moved with nothing in the queue behind it: the hook was missing, skipped or beaten (`task_claims/direct_write.rs`).
     direct_write_violation: { tone: "danger", label: "target moved outside the queue" },
     // The same move, but through the `NUCLEOS_ALLOW_DIRECT_GIT` escape, which the owner took on purpose. No "warning" tone exists, so paused.
     direct_write_bypass: { tone: "paused", label: "target moved through the direct-git escape" },
+    // The branch GC's one-off dry-run list and its deletions (`task_claims/branch_gc.rs`). A fact.
+    branch_gc: { tone: "info", label: "stale branches cleaned up" },
     // After a successful publish: one line per integration step that changed files (`execution/git_exec/executor.rs`). A fact.
     integration_step: { tone: "info", label: "an integration step changed files" },
     // A run that asked for a verification was not resumed with its verdict (`execution/runs/
@@ -364,6 +382,8 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
    * A healthy folder is the absence of a fact, so `ok` is absent rather than a map row nobody renders.
    */
   folder: { missing: { tone: "danger", label: "gone" }, unset: { tone: "off", label: "not named" } },
+  /** Context-fit verdicts are shell derivations of the analytics read: under is a fault, over and split are costs, fit is fine. */
+  context_fit: { under: { tone: "danger", label: "Under" }, over: { tone: "pending", label: "Over" }, split: { tone: "paused", label: "Split" }, fit: { tone: "active", label: "Fit" } },
   /** The four kinds are facts, not a severity scale, so all four use Stated Blue. */
   knowledge: { prompt: { tone: "info", label: "instruction" }, memory: { tone: "info", label: "fact" }, skill: { tone: "info", label: "how-to" }, subagent: { tone: "info", label: "delegation" } },
   /**

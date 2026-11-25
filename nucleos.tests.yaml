@@ -41,9 +41,12 @@ tests:
         - .claude/hooks/ask_daemon.py
         - scripts/test-hook-filter.py
         - scripts/test-conductor-hook.py
+        - scripts/test-agent-model-hook.py
         - scripts/test-gates-summary.py
         - scripts/own-cargo-target.sh
         - scripts/test-own-cargo-target.py
+        - scripts/gate_seed.py
+        - scripts/test-gate-seed.py
         - scripts/build-slot.sh
         - scripts/test-build-slot.py
         - scripts/run-daemon.ps1
@@ -87,7 +90,12 @@ tests:
         # Its test, heavy_tests/test_heavy_watch.py, is picked up by the same unittest discovery.
         - scripts/heavy_watch.py
         - scripts/heavy_tests/
+        # The gate script runs the broker's unittest line itself.
+        - scripts/gates.sh
       command: bash scripts/gates.sh broker
+      # About 13 min, 47+ under load, and nothing outside the paths above can change its result:
+      # an unrelated branch (or a full-sweep path like a workflow) must not plan it.
+      sweep: false
   gate_entrypoints: [scripts/gates.sh, scripts/gate-diff.sh]
   tools:
     cargo: { allow: [fmt, metadata, tree, add, remove, update, search] }
@@ -104,11 +112,18 @@ tests:
   no_test:
     # A measuring tool run by hand before and after a refactor; no gate calls it.
     - scripts/code_metrics.py
+    # A live viewer of the verify and heavy queues, run by hand; no gate calls it.
+    - scripts/queues.py
     # Tree autonomy and leaf-context measurements, run by hand; no gate calls them or their test.
     - scripts/leaf_initial_context.py
     - scripts/tree_autonomy_rate.py
     - scripts/metrics_tests/test_metrics_scripts.py
+    # A landing-branch literal scanner run by hand; no gate calls it or its test yet.
+    - scripts/check-landing-branch-literal.py
+    - scripts/test-check-landing-branch-literal.py
     - scripts/stage-bundle-bins.sh
+    # Ticket queue helper run by hand; no gate calls it.
+    - scripts/queues.py
     # Run by hand (or by the release workflow) inside a clean ubuntu/fedora box against downloaded assets.
     - scripts/smoke-bundle.sh
     - scripts/css-contract.mjs
@@ -133,6 +148,8 @@ tests:
     - scripts/smoke-bundle.sh
     # Dependabot's own config, read by GitHub, not by any test or gate.
     - .github/dependabot.yml
+    # Screenshots the README shows; read by nothing.
+    - .github/readme/
     - docs/
     - design/
     - .githooks/

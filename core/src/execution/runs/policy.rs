@@ -59,6 +59,9 @@ pub struct JobNodeMcp {
     pub(super) allowed: Vec<String>,
     /// The directories the CLI is widened to with `--add-dir`; empty unless a loadout names some.
     pub(super) add_dirs: Vec<std::path::PathBuf>,
+    /// Built-in tool schemas the CLI may be started without (a hint, see `RunRequest::schema_diet`);
+    /// empty unless the run's creator asked.
+    pub(super) schema_diet: Vec<String>,
 }
 
 impl JobNodeMcp {
@@ -102,6 +105,7 @@ impl JobNodeMcp {
                 .map(|tool| (*tool).to_owned())
                 .collect(),
             add_dirs: Vec::new(),
+            schema_diet: Vec::new(),
         })
     }
 
@@ -135,6 +139,7 @@ impl JobNodeMcp {
                 .map(|tool| (*tool).to_owned())
                 .collect(),
             add_dirs: Vec::new(),
+            schema_diet: Vec::new(),
         })
     }
 }
@@ -523,6 +528,7 @@ mod tests {
             job_id: 1,
             allowed: Vec::new(),
             add_dirs: Vec::new(),
+            schema_diet: Vec::new(),
         }
         .with_loadout(&crate::loadout::RunTools {
             tools: vec![

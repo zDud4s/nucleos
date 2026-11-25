@@ -180,7 +180,7 @@ pub struct DeterministicSummarizer;
 #[async_trait]
 impl ConversationSummarizer for DeterministicSummarizer {
     async fn summarize(&self, pool: &SqlitePool, chat_id: &str) -> String {
-        let history = match super::send::recent_exchanges(pool, chat_id).await {
+        let history = match super::history::recent_exchanges(pool, chat_id).await {
             Ok(history) => history,
             Err(error) => {
                 tracing::warn!(%error, chat_id, "could not read the exchanges to summarize");

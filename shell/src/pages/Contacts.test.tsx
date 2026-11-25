@@ -67,7 +67,7 @@ function afterDwell(): Promise<void> {
 /* --------------------------------------------------------------- roster -- */
 
 describe("Contacts — the roster", () => {
-  it("renders empty panels as one line under their headings", async () => {
+  it("renders empty panels as one state under their headings", async () => {
     daemon.apiFetch.mockImplementation(async (path: string) => {
       if (path === "/contacts" || path === "/contacts/merges") return [];
       return undefined;
@@ -77,7 +77,7 @@ describe("Contacts — the roster", () => {
 
     for (const name of ["Identity questions", "People"]) {
       const section = await screen.findByRole("region", { name });
-      expect(section.querySelectorAll(".ui-quiet")).toHaveLength(1);
+      expect(section.querySelectorAll(".ui-stateview")).toHaveLength(1);
       expect(section.querySelector(".ui-panel")).toBeNull();
     }
   });
@@ -204,14 +204,14 @@ describe("Contacts — identity questions", () => {
 
     renderWithQuery(<Contacts />);
 
-    const note = await screen.findByText(/standing decisions that disagree/);
+    const note = await screen.findByRole("img", { name: "Decisions disagree" });
     const approve = screen.getByRole("button", { name: "Yes, one person" });
 
     // The conflict is said up front, and the approve control is unavailable (aria-disabled, still
     // focusable) and described by that note.
     expect(approve.getAttribute("aria-disabled")).toBe("true");
-    expect(note.parentElement?.id).not.toBe("");
-    expect(approve.getAttribute("aria-describedby")).toBe(note.parentElement?.id);
+    expect(note.id).not.toBe("");
+    expect(approve.getAttribute("aria-describedby")).toBe(note.id);
 
     // Pressing it, by pointer and by a bare activation, arms nothing and sends nothing — so the
     // 409 prose can no longer be reached from this screen.

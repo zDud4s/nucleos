@@ -6,6 +6,7 @@ import { DAEMON_NAME } from "../copy";
 import { keys } from "../data/keys";
 import { POLL, backgroundCadence } from "../data/poll";
 import { useHealth } from "../data/system";
+import { LogoMark } from "../ui";
 
 /**
  * The handshake, as a reading.
@@ -85,7 +86,7 @@ export function ConnectionGate({ children }: ConnectionGateProps) {
     return (
       <div className="app-takeover app-takeover-quiet">
         <div className="app-takeover-card">
-          <p className="app-takeover-body">reaching the {DAEMON_NAME}…</p>
+          <LogoMark mode="boot" size={112} label={`reaching the ${DAEMON_NAME}`} />
         </div>
       </div>
     );

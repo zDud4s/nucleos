@@ -99,18 +99,14 @@
 
 .teams-flight {
   margin: 0;
-  padding: var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
 }
 
 .teams-flight-title {
   display: flex;
   align-items: baseline;
   gap: var(--space-2);
-  margin: 0 0 var(--space-3);
-  font-size: var(--text-sm);
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-xs);
   font-weight: 600;
   letter-spacing: var(--tracking-wide);
   text-transform: uppercase;
@@ -185,7 +181,7 @@
 .teams-table-scroller .ui-table tbody th,
 .teams-table-scroller .ui-table tbody td {
   padding: var(--space-3);
-  vertical-align: top;
+  vertical-align: middle;
 }
 
 /* The row header is the department's name, not a column title: undo the head's small caps. */
@@ -220,8 +216,8 @@
 .teams-row-name {
   /* No `position` here: the link's overlay is sized against the ROW (`tr` below), so the
      whole row is the target. */
-  min-width: 14rem;
-  max-width: 24rem;
+  min-width: 12rem;
+  max-width: 19rem;
   font-weight: 400;
 }
 
@@ -240,22 +236,17 @@
   z-index: 1;
 }
 
-/* The word beside a power's mark, so the mark is never the only carrier of the meaning. */
-.teams-alone-said {
-  color: var(--text-muted);
-}
-
 .teams-key-pulse {
   margin: 0 0 var(--space-2);
   font-size: var(--text-sm);
   color: var(--text-muted);
 }
 
-.teams-matrix-details > summary {
-  cursor: pointer;
+.teams-matrix-heading {
+  margin: 0;
   padding: var(--space-2) 0;
+  font-size: var(--text-base);
   font-weight: 600;
-  min-block-size: var(--hit-min);
 }
 
 .teams-row-name a {
@@ -286,20 +277,27 @@
   would otherwise set the height of every column beside it — which is the defect
   the cards had, in miniature.
 */
+.teams-row-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.teams-row-line > a {
+  flex: none;
+}
+
 .teams-row-remit {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 1;
   overflow: hidden;
-  margin-top: var(--space-1);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
   font-size: var(--text-sm);
-  line-height: var(--leading-normal);
   color: var(--text-muted);
   /* Above the stretched link, or the overlay would swallow the title that carries the full text. */
   position: relative;
   z-index: 1;
-  width: fit-content;
-  max-width: 100%;
 }
 
 .teams-row-unwritten {
@@ -362,9 +360,9 @@
 */
 .teams-alone {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: baseline;
-  gap: var(--space-1) var(--space-4);
+  gap: var(--space-1) var(--space-3);
   margin: 0;
   padding: 0;
   list-style: none;
@@ -488,6 +486,97 @@
 
 /* ============================================================== live task == */
 
+/* One line per task: team, request, when, spend, state. Columns, so the rows line up. */
+.teams-flt {
+  display: grid;
+  grid-template-columns: 7rem minmax(0, 1fr) auto 11rem 6rem;
+  align-items: center;
+  gap: var(--space-4);
+  font-size: var(--text-sm);
+  min-width: 0;
+}
+
+.teams-flt .ui-badge,
+.teams-flt > :last-child {
+  justify-self: end;
+}
+
+.teams-flt-spend {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.teams-flt-spend .ui-gauge {
+  flex: 1;
+  min-width: 2rem;
+  margin: 0;
+}
+
+.teams-flt-figure {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.teams-flt-reading {
+  color: var(--text-faint);
+}
+
+/*
+  Which department is running this. In the strip every task needs it — the
+  card it used to live in said so by containing it, and nothing contains it
+  now.
+*/
+.teams-flt-dept {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text);
+}
+
+/*
+  A run whose department is not in `GET /teams` — deleted while it ran. Drawn,
+  not dropped: a running task nobody can attribute is worth seeing more, not
+  less.
+*/
+.teams-flt-orphan {
+  color: var(--tone-danger-fg);
+  font-style: italic;
+}
+
+/* The task's title is the content, so it takes the text colour and leaves the accent for the
+   pointer: in cyan it competed with the state badge beside it for the same job. */
+.teams-flt-what {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.teams-flt-what:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+/* A relative time and a round number: the body face, tabular, not an identifier. */
+.teams-flt-when {
+  margin: 0;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+
+/* ================================================== bench live task (team/Work.tsx) == */
+
 .teams-task {
   display: flex;
   flex-direction: column;
@@ -503,31 +592,6 @@
   overflow-wrap: anywhere;
 }
 
-/*
-  Which department is running this. In the strip every task needs it — the
-  card it used to live in said so by containing it, and nothing contains it
-  now.
-*/
-.teams-task-dept {
-  font-size: var(--text-xs);
-  font-weight: 600;
-  letter-spacing: var(--tracking-wide);
-  text-transform: uppercase;
-  color: var(--text);
-}
-
-/*
-  A run whose department is not in `GET /teams` — deleted while it ran. Drawn,
-  not dropped: a running task nobody can attribute is worth seeing more, not
-  less.
-*/
-.teams-task-orphan {
-  color: var(--tone-danger-fg);
-  font-style: italic;
-}
-
-/* The task's title is the content, so it takes the text colour and leaves the accent for the
-   pointer: in cyan it competed with the state badge beside it for the same job. */
 .teams-task-what {
   flex: 1 1 18rem;
   color: var(--text);
@@ -539,7 +603,6 @@
   text-decoration: underline;
 }
 
-/* A relative time and a round number: the body face, tabular, not an identifier. */
 .teams-task-when {
   margin: 0;
   font-size: var(--text-sm);
@@ -1603,57 +1666,158 @@
 /* Where the page sits, above its title, is `.ui-crumb` in `ui.css` — one rule for the
    three surfaces that each used to draw their own. */
 
-/**
- * The four readings of a run, in a row.
- *
- * `auto-fit` at 11rem rather than a fixed four, so the strip folds to two-by-two in a
- * narrow window instead of squeezing a state badge and a spend into 90px each. The same
- * mechanism `.app-home-stats` uses, at the smaller minimum a four-card strip under a
- * header needs.
- */
-/* Four cards, then two by two, then one: an auto-fit track left a single card
-   alone on a second row at three-across widths. The breakpoints are the widths at
-   which four (and then two) 11rem cards with their gaps stop fitting. */
-.teams-strip-frame {
-  container: teams-strip / inline-size;
-}
-
-.teams-strip,
-.ui-skeleton-grid.teams-strip {
+/*
+  Two columns: what is happening and its record on the left, the run's facts on the right.
+  The right column is a fixed reading width; both fold to one column, the right one after the
+  left, when the window is narrow.
+*/
+.teams-cols {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-3);
-  margin-bottom: var(--space-4);
+  grid-template-columns: minmax(0, 1fr) 21rem;
+  gap: var(--section-gap);
+  align-items: start;
+  margin-top: var(--space-3);
 }
 
-@container teams-strip (max-width: 46.25rem) {
-  .teams-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+.teams-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--section-gap);
+  min-width: 0;
 }
 
-@container teams-strip (max-width: 22.75rem) {
-  .teams-strip {
+@media (max-width: 64rem) {
+  .teams-cols {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 
-/* What the strip cannot put in a card: the daemon's own sentence about why a run
-   stopped, and where the run came from. Prose under instruments, in that order. */
-/* The outcome, drawn as the sentence it is: body weight, directly under the title. */
-.teams-why {
-  margin: 0 0 var(--space-4);
-  font-size: var(--text-base);
-  line-height: var(--leading-normal);
+/* The item the run is on. Active tone is status, so it is the tone family, never the accent. */
+.teams-now {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--card-pad);
+  border: 1px solid var(--tone-active-border);
+  border-radius: var(--radius-lg);
+  background: linear-gradient(135deg, var(--tone-active-bg), transparent 60%);
+}
+
+.teams-now-label {
+  margin: 0;
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.teams-now-who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.teams-now-name {
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
   color: var(--text);
   overflow-wrap: anywhere;
 }
 
-.teams-summary {
+.teams-now-round {
+  font-size: var(--text-sm);
+  color: var(--text-faint);
+}
+
+/* Members: a state dot, a name, the state in words. The dot never carries the meaning alone. */
+.teams-members-list {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
-  margin-bottom: var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.teams-member {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--border-row);
+  font-size: var(--text-sm);
+}
+
+.teams-member:last-child {
+  border-bottom: 0;
+}
+
+.teams-member-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.teams-member-state {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.teams-dot {
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--tone-off-fg);
+}
+
+.teams-dot[data-tone="active"] {
+  background: var(--tone-active-fg);
+}
+
+.teams-dot[data-tone="info"] {
+  background: var(--tone-info-fg);
+}
+
+.teams-dot[data-tone="pending"] {
+  background: var(--tone-pending-fg);
+}
+
+.teams-dot[data-tone="paused"] {
+  background: var(--tone-paused-fg);
+}
+
+.teams-dot[data-tone="danger"] {
+  background: var(--tone-danger-fg);
+}
+
+/* The count of actions that need the owner: the pending tone, as a pill like the app's badges. */
+.teams-waiting {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--tone-pending-border);
+  border-radius: var(--radius-pill);
+  background: var(--tone-pending-bg);
+  color: var(--tone-pending-fg);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+}
+
+/* Delete is the end of the record, not a page action: a quiet control at the foot of the right column. */
+/* A run that is live and polling: a small dot beside the badge, the words in its title. */
+.teams-live {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-left: var(--space-2);
+  border-radius: 50%;
+  background: var(--tone-active-fg);
+  vertical-align: middle;
 }
 
 /* ============================================================== org chart == */
@@ -1688,11 +1852,11 @@
 }
 
 /* One unit for the text and the box geometry: the chart sizes itself in em, off this. */
-/* A chart wider than the panel shrinks to fit it; `height: auto` keeps the aspect, or the fixed
-   height attribute would leave empty bands above and below the shrunken drawing. */
+/* A chart wider than the panel keeps its own width and the panel scrolls it sideways — the page
+   never does. Shrinking a large roster to fit would make its text unreadable. */
 .teams-org-svg {
   display: block;
-  max-width: 100%;
+  max-width: none;
   height: auto;
   margin-inline: auto;
   font-size: var(--text-sm);
@@ -1814,6 +1978,11 @@
   stroke: var(--tone-danger-border);
 }
 
+/* The placeholder for work whose run has not answered yet: dashed, like work not started. */
+.teams-org-reading .teams-org-box {
+  stroke-dasharray: 3 3;
+}
+
 /* Not started is a resting state and has no tone. */
 .teams-org-pending .teams-org-box {
   stroke-dasharray: 3 3;
@@ -1929,6 +2098,13 @@
   background: var(--border);
 }
 
+/* One capability tick on the decision form, replacing an inline style the CSP gate forbids. */
+.decisions-capability {
+  display: inline-flex;
+  gap: 4px;
+  margin-right: 12px;
+}
+
 .teams-check input {
   flex: none;
   accent-color: var(--text-muted);
@@ -1989,4 +2165,24 @@
 .teams-count,
 .teams-figure {
   font-variant-numeric: tabular-nums;
+}
+
+/* The details list reuses the run detail's grammar (runs.css `.runs-kv`); only the prose-ish values drop the mono face. */
+.teams-kv-plain {
+  font-family: var(--font-body);
+}
+
+/* The department state pill: one equal-width track, so "at work" and "idle" line up. */
+.teams-row-state {
+  display: block;
+  width: 4rem;
+  white-space: nowrap;
+}
+
+.teams-row-state .ui-badge {
+  box-sizing: border-box;
+  width: 100%;
+  justify-content: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
