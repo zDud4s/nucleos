@@ -139,6 +139,12 @@ async fn open_with_acquire_timeout(
     let pool = SqlitePoolOptions::new()
         .max_connections(POOL_MAX_CONNECTIONS)
         .acquire_timeout(acquire_timeout)
+        // Connections are kept for the daemon's life. sqlx's defaults retire an idle one after ten
+        // minutes and any one after thirty; the replacement pays `PRAGMA journal_mode = WAL` (a
+        // 17-20 s statement, 29 times in one stalled hour of the 2026-11-24 log, while it held a
+        // pool slot) and starts with a cold 16 MiB page cache on a 4.7 GB database.
+        .idle_timeout(None)
+        .max_lifetime(None)
         .connect_with(connect_options(db_path, BUSY_TIMEOUT))
         .await?;
     crate::storage::MIGRATOR.run(&pool).await?;
@@ -472,6 +478,8 @@ mod tests {
         let pool = open(&dir.path().join("t.db")).await.unwrap();
         assert_eq!(pool.options().get_max_connections(), POOL_MAX_CONNECTIONS);
         assert_eq!(pool.options().get_acquire_timeout(), POOL_ACQUIRE_TIMEOUT);
+        assert_eq!(pool.options().get_idle_timeout(), None);
+        assert_eq!(pool.options().get_max_lifetime(), None);
         assert_eq!(
             busy_timeout_ms(&pool).await,
             BUSY_TIMEOUT.as_millis() as i64

@@ -31,6 +31,7 @@ pub mod http;
 mod ladder;
 mod land_conflict;
 pub mod landing;
+mod manifest_cache;
 mod merge_recovery;
 pub mod model;
 pub mod nested_prompt;
