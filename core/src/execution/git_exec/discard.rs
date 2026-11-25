@@ -304,11 +304,12 @@ pub(super) async fn discard(
             .map(|_| "?")
             .collect::<Vec<_>>()
             .join(",");
+        // Safe by construction: `marks` is only `?` placeholders; every value is bound.
         let sql = format!(
             "SELECT id, args FROM vcs_requests
              WHERE project_id = ? AND id != ? AND status NOT IN ({marks})"
         );
-        let mut query = sqlx::query_as::<_, (i64, String)>(&sql)
+        let mut query = sqlx::query_as::<_, (i64, String)>(sqlx::AssertSqlSafe(sql))
             .bind(&request.project_id)
             .bind(request.id);
         for status in TERMINAL_STATUSES {
