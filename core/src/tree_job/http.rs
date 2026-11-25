@@ -62,7 +62,7 @@ pub fn routes() -> Router<AppState> {
         .merge(super::branch_start::routes())
 }
 
-type Refusal = (StatusCode, Json<Value>);
+pub(super) type Refusal = (StatusCode, Json<Value>);
 
 pub(super) fn refuse(status: StatusCode, message: impl Into<String>) -> Refusal {
     (status, Json(json!({ "error": message.into() })))
@@ -106,9 +106,11 @@ fn run_refusal(error: NodeRunError) -> Refusal {
         NodeRunError::NodeNotFound(_) => StatusCode::NOT_FOUND,
         NodeRunError::Unresolved { .. } => StatusCode::CONFLICT,
         NodeRunError::Create(CreateRunError::Invalid(_)) => StatusCode::UNPROCESSABLE_ENTITY,
-        NodeRunError::Create(CreateRunError::Busy | CreateRunError::NoRoomOnDisk(_)) => {
-            StatusCode::CONFLICT
-        }
+        NodeRunError::Create(
+            CreateRunError::Busy
+            | CreateRunError::NoRoomOnDisk(_)
+            | CreateRunError::AccountLimit(_),
+        ) => StatusCode::CONFLICT,
         _ => {
             tracing::warn!(%error, "tree job node run failed");
             StatusCode::INTERNAL_SERVER_ERROR
@@ -182,6 +184,7 @@ pub fn branch_admission(
     }
     let checked = check_admission(book, manifest, layer, free_disk_gb - growth_gb, floor_gb);
     let disk_only = checked.disk_only && !capped;
+    let waitable = checked.waitable && !capped; // the cap lifts only when a branch ends
     reasons.extend(checked.reasons);
     if !reasons.is_empty() && growth_gb > 0.0 {
         reasons.push(format!(
@@ -193,6 +196,7 @@ pub fn branch_admission(
         cost_gb: checked.cost_gb,
         reasons,
         disk_only,
+        waitable,
     }
 }
 
@@ -501,125 +505,6 @@ async fn post_tree(
     Ok(Json(summary(&job, false)))
 }
 
-/// The words of a park question asked after a node's run ended again and again (`wrap.rs`'s
-/// relaunch chains): beside such a question the status shows how the last run ended.
-const ENDED_IN_A_ROW: &str = "times in a row";
-
-/// How the last run of node `node_id` ended: `{run_id, status, exit_code, completed_at}` of the
-/// run `work_nodes.run_id` names. The runs table keeps no end reason, so the status and the exit
-/// code are what there is. Null when the node names no run or the run is not found; best effort.
-async fn last_run_of(pool: &sqlx::SqlitePool, node_id: &str) -> Value {
-    let run_id: Option<Option<String>> =
-        match sqlx::query_scalar("SELECT run_id FROM work_nodes WHERE id = ?")
-            .bind(node_id)
-            .fetch_optional(pool)
-            .await
-        {
-            Ok(run_id) => run_id,
-            Err(error) => {
-                tracing::warn!(node = node_id, %error, "could not read the node's last run");
-                return Value::Null;
-            }
-        };
-    let Some(run_id) = run_id.flatten().and_then(|id| id.parse::<i64>().ok()) else {
-        return Value::Null;
-    };
-    let run: Option<(String, Option<i64>, Option<String>)> = match sqlx::query_as(
-        "SELECT status, exit_code, completed_at FROM runs WHERE id = ?",
-    )
-    .bind(run_id)
-    .fetch_optional(pool)
-    .await
-    {
-        Ok(run) => run,
-        Err(error) => {
-            tracing::warn!(node = node_id, run_id, %error, "could not read the node's last run");
-            return Value::Null;
-        }
-    };
-    match run {
-        Some((status, exit_code, completed_at)) => json!({
-            "run_id": run_id,
-            "status": status,
-            "exit_code": exit_code,
-            "completed_at": completed_at,
-        }),
-        None => Value::Null,
-    }
-}
-
-/// Puts each parked branch's question, read from the decisions table, into `manifest` (the
-/// serialized `job.manifest`) as `park.question`, with `park.last_run` beside a question asked after
-/// repeated ends, and answers the tree's open decisions as `[{id, branch, node_id, question}]`. The
-/// branch of a decision is the one parked on it, else the one its node is bound to, else null.
-async fn decisions_view(
-    pool: &sqlx::SqlitePool,
-    job: &TreeJob,
-    manifest: &mut Value,
-) -> Result<Value, Refusal> {
-    let decisions = crate::tree_job::decisions::for_tree(pool, &job.id)
-        .await
-        .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let parked_on = |branch: &Branch| {
-        branch
-            .park
-            .as_ref()
-            .and_then(|park| park.get("decision_id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
-    for (name, branch) in &job.manifest.branches {
-        let Some(decision_id) = parked_on(branch) else {
-            continue;
-        };
-        let Some(decision) = decisions.iter().find(|decision| decision.id == decision_id) else {
-            continue;
-        };
-        let last_run = match branch.node_id.as_deref() {
-            Some(node) if decision.question.contains(ENDED_IN_A_ROW) => {
-                Some(last_run_of(pool, node).await)
-            }
-            _ => None,
-        };
-        let Some(park) = manifest
-            .get_mut("branches")
-            .and_then(|branches| branches.get_mut(name.as_str()))
-            .and_then(|branch| branch.get_mut("park"))
-            .and_then(Value::as_object_mut)
-        else {
-            continue;
-        };
-        park.insert("question".to_owned(), json!(decision.question));
-        if let Some(last_run) = last_run {
-            park.insert("last_run".to_owned(), last_run);
-        }
-    }
-    let open = decisions
-        .iter()
-        .filter(|decision| decision.status == crate::tree_job::decisions::STATUS_OPEN)
-        .map(|decision| {
-            let parked = job
-                .manifest
-                .branches
-                .iter()
-                .find(|(_, branch)| parked_on(branch).as_deref() == Some(decision.id.as_str()));
-            let bound = || {
-                job.manifest.branches.iter().find(|(_, branch)| {
-                    decision.node_id.is_some() && branch.node_id == decision.node_id
-                })
-            };
-            let branch = parked.or_else(bound).map(|(name, _)| name.clone());
-            json!({
-                "id": decision.id,
-                "branch": branch,
-                "node_id": decision.node_id,
-                "question": decision.question,
-            })
-        })
-        .collect::<Vec<_>>();
-    Ok(json!(open))
-}
-
 /// `GET /trees/{id}`: the job with its manifest, each parked branch's question (`park.question`,
 /// and `park.last_run` after repeated ends) and the tree's `open_decisions`.
 async fn get_tree(
@@ -629,7 +514,8 @@ async fn get_tree(
     let job = load_job(&state, &id).await?;
     let mut manifest = serde_json::to_value(&job.manifest)
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let open_decisions = decisions_view(&state.pool, &job, &mut manifest).await?;
+    let open_decisions =
+        super::decisions_view::decisions_view(&state.pool, &job, &mut manifest).await?;
     let nodes = crate::tree_job::nesting::describe_nodes(&state.pool, &job.manifest)
         .await
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
@@ -654,6 +540,7 @@ async fn get_tree(
         "manifest": manifest,
         "nodes": nodes,
         "start_refusals": start_refusals,
+        "pending_starts": crate::tree_job::start_log::pending_starts_view(&job.manifest),
         "open_decisions": open_decisions,
     })))
 }
@@ -755,6 +642,8 @@ async fn post_abandon(
         .map_err(store_refusal)?;
     super::obsolete::close_tree_logged(&state.pool, &id, &super::obsolete::tree_end_reason(&job))
         .await;
+    // An abandoned `fix/ticket-N` tree gives ticket N back to the launcher.
+    super::ticket_end::on_tree_abandoned(&state.pool, &job).await;
     Ok(Json(json!({
         "id": id, "state": job.state, "finish": finish,
         "dropped_branches": dropped, "dropped_pending_starts": pending,
@@ -887,7 +776,9 @@ async fn post_branch(
     );
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
-        let mut refusal = json!({ "error": error, "reasons": admission.reasons });
+        let waitable = admission.waitable;
+        let mut refusal =
+            json!({"error": error, "reasons": admission.reasons, "waitable": waitable});
         if admission.disk_only {
             // `branch_start` reads this to remember the start for the driver to retry.
             refusal["disk_only"] = json!(true);
@@ -3070,6 +2961,35 @@ mod tests {
 
         assert_eq!(status, StatusCode::OK, "{body:?}");
         assert_eq!(body["start_refusals"], json!([refusal]));
+        assert_eq!(body["pending_starts"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn get_tree_lists_pending_starts_oldest_first() {
+        let state = test_state().await;
+        seed_one_branch(&state.pool, "queued").await;
+        let mut job = loaded(&state.pool, JOB).await;
+        job.manifest.extra.insert(
+            "pending_starts".to_owned(),
+            json!({
+                "no-stamp": { "layer": "code" },
+                "late": { "queued_at": "2026-11-21T10:00:00Z", "reason": "no free slot" },
+                "early": { "queued_at": "2026-11-21T09:00:00Z" },
+            }),
+        );
+        store::update(&state.pool, &job).await.unwrap();
+
+        let (status, body) = get(&app(&state), &format!("/trees/{JOB}")).await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(
+            body["pending_starts"],
+            json!([
+                { "name": "early", "since": "2026-11-21T09:00:00Z", "reason": null },
+                { "name": "late", "since": "2026-11-21T10:00:00Z", "reason": "no free slot" },
+                { "name": "no-stamp", "since": null, "reason": null },
+            ])
+        );
     }
 
     async fn seed_decision(pool: &SqlitePool, id: &str, node: &str, question: &str, status: &str) {
@@ -3795,10 +3715,10 @@ mod tests {
             .unwrap()
     }
 
-    /// Gap 3. A start the disk alone refuses is remembered and asked about once, without parking
-    /// the caller; the agent still gets its 409.
+    /// A start the disk alone refuses is a congestion wait: remembered and answered 200 `pending`,
+    /// with no owner decision and nobody parked.
     #[tokio::test]
-    async fn branch_start_refused_for_disk_alone_records_a_pending_start_and_asks_once() {
+    async fn branch_start_refused_for_disk_alone_records_a_pending_start_without_asking() {
         let state = test_state().await;
         seed_job(
             &state.pool,
@@ -3817,7 +3737,8 @@ mod tests {
             branch_start_body("big", HUGE_LAYER),
         )
         .await;
-        assert_error(&first, StatusCode::CONFLICT);
+        assert_eq!(first.0, StatusCode::OK, "{:?}", first.1);
+        assert_eq!(first.1["pending"], json!(true), "{:?}", first.1);
 
         // The pending start is stored under the manifest, with the body to replay.
         let job = loaded(&state.pool, JOB).await;
@@ -3829,33 +3750,18 @@ mod tests {
         assert_eq!(record["prompt"], json!("Do not run."), "{record}");
         assert_eq!(record["paths"], json!([CODE_PATH]), "{record}");
 
-        // One open decision on this tree and one feed line; nobody is parked.
-        assert_eq!(
-            table_rows(&state.pool, "decisions").await,
-            decisions_before + 1
-        );
-        let open: Vec<(String, String)> =
-            sqlx::query_as("SELECT tree_id, status FROM decisions WHERE tree_id IS NOT NULL")
-                .fetch_all(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(open, vec![(JOB.to_owned(), "open".to_owned())]);
-        let lines: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM feed WHERE kind = 'work_tree_parked'")
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
-        assert_eq!(lines, 1);
+        // No decision is opened and nobody is parked.
+        assert_eq!(table_rows(&state.pool, "decisions").await, decisions_before);
         assert!(job.manifest.branches.values().all(|b| b.state != "parked"));
 
-        // The same refusal again keeps one record and asks no second time.
+        // The same refusal again keeps one record.
         let again = post(
             &app,
             &branch_start_uri(JOB),
             branch_start_body("big", HUGE_LAYER),
         )
         .await;
-        assert_error(&again, StatusCode::CONFLICT);
+        assert_eq!(again.0, StatusCode::OK, "{:?}", again.1);
         let job = loaded(&state.pool, JOB).await;
         assert_eq!(
             job.manifest.extra["pending_starts"]
@@ -3864,10 +3770,7 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(
-            table_rows(&state.pool, "decisions").await,
-            decisions_before + 1
-        );
+        assert_eq!(table_rows(&state.pool, "decisions").await, decisions_before);
     }
 
     /// A refusal that is not the disk's alone stays exactly as it is today: nothing is stored.

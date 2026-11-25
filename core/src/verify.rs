@@ -9,6 +9,7 @@
 
 pub mod batch;
 pub mod bisect;
+pub mod cancel;
 pub mod exec;
 pub mod failures;
 pub mod fingerprint;
@@ -23,6 +24,7 @@ pub mod postgate;
 pub mod postgate_worker;
 pub mod probe;
 pub mod provision;
+pub mod queue_api;
 pub mod render;
 pub mod runs;
 pub mod skip_clippy;
@@ -30,6 +32,7 @@ pub mod store;
 pub mod supersede;
 
 mod caller;
+mod finish_retry;
 mod live;
 mod resolve;
 mod scope_gate;

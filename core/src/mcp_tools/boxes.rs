@@ -46,6 +46,7 @@ pub const LOCAL_TOOLS: &[&str] = &[
     "list_jobs",
     "list_projects",
     "list_proposals",
+    "list_runs",
     "list_teams",
     // A chat that can teach the layer can also ask what people approved into it.
     "recall",
@@ -208,7 +209,7 @@ pub const TASK_TOOL_NAMES: [&str; 6] = [
 
 /// What an interactive (IDE/terminal) session's worktree box serves: `EVERY_BOX_TOOLS` plus the five
 /// work-node tools, so the `orchestrate` skill can run a node tree there, and the five launch tools
-/// (`create_job`, `create_run`, `get_job`, `get_run`, `list_jobs`), so that session can start work
+/// (`create_job`, `create_run`, `get_job`, `get_run`, `list_jobs`, `list_runs`), so that session can start work
 /// and follow it. Sorted.
 ///
 /// Not `EVERY_BOX_TOOLS`: that list is also served by `McpBox::All` and `McpBox::JobNode`, and a job
@@ -240,6 +241,7 @@ pub const WORKTREE_BOX_TOOLS: &[&str] = &[
     "get_job",
     "get_run",
     "list_jobs",
+    "list_runs",
     "memory_append",
     "node_active",
     "node_close",
@@ -578,6 +580,26 @@ mod tests {
         assert!(WORKTREE_BOX_TOOLS.contains(&"tree_branch_start"));
     }
 
+    /// `verify_queue` and `verify_cancel` are owner-only at the daemon (a run key gets 403), so an
+    /// autonomous agent in a worktree box must not be shown tools it cannot use.
+    #[test]
+    fn the_worktree_box_does_not_serve_the_owner_only_verify_tools() {
+        for tool in ["verify_queue", "verify_cancel"] {
+            assert!(
+                !WORKTREE_BOX_TOOLS.contains(&tool),
+                "{tool} is owner-only and must stay out of the worktree box"
+            );
+            assert!(
+                !JOB_NODE_TOOLS.contains(&tool),
+                "{tool} is not a job-node tool"
+            );
+            assert!(
+                !EVERY_BOX_TOOLS.contains(&tool),
+                "{tool} is not an every-box tool"
+            );
+        }
+    }
+
     /// A worktree whose `.git` file points at a gitdir with the given HEAD.
     fn linked_worktree(head: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -673,6 +695,7 @@ mod tests {
             ("list_teams", Method::GET, "/teams", true),
             ("create_run", Method::POST, "/runs", true),
             ("get_run", Method::GET, "/runs/{id}", true),
+            ("list_runs", Method::GET, "/runs", true),
             ("cancel_run", Method::POST, "/runs/{id}/cancel", true),
             ("create_job", Method::POST, "/jobs", true),
             ("get_job", Method::GET, "/jobs/{id}", true),

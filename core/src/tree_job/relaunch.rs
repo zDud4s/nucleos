@@ -723,7 +723,14 @@ async fn node_waiting_on(pool: &SqlitePool, decision_id: &str) -> Option<String>
     let (tree_id, node_id) = (decision.tree_id?, decision.node_id?);
     let job = store::load(pool, &tree_id).await.ok().flatten()?;
     // A root without a branch waits on the decision its `root_park` record names.
+    // A root whose branch ended (dropped/merged/done) was asked only so the land cap could reset:
+    // its answer must not start that root again.
+    let root_ended = job.manifest.branches.values().any(|branch| {
+        branch.node_id.as_deref() == Some(node_id.as_str())
+            && matches!(branch.state.as_str(), "merged" | "dropped" | "done")
+    });
     let root_waits = job.root_node_id == node_id
+        && !root_ended
         && job
             .manifest
             .extra

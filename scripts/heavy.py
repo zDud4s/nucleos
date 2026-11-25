@@ -1166,7 +1166,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                             # core test, whose median run averages ~1): taken at face value it
                             # empties a 32-thread machine with two jobs. Measured 2026-11-15
                             # (log.jsonl): nextest runs ~20% slower with 4 held than alone, so
-                            # NUCLEOS_HEAVY_PRED_CORES_FACTOR (default 0.5) discounts it.
+                            # NUCLEOS_HEAVY_PRED_CORES_FACTOR (default 0.3) discounts it.
                             held_pred = hc.held_pred_cores(held_ents)
                             fit, adm = hc.dynamic_fit(len(held_recs), pr, since,
                                                       hc.dynamic_max_jobs(pr), static_fit,
@@ -1832,7 +1832,7 @@ _FINISHED = re.compile(rb"^\s*Finished ")
 # failures: none of those counts as a failure.
 _NX_START = re.compile(rb"^\s*Starting (\d+) tests? across (\d+) binar")
 _NX_DONE = re.compile(
-    rb"^\s*(TRY \d+ )?([A-Z][A-Z-]+)\s+\[[^\]]*\]\s+\(\s*(\d+)/(\d+)\)\s+(.+?)\s*$")
+    rb"^\s*(TRY \d+ )?([A-Z][A-Z-]+)(?:\s+\d+/\d+)?\s+\[[^\]]*\]\s+\(\s*(\d+)/(\d+)\)\s+(.+?)\s*$")
 _NX_SUMMARY = re.compile(rb"^\s*Summary \[")
 # What cargo says before it builds anything, shown as the prepare phase's current step.
 _STEP = re.compile(rb"^\s*(Blocking waiting for file lock on .*|Updating .*|Locking \d+ packages?.*"
@@ -1900,9 +1900,114 @@ def _note_progress(seg: bytes, prog: dict) -> bool:
             return False
         prog.update(tests_done=int(m.group(3)), tests_total=int(m.group(4)),
                     last_test=m.group(5).decode("utf-8", "replace"))
-        if not m.group(1) and status not in ("PASS", "SKIP"):
+        if not m.group(1) and status not in ("PASS", "SKIP", "FLAKY"):
             prog["failed"] = prog.get("failed", 0) + 1
     return False
+
+
+_NX_SUM_FLAKY = re.compile(rb"\((\d+) flaky\)")
+_MAX_FACT_NAMES = 2000  # bound on the failing / flaky test ids one run keeps
+
+
+class _TestFacts:
+    """What one brokered test command's output says, kept for the log row: counts, the moment the
+    tests start (the build is over) and the first failure. Fed segment by segment from the output
+    pumps (several threads, hence the lock). Memory is bounded by `_MAX_FACT_NAMES`; failure lines
+    are read by heavy_failfirst.line_event, the same reader failed-first uses."""
+
+    def __init__(self, runner: str, line_event) -> None:
+        self.runner, self._event = runner, line_event
+        self.t0 = time.time()
+        self.lock = threading.Lock()
+        self.total: int | None = None
+        self.done: int | None = None
+        self.test_start: float | None = None
+        self.fail_t: dict[str, float] = {}  # test id -> seconds of its first failing line
+        self.recovered: set[str] = set()  # nextest tests that passed a retry
+        self.summary = False
+        self.summary_flaky: int | None = None
+        self._bin_open = False
+
+    def feed(self, seg: bytes) -> None:
+        try:
+            text = _ANSI.sub(b"", seg).rstrip(b"\r\n")
+            with self.lock:
+                self._feed(text)
+        except Exception:
+            pass  # a parse error never costs the run
+
+    def _start(self) -> None:
+        if self.test_start is None:
+            self.test_start = time.time() - self.t0
+
+    def _feed(self, text: bytes) -> None:
+        if self.runner == "nextest":
+            if self.summary:
+                m = _NX_SUM_FLAKY.search(text)
+                if m and self.summary_flaky is None:
+                    self.summary_flaky = int(m.group(1))
+                return  # nextest repeats the failures after Summary
+            if _NX_SUMMARY.match(text):
+                self.summary = True
+                m = _NX_SUM_FLAKY.search(text)
+                if m:
+                    self.summary_flaky = int(m.group(1))
+                return
+            m = _NX_START.match(text)
+            if m:
+                self.total, self.done = int(m.group(1)), 0
+                self._start()
+                return
+            m = _NX_DONE.match(text)
+            if m and m.group(2) not in (b"SLOW", b"START") and m.group(1) is None:
+                # a `TRY n` line is an attempt, not a finished test
+                self.done, self.total = int(m.group(3)), int(m.group(4))
+        elif self.runner == "cargo-test":
+            if _RUNNING_BIN.match(text) or _DOC_TESTS.match(text):
+                self._bin_open = True
+                self._start()
+                return
+            m = _RUNNING_N.match(text)
+            if m:
+                if self._bin_open:  # only the first count after a header is the binary's
+                    self.total = (self.total or 0) + int(m.group(1))
+                    self._bin_open = False
+                return
+            if _TEST_DONE.match(text):
+                self.done = (self.done or 0) + 1
+        if not any(k in text for k in (b"FAIL", b"TIMEOUT", b"SIG", b"LEAK", b"ABORT", b"FLAKY",
+                                       b"PASS")):
+            return
+        ev = self._event(self.runner, text.decode("utf-8", "replace"))
+        if ev is None:
+            return
+        kind, name = ev
+        if kind == "fail":
+            self.recovered.discard(name)
+            if name not in self.fail_t and len(self.fail_t) < _MAX_FACT_NAMES:
+                self.fail_t[name] = time.time() - self.t0
+        elif kind == "flaky" and len(self.recovered) < _MAX_FACT_NAMES:
+            self.recovered.add(name)
+
+    def fields(self, run_s: float) -> dict:
+        """The log-row fields; None where the output did not say."""
+        with self.lock:
+            failed = {n: t for n, t in self.fail_t.items() if n not in self.recovered}
+            n_flaky = None  # only nextest retries
+            if self.runner == "nextest":
+                n_flaky = max(len(self.recovered & set(self.fail_t)), self.summary_flaky or 0)
+            ts = self.test_start
+            return {
+                "tests_total": self.total, "tests_done": self.done,
+                "tests_failed": len(failed), "tests_flaky": n_flaky,
+                "first_fail_s": round(min(failed.values()), 3) if failed else None,
+                "build_s": round(ts, 3) if ts is not None else None,
+                "test_s": round(max(run_s - ts, 0.0), 3) if ts is not None else None,
+            }
+
+    def flaky_names(self) -> list[str]:
+        with self.lock:
+            return sorted(self.recovered & set(self.fail_t))
 
 
 def _segments(buf: bytes, eof: bool) -> tuple[list[bytes], bytes]:
@@ -1953,6 +2058,9 @@ def _pump(src, dst, stats: dict, show_bar: bool = True) -> None:
                     stats["test_failed"] = True
                 if b"could not compile" in seg:
                     stats["compile_error"] = True
+                facts = stats.get("facts")
+                if facts is not None:
+                    facts.feed(seg)
                 if _note_progress(seg, prog) and not show_bar:
                     continue
                 try:
@@ -2233,7 +2341,7 @@ def _watch_phase(stats: dict, cb, stop: threading.Event) -> None:
 
 def run_child(argv: list[str], env: dict | None, job, low: bool = False,
               progress: Path | None = None, yield_check=None,
-              on_test_phase=None, tap=None) -> tuple[int, dict]:
+              on_test_phase=None, tap=None, facts=None) -> tuple[int, dict]:
     """Run argv, streaming stdout/stderr through; return (exit, stats). `low` runs it at
     below-normal CPU priority (Windows) with no console window of its own. With `progress`,
     that file holds, while it runs, the CPU its tree has used and what the output says about
@@ -2244,6 +2352,8 @@ def run_child(argv: list[str], env: dict | None, job, low: bool = False,
     stats = _new_stats()
     if tap is not None:
         stats["tap"] = tap  # called with every output segment (heavy_failfirst)
+    if facts is not None:
+        stats["facts"] = facts  # fed with every output segment (the log row's test facts)
     # CreateProcess finds only `.exe` without an extension, so `npm`/`npx` (`.cmd` shims)
     # failed with WinError 2: resolve argv[0] through PATH and PATHEXT the way a shell would.
     if argv and not os.path.dirname(argv[0]):
@@ -3702,6 +3812,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                     stripped[k] = env.pop(k)
         ff = _failfirst_plan(argv, run_argv, directory)
         run_argv = ff.run_argv
+        facts = _test_facts(argv)
         row_tap = _join_taps(ff.tap, cplan.tap)
         eff_td = None
         if kind in ("cargo", "auto") and _is_cargo(argv):
@@ -3784,7 +3895,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         code, stats = run_child(run_argv, env, job, low=warm,
                                 progress=directory / "progress" / str(os.getpid()),
                                 yield_check=yield_check, on_test_phase=on_test_phase,
-                                tap=row_tap)
+                                tap=row_tap, facts=facts)
     except OSError as exc:
         code, stats = _spawn_failed(argv, exc), _new_stats()
         row["broker_error"] = f"spawn: {exc}"
@@ -3808,6 +3919,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                  interrupted=stalled or preempted or code == EXIT_SPAWN_FAILED,
                  run_s=row["run_s"])
     row.update(cplan.log_fields())
+    _log_test_facts(row, facts, stalled or preempted)
     if drop_at:
         row["weight_drop_s"] = round(drop_at[0], 3)
     if preempted:
@@ -3925,6 +4037,51 @@ def _failfirst_plan(argv: list[str], run_argv: list[str], directory: Path):
         return heavy_failfirst.prepare(argv, run_argv, directory, os.getcwd())
     except Exception:
         return _NoFailFirst(run_argv)
+
+
+def _test_facts(argv: list[str]):
+    """A _TestFacts for a brokered test command (cargo test / nextest, go test, vitest), else
+    None. Fail-open: no facts, the run is untouched."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import heavy_failfirst  # type: ignore
+
+        runner = heavy_failfirst.detect(argv)
+        if runner is None:
+            return None
+        return _TestFacts(runner, heavy_failfirst.line_event)
+    except Exception:
+        return None
+
+
+def _final_gate_tree() -> bool:
+    try:
+        import heavy_cache  # type: ignore
+
+        return bool(heavy_cache.final_gate_tree(os.getcwd()))
+    except Exception:
+        return False
+
+
+def _log_test_facts(row: dict, facts, interrupted: bool) -> None:
+    """Add the test-run facts to the log row, and say on stderr which nextest tests only passed on
+    a retry: a flaky test is never silently green. Additive: old readers ignore the keys."""
+    if facts is None:
+        return
+    try:
+        row.update(facts.fields(row["run_s"]))
+        env = os.environ
+        row["full"] = (env.get("NUCLEOS_HEAVY_FULL") == "1" if "NUCLEOS_HEAVY_FULL" in env
+                       else _final_gate_tree())
+        names = facts.flaky_names()
+        if names and not interrupted:
+            shown = ", ".join(names[:8]) + (f" and {len(names) - 8} more" if len(names) > 8 else "")
+            sys.stderr.write(
+                f"heavy: FLAKY: {len(names)} test(s) failed an attempt and passed on retry "
+                f"(not counted as failures; logged as tests_flaky): {shown}\n")
+            sys.stderr.flush()
+    except Exception:
+        pass
 
 
 def _record_fingerprint(directory: Path, fp, root: str, code: int, stats: dict) -> None:

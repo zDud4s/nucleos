@@ -228,6 +228,19 @@ pub(super) async fn maybe_auto_compact(
     if !should_auto_compact(fill, soft, window, guards) {
         return;
     }
+    // An automatic compaction is not a turn the user typed: while the plan limit pauses claude
+    // launches it waits. A pause that cannot be read lets it through (the brake fails open).
+    let paused = crate::execution::runs::limit_brake::paused_until(pool)
+        .await
+        .unwrap_or(None)
+        .is_some_and(|until| until > chrono::Utc::now());
+    if paused {
+        tracing::debug!(
+            chat_id,
+            "automatic compaction skipped: claude runs are paused"
+        );
+        return;
+    }
     match start_as(state, chat_id, AUTO_TYPED, None, true).await {
         Ok(id) => tracing::info!(chat_id, run_id = id, "automatic compaction started"),
         Err(StartError::Busy | StartError::NothingToCompact) => {
@@ -388,7 +401,7 @@ pub(super) async fn replay_window(
 ) -> sqlx::Result<(Option<String>, Vec<(String, String)>, Vec<(String, String)>)> {
     let active = active(pool, chat_id).await;
     let floor = active.as_ref().map_or(0, |a| a.run_id);
-    let (older, tail) = super::send::history_window_after(pool, chat_id, floor).await?;
+    let (older, tail) = super::history::history_window_after(pool, chat_id, floor).await?;
     Ok((active.map(|a| a.summary), older, tail))
 }
 
@@ -410,7 +423,7 @@ pub(super) async fn local_history(
 ) -> (Vec<(String, String)>, Option<String>) {
     let active = active(pool, chat_id).await;
     let floor = active.as_ref().map_or(0, |a| a.run_id);
-    let tail = match super::send::history_window_after(pool, chat_id, floor).await {
+    let tail = match super::history::history_window_after(pool, chat_id, floor).await {
         Ok((_, tail)) => tail,
         Err(error) => {
             tracing::warn!(%error, "could not read chat history; answering without it");
@@ -1403,6 +1416,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(runs, 1, "an engaged kill switch starts no turn at all");
+    }
+
+    #[tokio::test]
+    async fn auto_compaction_skipped_while_paused() {
+        let (state, c, run) = auto_chat(true).await;
+        crate::execution::runs::limit_brake::record_pause(
+            &state.pool,
+            chrono::Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+
+        maybe_auto_compact(
+            &state,
+            &c,
+            run,
+            Some(super::super::rotation::DEFAULT_SOFT_FILL + 1),
+        )
+        .await;
+
+        assert_eq!(compaction_rows(&state.pool, &c, None).await, 0);
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE chat_id = ?")
+            .bind(&c)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, 1, "a paused claude starts no compaction turn");
     }
 
     /// The tool policy the runner saw for a compaction turn of a chat rooted in a directory with

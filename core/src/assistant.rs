@@ -12,6 +12,7 @@ pub mod compaction;
 pub mod rotation;
 pub mod slash;
 
+mod history;
 mod linked;
 mod live;
 mod send;
@@ -33,6 +34,7 @@ pub use crate::assistant_types::{
     note_served, upsert_session,
 };
 
+pub use self::history::*;
 pub use self::live::*;
 pub use self::send::*;
 use self::serve::*;

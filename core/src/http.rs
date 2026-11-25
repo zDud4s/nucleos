@@ -69,6 +69,7 @@ mod sandbox;
 mod settings;
 mod stepup;
 mod tasks;
+mod tasks_session;
 mod team;
 mod themes;
 mod workflow_params;
@@ -557,6 +558,73 @@ mod tests {
             live.iter().any(|run| run.id == parked),
             "the live ceiling did not replace search's"
         );
+
+        db.close().await;
+    }
+
+    /// The route `list_runs` reads: project filter, `live`, newest-first order, `limit`, and the
+    /// job / tree columns it summarises.
+    #[tokio::test]
+    async fn the_runs_route_serves_what_list_runs_needs() {
+        let (state, db) = file_test_state().await;
+        let a_old = seed_run_row(
+            &state.pool,
+            "project-a",
+            "completed",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        let b_live =
+            seed_run_row(&state.pool, "project-b", "running", "2026-01-02T00:00:00Z").await;
+        let a_new = seed_run_row(
+            &state.pool,
+            "project-a",
+            "awaiting_approval",
+            "2026-01-03T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO work_nodes (id, project_id, root_id, depth, kind, title, goal, status, tree_job_id, created_at, updated_at)
+             VALUES ('n1', 'project-a', 'n1', 0, 'root', 't', 'g', 'running', 'tree-x',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO work_node_runs (node_id, run_id) VALUES ('n1', ?)")
+            .bind(a_new)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let app = Router::new()
+            .route("/runs", get(get_runs))
+            .layer(Extension(Scope::Control))
+            .with_state(state);
+
+        let all = runs_at(&app, "/runs?limit=20").await;
+        assert_eq!(
+            all.iter().map(|run| run.id).collect::<Vec<_>>(),
+            [a_new, b_live, a_old],
+            "newest first"
+        );
+        assert_eq!(all[0].tree_job_id.as_deref(), Some("tree-x"));
+        assert_eq!(all[1].tree_job_id, None);
+
+        let project = runs_at(&app, "/runs?project_id=project-a").await;
+        assert_eq!(
+            project.iter().map(|run| run.id).collect::<Vec<_>>(),
+            [a_new, a_old]
+        );
+
+        let live = runs_at(&app, "/runs?live=true&limit=20").await;
+        assert_eq!(
+            live.iter().map(|run| run.id).collect::<Vec<_>>(),
+            [a_new, b_live]
+        );
+
+        let one = runs_at(&app, "/runs?limit=1").await;
+        assert_eq!(one.iter().map(|run| run.id).collect::<Vec<_>>(), [a_new]);
 
         db.close().await;
     }
@@ -12578,6 +12646,29 @@ mod tests {
             !body.contains("password"),
             "the email readout must not carry a credential: {body}"
         );
+    }
+
+    /// The Machine settings pickers read this list. Whether Ollama runs on the test machine is not
+    /// ours to know, so the contract pinned is the shape: 200 and an `installed` array of names.
+    #[tokio::test]
+    async fn the_local_models_route_answers_an_installed_list() {
+        let response = build_router(test_state().await)
+            .oneshot(
+                Request::builder()
+                    .uri("/config/local-models")
+                    .header("Authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let installed = body["installed"].as_array().expect("an installed array");
+        assert!(installed.iter().all(|name| name.is_string()));
     }
 
     /// A sidecar that keeps failing to start is invisible without this: the supervisor restarts it

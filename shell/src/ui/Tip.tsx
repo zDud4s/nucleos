@@ -115,9 +115,7 @@ export function Tip({ tip, children, name, shortcut, persist, className }: TipPr
         aria-label={name}
         aria-describedby={tipId}
         onClick={toggle}
-      >
-        i
-      </button>
+      />
     );
   } else {
     trigger = (

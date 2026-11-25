@@ -7,6 +7,7 @@ pub mod claude;
 pub mod codex;
 
 use crate::accounts::provider::ProviderAdapter;
+use crate::engines::events::EngineEvent;
 use crate::engines::{EngineDescription, EngineId, TABLE};
 
 pub use capabilities::{EngineCapabilities, HookWiring, Support, WireRefusal};
@@ -78,6 +79,15 @@ pub fn capabilities_of(engine: &str) -> Option<EngineCapabilities> {
 /// The execution adapter of the engine.
 pub fn execution_of(engine: &str) -> Option<&'static dyn ExecutionAdapter> {
     entry_of(engine).map(|entry| entry.execution)
+}
+
+/// One line of `engine`'s run stream as normalised events; `None` for an engine without a parser.
+pub fn parse_line(engine: &str, line: &str) -> Option<Vec<EngineEvent>> {
+    match engine {
+        "claude" => Some(claude::parse(line)),
+        "codex" => Some(codex::parse(line)),
+        _ => None,
+    }
 }
 
 /// The ids of every registered engine, in registry order.
@@ -196,5 +206,16 @@ mod tests {
             adapter.unit_config_dir_name(),
             execution_of("claude").unwrap().unit_config_dir_name()
         );
+    }
+
+    #[test]
+    fn parse_is_reachable_by_engine() {
+        let line = r#"{"type":"turn.started"}"#;
+        assert_eq!(
+            parse_line("codex", line),
+            Some(vec![EngineEvent::TurnStarted])
+        );
+        assert!(parse_line("claude", line).is_some());
+        assert_eq!(parse_line("local", line), None);
     }
 }

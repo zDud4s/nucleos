@@ -11,6 +11,7 @@ mod context_given;
 mod create;
 mod handoff;
 mod lifecycle;
+pub mod limit_brake;
 mod lineage;
 mod policy;
 mod resume;
@@ -11142,8 +11143,9 @@ tests:
         // are model names and ids, never transcript text. Four conversation fields join them: the
         // chat's id and title and two counts (turns, running_turns), never transcript text. Two more
         // name the conversation that launched the run (0195), an id and a title. One more names
-        // the pool account the run launched on (0274), or null.
-        assert_eq!(object.len(), 24);
+        // the pool account the run launched on (0274), or null. Two more, `job_id` and
+        // `tree_job_id`, are the ids of the job or tree the run belongs to, or null.
+        assert_eq!(object.len(), 26);
         for field in [
             "id",
             "project_id",

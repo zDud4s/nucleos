@@ -453,6 +453,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/verify/cancel",
+        purpose: "Control/admin only, on purpose: absent from the `auth.rs` scope tables, so a run key cannot cancel other callers' verify units.",
+        body: Body::Shapeless("CancelArgs"),
+        handler: "post_verify_cancel",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/verify/queue",
+        purpose: "Owner-only for the same reason: a run key must not see another run's units.",
+        body: Body::Shapeless("QueueArgs"),
+        handler: "post_verify_queue",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/verify/status",
         purpose: "Post verify status.",
         body: Body::Shapeless("StatusArgs"),

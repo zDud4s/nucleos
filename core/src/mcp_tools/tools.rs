@@ -325,6 +325,33 @@ impl NucleosTools {
     }
 
     #[tool(
+        description = "List NucleOS runs, newest first, as bounded summaries (id, project_id, \
+                       status, created_at, completed_at, job_id / tree_job_id if any, and the \
+                       first line of the prompt cut to 120 chars; no logs or transcripts). Use it \
+                       to answer what runs exist or are going, and to check whether an interrupted \
+                       `create_run` took effect BEFORE launching it again, so a run is not \
+                       duplicated. `project_id` narrows to one project and absent lists every \
+                       project's; `live` narrows to the ones still going; `limit` defaults to 20, \
+                       at most 100. Read one run in full with `get_run`."
+    )]
+    pub(super) async fn list_runs(
+        &self,
+        Parameters(RunsListParams {
+            project_id,
+            live,
+            limit,
+        }): Parameters<RunsListParams>,
+    ) -> String {
+        let limit = limit.unwrap_or(RUNS_LIST_DEFAULT).clamp(1, RUNS_LIST_MAX);
+        json_result(
+            self.client
+                .list_runs(project_id.as_deref(), live.unwrap_or(false), limit)
+                .await
+                .map(|rows| summarize_runs(&rows)),
+        )
+    }
+
+    #[tool(
         description = "Stop a NucleOS job. The item already in flight finishes and nothing else \
                        starts. It cannot be undone — the job does not resume — so say what you are \
                        about to stop and why before doing it."
@@ -753,7 +780,12 @@ impl NucleosTools {
                        (default `code`) and `base` are optional. Calling it again with the same \
                        `name` repeats nothing and finishes any step an earlier call did not reach. \
                        Refused when the job is finished, `node_id` is not a node of this tree, or \
-                       the branch is not admitted for disk or slots. `node_id` must be your OWN \
+                       the branch is refused outright. Transient congestion (no free slot, disk) \
+                       is NOT a refusal: it answers 200 {queued:true, pending:true, \
+                       state:\"pending\", reason} and the daemon starts the branch itself when a \
+                       slot frees. `pending` is success: end your turn and wait for the child's \
+                       notification; never `node_close` blocked over it and never sleep or poll \
+                       on it. `node_id` must be your OWN \
                        node (a node opens only its own children). `kind` is `leaf` (default) or \
                        `orchestrator`: start a piece as an orchestrator only when its \
                        `estimate_tokens` exceeds the leaf budget (120000); pass `estimate_tokens` \

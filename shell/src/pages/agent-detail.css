@@ -1,88 +1,140 @@
 /**
  * `/agents/$agentId`, `agent-detail-` throughout.
  *
- * One header row, then two panels that end at the same height: the grid stretches both, the
- * left panel's form is a flex column whose prompt takes the height left over, and the right
- * panel's sections stack at their natural size.
+ * A contact's profile: the header says who this is, the left column holds the facts and the
+ * prompt in panels, the right column what hangs off the agent.
  */
 
-.agent-detail-head {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  max-width: 90rem;
-  margin-bottom: var(--space-3);
+.agent-detail-back {
+  display: inline-block;
+  margin-bottom: var(--space-2);
+  font-size: var(--text-sm);
 }
 
-.agent-detail-head .ui-page-title {
+.agent-detail-who {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
   min-width: 0;
+}
+
+.agent-detail-who-text {
+  min-width: 0;
+}
+
+.agent-detail-who .ui-page-title,
+.agent-detail-who .ui-page-headline {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 
-.agent-detail-back {
-  flex: none;
-  font-size: var(--text-sm);
-}
-
-.agent-detail-head-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  margin-left: auto;
-  flex: none;
-}
-
-.agent-detail-head-actions .agents-save-status {
-  margin-right: var(--space-1);
-}
-
 .agent-detail-delete {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-1);
+  gap: 0;
 }
 
 .agent-detail-grid {
   display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-  align-items: stretch;
-  gap: var(--space-3);
-  max-width: 90rem;
+  grid-template-columns: minmax(16rem, 20rem) minmax(0, 1fr);
+  align-items: start;
+  gap: var(--section-gap);
 }
 
-/* Each panel fills its cell; its body is a column so the form (or the sections) can fill it. */
-.agent-detail-grid > .ui-panel {
+/* The agent's big card: the hero, kept in view while the panels beside it scroll. */
+.agent-detail-hero {
+  position: sticky;
+  top: var(--space-4);
+  min-width: 0;
+}
+
+/* The profile, the prompt and what hangs off the agent: panels a section gap apart. */
+.agent-detail-main {
   display: flex;
   flex-direction: column;
+  gap: var(--section-gap);
   min-width: 0;
+}
+
+/* One fact a line, label then value, the grammar of the sides of an identity question. */
+.agent-detail-facts {
+  display: grid;
+  grid-template-columns: 8rem minmax(0, 1fr);
   margin: 0;
 }
 
-.agent-detail-grid > .ui-panel > .ui-panel-body {
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 auto;
-  min-height: 0;
-  padding: var(--space-4);
+.agent-detail-fact {
+  display: contents;
 }
 
+.agent-detail-facts dt,
+.agent-detail-facts dd {
+  margin: 0;
+  padding: var(--space-2) 0;
+  min-width: 0;
+}
+
+.agent-detail-facts dt {
+  align-self: center;
+  font-size: var(--text-xs);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.agent-detail-facts dd {
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  font-size: var(--text-sm);
+}
+
+.agent-detail-capabilities {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.agent-detail-none {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+/* The prompt is a document: wrapped as written, and scrolled inside its panel when it is long. */
+.agent-detail-prompt {
+  max-height: 18rem;
+  margin: 0;
+  overflow: auto;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* What hangs off the agent: four sections, parted by hairlines. */
 .agent-detail-sections {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-4);
+  min-width: 0;
 }
 
-/* A hairline between sections, so four headers read as four parts of one panel. */
 .agent-detail-sections > * + * {
-  padding-top: var(--space-3);
+  padding-top: var(--space-4);
   border-top: 1px solid var(--border);
 }
 
 @media (max-width: 64rem) {
   .agent-detail-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .agent-detail-hero {
+    position: static;
+    max-width: 22rem;
   }
 }
 

@@ -255,6 +255,17 @@ pub(super) struct JobsListParams {
     pub(super) live: Option<bool>,
 }
 
+/// Which runs to list. All three optional; absent narrows nothing.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct RunsListParams {
+    /// Narrow to one project. Absent lists every project's runs.
+    pub(super) project_id: Option<String>,
+    /// Only the runs still going. Absent or false includes the finished ones.
+    pub(super) live: Option<bool>,
+    /// How many runs, newest first. Default 20, at most 100.
+    pub(super) limit: Option<i64>,
+}
+
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct KillParams {
     pub(super) engaged: bool,
@@ -593,11 +604,31 @@ pub(super) struct RecordParams {
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VerifyCancelParams {
+    /// The verify unit's id (a `verify_runs` row, as listed in a ticket's units).
+    pub(super) id: i64,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct VerifyStatusParams {
     /// The ticket `verify` gave back.
     pub(super) ticket: i64,
     /// Block until it finishes, up to about 45 seconds. Absent means block.
     pub(super) wait: Option<bool>,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VerifyQueueParams {
+    /// Only units of this project.
+    pub(super) project: Option<String>,
+    /// Only units of this worktree (absolute path).
+    pub(super) worktree: Option<String>,
+    /// Only units in this status: queued, running, passed, failed, errored or skipped.
+    pub(super) status: Option<String>,
+    /// Also list recently finished units. Absent means only queued and running ones.
+    pub(super) include_finished: Option<bool>,
+    /// At most this many units (default 50, at most 200).
+    pub(super) limit: Option<i64>,
 }
 
 /// Shared shape of three of the four project reads: a listing, a file's contents, and a diff all
@@ -746,6 +777,14 @@ pub(super) struct NodeActiveParams {
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct TaskListParams {
+    /// A task id: only that task, in full (parked ones too).
+    pub(super) id: Option<i64>,
+    /// `true`: full rows (detail cut to 2000 chars) instead of one line each.
+    pub(super) detail: Option<bool>,
+    /// Comma-separated extras: `tasks` adds the declared tasks, `parked` the parked tickets.
+    pub(super) include: Option<String>,
+    /// At most this many lines or rows (default 50).
+    pub(super) limit: Option<u32>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
 }

@@ -48,6 +48,7 @@ export {
 } from "./Palette";
 export { Panel, type PanelProps, type PanelVariant } from "./Panel";
 export { ProviderMark, type ProviderMarkProps } from "./ProviderMark";
+export { PlayerCard, type PlayerCardProps, type PlayerStat } from "./PlayerCard";
 export { QueryState, type QueryLike, type QueryStateProps } from "./QueryState";
 export { Quiet, QuietTips, type QuietProps } from "./Quiet";
 export { Ring, type RingProps, type RingTrack } from "./Ring";
@@ -155,10 +156,15 @@ export { Checkbox, Radio, type CheckboxProps, type RadioProps } from "./Checkbox
 export { Callout, type CalloutProps } from "./Callout";
 export { ClampedText, type ClampedTextProps } from "./ClampedText";
 export { Drawer, type DrawerProps } from "./Drawer";
+export { SheetButton, type SheetButtonProps } from "./SheetButton";
 /**
  * A table and its two cells in one module — the exception to one primitive per file `Rows.tsx`
  * records: `num` and `muted` mean nothing on a cell outside a `.ui-table`.
  */
 export { Table, Td, Th, type TableProps, type TdProps, type ThProps } from "./Table";
 export { LinkTabs, type LinkTab, type LinkTabsProps } from "./LinkTabs";
+export { PageTransition, type PageTransitionProps } from "./PageTransition";
+export { StateView, type StateViewKind, type StateViewProps } from "./StateView";
+export { LOADING_DELAY_MS, LOADING_MIN_MS, useDelayedLoading } from "./useDelayedLoading";
+export { LogoMark, type LogoMarkProps, type LogoMode } from "./LogoMark";
 export { toastManager, Toaster, ToastProvider, useToastOnce, type ToastOptions, type ToastType } from "./toast";

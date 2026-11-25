@@ -1072,6 +1072,7 @@ mod tests {
                 "list_jobs",
                 "list_projects",
                 "list_proposals",
+                "list_runs",
                 "list_teams",
                 "memory_append",
                 "node_active",
@@ -1121,6 +1122,8 @@ mod tests {
                 "vcs_request",
                 "vcs_ticket",
                 "verify",
+                "verify_cancel",
+                "verify_queue",
                 "verify_status",
                 "wait_advice",
                 "web_read",
@@ -2839,6 +2842,7 @@ mod tests {
                 "get_job",
                 "get_run",
                 "list_jobs",
+                "list_runs",
                 "memory_append",
                 "node_active",
                 "node_close",
@@ -3117,6 +3121,7 @@ mod tests {
                 "get_job",
                 "get_run",
                 "list_jobs",
+                "list_runs",
                 "memory_append",
                 "node_active",
                 "node_close",
@@ -3162,6 +3167,7 @@ mod tests {
             "get_job",
             "get_run",
             "list_jobs",
+            "list_runs",
         ] {
             assert!(
                 served_in_box(&McpBox::Worktree("/work/a".to_owned()), name),
@@ -3646,6 +3652,7 @@ mod tests {
         assert_eq!(tool_effect("verify"), ToolEffect::WritesOwn);
         assert_eq!(tool_effect("record"), ToolEffect::WritesOwn);
         assert_eq!(tool_effect("verify_status"), ToolEffect::ReadsOwn);
+        assert_eq!(tool_effect("verify_cancel"), ToolEffect::WritesOwn);
     }
 
     /// `record` announces the fixed interface other workflow phases rely on, takes its payload as
@@ -3798,7 +3805,7 @@ mod tests {
         let announced = NucleosTools::advertised_schema_chars(None);
 
         assert!(
-            (20_000..80_000).contains(&announced),
+            (20_000..120_000).contains(&announced),
             "the schema block measured {announced} characters, which is outside the order of \
              magnitude this server has ever had — either a great many tools arrived at once or the \
              router is no longer being read"
@@ -4164,6 +4171,45 @@ mod tests {
         }
     }
 
+    /// `list_runs` answers a bounded summary: the named fields only, and a prompt cut to its first
+    /// line of at most 120 characters.
+    #[test]
+    fn list_runs_summarises_a_run_to_one_short_prompt_line() {
+        let long = "x".repeat(300);
+        let rows = serde_json::json!([
+            {"id": 2, "project_id": "p", "status": "running", "created_at": "t1",
+             "completed_at": null, "job_id": 7, "tree_job_id": "tree-a", "cost_usd": 1.5,
+             "model": "m", "prompt_excerpt": format!("\n  {long}\nsecond line")},
+            {"id": 1, "project_id": null, "status": "completed", "created_at": "t0",
+             "completed_at": "t2", "job_id": null, "tree_job_id": null,
+             "prompt_excerpt": "short\nsecond line"},
+        ]);
+        let summary = summarize_runs(&rows);
+        let first = &summary[0];
+        assert_eq!(first["id"], 2);
+        assert_eq!(first["job_id"], 7);
+        assert_eq!(first["tree_job_id"], "tree-a");
+        let prompt = first["prompt"].as_str().unwrap();
+        assert_eq!(prompt.chars().count(), RUN_PROMPT_LINE_CHARS);
+        assert!(prompt.ends_with('…') && !prompt.contains('\n'));
+        assert!(first.get("cost_usd").is_none() && first.get("model").is_none());
+        assert_eq!(summary[1]["prompt"], "short");
+        assert_eq!(summary[1]["completed_at"], "t2");
+        assert_eq!(
+            summary.as_array().unwrap().len(),
+            2,
+            "order and count are kept"
+        );
+    }
+
+    /// A prompt of exactly the limit is not marked as cut.
+    #[test]
+    fn a_prompt_line_at_the_limit_is_not_ellipsised() {
+        let exact = "y".repeat(RUN_PROMPT_LINE_CHARS);
+        assert_eq!(first_prompt_line(&exact), exact);
+        assert_eq!(first_prompt_line(""), "");
+    }
+
     /// Reading a job and stopping one are not the same act, and the table has to say so. The reads
     /// would fail closed to `Acts` while unclassified — refused to any turn that had read mail, for
     /// no reason — and the stop must NOT be anything but `Acts`, because a turn holding a
@@ -4334,6 +4380,10 @@ mod tests {
             !HOSTED_TOOLS.contains(&"get_run"),
             "get_run carries a run's stdout — for a triage run, a stranger's mail answered back by \
              a local model — which is exactly what an allowlist to a third party must never carry"
+        );
+        assert!(
+            !HOSTED_TOOLS.contains(&"list_runs"),
+            "list_runs carries every run's prompt line, a triage run's included"
         );
     }
 

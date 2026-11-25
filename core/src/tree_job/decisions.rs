@@ -20,6 +20,8 @@ use super::engine::{self, apply_transition};
 use super::model::{Branch, Manifest};
 use super::store::{self, StoreError};
 
+/// How long an obsolete decision keeps suppressing the identical root question.
+const OBSOLETE_SUPPRESS_MINUTES: i64 = 10;
 pub const STATUS_OPEN: &str = "open";
 pub const STATUS_ANSWERED: &str = "answered";
 /// A question closed without an answer because it no longer applies; see `mark_obsolete`.
@@ -382,22 +384,24 @@ pub(super) async fn park_or_ask(
     question: &str,
 ) -> Result<Option<Decision>, DecisionError> {
     let loaded = store::load(pool, tree_id).await?;
-    if let Some(job) = &loaded
-        && job.manifest.branches.values().any(|branch| {
+    if let Some(job) = &loaded {
+        let is_root = job.root_node_id == node_id;
+        // A root whose branch ended (merged/dropped/done) still has to be asked: nothing else
+        // would ever clear its land attempts. A parked branch already waits.
+        if job.manifest.branches.values().any(|branch| {
             branch.node_id.as_deref() == Some(node_id)
                 && (branch.state == PARKED
-                    || matches!(branch.state.as_str(), "merged" | "dropped" | "done"))
-        })
-    {
-        return Ok(None);
+                    || (!is_root && matches!(branch.state.as_str(), "merged" | "dropped" | "done")))
+        }) {
+            return Ok(None);
+        }
     }
     if let Some(job) = loaded
         && job.root_node_id == node_id
-        && !job
-            .manifest
-            .branches
-            .values()
-            .any(|branch| branch.node_id.as_deref() == Some(node_id))
+        && !job.manifest.branches.values().any(|branch| {
+            branch.node_id.as_deref() == Some(node_id)
+                && !matches!(branch.state.as_str(), "merged" | "dropped" | "done")
+        })
     {
         return ask_root(pool, tree_id, node_id, question).await;
     }
@@ -433,6 +437,26 @@ async fn ask_root(
             .fetch_one(pool)
             .await?;
     if waiting > 0 {
+        return Ok(None);
+    }
+    // Defense in depth: when the node's latest decision is this same question, closed as
+    // obsolete within the last `OBSOLETE_SUPPRESS_MINUTES`, asking again would only mint it anew
+    // for the sweep to close. A decision has no close timestamp, so `at` (its creation time) is
+    // what the window measures; an older one no longer suppresses, so a root that is still blocked
+    // is asked about again.
+    let latest: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT question, status, at FROM decisions WHERE node_id = ? ORDER BY at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(node_id)
+    .fetch_optional(pool)
+    .await?;
+    let window_start = Utc::now() - chrono::Duration::minutes(OBSOLETE_SUPPRESS_MINUTES);
+    if latest.is_some_and(|(q, status, at)| {
+        q == question
+            && status == STATUS_OBSOLETE
+            && chrono::DateTime::parse_from_rfc3339(&at)
+                .is_ok_and(|created| created.with_timezone(&Utc) > window_start)
+    }) {
         return Ok(None);
     }
     let decision = Decision {
@@ -1390,6 +1414,79 @@ mod tests {
             assert_eq!(feed_rows(&pool).await, 0, "{state}");
             assert_eq!(job(&pool).await, before, "{state}");
         }
+    }
+
+    #[tokio::test]
+    async fn park_or_ask_on_a_dropped_root_branch_asks_the_owner_on_the_root() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+
+        let first = park_or_ask(&pool, TREE, ROOT, QUESTION)
+            .await
+            .unwrap()
+            .expect("a dropped root is still asked");
+        let second = park_or_ask(&pool, TREE, ROOT, QUESTION).await.unwrap();
+
+        assert_eq!(second, None);
+        assert_eq!(decision_rows(&pool).await, 1);
+        let loaded = job(&pool).await;
+        assert_eq!(
+            loaded.manifest.extra[ROOT_PARK_KEY]["decision_id"].as_str(),
+            Some(first.id.as_str())
+        );
+        assert_eq!(branch_of(&pool, "root").await.state, "dropped");
+    }
+
+    /// Incident 2026-11-24: an obsolete root decision with the same question must not be minted
+    /// again on the next tick.
+    #[tokio::test]
+    async fn ask_root_does_not_remint_an_obsolete_identical_question() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+        let first = park_or_ask(&pool, TREE, ROOT, QUESTION)
+            .await
+            .unwrap()
+            .expect("a dropped root is asked once");
+        assert!(
+            mark_obsolete(&pool, &first.id, "the root no longer waits")
+                .await
+                .unwrap()
+        );
+
+        let again = park_or_ask(&pool, TREE, ROOT, QUESTION).await.unwrap();
+
+        assert_eq!(again, None);
+        assert_eq!(decision_rows(&pool).await, 1);
+    }
+
+    /// The obsolete guard is a window, not a ban: past 10 minutes the same question is asked again.
+    #[tokio::test]
+    async fn ask_root_asks_again_once_the_obsolete_window_has_passed() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+        let first = park_or_ask(&pool, TREE, ROOT, QUESTION)
+            .await
+            .unwrap()
+            .expect("a dropped root is asked once");
+        assert!(
+            mark_obsolete(&pool, &first.id, "the root no longer waits")
+                .await
+                .unwrap()
+        );
+        let eleven_minutes_ago = (Utc::now() - chrono::Duration::minutes(11))
+            .to_rfc3339_opts(SecondsFormat::Secs, false);
+        sqlx::query("UPDATE decisions SET at = ? WHERE id = ?")
+            .bind(eleven_minutes_ago)
+            .bind(&first.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let again = park_or_ask(&pool, TREE, ROOT, QUESTION).await.unwrap();
+
+        let again = again.expect("an obsolete decision older than the window no longer suppresses");
+        assert_ne!(again.id, first.id);
+        assert_eq!(decision_rows(&pool).await, 2);
     }
 
     #[tokio::test]

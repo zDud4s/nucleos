@@ -168,7 +168,7 @@ describe("one section at a time", () => {
     expect(head).toBeTruthy();
     expect(within(head).getByRole("group", { name: "Section" })).toBeTruthy();
     expect(within(head).getByRole("group", { name: "Window" })).toBeTruthy();
-    expect(within(head).getByText(/days in UTC/)).toBeTruthy();
+    expect(within(head).getByTitle(/Days in UTC/)).toBeTruthy();
     expect(container.querySelector(".ui-section-nav")).toBeNull();
   });
 
@@ -225,13 +225,13 @@ describe("AnalyticsView, global", () => {
     expect(screen.getByRole("button", { name: "30 days" }).getAttribute("aria-pressed")).toBe("true");
   });
 
-  it("keeps the coverage note behind a disclosure beside the range", async () => {
+  it("keeps the coverage note behind an info tip beside the range", async () => {
     await mount(busy());
-    const note = await screen.findByText(/Every run counts here, in every mode/);
-    const about = note.closest("details");
-    expect(about).not.toBeNull();
-    expect(within(about as HTMLElement).getByText("About these numbers").tagName).toBe("SUMMARY");
-    expect(screen.getByText(/days in UTC/)).toBeTruthy();
+    const about = await screen.findByRole("button", { name: "About these numbers" });
+    expect(screen.queryByText(/Every run counts here, in every mode/)).toBeNull();
+    fireEvent.click(about);
+    expect(await screen.findByText(/Every run counts here, in every mode/)).toBeTruthy();
+    expect(screen.getByTitle(/Days in UTC/)).toBeTruthy();
   });
 
   it("draws four cards, each a button for the one detail panel, with spend open by default", async () => {
@@ -516,7 +516,8 @@ describe("refused and stale", () => {
   it("reserves the page's height while reading, instead of one card that jumps", async () => {
     daemon.apiFetch.mockImplementation(() => new Promise(() => {}));
     await renderWithRouter(<AnalyticsView />);
-    expect(screen.getAllByText(/Loading analytics/).length).toBeGreaterThan(0);
+    // M1: drawn only once the read has taken a moment.
+    expect((await screen.findAllByText(/Loading analytics/)).length).toBeGreaterThan(0);
   });
 
   it("offers the four sections as one choice and gives the summary a heading of its own", async () => {

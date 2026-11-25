@@ -11,7 +11,7 @@ import {
 import { useBudget, useKillSwitch, useProjects } from "../data/system";
 import { driftingWorkflows, useProjectWorkflows } from "../data/workflows";
 import { clockText } from "../lib/when";
-import { ErrorNote, Section, StaleNote, StatCard } from "../ui";
+import { Section, StaleNote, StateView, StatCard } from "../ui";
 import { AutopilotRules } from "./AutopilotRules";
 import { Automations } from "./Automations";
 import { GateTargets } from "./GateTargets";
@@ -277,7 +277,14 @@ function Readings({ projectId }: { projectId: string }) {
   const data = readings.data;
 
   if (readings.isError && data === undefined) {
-    return <ErrorNote>The {DAEMON_NAME} gave no reply for this project&rsquo;s readings.</ErrorNote>;
+    return (
+      <StateView
+        kind="error"
+        size="inline"
+        title="No readings"
+        detail={`The ${DAEMON_NAME} gave no reply for this project's readings`}
+      />
+    );
   }
 
   return (
@@ -308,8 +315,11 @@ function ReadingsAside({ projectId }: { projectId: string }) {
       {data === undefined ? null : readings.isError ? (
         <StaleNote dataUpdatedAt={readings.dataUpdatedAt} />
       ) : (
-        <p className="text-xs text-text-faint">
-          {`Last ${data.window_days} days, read at ${clockText(readings.dataUpdatedAt)}.`}
+        <p
+          className="font-mono text-xs text-text-faint"
+          title={`Last ${data.window_days} days, read at ${clockText(readings.dataUpdatedAt)}.`}
+        >
+          {`${data.window_days} days`}
         </p>
       )}
       <Link to={`/projects/${projectId}/analytics`} className="ws-trends-link">
@@ -362,14 +372,23 @@ function EfficiencyReading({ data }: { data: ProjectReadings | undefined }) {
       value={compactTokens(efficiency.median_total_tokens)}
       detail="median per session"
       bar={
-        <p className="ui-stat-detail">
+        <p
+          className="ui-stat-detail"
+          title={
+            `${efficiency.measured_runs} measured` +
+            (efficiency.unmeasured_runs > 0
+              ? `, ${efficiency.unmeasured_runs} reporting no usage`
+              : "") +
+            (trend === "unknown" ? "" : ` · ${TREND_TEXT[trend]}`)
+          }
+        >
           {efficiency.measured_runs} measured
           {/*
             Said out loud whenever there are any. Silence about the runs that reported nothing would
-            let the median look as though it covered everything.
+            let the median look as though it covered everything. The full sentence, and the trend,
+            sit in the title: the line itself is a label and a value.
           */}
-          {efficiency.unmeasured_runs > 0 ? `, ${efficiency.unmeasured_runs} reporting no usage` : ""}
-          {trend === "unknown" ? "" : ` · ${TREND_TEXT[trend]}`}
+          {efficiency.unmeasured_runs > 0 ? ` · ${efficiency.unmeasured_runs} unreported` : ""}
         </p>
       }
     />
@@ -472,10 +491,17 @@ function DeliveredReading({ data }: { data: ProjectReadings | undefined }) {
       value={data.delivered.landed}
       detail="landed"
       bar={
-        <p className="ui-stat-detail">
+        <p
+          className="ui-stat-detail"
+          title={
+            data.delivered.median_minutes === null
+              ? "None of them had a run to time from"
+              : `${humanMinutes(data.delivered.median_minutes)} median, over ${data.delivered.timed} of ${data.delivered.landed}`
+          }
+        >
           {data.delivered.median_minutes === null
-            ? "none of them had a run to time from"
-            : `${humanMinutes(data.delivered.median_minutes)} median, over ${data.delivered.timed} of ${data.delivered.landed}`}
+            ? "not timed"
+            : `${humanMinutes(data.delivered.median_minutes)} median`}
         </p>
       }
     />

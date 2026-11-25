@@ -158,9 +158,11 @@ fn run_refusal(error: NodeRunError) -> Refusal {
         NodeRunError::NodeNotFound(_) => StatusCode::NOT_FOUND,
         NodeRunError::Unresolved { .. } => StatusCode::CONFLICT,
         NodeRunError::Create(CreateRunError::Invalid(_)) => StatusCode::UNPROCESSABLE_ENTITY,
-        NodeRunError::Create(CreateRunError::Busy | CreateRunError::NoRoomOnDisk(_)) => {
-            StatusCode::CONFLICT
-        }
+        NodeRunError::Create(
+            CreateRunError::Busy
+            | CreateRunError::NoRoomOnDisk(_)
+            | CreateRunError::AccountLimit(_),
+        ) => StatusCode::CONFLICT,
         _ => {
             tracing::warn!(%error, "tree branch start launch failed");
             StatusCode::INTERNAL_SERVER_ERROR
@@ -335,6 +337,9 @@ struct PendingStart<'a> {
     base: Option<&'a str>,
     /// Set when the start waits for this base branch to merge rather than for the disk.
     waits_for_base: Option<&'a str>,
+    /// Set when admission refused the start for a slot or the disk (a waitable refusal): it queues
+    /// behind the earlier ones and asks the owner nothing.
+    congestion: bool,
     /// The kind asked for (not the one decided): the replay decides again.
     kind: Kind,
     estimate: Option<i64>,
@@ -355,10 +360,10 @@ fn unmerged_base<'m>(
         .then_some(base)
 }
 
-/// Stores a start the disk alone refused under `manifest.extra["pending_starts"][name]` and asks
-/// the owner once, without parking the caller. Idempotent by name: a name already pending is left
-/// as it is and asks nothing. A failure is logged, never the request's: the agent gets its 409
-/// either way.
+/// Stores a start that has to wait under `manifest.extra["pending_starts"][name]`. A start that
+/// waits for its base or for congestion (a slot or the disk) asks nobody; any other asks the owner
+/// once, without parking the caller. Idempotent by name: a name already pending is left as it is
+/// and asks nothing. A failure is logged, never the request's.
 async fn remember_pending_start(
     state: &AppState,
     job_id: &str,
@@ -388,8 +393,13 @@ async fn remember_pending_start(
     // driver pass heals (`heal_pending_decision`), never a decision no record knows about. It
     // carries the generation, so a replay after a crash computes the same decision id.
     let generation = current_generation(&job.manifest.extra);
+    // The queue position: the time and a manifest counter that breaks a tie within one second.
+    let queue_seq = super::pending_start::take_queue_seq(&mut job.manifest.extra);
     let record = json!({
         "generation": generation,
+        "queued_at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        "queue_seq": queue_seq,
+        "congestion": pending.congestion,
         "caller": pending.caller,
         "goal": pending.goal,
         "prompt": pending.prompt,
@@ -418,8 +428,9 @@ async fn remember_pending_start(
         tracing::warn!(%error, job = job_id, branch = name, "could not record a pending start");
         return;
     }
-    // A start that waits for its base asks nobody: the driver replays it when the base merges.
-    if pending.waits_for_base.is_some() {
+    // A start that waits for its base, or for a slot or the disk, asks nobody: the driver replays it
+    // when the base merges or the room appears.
+    if pending.waits_for_base.is_some() || pending.congestion {
         return;
     }
     // Then the ask, then the id into the record. Both failures are healed by the next pass.
@@ -896,9 +907,11 @@ async fn start_branch(
     {
         Ok(added) => added,
         Err((status, Json(refusal))) => {
-            // The disk alone refused it: the driver retries the start when the disk frees.
+            // Admission refused it for a slot or the disk, which clear by themselves: the start is
+            // queued (FIFO) and the driver replays it when there is room. It is a wait, not a
+            // refusal: it answers 200 and is not recorded as a start refusal.
             if status == StatusCode::CONFLICT
-                && refusal["disk_only"] == json!(true)
+                && refusal["waitable"] == json!(true)
                 && layer != "docs"
             {
                 let pending = PendingStart {
@@ -910,11 +923,23 @@ async fn start_branch(
                     layer: &layer,
                     base: base.as_deref(),
                     waits_for_base: None,
+                    congestion: true,
                     kind: requested,
                     estimate,
                     parent: parent.as_deref(),
                 };
                 remember_pending_start(&state, &id, &name, &pending).await;
+                return Ok(Json(with_shape(
+                    json!({
+                        "branch": name,
+                        "queued": true,
+                        "pending": true,
+                        "state": "pending",
+                        "reason": refusal["error"],
+                        "replayed": false,
+                    }),
+                    &shape_json,
+                )));
             }
             return Err((status, Json(refusal)));
         }
@@ -950,6 +975,7 @@ async fn start_branch(
             layer: &layer,
             base: Some(base),
             waits_for_base: Some(base),
+            congestion: false,
             kind: requested,
             estimate,
             parent: parent.as_deref(),
@@ -1458,7 +1484,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn branch_start_surfaces_an_admission_refusal_without_leaving_a_node() {
+    async fn branch_start_queues_a_waitable_admission_refusal_without_leaving_a_node() {
         let (state, app, caller, _repo) = tree().await;
         let mut job = crate::tree_job::store::load(&state.pool, TREE)
             .await
@@ -1487,12 +1513,99 @@ mod tests {
         )
         .await;
 
-        assert_eq!(refused.0, StatusCode::CONFLICT, "{:?}", refused.1);
+        // A wait, not a refusal: 200 with the pending shape, no node, no recorded refusal, no ask.
+        assert_eq!(refused.0, StatusCode::OK, "{:?}", refused.1);
+        assert_eq!(refused.1["queued"], true, "{:?}", refused.1);
+        assert_eq!(refused.1["pending"], true, "{:?}", refused.1);
+        assert_eq!(refused.1["state"], "pending", "{:?}", refused.1);
+        assert_eq!(refused.1["replayed"], false, "{:?}", refused.1);
+        assert!(
+            refused.1["reason"]
+                .as_str()
+                .unwrap()
+                .contains("not admitted"),
+            "{:?}",
+            refused.1
+        );
         let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_nodes")
             .fetch_one(&state.pool)
             .await
             .unwrap();
         assert_eq!(after, before);
+        let job = job_of(&state).await;
+        let record = &job.manifest.extra["pending_starts"]["too-large"];
+        assert_eq!(record["congestion"], true, "{record:?}");
+        assert!(record["queued_at"].as_str().is_some(), "{record:?}");
+        assert!(
+            record["decision_id"].is_null(),
+            "no owner question: {record:?}"
+        );
+        assert!(
+            job.manifest
+                .extra
+                .get(start_log::REFUSALS_KEY)
+                .is_none_or(|list| list.as_array().is_some_and(Vec::is_empty)),
+            "a wait is not a recorded refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn congested_starts_queue_fifo_and_start_once_room_frees() {
+        let (state, app, caller, _repo) = tree().await;
+        let mut job = job_of(&state).await;
+        job.manifest.costs_gb.insert("core".to_owned(), json!(1e20));
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        for (name, path) in [("first", "core/a/**"), ("second", "core/b/**")] {
+            let queued = post(
+                &app,
+                &uri(),
+                code_body(&caller, name, &format!("Build {name}"), &[path]),
+            )
+            .await;
+            assert_eq!(queued.0, StatusCode::OK, "{:?}", queued.1);
+            assert_eq!(queued.1["pending"], true, "{:?}", queued.1);
+        }
+        let job = job_of(&state).await;
+        let held = &job.manifest.extra["pending_starts"];
+        assert!(
+            held["first"]["queue_seq"].as_u64() < held["second"]["queue_seq"].as_u64(),
+            "{held:?}"
+        );
+        assert_eq!(count(&state, "decisions").await, 0, "nothing is asked");
+
+        // Still full: the sweep changes nothing.
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+        let job = job_of(&state).await;
+        assert!(job.manifest.extra["pending_starts"]["first"].is_object());
+        assert!(job.manifest.extra["pending_starts"]["second"].is_object());
+        assert!(!job.manifest.branches.contains_key("first"));
+
+        // Room frees: both start, and neither leaves a decision behind.
+        let mut job = job;
+        job.manifest.costs_gb.insert("core".to_owned(), json!(0.0));
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+        let job = job_of(&state).await;
+        assert!(
+            job.manifest.branches.contains_key("first"),
+            "{:?}",
+            job.manifest.branches.keys()
+        );
+        assert!(
+            job.manifest.branches.contains_key("second"),
+            "{:?}",
+            job.manifest.branches.keys()
+        );
+        assert!(!job.manifest.extra.contains_key("pending_starts"));
+        assert_eq!(count(&state, "decisions").await, 0);
     }
 
     /// Sets the tree's budget row, keyed on its root node id, as `PUT /trees/{id}/budget` does.
@@ -1897,6 +2010,7 @@ mod tests {
             layer: "core",
             base: None,
             waits_for_base: Some("api"),
+            congestion: false,
             kind: Kind::Orchestrator,
             estimate: Some(180_000),
             parent: Some("api"),

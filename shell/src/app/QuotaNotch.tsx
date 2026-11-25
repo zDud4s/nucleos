@@ -43,10 +43,12 @@ const FOLD_MS = 140;
 const TAIL_AT = 26;
 
 /**
- * The rings' outer diameter on the rail. `.app-main-notched` and the flare radii in `app.css` are
- * measured off it (38 + `--space-3` either side = a 62px rail) and have to follow it.
+ * The rings' outer diameter on the rail, and their finer track (B2 board: 32px, 2.5px tracks, 2px
+ * apart). The 46px gutter `--gutter-notch` is measured off it and has to follow it.
  */
-const RING_SIZE = 38;
+const RING_SIZE = 32;
+const RING_STROKE = 2.5;
+const RING_GAP = 2;
 
 /**
  * How far a press has to move, in screen pixels, before it is a drag rather than a click. Four is
@@ -586,14 +588,16 @@ export function QuotaNotch({ host = "contained", onMove, line, place, onPlace }:
               >
                 {/*
                   Smaller than `Ring`'s default, on the owner's call: the notch was taking more of
-                  the edge than its reading is worth. At 38 the hole is 16px, so the mark drops to
-                  12 to keep air round it. `RING_SIZE` drives the rail's width in `app.css`.
+                  the edge than its reading is worth. At 32 the hole is 14px, so the mark is
+                  10 to keep air round it. `RING_SIZE` drives the rail's width in `app.css`.
                 */}
                 <Ring
                   label={provider.provider}
                   tracks={tracks}
                   size={RING_SIZE}
-                  mark={<ProviderMark provider={provider.provider} size={12} />}
+                  stroke={RING_STROKE}
+                  gap={RING_GAP}
+                  mark={<ProviderMark provider={provider.provider} size={10} />}
                 />
                 {/*
                   The one figure the notch says at rest: the window with least left in it, named. A

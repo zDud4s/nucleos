@@ -205,6 +205,12 @@ fn verdict(
             .then(|| "the pending start no longer exists".to_owned());
     }
     let node_id = decision.node_id.as_deref()?;
+    // The root waits on this decision, whatever became of its branch: `ask_root` opened it for
+    // exactly that case (a root whose branch merged or dropped), so closing it here would make
+    // the next ask mint it again.
+    if job.root_node_id == node_id && root_waits_on(job, id) {
+        return None;
+    }
     match branch_parked_on(job, node_id, id) {
         // Still parked on this very decision: never touched.
         Some(true) => return None,
@@ -224,6 +230,43 @@ fn verdict(
         }
         Some(_) => None,
     }
+}
+
+/// Whether the open decision `id` is one [`sweep_obsolete`] would close right now. Read-only, and
+/// `false` when the row is gone, not open, or cannot be judged (an unreadable tree or job list), so
+/// callers only skip work on a clear verdict. The decision-run launch asks it before spending a run.
+pub(super) async fn is_obsolete(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    let decision: Option<Decision> = sqlx::query_as(
+        "SELECT id, tree_id, node_id, question, answer, origin, at, status FROM decisions \
+         WHERE id = ? AND status = ?",
+    )
+    .bind(id)
+    .bind(decisions::STATUS_OPEN)
+    .fetch_optional(pool)
+    .await?;
+    let Some(decision) = decision else {
+        return Ok(false);
+    };
+    let Ok(all_jobs) = store::list_non_terminal(pool).await else {
+        return Ok(false);
+    };
+    let job = match decision.tree_id.as_deref() {
+        None => None,
+        Some(tree_id) => match store::load(pool, tree_id).await {
+            Ok(loaded) => loaded,
+            Err(_) => return Ok(false),
+        },
+    };
+    let node_status: Option<String> = match decision.node_id.as_deref() {
+        Some(node_id) => {
+            sqlx::query_scalar("SELECT status FROM work_nodes WHERE id = ?")
+                .bind(node_id)
+                .fetch_optional(pool)
+                .await?
+        }
+        None => None,
+    };
+    Ok(verdict(&decision, job.as_ref(), node_status.as_deref(), &all_jobs).is_some())
 }
 
 /// Closes every open decision that can no longer act on its answer, by the rules of [`verdict`].
@@ -434,6 +477,44 @@ mod tests {
         insert(&pool, "d-drop", Some(TREE), Some("node-api")).await;
         assert_eq!(sweep_obsolete(&pool).await.unwrap(), 1);
         assert_eq!(status(&pool, "d-drop").await, "obsolete");
+    }
+
+    /// Incident 2026-11-24: the root's own branch is merged/dropped, the root waits on its
+    /// `root_park` decision, and the sweep must not close it (that made `ask_root` mint again).
+    #[tokio::test]
+    async fn root_park_decision_survives_sweep_when_root_waits_on_it() {
+        for branch_state in ["merged", "dropped"] {
+            let pool = crate::testdb::fresh_pool().await;
+            seed_tree(&pool, "open", &[("root", branch_state, ROOT)]).await;
+            let mut job = store::load(&pool, TREE).await.unwrap().unwrap();
+            job.manifest
+                .extra
+                .insert(ROOT_PARK_KEY.to_owned(), json!({ "decision_id": "d-root" }));
+            store::update(&pool, &job).await.unwrap();
+            insert(&pool, "d-root", Some(TREE), Some(ROOT)).await;
+
+            assert_eq!(sweep_obsolete(&pool).await.unwrap(), 0, "{branch_state}");
+            assert_eq!(status(&pool, "d-root").await, "open", "{branch_state}");
+        }
+    }
+
+    /// Guard against an over-broad fix: a non-root node's park decision still goes obsolete once
+    /// its branch is gone, even while the root waits on another decision.
+    #[tokio::test]
+    async fn verdict_closes_branch_park_decision_when_branch_gone_but_not_root_wait() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, "open", &[("api", "dropped", "node-api")]).await;
+        let mut job = store::load(&pool, TREE).await.unwrap().unwrap();
+        job.manifest
+            .extra
+            .insert(ROOT_PARK_KEY.to_owned(), json!({ "decision_id": "d-root" }));
+        store::update(&pool, &job).await.unwrap();
+        insert(&pool, "d-root", Some(TREE), Some(ROOT)).await;
+        insert(&pool, "d-gone", Some(TREE), Some("node-api")).await;
+
+        sweep_obsolete(&pool).await.unwrap();
+
+        assert_eq!(status(&pool, "d-gone").await, "obsolete");
     }
 
     #[tokio::test]

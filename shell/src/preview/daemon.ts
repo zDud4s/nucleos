@@ -63,6 +63,7 @@ import { currentRunsStep, liveRuns } from "./runs-live";
 import type { EmailConfigView, EmailDetail, QueuedEmail } from "../data/mail";
 import type { VcsRequestSummary } from "../data/waiting";
 import type { QuotaReport } from "../data/quota";
+import type { AccountsResponse } from "../data/accounts";
 
 /**
  * A núcleo made of fixtures, for looking at pages with.
@@ -786,6 +787,27 @@ function previewAgents(days: number): NonNullable<DevtimeOverview["agents"]> {
 function ago(ms: number): string {
   return new Date(NOW - ms).toISOString();
 }
+
+/* The council page's fixtures: one finished council with three seats and a verdict, one still deliberating. */
+const COUNCIL_SEAT = (idx: number, ref: string, answer: string) => ({
+  seat_idx: idx, kind: "model", ref, agent_id: null, agent_name: null, role: null,
+  steps: [{ round: 0, phase: "answer", run_id: 900700 + idx, status: "ok", error: null, answer, critique: null, changed: null, why: null }],
+});
+const COUNCILS = [
+  { id: "11", created_at: ago(3 * HOUR), question: "Which of the two designs should the mail sync use: polling or push?", status: "done", rounds: 1, rounds_run: 1, current_round: 1, current_phase: "synthesis" },
+  { id: "12", created_at: ago(9 * MINUTE), question: "Should the week's proposals be ranked before the morning digest?", status: "running", rounds: 2, rounds_run: 0, current_round: 1, current_phase: "critique" },
+];
+const COUNCIL_VIEW = {
+  ...COUNCILS[0], stopped_early: false, error: null, chairman_kind: "model", chairman_ref: "opus", chairman_agent_id: null, chairman_agent_name: null,
+  agreement: null, leaderboard: [], leaderboard_by_round: [], agreement_by_round: [], ballot_rounds: [], synthesis_run_id: null,
+  synthesis: "Use push where the server offers it and fall back to polling every minute.", synthesis_structured: null, synthesis_status: "ok", anon_map: {},
+  seats: [
+    COUNCIL_SEAT(0, "opus", "Push, with a polling fallback."),
+    COUNCIL_SEAT(1, "sonnet", "Polling is simpler and enough."),
+    COUNCIL_SEAT(2, "haiku", "Push, because latency matters."),
+  ],
+};
+const COUNCIL_CONFIG = { configured: true, default_rounds: 1, max_rounds: 3, roles: ["skeptic", "fact_checker"], default_roster: { chairman: { kind: "model", ref: "opus" }, members: [{ kind: "model", ref: "opus" }, { kind: "model", ref: "sonnet" }, { kind: "model", ref: "haiku" }] } };
 
 /* -------------------------------------------------------- the departments -- */
 
@@ -3943,6 +3965,38 @@ export function answer(path: string, init?: RequestInit): unknown {
     } satisfies Concurrency;
   }
 
+  // The account pool (System > Accounts): a subscription near its 5h ceiling, an API key that is
+  // paused, and a Codex login that expired, so every state badge and meter has a row to land on.
+  if (path === "/accounts" && init?.method === undefined) {
+    const window = (name: string, used: number | null, resetsInMs: number | null, stale = false) => ({
+      name,
+      used_fraction: used,
+      resets_at: resetsInMs === null ? null : new Date(NOW + resetsInMs).toISOString(),
+      stale,
+    });
+    return {
+      engines: ["claude", "codex"],
+      accounts: [
+        {
+          id: "claude:work", engine: "claude", provider: "anthropic", label: "work", kind: "subscription",
+          state: "active", is_default: true, created_at: ago(40 * DAY), updated_at: ago(2 * MINUTE), live_sessions: 3,
+          usage: { source: "oauth", read_at: ago(2 * MINUTE), windows: [window("5h", 0.82, 70 * MINUTE), window("7d", 0.46, 3 * DAY)] },
+        },
+        {
+          id: "claude:api", engine: "claude", provider: "anthropic", label: "api-overflow", kind: "api_key",
+          state: "paused", is_default: false, created_at: ago(18 * DAY), updated_at: ago(2 * DAY), live_sessions: 0,
+          usage: null,
+        },
+        {
+          id: "codex:personal", engine: "codex", provider: "openai", label: "personal", kind: "subscription",
+          state: "needs_login", is_default: false, created_at: ago(25 * DAY), updated_at: ago(6 * HOUR), live_sessions: 0,
+          usage: { source: "cli", read_at: ago(6 * HOUR), windows: [window("5h", 0.12, null, true), window("7d", null, null, true)] },
+        },
+      ],
+    } satisfies AccountsResponse;
+  }
+  if (path === "/account-pool/default") return { choice: "auto" };
+
   if (path === "/jobs" || path.startsWith("/jobs?")) return [JOB];
   if (/^\/jobs\/\d+$/.test(path)) return JOB_VIEW;
   if (path === "/route/report" || path.startsWith("/route/report?")) return ROUTE_REPORT;
@@ -4184,6 +4238,7 @@ export function answer(path: string, init?: RequestInit): unknown {
   if (path === "/config/capture" && init?.method === undefined) return { answer_days: 5, digest_hour: 18 };
   if (path === "/capture-digests") return [];
   if (path === "/config/embedding" && init?.method === undefined) return { model: "qwen3-embedding:0.6b" };
+  if (path === "/config/local-models") return { installed: ["qwen3:8b", "llama3.2:3b"] };
   if (path === "/config/secrets" && init?.method === undefined) return { secrets: MACHINE_SECRETS };
   if (route === "/notifications/policy") {
     const channel = query.get("channel");
@@ -4747,6 +4802,9 @@ export function answer(path: string, init?: RequestInit): unknown {
   if (path === "/capture-requests?state=all") return OPEN_CAPTURES;
   const ownerNote = /^\/owner-notes\/(\d+)$/.exec(path);
   if (ownerNote !== null && init?.method === undefined) return noteDetail(Number(ownerNote[1]));
+  if (path === "/council") return COUNCILS;
+  if (path === "/council/config") return COUNCIL_CONFIG;
+  if (path === "/council/11") return COUNCIL_VIEW;
   if (path === "/proposals") return PROPOSALS;
   if (path === "/proposals/team-actions") return TEAM_ACTION_PROPOSALS;
   if (path === "/proposals/recruits") return RECRUITS;

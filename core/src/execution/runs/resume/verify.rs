@@ -106,6 +106,10 @@ pub async fn resume_for_verify(
     {
         return Err(WakeRefusal::Brake(reason));
     }
+    // The claude launch brake (plan-limit pause, hourly cap), before anything is written.
+    super::gate_resume(&state.pool, origin)
+        .await
+        .map_err(WakeRefusal::Brake)?;
 
     let (project_root, wt_path, branch): (String, String, String) = sqlx::query_as(
         "SELECT project_root, path, branch FROM worktrees

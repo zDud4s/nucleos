@@ -107,6 +107,10 @@ pub struct RunSearchResult {
     pub launched_by_chat_id: Option<String>,
     /// That conversation's title, read at listing time so a rename shows at once.
     pub launched_by_chat_title: Option<String>,
+    /// The job this run belongs to (`runs.job_id`); `None` for a run outside any job.
+    pub job_id: Option<i64>,
+    /// The tree job whose work node launched this run, through `work_node_runs`; `None` otherwise.
+    pub tree_job_id: Option<String>,
     /// The conversation's title. Only on a row `group_by_chat` folded; null elsewhere.
     pub chat_title: Option<String>,
     /// How many matching turns the folded conversation has. Only on a folded row; null elsewhere.
@@ -157,7 +161,7 @@ pub async fn list_awaiting_approval(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec
 
 /// The tail of the grouped shape: folds every chat turn of the filtered set into one row per
 /// conversation, and passes every other run through as it is. Both arms carry the same 24 columns.
-pub(super) const GROUPED_BY_CHAT: &str = "), g AS (SELECT chat_id AS g_chat_id, COUNT(*) AS g_turns,      SUM(status = 'running') AS g_running, SUM(cost_usd) AS g_cost, MAX(id) AS g_last      FROM f WHERE mode = 'assistant' AND chat_id IS NOT NULL GROUP BY chat_id)      SELECT * FROM (      SELECT f.*, NULL AS chat_title, NULL AS turns, NULL AS running_turns FROM f      WHERE NOT (f.mode = 'assistant' AND f.chat_id IS NOT NULL)      UNION ALL      SELECT f.id, f.project_id, f.status, f.mode, f.created_at, f.completed_at,      g.g_cost AS cost_usd, f.prompt_excerpt, f.model, f.effort, f.runner, f.route_mode,      f.route_decision_id, f.advised_runner, f.advised_model, f.advised_effort,      f.route_failed, f.account_id, f.chat_id, f.launched_by_chat_id, f.launched_by_chat_title,      (SELECT title FROM chats WHERE chats.chat_id = g.g_chat_id) AS chat_title,      g.g_turns AS turns, g.g_running AS running_turns      FROM g JOIN f ON f.id = g.g_last)";
+pub(super) const GROUPED_BY_CHAT: &str = "), g AS (SELECT chat_id AS g_chat_id, COUNT(*) AS g_turns,      SUM(status = 'running') AS g_running, SUM(cost_usd) AS g_cost, MAX(id) AS g_last      FROM f WHERE mode = 'assistant' AND chat_id IS NOT NULL GROUP BY chat_id)      SELECT * FROM (      SELECT f.*, NULL AS chat_title, NULL AS turns, NULL AS running_turns FROM f      WHERE NOT (f.mode = 'assistant' AND f.chat_id IS NOT NULL)      UNION ALL      SELECT f.id, f.project_id, f.status, f.mode, f.created_at, f.completed_at,      g.g_cost AS cost_usd, f.prompt_excerpt, f.model, f.effort, f.runner, f.route_mode,      f.route_decision_id, f.advised_runner, f.advised_model, f.advised_effort,      f.route_failed, f.account_id, f.chat_id, f.launched_by_chat_id, f.launched_by_chat_title, f.job_id, f.tree_job_id,      (SELECT title FROM chats WHERE chats.chat_id = g.g_chat_id) AS chat_title,      g.g_turns AS turns, g.g_running AS running_turns      FROM g JOIN f ON f.id = g.g_last)";
 
 /// Searches run metadata newest-first. The result is an index, so it never returns stdout or stderr.
 /// With `group_by_chat`, every chat turn folds into one row per conversation.
@@ -166,7 +170,10 @@ pub async fn search(
     filter: &SearchFilter,
 ) -> sqlx::Result<Vec<RunSearchResult>> {
     let columns = format!(
-        "id, project_id, status, mode, created_at, completed_at, cost_usd,          substr(prompt, 1, {PROMPT_EXCERPT_CHARS}) AS prompt_excerpt,          model, effort, runner, route_mode, route_decision_id,          advised_runner, advised_model, advised_effort, route_failed, account_id, chat_id,          launched_by_chat_id,          (SELECT title FROM chats WHERE chats.chat_id = runs.launched_by_chat_id)          AS launched_by_chat_title"
+        "id, project_id, status, mode, created_at, completed_at, cost_usd,          substr(prompt, 1, {PROMPT_EXCERPT_CHARS}) AS prompt_excerpt,          model, effort, runner, route_mode, route_decision_id,          advised_runner, advised_model, advised_effort, route_failed, account_id, chat_id,          launched_by_chat_id,          (SELECT title FROM chats WHERE chats.chat_id = runs.launched_by_chat_id)          AS launched_by_chat_title,
+          job_id,
+          (SELECT n.tree_job_id FROM work_node_runs r JOIN work_nodes n ON n.id = r.node_id
+           WHERE r.run_id = runs.id AND n.tree_job_id IS NOT NULL LIMIT 1) AS tree_job_id"
     );
     let mut query = if filter.group_by_chat {
         sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!(
@@ -295,6 +302,11 @@ pub enum CreateRunError {
     /// holds the project's worktree slot`; whoever reads that goes looking for the run holding it,
     /// finds none, and never learns the disk is full. The two refusals ask for different hands.
     NoRoomOnDisk(String),
+    /// The account's plan limit is hit (or the hourly claude-run cap is reached): a claude run
+    /// would only be refused by the provider. Like `NoRoomOnDisk` it is a condition that passes,
+    /// so no caller counts it as an attempt or a failure. The sentence is the one the feed line
+    /// already carries.
+    AccountLimit(String),
     Worktree(std::io::Error),
     Db(sqlx::Error),
 }
@@ -327,7 +339,9 @@ pub fn create_run_status(error: &CreateRunError) -> StatusCode {
         CreateRunError::Invalid(_) => StatusCode::BAD_REQUEST,
         // The same 409 as a held slot: both are conditions that pass, and a caller that retries
         // on one should retry on the other. What tells them apart is the sentence below.
-        CreateRunError::Busy | CreateRunError::NoRoomOnDisk(_) => StatusCode::CONFLICT,
+        CreateRunError::Busy
+        | CreateRunError::NoRoomOnDisk(_)
+        | CreateRunError::AccountLimit(_) => StatusCode::CONFLICT,
         CreateRunError::Worktree(_) | CreateRunError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -357,6 +371,11 @@ pub fn create_run_reason(error: &CreateRunError) -> String {
         CreateRunError::NoRoomOnDisk(refusal) => {
             format!("the disk is too full for another checkout, so nothing was started: {refusal}")
         }
+        CreateRunError::AccountLimit(message) => {
+            format!(
+                "the account's usage limit holds new claude runs, so nothing was started: {message}"
+            )
+        }
         CreateRunError::Worktree(_) => {
             "the run's checkout could not be provisioned; the daemon logged why".to_owned()
         }
@@ -370,6 +389,7 @@ impl std::fmt::Display for CreateRunError {
             Self::Invalid(message) => formatter.write_str(message),
             Self::Busy => formatter.write_str("run creation is busy"),
             Self::NoRoomOnDisk(refusal) => formatter.write_str(refusal),
+            Self::AccountLimit(message) => formatter.write_str(message),
             Self::Worktree(error) => write!(formatter, "worktree provisioning failed: {error}"),
             Self::Db(error) => write!(formatter, "database error: {error}"),
         }
@@ -381,7 +401,7 @@ impl std::error::Error for CreateRunError {
         match self {
             Self::Worktree(error) => Some(error),
             Self::Db(error) => Some(error),
-            Self::Invalid(_) | Self::Busy | Self::NoRoomOnDisk(_) => None,
+            Self::Invalid(_) | Self::Busy | Self::NoRoomOnDisk(_) | Self::AccountLimit(_) => None,
         }
     }
 }

@@ -747,6 +747,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/config/local-models",
+        purpose: "In no `auth.rs` table on purpose, like `/config/distiller`.",
+        body: Body::None,
+        handler: "get_local_models",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/config/secrets",
         purpose: "Get machine secrets.",
         body: Body::None,

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{ApiTokenLevel, Scope};
 use crate::state::AppState;
+use crate::task_claims::list_compact::{CompactQuery, list_compact};
 use crate::task_claims::{
     ClaimOutcome, Closer, Holder, HolderKind, NewTask, Reporter, Status, TaskKind, TaskRow,
     competence, keys, offers, sessions, store,
@@ -66,6 +67,7 @@ impl CwdCache {
 }
 
 /// How an agent can name a holder when it reads who has a task.
+#[cfg(test)]
 pub(super) fn holder_label(holder: &Holder) -> String {
     match holder.kind {
         HolderKind::Run => format!("run #{}", holder.id),
@@ -76,31 +78,9 @@ pub(super) fn holder_label(holder: &Holder) -> String {
     }
 }
 
-/// The first seven characters of a sha, cut on a character boundary.
-fn short(sha: &str) -> &str {
-    sha.char_indices()
-        .nth(7)
-        .map_or(sha, |(end, _)| &sha[..end])
-}
-
 /// A notice as the agent reads it. One renderer, shared with the PreToolUse hook
 /// (`sessions::take_run_notices`), so the HTTP and hook wordings cannot drift.
 pub(super) use crate::task_claims::sessions::render_notice;
-
-/// One line of the "live incidents" list.
-pub(super) fn render_incident(task: &TaskRow) -> String {
-    let since = task
-        .detail
-        .get("red_since_sha")
-        .and_then(Value::as_str)
-        .map(|sha| format!(" since {}", short(sha)))
-        .unwrap_or_default();
-    let state = match task.holder() {
-        Some(holder) => format!("being fixed by {}", holder_label(&holder)),
-        None => "unclaimed".to_owned(),
-    };
-    format!("#{} {}{since}: {state}", task.id, task.key)
-}
 
 /// Where a request acts: the project, the worktree's canonical root, and the project's own root
 /// (what `keys::normalize` makes paths relative to).
@@ -300,6 +280,12 @@ pub(super) struct CloseBody {
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct ListBody {
     worktree: Option<String>,
+    /// The compact listing's knobs (see `task_claims::list_compact::CompactQuery`).
+    #[serde(default)]
+    detail: bool,
+    id: Option<i64>,
+    include: Option<String>,
+    limit: Option<usize>,
 }
 
 type Now = chrono::DateTime<chrono::Utc>;
@@ -723,15 +709,8 @@ pub(super) async fn session_step(
                 Ok(Ok(_)) | Err(_) => {}
             }
         }
-        store::list_live(pool, project_id, now)
-            .await?
-            .iter()
-            .filter(|task| {
-                task.kind == TaskKind::Incident
-                    && matches!(task.status, Status::Open | Status::Claimed)
-            })
-            .map(render_incident)
-            .collect()
+        // Only what this session was handed (tasks_session): never the project's whole list.
+        super::tasks_session::assigned_tickets(pool, session_id, project_id, now).await?
     } else {
         Vec::new()
     };
@@ -870,19 +849,29 @@ async fn post_list(
     Extension(scope): Extension<Scope>,
     Json(body): Json<ListBody>,
 ) -> Reply {
-    list_in(&state.pool, &scope, body.worktree.as_deref())
+    let query = CompactQuery {
+        detail: body.detail,
+        id: body.id,
+        include: body.include.clone(),
+        limit: body.limit,
+    };
+    list_in(&state.pool, &scope, body.worktree.as_deref(), &query)
         .await
         .map(Json)
 }
 
-/// A listing is a read: it needs the worktree, never a registered session or a holder.
+/// A listing is a read: it needs the worktree, never a registered session or a holder. It is the
+/// compact one (`task_claims::list_compact`); the shell's full listing is `list_tasks`.
 async fn list_in(
     pool: &sqlx::SqlitePool,
     scope: &Scope,
     worktree: Option<&str>,
+    query: &CompactQuery,
 ) -> Result<Value, Fail> {
     let at = locate(pool, scope, worktree).await?;
-    list_tasks(pool, &at.project_id, chrono::Utc::now()).await
+    list_compact(pool, &at.project_id, query, chrono::Utc::now())
+        .await
+        .map_err(internal)
 }
 
 async fn post_claim(
@@ -1209,23 +1198,6 @@ mod tests {
         assert!(text.contains("is yours"), "{text}");
         assert!(text.contains("task_claim"), "{text}");
         assert!(text.contains("task_decline"), "{text}");
-    }
-
-    #[test]
-    fn an_incident_line_names_the_red_sha_and_the_owner() {
-        let mut task = crate::task_claims::testing::row("master-red", 4);
-        task.detail = serde_json::json!({ "red_since_sha": "1234567890abcdef" });
-        task.holder_kind = Some(HolderKind::Run);
-        task.holder_id = Some("21".into());
-        let line = render_incident(&task);
-        assert_eq!(line, "#4 master-red since 1234567: being fixed by run #21");
-
-        task.holder_kind = None;
-        task.holder_id = None;
-        assert_eq!(
-            render_incident(&task),
-            "#4 master-red since 1234567: unclaimed"
-        );
     }
 
     fn located(project: &str, root: &str) -> Located {
@@ -1828,7 +1800,7 @@ mod tests {
         // Owner, no session: the refusal is about the checkout (not on the roster), never about a
         // missing session. Registering a project in a unit test is not available here, so this
         // pins the error `list_in` can raise.
-        let refused = list_in(&pool, &Scope::Control, Some(&cwd))
+        let refused = list_in(&pool, &Scope::Control, Some(&cwd), &CompactQuery::default())
             .await
             .unwrap_err();
         assert_eq!(refused.0, StatusCode::NOT_FOUND);

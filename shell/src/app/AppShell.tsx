@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { Outlet, useNavigate, useRouter } from "@tanstack/react-router";
+import { Outlet, useNavigate, useRouter, useRouterState } from "@tanstack/react-router";
 import { useAllChats } from "../data/chats";
 import { mostUrgentCapture, useOpenCaptures } from "../data/captures";
 import { useHotkeyRegistration } from "../data/hotkeys";
@@ -8,7 +8,7 @@ import { useProjects, useSystemHealth, wantsAttention } from "../data/system";
 import { useWaitingCount } from "../data/waiting";
 import { useHistoryNavigation } from "../lib/useHistoryNavigation";
 import { unreadTotal } from "../lib/turns";
-import { PaletteProvider, usePaletteGroup, type PaletteGroup } from "../ui";
+import { PageTransition, PaletteProvider, usePaletteGroup, type PaletteGroup } from "../ui";
 import { AttentionHeartbeat } from "./AttentionHeartbeat";
 import { BrowserBridge } from "./BrowserBridge";
 import { ConnectionGate } from "./ConnectionGate";
@@ -56,6 +56,8 @@ function Frame() {
   // Mouse back/forward buttons and Alt+Left/Right walk the router's memory history (#12).
   const { history } = useRouter();
   useHistoryNavigation(history);
+  // The page entrance replays per section ("/runs", "/projects"), not per tab inside one.
+  const section = useRouterState({ select: (state) => state.location.pathname.split("/")[1] ?? "" });
   /**
    * Whether anything in the machine wants looking at, for the rail's one dot.
    *
@@ -133,7 +135,12 @@ function Frame() {
             pending: project.open_review_items,
           }))}
           systemAlert={wantsAttention(health.data)}
-          besideSystem={<NotificationsDrawer />}
+          besideSystem={
+            <>
+              <NotificationsDrawer />
+              <OwnerDecisionsInbox />
+            </>
+          }
         >
           {/*
             The connection line used to be here, and it was removed on 2026-09-05
@@ -165,7 +172,6 @@ function Frame() {
             people already know — the drawer is somewhere you choose to go, which
             is a lower claim on the footer than the emergency stop has.
           */}
-          <OwnerDecisionsInbox />
           <UpdateNotice />
           {/*
             The break this footer actually has. Everything above it is somewhere to
@@ -193,7 +199,9 @@ function Frame() {
           */}
           <ContainedNotch />
           <div className="app-page">
-            <Outlet />
+            <PageTransition routeKey={section}>
+              <Outlet />
+            </PageTransition>
           </div>
         </main>
       </div>

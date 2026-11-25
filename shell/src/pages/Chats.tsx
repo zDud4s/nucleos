@@ -47,7 +47,6 @@ import {
   FilePlus,
   FileSymlink,
   GitCompareArrows,
-  LoaderCircle,
   SquarePen,
   X,
 } from "lucide-react";
@@ -163,10 +162,12 @@ import {
   CopyButton,
   CostLine,
   Callout,
+  LogoMark,
   ErrorNote,
   IconButton,
   Quiet,
   RefusalNote,
+  StateView,
   RelativeTime,
   Select,
   StaleNote,
@@ -408,7 +409,13 @@ export function Chats() {
         {open === null ? "Chats" : (open.title ?? "New conversation")}
       </h1>
 
-      {/* The page's top row, across both columns: the open conversations as tabs and, at the end,
+      <div
+        className={
+          railOpen ? "chats-layout" : "chats-layout chats-layout-alone"
+        }
+      >
+      <div className="chats-main">
+      {/* The page's top row, across the conversation column: the open conversations as tabs and, at the end,
           the switch that folds the list away and brings it back. Nothing about ONE conversation is
           here — that is the conversation's own head (`ConversationHead`). */}
       <div className="chats-topbar">
@@ -455,14 +462,9 @@ export function Chats() {
 
       {stale && <StaleNote dataUpdatedAt={chats.dataUpdatedAt} />}
       {chats.isError && chats.data === undefined && (
-        <ListError error={chats.error} />
+        <ListError error={chats.error} onRetry={() => void chats.refetch()} />
       )}
 
-      <div
-        className={
-          railOpen ? "chats-layout" : "chats-layout chats-layout-alone"
-        }
-      >
         <div className="chats-detail">
           {/* An editor conversation opens in this column like any other, because to the person
               looking at the list it IS any other — see `EditorDetail`. */}
@@ -489,6 +491,7 @@ export function Chats() {
             />
           )}
         </div>
+      </div>
 
         {railOpen && (
           /* The ground that tells the list from the thread. See `.chats-rail`: it sits on the
@@ -568,12 +571,16 @@ export function folderName(path: string): string {
   return parts[parts.length - 1] ?? path;
 }
 
-function ListError({ error }: { error: unknown }) {
+function ListError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote>
-      The {DAEMON_NAME} is not responding. Nothing is known about your conversations
-    </ErrorNote>
+    <StateView
+      kind="error"
+      size="inline"
+      title={`The ${DAEMON_NAME} is not responding`}
+      detail="Nothing is known about your conversations"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 
@@ -1272,9 +1279,15 @@ function NothingOpen() {
   return (
     <div className="chats-front">
       <div className="chats-front-inner">
-        <h2 className="chats-front-greeting">
-          {greetingFor(new Date().getHours())}
-        </h2>
+        <div className="chats-front-head">
+          <h2 className="chats-front-greeting">
+            {greetingFor(new Date().getHours())}
+          </h2>
+          <Tip
+            name="About conversations"
+            tip="Every turn is a billed run. Nothing here is ever quietly deleted: ending a conversation only archives it, and every turn it ever had stays readable."
+          />
+        </div>
         <MachinePicker value={machine} onChange={setMachine} />
         <StartBox
           pending={start.isPending || opening.pending}
@@ -1293,10 +1306,6 @@ function NothingOpen() {
           }
         />
         {start.isError && <CreateRefusal error={start.error} />}
-        <Tip
-          name="About conversations"
-          tip="Every turn is a billed run. Nothing here is ever quietly deleted: ending a conversation only archives it, and every turn it ever had stays readable."
-        />
       </div>
     </div>
   );
@@ -5144,13 +5153,11 @@ function LiveAnswer({
           the turn ends. */}
       <WhatItDid did={live.data?.did ?? []} turnId={turnId} chatId={chatId} settled={false} />
       <p className="chats-turn-live">
-        {/* Turning, because the three words below can stand unchanged for two minutes while a
-            build runs and a page that never moves is a page that looks stopped. For anybody who
-            asked for less motion the icon is removed outright rather than left to the global
-            clamp in `base.css`, which would land it on its last frame and hold it there — a
-            broken ring standing still says "damaged". The elapsed clock carries the proof of
-            life instead; see `.chats-turn-spinner` in `chats.css`. */}
-        <LoaderCircle className="chats-turn-spinner" aria-hidden="true" />
+        {/* The logo's `quick` loop, because the three words below can stand unchanged for two
+            minutes while a build runs and a page that never moves looks stopped. `LogoMark`
+            handles `prefers-reduced-motion` itself (the full still logo), and the empty label
+            keeps it `aria-hidden`. */}
+        <LogoMark mode="quick" size={18} label="" className="chats-turn-spinner" />
         <span>
           {doing !== null
             ? `running ${doing}…`

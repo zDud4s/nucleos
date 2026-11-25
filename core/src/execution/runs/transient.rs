@@ -32,12 +32,23 @@ pub fn is_transient_error(error: &sqlx::Error) -> bool {
 
 /// Runs `op`, retrying with a short bounded backoff while it fails with a transient error. Any
 /// other error, or the last attempt's, is returned as it is. `op` must be safe to repeat.
-pub async fn retry_transient<T, F, Fut>(mut op: F) -> Result<T, sqlx::Error>
+pub async fn retry_transient<T, F, Fut>(op: F) -> Result<T, sqlx::Error>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
 {
-    let mut pauses = BACKOFF_MS.iter();
+    retry_transient_with(&BACKOFF_MS, op).await
+}
+
+/// [`retry_transient`] with the caller's own pauses (milliseconds): one retry after each, so
+/// `backoff.len() + 1` attempts at most. For a writer whose result is worth waiting out a long
+/// lock for (the verify executor's terminal write), where the short default gives up too soon.
+pub async fn retry_transient_with<T, F, Fut>(backoff: &[u64], mut op: F) -> Result<T, sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+{
+    let mut pauses = backoff.iter();
     loop {
         match op().await {
             Err(error) if is_transient_error(&error) => match pauses.next() {
@@ -137,6 +148,18 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_with_a_caller_backoff_makes_one_more_attempt_than_it_has_pauses() {
+        let calls = AtomicUsize::new(0);
+        let result: Result<(), _> = retry_transient_with(&[1, 1, 1, 1], || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(sqlx::Error::PoolTimedOut)
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]
