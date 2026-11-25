@@ -13,16 +13,16 @@ pub use checkpoint_message::{CheckpointContext, checkpoint_message, is_checkpoin
 mod gc;
 mod links;
 mod rearm;
-mod sandbox_checkpoint;
 mod registry;
+mod sandbox_checkpoint;
 mod tree_state;
 pub(crate) use tree_state::{StaleMerge, abort_stale_merge};
 use tree_state::{is_worktree_root, operation_in_progress};
 
 pub use gc::*;
 pub use rearm::*;
-pub use sandbox_checkpoint::*;
 pub use registry::*;
+pub use sandbox_checkpoint::*;
 
 pub const GC_BACKOFF: &[Duration] = &[
     Duration::from_secs(1),
