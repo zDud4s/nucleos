@@ -53,6 +53,8 @@ use crate::verify::ScopeVerdict;
 use crate::work_nodes::{self, CLOSE_STATUSES, CloseArgs, NodeLimits};
 
 mod catchup;
+mod conflict;
+use conflict::{conflict_attempts, park_if_unclaimed};
 #[cfg(test)]
 mod catchup_tests;
 
@@ -880,97 +882,6 @@ async fn repo_of(pool: &SqlitePool, job: &TreeJob) -> Result<ResolvedRepo, Strin
     resolve_repo(pool, project).await.map_err(|error| {
         format!("could not resolve the repository of project {project}: {error:?}")
     })
-}
-
-/// How many merge requests of the branch the conflict resolver was given so far.
-fn conflict_attempts(job: &TreeJob, name: &str) -> i64 {
-    job.manifest
-        .branches
-        .get(name)
-        .and_then(|branch| branch.extra.get("conflict_attempts"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-}
-
-/// Stamps `conflict_since` (RFC 3339) on a branch whose conflict is left to the resolver, keeping it
-/// across passes for the same merge request (`conflict_request_id`) and renewing it for a new one.
-/// Returns `(stamped, overdue)`: whether a stamp was written, and whether the conflict has waited
-/// past [`RESOLVER_GRACE`].
-fn note_unclaimed_conflict(job: &mut TreeJob, name: &str) -> (bool, bool) {
-    let Some(branch) = job.manifest.branches.get_mut(name) else {
-        return (false, false);
-    };
-    let request = branch.extra.get("conflict_request_id").cloned();
-    let since = branch
-        .extra
-        .get("conflict_since")
-        .and_then(Value::as_str)
-        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok());
-    let same = branch.extra.get("conflict_since_request") == request.as_ref();
-    if let Some(since) = since
-        && same
-    {
-        let late = (Utc::now() - since.with_timezone(&Utc))
-            .to_std()
-            .is_ok_and(|waited| waited > RESOLVER_GRACE);
-        return (false, late);
-    }
-    branch
-        .extra
-        .insert("conflict_since".to_owned(), Value::from(now()));
-    match request {
-        Some(request) => branch
-            .extra
-            .insert("conflict_since_request".to_owned(), request),
-        None => branch.extra.remove("conflict_since_request"),
-    };
-    (true, false)
-}
-
-/// A conflict left to the resolver that no resolver run picked up within [`RESOLVER_GRACE`] (quota
-/// pause, kill switch, resolver loop down) is claimed, so a late resolver never spends on it, and
-/// resolved inside the tree by a resolve-conflict run of the branch's node (`merge_recovery`); the
-/// owner is asked only when that cannot run. Inside the grace it only keeps the stamp.
-async fn park_if_unclaimed(
-    state: &AppState,
-    job: &mut TreeJob,
-    name: &str,
-    node: Option<&str>,
-    reason: &str,
-    parks: &mut Vec<Park>,
-) -> Result<(), String> {
-    let pool = &state.pool;
-    let (stamped, overdue) = note_unclaimed_conflict(job, name);
-    if !overdue {
-        if stamped {
-            persist(pool, job).await?;
-        }
-        return Ok(());
-    }
-    if let Some(branch) = job.manifest.branches.get_mut(name) {
-        branch.extra.remove("conflict_since");
-        branch.extra.remove("conflict_since_request");
-    }
-    let settled = settle_merge(pool, job, name, Duration::ZERO, true)
-        .await
-        .map_err(|e| e.to_string())?;
-    if let MergeSettlement::NotMerged { reason: queue_said } = &settled
-        && let Some(node) = node
-    {
-        // The tree resolves it itself with a resolve-conflict run (B4); the owner is asked only
-        // when that cannot start or its attempts are spent.
-        if merge_recovery::resolve_in_tree(state, job, name, node, queue_said).await? {
-            return Ok(());
-        }
-        parks.push((
-            node.to_owned(),
-            format!(
-                "The merge of branch {name} conflicts and no conflict resolver picked it up within {} minutes: {reason}",
-                RESOLVER_GRACE.as_secs() / 60
-            ),
-        ));
-    }
-    Ok(())
 }
 
 async fn merge(
