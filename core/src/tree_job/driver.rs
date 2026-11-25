@@ -813,18 +813,7 @@ async fn red(
     let key = format!("{FIX_PREFIX}{run}");
     // The key being replayed is not a prior link. Only fixes after the owner's last answer
     // (a `decision-<id>` launch of an owner answer) count: an answer is a fresh allowance.
-    let since = decisions::last_owner_answer_seq(pool, &node).await?;
-    let prior: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tree_launches \
-         WHERE node_id = ? AND key LIKE ? AND key <> ? AND seq > ?",
-    )
-    .bind(&node)
-    .bind(format!("{FIX_PREFIX}%"))
-    .bind(&key)
-    .bind(since)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let prior = decisions::links_since_owner_answer(pool, &node, FIX_PREFIX, &key).await?;
     let step = ladder::next_step(
         Kind::Fix,
         Spent {
