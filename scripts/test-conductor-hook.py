@@ -1269,7 +1269,7 @@ def test_conductor_json_bad_keys_are_ignored():
 
 def test_user_prompt_submit_injects_the_conductor_reminder():
     with fixture("on") as fx:
-        payload = {"hook_event_name": "UserPromptSubmit", "session_id": "s", "cwd": fx.cwd, "prompt": "do it"}
+        payload = {"hook_event_name": "UserPromptSubmit", "session_id": "sess-1", "cwd": fx.cwd, "prompt": "do it"}
         reminder = _need("conductor_prompt_reminder")
         text = reminder(payload, fx.state)
         for needle in ("conductor", "wf-leaf", "orchestrate", "tree_launch", "spec_finish"):
