@@ -125,12 +125,18 @@ pub async fn gc_pass(
         // `preserve_uncommitted` refuses such a tree, so it would never be collected. The owner is
         // terminal and past retention, so drop the unfinished merge first.
         match abort_stale_merge(Path::new(&worktree.path)).await {
-            Ok(true) => tracing::info!(
+            Ok(Some(StaleMerge::Aborted)) => tracing::info!(
                 owner_id = owner.id(),
                 path = %worktree.path,
                 "aborted a stale merge left by a finished owner"
             ),
-            Ok(false) => {}
+            Ok(Some(StaleMerge::Discarded { reference })) => tracing::info!(
+                owner_id = owner.id(),
+                path = %worktree.path,
+                %reference,
+                "saved and discarded a stale merge left by a finished owner"
+            ),
+            Ok(None) => {}
             Err(error) => tracing::warn!(
                 owner_id = owner.id(),
                 path = %worktree.path,
