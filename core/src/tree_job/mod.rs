@@ -48,6 +48,7 @@ mod relaunch;
 pub mod report;
 mod rescue;
 mod retry;
+mod standing_answers;
 pub mod root;
 mod root_disk;
 mod root_orphan;
