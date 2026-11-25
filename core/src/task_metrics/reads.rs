@@ -174,6 +174,7 @@ mod tests {
             .with_timezone(&Utc)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn task(
         pool: &SqlitePool,
         id: &str,
