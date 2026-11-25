@@ -58,6 +58,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spec_tables_have_no_foreign_keys() {
+        let pool = crate::testdb::fresh_pool().await;
+        for table in ["specs", "spec_criteria", "spec_deps", "spec_questions"] {
+            let fks: Vec<(String,)> = sqlx::query_as(&format!(
+                "SELECT \"table\" FROM pragma_foreign_key_list('{table}')"
+            ))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert!(fks.is_empty(), "{table} must not reference {fks:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn migration_0264_creates_tables_and_indexes() {
         let pool = crate::testdb::fresh_pool().await;
 
