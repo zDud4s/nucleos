@@ -14,12 +14,11 @@
 //! Neither a transaction nor a lock on the pool outlives a call: the queue is asked with none held.
 //! `decisions::park` takes the job's lock itself, so parks are collected and made after it is freed.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
@@ -51,12 +50,14 @@ use crate::state::AppState;
 use crate::tree_cost::budget::{self as tree_budget, Permit};
 use crate::verify::ScopeVerdict;
 use crate::work_nodes::{self, CLOSE_STATUSES, CloseArgs, NodeLimits};
+use gate_task::spawn_gate;
 
 mod catchup;
 mod conflict;
 use conflict::{conflict_attempts, park_if_unclaimed};
 #[cfg(test)]
 mod catchup_tests;
+mod gate_task;
 
 /// How long the production gate waits for the verify queue.
 const GATE_WAIT: Duration = Duration::from_secs(900);
@@ -654,78 +655,6 @@ pub(super) async fn git(root: &str, args: &[&str]) -> Result<String, String> {
             args.join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
         ))
-    }
-}
-
-// ---- the gate task -----------------------------------------------------------------------------
-
-/// The `(job, branch)` pairs whose gate is running in this process.
-fn gating() -> &'static StdMutex<HashSet<(String, String)>> {
-    static GATING: OnceLock<StdMutex<HashSet<(String, String)>>> = OnceLock::new();
-    GATING.get_or_init(Default::default)
-}
-
-/// Frees the `(job, branch)` pair when the gate task ends, however it ends.
-struct GateGuard((String, String));
-
-impl Drop for GateGuard {
-    fn drop(&mut self) {
-        gating()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.0);
-    }
-}
-
-/// Starts the gate of one branch in a task of its own, unless one is already running for it. The
-/// task records the verdict under the job's lock; the tick does not wait for it.
-fn spawn_gate(state: &AppState, gate: &GateFn, job_id: &str, branch: &str) {
-    let key = (job_id.to_owned(), branch.to_owned());
-    let fresh = gating()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key.clone());
-    if !fresh {
-        return;
-    }
-    let guard = GateGuard(key);
-    let future = gate(job_id.to_owned(), branch.to_owned());
-    let state = state.clone();
-    let (job_id, branch) = (job_id.to_owned(), branch.to_owned());
-    tokio::spawn(async move {
-        let _guard = guard;
-        let verdict = future.await;
-        record_verdict(&state, &job_id, &branch, verdict).await;
-    });
-}
-
-/// Records the gate task's answer under the job's lock, then asks the park it may call for
-/// outside it (`park` takes the lock itself).
-async fn record_verdict(
-    state: &AppState,
-    job_id: &str,
-    branch: &str,
-    verdict: Result<GateVerdict, NotMeasured>,
-) {
-    if let Err(NotMeasured::Running(reason) | NotMeasured::Failed(reason)) = &verdict {
-        tracing::warn!(job = job_id, branch, %reason, "the gate measured nothing");
-    }
-    let applied = {
-        let lock = job_lock(job_id);
-        let _guard = lock.lock().await;
-        super::retry::apply_gate_answer(&state.pool, job_id, branch, verdict).await
-    };
-    match applied {
-        Ok(Some((node, question))) => {
-            if let Err(error) = decisions::park_or_ask(&state.pool, job_id, &node, &question).await
-            {
-                tracing::warn!(job = job_id, branch, %error, "could not park the ungated branch");
-            }
-        }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(job = job_id, branch, %error, "could not record the gate verdict")
-        }
     }
 }
 

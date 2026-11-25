@@ -58,6 +58,12 @@ const PROJECT_SCOPED: &[&str] = &[
     // through `json_each(job_ids)`.
     // The project's CI watch rows (migration 0315): history of its runs, gone with the project.
     "ci_watch",
+    // The project's central context (migrations 0333, 0336): its entries, quarantined entries, files
+    // and per-file sync state are that project's history, so they go with it.
+    "context_entries",
+    "context_file_state",
+    "context_files",
+    "context_quarantine",
     // Dev time is project history, and it goes with the project. Its file offsets in
     // `devtime_files` are deliberately KEPT (owner's decision, 2026-10-05): re-adding the folder
     // then counts time from that moment on, instead of resurrecting the old time from transcripts
