@@ -451,10 +451,38 @@ pub async fn create_at(
 pub async fn stage_conflict(worktree: &Path, source: &str) -> io::Result<()> {
     match catch_up(worktree, source).await? {
         CatchUp::Conflicted => Ok(()),
-        CatchUp::Clean => Err(io::Error::other(format!(
-            "{source} merged cleanly, so there is no conflict left to resolve —              the repository moved between the escalation and now"
-        ))),
+        CatchUp::Clean => Err(io::Error::other(MergedCleanly {
+            source: source.to_owned(),
+        })),
     }
+}
+
+/// The marker [`stage_conflict`] carries inside its `io::Error` when the merge came out clean: the
+/// conflict is gone, which is not a failure of the resolution. Callers tell it apart with
+/// [`is_merged_cleanly`] instead of matching the message.
+#[derive(Debug)]
+pub struct MergedCleanly {
+    pub source: String,
+}
+
+impl std::fmt::Display for MergedCleanly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} merged cleanly, so there is no conflict left to resolve: the repository moved \
+             between the escalation and now",
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for MergedCleanly {}
+
+/// Whether `error` is the [`MergedCleanly`] marker of [`stage_conflict`].
+pub fn is_merged_cleanly(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<MergedCleanly>())
 }
 
 /// What bringing a branch into a worktree came to.
@@ -5118,6 +5146,10 @@ y
         assert!(
             refused.to_string().contains("merged cleanly"),
             "the refusal has to say the conflict was gone, not that staging broke: {refused}"
+        );
+        assert!(
+            is_merged_cleanly(&refused),
+            "the clean stage carries a typed marker: {refused}"
         );
     }
 }

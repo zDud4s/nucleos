@@ -536,8 +536,28 @@ pub(super) async fn after_settle(
     let outcome = match settled {
         LandSettlement::NotLanded { reason } if waiting => {
             // The stamp belongs to one request id: another landing's stamp is no stamp.
-            match land_conflict::grace_since(job) {
+            let since = land_conflict::grace_since(job);
+            // Asked only once the grace has run out, so a free resolver costs nothing extra.
+            let held = match &since {
+                Some(since) if overdue(since, RESOLVER_GRACE) => {
+                    crate::resolver::held_reason(state).await
+                }
+                _ => None,
+            };
+            match since {
                 None => {
+                    land_conflict::start_grace(job);
+                    persist(pool, job).await
+                }
+                // The resolver is deliberately held (kill switch, budget, account limit): it did
+                // not decline this conflict, it was not allowed to look at it. The grace starts
+                // again instead of asking the owner about something nobody could have picked up.
+                Some(_) if held.is_some() => {
+                    tracing::info!(
+                        job = %job.id,
+                        held = held.as_deref().unwrap_or_default(),
+                        "a landing waits on a held conflict resolver; its grace restarts"
+                    );
                     land_conflict::start_grace(job);
                     persist(pool, job).await
                 }
@@ -794,6 +814,73 @@ mod auto_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A waiting landing whose grace is long over is not asked about while the resolver is held:
+    /// the kill switch stops the resolver from starting anything, so "nobody picked it up" would
+    /// be a statement about the switch and not about the conflict.
+    #[tokio::test]
+    async fn landing_grace_does_not_run_while_the_resolver_is_held() {
+        let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(600),
+        )
+        .await;
+        let at = "2020-01-01T00:00:00+00:00";
+        let mut job = TreeJob {
+            id: "ry-held".to_owned(),
+            root_node_id: "ry-held-root".to_owned(),
+            project_id: None,
+            feature_branch: Some("feat/ry".to_owned()),
+            goal: "Retry it".to_owned(),
+            state: "open".to_owned(),
+            manifest: crate::tree_job::model::Manifest::new(
+                "ry-held",
+                "feat/ry",
+                "Retry it",
+                "C:/nowhere",
+                &[],
+            ),
+            contract: None,
+            created_at: at.to_owned(),
+            updated_at: at.to_owned(),
+        };
+        let aged = (Utc::now() - chrono::Duration::minutes(16)).to_rfc3339();
+        job.manifest.extra.insert("land_id".to_owned(), json!(1));
+        job.manifest
+            .extra
+            .insert(LAND_ESCALATED_SINCE.to_owned(), json!(aged.clone()));
+        job.manifest
+            .extra
+            .insert(LAND_ESCALATED_REQUEST.to_owned(), json!(1));
+        store::save(&state.pool, &job).await.unwrap();
+        crate::governance::autopilot::set_kill_switch(&state.pool, true)
+            .await
+            .unwrap();
+
+        let mut parks = Vec::new();
+        after_settle(
+            &state,
+            &mut job,
+            LandSettlement::NotLanded {
+                reason: "the landing conflicts".to_owned(),
+            },
+            &mut parks,
+        )
+        .await
+        .unwrap();
+
+        assert!(parks.is_empty(), "the owner is not asked: {parks:?}");
+        assert!(
+            job.manifest.extra.contains_key("land_id"),
+            "the landing keeps waiting for the resolver"
+        );
+        let stamp = job.manifest.extra[LAND_ESCALATED_SINCE]
+            .as_str()
+            .expect("the wait is still stamped")
+            .to_owned();
+        assert_ne!(stamp, aged, "the grace starts again");
+        assert!(!overdue(&stamp, RESOLVER_GRACE));
+    }
 
     #[test]
     fn infrastructure_failures_are_load_reasons() {
