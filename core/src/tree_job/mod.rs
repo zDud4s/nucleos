@@ -37,6 +37,7 @@ pub mod nested_prompt;
 pub mod nesting;
 #[cfg(test)]
 mod nesting_e2e;
+mod manifest_cache;
 mod no_change;
 pub mod node_run;
 pub mod obsolete;

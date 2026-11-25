@@ -406,6 +406,7 @@ the contract, not a snapshot.
 | `node_scope.rs` | The scope fence of a work node: the PreToolUse hook refuses a `Write`/`Edit`/`MultiEdit`/`NotebookEdit` by a run behind a `running` node to a file inside its worktree that none of the node's `owned_paths` globs nor the shared list (`DEFAULT_SHARED_FILES`, or `shared_files` in `speed.yaml`) covers, with a sentence pointing at `task_report` and `node_update widen_paths`. Fail-open: no node, no globs, a path outside the worktree or a read error lets the call through. Shell edits (`sed -i`) are not seen; the land gate and containment still apply. |
 | `tree_job/mod.rs` | Tree jobs (migration 0262): the daemon-side driver of a tree of work nodes, from manifest to landing. Module root; declares the submodules and holds no logic. |
 | `tree_job/model.rs` | The durable tree manifest: the serde port of `tree_state.py`'s branch and manifest shapes. |
+| `tree_job/manifest_cache.rs` | A process-wide cache of parsed tree jobs for `store::load`, valid while the job's `tree_job_rev.rev` (bumped by triggers on every write path) is unchanged; it saves the 260 KB manifest read and parse of the driver tick's repeated loads. |
 | `tree_job/store.rs` | Durable storage of tree jobs: one `tree_jobs` row per job, with its manifest as JSON text. |
 | `tree_job/report.rs` | A node's report: parse it, list what makes it unacceptable, and render it as a handoff. No database. |
 | `tree_job/commands.rs` | The closed list of heavy commands the daemon runs for a leaf, scoped to its branch; anything outside it parks the node. |
