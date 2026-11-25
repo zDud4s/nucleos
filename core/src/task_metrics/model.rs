@@ -99,7 +99,10 @@ fn opens_with(prompt: &str, phrase: &str) -> bool {
     };
     // A phrase that ends in punctuation already closes the word.
     phrase.ends_with(|c: char| !c.is_alphanumeric())
-        || rest.chars().next().is_none_or(|next| !next.is_alphanumeric())
+        || rest
+            .chars()
+            .next()
+            .is_none_or(|next| !next.is_alphanumeric())
 }
 
 /// The kind of an owner prompt, or `None` when it matches no phrase (a new instruction, not an
@@ -162,9 +165,18 @@ mod tests {
     #[test]
     fn classifies_by_opening_phrase_at_a_word_boundary() {
         let v = vocab();
-        assert_eq!(classify_prompt("Status?", &v), Some(InterventionKind::StatusPing));
-        assert_eq!(classify_prompt("  YES", &v), Some(InterventionKind::Approval));
-        assert_eq!(classify_prompt("no, use X", &v), Some(InterventionKind::Correction));
+        assert_eq!(
+            classify_prompt("Status?", &v),
+            Some(InterventionKind::StatusPing)
+        );
+        assert_eq!(
+            classify_prompt("  YES", &v),
+            Some(InterventionKind::Approval)
+        );
+        assert_eq!(
+            classify_prompt("no, use X", &v),
+            Some(InterventionKind::Correction)
+        );
         assert_eq!(
             classify_prompt("use the other path", &v),
             Some(InterventionKind::Unblock)

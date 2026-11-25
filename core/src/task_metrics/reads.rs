@@ -86,20 +86,22 @@ pub async fn window_metrics(
     };
     let tasks: Vec<TaskRow> = rows
         .into_iter()
-        .filter_map(|(id, class, requested, integrated, tokens, cost_usd, memory)| {
-            let (requested, integrated) = (parse(&requested)?, parse(&integrated)?);
-            if integrated < from || integrated >= to {
-                return None;
-            }
-            Some(TaskRow {
-                id,
-                class: SizeClass::parse(&class)?,
-                duration_secs: (integrated - requested).num_milliseconds() as f64 / 1000.0,
-                tokens,
-                cost_usd,
-                memory_in_budget: memory,
-            })
-        })
+        .filter_map(
+            |(id, class, requested, integrated, tokens, cost_usd, memory)| {
+                let (requested, integrated) = (parse(&requested)?, parse(&integrated)?);
+                if integrated < from || integrated >= to {
+                    return None;
+                }
+                Some(TaskRow {
+                    id,
+                    class: SizeClass::parse(&class)?,
+                    duration_secs: (integrated - requested).num_milliseconds() as f64 / 1000.0,
+                    tokens,
+                    cost_usd,
+                    memory_in_budget: memory,
+                })
+            },
+        )
         .collect();
 
     let counts: Vec<(String, String, i64)> = sqlx::query_as(
@@ -141,7 +143,10 @@ pub async fn window_metrics(
                 mean_duration_secs: durations.iter().sum::<f64>() / n,
                 mean_tokens: group.iter().map(|t| t.tokens as f64).sum::<f64>() / n,
                 mean_cost_usd: group.iter().map(|t| t.cost_usd).sum::<f64>() / n,
-                memory_known: group.iter().filter(|t| t.memory_in_budget.is_some()).count() as i64,
+                memory_known: group
+                    .iter()
+                    .filter(|t| t.memory_in_budget.is_some())
+                    .count() as i64,
                 memory_in_budget: group
                     .iter()
                     .filter(|t| t.memory_in_budget == Some(1))
@@ -160,7 +165,9 @@ mod tests {
     use super::*;
 
     fn at(value: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(value).unwrap().with_timezone(&Utc)
+        DateTime::parse_from_rfc3339(value)
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     async fn task(
@@ -211,18 +218,63 @@ mod tests {
     async fn aggregates_the_four_metrics_per_size_bucket() {
         let pool = crate::testdb::fresh_pool().await;
         // Medium: 1h, 2h and 6h tasks.
-        task(&pool, "a", "medium", "2026-11-01T10:00:00Z", Some("2026-11-01T11:00:00Z"), 100, 1.0, Some(1)).await;
-        task(&pool, "b", "medium", "2026-11-01T10:00:00Z", Some("2026-11-01T12:00:00Z"), 300, 3.0, Some(0)).await;
-        task(&pool, "c", "medium", "2026-11-01T10:00:00Z", Some("2026-11-01T16:00:00Z"), 200, 2.0, None).await;
+        task(
+            &pool,
+            "a",
+            "medium",
+            "2026-11-01T10:00:00Z",
+            Some("2026-11-01T11:00:00Z"),
+            100,
+            1.0,
+            Some(1),
+        )
+        .await;
+        task(
+            &pool,
+            "b",
+            "medium",
+            "2026-11-01T10:00:00Z",
+            Some("2026-11-01T12:00:00Z"),
+            300,
+            3.0,
+            Some(0),
+        )
+        .await;
+        task(
+            &pool,
+            "c",
+            "medium",
+            "2026-11-01T10:00:00Z",
+            Some("2026-11-01T16:00:00Z"),
+            200,
+            2.0,
+            None,
+        )
+        .await;
         // Small, in the window.
-        task(&pool, "d", "small", "2026-11-02T10:00:00Z", Some("2026-11-02T10:30:00Z"), 10, 0.1, Some(1)).await;
+        task(
+            &pool,
+            "d",
+            "small",
+            "2026-11-02T10:00:00Z",
+            Some("2026-11-02T10:30:00Z"),
+            10,
+            0.1,
+            Some(1),
+        )
+        .await;
         intervene(&pool, "a", "status_ping", 2).await;
         intervene(&pool, "b", "approval", 1).await;
         intervene(&pool, "b", "correction", 1).await;
 
-        let window = window_metrics(&pool, "p", at("2026-11-01T00:00:00Z"), at("2026-11-03T00:00:00Z"))
-            .await
-            .unwrap();
+        let window = window_metrics(
+            &pool,
+            "p",
+            at("2026-11-01T00:00:00Z"),
+            at("2026-11-03T00:00:00Z"),
+        )
+        .await
+        .unwrap();
         assert_eq!(window.total_tasks(), 4);
         assert_eq!(window.buckets.len(), 2);
 
@@ -235,8 +287,14 @@ mod tests {
         assert_eq!((medium.memory_known, medium.memory_in_budget), (2, 1));
         assert_eq!(medium.interventions, 4);
         assert!((medium.interventions_per_task - 4.0 / 3.0).abs() < 1e-9);
-        assert_eq!(medium.interventions_by_kind[&InterventionKind::StatusPing], 2);
-        assert_eq!(medium.interventions_by_kind[&InterventionKind::Correction], 1);
+        assert_eq!(
+            medium.interventions_by_kind[&InterventionKind::StatusPing],
+            2
+        );
+        assert_eq!(
+            medium.interventions_by_kind[&InterventionKind::Correction],
+            1
+        );
 
         let small = window.bucket(SizeClass::Small).unwrap();
         assert_eq!(small.tasks, 1);
@@ -247,18 +305,58 @@ mod tests {
     #[tokio::test]
     async fn window_is_half_open_and_skips_open_tasks() {
         let pool = crate::testdb::fresh_pool().await;
-        task(&pool, "in", "small", "2026-11-01T10:00:00Z", Some("2026-11-02T00:00:00Z"), 1, 0.0, None).await;
-        task(&pool, "out", "small", "2026-11-01T10:00:00Z", Some("2026-11-03T00:00:00Z"), 1, 0.0, None).await;
-        task(&pool, "open", "small", "2026-11-01T10:00:00Z", None, 1, 0.0, None).await;
+        task(
+            &pool,
+            "in",
+            "small",
+            "2026-11-01T10:00:00Z",
+            Some("2026-11-02T00:00:00Z"),
+            1,
+            0.0,
+            None,
+        )
+        .await;
+        task(
+            &pool,
+            "out",
+            "small",
+            "2026-11-01T10:00:00Z",
+            Some("2026-11-03T00:00:00Z"),
+            1,
+            0.0,
+            None,
+        )
+        .await;
+        task(
+            &pool,
+            "open",
+            "small",
+            "2026-11-01T10:00:00Z",
+            None,
+            1,
+            0.0,
+            None,
+        )
+        .await;
 
-        let window = window_metrics(&pool, "p", at("2026-11-02T00:00:00Z"), at("2026-11-03T00:00:00Z"))
-            .await
-            .unwrap();
+        let window = window_metrics(
+            &pool,
+            "p",
+            at("2026-11-02T00:00:00Z"),
+            at("2026-11-03T00:00:00Z"),
+        )
+        .await
+        .unwrap();
         assert_eq!(window.total_tasks(), 1, "only `in` lands in [from, to)");
 
-        let empty = window_metrics(&pool, "other", at("2026-11-01T00:00:00Z"), at("2026-12-01T00:00:00Z"))
-            .await
-            .unwrap();
+        let empty = window_metrics(
+            &pool,
+            "other",
+            at("2026-11-01T00:00:00Z"),
+            at("2026-12-01T00:00:00Z"),
+        )
+        .await
+        .unwrap();
         assert!(empty.buckets.is_empty());
     }
 }

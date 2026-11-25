@@ -5,7 +5,7 @@
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-use super::model::{classify_prompt, InterventionKind, InterventionVocab, SizeClass};
+use super::model::{InterventionKind, InterventionVocab, SizeClass, classify_prompt};
 use crate::tree_cost::ledger::tree_cost;
 
 /// The size of the project's memory against its budget at one moment, in tokens.
@@ -58,8 +58,10 @@ pub async fn ingest_trees(
         .fetch_one(pool)
         .await?;
         let cost = tree_cost(pool, root_id, now).await?;
-        let tokens =
-            cost.input_tokens + cost.output_tokens + cost.cache_read_tokens + cost.cache_creation_tokens;
+        let tokens = cost.input_tokens
+            + cost.output_tokens
+            + cost.cache_read_tokens
+            + cost.cache_creation_tokens;
         let memory_flag = integrated_at
             .as_ref()
             .and(memory)
@@ -299,7 +301,10 @@ mod tests {
         insert_leaves(&pool, "root-j1", 3).await;
         land(&pool, "s1", "j1", T1).await;
 
-        let memory = Some(MemorySnapshot { tokens: 900, budget: 2000 });
+        let memory = Some(MemorySnapshot {
+            tokens: 900,
+            budget: 2000,
+        });
         assert_eq!(ingest_trees(&pool, "p", memory, at(NOW)).await.unwrap(), 2);
 
         let row: (String, String, String, Option<String>, Option<i64>) = sqlx::query_as(
@@ -337,13 +342,29 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         insert_job(&pool, "j1", "p", T0).await;
         land(&pool, "s1", "j1", T1).await;
-        ingest_trees(&pool, "p", Some(MemorySnapshot { tokens: 5000, budget: 2000 }), at(NOW))
-            .await
-            .unwrap();
+        ingest_trees(
+            &pool,
+            "p",
+            Some(MemorySnapshot {
+                tokens: 5000,
+                budget: 2000,
+            }),
+            at(NOW),
+        )
+        .await
+        .unwrap();
         // A later pass with a healthy memory does not turn the flag round.
-        ingest_trees(&pool, "p", Some(MemorySnapshot { tokens: 10, budget: 2000 }), at(NOW))
-            .await
-            .unwrap();
+        ingest_trees(
+            &pool,
+            "p",
+            Some(MemorySnapshot {
+                tokens: 10,
+                budget: 2000,
+            }),
+            at(NOW),
+        )
+        .await
+        .unwrap();
         let flag: Option<i64> =
             sqlx::query_scalar("SELECT memory_in_budget FROM task_metrics WHERE id = 'j1'")
                 .fetch_one(&pool)
@@ -368,24 +389,59 @@ mod tests {
             ..InterventionVocab::default()
         };
 
-        let inside = ingest_prompt(&pool, "p", "status?", at("2026-11-01T11:00:00+00:00"), "m1", &vocab)
-            .await
-            .unwrap();
+        let inside = ingest_prompt(
+            &pool,
+            "p",
+            "status?",
+            at("2026-11-01T11:00:00+00:00"),
+            "m1",
+            &vocab,
+        )
+        .await
+        .unwrap();
         assert_eq!(inside, Some(InterventionKind::StatusPing));
         // Replay: same source_ref adds nothing.
-        ingest_prompt(&pool, "p", "status?", at("2026-11-01T11:00:00+00:00"), "m1", &vocab)
-            .await
-            .unwrap();
+        ingest_prompt(
+            &pool,
+            "p",
+            "status?",
+            at("2026-11-01T11:00:00+00:00"),
+            "m1",
+            &vocab,
+        )
+        .await
+        .unwrap();
         // After the integration, before the request, not an intervention: nothing recorded.
-        let late = ingest_prompt(&pool, "p", "status?", at("2026-11-01T13:00:00+00:00"), "m2", &vocab)
-            .await
-            .unwrap();
-        let early = ingest_prompt(&pool, "p", "status?", at("2026-11-01T09:00:00+00:00"), "m3", &vocab)
-            .await
-            .unwrap();
-        let plain = ingest_prompt(&pool, "p", "build it", at("2026-11-01T11:00:00+00:00"), "m4", &vocab)
-            .await
-            .unwrap();
+        let late = ingest_prompt(
+            &pool,
+            "p",
+            "status?",
+            at("2026-11-01T13:00:00+00:00"),
+            "m2",
+            &vocab,
+        )
+        .await
+        .unwrap();
+        let early = ingest_prompt(
+            &pool,
+            "p",
+            "status?",
+            at("2026-11-01T09:00:00+00:00"),
+            "m3",
+            &vocab,
+        )
+        .await
+        .unwrap();
+        let plain = ingest_prompt(
+            &pool,
+            "p",
+            "build it",
+            at("2026-11-01T11:00:00+00:00"),
+            "m4",
+            &vocab,
+        )
+        .await
+        .unwrap();
         assert_eq!((late, early, plain), (None, None, None));
 
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_interventions")

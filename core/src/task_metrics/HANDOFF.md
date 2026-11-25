@@ -1,34 +1,31 @@
-# Report
+# Node Handoff
 
 Node ID: 455fdddf-c069-4e8f-9757-ff63a437ca76
 Root ID: 1ddbddfc-02b1-4511-90ca-44f2c6a42444
-Status: done
+Status: blocked
 Role: leaf
-Outcome: done
+Outcome: blocked
 Contract used: none
 
 ## Summary
+Decisions affecting siblings: none. The task_metrics module (model, ingest, reads, migration 0306) is written and committed. The gate (module_map) needs `pub mod task_metrics;` in core/src/lib.rs and 4 rows in core/MODULE_MAP.md. Both are owned by running sibling tuner-memory: edit hook blocks me, widen_paths gives 409, task_report is refused in autonomous runs. `.nucleos-report.md` is also blocked by the hook, so this handoff lives here.
 
-Decisions affecting siblings: migration 0306 (`task_metrics`, `task_interventions`); API in `core/src/task_metrics/`: `ingest::{ingest_trees, ingest_prompt, ingest_devtime_corrections}`, `reads::window_metrics`, `model::{SizeClass, InterventionKind, InterventionVocab, classify_prompt}`.
+## What was done
+- Re-verified the state in the rescue run; no edit in my owned paths fixes the gate.
 
-No task entity existed, so a task = a tree job: request = `tree_jobs.created_at`, integration = `specs.landed_at`, size class from leaf count, tokens/cost from `tree_cost`, corrections from devtime; other intervention kinds via `ingest_prompt` with a caller-supplied vocabulary. Memory flag set once at first integration from a caller snapshot. Reads: per-window, per-size-class aggregates of the four metrics. Generic, no project key.
+## Decisions
+- none
 
-BLOCKER (outside owned paths): `core/src/lib.rs` needs `pub mod task_metrics;` (before `pub mod tree_cost;`) and `core/MODULE_MAP.md` needs 4 rows (`task_metrics/mod.rs`, `model.rs`, `ingest.rs`, `reads.rs`). Both are owned by sibling `tuner-memory`; widen_paths was refused (409) and task_report is unavailable to autonomous runs. Until a parent adds them, the module is not compiled and check_invariants reports the 4 missing MODULE_MAP rows. `.nucleos-report.md` was also refused (owned by the sibling), so this handoff lives in this file. Nothing was compiled.
+## Files touched
+- core/src/task_metrics/HANDOFF.md
 
-## Validation
+## Commands for the root
+- Add `pub mod task_metrics;` before `pub mod tree_cost;` in core/src/lib.rs.
+- Add rows for task_metrics/mod.rs, model.rs, ingest.rs, reads.rs to core/MODULE_MAP.md (before the `themes.rs` row, ~line 283).
+- Then: cargo test -p nucleos-daemon module_map::the_module_map_matches_the_files_on_disk ; cargo test -p nucleos-core --lib task_metrics
 
-- `python scripts/heavy.py --agent leaf-455fdddf-c069-4e8f-9757-ff63a437ca76 cargo fmt -p nucleos-core`: ran (output tail empty).
-- `python scripts/check_invariants.py`: reported only the 4 missing MODULE_MAP rows for task_metrics.
-- Cargo test to run once lib.rs is registered: `cargo test -p nucleos-core task_metrics`
+## Open items / next step
+Apply the two edits (parent or tuner-memory), then re-run the gate.
 
-## Risks
-
-Never compiled; sqlx tuple typings and the reads test helper (clippy too_many_arguments) may need a touch-up.
-
-## Assumptions
-
-`work_nodes.root_id` = `tree_jobs.root_node_id` and `tree_jobs.project_id` populated (unverified). Toolchain 1.97.1, so `Option::is_none_or` is available.
-
-## Pending deletions
-
-`core/src/task_metrics/HANDOFF.md` (this file, once read).
+## Blocked reason
+core/src/lib.rs and core/MODULE_MAP.md are owned by running sibling tuner-memory; no ticket could be filed.
