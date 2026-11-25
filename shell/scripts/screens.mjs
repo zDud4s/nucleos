@@ -18,7 +18,7 @@
  *
  * Server: starts Vite's dev server on the preview config (the app's config with `invoke` aliased
  * away), or reuses one already answering on that port, or the one given with `--url`.
- * Theme: the app has no switch, it follows `prefers-color-scheme`; dark is its base and the default.
+ * Theme: System, Light or Dark (System follows `prefers-color-scheme`); dark is its base and the default.
  * Output: never inside the repo. Default `<dev home>/scratch/ui-screens/<timestamp>/`.
  */
 
