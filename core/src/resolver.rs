@@ -41,6 +41,13 @@ pub async fn legacy_cleanup(pool: &sqlx::SqlitePool) {
 /// latency on a conflict costs nothing next to a launch nobody wanted.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How often the loop looks for an escalated conflict nobody has picked up yet, between full ticks.
+/// A tick of that look is `launch_once` alone, which is one indexed read when there is nothing to
+/// do; the minute-long cadence above stays for every other pass, which can touch git. Escalations
+/// are written by several paths, so polling this cheaply is what cuts the pickup latency without
+/// threading a wake-up through all of them.
+const LAUNCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Looks for conflicts to resolve, forever. Spawned once by `main.rs`.
 ///
 /// Five passes on one tick, and they are separate because they are about different rows at
@@ -61,33 +68,43 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// because of work that is about to be cancelled for being pointless.
 pub async fn run_resolution_loop(state: AppState) {
     let mut interval = tokio::time::interval(POLL_INTERVAL);
+    let mut launch_interval = tokio::time::interval(LAUNCH_POLL_INTERVAL);
     let mut refused = Refusals::default();
     loop {
-        interval.tick().await;
-        // Steps that only read and then write one self-contained row are bounded, so a wedged one
-        // costs its own tick and not the loop. `cancel_settled` (aborts a run, then writes the
-        // feed), `launch_once` (mints a run row and spawns an agent) and `land_finished` (enqueues
-        // a vcs request across several statements) are NOT wrapped: dropping their future at an
-        // await point could leave a half-cancelled run, a run row without its agent, or a
-        // half-landed request. They keep their own inner deadlines.
-        cancel_settled(&state).await;
-        step_with_timeout("release_unfinished", release_unfinished(&state.pool)).await;
-        step_with_timeout("open_conflict_tickets", open_conflict_tickets(&state.pool)).await;
-        launch_once(&state).await;
-        land_finished(&state.pool, &mut refused).await;
-        step_with_timeout("record_discards", record_discards(&state.pool)).await;
-        step_with_timeout("settle_moot", settle_moot(&state.pool)).await;
-        step_with_timeout(
-            "close_settled_conflicts",
-            crate::task_claims::autoclose::close_settled_conflicts(&state.pool),
-        )
-        .await;
-        step_with_timeout(
-            "scan_direct_writes",
-            crate::task_claims::direct_write::scan_all(&state.pool),
-        )
-        .await;
+        tokio::select! {
+            _ = interval.tick() => full_tick(&state, &mut refused).await,
+            _ = launch_interval.tick() => {
+                launch_once(&state).await;
+            }
+        }
     }
+}
+
+/// One full pass of the resolution loop.
+async fn full_tick(state: &AppState, refused: &mut Refusals) {
+    // Steps that only read and then write one self-contained row are bounded, so a wedged one
+    // costs its own tick and not the loop. `cancel_settled` (aborts a run, then writes the
+    // feed), `launch_once` (mints a run row and spawns an agent) and `land_finished` (enqueues
+    // a vcs request across several statements) are NOT wrapped: dropping their future at an
+    // await point could leave a half-cancelled run, a run row without its agent, or a
+    // half-landed request. They keep their own inner deadlines.
+    cancel_settled(state).await;
+    step_with_timeout("release_unfinished", release_unfinished(&state.pool)).await;
+    step_with_timeout("open_conflict_tickets", open_conflict_tickets(&state.pool)).await;
+    launch_once(state).await;
+    land_finished(&state.pool, refused).await;
+    step_with_timeout("record_discards", record_discards(&state.pool)).await;
+    step_with_timeout("settle_moot", settle_moot(&state.pool)).await;
+    step_with_timeout(
+        "close_settled_conflicts",
+        crate::task_claims::autoclose::close_settled_conflicts(&state.pool),
+    )
+    .await;
+    step_with_timeout(
+        "scan_direct_writes",
+        crate::task_claims::direct_write::scan_all(&state.pool),
+    )
+    .await;
 }
 
 /// Longest one bounded step of a tick may run before it is abandoned until the next tick.
@@ -600,7 +617,7 @@ async fn launch_once(state: &AppState) -> Option<i64> {
         // attempt and the next tick asks again. Not a warning — a busy project deferring its own
         // resolution is the documented consequence of charging a resolution a slot.
         Err(crate::execution::runs::CreateRunError::Busy) => {
-            tracing::info!(
+            tracing::debug!(
                 vcs_request_id = candidate.id,
                 project_id = %candidate.project_id,
                 "resolver: the project is full; its conflict waits for a slot"
@@ -838,10 +855,14 @@ fn resolution_prompt(source: &str, target: &str, output_tail: Option<&str>) -> S
          - Never assign PATH, RUSTUP_HOME or CARGO_HOME, and do not go looking for tools. `cargo` and \
          `git` are already on PATH; an assignment to one of those variables is held for a person to \
          approve, and a resolution that stops there is one nobody gets the benefit of.\n\
-         - Run ONE shell command at a time. No `&&` chains, no `;` between commands, no pipes, no `$(...)` — the classifier \
-         holds compound shell for a person to approve, and a resolution that stops to be approved \
-         for a `git log` is one nobody gets the benefit of. This costs you a few extra calls and \
+         - Resolve conflict markers with the Edit tool (or Write), never with a shell heredoc, \
+         `sed -i` or a script: a file edit is not a shell command and needs nobody's approval.\n\
+         - Run ONE simple shell command at a time. No `&&` chains, no `;` between commands, no pipes, no `$(...)` — the classifier \
+         holds compound shell, and nobody is awake to approve it: it is refused, and a resolution \
+         that stops there is one nobody gets the benefit of. This costs you a few extra calls and \
          saves the whole run.\n\
+         - Before you commit, run `python scripts/check_invariants.py` as the final check, and fix \
+         what it reports.\n\
          \n\
          If the two sides genuinely cannot be reconciled — contradictory intent, not merely awkward \
          — stop and say so instead of committing a guess. Leaving it for a person is a correct \

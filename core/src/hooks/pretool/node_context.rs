@@ -82,6 +82,20 @@ pub(super) async fn is_tree_run(state: &AppState, run_id: i64) -> bool {
     answer.is_some()
 }
 
+/// The sentence a conflict resolver run gets instead of a park nobody would answer in time.
+pub(super) const RESOLVER_RUN_CANNOT_WAIT_FOR_APPROVAL: &str = "this run resolves a merge conflict unattended, so it cannot wait for an approval and nothing      is waiting on one. Edit conflicted files with the Edit tool, not shell heredocs or `sed -i`,      and run one simple command at a time inside this worktree. If the action is truly needed, stop      and say why in your final message.";
+
+/// Whether the run is the resolver of an escalated merge. Fails closed like `is_tree_run`.
+pub(super) async fn is_resolution_run(state: &AppState, run_id: i64) -> bool {
+    let answer: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM vcs_requests WHERE resolution_run_id = ? LIMIT 1")
+            .bind(run_id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+    answer.is_some()
+}
+
 /// What a node run in its warn band is told, so it splits before the hard limit refuses every
 /// other tool. `None` for a run without a node or below the warn band.
 pub(super) async fn warn_hint(state: &AppState, run_id: i64) -> Option<String> {
