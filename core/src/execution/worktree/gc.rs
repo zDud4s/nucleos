@@ -552,5 +552,11 @@ pub async fn run_gc(pool: SqlitePool) {
     loop {
         interval.tick().await;
         gc_pass(&pool, Utc::now(), retention(), GC_BACKOFF).await;
+        // Tree-node worktrees (`.claude/worktrees`) have no `worktrees` row, so `gc_pass` never
+        // sees them; the tree's own manifests say which are finished.
+        let swept = crate::tree_job::open::sweep_finished_worktrees(&pool, ORPHAN_MIN_AGE).await;
+        if swept > 0 {
+            tracing::info!(swept, "collected finished tree worktrees");
+        }
     }
 }

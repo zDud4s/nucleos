@@ -20,6 +20,9 @@ impl ProviderAdapter for CodexAdapter {
     fn provider(&self) -> &'static str {
         "openai"
     }
+    fn run_brake_applies(&self) -> bool {
+        false
+    }
     fn account_env(&self, account: &Account) -> Vec<(String, String)> {
         match &account.credential_locator {
             Some(dir) => vec![("CODEX_HOME".to_owned(), dir.clone())],

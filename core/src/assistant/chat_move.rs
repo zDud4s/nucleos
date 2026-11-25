@@ -167,7 +167,7 @@ mod tests {
                 ("question 4".to_owned(), "answer 4".to_owned()),
             ]
         );
-        let sent = crate::assistant::send::replayed_after(None, &tail, "and now?");
+        let sent = crate::assistant::history::replayed_after(None, &tail, "and now?");
         let at = |needle: &str| {
             sent.find(needle)
                 .unwrap_or_else(|| panic!("{needle} in {sent}"))

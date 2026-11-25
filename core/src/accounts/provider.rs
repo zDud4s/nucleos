@@ -57,6 +57,10 @@ pub enum LoginEvent {
 pub trait ProviderAdapter: Send + Sync {
     fn engine(&self) -> &'static str;
     fn provider(&self) -> &'static str;
+    /// Whether the run limit brake gates this engine's runs. Default: yes.
+    fn run_brake_applies(&self) -> bool {
+        true
+    }
     /// Env that makes the process use `account`. MUST be empty when `credential_locator` is None,
     /// so one account per provider launches exactly as before the pool.
     fn account_env(&self, account: &Account) -> Vec<(String, String)>;
