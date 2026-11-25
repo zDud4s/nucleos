@@ -1,4 +1,4 @@
-//! The central's `context_log` (migration 0332): the one writer of the append-only log a node pulls
+//! The central's `context_log` (migration 0334): the one writer of the append-only log a node pulls
 //! from. Entries and file versions both go through `log_insert`, so there is a single insert.
 
 use sqlx::SqliteConnection;
