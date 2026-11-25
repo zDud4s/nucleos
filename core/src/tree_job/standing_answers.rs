@@ -133,7 +133,8 @@ async fn settle(
                 return Ok(());
             }
             if kind == Standing::NoChange {
-                let text = "Drop the branch: it produced no change (standing answer, auto_default).";
+                let text =
+                    "Drop the branch: it produced no change (standing answer, auto_default).";
                 return answer(decisions::answer_dropping(pool, id, text, ORIGIN).await);
             }
             let files = files_named_in(question);
@@ -142,7 +143,11 @@ async fn settle(
             }
             let taken = owned_by_working_sibling(job.manifest.branches.values(), &node_id, &files);
             if !taken.is_empty() {
-                tracing::info!(decision = id, ?taken, "fence left to the owner: a sibling owns them");
+                tracing::info!(
+                    decision = id,
+                    ?taken,
+                    "fence left to the owner: a sibling owns them"
+                );
                 return Ok(());
             }
             let text = format!(
@@ -214,11 +219,19 @@ mod tests {
             Some(Standing::NoChange)
         );
         assert_eq!(
-            classify("Ticket #5 k t was launched twice and nobody fixed it. Pick an owner or close it."),
+            classify(
+                "Ticket #5 k t was launched twice and nobody fixed it. Pick an owner or close it."
+            ),
             Some(Standing::TicketLaunchedTwice)
         );
-        assert_eq!(classify("node n1 reported blocked; how should it go on?"), None);
-        assert_eq!(classify("gate failed after 4 automatic fixes and a rescue run"), None);
+        assert_eq!(
+            classify("node n1 reported blocked; how should it go on?"),
+            None
+        );
+        assert_eq!(
+            classify("gate failed after 4 automatic fixes and a rescue run"),
+            None
+        );
     }
 
     #[test]
