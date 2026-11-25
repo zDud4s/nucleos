@@ -2076,7 +2076,7 @@ mod tests {
         // classifier is right to hold compound shell; the resolver is the one run that cannot afford
         // to be held, so it is told to spend the extra calls instead.
         assert!(
-            prompt.contains("ONE shell command at a time"),
+            prompt.contains("ONE simple shell command at a time"),
             "the resolver's autonomy is what compound shell costs, and the prompt is where that is \
              cheapest to avoid"
         );
