@@ -1657,6 +1657,44 @@ pub mod tests {
         assert_eq!(wait_for_job_mcp(&runner).await, (None, None, None));
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_plain_worktree_run_gets_a_box_limited_to_verify_verify_status_and_record() {
+        let _env_lock = crate::execution::worktree::test_env_lock();
+        let wt_root = space_free_tempdir("nucleos-runs-plain-mcp-wt-");
+        let _env = WorktreeRootEnv::set(wt_root.path());
+        let (_repo_container, repo) = init_contained_repo("nucleos-runs-plain-mcp-");
+        let (state, runner) =
+            test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
+        advance_run_ids_past(&state.pool, 30_000).await;
+        let project_root = repo.to_string_lossy().into_owned();
+
+        create_worktree_run(&state, "plain", "proj", &project_root)
+            .await
+            .expect("the run is created");
+
+        let (path, launched_job, launched_tools) = wait_for_job_mcp(&runner).await;
+        assert!(path.is_some(), "a plain worktree run gets an MCP config");
+        assert_eq!(launched_job, None, "it belongs to no job");
+        assert_eq!(
+            launched_tools,
+            Some(vec![
+                "record".to_owned(),
+                "verify".to_owned(),
+                "verify_status".to_owned()
+            ])
+        );
+        // Bound to the run's own worktree, which is where the CLI starts.
+        let cwd = runner.last_cwd.lock().unwrap().clone().expect("a cwd");
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.unwrap()).unwrap()).unwrap();
+        let args = config["mcpServers"]["nucleos"]["args"].as_array().unwrap();
+        assert!(args.iter().any(|arg| arg == "worktree"));
+        assert!(
+            args.iter()
+                .any(|arg| arg.as_str() == Some(cwd.to_string_lossy().as_ref()))
+        );
+    }
+
     #[test]
     fn the_job_node_config_file_is_removed_when_the_run_ends() {
         let run_id = 8_200_003;
@@ -2088,6 +2126,37 @@ pub mod tests {
             0,
             "zero is a number, not an absent parameter"
         );
+    }
+
+    /// A prompt that names the verify tool warns for a run that will not have it (shadow, real,
+    /// triage), stays quiet for a plain `worktree` run that does, and for a prompt that never
+    /// names the tool; an empty list is left out of the response body.
+    #[test]
+    fn create_run_warns_only_when_the_prompt_names_a_tool_the_run_lacks() {
+        let prompt = "finish, then call mcp__nucleos__verify";
+        let shadow = create_run_warnings(prompt, "shadow");
+        assert_eq!(shadow.len(), 1, "{shadow:?}");
+        assert!(shadow[0].contains("`shadow` run"), "{shadow:?}");
+        assert!(shadow[0].contains("after the run exits"), "{shadow:?}");
+        assert_eq!(
+            create_run_warnings("use the `verify` tool", "real").len(),
+            1
+        );
+        assert!(create_run_warnings(prompt, "worktree").is_empty());
+        assert!(create_run_warnings("fix the bug", "shadow").is_empty());
+
+        let quiet = serde_json::to_value(CreateRunResponse {
+            id: 1,
+            warnings: Vec::new(),
+        })
+        .unwrap();
+        assert!(quiet.get("warnings").is_none(), "{quiet}");
+        let loud = serde_json::to_value(CreateRunResponse {
+            id: 1,
+            warnings: shadow,
+        })
+        .unwrap();
+        assert_eq!(loud["warnings"].as_array().unwrap().len(), 1, "{loud}");
     }
 
     async fn create_run_via_http(app: &Router, prompt: &str) -> CreateRunResponse {

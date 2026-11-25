@@ -556,7 +556,7 @@ pub(super) async fn pretooluse_decision_from(
         );
         return Json(Decision {
             decision: "deny".to_owned(),
-            reason: VERIFY_GUARD_REFUSAL.to_owned(),
+            reason: verify_guard_refusal(&mode).to_owned(),
         });
     }
 
