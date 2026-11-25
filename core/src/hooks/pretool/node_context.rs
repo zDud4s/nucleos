@@ -59,9 +59,9 @@ async fn node_verdict(
 
 /// The sentence a tree run gets instead of a park nobody would ever answer.
 pub(super) const TREE_RUN_CANNOT_WAIT_FOR_APPROVAL: &str = "this run belongs to an autonomous tree job, so it cannot wait for an approval nobody will \
-     answer, and nothing is waiting on one. Write files inside your worktree with the Write tool, \
-     not with shell redirects. If the action is truly needed, close the node as blocked and give \
-     the reason.";
+     answer, and nothing is waiting on one. Retry first: edit files with the Edit or Write \
+     tool instead of shell redirects, and run one simple command per call (no `cd &&` chains). \
+     Close the node as blocked only if no permitted route exists, and give the reason.";
 
 /// Whether the run works for a node of a tree job (a branch node bound to the job, or the job's
 /// root). Such a run is refused rather than parked: nothing answers a tree run's park, and
