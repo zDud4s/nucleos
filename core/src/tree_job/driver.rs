@@ -37,7 +37,9 @@ use super::landing::{
 };
 use super::merge_recovery;
 use super::model::{JOB_TERMINAL_STATE, Manifest};
-use super::no_change::{NO_CHANGE_KEY, parked_as_no_change};
+#[cfg(test)]
+use super::no_change::NO_CHANGE_KEY;
+use super::no_change::parked_as_no_change;
 use super::open::{FIX_PREFIX, relaunch_node, run_is_live};
 use super::relaunch::{budget_refusal, refusal_question};
 use super::rescue;
@@ -49,6 +51,10 @@ use crate::state::AppState;
 use crate::tree_cost::budget::{self as tree_budget, Permit};
 use crate::verify::ScopeVerdict;
 use crate::work_nodes::{self, CLOSE_STATUSES, CloseArgs, NodeLimits};
+
+mod catchup;
+#[cfg(test)]
+mod catchup_tests;
 
 /// How long the production gate waits for the verify queue.
 const GATE_WAIT: Duration = Duration::from_secs(900);
@@ -103,6 +109,8 @@ pub(super) type Park = (String, String);
 
 /// One pass over every unfinished job. A failure on one job is logged and never stops the others.
 pub async fn tick(state: &AppState) {
+    // Closes the decisions nothing can act on any more; it also runs on the first tick after start.
+    super::obsolete::sweep_logged(&state.pool).await;
     let jobs = match store::list_non_terminal(&state.pool).await {
         Ok(jobs) => jobs,
         Err(error) => {
@@ -166,7 +174,11 @@ fn production_gate(state: &AppState) -> Option<GateFn> {
                 .get(&branch)
                 .and_then(|held| held.worktree.clone())
                 .ok_or_else(|| format!("branch {branch} has no worktree to gate"))?;
-            super::gate::gate_branch(&executor, &pool, &job_id, &branch, &worktree, GATE_WAIT).await
+            let ctx = super::checkpoint_ctx::for_branch(&job, &branch, true);
+            super::gate::gate_branch(
+                &executor, &pool, &job_id, &branch, &worktree, GATE_WAIT, &ctx,
+            )
+            .await
         })
     });
     Some(gate)
@@ -209,6 +221,11 @@ async fn advance(state: &AppState, job_id: &str, gate: Option<GateFn>) {
     if let Err(error) = super::pending_start::retry_pending_starts(state, job_id).await {
         tracing::warn!(job = job_id, %error, "tree driver could not retry the pending starts");
     }
+    // A job waiting for another tree to land: released here once it has, asked about once if the
+    // wait can never end. Outside the lock: both routes take it.
+    if let Err(error) = super::after::release(state, job_id).await {
+        tracing::warn!(job = job_id, %error, "tree driver could not release the waiting job");
+    }
     // A root run the disk or git refused at launch: marked on the job, retried here every sweep.
     if let Err(error) = super::root_pending::retry(state, job_id).await {
         tracing::warn!(job = job_id, %error, "tree driver could not retry the root start");
@@ -226,6 +243,10 @@ async fn pass(
         return Ok(());
     };
     if job.state == JOB_TERMINAL_STATE {
+        return Ok(());
+    }
+    // A job waiting for another tree has no root, no branch and nothing to land yet.
+    if super::after::is_waiting(&job) {
         return Ok(());
     }
 
@@ -303,6 +324,17 @@ async fn branch_step(
     };
     match branch.state.as_str() {
         "building" | "fixing" | "reviewing" => at_work(state, job, name, gate, parks).await,
+        // A manual transition or a restart mid-gate leaves `gating` with no gate in flight:
+        // (re)start it. `spawn_gate` is a no-op while one is already running for the branch.
+        "gating" => {
+            let backing_off = super::retry::gate_backing_off(&branch.extra);
+            if let Some(gate) = gate
+                && !backing_off
+            {
+                spawn_gate(state, gate, &job.id, name);
+            }
+            Ok(())
+        }
         "red" => red(state, job, name, parks).await,
         "green" => merge(state, job, name, parks).await,
         _ => Ok(()),
@@ -315,6 +347,32 @@ pub(super) struct NodeReport {
     pub(super) live: bool,
     /// The result of the `report` transition keyed by the run, when there is one.
     result: Option<String>,
+}
+
+/// Whether the node has a `done` report, from any of its runs, that still stands: one recorded after
+/// the latest `decision-*` launch. The report is keyed by the run that gave it, so a successor run
+/// replacing the node's current run hides it from a lookup by the current run alone.
+///
+/// Conservative on purpose: an owner's answer (a `decision-*` launch) asked for more work, so a
+/// report older than it is never final. Writes are ordered by `rowid` of `tree_transitions` (launch
+/// and report rows share the table), not by a clock. There is no "last reopen" marker to read, so the
+/// latest decision launch is the only boundary.
+pub(super) async fn has_standing_done_report(
+    pool: &SqlitePool,
+    node_id: &str,
+) -> Result<bool, String> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tree_transitions \
+         WHERE node_id = ? AND transition = 'report' AND result = 'done' \
+           AND rowid > COALESCE((SELECT MAX(rowid) FROM tree_transitions \
+                                 WHERE node_id = ? AND transition = 'launch' AND key LIKE ?), 0))",
+    )
+    .bind(node_id)
+    .bind(node_id)
+    .bind(format!("{}%", super::relaunch::DECISION_PREFIX))
+    .fetch_one(pool)
+    .await
+    .map_err(|e| e.to_string())
 }
 
 pub(super) async fn node_report(pool: &SqlitePool, node_id: &str) -> Result<NodeReport, String> {
@@ -334,7 +392,7 @@ pub(super) async fn node_report(pool: &SqlitePool, node_id: &str) -> Result<Node
     let live = run_is_live(pool, &run_id)
         .await
         .map_err(|e| e.to_string())?;
-    let result: Option<String> = sqlx::query_scalar(
+    let mut result: Option<String> = sqlx::query_scalar(
         "SELECT result FROM tree_transitions WHERE node_id = ? AND transition = 'report' AND key = ?",
     )
     .bind(node_id)
@@ -342,6 +400,11 @@ pub(super) async fn node_report(pool: &SqlitePool, node_id: &str) -> Result<Node
     .fetch_optional(pool)
     .await
     .map_err(|e| e.to_string())?;
+    // A successor run (died-, rescue-, ...) that ended without reporting does not undo a `done`
+    // an earlier run of the node already gave.
+    if result.is_none() && !live && has_standing_done_report(pool, node_id).await? {
+        result = Some("done".to_owned());
+    }
     Ok(NodeReport {
         run_id: Some(run_id),
         live,
@@ -380,7 +443,26 @@ async fn at_work(
     if report.live {
         return Ok(());
     }
-    match report.result.as_deref() {
+    // The report is written by `node_close` while the run is still alive, so a run that is over
+    // with no report died before closing (typically a daemon restart relaunched it and it died
+    // within seconds). A node already closed `done` through another path is not that case.
+    let outcome_of = match report.result.as_deref() {
+        Some(result) => Some(result),
+        None if report.run_id.is_some() => {
+            let closed_done = work_nodes::get(pool, &node)
+                .await
+                .map(|n| n.closed_at.is_some() && n.status == "done")
+                .map_err(|e| e.to_string())?;
+            if closed_done {
+                Some("done")
+            } else {
+                Some("failed")
+            }
+        }
+        None => None,
+    };
+    let no_report = report.result.is_none();
+    match outcome_of {
         Some("done") => {}
         Some(outcome @ ("blocked" | "failed")) => {
             let handoff = rescue::handoff_text(pool, &node).await;
@@ -392,7 +474,8 @@ async fn at_work(
                     .is_some_and(autofmt::blocked_asks_only_formatter);
             let mut formatted = false;
             if asks_formatter && autofmt::allowed(branch) {
-                let result = autofmt::format_owned(branch).await;
+                let ctx = super::checkpoint_ctx::for_branch(job, name, false);
+                let result = autofmt::format_owned(branch, &ctx).await;
                 // Every attempt is counted, whatever its result, so the budget bounds retries.
                 if let Some(held) = job.manifest.branches.get_mut(name) {
                     autofmt::count_run(held);
@@ -404,13 +487,23 @@ async fn at_work(
             if !formatted {
                 // One rescue run with the failure in its prompt, then the owner is asked.
                 if let Some(run) = &report.run_id {
-                    let suffix = rescue::stopped_suffix(outcome, handoff.as_deref());
+                    let ended = if no_report {
+                        "without a report"
+                    } else {
+                        outcome
+                    };
+                    let suffix = rescue::stopped_suffix(ended, handoff.as_deref());
                     if rescue::attempt(state, &node, run, &suffix).await? {
                         return Ok(());
                     }
                 }
-                let question = stopped_question(&node, Some(name), outcome)
-                    + &super::gate_summary::reason_suffix(pool, &node).await;
+                let question = if no_report {
+                    format!(
+                        "node {node} of branch {name} ended its run without a report; how should it go on?"
+                    )
+                } else {
+                    stopped_question(&node, Some(name), outcome)
+                } + &super::gate_summary::reason_suffix(pool, &node).await;
                 parks.push((node.clone(), question));
                 return Ok(());
             }
@@ -418,10 +511,11 @@ async fn at_work(
         _ => return Ok(()),
     }
     // Rust the branch owns is formatted before its gate, so a rustfmt red does not happen.
+    let owned_ctx = super::checkpoint_ctx::for_branch(job, name, false);
     if let Some(branch) = job.manifest.branches.get(name)
         && branch.layer != "docs"
         && autofmt::allowed(branch)
-        && matches!(autofmt::format_owned(branch).await, Ok(true))
+        && matches!(autofmt::format_owned(branch, &owned_ctx).await, Ok(true))
         && let Some(held) = job.manifest.branches.get_mut(name)
     {
         autofmt::count_run(held);
@@ -511,7 +605,8 @@ fn stopped_question(node: &str, branch: Option<&str>, outcome: &str) -> String {
 /// an implement node leaves its work uncommitted.
 async fn has_diff(job: &TreeJob, branch: &super::model::Branch) -> Result<bool, String> {
     if let Some(worktree) = &branch.worktree {
-        crate::execution::worktree::checkpoint(Path::new(worktree))
+        let ctx = super::checkpoint_ctx::for_branch(job, &branch.name, false);
+        crate::execution::worktree::checkpoint_for(Path::new(worktree), &ctx)
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -690,7 +785,8 @@ async fn red(
 
     // A rustfmt-only red is deterministic: the daemon formats the branch itself and re-gates the new
     // HEAD (next tick, `at_work` sees the finished run). No leaf run, so no fix is counted.
-    if autofmt::heal_red(branch, &findings).await {
+    let heal_ctx = super::checkpoint_ctx::for_branch(job, name, false);
+    if autofmt::heal_red(branch, &findings, &heal_ctx).await {
         let held = job
             .manifest
             .branches
@@ -701,22 +797,23 @@ async fn red(
         return persist(pool, job).await;
     }
 
+    // A branch that lacks the feature branch's head may be red on what a sibling already fixed
+    // there: merge the feature branch in and re-gate, with no fix counted.
+    if matches!(
+        catchup::catch_up(state, job, name, &node, parks).await?,
+        catchup::Outcome::Handled
+    ) {
+        return Ok(());
+    }
+    // The same failed tests twice in a row, outside the fix's diff: not another fix.
+    if catchup::repeated_red(state, job, name, &node, parks).await? {
+        return Ok(());
+    }
+
     let key = format!("{FIX_PREFIX}{run}");
     // The key being replayed is not a prior link. Only fixes after the owner's last answer
-    // (`decision-<id>` launch) count: an answer is a fresh allowance.
-    let prior: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tree_launches \
-         WHERE node_id = ? AND key LIKE ? AND key <> ? \
-           AND seq > COALESCE((SELECT MAX(seq) FROM tree_launches \
-                               WHERE node_id = ? AND key LIKE 'decision-%'), 0)",
-    )
-    .bind(&node)
-    .bind(format!("{FIX_PREFIX}%"))
-    .bind(&key)
-    .bind(&node)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    // (a `decision-<id>` launch of an owner answer) count: an answer is a fresh allowance.
+    let prior = decisions::links_since_owner_answer(pool, &node, FIX_PREFIX, &key).await?;
     let step = ladder::next_step(
         Kind::Fix,
         Spent {
@@ -968,6 +1065,11 @@ async fn merge(
     if parked_as_no_change(pool, job, name, parks).await? {
         return Ok(());
     }
+    // An owner's answer to a fence refusal retries the merge on the head that was refused: when the
+    // head moved meanwhile, it is gated again first.
+    if super::path_fence::regate_if_moved(pool, job, name).await? {
+        return Ok(());
+    }
     if super::path_fence::parked_by_fence(pool, job, name, node, parks).await? {
         return Ok(());
     }
@@ -1059,7 +1161,14 @@ async fn landing_step(
         }
         return super::retry::after_settle(state, job, settled, parks).await;
     }
+    // The resolve-conflict run of a conflicting landing is on: the landing waits for it.
+    if super::land_conflict::resolver_running(pool, job).await? {
+        return Ok(());
+    }
     if !root_is_done(pool, &job.root_node_id).await? {
+        // A root that will never report `done` (dropped) with its work already on the
+        // integration branch another way: the tree finishes as landed instead of waiting forever.
+        super::already_landed::finish_if_already_landed(pool, job).await?;
         return Ok(());
     }
     let empty = is_empty_tree(&job.manifest);
@@ -1116,7 +1225,11 @@ pub(super) async fn finish_held(pool: &SqlitePool, job: &mut TreeJob) -> Result<
     job.manifest
         .extra
         .insert("landing".to_owned(), Value::String("held".to_owned()));
-    persist(pool, job).await
+    persist(pool, job).await?;
+    super::obsolete::close_tree_logged(pool, &job.id, &super::obsolete::tree_end_reason(job)).await;
+    // A held `fix/ticket-N` tree gives ticket N back to the launcher.
+    super::ticket_end::on_tree_held(pool, job).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1199,8 +1312,8 @@ pub(super) mod tests {
     use crate::tree_job::node_run;
     use crate::tree_job::open::{self, StoredLaunch};
     use crate::tree_job::retry::{
-        GATE_ATTEMPTS, GATE_FAILURES, LAND_ATTEMPTS, LAND_ATTEMPTS_KEY, LAND_ESCALATED_SINCE,
-        gate_backing_off,
+        GATE_ATTEMPTS, GATE_FAILURES, LAND_ATTEMPTS, LAND_ATTEMPTS_KEY, LAND_ESCALATED_REQUEST,
+        LAND_ESCALATED_SINCE, gate_backing_off,
     };
     use crate::tree_job::store::{self, TreeJob};
     use crate::work_nodes;
@@ -2681,6 +2794,46 @@ pub(super) mod tests {
         assert_eq!(fx.requests().await, 0, "an empty tree queues no landing");
     }
 
+    /// The feature branch reached master another way and the root never reports `done` (it was
+    /// dropped): the tree finishes as landed with master's tip, queuing nothing.
+    #[tokio::test]
+    async fn an_integration_tree_already_on_master_finishes_as_landed() {
+        const JOB: &str = "drv-already-landed";
+        let fx = Fixture::new().await;
+        assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
+        assert!(git_in(&fx.repo, &["merge", "-q", "--ff-only", "feat/tree"]));
+        let master = sha_of(&fx.repo, "master");
+        fx.seed_job(JOB, vec![merged_branch("api", None)], Some("integration"))
+            .await;
+        let gate = FakeGate::answering(vec![]);
+
+        fx.tick(JOB, &gate).await;
+
+        let job = fx.job(JOB).await;
+        assert_eq!(job.state, "finished");
+        assert_eq!(job.manifest.state, "finished");
+        assert_eq!(job.manifest.extra.get("land_sha"), Some(&json!(master)));
+        assert_ne!(job.manifest.extra.get("landing"), Some(&json!("held")));
+        assert_eq!(fx.requests().await, 0, "nothing is queued");
+    }
+
+    /// Guard: unlanded work with a root that is not done keeps waiting.
+    #[tokio::test]
+    async fn an_integration_tree_not_yet_on_master_stays_open() {
+        const JOB: &str = "drv-not-landed";
+        let fx = Fixture::new().await;
+        assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
+        fx.seed_job(JOB, vec![merged_branch("api", None)], Some("integration"))
+            .await;
+        let gate = FakeGate::answering(vec![]);
+
+        fx.tick(JOB, &gate).await;
+
+        let job = fx.job(JOB).await;
+        assert_ne!(job.state, "finished");
+        assert!(!job.manifest.extra.contains_key("land_sha"));
+    }
+
     /// Guard: this may pass before the empty-tree completion change, but work in flight must not
     /// finish the job.
     #[tokio::test]
@@ -2784,7 +2937,7 @@ pub(super) mod tests {
     }
 
     /// The `count` of the job's `land_attempts`.
-    async fn land_attempts(fx: &Fixture, job: &str) -> Option<i64> {
+    pub(crate) async fn land_attempts(fx: &Fixture, job: &str) -> Option<i64> {
         fx.job(job)
             .await
             .manifest
@@ -2854,7 +3007,7 @@ pub(super) mod tests {
     }
 
     /// An integration job whose landing the queue admits: `api` merged, the root done.
-    async fn landable_job(fx: &Fixture, job: &str) {
+    pub(crate) async fn landable_job(fx: &Fixture, job: &str) {
         assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
         fx.seed_job(job, vec![merged_branch("api", None)], Some("integration"))
             .await;
@@ -2862,7 +3015,7 @@ pub(super) mod tests {
     }
 
     /// Ends the job's queued landing as `status` with `reason`, as the queue would.
-    async fn end_the_landing(fx: &Fixture, job: &str, status: &str, reason: &str) {
+    pub(crate) async fn end_the_landing(fx: &Fixture, job: &str, status: &str, reason: &str) {
         let id = fx
             .job(job)
             .await
@@ -2955,11 +3108,26 @@ pub(super) mod tests {
             .manifest
             .extra
             .insert(LAND_ESCALATED_SINCE.to_owned(), json!(aged));
+        assert_eq!(
+            stored.manifest.extra[LAND_ESCALATED_REQUEST], stored.manifest.extra["land_id"],
+            "the stamp is keyed to the landing request"
+        );
         store::update(&fx.state.pool, &stored).await.unwrap();
         for _ in 0..3 {
             fx.tick(JOB, &gate).await;
         }
 
+        let tickets: Vec<String> =
+            sqlx::query_scalar("SELECT task_key FROM task_claims WHERE task_key LIKE 'conflict:%'")
+                .fetch_all(&fx.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            tickets.len(),
+            1,
+            "a conflict ticket was opened: {tickets:?}"
+        );
+        // No launch is stored for the root, so no tree resolver can start: the owner is asked.
         let questions = fx.open_questions(JOB, &root).await;
         assert_eq!(questions.len(), 1, "the owner is asked once: {questions:?}");
         assert!(
@@ -2981,6 +3149,45 @@ pub(super) mod tests {
         let parked = fx.job(JOB).await;
         assert!(!parked.manifest.extra.contains_key("land_id"));
         assert_eq!(parked.state, "open");
+    }
+
+    #[tokio::test]
+    async fn a_grace_stamped_for_another_landing_request_starts_again() {
+        const JOB: &str = "drv-land-stale-grace";
+        let fx = Fixture::new().await;
+        landable_job(&fx, JOB).await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        fx.tick(JOB, &gate).await;
+        end_the_landing(&fx, JOB, "escalated", "the landing conflicts").await;
+        fx.tick(JOB, &gate).await;
+        fx.tick(JOB, &gate).await;
+
+        // An overdue stamp left by an earlier landing request must not burn this one's grace.
+        let mut stored = fx.job(JOB).await;
+        let land_id = stored.manifest.extra["land_id"].as_i64().unwrap();
+        let aged = (chrono::Utc::now() - chrono::Duration::minutes(16)).to_rfc3339();
+        stored
+            .manifest
+            .extra
+            .insert(LAND_ESCALATED_SINCE.to_owned(), json!(aged));
+        stored
+            .manifest
+            .extra
+            .insert(LAND_ESCALATED_REQUEST.to_owned(), json!(land_id + 1000));
+        store::update(&fx.state.pool, &stored).await.unwrap();
+        for _ in 0..3 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        assert!(fx.open_questions(JOB, &root).await.is_empty());
+        let waiting = fx.job(JOB).await;
+        assert!(waiting.manifest.extra.contains_key("land_id"));
+        assert_eq!(
+            waiting.manifest.extra[LAND_ESCALATED_REQUEST],
+            json!(land_id)
+        );
+        assert_ne!(waiting.manifest.extra[LAND_ESCALATED_SINCE], json!(aged));
     }
 
     // ---- restart, connections, gates -------------------------------------------------------------
@@ -3131,6 +3338,55 @@ pub(super) mod tests {
         fx.wait_branch_state(JOB, "api", "green").await;
         assert_eq!(gate.calls().len(), 1);
         assert_eq!(fx.branch(JOB, "api").await.gates.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_gating_branch_without_a_gate_in_flight_gets_its_gate_started() {
+        const JOB: &str = "drv-gating-restart";
+        let fx = Fixture::new().await;
+        fx.seed_job(
+            JOB,
+            vec![code_branch("api", "gating", Some("api-node"))],
+            None,
+        )
+        .await;
+        fx.add_node(JOB, "api-node", "orchestrator").await;
+        fx.run_ended("api-node", Some("done")).await;
+        let gate = FakeGate::answering(vec![GateVerdict::Green]);
+
+        fx.tick(JOB, &gate).await;
+
+        wait_calls(&gate, 1).await;
+        assert_eq!(gate.calls(), vec![(JOB.to_owned(), "api".to_owned())]);
+        fx.wait_branch_state(JOB, "api", "green").await;
+    }
+
+    #[tokio::test]
+    async fn a_gating_branch_with_a_gate_in_flight_is_left_alone() {
+        const JOB: &str = "drv-gating-inflight";
+        let fx = Fixture::new().await;
+        fx.seed_job(
+            JOB,
+            vec![code_branch("api", "gating", Some("api-node"))],
+            None,
+        )
+        .await;
+        fx.add_node(JOB, "api-node", "orchestrator").await;
+        fx.run_ended("api-node", Some("done")).await;
+        let (gate, release) = FakeGate::held(GateVerdict::Green);
+        let short = Duration::from_secs(2);
+
+        fx.tick_within(JOB, &gate, short).await;
+        wait_calls(&gate, 1).await;
+        fx.tick_within(JOB, &gate, short).await;
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(gate.calls().len(), 1, "a gate in flight is not restarted");
+        assert_eq!(fx.branch(JOB, "api").await.state, "gating");
+
+        release.notify_one();
+        fx.wait_branch_state(JOB, "api", "green").await;
+        assert_eq!(gate.calls().len(), 1);
     }
 
     /// `api` (parent, its run done) with the given children as `(name, state)`.
@@ -3810,6 +4066,57 @@ pub(super) mod tests {
         assert_eq!(fx.job(JOB).await.state, "open", "the job is not finished");
     }
 
+    /// A run killed by a daemon restart ends with no report: the branch must not sit in `building`
+    /// for ever. The one rescue is spent, so it parks with a question about the missing report.
+    #[tokio::test]
+    async fn a_branch_whose_run_ended_without_a_report_parks_and_asks() {
+        const JOB: &str = "drv-no-report";
+        let fx = Fixture::new().await;
+        fx.seed_job(
+            JOB,
+            vec![code_branch("api", "building", Some("api-node"))],
+            None,
+        )
+        .await;
+        fx.add_node(JOB, "api-node", "orchestrator").await;
+        fx.save_launch("api-node").await;
+        fx.save_launch_keyed("api-node", "rescue-0").await;
+        fx.run_ended("api-node", None).await;
+        let gate = FakeGate::answering(vec![]);
+
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(fx.branch(JOB, "api").await.state, "parked");
+        let asked = fx.open_questions(JOB, "api-node").await;
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].contains("without a report"), "{:?}", asked[0]);
+        assert!(gate.calls().is_empty());
+    }
+
+    /// No misfire: a live run with no report yet, and a node closed `done` with no report row, are
+    /// neither parked nor asked about.
+    #[tokio::test]
+    async fn a_live_run_without_a_report_is_left_alone() {
+        const JOB: &str = "drv-no-report-live";
+        let fx = Fixture::new().await;
+        fx.seed_job(
+            JOB,
+            vec![code_branch("api", "building", Some("api-node"))],
+            None,
+        )
+        .await;
+        fx.add_node(JOB, "api-node", "orchestrator").await;
+        fx.save_launch("api-node").await;
+        fx.run_live("api-node").await;
+        let gate = FakeGate::answering(vec![]);
+
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(fx.branch(JOB, "api").await.state, "building");
+        assert!(fx.open_questions(JOB, "api-node").await.is_empty());
+        assert_eq!(fx.launches("api-node", "rescue-").await, 0);
+    }
+
     /// Guard: this passes today because the second park failure is only logged. It ensures that a
     /// root which tops a branch still asks once and never starts a paid run.
     #[tokio::test]
@@ -4083,7 +4390,7 @@ pub(super) mod tests {
         assert_eq!(status, decisions::STATUS_ANSWERED);
         assert_eq!(origin.as_deref(), Some("driver"));
         assert!(
-            answer.as_deref().unwrap_or_default().contains("disk freed"),
+            answer.as_deref().unwrap_or_default().contains("freed"),
             "{answer:?}"
         );
         assert!(fx.open_questions(JOB, &root_node_of(JOB)).await.is_empty());
@@ -4489,7 +4796,8 @@ pub(super) mod tests {
             &pending_body(job),
         )
         .await;
-        assert!(refused.is_err(), "the disk refuses the start: {refused:?}");
+        let queued = refused.expect("the disk refusal queues the start");
+        assert_eq!(queued["pending"], json!(true), "{queued:?}");
     }
 
     async fn decisions_of(fx: &Fixture, job: &str) -> Vec<(String, String)> {
@@ -4525,67 +4833,37 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_disk_refusal_after_an_admission_asks_the_owner_again() {
+    async fn a_second_disk_refusal_after_an_admission_queues_again_without_asking() {
         const JOB: &str = "drv-pending-second";
         let fx = Fixture::new().await;
         job_the_disk_refuses(&fx, JOB).await;
         let gate = FakeGate::answering(vec![]);
-        let first_id = crate::tree_job::branch_start::pending_decision_id(JOB, PENDING_NAME, 1);
-        let second_id = crate::tree_job::branch_start::pending_decision_id(JOB, PENDING_NAME, 2);
-        assert_eq!(first_id, format!("pending-{JOB}-{PENDING_NAME}-1"));
-        assert_ne!(first_id, second_id);
 
+        // A disk refusal is a congestion wait: it queues and asks the owner nothing.
         refuse_the_start(&fx, JOB).await;
-        assert_eq!(
-            decisions_of(&fx, JOB).await,
-            vec![(first_id.clone(), decisions::STATUS_OPEN.to_owned())]
-        );
-        assert_eq!(
-            recorded_decision(&fx.job(JOB).await),
-            Some(first_id.clone())
-        );
+        assert!(decisions_of(&fx, JOB).await.is_empty(), "no owner decision");
+        assert_eq!(recorded_decision(&fx.job(JOB).await), None);
 
         admit_and_end_the_branch(&fx, JOB, &gate).await;
-        assert_eq!(
-            decision_row(&fx, &first_id).await.0,
-            decisions::STATUS_ANSWERED
-        );
-
         refuse_the_start(&fx, JOB).await;
 
-        let mut expected = vec![
-            (first_id.clone(), decisions::STATUS_ANSWERED.to_owned()),
-            (second_id.clone(), decisions::STATUS_OPEN.to_owned()),
-        ];
-        expected.sort();
-        assert_eq!(
-            decisions_of(&fx, JOB).await,
-            expected,
-            "two distinct decisions, the second one open"
-        );
-        assert_eq!(
-            feed_lines_naming(&fx, &second_id).await,
-            1,
-            "the owner is told in the feed"
-        );
-        assert_eq!(
-            recorded_decision(&fx.job(JOB).await),
-            Some(second_id),
-            "the new record names the new decision"
+        assert!(decisions_of(&fx, JOB).await.is_empty(), "still no decision");
+        assert!(
+            pending_starts(&fx.job(JOB).await)
+                .get(PENDING_NAME)
+                .is_some(),
+            "the second refusal is queued again"
         );
     }
 
     #[tokio::test]
-    async fn a_repeated_refusal_while_the_start_is_pending_asks_nothing_more() {
+    async fn a_repeated_refusal_while_the_start_is_pending_changes_nothing() {
         const JOB: &str = "drv-pending-repeat";
         let fx = Fixture::new().await;
         job_the_disk_refuses(&fx, JOB).await;
         let gate = FakeGate::answering(vec![]);
 
         refuse_the_start(&fx, JOB).await;
-        admit_and_end_the_branch(&fx, JOB, &gate).await;
-        refuse_the_start(&fx, JOB).await;
-        let decisions_before = decisions_of(&fx, JOB).await;
         let record_before = pending_starts(&fx.job(JOB).await);
         let feed_before = count_of(&fx, "feed").await;
 
@@ -4593,64 +4871,13 @@ pub(super) mod tests {
         fx.tick(JOB, &gate).await;
         refuse_the_start(&fx, JOB).await;
 
-        assert_eq!(decisions_of(&fx, JOB).await, decisions_before);
+        assert!(decisions_of(&fx, JOB).await.is_empty());
         assert_eq!(
             pending_starts(&fx.job(JOB).await),
             record_before,
-            "the record keeps its generation"
+            "the record keeps its place in the queue"
         );
         assert_eq!(count_of(&fx, "feed").await, feed_before);
-    }
-
-    #[tokio::test]
-    async fn the_heal_of_a_record_with_no_decision_asks_with_the_records_generation() {
-        const JOB: &str = "drv-pending-heal-generation";
-        let fx = Fixture::new().await;
-        job_the_disk_refuses(&fx, JOB).await;
-        let gate = FakeGate::answering(vec![]);
-        refuse_the_start(&fx, JOB).await;
-        admit_and_end_the_branch(&fx, JOB, &gate).await;
-        refuse_the_start(&fx, JOB).await;
-        let second_id = crate::tree_job::branch_start::pending_decision_id(JOB, PENDING_NAME, 2);
-        assert_eq!(
-            recorded_decision(&fx.job(JOB).await),
-            Some(second_id.clone())
-        );
-
-        // The crash between the record and the ask: no decision, and the record has no id.
-        sqlx::query("DELETE FROM decisions WHERE id = ?")
-            .bind(&second_id)
-            .execute(&fx.state.pool)
-            .await
-            .unwrap();
-        let mut stored = fx.job(JOB).await;
-        stored
-            .manifest
-            .extra
-            .get_mut("pending_starts")
-            .and_then(Value::as_object_mut)
-            .and_then(|pending| pending.get_mut(PENDING_NAME))
-            .and_then(Value::as_object_mut)
-            .expect("the record is there")
-            .remove("decision_id");
-        store::update(&fx.state.pool, &stored).await.unwrap();
-
-        fx.tick(JOB, &gate).await;
-
-        assert_eq!(
-            recorded_decision(&fx.job(JOB).await),
-            Some(second_id.clone()),
-            "the heal asks under the record's generation"
-        );
-        assert_eq!(
-            decision_row(&fx, &second_id).await.0,
-            decisions::STATUS_OPEN
-        );
-        assert_eq!(
-            decisions_of(&fx, JOB).await.len(),
-            2,
-            "one answered, one open"
-        );
     }
 
     #[tokio::test]

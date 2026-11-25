@@ -280,6 +280,33 @@ pub async fn launch_recovering(
     launch_recovering_resuming(state, node_id, key, prompt, project_id, cwd, mode, None).await
 }
 
+/// How old an empty launch reservation must be before a live daemon treats it as spent.
+const STALE_RESERVATION_SECS: i64 = 120;
+
+/// Whether the launch reservation `(node_id, key)` is empty and older than
+/// [`STALE_RESERVATION_SECS`]. Any read failure or unparsable stamp answers `false` (keep it).
+async fn reservation_is_stale(pool: &SqlitePool, node_id: &str, key: &str) -> bool {
+    let stamp: Option<String> = sqlx::query_scalar(
+        "SELECT created_at FROM tree_transitions
+         WHERE node_id = ? AND transition = ? AND key = ? AND (result IS NULL OR result = '')",
+    )
+    .bind(node_id)
+    .bind(super::node_run::LAUNCH)
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    stamp
+        .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(&stamp).ok())
+        .is_some_and(|created| {
+            chrono::Utc::now()
+                .signed_duration_since(created)
+                .num_seconds()
+                > STALE_RESERVATION_SECS
+        })
+}
+
 /// [`launch_recovering`] that continues a session when `resume` is given. The stored launch keeps
 /// the FULL `prompt`, so a later cold relaunch of the node still has the whole packet.
 #[allow(clippy::too_many_arguments)]
@@ -307,10 +334,35 @@ pub async fn launch_recovering_resuming(
         },
     )
     .await?;
-    let outcome = super::node_run::launch_resuming(
-        state, node_id, key, prompt, project_id, cwd, mode, resume,
+    let mut outcome = super::node_run::launch_resuming(
+        state,
+        node_id,
+        key,
+        prompt.clone(),
+        project_id.clone(),
+        cwd.clone(),
+        mode,
+        resume.clone(),
     )
     .await;
+    // An empty reservation this call did not make is spent when it is older than any creator could
+    // still be running (a create takes seconds; the bound is far above that, and the driver retries
+    // far below it). A run cancelled or a non-`Create` error after the reservation leaves such a row,
+    // and without this every retry answers `Unresolved` until the watchdog parks the node. Clear it
+    // and retry once; a fresher reservation may be a live creator's and stays.
+    if matches!(
+        &outcome,
+        Err(super::node_run::NodeRunError::Unresolved { .. })
+    ) && reservation_is_stale(&state.pool, node_id, key).await
+        && clear_spent_launch(&state.pool, node_id, key)
+            .await
+            .unwrap_or(false)
+    {
+        outcome = super::node_run::launch_resuming(
+            state, node_id, key, prompt, project_id, cwd, mode, resume,
+        )
+        .await;
+    }
     if let Err(super::node_run::NodeRunError::Create(_)) = &outcome {
         // Best effort: the create error is the answer, and a failed clear only leaves the old
         // behaviour (the key stays spent until the next boot).
@@ -993,5 +1045,40 @@ mod tests {
         );
         assert_eq!(run_rows(pool).await, 0);
         assert_eq!(node_run_id(pool, "node-1").await, None);
+    }
+
+    /// Backdates the reservation, as one left by a run that was cancelled or failed long ago.
+    async fn age_reservation(pool: &SqlitePool, node_id: &str, key: &str, secs: i64) {
+        let then = (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339();
+        sqlx::query(
+            "UPDATE tree_transitions SET created_at = ?
+             WHERE node_id = ? AND transition = 'launch' AND key = ?",
+        )
+        .bind(then)
+        .bind(node_id)
+        .bind(key)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// A relaunch key (`died-<run>`) whose reservation was left empty by an earlier attempt must not
+    /// fail every retry with `Unresolved` until the watchdog parks the node: once the reservation is
+    /// older than any creator could still be running, the retry clears it and starts the run.
+    #[tokio::test]
+    async fn a_stale_empty_reservation_of_a_died_key_is_cleared_and_makes_one_run() {
+        let state = state_with_node().await;
+        let pool = &state.pool;
+        reserve(pool, "node-1", "died-41").await;
+        age_reservation(pool, "node-1", "died-41", 3600).await;
+
+        let run_id = recover(&state, "died-41").await.unwrap();
+
+        assert_eq!(run_rows(pool).await, 1);
+        assert_eq!(node_run_id(pool, "node-1").await, Some(run_id.to_string()));
+        assert_eq!(
+            stored_result(pool, "node-1", "launch", "died-41").await,
+            Some(run_id.to_string())
+        );
     }
 }

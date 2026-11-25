@@ -3,7 +3,7 @@ import { isApiRefusal } from "../../data/client";
 import { daemonProse } from "../../team/prose";
 import type { ApprovalOutcome } from "../../data/waiting";
 import { pluralWord } from "../../lib/plural";
-import { Count, ErrorNote, Panel, Quiet, Skeleton, RefusalNote, Section, StaleNote } from "../../ui";
+import { Button, Count, ErrorNote, Panel, Quiet, Skeleton, RefusalNote, Section, StaleNote, StateView, useDelayedLoading } from "../../ui";
 import { DAEMON_NAME } from "../../copy";
 import type { Reading } from "./reading";
 
@@ -97,6 +97,7 @@ export function Reasoning({ children }: { children: string }) {
         ref={ref}
         id={id}
         className="waiting-reasoning"
+        title={children}
         data-expanded={expanded ? "true" : undefined}
       >
         {children}
@@ -229,7 +230,7 @@ export const QUEUES = {
     title: "Git queue",
     id: "waiting-git",
     index: () => "in the git queue",
-    says: "nothing in the git queue needs your approval",
+    says: "git queue clear",
     why: (
       <>
         Every push, merge and rebase the daemon has been asked to make. One
@@ -348,12 +349,15 @@ export function Queue({
     target.focus();
   }, [count]);
 
+  // M1: a wait that ends within the delay draws nothing, and one that runs on draws rows.
+  const showSkeleton = useDelayedLoading(view.rows === undefined && view.error === null);
+
   let body: ReactNode = null;
   if (view.rows === undefined) {
     body = (
       <Section label={title}>
         {view.error === null ? (
-          <Skeleton label={`Loading ${what}`} />
+          showSkeleton ? <Skeleton label={`Loading ${what}`} variant="row" count={2} /> : null
         ) : (
           <ListError error={view.error} what={what} onRetry={view.retry} />
         )}
@@ -402,9 +406,13 @@ function ListError({
   if (isApiRefusal(error))
     return <RefusalNote refusal={error} sentences={daemonProse(error)} />;
   return (
-    <ErrorNote onRetry={onRetry}>
-      the {DAEMON_NAME} is not responding, so nothing is known about {what}
-    </ErrorNote>
+    <StateView
+      kind="error"
+      size="inline"
+      title={`The ${DAEMON_NAME} is not responding`}
+      detail={`Nothing is known about ${what}`}
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 

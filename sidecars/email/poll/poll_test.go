@@ -10,6 +10,7 @@ import (
 	imapv2 "github.com/emersion/go-imap/v2"
 
 	"nucleosemail/config"
+	"nucleosemail/daemon"
 	"nucleosemail/extract"
 	"nucleosemail/imap"
 )
@@ -280,5 +281,172 @@ func TestABodylessMessageIsSkippedNotStalled(t *testing.T) {
 	_, _, only := Collect(&bodyless{empty: map[uint32]bool{1: true}}, uidRange(1, 1), MaxPerBatch, extract.Message)
 	if only != 1 {
 		t.Fatalf("max examined = %d, want 1", only)
+	}
+}
+
+// fakeSession is one IMAP connection serving several mailboxes. A mailbox missing from `folders`
+// fails to select, like a sent folder that does not exist on the server.
+type fakeSession struct {
+	folders  map[string]map[uint32][]byte
+	selected string
+	selects  []string
+}
+
+func (s *fakeSession) Select(mailbox string) (uint32, error) {
+	s.selects = append(s.selects, mailbox)
+	if _, ok := s.folders[mailbox]; !ok {
+		s.selected = ""
+		return 0, fmt.Errorf("could not select %s: NO [NONEXISTENT]", mailbox)
+	}
+	s.selected = mailbox
+	return 1, nil
+}
+
+func (s *fakeSession) uids() []imapv2.UID {
+	var out []imapv2.UID
+	for uid := uint32(1); uid <= uint32(len(s.folders[s.selected])); uid++ {
+		out = append(out, imapv2.UID(uid))
+	}
+	return out
+}
+
+func (s *fakeSession) SearchAbove(uint32) ([]imapv2.UID, error)    { return s.uids(), nil }
+func (s *fakeSession) SearchSince(time.Time) ([]imapv2.UID, error) { return s.uids(), nil }
+
+func (s *fakeSession) Fetch(uid imapv2.UID) (imap.Raw, error) {
+	return (&fakeFetcher{bodies: s.folders[s.selected]}).Fetch(uid)
+}
+
+type recordingDaemon struct{ batches []daemon.Batch }
+
+func (d *recordingDaemon) GetCursor(string) (*daemon.Cursor, error) { return nil, nil }
+
+func (d *recordingDaemon) Deliver(batch daemon.Batch) (daemon.IngestResult, error) {
+	d.batches = append(d.batches, batch)
+	return daemon.IngestResult{Ingested: len(batch.Messages), Cursor: batch.MaxUIDExamined}, nil
+}
+
+func sentMessage() []byte {
+	return []byte("From: Ana <ana@example.test>\r\n" +
+		"To: Maria <maria@example.test>\r\n" +
+		"Subject: private plans\r\n" +
+		"Message-ID: <sent1@example.test>\r\n" +
+		"Content-Type: text/plain\r\n\r\n" +
+		"SECRET-BODY-TEXT\r\n")
+}
+
+func TestAPassUsesOneConnectionForBothMailboxesAndKeepsTheSentBodyOut(t *testing.T) {
+	session := &fakeSession{folders: map[string]map[uint32][]byte{
+		"INBOX":     {1: validMessage("in")},
+		"Sent Mail": {1: sentMessage()},
+	}}
+	sink := &recordingDaemon{}
+	targets := Targets(config.Config{Mailbox: "INBOX", SentMailbox: "Sent Mail"})
+
+	if errs := Pass(session, sink, targets); len(errs) != 0 {
+		t.Fatalf("errors = %v, want none", errs)
+	}
+	if !reflect.DeepEqual(session.selects, []string{"INBOX", "Sent Mail"}) {
+		t.Fatalf("selects = %v, want both mailboxes on the one session", session.selects)
+	}
+	if len(sink.batches) != 2 {
+		t.Fatalf("delivered %d batches, want 2", len(sink.batches))
+	}
+	inbox, sent := sink.batches[0], sink.batches[1]
+	if inbox.Direction != "inbound" || sent.Direction != "outbound" {
+		t.Fatalf("directions = %q/%q, want inbound/outbound", inbox.Direction, sent.Direction)
+	}
+	if len(sent.Messages) != 1 {
+		t.Fatalf("sent messages = %d, want 1", len(sent.Messages))
+	}
+	m := sent.Messages[0]
+	if m.BodyText != "" || m.HasAttachments || len(m.Attachments) != 0 {
+		t.Fatalf("sent message carries content: %+v", m)
+	}
+	if m.Headers["to"] == "" || m.Subject != "private plans" || m.MessageID == "" || m.FromAddr == "" || m.ReceivedAt == "" {
+		t.Fatalf("sent message lost its metadata: %+v", m)
+	}
+}
+
+// Degradation (§11): a sent folder that does not exist is reported and the INBOX is still
+// delivered, in either order.
+func TestAMissingSentFolderDoesNotStopTheInbox(t *testing.T) {
+	for _, order := range [][]Target{
+		{{Mailbox: "INBOX", Direction: "inbound"}, {Mailbox: "Nope", Direction: "outbound"}},
+		{{Mailbox: "Nope", Direction: "outbound"}, {Mailbox: "INBOX", Direction: "inbound"}},
+	} {
+		session := &fakeSession{folders: map[string]map[uint32][]byte{
+			"INBOX": {1: validMessage("in")},
+		}}
+		sink := &recordingDaemon{}
+
+		errs := Pass(session, sink, order)
+
+		if len(errs) != 1 {
+			t.Fatalf("errors = %v, want exactly the sent folder's", errs)
+		}
+		if len(sink.batches) != 1 || sink.batches[0].Mailbox != "INBOX" || len(sink.batches[0].Messages) != 1 {
+			t.Fatalf("batches = %+v, want the INBOX delivered alone", sink.batches)
+		}
+	}
+}
+
+func TestWithoutASentMailboxOnlyTheInboxIsPolled(t *testing.T) {
+	session := &fakeSession{folders: map[string]map[uint32][]byte{"INBOX": {1: validMessage("in")}}}
+	sink := &recordingDaemon{}
+
+	errs := Pass(session, sink, Targets(config.Config{Mailbox: "INBOX"}))
+
+	if len(errs) != 0 || !reflect.DeepEqual(session.selects, []string{"INBOX"}) {
+		t.Fatalf("errs=%v selects=%v, want the inbox only", errs, session.selects)
+	}
+	for _, b := range sink.batches {
+		if b.Direction != "inbound" {
+			t.Fatalf("batch direction %q, want inbound only", b.Direction)
+		}
+	}
+}
+
+// cursorDaemon keys cursors by mailbox and can refuse delivery for one of them.
+type cursorDaemon struct {
+	recordingDaemon
+	asked   []string
+	failFor string
+}
+
+func (d *cursorDaemon) GetCursor(mailbox string) (*daemon.Cursor, error) {
+	d.asked = append(d.asked, mailbox)
+	return nil, nil
+}
+
+func (d *cursorDaemon) Deliver(batch daemon.Batch) (daemon.IngestResult, error) {
+	if batch.Mailbox == d.failFor {
+		return daemon.IngestResult{}, errors.New("daemon refused the batch")
+	}
+	return d.recordingDaemon.Deliver(batch)
+}
+
+// §11: a failed delivery for one mailbox is reported and leaves the other delivered, and each
+// mailbox asks the núcleo for its own cursor.
+func TestADeliveryFailureInOneMailboxDoesNotAffectTheOther(t *testing.T) {
+	for _, failing := range []string{"INBOX", "Sent Mail"} {
+		session := &fakeSession{folders: map[string]map[uint32][]byte{
+			"INBOX":     {1: validMessage("in")},
+			"Sent Mail": {1: sentMessage()},
+		}}
+		sink := &cursorDaemon{failFor: failing}
+		targets := Targets(config.Config{Mailbox: "INBOX", SentMailbox: "Sent Mail"})
+
+		errs := Pass(session, sink, targets)
+
+		if len(errs) != 1 {
+			t.Fatalf("failing %s: errors = %v, want exactly one", failing, errs)
+		}
+		if len(sink.batches) != 1 || sink.batches[0].Mailbox == failing {
+			t.Fatalf("failing %s: batches = %+v, want only the other mailbox", failing, sink.batches)
+		}
+		if !reflect.DeepEqual(sink.asked, []string{"INBOX", "Sent Mail"}) {
+			t.Fatalf("cursors asked for %v, want one per mailbox", sink.asked)
+		}
 	}
 }

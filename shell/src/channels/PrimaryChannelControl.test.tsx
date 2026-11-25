@@ -46,14 +46,15 @@ describe("PrimaryChannelControl", () => {
     );
   });
 
-  it("shows the badge on the primary and clears it only after confirmation", async () => {
+  it("offers Clear primary on the primary, with no marker of its own, and clears only after confirmation", async () => {
     daemon.apiFetch.mockResolvedValue({ primary: null, reseeded: false });
     renderWithQuery(<PrimaryChannelControl channel={channel()} primary="discord" />);
-    expect(screen.getByText("primary")).toBeTruthy();
+    expect(screen.queryByText("primary")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Make primary" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Clear primary" }));
     expect(putCalls()).toHaveLength(0);
     await afterDwell();
-    fireEvent.click(await screen.findByRole("button", { name: "Clear: notifications will have no destination" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Clear it" }));
     await waitFor(() => expect(putCalls()).toHaveLength(1));
     expect(putCalls()[0][1]).toEqual({ method: "PUT", body: JSON.stringify({ channel: null }) });
   });

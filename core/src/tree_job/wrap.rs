@@ -13,6 +13,7 @@
 
 use chrono::{DateTime, Utc};
 
+use crate::accounts::pool::PoolState;
 use crate::conductor::continuation::with_handoff;
 use crate::conductor::sweep::CONTINUATION_STOPPED;
 use crate::execution::runs::finalize_termination;
@@ -24,8 +25,8 @@ use super::ladder::{Kind, Spent, Step, next_step, retry_cap};
 use super::model::JOB_TERMINAL_STATE;
 use super::open::{DIED_PREFIX, WRAP_PREFIX, latest_launch, relaunch_node, run_is_live};
 use super::relaunch::{
-    BudgetGate, DECISION_PREFIX, QUOTA_PREFIX, TRANSIENT_PREFIX, WATCHDOG_PREFIX, budget_gate,
-    refusal_question, successor_key,
+    BudgetGate, QUOTA_PREFIX, TRANSIENT_PREFIX, WATCHDOG_PREFIX, budget_gate, refusal_question,
+    successor_key,
 };
 use super::rescue;
 use super::store;
@@ -100,14 +101,18 @@ const TRANSIENT: Chain = Chain {
     question: transient_question,
     own_cap: TRANSIENT_CAP,
 };
-/// The relaunches after a weekly quota reset (spec B10): the wait is the reset itself, so the chain
-/// has no cap and spends nothing.
+/// The relaunches after a weekly quota reset (spec B10): the wait is the reset itself. The chain is
+/// bounded (P0 spend brake): `QUOTA_CHAIN_CAP` links since the owner's last answer, then it parks.
 const QUOTA: Chain = Chain {
     prefix: QUOTA_PREFIX,
     kind: None,
     question: transient_question,
-    own_cap: i64::MAX,
+    own_cap: QUOTA_CHAIN_CAP,
 };
+/// Quota links allowed since the owner's last answer before the branch parks and asks.
+const QUOTA_CHAIN_CAP: i64 = 6;
+/// Minimum spacing between two quota relaunches of one node.
+const QUOTA_MIN_SPACING_SECS: i64 = 15 * 60;
 /// How long a weekly limit whose message names no readable reset is waited, from the run's end.
 const QUOTA_UNKNOWN_RESET_WAIT_SECS: i64 = 3600;
 /// Added to the named reset, so the relaunch does not land in the second the limit lifts.
@@ -274,11 +279,24 @@ async fn wrap_node(
             relaunch_or_stop(state, &job.id, node_id, &run_id, &WRAPPED, suffix).await
         }
         (false, Some(_)) => Ok(false),
+        // An earlier run of the node already reported `done` (a successor replaced it and died
+        // without a report): the node is finished, so it is the driver's to gate, not to relaunch.
+        (false, None) if super::driver::has_standing_done_report(pool, node_id).await? => Ok(false),
         (false, None) if super::watchdog::ended_by_watchdog(pool, node_id, &run_id).await => {
             relaunch_or_stop(state, &job.id, node_id, &run_id, &WATCHDOG, None).await
         }
         (false, None) => {
-            // The weekly quota (spec B10) comes first: it also reads as a 429, but it lifts at the
+            // A death on the ACCOUNT's limit (usage limit or 429) is judged before anything else:
+            // the account is marked out and another is tried at once; only when none has room does
+            // the node wait, until the earliest reset. It spends no allowance, like the quota.
+            match account_limit::judge(pool, &PoolState::global(), node_id, &run_id).await? {
+                account_limit::Verdict::Relaunch => {
+                    return relaunch_or_stop(state, &job.id, node_id, &run_id, &QUOTA, None).await;
+                }
+                account_limit::Verdict::Wait { .. } => return Ok(false),
+                account_limit::Verdict::NotAccountLimit => {}
+            }
+            // The weekly quota (spec B10) comes next: it also reads as a 429, but it lifts at the
             // reset it names, not after a backoff, and it spends no allowance.
             if let Some(resume) = quota_resume_at(pool, &run_id).await? {
                 if Utc::now() < resume {
@@ -317,7 +335,7 @@ pub(super) async fn quota_resume_at(
         return Ok(None);
     };
     let ended = run_ended_at(pool, run_id).await;
-    let Some(reset) = crate::execution::runner::weekly_limit_reset(&stdout, ended) else {
+    let Some(reset) = crate::execution::runner::usage_limit_reset(&stdout, ended) else {
         return Ok(None);
     };
     Ok(Some(match reset {
@@ -409,20 +427,107 @@ async fn links_since_answer(
     prefix: &str,
     key: &str,
 ) -> Result<i64, String> {
+    let since = super::decisions::last_owner_answer_seq(pool, node_id).await?;
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM tree_launches \
-         WHERE node_id = ? AND key LIKE ? AND key <> ? \
-           AND seq > COALESCE((SELECT MAX(seq) FROM tree_launches \
-                               WHERE node_id = ? AND key LIKE ?), 0)",
+         WHERE node_id = ? AND key LIKE ? AND key <> ? AND seq > ?",
     )
     .bind(node_id)
     .bind(format!("{prefix}%"))
     .bind(key)
-    .bind(node_id)
-    .bind(format!("{DECISION_PREFIX}%"))
+    .bind(since)
     .fetch_one(pool)
     .await
     .map_err(|e| e.to_string())
+}
+
+/// PURE: whether a node that kept ending finished its work: its branch holds commits over its
+/// merge target and a report was left that does not say `blocked` or `failed`.
+pub(super) fn finished_despite_ending(commits: u64, results: &[Option<String>]) -> bool {
+    let says = |bad: bool| {
+        results
+            .iter()
+            .any(|r| matches!(r.as_deref(), Some("blocked" | "failed")) == bad)
+    };
+    commits > 0 && !results.is_empty() && !says(true) && says(false)
+}
+
+/// Closes the node's branch as done when [`finished_despite_ending`]: the dead run's `report` row
+/// gets the result `done`, so the driver's next pass gates the branch like any finished one. One
+/// feed line (origin `driver`); nothing happens with `autonomy.tree_decides_itself` off. `Ok(true)`
+/// when it closed the node.
+async fn closed_as_done(
+    pool: &sqlx::SqlitePool,
+    job_id: &str,
+    node_id: &str,
+    dead_run: &str,
+) -> Result<bool, String> {
+    let Some(job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    if !super::auto_resolve::Config::load(&job.manifest.project_root).enabled {
+        return Ok(false);
+    }
+    let Some((name, branch)) = job
+        .manifest
+        .branches
+        .iter()
+        .find(|(_, b)| b.node_id.as_deref() == Some(node_id))
+    else {
+        return Ok(false);
+    };
+    let Some(git_branch) = &branch.git_branch else {
+        return Ok(false);
+    };
+    let Ok(target) = super::nesting::merge_target(&job.manifest, name) else {
+        return Ok(false);
+    };
+    let Ok(counted) = super::driver::git(
+        &job.manifest.project_root,
+        &["rev-list", "--count", &format!("{target}..{git_branch}")],
+    )
+    .await
+    else {
+        return Ok(false);
+    };
+    let results: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT result FROM tree_transitions WHERE node_id = ? AND transition = 'report'",
+    )
+    .bind(node_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if !finished_despite_ending(counted.parse().unwrap_or(0), &results) {
+        return Ok(false);
+    }
+    let at = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE tree_transitions SET result = 'done' \
+         WHERE node_id = ? AND transition = 'report' AND key = ?",
+    )
+    .bind(node_id)
+    .bind(dead_run)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO tree_transitions (node_id, transition, key, result, created_at) \
+         VALUES (?, 'report', ?, 'done', ?)",
+    )
+    .bind(node_id)
+    .bind(dead_run)
+    .bind(at)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    super::no_change::note_driver_resolution(
+        pool,
+        &job,
+        Some(node_id),
+        &format!("node ended without closing but its branch {name} holds {counted} commit(s) and a report: closed as done"),
+    )
+    .await;
+    Ok(true)
 }
 
 /// Starts the node again under `<prefix><dead run>`, unless the chain's cap of links already
@@ -459,6 +564,32 @@ async fn relaunch_or_stop(
         if !after.is_zero() && Utc::now() < run_ended_at(pool, dead_run).await + after {
             return Ok(false);
         }
+        if chain.prefix == QUOTA_PREFIX {
+            // While the account-wide limit pause stands, hold: no relaunch and no link.
+            if let Ok(Some(until)) = crate::execution::runs::limit_brake::paused_until(pool).await
+                && until > Utc::now()
+            {
+                return Ok(false);
+            }
+            // A newer quota link than the minimum spacing defers this relaunch.
+            let newest: Option<String> = sqlx::query_scalar(
+                "SELECT created_at FROM tree_launches \
+                 WHERE node_id = ? AND key LIKE ? ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(node_id)
+            .bind(format!("{}%", chain.prefix))
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            let newest = newest
+                .and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+                .map(|at| at.with_timezone(&Utc));
+            if newest.is_some_and(|at| {
+                Utc::now() < at + chrono::Duration::seconds(QUOTA_MIN_SPACING_SECS)
+            }) {
+                return Ok(false);
+            }
+        }
         match budget_gate(pool, node_id).await {
             // An automatic relaunch spends: past the tree's limit the owner is asked once (the
             // parked branch, or the root's open decision, ends every later pass at `wrap_node`).
@@ -479,6 +610,12 @@ async fn relaunch_or_stop(
             .await
             .map_err(|e| e.to_string())?;
         relaunch_node(state, node_id, dead_run, &key, suffix.as_deref()).await?;
+        return Ok(true);
+    }
+
+    // A node that kept ending but left commits and a report did its work: the driver settles it as
+    // done before any run or question is spent on it (owner decision 2026-11-13).
+    if closed_as_done(pool, job_id, node_id, dead_run).await? {
         return Ok(true);
     }
 
@@ -535,6 +672,14 @@ async fn relaunch_or_stop(
     .map_err(|e| e.to_string())?;
     Ok(true)
 }
+
+// `mod.rs` is a shared file this node does not own, so the new modules are wired in from here.
+#[path = "account_limit.rs"]
+mod account_limit;
+
+#[cfg(test)]
+#[path = "wrap_auto_tests.rs"]
+mod wrap_auto_tests;
 
 #[cfg(test)]
 mod tests {
@@ -877,6 +1022,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(run_id, "46");
+    }
+
+    async fn launch_row(state: &AppState, node_id: &str, key: &str) {
+        node_run::apply(&state.pool, node_id, "launch", key, "started")
+            .await
+            .unwrap();
+    }
+
+    async fn successors(state: &AppState, node_id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tree_transitions WHERE node_id = ? AND transition = 'successor'",
+        )
+        .bind(node_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_done_report_of_an_earlier_run_keeps_a_dead_successor_from_being_relaunched() {
+        let state = state().await;
+        seed_node(&state, Some("building"), "open", NODE, Some(2236)).await;
+        seed_run(&state, 2207, "completed").await;
+        seed_run(&state, 2236, "interrupted").await;
+        seed_launch(&state, NODE).await;
+        report(&state, NODE, 2207, "done").await;
+        launch_row(&state, NODE, "died-2236").await;
+
+        tick(&state).await;
+
+        assert_eq!(successors(&state, NODE).await, 0);
+        assert_eq!(
+            launches(&state, NODE, "died-").await,
+            1,
+            "only the seeded one"
+        );
+        let reported = crate::tree_job::driver::node_report(&state.pool, NODE)
+            .await
+            .unwrap();
+        assert!(!reported.live);
+        assert!(
+            crate::tree_job::driver::has_standing_done_report(&state.pool, NODE)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_done_report_older_than_a_decision_launch_does_not_count() {
+        let state = state().await;
+        seed_node(&state, Some("building"), "open", NODE, Some(2236)).await;
+        seed_run(&state, 2207, "completed").await;
+        seed_run(&state, 2236, "interrupted").await;
+        seed_launch(&state, NODE).await;
+        report(&state, NODE, 2207, "done").await;
+        launch_row(&state, NODE, "decision-2207").await;
+
+        assert!(
+            !crate::tree_job::driver::has_standing_done_report(&state.pool, NODE)
+                .await
+                .unwrap()
+        );
+        tick(&state).await;
+
+        assert_eq!(
+            launches(&state, NODE, "died-").await,
+            1,
+            "relaunched as a death"
+        );
     }
 
     #[tokio::test]
@@ -1511,6 +1725,98 @@ mod tests {
         assert!(resume < now);
     }
 
+    /// Backdates every stored launch of the node under `prefix` to `ago` before now.
+    async fn age_links(state: &AppState, node_id: &str, prefix: &str, ago: chrono::Duration) {
+        sqlx::query("UPDATE tree_launches SET created_at = ? WHERE node_id = ? AND key LIKE ?")
+            .bind((chrono::Utc::now() - ago).to_rfc3339())
+            .bind(node_id)
+            .bind(format!("{prefix}%"))
+            .execute(&state.pool)
+            .await
+            .unwrap();
+    }
+
+    /// A node whose weekly-limit reset has passed, so the quota relaunch is due.
+    async fn seed_quota_due(state: &AppState, run_id: i64) {
+        seed_node(state, Some("building"), "open", NODE, Some(run_id)).await;
+        seed_launch(state, NODE).await;
+        let now = chrono::Utc::now();
+        seed_weekly_limit_run(
+            state,
+            run_id,
+            now - chrono::Duration::hours(5),
+            now - chrono::Duration::hours(4),
+        )
+        .await;
+    }
+
+    /// P0 spend brake: the quota chain is bounded. Six links since the owner's last answer is the
+    /// cap; the 7th relaunch parks the branch and asks instead of launching.
+    #[tokio::test]
+    async fn quota_chain_parks_after_six_links() {
+        let state = state().await;
+        seed_quota_due(&state, 70).await;
+        chain_links(&state, NODE, "quota-old", 6).await;
+        age_links(&state, NODE, "quota-old", chrono::Duration::hours(2)).await;
+
+        tick(&state).await;
+        tick(&state).await;
+
+        assert_eq!(launches(&state, NODE, "quota-").await, 6, "no 7th link");
+        let (branch, asked) = parked_and_asked(&state).await;
+        assert_eq!(branch, "parked");
+        assert_eq!(asked.len(), 1, "asked once: {asked:?}");
+    }
+
+    /// Quota relaunches are spaced at least 15 minutes apart: a link newer than that defers.
+    #[tokio::test]
+    async fn quota_relaunch_waits_15_minutes() {
+        let state = state().await;
+        seed_quota_due(&state, 71).await;
+        prior_link(&state, NODE, "quota-old-1").await;
+        age_links(&state, NODE, "quota-old", chrono::Duration::minutes(5)).await;
+
+        tick(&state).await;
+
+        assert_eq!(launches(&state, NODE, "quota-").await, 1, "deferred");
+
+        age_links(&state, NODE, "quota-old", chrono::Duration::minutes(20)).await;
+        tick(&state).await;
+
+        assert_eq!(
+            launches(&state, NODE, "quota-").await,
+            2,
+            "due after 20 min"
+        );
+    }
+
+    /// While the account-wide limit pause stands, no quota relaunch happens and no link is counted.
+    ///
+    /// Control: the identical `seed_quota_due` setup without a pause launches one `quota-` link
+    /// (`after_the_reset_the_node_resumes_without_spending_attempts`). The hold itself is already
+    /// provided by `limit_brake::gate` in `runs/create.rs`, which refuses the relaunch's run before
+    /// anything is claimed, so this test pins that behavior rather than being a RED.
+    #[tokio::test]
+    async fn quota_relaunch_held_while_paused() {
+        let state = state().await;
+        seed_quota_due(&state, 72).await;
+        crate::execution::runs::limit_brake::record_pause(
+            &state.pool,
+            chrono::Utc::now() + chrono::Duration::minutes(30),
+        )
+        .await
+        .unwrap();
+
+        tick(&state).await;
+        tick(&state).await;
+
+        assert_eq!(all_launches(&state, NODE).await, 0, "held, no link");
+        assert_eq!(launches(&state, NODE, "quota-").await, 0, "no quota link");
+        let (branch, asked) = parked_and_asked(&state).await;
+        assert_eq!(branch, "building", "{asked:?}");
+        assert!(asked.is_empty(), "{asked:?}");
+    }
+
     /// A weekly limit whose message names no reset is re-checked an hour after the run ended.
     #[tokio::test]
     async fn a_weekly_limit_without_a_reset_time_waits_an_hour() {
@@ -1559,6 +1865,24 @@ mod tests {
         );
     }
 
+    /// Stores the decision `d-answered` of `NODE` as answered by `origin` (`None`: it is gone, no
+    /// row at all) and its `decision-` launch, the one `relaunch_after_answer` leaves.
+    async fn answered_launch(state: &AppState, status: &str, origin: Option<&str>) {
+        if let Some(origin) = origin {
+            sqlx::query(
+                "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
+                 VALUES ('d-answered', NULL, ?, 'q', 'x', ?, '2026-11-24T10:00:00+00:00', ?)",
+            )
+            .bind(NODE)
+            .bind(origin)
+            .bind(status)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        prior_link(state, NODE, "decision-d-answered").await;
+    }
+
     /// The owner's answer is a fresh allowance, as it is for the fix cap: died links from before
     /// the answer (the `decision-` launch) do not count, so the answered node is not parked again
     /// at its first death.
@@ -1568,7 +1892,7 @@ mod tests {
         seed_node(&state, Some("building"), "open", NODE, Some(64)).await;
         seed_launch(&state, NODE).await;
         chain_links(&state, NODE, "died-old", retry_cap(Kind::Died)).await;
-        prior_link(&state, NODE, "decision-d-answered").await;
+        answered_launch(&state, "answered", Some("owner")).await;
         seed_run(&state, 64, "interrupted").await;
 
         tick(&state).await;
@@ -1584,7 +1908,7 @@ mod tests {
         seed_node(&state, Some("building"), "open", NODE, Some(65)).await;
         seed_launch(&state, NODE).await;
         chain_links(&state, NODE, "wrap-old", retry_cap(Kind::Wrapped)).await;
-        prior_link(&state, NODE, "decision-d-answered").await;
+        answered_launch(&state, "answered", Some("shell")).await;
         seed_run(&state, 65, "interrupted").await;
         report(&state, NODE, 65, "handoff").await;
 
@@ -1593,6 +1917,62 @@ mod tests {
         assert_eq!(launches(&state, NODE, "wrap-65").await, 1);
         let (branch, asked) = parked_and_asked(&state).await;
         assert_eq!(branch, "building", "not parked again: {asked:?}");
+    }
+
+    /// A `decision-` launch of a decision nobody answered by hand (answered automatically, stale
+    /// or deleted) is no fresh allowance: the died links before it still count.
+    #[tokio::test]
+    async fn a_decision_nobody_answered_by_hand_keeps_the_died_links_counting() {
+        for (status, origin) in [
+            ("answered", Some("auto")),
+            ("answered", Some("driver")),
+            ("obsolete", Some("owner")),
+            ("answered", None),
+        ] {
+            let state = state().await;
+            seed_node(&state, Some("building"), "open", NODE, Some(64)).await;
+            seed_launch(&state, NODE).await;
+            chain_links(&state, NODE, "died-old", retry_cap(Kind::Died)).await;
+            answered_launch(&state, status, origin).await;
+            // The diagnose run was spent too, so the capped chain parks instead of diagnosing.
+            prior_link(&state, NODE, "rescue-old").await;
+            seed_run(&state, 64, "interrupted").await;
+
+            tick(&state).await;
+
+            assert_eq!(
+                launches(&state, NODE, "died-64").await,
+                0,
+                "{status} {origin:?}"
+            );
+            let (branch, _) = parked_and_asked(&state).await;
+            assert_eq!(branch, "parked", "{status} {origin:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_decision_nobody_answered_by_hand_keeps_the_wrap_links_counting() {
+        for (status, origin) in [("answered", Some("auto")), ("obsolete", Some("owner"))] {
+            let state = state().await;
+            seed_node(&state, Some("building"), "open", NODE, Some(65)).await;
+            seed_launch(&state, NODE).await;
+            chain_links(&state, NODE, "wrap-old", retry_cap(Kind::Wrapped)).await;
+            answered_launch(&state, status, origin).await;
+            // The diagnose run was spent too, so the capped chain parks instead of diagnosing.
+            prior_link(&state, NODE, "rescue-old").await;
+            seed_run(&state, 65, "interrupted").await;
+            report(&state, NODE, 65, "handoff").await;
+
+            tick(&state).await;
+
+            assert_eq!(
+                launches(&state, NODE, "wrap-65").await,
+                0,
+                "{status} {origin:?}"
+            );
+            let (branch, _) = parked_and_asked(&state).await;
+            assert_eq!(branch, "parked", "{status} {origin:?}");
+        }
     }
 
     /// A root that tops no branch has nothing to park, but its chain stopping must still reach the

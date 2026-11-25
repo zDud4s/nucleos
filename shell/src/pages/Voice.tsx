@@ -38,11 +38,12 @@ import {
   Skeleton,
   StaleNote,
   StateBadge,
+  StateView,
   Tabs,
   TabsContent,
   TabsList,
   TabsTrigger,
-  Teach,
+  Tip,
   Section,
   useUndoable,
 } from "../ui";
@@ -225,10 +226,12 @@ export function Voice() {
       <div className="voice-room-top">
         <PageHeader
           title="Voice"
-          headline={headline(config.data, memos.data, dictations.data, hotkeyConflicts, hotkeyRegisterFailed)}
           actions={
             <>
-              <ConversationBadge phase={voice.phase} />
+              {/* The one-sentence reading of the pillar is on demand, not a line under the title. */}
+              <span title={headline(config.data, memos.data, dictations.data, hotkeyConflicts, hotkeyRegisterFailed)}>
+                <ConversationBadge phase={voice.phase} />
+              </span>
               {/* A plain button and not the `Button` primitive: focus has to come back to it, which
                   takes a ref. The counts are spelled out in the label because, drawn beside the word,
                   they would be announced as "Archive2 memos". */}
@@ -277,7 +280,13 @@ export function Voice() {
         </div>
 
         <div className="voice-dock-capture" role="group" aria-label="Capture">
-          <PhaseBadge phase={phase} registerFailed={hotkeyRegisterFailed} />
+          <div className="voice-capture-head">
+            <span className="voice-capture-label">Capture</span>
+            {armed && phase === "idle" && (
+              <Tip name="About capture" tip="Dictation is pasted into the app in focus. A memo is saved as a note." />
+            )}
+            <PhaseBadge phase={phase} registerFailed={hotkeyRegisterFailed} />
+          </div>
           {hotkeysUnavailable === null ? (
             <HotkeyConflictNote failed={hotkeyConflicts} registerFailed={hotkeyRegisterFailed} />
           ) : (
@@ -308,6 +317,7 @@ export function Voice() {
           memos={memos}
           dictations={dictations}
           deleteMemo={deleteMemo}
+          onCapture={pressCapture}
           onClose={closeArchive}
         />
       )}
@@ -329,12 +339,14 @@ function Archive({
   memos,
   dictations,
   deleteMemo,
+  onCapture,
   onClose,
 }: {
   config: ReturnType<typeof useVoiceConfig>;
   memos: ReturnType<typeof useMemos>;
   dictations: ReturnType<typeof useDictations>;
   deleteMemo: ReturnType<typeof useDeleteMemo>;
+  onCapture: (memo: boolean) => void;
   onClose: () => void;
 }) {
   return (
@@ -351,10 +363,10 @@ function Archive({
             <TabsTrigger value="configuration">Configuration</TabsTrigger>
           </TabsList>
           <TabsContent value="memos">
-            <MemoList memos={memos} deleteMemo={deleteMemo} />
+            <MemoList memos={memos} deleteMemo={deleteMemo} onStartMemo={() => onCapture(true)} />
           </TabsContent>
           <TabsContent value="dictations">
-            <DictationList dictations={dictations} />
+            <DictationList dictations={dictations} onStartDictation={() => onCapture(false)} />
           </TabsContent>
           <TabsContent value="configuration">
             <ConfigReadout config={config} />
@@ -419,8 +431,7 @@ const VOICE_YAML_PATH = "~/.nucleos/voice.yaml";
 function NotArmed() {
   return (
     <div className="voice-notarmed">
-      <Quiet says="no transcriber is set up: spoken turns cannot be understood yet" />
-      <Teach title="Voice needs a transcriber">
+      <Quiet says="Voice needs a transcriber">
         <p>
           Voice turns your speech into text with a transcriber program that runs on this machine. None is
           set up yet, so the talk and capture buttons are hidden.
@@ -443,7 +454,7 @@ function NotArmed() {
             succeeding.
           </p>
         </details>
-      </Teach>
+      </Quiet>
     </div>
   );
 }
@@ -660,7 +671,7 @@ function CaptureButtons({
       <>
         <div className="voice-capture-buttons">
           {/* Secondary on purpose: "Start talking" is the room's one primary action. These two are the
-              other ways to capture speech, and the hint below says how they differ. */}
+              other ways to capture speech, and the Tip beside the label says how they differ. */}
           <Button disabled={pending} onMouseDown={keepFocus} onClick={() => onPress(false)}>
             Start dictation
             {hotkey !== "" && (
@@ -678,7 +689,6 @@ function CaptureButtons({
             )}
           </Button>
         </div>
-        <p className="voice-capture-hint">Dictation is pasted into the app in focus. A memo is saved as a note.</p>
       </>
     );
   }
@@ -820,7 +830,10 @@ function ConfigReadout({ config }: { config: ReturnType<typeof useVoiceConfig> }
               </dd>
             </div>
           </dl>
-          <p className="voice-config-prompt-label">cleanup prompt</p>
+          <p className="voice-config-prompt-label">
+            cleanup prompt
+            <Tip name="About the cleanup prompt" tip="Read from ~/.nucleos/voice.yaml: the literal text this pillar uses, not a path to the file it comes from." />
+          </p>
           <p className="voice-config-prompt">{data.cleanup_prompt}</p>
           {data.hints.length > 0 && (
             <ul className="voice-hints">
@@ -829,10 +842,6 @@ function ConfigReadout({ config }: { config: ReturnType<typeof useVoiceConfig> }
               ))}
             </ul>
           )}
-          <p className="voice-config-source">
-            Read from <code>~/.nucleos/voice.yaml</code>: the prompt above is the literal text this pillar
-            uses, not a path to the file it comes from.
-          </p>
         </>
       )}
     </Panel>
@@ -853,9 +862,11 @@ function ConfigError({ error }: { error: unknown }) {
 function MemoList({
   memos,
   deleteMemo,
+  onStartMemo,
 }: {
   memos: ReturnType<typeof useMemos>;
   deleteMemo: ReturnType<typeof useDeleteMemo>;
+  onStartMemo: () => void;
 }) {
   // Deleting a memo hides it at once and commits after the undo window (#5), so a slip of the
   // finger is undone with one press instead of being guarded by an "are you sure" step.
@@ -883,9 +894,13 @@ function MemoList({
     <>
       {rows !== undefined && rows.length === 0 ? (
         <Section label="Memos">
-          <Quiet says="no memos yet">
-            <p>A memo is a capture that stays a note: use Start memo, or press the memo hotkey from anywhere.</p>
-          </Quiet>
+          <StateView
+            kind="empty"
+            size="inline"
+            title="No memos yet"
+            detail="A memo is a capture that stays a note"
+            action={<Button onClick={onStartMemo}>Start memo</Button>}
+          />
         </Section>
       ) : (
     <Panel title="Memos" aside={<Count n={rows?.length} />}>
@@ -922,7 +937,13 @@ function DeleteMemoError({ error }: { error: unknown }) {
   return <ErrorNote>the {DAEMON_NAME} is not responding: that memo was not deleted</ErrorNote>;
 }
 
-function DictationList({ dictations }: { dictations: ReturnType<typeof useDictations> }) {
+function DictationList({
+  dictations,
+  onStartDictation,
+}: {
+  dictations: ReturnType<typeof useDictations>;
+  onStartDictation: () => void;
+}) {
   const rows = dictations.data;
   const stale = dictations.isError && rows !== undefined;
 
@@ -930,9 +951,13 @@ function DictationList({ dictations }: { dictations: ReturnType<typeof useDictat
     <>
       {rows !== undefined && rows.length === 0 ? (
         <Section label="Dictations">
-          <Quiet says="no dictations yet">
-            <p className="voice-note">A dictation is a capture that gets pasted where you were typing: use Start dictation, or press the dictation hotkey from anywhere.</p>
-          </Quiet>
+          <StateView
+            kind="empty"
+            size="inline"
+            title="No dictations yet"
+            detail="A dictation is pasted where you were typing"
+            action={<Button onClick={onStartDictation}>Start dictation</Button>}
+          />
         </Section>
       ) : (
     <Panel title="Dictations" variant="dim" aside={<Count n={rows?.length} />}>

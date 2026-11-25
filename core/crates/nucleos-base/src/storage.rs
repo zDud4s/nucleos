@@ -1,4 +1,6 @@
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 use std::path::Path;
 
 /// The daemon's schema, embedded once. Every caller — `open` below, `testdb` and the tests that
@@ -108,6 +110,9 @@ fn connect_options(db_path: &Path, busy_timeout: std::time::Duration) -> SqliteC
         .filename(db_path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
+        // In WAL mode NORMAL skips the fsync on every commit (only checkpoints sync); a power cut
+        // can lose the last commits but never corrupts the database. FULL cost an fsync per write.
+        .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(busy_timeout)
         // SQLite disables foreign keys per connection unless asked. The schema declares them
         // (`worktrees.run_id`, `action_grants.proposal_id`, ...), so without this they were
@@ -495,6 +500,24 @@ mod tests {
         shared.close().await;
     }
 
+    #[tokio::test]
+    async fn pools_use_synchronous_normal() {
+        const NORMAL: i64 = 1;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let shared = open(&path).await.unwrap();
+        let background = open_background(&path).await.unwrap();
+        for pool in [&shared, &background] {
+            let (level,): (i64,) = sqlx::query_as("PRAGMA synchronous")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(level, NORMAL);
+        }
+        background.close().await;
+        shared.close().await;
+    }
+
     #[test]
     fn is_busy_counts_a_pool_timeout() {
         assert!(is_busy(&sqlx::Error::PoolTimedOut));
@@ -798,6 +821,61 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(next, 4);
+    }
+
+    /// Migration `0312` adds `runs.successor_reason` and backfills it from recorded facts only.
+    #[tokio::test]
+    async fn migration_0312_backfills_the_successor_reason_from_recorded_facts() {
+        let pool = crate::testdb::pool_migrated_through(311).await;
+        for (id, pending) in [
+            (1_i64, None),
+            (2, None),
+            (3, None),
+            (4, Some(9_i64)),
+            (5, None),
+            (6, None),
+            (7, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO runs (id, prompt, status, mode, created_at, successor_run_id, \
+                 pending_resume_proposal_id) \
+                 VALUES (?, 'p', 'completed', 'real', '2026-10-01T00:00:00Z', NULL, ?)",
+            )
+            .bind(id)
+            .bind(pending)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // `successor_run_id` is a self-reference: link it once every run exists.
+        for (id, successor) in [(1_i64, 2_i64), (3, 4), (5, 6)] {
+            sqlx::query("UPDATE runs SET successor_run_id = ? WHERE id = ?")
+                .bind(successor)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO run_events (run_id, seq, kind, payload, created_at) \
+             VALUES (1, 0, 'context_handoff', '{}', '2026-10-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        crate::testdb::apply_migrations_after(&pool, 311).await;
+
+        let reasons: Vec<(i64, Option<String>)> =
+            sqlx::query_as("SELECT id, successor_reason FROM runs ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let reason = |id: i64| reasons.iter().find(|(i, _)| *i == id).unwrap().1.as_deref();
+        assert_eq!(reason(1), Some("context_full"));
+        assert_eq!(reason(3), Some("approval_approved"));
+        assert_eq!(reason(5), None);
+        assert_eq!(reason(7), None);
     }
 
     /// Every stored value of `table`, quoted and joined, keyed by `id` — a byte-level snapshot of
@@ -1234,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn uma_escrita_por_confirmar_nao_toca_no_destino() {
+    fn an_uncommitted_write_leaves_the_destination_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("estado");
         std::fs::write(&path, b"antigo").unwrap();
@@ -1250,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn uma_escrita_atomica_substitui_o_ficheiro_por_inteiro() {
+    fn an_atomic_write_replaces_the_file_in_full() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("estado");
 
@@ -1261,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn uma_escrita_atomica_cria_o_que_ainda_nao_existe() {
+    fn an_atomic_write_creates_what_does_not_exist_yet() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("novo");
 
@@ -1271,7 +1349,7 @@ mod tests {
     }
 
     #[test]
-    fn uma_escrita_atomica_nao_deixa_temporarios() {
+    fn an_atomic_write_leaves_no_temporaries() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("estado");
 

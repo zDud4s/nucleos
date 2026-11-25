@@ -67,8 +67,10 @@ import {
   StaleNote,
   Select,
   StateBadge,
+  StateView,
   Switch,
-  Teach,
+  Radio,
+  useDelayedLoading,
 } from "../ui";
 import "./runs.css";
 
@@ -273,6 +275,7 @@ export function Runs() {
           filtered={isFiltered(filters)}
           filters={filters}
           onCompose={composing ? undefined : () => setComposing(true)}
+          onClear={() => applyFilters({ project: undefined, status: undefined, mode: undefined, q: undefined })}
         />
       )}
     </>
@@ -443,7 +446,7 @@ function RunFilterBar({
           aria-label={`Remove status filter: ${readState("run", otherStatus)?.label ?? otherStatus}`}
           onClick={() => onChange({ status: undefined })}
         >
-          status: {readState("run", otherStatus)?.label ?? otherStatus}{" "}
+          Status: {readState("run", otherStatus)?.label ?? otherStatus}{" "}
           <span aria-hidden="true">×</span>
         </Button>
       )}
@@ -553,6 +556,7 @@ function RunList({
   filtered,
   filters,
   onCompose,
+  onClear,
 }: {
   rows: RunSearchResult[] | undefined;
   older: OlderPages;
@@ -560,36 +564,37 @@ function RunList({
   filters: RunFilters;
   /** Opens the New run panel; absent while it is already open. */
   onCompose: (() => void) | undefined;
+  /** Drops every filter; offered by the filtered-empty state. */
+  onClear: (() => void) | undefined;
 }) {
-  if (rows === undefined) return <Skeleton label="Loading runs" variant="row" count={6} />;
+  const showSkeleton = useDelayedLoading(rows === undefined);
+  if (rows === undefined) return showSkeleton ? <Skeleton label="Loading runs" variant="row" count={6} /> : null;
 
   if (rows.length === 0) {
-    return (
-      <Teach
-        title={filtered ? "Nothing matches those filters" : "No runs yet"}
+    return filtered ? (
+      <StateView
+        kind="empty"
+        title="Nothing matches those filters"
+        detail="The index has runs, none of them these"
         action={
-          !filtered && onCompose !== undefined ? (
+          onClear !== undefined ? (
+            <Button onClick={onClear}>Clear filters</Button>
+          ) : undefined
+        }
+      />
+    ) : (
+      <StateView
+        kind="empty"
+        title="No runs yet"
+        detail="Jobs and the autopilot start runs too"
+        action={
+          onCompose !== undefined ? (
             <Button intent="go" onClick={onCompose}>
               New run
             </Button>
           ) : undefined
         }
-      >
-        {filtered ? (
-          <p>
-            The {DAEMON_NAME} has runs, but none of them match. Clear the filters
-            above to see the whole index: an empty filtered list is not an empty
-            machine.
-          </p>
-        ) : (
-          <p>
-            A run is one task handed to the AI tool. Start one with New run, or
-            save a request as a preset and start it from there. Jobs and the
-            autopilot create runs too, and they appear here alongside the ones
-            you ask for.
-          </p>
-        )}
-      </Teach>
+      />
     );
   }
 
@@ -1508,8 +1513,7 @@ function ModePicker({
         const saysId = `${inputId}-says`;
         return (
           <div key={choice.mode} className="runs-mode">
-            <input
-              type="radio"
+            <Radio
               id={inputId}
               name={name}
               value={choice.mode}
@@ -1538,9 +1542,11 @@ function ModePicker({
                 </span>
               )}
             </span>
-            <p id={saysId} className="runs-mode-says">
-              {choice.says}
-            </p>
+            <Tip
+              name={`About ${choice.mode} mode`}
+              tip={<span id={saysId}>{choice.says}</span>}
+              persist
+            />
           </div>
         );
       })}
@@ -1760,9 +1766,12 @@ function ListError({ error, onRetry }: { error: unknown; onRetry?: () => void })
   if (isApiRefusal(error))
     return <RefusalNote refusal={error} sentences={daemonProse(error)} />;
   return (
-    <ErrorNote onRetry={onRetry}>
-      Could not reach the {DAEMON_NAME}: nothing is known about the index.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about the index"
+      action={onRetry !== undefined ? <Button onClick={onRetry}>Retry</Button> : undefined}
+    />
   );
 }
 

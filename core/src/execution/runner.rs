@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use base64::Engine;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -12,27 +11,24 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::process_tree::TreeKiller;
 
 mod agy;
-mod auth_watch;
-mod claude;
-mod claude_args;
+pub(crate) mod auth_watch;
+pub(crate) mod claude;
 pub mod cli_pids;
-mod codex;
 mod command;
 #[cfg(any(test, feature = "testkit"))]
 mod fake;
+pub(crate) mod fold;
 mod live;
 mod local_triage;
 mod ollama;
-mod request;
-mod stream;
+pub(crate) mod request;
+pub(crate) mod stream;
 mod turns;
 mod wire;
 
 pub use self::agy::{AgyCliRunner, agy_program};
 pub use self::auth_watch::watch_claude_auth;
 pub use self::claude::*;
-pub use self::claude_args::*;
-pub use self::codex::*;
 pub use self::command::*;
 #[cfg(any(test, feature = "testkit"))]
 pub use self::fake::*;
@@ -43,6 +39,8 @@ pub use self::request::*;
 pub use self::stream::*;
 pub use self::turns::*;
 pub use self::wire::*;
+pub use crate::engines::adapters::claude::args::*;
+pub use crate::engines::adapters::codex::runner::*;
 
 #[cfg(test)]
 mod tests {
@@ -440,6 +438,35 @@ mod tests {
 
         let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
         assert_eq!(args[at + 1], "Bash,Edit");
+    }
+
+    /// A tree leaf's schema diet reaches the Claude CLI exactly as its denied list used to: in the
+    /// one `--disallowedTools` flag, beside the run's own denials.
+    #[test]
+    fn a_schema_diet_rides_in_the_one_disallowed_tools_flag() {
+        let mut request = baseline_run_request();
+        request.tool_policy = ToolPolicy::Unrestricted;
+        request.schema_diet = ["PowerShell", "Workflow", "ScheduleWakeup", "Agent"]
+            .map(String::from)
+            .to_vec();
+
+        let args = cli_args(&request, "sonnet");
+
+        assert_eq!(
+            args.iter().filter(|a| *a == "--disallowedTools").count(),
+            1,
+            "a second flag would replace the first"
+        );
+        let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        assert_eq!(args[at + 1], "PowerShell,Workflow,ScheduleWakeup,Agent");
+
+        request.denied_tools = vec!["Bash".to_string()];
+        let args = cli_args(&request, "sonnet");
+        let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        assert_eq!(
+            args[at + 1],
+            "Bash,PowerShell,Workflow,ScheduleWakeup,Agent"
+        );
     }
 
     /// And the wildcard stands alone. Naming individual tools beside `*` would add stderr lines
@@ -925,6 +952,7 @@ mod tests {
             agents: Vec::new(),
             append_system_prompt: None,
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             messages: None,
@@ -1161,6 +1189,7 @@ mod tests {
             agents: Vec::new(),
             append_system_prompt: None,
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             messages: None,
@@ -2459,14 +2488,32 @@ mod tests {
             "You've hit your weekly limit · resets Nov 14, 9am (Europe/Lisbon)",
         );
         assert_eq!(
-            weekly_limit_reset(&stdout, now),
+            usage_limit_reset(&stdout, now),
             Some(Some(utc(2026, 11, 14, 9, 0)))
         );
         let session = weekly_limit_stdout("5-hour limit reached · resets 3pm");
-        assert_eq!(weekly_limit_reset(&session, now), None);
+        assert_eq!(
+            usage_limit_reset(&session, now),
+            Some(Some(utc(2026, 11, 10, 15, 0)))
+        );
+        let other = weekly_limit_stdout("Something went wrong · resets 3pm");
+        assert_eq!(usage_limit_reset(&other, now), None);
         let fine = r#"{"type":"result","is_error":false,"result":"weekly limit is a topic"}"#;
-        assert_eq!(weekly_limit_reset(fine, now), None);
-        assert_eq!(weekly_limit_reset("", now), None);
+        assert_eq!(usage_limit_reset(fine, now), None);
+        assert_eq!(usage_limit_reset("", now), None);
+    }
+
+    /// The line a run that hit the subscription's 5-hour limit really ends on (no `api_error_status`,
+    /// exit 1): it is a usage limit with a reset, so it waits instead of being relaunched at once.
+    #[test]
+    fn a_five_hour_limit_result_is_read_with_its_reset_time() {
+        let stdout = r#"{"type":"result","is_error":true,"result":"You've hit your 5-hour limit · resets 5:50am"}"#;
+        assert_eq!(
+            usage_limit_reset(stdout, utc(2026, 11, 13, 3, 0)),
+            Some(Some(utc(2026, 11, 13, 5, 50)))
+        );
+        let generic = r#"{"type":"result","is_error":true,"result":"You've hit your Opus limit · resets 5:50am"}"#;
+        assert!(usage_limit_reset(generic, utc(2026, 11, 13, 3, 0)).is_some());
     }
 
     /// A time with no date is the next such time after the run ended; a weekday names the day.
@@ -2475,17 +2522,17 @@ mod tests {
         let now = utc(2026, 11, 10, 12, 0); // a Tuesday
         let today = weekly_limit_stdout("You've hit your weekly limit · resets 3:30pm (UTC)");
         assert_eq!(
-            weekly_limit_reset(&today, now),
+            usage_limit_reset(&today, now),
             Some(Some(utc(2026, 11, 10, 15, 30)))
         );
         let tomorrow = weekly_limit_stdout("You've hit your weekly limit · resets 9am (UTC)");
         assert_eq!(
-            weekly_limit_reset(&tomorrow, now),
+            usage_limit_reset(&tomorrow, now),
             Some(Some(utc(2026, 11, 11, 9, 0)))
         );
         let friday = weekly_limit_stdout("You've hit your weekly limit · resets Fri 10am (UTC)");
         assert_eq!(
-            weekly_limit_reset(&friday, now),
+            usage_limit_reset(&friday, now),
             Some(Some(utc(2026, 11, 13, 10, 0)))
         );
     }
@@ -2495,7 +2542,7 @@ mod tests {
     fn a_weekly_limit_with_an_unreadable_reset_has_none() {
         let stdout = weekly_limit_stdout("You've hit your weekly limit.");
         assert_eq!(
-            weekly_limit_reset(&stdout, utc(2026, 11, 10, 12, 0)),
+            usage_limit_reset(&stdout, utc(2026, 11, 10, 12, 0)),
             Some(None)
         );
     }
@@ -3856,8 +3903,9 @@ mod tests {
             .expect("run_prompt posted a chat request");
         assert_eq!(
             body["options"]["num_ctx"].as_u64(),
-            Some(crate::governance::triage::LOCAL_NUM_CTX as u64)
+            Some(crate::models::local_ctx::local_num_ctx() as u64)
         );
+        assert_eq!(body["options"]["num_ctx"].as_u64(), Some(8192));
         assert_eq!(body["options"]["temperature"].as_u64(), Some(0));
         assert_eq!(body["think"].as_bool(), Some(false));
         assert_eq!(body["stream"].as_bool(), Some(false));
@@ -3866,6 +3914,39 @@ mod tests {
             body["format"]["items"]["required"],
             serde_json::json!(["id", "class", "summary"])
         );
+    }
+
+    /// The local agent turn shares the one process-wide `num_ctx` with every other Ollama call, so
+    /// Ollama never reloads the model between features.
+    #[tokio::test]
+    async fn ollama_chat_agent_turn_carries_the_shared_num_ctx() {
+        use crate::models::local_agent::LocalChat;
+
+        let (runner, seen) = ollama_runner_capturing("fine").await;
+        let chat = OllamaChat::with_client(
+            runner.client.clone(),
+            runner.base_url.clone(),
+            runner.model.clone(),
+        );
+
+        chat.exchange(
+            vec![serde_json::json!({"role": "user", "content": "hi"})],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let body = seen
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("the agent turn posted a chat request");
+        assert_eq!(
+            body["options"]["num_ctx"].as_u64(),
+            Some(crate::models::local_ctx::local_num_ctx() as u64)
+        );
+        assert_eq!(body["options"]["num_ctx"].as_u64(), Some(8192));
     }
 
     /// The batch-size half of the same contract, on a prompt that actually carries message markers.

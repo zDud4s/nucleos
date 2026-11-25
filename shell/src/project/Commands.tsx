@@ -19,6 +19,7 @@ import {
   Quiet,
   SHORTCUT_HINT,
   StaleNote,
+  Switch,
   usePaletteGroup,
   usePaletteOpen,
 } from "../ui";
@@ -101,7 +102,7 @@ export function Commands({ projectId }: CommandsProps) {
   */
   const declare = (
     <Button variant="ghost" onClick={() => setManaging(true)}>
-      declare a command
+      Declare a command
     </Button>
   );
   const manage = (
@@ -141,9 +142,12 @@ export function Commands({ projectId }: CommandsProps) {
                 marked a verdict has nothing to say about being green, and saying nothing is more
                 honest than drawing a bar of verbs that were never claimed to mean anything.
               */
-              <Quiet
-                says={`No command here is marked a gate, so nothing on this page claims to say whether ${projectId} is green.`}
-              />
+              <span
+                className="text-sm text-text-muted"
+                title={`No command here is marked a gate, so nothing on this page claims to say whether ${projectId} is green.`}
+              >
+                No gate marked
+              </span>
             ) : (
               gates.map((row) => (
                 <GateButton
@@ -155,8 +159,10 @@ export function Commands({ projectId }: CommandsProps) {
               ))
             )}
             <Button onClick={openPalette}>
-              all {rows.length} · {SHORTCUT_HINT}
+              All {rows.length} · {SHORTCUT_HINT}
             </Button>
+            {/* The row's one action, on the same line as the gates rather than a line of its own. */}
+            <span className="ml-auto">{declare}</span>
           </div>
 
           {refused !== null ? (
@@ -167,7 +173,6 @@ export function Commands({ projectId }: CommandsProps) {
         </>
       )}
 
-      <div>{declare}</div>
       {manage}
     </div>
   );
@@ -219,7 +224,7 @@ function Manage({ projectId, rows }: { projectId: string; rows: ProjectCommand[]
               {row.source === "project" ? (
                 <span className="ml-auto">
                   <ConfirmButton
-                    label="forget"
+                    label="Forget"
                     confirmLabel={`Forget ${row.name}`}
                     variant="danger"
                     disabled={forget.isPending}
@@ -239,13 +244,14 @@ function Manage({ projectId, rows }: { projectId: string; rows: ProjectCommand[]
         name and the folder side by side, the command on its own line because it is the long one.
       */}
       <div className="flex flex-col gap-4">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-[10rem_1fr]">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
           <Field label="Command name">
             <input
               placeholder="gate"
               value={name}
               spellCheck={false}
               onChange={(event) => setName(event.target.value)}
+              className="box-border w-full min-w-0"
             />
           </Field>
           <Field label="Folder it runs in">
@@ -254,7 +260,7 @@ function Manage({ projectId, rows }: { projectId: string; rows: ProjectCommand[]
               value={cwd}
               spellCheck={false}
               onChange={(event) => setCwd(event.target.value)}
-              className="font-mono!"
+              className="box-border w-full min-w-0 font-mono!"
             />
           </Field>
           <div className="sm:col-span-2">
@@ -271,30 +277,14 @@ function Manage({ projectId, rows }: { projectId: string; rows: ProjectCommand[]
         </div>
 
         <div className="flex flex-col gap-2 text-sm text-text">
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={isGate}
-              onChange={(event) => setIsGate(event.target.checked)}
-            />
-            its result says whether this project is green
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={agentMayRun}
-              onChange={(event) => setAgentMayRun(event.target.checked)}
-            />
-            an agent may run it on its own
-          </label>
+          <Switch label="Its result says whether this project is green" checked={isGate} onChange={setIsGate} />
+          <Switch label="An agent may run it on its own" checked={agentMayRun} onChange={setAgentMayRun} />
         </div>
 
         <div className="ws-dialog-actions items-center">
-          <span className="mr-auto text-xs text-text-faint">
-            A name already declared is replaced rather than duplicated.
-          </span>
           <Button
             variant="primary"
+            title="A name already declared is replaced rather than duplicated."
             disabled={!ready || declare.isPending}
             onClick={() =>
               declare.mutate(
@@ -320,7 +310,7 @@ function Manage({ projectId, rows }: { projectId: string; rows: ProjectCommand[]
               )
             }
           >
-            {declare.isPending ? "declaring…" : "declare"}
+            {declare.isPending ? "Declaring…" : "Declare"}
           </Button>
         </div>
 

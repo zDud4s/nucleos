@@ -60,22 +60,15 @@ const MIN_CLEANUP_RATIO: f64 = 0.6;
 /// inside the probed context so the chunk plus the prompt plus the answer all fit.
 const CLEANUP_CHUNK_CHARS: usize = 2_000;
 
-/// Context requested for every cleanup call, and proven at startup before cleanup is armed.
-///
-/// Stated EXPLICITLY on each request and never inherited from Ollama's factory default, which is the
-/// single most expensive lesson the local-triage pillar recorded: Ollama truncates an over-long prompt
-/// in silence, the call still succeeds, and the caller cannot tell. Holds a chunk in, an answer of
-/// comparable size out, and the instructions, with margin.
-pub const CLEANUP_NUM_CTX: usize = 4_096;
-
 /// What voice cleanup requires from a model, read by `capabilities::missing_capabilities` instead of
-/// a fourth copy of the `/api/show` probe `main.rs` runs today. Only the context window: cleanup
-/// checks nothing else today, and `capabilities`' own guard test
-/// (`nenhum_dos_tres_papeis_exige_hoje_mais_do_que_a_janela`) fails if this ever claims more without
+/// a fourth copy of the `/api/show` probe `main.rs` runs today. Only the context window, and only
+/// the floor: the shared `local_ctx::local_num_ctx()` is clamped to the probed window at startup.
+/// `capabilities`' own guard test
+/// (`none_of_the_three_roles_requires_more_than_the_window_today`) fails if this ever claims more without
 /// that being a deliberate change.
 pub const CAPABILITY_REQUIREMENT: crate::capabilities::Requirement =
     crate::capabilities::Requirement {
-        context_tokens: CLEANUP_NUM_CTX,
+        context_tokens: crate::models::local_ctx::MIN_LOCAL_NUM_CTX,
         tools: false,
         vision: false,
         structured_output: false,
@@ -228,7 +221,11 @@ impl Default for VoiceRuntime {
             conversation_hotkey: String::new(),
             capture_hotkey: String::new(),
             speaker: None,
-            client: reqwest::Client::new(),
+            // Bounded, so a hung local model cannot hold a dictation for ever.
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(180))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 }
@@ -419,7 +416,7 @@ pub fn build_cleanup_prompt(instructions: &str, transcript: &str) -> String {
 /// But sentence-first is not sentence-only, and that distinction is the whole point of this
 /// function. Greedy decoding -- which §14.2 made mandatory for latency -- routinely returns a wall
 /// of words with no full stop anywhere in it, and a transcript with no terminator is ONE sentence:
-/// every character of a twenty-minute memo, handed whole to a `CLEANUP_NUM_CTX` window. Ollama then
+/// every character of a twenty-minute memo, handed whole to the shared `num_ctx` window. Ollama then
 /// truncates the input, the reply covers only the prefix, and `accept_cleanup`'s shrink guard
 /// rejects the result -- so the ENTIRE memo silently falls back to raw, not just the oversized
 /// piece. The budget is therefore a ceiling, not a preference.
@@ -507,7 +504,7 @@ pub fn accept_cleanup(raw: &str, cleaned: &str) -> bool {
     if cleaned.trim().is_empty() {
         return false;
     }
-    if digit_runs(raw) != digit_runs(cleaned) {
+    if !digits_preserved(raw, cleaned) {
         return false;
     }
     let raw_len = raw.trim().chars().count() as f64;
@@ -538,6 +535,85 @@ fn digit_runs(text: &str) -> Vec<&str> {
     runs
 }
 
+/// Words that announce the speaker is replacing what they just said. Lowercase, accent-bearing and
+/// accent-free spellings both, because a transcriber drops accents unpredictably.
+const SELF_CORRECTION_MARKERS: [&[&str]; 10] = [
+    &["não", "espera"],
+    &["nao", "espera"],
+    &["aliás"],
+    &["alias"],
+    &["quer", "dizer"],
+    &["digo"],
+    &["no", "wait"],
+    &["i", "mean"],
+    &["sorry"],
+    &["actually"],
+];
+
+/// PURE: whether `tail` -- the raw text right after a digit run -- opens with a self-correction
+/// marker, allowing up to two words in between (a unit: "9 am no wait 10 am").
+fn self_correction_follows(tail: &str) -> bool {
+    let words: Vec<String> = tail
+        .split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
+        .take(5)
+        .collect();
+    (0..3).any(|skip| {
+        SELF_CORRECTION_MARKERS.iter().any(|marker| {
+            words.len() >= skip + marker.len()
+                && marker
+                    .iter()
+                    .zip(&words[skip..])
+                    .all(|(expected, word)| word == expected)
+        })
+    })
+}
+
+/// PURE: whether the cleanup kept the transcript's numbers.
+///
+/// Normally the digit runs must be equal, in order. The one tolerance: the cleanup may DROP a run when
+/// the raw text has a self-correction marker right after it ("9 am no wait 10 am" -> "10 am"), because
+/// resolving a correction is the cleanup doing its job and the dropped number is the retracted one.
+/// A run that is ADDED, CHANGED or reordered is still refused, as is a dropped run with no marker.
+fn digits_preserved(raw: &str, cleaned: &str) -> bool {
+    let kept = digit_runs(cleaned);
+    let mut next = 0usize;
+    for run in digit_runs(raw) {
+        // `digit_runs` yields subslices of `raw`, so this recovers where the run ends.
+        let end = run.as_ptr() as usize - raw.as_ptr() as usize + run.len();
+        if kept.get(next) == Some(&run) {
+            next += 1;
+        } else if !self_correction_follows(&raw[end..]) {
+            return false;
+        }
+    }
+    next == kept.len()
+}
+
+/// PURE: the per-chunk guard, applied to each chunk's answer and falling back to that chunk's own raw
+/// text when refused, so one bad chunk no longer reverts a whole memo. Returns the joined text and how
+/// many chunks kept their cleanup. Pieces are trimmed and joined by one space, as `clean_up` always did.
+fn merge_chunk_cleanups(chunks: &[String], answers: &[String]) -> (String, usize) {
+    let mut merged = String::new();
+    let mut accepted = 0usize;
+    for (chunk, answer) in chunks.iter().zip(answers) {
+        if accept_cleanup(chunk, answer.trim()) {
+            merged.push_str(answer.trim());
+            accepted += 1;
+        } else {
+            merged.push_str(chunk.trim());
+        }
+        merged.push(' ');
+    }
+    (merged, accepted)
+}
+
 /// A transcript plus what was done to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Cleaned {
@@ -562,14 +638,15 @@ pub async fn clean_up(voice: &VoiceRuntime, raw: &str) -> Cleaned {
         };
     };
 
-    let mut cleaned = String::new();
-    for chunk in chunk_transcript(raw, CLEANUP_CHUNK_CHARS) {
+    let chunks = chunk_transcript(raw, CLEANUP_CHUNK_CHARS);
+    let mut answers = Vec::with_capacity(chunks.len());
+    for chunk in &chunks {
         let answer = crate::execution::runner::ollama_chat(
             &voice.client,
             &voice.ollama_base_url,
             model,
-            &build_cleanup_prompt(&voice.cleanup_prompt, &chunk),
-            serde_json::json!({"num_ctx": CLEANUP_NUM_CTX, "temperature": 0}),
+            &build_cleanup_prompt(&voice.cleanup_prompt, chunk),
+            serde_json::json!({"num_ctx": crate::models::local_ctx::local_num_ctx(), "temperature": 0}),
             // No grammar: cleanup is plain text in, plain text out. A sampling grammar here would
             // constrain prose to a shape it has no reason to take.
             None,
@@ -578,7 +655,7 @@ pub async fn clean_up(voice: &VoiceRuntime, raw: &str) -> Cleaned {
         .await;
 
         match answer {
-            Ok(text) => cleaned.push_str(text.trim()),
+            Ok(text) => answers.push(text),
             Err(error) => {
                 tracing::warn!(%error, "voice: cleanup model unreachable; delivering the raw transcript");
                 return Cleaned {
@@ -587,16 +664,19 @@ pub async fn clean_up(voice: &VoiceRuntime, raw: &str) -> Cleaned {
                 };
             }
         }
-        cleaned.push(' ');
     }
 
-    if accept_cleanup(raw, &cleaned) {
+    // The guard runs per chunk: a refused chunk keeps its own raw text and the rest keep their cleanup.
+    let (merged, accepted) = merge_chunk_cleanups(&chunks, &answers);
+    if accepted > 0 {
         Cleaned {
-            text: cleaned.trim().to_string(),
+            text: merged.trim().to_string(),
             state: CleanupState::Cleaned,
         }
     } else {
-        tracing::warn!("voice: cleanup came back implausibly short; keeping the raw transcript");
+        tracing::warn!(
+            "voice: every cleanup chunk was refused by the guard; keeping the raw transcript"
+        );
         Cleaned {
             text: raw.to_string(),
             state: CleanupState::Shrunk,
@@ -1603,6 +1683,50 @@ mod tests {
         assert_eq!(cleaned.text, "the nucleo owns the db");
     }
 
+    /// Cleanup sends the one shared `num_ctx`, so Ollama does not reload the model when a memo is
+    /// cleaned between two other local calls.
+    #[tokio::test]
+    async fn cleanup_request_carries_the_shared_num_ctx() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorder = seen.clone();
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let recorder = recorder.clone();
+                async move {
+                    recorder.lock().unwrap().push(body);
+                    axum::Json(serde_json::json!({
+                        "message": {"role": "assistant", "content": "the nucleo owns the db"},
+                        "done": true
+                    }))
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let voice = VoiceRuntime {
+            cleanup_model: Some("qwen3.5:4b".to_string()),
+            ollama_base_url: format!("http://{address}"),
+            ..VoiceRuntime::default()
+        };
+
+        clean_up(&voice, "the nucleo owns the db").await;
+
+        let body = seen
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .expect("cleanup posted a chat request");
+        assert_eq!(
+            body["options"]["num_ctx"].as_u64(),
+            Some(crate::models::local_ctx::local_num_ctx() as u64)
+        );
+        assert_eq!(body["options"]["num_ctx"].as_u64(), Some(8192));
+    }
+
     /// With no model configured, cleanup is skipped rather than attempted — and still says `Raw`.
     #[tokio::test]
     async fn unarmed_cleanup_is_raw_not_an_error() {
@@ -2070,6 +2194,112 @@ mod tests {
             "uma frase inteira que foi dita em voz alta",
             "frase"
         ));
+    }
+
+    #[test]
+    fn a_retracted_number_may_be_dropped_when_a_correction_marker_follows_it() {
+        assert!(accept_cleanup(
+            "ok so the meeting is at 9 am no wait 10 am on Monday",
+            "OK, the meeting is at 10 am on Monday."
+        ));
+        assert!(accept_cleanup(
+            "o código postal é 4700 digo 4710 de Braga",
+            "O código postal é 4710 de Braga."
+        ));
+        assert!(accept_cleanup(
+            "the deadline is March 5, I mean March 8 so we have time",
+            "The deadline is March 8, so we have time."
+        ));
+        assert!(accept_cleanup(
+            "marca a reunião às 14 não, espera, às 16 com a Inês",
+            "Marca a reunião às 16 com a Inês."
+        ));
+    }
+
+    #[test]
+    fn a_dropped_number_without_a_marker_is_still_refused() {
+        assert!(!accept_cleanup(
+            "the meeting is at 9 am and then 10 am on Monday",
+            "The meeting is at 10 am on Monday."
+        ));
+        // The marker has to sit right after the dropped run, not anywhere in the text.
+        assert!(!accept_cleanup(
+            "ports 8080 and 9090 for the api, no wait, for the web tier",
+            "Ports 9090 for the API, for the web tier."
+        ));
+    }
+
+    #[test]
+    fn an_added_or_changed_number_is_refused_even_next_to_a_marker() {
+        // Changed: the kept run is not one the speaker said.
+        assert!(!accept_cleanup("at 9 am no wait 10 am", "At 11 am."));
+        // Added: a digit run the raw text never had.
+        assert!(!accept_cleanup(
+            "at 9 am no wait 10 am",
+            "At 10 am on 5 May."
+        ));
+        // Reordered.
+        assert!(!accept_cleanup(
+            "ports 8791 and 11434 I mean 9000",
+            "Ports 9000 and 8791."
+        ));
+        // Spelling out the kept number is still a change.
+        assert!(!accept_cleanup("at 9 am no wait 10 am", "At ten am."));
+    }
+
+    #[test]
+    fn a_correction_marker_is_matched_as_whole_words() {
+        assert!(self_correction_follows(" am, no wait 10 am"));
+        assert!(self_correction_follows(", Aliás, o Carlos"));
+        assert!(self_correction_follows(" quer dizer 12"));
+        assert!(!self_correction_follows(" and then 10 am"));
+        assert!(!self_correction_follows(" digossomething 10"));
+        assert!(!self_correction_follows(""));
+    }
+
+    #[test]
+    fn a_refused_chunk_falls_back_to_its_own_raw_text_and_keeps_the_others_cleaned() {
+        let chunks = vec![
+            "dia 23 de março às 15 horas ".to_string(),
+            "tipo assim a equipa tem cinco pessoas".to_string(),
+        ];
+        let answers = vec![
+            // Spelled the digits out: refused.
+            "Dia vinte e três de março às quinze horas.".to_string(),
+            " A equipa tem cinco pessoas. ".to_string(),
+        ];
+
+        let (merged, accepted) = merge_chunk_cleanups(&chunks, &answers);
+
+        assert_eq!(accepted, 1);
+        assert_eq!(
+            merged.trim(),
+            "dia 23 de março às 15 horas A equipa tem cinco pessoas."
+        );
+    }
+
+    #[test]
+    fn every_chunk_accepted_joins_trimmed_answers_with_one_space() {
+        let chunks = vec![
+            "um olá bom dia. ".to_string(),
+            "um adeus a todos.".to_string(),
+        ];
+        let answers = vec!["Olá, bom dia.\n".to_string(), " Adeus a todos.".to_string()];
+
+        let (merged, accepted) = merge_chunk_cleanups(&chunks, &answers);
+
+        assert_eq!(accepted, 2);
+        assert_eq!(merged, "Olá, bom dia. Adeus a todos. ");
+    }
+
+    #[test]
+    fn no_chunk_accepted_reports_zero() {
+        let chunks = vec!["marca para as 15 horas".to_string()];
+        let answers = vec!["Marca para as 16 horas.".to_string()];
+
+        let (_, accepted) = merge_chunk_cleanups(&chunks, &answers);
+
+        assert_eq!(accepted, 0);
     }
 
     /// The hotkeys have to survive the trip from the config file to the runtime.

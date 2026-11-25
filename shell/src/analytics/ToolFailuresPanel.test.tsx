@@ -8,6 +8,7 @@ describe("ToolFailuresPanel", () => {
   it("leads with failed calls out of all calls, plus the interrupted and unresolved ones", () => {
     render(<ToolFailuresPanel failures={devtimeToolFailures()} />);
     const panel = screen.getByRole("region", { name: "Tool failures" });
+    expect(within(panel).getByText("Tool failures").getAttribute("title")).toBe("This machine only");
     expect(within(panel).getByText(/4 of 40 tool calls failed \(10%\)/)).toBeTruthy();
     expect(within(panel).getByText(/1 interrupted/)).toBeTruthy();
     expect(within(panel).getByText(/1 without a result/)).toBeTruthy();

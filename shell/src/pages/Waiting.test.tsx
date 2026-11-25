@@ -1456,7 +1456,8 @@ describe("Waiting - one verb pair", () => {
     const caution = document.getElementById(engine.getAttribute("aria-describedby") ?? "");
     if (caution === null) throw new Error("no caution line");
     expect(caution.hidden).toBe(false);
-    expect(caution.className).not.toContain("sr-only");
+    // The sentence is for assistive tech; sighted readers get it from the Tip on the card head.
+    expect(caution.className).toContain("sr-only");
     expect(caution.textContent).not.toMatch(/Changed from what the director proposed/);
 
     fireEvent.change(engine, { target: { value: "codex" } });
@@ -1540,10 +1541,9 @@ describe("Waiting - one verb pair", () => {
 
     await renderWaiting();
 
-    const said = await screen.findByText(
-      /the background service is not responding, so nothing is known about the suggested merges/,
-    );
+    const said = await screen.findByText(/The background service is not responding/);
     expect(said.textContent).not.toContain("núcleo");
+    expect(await screen.findByText(/Nothing is known about the suggested merges/)).toBeDefined();
   });
 });
 
@@ -1557,7 +1557,7 @@ describe("Waiting - reading states and small guards", () => {
 
     await renderWaiting();
 
-    expect(await screen.findByText(/nothing is known about the suggested merges/)).toBeDefined();
+    expect(await screen.findByText(/Nothing is known about the suggested merges/)).toBeDefined();
     expect(screen.getAllByRole("button", { name: "Retry" }).length).toBeGreaterThan(0);
   });
 

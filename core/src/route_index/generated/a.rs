@@ -130,6 +130,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "create_agent",
     },
     RouteEntry {
+        method: "GET",
+        path: "/agents/route-report",
+        purpose: "Cost per completed task and the shadow -> apply gate for subagent spawns.",
+        body: Body::None,
+        handler: "get_agent_report",
+    },
+    RouteEntry {
         method: "DELETE",
         path: "/agents/{id}",
         purpose: "Delete agent.",
@@ -156,6 +163,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Get analytics.",
         body: Body::None,
         handler: "get_analytics",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/analytics/context-fit",
+        purpose: "Get analytics context fit.",
+        body: Body::None,
+        handler: "get_analytics_context_fit",
     },
     RouteEntry {
         method: "GET",

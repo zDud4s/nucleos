@@ -32,7 +32,12 @@ mod settings_row;
 use settings_row::{router_probe, settings_probe};
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Under test the budget is a hang guard, not a speed check: a loaded gate machine can take longer
+/// than 500 ms to answer the sqlite-backed channel rows, which turned them into `down: timeout`.
+#[cfg(not(test))]
 const SUBSYSTEM_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const SUBSYSTEM_TIMEOUT: Duration = Duration::from_secs(60);
 const AGGREGATE_TIMEOUT: Duration = Duration::from_secs(1);
 const LOW_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DAEMON_TOKEN_KEY: &str = "daemon-token";
@@ -876,12 +881,12 @@ async fn disk_probe() -> SubsystemReadout {
 /// The channel adapters' rows, generated from the registry manifests (one per channel, named by the
 /// manifest's `health_name`), under the same per-subsystem budget as every other row.
 async fn channel_rows(state: &AppState) -> Vec<SubsystemReadout> {
-    match tokio::time::timeout(
-        SUBSYSTEM_TIMEOUT,
-        crate::channels::registry::health_rows(state),
-    )
-    .await
-    {
+    channel_rows_within(state, SUBSYSTEM_TIMEOUT).await
+}
+
+/// [`channel_rows`] with the budget injected, so a test is not at the mercy of machine load.
+async fn channel_rows_within(state: &AppState, budget: Duration) -> Vec<SubsystemReadout> {
+    match tokio::time::timeout(budget, crate::channels::registry::health_rows(state)).await {
         Ok(rows) => rows,
         Err(_) => crate::channels::registry::MANIFESTS
             .iter()
@@ -1647,21 +1652,26 @@ url: http://127.0.0.1:{port}
     }
 
     async fn telegram_rows(state: crate::state::AppState) -> Vec<SubsystemReadout> {
-        collect_readout(state)
+        // Not `collect_readout`: its 500 ms per-row budget expires under a loaded gate and turns
+        // the row into `down`/`timeout`. These tests read the channel rows, so give them a budget
+        // no load can exhaust.
+        channel_rows_within(&state, Duration::from_secs(120))
             .await
-            .subsystems
             .into_iter()
             .filter(|row| row.name == "telegram_sidecar")
             .collect()
     }
 
-    #[tokio::test]
+    // The telegram tests run on a multi-thread runtime: `collect_readout` budgets the channel row at
+    // 500 ms, and on a current-thread runtime a blocking sibling probe can starve that timer into a
+    // spurious `down: timeout`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_health_report_has_exactly_one_telegram_sidecar_row() {
         let state = crate::channels::testkit::state().await;
         assert_eq!(telegram_rows(state).await.len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_telegram_sidecar_row_comes_from_the_registry_manifest() {
         let state = crate::channels::testkit::state().await;
         state
@@ -1681,7 +1691,7 @@ url: http://127.0.0.1:{port}
         assert_ne!(rows[0].status, HealthState::Ok);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_telegram_sidecar_row_is_down_without_the_token() {
         // No token means no adapter to run: the row is not `ok`. It is `disabled`/`not_configured`
         // (a state, not a fault), exactly what the retired probe said for a missing token.

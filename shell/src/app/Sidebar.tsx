@@ -3,9 +3,9 @@ import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { Check, ChevronsUpDown, LayoutList, PanelLeftClose, Plus, Search } from "lucide-react";
 import { NAV, SYSTEM_ITEM, type NavBadge, type NavItem } from "./nav";
 import type { AutopilotMode } from "../data/system";
+import { LogoMark } from "../ui/LogoMark";
 import { Quiet } from "../ui/Quiet";
 import { readState } from "../ui/state-map";
-import { DAEMON_NAME } from "../copy";
 import mark from "../assets/brand/mark.png";
 import { prefetchHandlers } from "../lib/prefetch";
 
@@ -439,7 +439,10 @@ function ProjectSwitcher({
   const hereMode = projects?.find((project) => project.id === here)?.mode;
   const name = here ?? "NucleOS";
   // The mode in words where the menu only draws a dot — the button is the workspace's own line.
-  const note = here === undefined ? DAEMON_NAME : hereMode === undefined ? "project" : modeWord(hereMode);
+  const modeNote = here === undefined ? undefined : hereMode === undefined ? "project" : modeWord(hereMode);
+  const count =
+    projects === undefined ? undefined : `${projects.length} ${projects.length === 1 ? "project" : "projects"}`;
+  const note = [modeNote, count].filter((part): part is string => part !== undefined).join(" · ");
 
   /*
     Closing on a press anywhere else, without a full-screen invisible overlay.
@@ -494,7 +497,7 @@ function ProjectSwitcher({
         */}
         <span className="nav-switch-lead">
           {here === undefined ? (
-            <img className="nav-switch-mark" src={mark} alt="" />
+            <LogoMark mode="static" size={24} label="" className="nav-switch-mark" />
           ) : (
             <>
               <span className="nav-switch-initial">{here.charAt(0).toUpperCase()}</span>
@@ -505,10 +508,19 @@ function ProjectSwitcher({
           )}
         </span>
         <span className="nav-switch-text">
-          <span className="nav-switch-name">{name}</span>
-          <span className="nav-switch-note">{note}</span>
+          <span className={here === undefined ? "nav-switch-name nav-switch-wordmark" : "nav-switch-name"}>{here === undefined ? (
+              <>
+                Nucle<span className="nav-switch-wordmark-os">OS</span>
+              </>
+            ) : (
+              name
+            )}
+          </span>
+          {note === "" ? null : <span className="nav-switch-note">{note}</span>}
         </span>
-        <ChevronsUpDown className="nav-switch-chevron" strokeWidth={1.5} aria-hidden="true" />
+        <span className="nav-switch-cbox">
+          <ChevronsUpDown className="nav-switch-chevron" strokeWidth={1.5} aria-hidden="true" />
+        </span>
       </button>
 
       {showing ? <SwitcherPanel id={panelId} projects={projects} here={here} onClose={close} /> : null}
@@ -528,6 +540,8 @@ export interface SidebarProps {
    * nobody while still taking the eye.
    */
   badges?: Partial<Record<NavBadge, number>>;
+  /** `?item=` value of the most urgent open capture request; the Brain row opens it when it has a count. */
+  urgentCapture?: string;
   /**
    * The project roster, for the switcher — the one list of projects.
    *
@@ -594,7 +608,7 @@ export interface SidebarProps {
  *    Drawing them would be an invented affordance, which is the one failure mode
  *    an adoption like this makes easy.
  */
-export function Sidebar({ badges, projects, systemAlert, besideSystem, children }: SidebarProps) {
+export function Sidebar({ badges, urgentCapture, projects, systemAlert, besideSystem, children }: SidebarProps) {
   const [collapsed, setCollapsed] = useState(readCollapsed);
   /**
    * What is *drawn* at icon width, as opposed to what the rail is currently wide.
@@ -743,6 +757,12 @@ export function Sidebar({ badges, projects, systemAlert, besideSystem, children 
     return (
       <Link
         to={entry.path}
+        // The Brain's counter leads to the open request that expires first, not to the page's top.
+        search={
+          entry.badge === "captures" && counted && urgentCapture !== undefined
+            ? ({ item: urgentCapture } as never)
+            : undefined
+        }
         data-nav-path={entry.path}
         {...prefetchHandlers(entry.path)}
         className={classes.join(" ")}
@@ -756,7 +776,7 @@ export function Sidebar({ badges, projects, systemAlert, besideSystem, children 
         aria-label={spokenName(entry.label, counted ? count : undefined, noun, alert)}
         title={iconsOnly || markOnly ? entry.label : undefined}
       >
-        <Icon className="nav-icon" strokeWidth={1.5} aria-hidden="true" />
+        <Icon className="nav-icon" strokeWidth={1.7} aria-hidden="true" />
         <span className="nav-label">{entry.label}</span>
         {counted ? (
           <span className="nav-badge" aria-hidden="true">

@@ -2,8 +2,9 @@
 //! "this ticket is yours").
 //!
 //! An offer is not a status: an offered ticket is an `open` ticket whose `offered_to` names a holder.
-//! It is advisory -- anyone may still claim, the first claim wins and clears the offer
-//! (`store::take`). `route` picks the best candidate of `competence` that has not declined; `decline`
+//! It is binding for interactive claimers while it is live (`assignment::check`, `OFFER_TTL_SECONDS`
+//! and a live offeree): only the offeree's claim wins, and it clears the offer (`store::take`); the
+//! postgate and verify claims are never refused. `route` picks the best candidate of `competence` that has not declined; `decline`
 //! records a refusal (`declined`) or a hand-over (`ceded`, with a suggested holder) and, when the
 //! decliner was the offeree, moves the offer on. Every offer writes an `offered` event whose holder is
 //! the OFFEREE, which `sessions::take_notices` delivers once. A run has no session of its own, so an
@@ -14,7 +15,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use super::competence::{self, Source};
 use super::store::{begin, encode_holder, insert_event_on, record_event_on, row_by_id};
-use super::{Holder, HolderKind, Status, TaskRow, sessions};
+use super::{Holder, HolderKind, Status, TaskRow, sessions, ticket_context};
 
 /// What routing did to a ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +63,16 @@ pub async fn route(pool: &SqlitePool, task_id: i64, now: DateTime<Utc>) -> sqlx:
     let Some(best) = competence::rank(found, &declined).into_iter().next() else {
         return Ok(Routed::AllDeclined);
     };
-    let note = format!("routed: {} ({})", source_word(best.source), best.doing);
+    let mut note = format!("routed: {} ({})", source_word(best.source), best.doing);
+    if best.holder.kind == HolderKind::Run {
+        // A run has no hook session to inject the ticket: its offer notice carries the context block.
+        match ticket_context::block(pool, &task).await {
+            Ok(block) => note = format!("{note}\n{block}"),
+            Err(error) => {
+                tracing::warn!(%error, task_id, "offer to a run goes without its context block");
+            }
+        }
+    }
     let mut tx = begin(pool).await?;
     let Some(event_id) = offer_on(&mut tx, task_id, &best.holder, &note, now).await? else {
         // Claimed (or closed) between the read and the lock: a claimed ticket is never offered.
@@ -343,6 +353,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_offer_to_a_run_reaches_take_run_notices_with_the_context_block() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = ticket(&pool).await;
+        sqlx::query(
+            "INSERT INTO task_claim_reports (task_id, reporter_kind, reporter_id, at, detail)
+             VALUES (?, 'session', 's', 't', 'the failing assertion')",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let run = insert_run(&pool).await;
+        owning_node(&pool, "n-run", Some(run), None, "2026-11-07T09:30:00Z").await;
+        assert!(matches!(
+            route(&pool, id, t0()).await.unwrap(),
+            Routed::Offered(_)
+        ));
+
+        let notices = sessions::take_run_notices(&pool, run, t0()).await.unwrap();
+        let [text] = notices.as_slice() else {
+            panic!("expected one offer notice, got {notices:?}")
+        };
+        assert!(text.contains("is yours"), "{text}");
+        assert!(text.contains("guard paths: core/a.rs"), "{text}");
+        assert!(text.contains("report: the failing assertion"), "{text}");
+        assert!(text.contains("done when: verify is green"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_offer_to_a_session_keeps_its_plain_note() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = ticket(&pool).await;
+        competent_session(&pool, "s1", "2026-11-07T09:00:00Z").await;
+        route(&pool, id, t0()).await.unwrap();
+        let log = events(&pool, id).await;
+        assert!(!log[0].4.contains("done when"), "{}", log[0].4);
+    }
+
+    #[tokio::test]
     async fn route_skips_declined_candidates() {
         let pool = crate::testdb::fresh_pool().await;
         let id = ticket(&pool).await;
@@ -444,18 +493,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_claim_by_anyone_clears_the_offer() {
+    async fn only_the_offeree_claim_wins_and_clears_the_offer() {
         let pool = crate::testdb::fresh_pool().await;
         let id = ticket(&pool).await;
         competent_session(&pool, "s1", "2026-11-07T09:00:00Z").await;
         route(&pool, id, t0()).await.unwrap();
         assert_eq!(offered_to(&pool, id).await, Some(session("s1")));
 
-        let outcome = store::claim_by_id(&pool, id, &session("stranger"), t0())
+        let refused = store::claim_by_id(&pool, id, &session("stranger"), t0())
+            .await
+            .unwrap();
+        assert!(
+            matches!(refused, ClaimOutcome::Lost { .. }),
+            "a live offer binds"
+        );
+        assert_eq!(offered_to(&pool, id).await, Some(session("s1")));
+
+        let outcome = store::claim_by_id(&pool, id, &session("s1"), t0())
             .await
             .unwrap();
         let ClaimOutcome::Won { task, .. } = outcome else {
-            panic!("an offer is advisory: anyone may claim")
+            panic!("the offeree claims")
         };
         assert_eq!(task.offered_to, None);
         assert_eq!(task.offered_at, None);

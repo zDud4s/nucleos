@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -122,6 +123,11 @@ type Pool struct {
 	embeddedProjects map[string]*embeddedProject
 	// embeddedHTTP is the client for the DevTools HTTP endpoint; nil takes the default (a test seam).
 	embeddedHTTP *http.Client
+	// ownerTabs holds the attached owner tabs by "<cdp_http>|<target_id>": one attach per tab
+	// (ownertab.go). A nil value is an attach in flight.
+	ownerTabs map[string]*ownerInstance
+	// ownerTune shortens the owner-tab timings; nil takes the package defaults (a test seam).
+	ownerTune *ownerTuning
 }
 
 // placed is one session: the browser it lives in, and the id THAT browser knows it by.
@@ -350,7 +356,10 @@ func (p *Pool) Shutdown(ctx context.Context) {
 	p.sessions = map[browser.SessionID]placed{}
 	embeddedGone := p.embeddedProjects
 	p.embeddedProjects = nil
+	ownerGone := p.ownerTabs
+	p.ownerTabs = nil
 	p.mu.Unlock()
+	p.shutdownOwnerTabs(ctx, ownerGone)
 
 	p.endWatchers(browser.EndGone, gone...)
 	p.endPanelListeners(browser.PanelSessionClosed, gone...)
@@ -623,7 +632,24 @@ func (p *Pool) lookup(id browser.SessionID) (placed, error) {
 // two sites and write to neither must not fingerprint the same as one that may read one and write to
 // the other, and concatenating the two lists into one bag is exactly how it would.
 func fingerprintOf(placement browser.Placement) string {
-	return normalisedList(placement.Origins) + " | " + normalisedList(placement.Writable)
+	return normalisedList(placement.Origins) + " | " + normalisedList(placement.Writable) +
+		" | " + sortedStrings(placement.LocalOrigins) + " | " + sortedInts(placement.ForbiddenPorts)
+}
+
+func sortedStrings(values []string) string {
+	sorted := append([]string(nil), values...)
+	sort.Strings(sorted)
+	return strings.Join(sorted, " ")
+}
+
+func sortedInts(values []int) string {
+	sorted := append([]int(nil), values...)
+	sort.Ints(sorted)
+	parts := make([]string, len(sorted))
+	for i, value := range sorted {
+		parts[i] = strconv.Itoa(value)
+	}
+	return strings.Join(parts, " ")
 }
 
 func normalisedList(origins []string) string {

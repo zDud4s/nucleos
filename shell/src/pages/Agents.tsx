@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { isApiRefusal } from "../data/client";
 import {
   canTakeASeat,
@@ -7,8 +8,6 @@ import {
   unemployed,
   useAgents,
   useCreateAgent,
-  useDeleteAgent,
-  useUpdateAgent,
   type Agent,
   type AgentEngine,
   type AgentRequest,
@@ -16,41 +15,34 @@ import {
   type Employer,
   type Employment,
 } from "../data/agents";
+import { modelOptions, useLocalModels } from "../data/agent-models";
 import { useTeams } from "../data/teams";
-import { ContextRefs } from "../context/ContextRefs";
-import { ScopedMemory } from "../brain/knowledge/ScopedMemory";
-import { ScopedTools } from "../brain/knowledge/ScopedTools";
 import {
   Button,
-  ConfirmButton,
+  Count,
   ErrorNote,
   ListFilter,
   PageHeader,
-  Quiet,
+  PlayerCard,
+  ProviderMark,
   Modal,
   Panel,
   RefusalNote,
   RelativeTime,
   Select,
   Skeleton,
+  StateView,
   StaleNote,
-  Table,
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
-  Td,
-  Teach,
-  Th,
   Tip,
-  toastManager,
+  useDelayedLoading,
   usePaletteGroup,
+  Checkbox,
 } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
 import { DAEMON_NAME } from "../copy";
 import { plural } from "../lib/plural";
+import { engineName } from "./systemAccounts/engines";
 import "./agents.css";
-import { LoadoutPreview } from "./LoadoutPreview";
 
 // Ids of the two filter chips: the headline's own counts, made clickable.
 const NO_MODEL = "no-model";
@@ -103,12 +95,13 @@ export function Agents() {
   const agents = useAgents();
   const teams = useTeams();
   const [creating, setCreating] = useState(false);
-  const [selected, setSelected] = useState<string | null>(null);
+  const navigate = useNavigate();
   const [query, setQuery] = useState("");
   const [chipsOn, setChipsOn] = useState<readonly string[]>([]);
 
   const rows = agents.data ?? [];
   const answered = agents.data !== undefined;
+  const showSkeleton = useDelayedLoading(!answered && !agents.isError);
   const stale = agents.isError && answered;
 
   /*
@@ -119,13 +112,6 @@ export function Agents() {
   */
   const departments: Employer[] = teams.data ?? [];
   const employmentKnown = teams.data !== undefined;
-
-  /*
-    Derived from the list rather than held as a second copy: deleting the
-    selected agent, or losing it to an edit elsewhere, closes the editor by
-    itself instead of leaving a panel open over a row that is gone.
-  */
-  const chosen = rows.find((row) => row.id === selected) ?? null;
 
   // The two counts the headline already states, made into filters. A chip that would match
   // nothing still shows its zero; "nobody uses" exists only once the departments have answered.
@@ -151,11 +137,18 @@ export function Agents() {
   });
   usePageKeys({ n: openCreate }, !creating);
 
+  const headline =
+    rows.length === 0
+      ? undefined
+      : seatless === 0
+        ? plural(rows.length, "agent")
+        : `${plural(rows.length, "agent")}, ${seatless} on the default model`;
+
   return (
     <>
       <PageHeader
         title="Agents"
-        headline={headlineFor(rows, departments, answered, employmentKnown)}
+        headline={headline}
         actions={
           <Tip tip="Add an agent to the catalogue" shortcut="N">
             {({ tipId }) => (
@@ -167,112 +160,105 @@ export function Agents() {
         }
       />
 
-      {stale && <StaleNote dataUpdatedAt={agents.dataUpdatedAt} />}
-      {agents.isError && !answered && <ListError error={agents.error} onRetry={() => void agents.refetch()} />}
-
       {/* Closed by default. The old page opened six fields above a catalogue
           nobody had read yet — the very thing the console rewrite undid. */}
       {creating && <NewAgentForm onDone={() => setCreating(false)} />}
 
-      {!answered && !agents.isError && <Skeleton label="Reading the catalogue" variant="row" count={4} />}
-
-      {answered && rows.length === 0 && (
-        <Teach title="No agent has been hired yet">
-          <p>
-            An agent is a name, a speciality a director reads to delegate, a prompt, an engine and a
-            tool policy. Add one to start the catalogue.
-          </p>
-          <p>
-            <Button intent="go" onClick={() => setCreating(true)} aria-haspopup="dialog">
-              New agent
-            </Button>
-          </p>
-        </Teach>
-      )}
-
-      {rows.length > 0 && (
-        <Panel title="Catalogue">
-          <ListFilter
-            noun="agents"
-            query={query}
-            onQueryChange={setQuery}
-            chips={[
-              { id: NO_MODEL, label: "Without a model", count: seatless },
-              ...(employmentKnown ? [{ id: NOBODY_USES, label: "Nobody uses", count: idle }] : []),
-            ]}
-            selected={chipsOn}
-            onToggleChip={(id) =>
-              setChipsOn((on) => (on.includes(id) ? on.filter((chip) => chip !== id) : [...on, id]))
+      <div className="agents-body">
+        {answered && rows.length === 0 ? (
+          <Panel title="Agents">
+            <StateView
+              kind="empty"
+              size="inline"
+              title="No agents yet"
+              detail="A name, a speciality, a prompt, an engine and tools"
+              action={
+                <Button intent="go" onClick={() => setCreating(true)} aria-haspopup="dialog">
+                  New agent
+                </Button>
+              }
+            />
+          </Panel>
+        ) : (
+          <Panel
+            title="Agents"
+            aside={<Count n={answered ? rows.length : undefined} />}
+            tip={
+              <Tip
+                name="What the marks mean"
+                persist
+                tip={
+                  <span className="agents-key">
+                    ◉ directs a team · ● on a team&rsquo;s roster · ■ has tools · □ no tools · ? this shell has
+                    no reading for that policy · ≠ renamed since the {DAEMON_NAME} learned its id
+                  </span>
+                }
+              />
             }
-            resultCount={shown.length}
-            onOpenOnly={() => setSelected(shown[0].id)}
-            onClear={() => {
-              setQuery("");
-              setChipsOn([]);
-            }}
-          />
-          {shown.length === 0 && <Quiet says="No agent matches that filter." />}
-          <Catalogue
-            rows={shown}
-            departments={departments}
-            employmentKnown={employmentKnown}
-            selected={chosen?.id ?? null}
-            onSelect={(id) => setSelected((current) => (current === id ? null : id))}
-          />
-        </Panel>
-      )}
-
-      {/*
-        One editor at a time, in a modal opened by selecting a row. `key`
-        remounts it on a change of selection, which is what reseeds the draft;
-        without it a half-typed edit would survive onto a different agent.
-        Closing the modal clears the selection.
-      */}
-      {chosen !== null && (
-        <AgentEditor
-          key={chosen.id}
-          agent={chosen}
-          employment={employmentOf(chosen.id, departments)}
-          employmentKnown={employmentKnown}
-          onClose={() => setSelected(null)}
-        />
-      )}
+          >
+            {stale && <StaleNote dataUpdatedAt={agents.dataUpdatedAt} />}
+            {agents.isError && !answered && <ListError error={agents.error} onRetry={() => void agents.refetch()} />}
+            {showSkeleton && <Skeleton label="Reading the catalogue" variant="row" count={6} />}
+            {rows.length > 0 && (
+              <>
+                <div className="agents-filter">
+                  <ListFilter
+                    noun="agents"
+                    query={query}
+                    onQueryChange={setQuery}
+                    chips={[
+                      { id: NO_MODEL, label: "Without a model", count: seatless },
+                      ...(employmentKnown ? [{ id: NOBODY_USES, label: "Nobody uses", count: idle }] : []),
+                    ]}
+                    selected={chipsOn}
+                    onToggleChip={(id) =>
+                      setChipsOn((on) => (on.includes(id) ? on.filter((chip) => chip !== id) : [...on, id]))
+                    }
+                    resultCount={shown.length}
+                    onOpenOnly={() => void navigate({ to: "/agents/$agentId", params: { agentId: shown[0].id } })}
+                    onClear={() => {
+                      setQuery("");
+                      setChipsOn([]);
+                    }}
+                  />
+                </div>
+                {shown.length === 0 ? (
+                  <StateView
+                    kind="empty"
+                    size="inline"
+                    title="No agent matches that filter"
+                    action={
+                      <Button
+                        onClick={() => {
+                          setQuery("");
+                          setChipsOn([]);
+                        }}
+                      >
+                        Clear filters
+                      </Button>
+                    }
+                  />
+                ) : (
+                  <Catalogue rows={shown} departments={departments} employmentKnown={employmentKnown} />
+                )}
+              </>
+            )}
+          </Panel>
+        )}
+      </div>
     </>
   );
-}
-
-/* -------------------------------------------------------------- readings -- */
-
-/** One derived sentence about the whole catalogue. */
-function headlineFor(
-  rows: Agent[],
-  departments: Employer[],
-  answered: boolean,
-  employmentKnown: boolean,
-): string | undefined {
-  if (!answered) return undefined;
-  if (rows.length === 0) return "no agent in the catalogue";
-
-  const parts = [plural(rows.length, "agent")];
-
-  const seatless = rows.filter((row) => !canTakeASeat(row)).length;
-  if (seatless > 0) parts.push(`${seatless} without a model`);
-
-  // Only once the departments have answered. An empty list before the call
-  // returns would say every agent is unused, which is the loudest wrong thing
-  // this page could say.
-  if (employmentKnown) {
-    const idle = rows.filter((row) => unemployed(employmentOf(row.id, departments))).length;
-    if (idle > 0) parts.push(`${idle} nobody uses`);
-  }
-
-  return parts.join(" · ");
 }
 
 function ListError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote onRetry={onRetry}>the {DAEMON_NAME} is not responding: nothing is known about the catalogue</ErrorNote>
+    <StateView
+      kind="error"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about the catalogue"
+      action={<Button onClick={onRetry}>Retry</Button>}
+    />
   );
 }
 
@@ -285,7 +271,7 @@ function ListError({ error, onRetry }: { error: unknown; onRetry: () => void }) 
  * the four-word floor, so this page supplies the sentence for all three codes
  * rather than showing the daemon's silence back.
  */
-function SaveRefusal({ error }: { error: unknown }) {
+export function SaveRefusal({ error }: { error: unknown }) {
   if (!isApiRefusal(error)) return <ErrorNote>the {DAEMON_NAME} is not responding: this agent was not saved</ErrorNote>;
   return (
     <RefusalNote
@@ -317,7 +303,7 @@ function SaveRefusal({ error }: { error: unknown }) {
  * A council roster still does not hold an agent back, and this must not claim
  * that it does.
  */
-function DeleteRefusal({ error }: { error: unknown }) {
+export function DeleteRefusal({ error }: { error: unknown }) {
   if (!isApiRefusal(error)) return <ErrorNote>the {DAEMON_NAME} is not responding: this agent was not deleted</ErrorNote>;
   return (
     <RefusalNote
@@ -334,115 +320,129 @@ function DeleteRefusal({ error }: { error: unknown }) {
 /* ------------------------------------------------------------- catalogue -- */
 
 /**
- * Every agent, one per row.
- *
- * A real `<table>`, for the reason `RosterMatrix` is one: an agent is a row, a
- * reading is a column, and a screen reader landing in a cell is told both.
- * Built out of `div`s it would be a picture of a table.
- *
- * Its own horizontal scroller, so a narrow window slides the table and never
- * the whole document — which would take the sidebar and the header with it.
+ * Every agent as a card: a responsive grid, each card a portrait with the agent's capability count
+ * as its headline figure, its monogram, its name on a band and a small grid of what it runs on.
  */
 function Catalogue({
   rows,
   departments,
   employmentKnown,
-  selected,
-  onSelect,
 }: {
   rows: Agent[];
   departments: Employer[];
   employmentKnown: boolean;
-  selected: string | null;
-  onSelect: (id: string) => void;
 }) {
   return (
-    <div className="agents-scroller">
-      <Table label="Every agent in the catalogue, what it runs on and how much of it is spoken for">
-        <thead>
-          <tr>
-            <Th>Agent</Th>
-            <Th>Engine</Th>
-            <Th>Model</Th>
-            <Th>Tools</Th>
-            <Th num>Employed</Th>
-            <Th>Changed</Th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((agent) => (
-            <CatalogueRow
-              key={agent.id}
-              agent={agent}
-              employment={employmentOf(agent.id, departments)}
-              employmentKnown={employmentKnown}
-              open={selected === agent.id}
-              onSelect={() => onSelect(agent.id)}
-            />
-          ))}
-        </tbody>
-      </Table>
-      <p className="agents-key">
-        ◉ directs a team · ● on a team&rsquo;s roster · ■ has tools · □ no tools · ? this shell has no
-        reading for that policy · ≠ renamed since the {DAEMON_NAME} learned its id
-      </p>
-    </div>
+    <ul
+      className="agents-deck"
+      aria-label="Every agent in the catalogue, what it runs on and how much of it is spoken for"
+    >
+      {rows.map((agent) => (
+        <AgentCard
+          key={agent.id}
+          agent={agent}
+          employment={employmentOf(agent.id, departments)}
+          employmentKnown={employmentKnown}
+          as="li"
+          linked
+        />
+      ))}
+    </ul>
   );
 }
 
-function CatalogueRow({
+/** Up to two initials of a name, for the circle that stands where a contact's photo would. */
+export function monogramOf(name: string): string {
+  const words = name.trim().split(/[\s_-]+/).filter((word) => word !== "");
+  const letters = words.length > 1 ? words[0][0] + words[1][0] : (words[0] ?? "?").slice(0, 2);
+  return letters.toUpperCase();
+}
+
+/** The card's frame grows with the capabilities an agent holds: none, a few, most of the six. */
+function tierOf(agent: Agent): 0 | 1 | 2 {
+  const held = agent.capabilities.length;
+  return held === 0 ? 0 : held < 4 ? 1 : 2;
+}
+
+/**
+ * One agent as a portrait card, shared by the catalogue and the agent's own page.
+ *
+ * Every figure is a real field: the corner mark is its engine, and the stats are its tool policy,
+ * the departments that carry it, when it last changed and the model it names. Nothing is rated or
+ * invented, and no figure stands alone without a word for what it is.
+ */
+export function AgentCard({
   agent,
   employment,
   employmentKnown,
-  open,
-  onSelect,
+  as,
+  linked = false,
+  hero = false,
 }: {
   agent: Agent;
   employment: Employment;
   employmentKnown: boolean;
-  open: boolean;
-  onSelect: () => void;
+  as?: "li" | "div";
+  /** The name is a link to the agent's page and the whole card is its target. */
+  linked?: boolean;
+  hero?: boolean;
 }) {
   return (
-    <tr className={open ? "agents-row agents-row-open" : "agents-row"}>
-      {/*
-        The open row is marked by `.ui-current` — a 2px inset rule on the leading
-        edge, in `--text` — and by nothing else. It goes on the row header rather
-        than on the `tr` because in a `border-collapse: collapse` table a row is
-        not a box that paints a shadow of its own, while the header cell is, and
-        the header cell IS the row's leading edge. See the comment beside
-        `.agents-row-open` for the fill this replaced and why it went.
-      */}
-      <th scope="row" className={open ? "agents-who ui-current" : "agents-who"}>
-        {/*
-          The name is the control. There is no separate Edit button per row: the
-          row IS the way in, and the editor it opens is the only one on the page.
-        */}
-        <button type="button" className="agents-name" onClick={onSelect} aria-haspopup="dialog">
-          {agent.name}
-        </button>
-        <Called agent={agent} />
-        {/* Prose, so it goes under the name rather than into a column of its
-            own — the treatment a department's remit gets on the console. */}
-        <span className="agents-speciality">{agent.speciality}</span>
-      </th>
-      <td className="agents-engine">{agent.engine}</td>
-      <td>
-        <Model agent={agent} />
-      </td>
-      <td>
-        <Tools agent={agent} />
-      </td>
-      <Td num>
-        <Employed employment={employment} known={employmentKnown} />
-      </Td>
-      <td className="agents-changed">
-        <RelativeTime at={agent.updated_at} />
-      </td>
-    </tr>
+    <PlayerCard
+      as={as}
+      className="agents-card"
+      tier={tierOf(agent)}
+      provider={agent.engine ?? undefined}
+      size={hero ? "hero" : "grid"}
+      interactive={linked}
+      mark={
+        // A null engine means the router decides: there is no house to mark.
+        agent.engine === null ? undefined : (
+          <span role="img" title={`Engine: ${engineName(agent.engine)}`} aria-label={`Engine: ${engineName(agent.engine)}`}>
+            <ProviderMark provider={agent.engine} size={22} tone="brand" />
+          </span>
+        )
+      }
+      art={<span aria-hidden="true">{monogramOf(agent.name)}</span>}
+      name={
+        linked ? (
+          <Link to="/agents/$agentId" params={{ agentId: agent.id }} className="agents-name" title={agent.name}>
+            {agent.name}
+          </Link>
+        ) : (
+          <span title={agent.name}>{agent.name}</span>
+        )
+      }
+      sub={<Called agent={agent} />}
+      stats={
+        hero
+          ? [
+              { label: "Tools", title: "Tool policy", value: <Tools agent={agent} /> },
+              { label: "Capabilities", title: "Capabilities held", value: agent.capabilities.length },
+              {
+                label: "Teams",
+                title: "Teams that carry it",
+                value: employmentKnown ? employment.directs.length + employment.staffs.length : "·",
+              },
+              { label: "Updated", title: "Last changed", value: <RelativeTime at={agent.updated_at} /> },
+            ]
+          : [
+              { label: "Tools", title: "Tool policy", value: <Tools agent={agent} /> },
+              { label: "Teams", title: "Teams that carry it", value: <Employed employment={employment} known={employmentKnown} /> },
+              { label: "Updated", title: "Last changed", value: <RelativeTime at={agent.updated_at} /> },
+              { label: "Model", title: "Model", value: <Model agent={agent} /> },
+            ]
+      }
+      foot={
+        linked && agent.speciality !== "" ? (
+          <p className="agents-speciality" title={agent.speciality}>
+            {agent.speciality}
+          </p>
+        ) : undefined
+      }
+    />
   );
 }
-
 /**
  * What the machine calls this one.
  *
@@ -456,7 +456,7 @@ function CatalogueRow({
  * two things stops meaning either. Never colour: renaming is not a state, and
  * the seven tones are spoken for.
  */
-function Called({ agent }: { agent: Agent }) {
+export function Called({ agent }: { agent: Agent }) {
   const diverged = renamed(agent);
   return (
     <span
@@ -502,7 +502,7 @@ function Called({ agent }: { agent: Agent }) {
  * It is still perfectly good for a department, so this says what the null costs
  * rather than drawing it as a fault.
  */
-function Model({ agent }: { agent: Agent }) {
+export function Model({ agent }: { agent: Agent }) {
   if (canTakeASeat(agent)) return <span className="agents-model">{agent.model}</span>;
   return (
     <span
@@ -546,7 +546,7 @@ const TOOLS_SAID: Record<ToolsReading, string> = {
  * núcleo. The shape carries it, so none of this is colour-only, and the sentence
  * is beside it for anything that does not render.
  */
-function Tools({ agent }: { agent: Agent }) {
+export function Tools({ agent }: { agent: Agent }) {
   const reading = toolsOf(agent);
   return (
     <span className={`agents-tools agents-tools-${reading}`} title={`${agent.tool_policy}: ${TOOLS_SAID[reading]}`}>
@@ -580,7 +580,7 @@ function Tools({ agent }: { agent: Agent }) {
  * answers and only one of them is worth acting on. Until `GET /teams` returns,
  * this says it does not know.
  */
-function Employed({ employment, known }: { employment: Employment; known: boolean }) {
+export function Employed({ employment, known }: { employment: Employment; known: boolean }) {
   if (!known) {
     return (
       <span className="agents-figure agents-figure-unknown" title="the team list has not answered yet">
@@ -620,7 +620,7 @@ function Employed({ employment, known }: { employment: Employment; known: boolea
 /* -------------------------------------------------------------- field set -- */
 
 /** The draft a form edits — `AgentRequest` with `model` as a plain string so a blank input is possible. */
-interface AgentDraft {
+export interface AgentDraft {
   name: string;
   speciality: string;
   prompt: string;
@@ -638,7 +638,7 @@ const EMPTY_DRAFT: AgentDraft = {
   capabilities: ["mcp.nucleos"],
 };
 
-function draftFromAgent(agent: Agent): AgentDraft {
+export function draftFromAgent(agent: Agent): AgentDraft {
   return {
     name: agent.name,
     speciality: agent.speciality,
@@ -649,12 +649,12 @@ function draftFromAgent(agent: Agent): AgentDraft {
   };
 }
 
-function isAgentEngine(value: string): value is AgentEngine {
+function isAgentEngine(value: string | null): value is AgentEngine {
   return value === "claude" || value === "codex" || value === "local";
 }
 
 /** A `local` engine must name a model — refused client-side before the round trip, per `agent::validate`. */
-function draftIsValid(draft: AgentDraft): boolean {
+export function draftIsValid(draft: AgentDraft): boolean {
   return (
     draft.name.trim() !== "" &&
     draft.speciality.trim() !== "" &&
@@ -663,7 +663,7 @@ function draftIsValid(draft: AgentDraft): boolean {
 }
 
 /** Every field, always — the route replaces the whole row, so an edit sends the unchanged ones too. */
-function requestFromDraft(draft: AgentDraft): AgentRequest {
+export function requestFromDraft(draft: AgentDraft): AgentRequest {
   return {
     name: draft.name.trim(),
     speciality: draft.speciality.trim(),
@@ -675,6 +675,45 @@ function requestFromDraft(draft: AgentDraft): AgentRequest {
 }
 
 /**
+ * The model of a draft, chosen from what its engine offers. "Default" is blank, as before; a model
+ * the agent already names stays listed even when the catalogue lacks it.
+ */
+function ModelSelect({
+  id,
+  draft,
+  onChange,
+  required,
+  describedBy,
+}: {
+  id: string;
+  draft: AgentDraft;
+  onChange: (next: Partial<AgentDraft>) => void;
+  required: boolean;
+  describedBy?: string;
+}) {
+  const local = useLocalModels(draft.engine === "local");
+  const options = modelOptions(draft.engine, draft.model, local);
+  return (
+    <Select
+      block
+      mono
+      id={id}
+      aria-required={required}
+      aria-describedby={describedBy}
+      value={draft.model}
+      onChange={(event) => onChange({ model: event.target.value })}
+    >
+      <option value="">Default</option>
+      {options.map((model) => (
+        <option key={model} value={model}>
+          {model}
+        </option>
+      ))}
+    </Select>
+  );
+}
+
+/**
  * The fields `NewAgentForm` and the editor share.
  *
  * One field set for both, so the two cannot answer "what does an `AgentRequest`
@@ -683,9 +722,88 @@ function requestFromDraft(draft: AgentDraft): AgentRequest {
  * time, and a caller that needs to tell two apart scopes the query with
  * `within(...)`.
  */
-function AgentFields({ draft, onChange }: { draft: AgentDraft; onChange: (next: Partial<AgentDraft>) => void }) {
+export function AgentFields({
+  draft,
+  onChange,
+  compact = false,
+}: {
+  draft: AgentDraft;
+  onChange: (next: Partial<AgentDraft>) => void;
+  /** The agent page's layout: paired rows, a capability grid and a prompt that takes the height left. */
+  compact?: boolean;
+}) {
   const modelRequired = draft.engine === "local";
   const fieldId = useId();
+
+  if (compact) {
+    const capabilities = (
+      <fieldset className="agents-field agents-field-wide agents-capabilities">
+        <legend>Capabilities</legend>
+        {AGENT_CAPABILITIES.map((capability) => (
+          <label key={capability} className="agents-capability">
+            <Checkbox
+              checked={draft.capabilities.includes(capability)}
+              onChange={(event) =>
+                onChange({
+                  capabilities: event.target.checked
+                    ? [...draft.capabilities, capability]
+                    : draft.capabilities.filter((held) => held !== capability),
+                })
+              }
+            />
+            <span>{capability}</span>
+          </label>
+        ))}
+      </fieldset>
+    );
+    return (
+      <>
+        <div className="agents-pair">
+          <label className="agents-field">
+            <span className="agents-field-head">Name</span>
+            <input value={draft.name} onChange={(event) => onChange({ name: event.target.value })} />
+          </label>
+          <label className="agents-field">
+            <span className="agents-field-head">Speciality</span>
+            <input value={draft.speciality} onChange={(event) => onChange({ speciality: event.target.value })} />
+          </label>
+        </div>
+        <div className="agents-pair">
+          <label className="agents-field">
+            <span className="agents-field-head">Engine</span>
+            <Select
+              block
+              value={draft.engine}
+              onChange={(event) => onChange({ engine: event.target.value as AgentEngine, model: "" })}
+            >
+              <option value="claude">claude</option>
+              <option value="codex">codex</option>
+              <option value="local">local</option>
+            </Select>
+          </label>
+          <div className="agents-field">
+            <span className="agents-field-head">
+              <label htmlFor={`${fieldId}-model`}>Model</label>
+              <Tip
+                name="About model"
+                tip={<span>{modelRequired ? "Required for a local engine." : "Default lets the engine choose."}</span>}
+              />
+            </span>
+            <ModelSelect id={`${fieldId}-model`} draft={draft} onChange={onChange} required={modelRequired} />
+          </div>
+        </div>
+        {capabilities}
+        <label className="agents-field agents-field-grow">
+          <span className="agents-field-head">Prompt</span>
+          <textarea
+            rows={6}
+            value={draft.prompt}
+            onChange={(event) => onChange({ prompt: event.target.value })}
+          />
+        </label>
+      </>
+    );
+  }
 
   return (
     <>
@@ -716,7 +834,7 @@ function AgentFields({ draft, onChange }: { draft: AgentDraft; onChange: (next: 
         <Select
           block
           value={draft.engine}
-          onChange={(event) => onChange({ engine: event.target.value as AgentEngine })}
+          onChange={(event) => onChange({ engine: event.target.value as AgentEngine, model: "" })}
         >
           <option value="claude">claude</option>
           <option value="codex">codex</option>
@@ -728,24 +846,23 @@ function AgentFields({ draft, onChange }: { draft: AgentDraft; onChange: (next: 
         <label htmlFor={`${fieldId}-model`}>
           <span>Model</span>
         </label>
-        <input
+        <ModelSelect
           id={`${fieldId}-model`}
-          aria-required={modelRequired}
-          aria-describedby={`${fieldId}-model-hint`}
-          value={draft.model}
-          onChange={(event) => onChange({ model: event.target.value })}
+          describedBy={`${fieldId}-model-hint`}
+          draft={draft}
+          onChange={onChange}
+          required={modelRequired}
         />
         <small className="agents-hint" id={`${fieldId}-model-hint`}>
-          {modelRequired ? "Required for a local engine." : "Blank uses the engine's default."}
+          {modelRequired ? "Required for a local engine." : "Default lets the engine choose."}
         </small>
       </div>
 
       <fieldset className="agents-field agents-field-wide">
         <legend>Capabilities</legend>
         {AGENT_CAPABILITIES.map((capability) => (
-          <label key={capability} style={{ display: "inline-flex", gap: 4, marginRight: 12 }}>
-            <input
-              type="checkbox"
+          <label key={capability} className="agents-capability">
+            <Checkbox
               checked={draft.capabilities.includes(capability)}
               onChange={(event) =>
                 onChange({
@@ -812,185 +929,20 @@ function NewAgentForm({ onDone }: { onDone: () => void }) {
         }}
       >
         <AgentFields draft={draft} onChange={patch} />
-        <p className="agents-aside">
-          The id is taken from the name, once, and never recomputed. Renaming later changes the
-          label and not the address.
-        </p>
+        <Tip
+          name="About the id"
+          tip="The id is taken from the name, once, and never recomputed. Renaming later changes the label and not the address."
+        />
       </form>
       {create.isError && <SaveRefusal error={create.error} />}
     </Modal>
   );
 }
 
-/* ------------------------------------------------------------------ editor -- */
-
-/**
- * The one editor on the page, in a modal opened by selecting a row.
- *
- * Not inside the row and not below the table, so opening it never changes the
- * height of the catalogue — the same move the console made when it lifted live
- * work out of the cards. "One editor at a time" was already this page's stated
- * invariant; a modal makes it structural rather than a promise.
- *
- * The prompt is read here too. It used to sit behind a per-row `<details>`,
- * which was a second shape for a thing this panel already shows — and the
- * textarea is a draft, not a write: nothing leaves until Save.
- */
-function AgentEditor({
-  agent,
-  employment,
-  employmentKnown,
-  onClose,
-}: {
-  agent: Agent;
-  employment: Employment;
-  employmentKnown: boolean;
-  onClose: () => void;
-}) {
-  const [draft, setDraft] = useState<AgentDraft>(() => draftFromAgent(agent));
-  const [tab, setTab] = useState<EditorTab>("definition");
-  const update = useUpdateAgent();
-  const del = useDeleteAgent();
-  const valid = draftIsValid(draft);
-  const formId = useId();
-  const dirty = JSON.stringify(draft) !== JSON.stringify(draftFromAgent(agent));
-
-  function patch(next: Partial<AgentDraft>) {
-    setDraft((current) => ({ ...current, ...next }));
-  }
-
-  return (
-    <Modal
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-      title={`Editing ${agent.name}`}
-      size="md"
-      footer={
-        tab === "definition" ? (
-          <>
-            <span className="agents-save-status" role="status">
-              {update.isPending
-                ? "Saving…"
-                : !valid
-                  ? invalidReason(draft)
-                  : dirty
-                    ? "Unsaved changes"
-                    : ""}
-            </span>
-            <Button variant="ghost" onClick={onClose}>
-              Cancel
-            </Button>
-            <Button type="submit" form={formId} intent="go" disabled={!valid || update.isPending}>
-              {update.isPending ? "Saving…" : "Save changes"}
-            </Button>
-          </>
-        ) : (
-          <Button variant="ghost" onClick={onClose}>
-            Close
-          </Button>
-        )
-      }
-    >
-      <Tabs value={tab} onValueChange={(next) => setTab(next as EditorTab)}>
-        <TabsList aria-label="Agent sections">
-          {EDITOR_TABS.map(([key, text]) => (
-            <TabsTrigger key={key} value={key}>
-              {text}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-        <TabsContent value="definition">
-          <form
-            id={formId}
-            className="agents-form"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (!valid || update.isPending) return;
-              /*
-                Stays open and reseeds from the daemon's answer, the way the charter
-                editor does. Two things come of it: what you see next is what the
-                {DAEMON_NAME} stored rather than what you typed — trimmed, and a blank model
-                turned back into the engine's default — and the row above changes
-                under you, which is the acknowledgement that a form closing itself
-                used to be standing in for. A "saved" toast says so as well, because
-                that row sits behind the overlay.
-              */
-              update.mutate(
-                { id: agent.id, request: requestFromDraft(draft) },
-                {
-                  onSuccess: (savedAgent) => {
-                    setDraft(draftFromAgent(savedAgent));
-                    toastManager.add({ type: "success", title: "Agent saved", description: savedAgent.name });
-                  },
-                },
-              );
-            }}
-          >
-            <AgentFields draft={draft} onChange={patch} />
-            {/*
-              Said here rather than nowhere, because it is the one consequence of
-              this form that is not obvious: `job::persona_for` reads an agent's
-              prompt when an item is DISPATCHED and does not store it on the row,
-              so saving reaches work that was planned before the edit.
-            */}
-            <p className="agents-aside">
-              Saving reaches work that is already queued: an item reads its agent&rsquo;s prompt
-              when it is dispatched, not when it was planned.
-            </p>
-          </form>
-          {update.isError && <SaveRefusal error={update.error} />}
-        </TabsContent>
-
-        <TabsContent value="memory">
-          <ContextRefs ownerKind="agent" ownerId={agent.id} />
-          <ScopedMemory scopeKind="agent" scopeId={agent.id} />
-        </TabsContent>
-
-        <TabsContent value="tools">
-          <ScopedTools ownerKind="agent" ownerId={agent.id} />
-          <LoadoutPreview agentId={agent.id} />
-        </TabsContent>
-
-        {/*
-          The delete, and what this page can see standing on it — before the
-          confirmation rather than after the refusal. Never disabled from that
-          reading: the daemon is the authority, rosters move underneath, and a
-          button greyed out by a stale reading is worse than a refusal that tells
-          the truth.
-        */}
-        <TabsContent value="remove">
-          <div className="agents-remove">
-            <p className="agents-holds">{holdSentence(agent, employment, employmentKnown)}</p>
-            <ConfirmButton
-              label="Delete"
-              confirmLabel={`Delete ${agent.name}`}
-              variant="danger"
-              intent="stop"
-              disabled={del.isPending}
-              onConfirm={() => del.mutate(agent.id, { onSuccess: onClose })}
-            />
-          </div>
-          {del.isError && <DeleteRefusal error={del.error} />}
-        </TabsContent>
-      </Tabs>
-    </Modal>
-  );
-}
-
-type EditorTab = "definition" | "memory" | "tools" | "remove";
-
-/** The editor's sections: only the first is "editing the agent"; the rest are what hangs off it. */
-const EDITOR_TABS: readonly (readonly [EditorTab, string])[] = [
-  ["definition", "Definition"],
-  ["memory", "Memory and context"],
-  ["tools", "Tools and loadout"],
-  ["remove", "Remove"],
-];
+/* ------------------------------------------------------------ shared -- */
 
 /** Why Save is not available, in the footer beside it rather than only as a greyed button. */
-function invalidReason(draft: AgentDraft): string {
+export function invalidReason(draft: AgentDraft): string {
   if (draft.name.trim() === "") return "Needs a name";
   if (draft.speciality.trim() === "") return "Needs a speciality";
   return "A local engine needs a model";
@@ -1004,7 +956,7 @@ function invalidReason(draft: AgentDraft): string {
  * cannot see either work table. So "nobody names this one" is never allowed to
  * read as "this will delete cleanly".
  */
-function holdSentence(agent: Agent, employment: Employment, known: boolean): string {
+export function holdSentence(agent: Agent, employment: Employment, known: boolean): string {
   const work =
     `an item of a team run, or of a job, is not something this page can see, and it is the other half of what the ${DAEMON_NAME} checks`;
 

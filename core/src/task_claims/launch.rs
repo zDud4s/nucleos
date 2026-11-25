@@ -41,6 +41,7 @@ const MIGRATION_PREFIX: &str = "migration:";
 const DIRECT_WRITE_PREFIX: &str = "direct-write:";
 /// Keys that belong to a spec's own tree.
 const SPEC_ITEM_PREFIX: &str = "spec-item:";
+const CI_RED_PREFIX: &str = "ci-red:";
 
 /// What a launch asks for: one branch with no sub-nodes, or a full tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +93,10 @@ fn package_of(path: &str) -> &str {
 /// `Leaf` when the ticket's paths span at most one package and it carries no spec; `Tree` otherwise.
 pub fn launch_kind(task: &TaskRow) -> LaunchKind {
     let has_spec = !matches!(task.detail.get("spec"), None | Some(Value::Null));
-    if has_spec || task.key.as_str().starts_with(SPEC_ITEM_PREFIX) {
+    if has_spec
+        || task.key.as_str().starts_with(SPEC_ITEM_PREFIX)
+        || task.key.as_str().starts_with(CI_RED_PREFIX)
+    {
         return LaunchKind::Tree;
     }
     let packages: BTreeSet<&str> = task
@@ -110,12 +114,16 @@ pub fn launch_kind(task: &TaskRow) -> LaunchKind {
 
 /// False for the keys whose owners are decided elsewhere: `master-red` (verify and the postgate) and
 /// `migration:` (the branch the land gate refused) and `direct-write:` (the owner resolves it), and
-/// `release-diverged` (the release branch moved outside the promotion; the incident needs the owner).
+/// `release-diverged` (the release branch moved outside the promotion; the incident needs the owner),
+/// and `remote-diverged:` (the remote branch split from the local green sha; only the owner decides
+/// which history wins). `ci-red:` is launchable here; whether one actually launches is the ticket's
+/// `detail.auto_fix` (see [`due`]).
 pub fn auto_launchable(key: &str) -> bool {
     key != MASTER_RED_KEY
         && key != crate::task_claims::keys::TaskKey::release_diverged().as_str()
         && !key.starts_with(MIGRATION_PREFIX)
         && !key.starts_with(DIRECT_WRITE_PREFIX)
+        && !key.starts_with("remote-diverged:")
 }
 
 fn parse(at: &str) -> Option<DateTime<Utc>> {
@@ -138,6 +146,12 @@ pub fn due(task: &TaskRow, history: &KeyHistory, all_declined: bool, now: DateTi
     if !auto_launchable(task.key.as_str())
         || task.status != Status::Open
         || task.parked_at.is_some()
+    {
+        return Due::No;
+    }
+    // `auto_fix: false` (explicit) means the owner wants a ci-red incident reported, not fixed.
+    if task.key.as_str().starts_with(CI_RED_PREFIX)
+        && task.detail.get("auto_fix") == Some(&Value::Bool(false))
     {
         return Due::No;
     }
@@ -202,6 +216,9 @@ pub async fn tick(
     now: DateTime<Utc>,
 ) -> sqlx::Result<()> {
     store::reopen_lapsed(pool, now).await?;
+    if let Err(error) = super::offer_sweep::sweep(pool, now).await {
+        tracing::warn!(%error, "offer sweep failed");
+    }
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM task_claims WHERE status = 'open' AND parked_at IS NULL ORDER BY id",
     )
@@ -271,6 +288,25 @@ async fn launch(
 /// Parks the ticket (single flight on `parked_at`), records `parked` and asks the owner. The decision
 /// is fail-open: the ticket stays parked and the error is logged.
 async fn park(pool: &SqlitePool, task: &TaskRow, now: DateTime<Utc>) -> sqlx::Result<()> {
+    let note = format!("{MAX_AUTO_LAUNCHES} launches left it unowned");
+    let question = format!(
+        "Ticket #{} {} {} was launched twice and nobody fixed it. Pick an owner or close it.",
+        task.id,
+        task.key.as_str(),
+        task.title
+    );
+    park_with(pool, task, now, &note, &question).await
+}
+
+/// [`park`] with its own event note and owner question (the offer sweep parks keys that were never
+/// launched).
+pub(super) async fn park_with(
+    pool: &SqlitePool,
+    task: &TaskRow,
+    now: DateTime<Utc>,
+    note: &str,
+    question: &str,
+) -> sqlx::Result<()> {
     let won =
         sqlx::query("UPDATE task_claims SET parked_at = ? WHERE id = ? AND parked_at IS NULL")
             .bind(stamp(now))
@@ -281,63 +317,20 @@ async fn park(pool: &SqlitePool, task: &TaskRow, now: DateTime<Utc>) -> sqlx::Re
     if won == 0 {
         return Ok(());
     }
-    let note = format!("{MAX_AUTO_LAUNCHES} launches left it unowned");
-    store::record_event(pool, task.id, "parked", None, &note, now).await?;
-    let question = format!(
-        "Ticket #{} {} {} was launched twice and nobody fixed it. Pick an owner or close it.",
-        task.id,
-        task.key.as_str(),
-        task.title
-    );
+    store::record_event(pool, task.id, "parked", None, note, now).await?;
     let decision_id = format!("ticket-{}", task.id);
     if let Err(error) =
-        crate::tree_job::decisions::ask_ownerless(pool, &decision_id, &question).await
+        crate::tree_job::decisions::ask_ownerless(pool, &decision_id, question).await
     {
         tracing::warn!(%error, task_id = task.id, "could not ask the owner about a parked ticket");
     }
     Ok(())
 }
 
-/// Every stored report of the ticket: its text and its paths.
-async fn reports_of(pool: &SqlitePool, task_id: i64) -> sqlx::Result<Vec<(String, Vec<String>)>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT detail, paths FROM task_claim_reports WHERE task_id = ? ORDER BY id",
-    )
-    .bind(task_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(detail, paths)| {
-            let paths = serde_json::from_str::<Vec<String>>(&paths).unwrap_or_default();
-            (detail, paths)
-        })
-        .collect())
-}
-
-/// The goal of the launched tree: the title, every report, the paths and the claim to take first.
-fn goal_of(task: &TaskRow, reports: &[(String, Vec<String>)], kind: LaunchKind) -> String {
-    let mut goal = format!("Fix ticket #{}: {}\n", task.id, task.title);
-    if !reports.is_empty() {
-        goal.push_str("\nReports:\n");
-        for (detail, paths) in reports {
-            goal.push_str(&format!("- {detail}"));
-            if !paths.is_empty() {
-                goal.push_str(&format!(" (paths: {})", paths.join(", ")));
-            }
-            goal.push('\n');
-        }
-    }
-    let paths: BTreeSet<&str> = task
-        .guard_paths
-        .iter()
-        .chain(&task.hint_paths)
-        .map(String::as_str)
-        .collect();
-    if !paths.is_empty() {
-        let paths: Vec<&str> = paths.into_iter().collect();
-        goal.push_str(&format!("\nPaths: {}\n", paths.join(", ")));
-    }
+/// The goal of the launched tree: the title, the ticket's context block (identity, paths, latest
+/// reports, what "done" means) and the claim to take first.
+fn goal_of(task: &TaskRow, block: &str, kind: LaunchKind) -> String {
+    let mut goal = format!("Fix ticket #{}: {}\n\n{block}\n", task.id, task.title);
     if kind == LaunchKind::Leaf {
         goal.push_str("\nKeep it to one branch, no sub-nodes.\n");
     }
@@ -367,13 +360,13 @@ impl TicketLauncher for DaemonTicketLauncher {
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("project {} has no registered root", task.project_id))?;
-        let reports = reports_of(pool, task.id)
+        let block = super::ticket_context::block(pool, task)
             .await
             .map_err(|error| error.to_string())?;
         let id = format!("ticket-{}-{attempt}", task.id);
         let body = json!({
             "id": id,
-            "goal": goal_of(task, &reports, kind),
+            "goal": goal_of(task, &block, kind),
             "feature_branch": format!("fix/ticket-{}", task.id),
             "project_root": root,
             "project_id": task.project_id,
@@ -422,6 +415,7 @@ pub async fn run_launch_loop(state: AppState) {
         if let Err(error) = tick(&state.pool, &launcher, Utc::now()).await {
             tracing::warn!(%error, "ticket launch tick failed");
         }
+        crate::task_claims::branch_gc::gc_all(&state.pool).await;
     }
 }
 
@@ -431,6 +425,26 @@ mod tests {
     use crate::task_claims::{ClaimOutcome, Holder, HolderKind, TaskKind, testing};
     use chrono::TimeZone;
     use std::sync::Mutex;
+
+    #[test]
+    fn the_tree_goal_carries_the_ticket_context_block_and_the_claim_line() {
+        let mut ticket = testing::row("file:core/a.rs", 7);
+        ticket.title = "the title".to_owned();
+        let block =
+            crate::task_claims::ticket_context::render(&ticket, &["first report".to_owned()]);
+        let goal = goal_of(&ticket, &block, LaunchKind::Leaf);
+        assert!(goal.starts_with("Fix ticket #7: the title\n"), "{goal}");
+        assert!(goal.contains(&block), "{goal}");
+        assert!(goal.contains("report: first report"), "{goal}");
+        assert!(goal.contains("done when: verify is green"), "{goal}");
+        assert!(goal.contains("Keep it to one branch"), "{goal}");
+        assert!(
+            goal.ends_with("Claim `file:core/a.rs` with task_claim before working.\n"),
+            "{goal}"
+        );
+        let tree = goal_of(&ticket, &block, LaunchKind::Tree);
+        assert!(!tree.contains("Keep it to one branch"), "{tree}");
+    }
 
     fn t0() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 7, 10, 0, 0).unwrap()
@@ -583,6 +597,57 @@ mod tests {
             due(&row, &launched(2, t0() - mins(60)), true, t0()),
             Due::No
         );
+    }
+
+    #[test]
+    fn a_remote_diverged_ticket_is_never_auto_launched() {
+        assert!(!auto_launchable("remote-diverged:master"));
+        assert!(auto_launchable("file:core/a.rs"));
+    }
+
+    #[test]
+    fn a_ci_red_ticket_is_auto_launchable_with_auto_fix_and_not_without() {
+        assert!(auto_launchable("ci-red:master"));
+        let mut fixing = ticket_row("ci-red:master", t0() - mins(10));
+        fixing.detail = json!({ "auto_fix": true });
+        assert_eq!(due(&fixing, &never(), false, t0()), Due::Launch);
+        let mut absent = ticket_row("ci-red:master", t0() - mins(10));
+        absent.detail = json!({});
+        assert_eq!(due(&absent, &never(), false, t0()), Due::Launch);
+        let mut reporting = ticket_row("ci-red:master", t0() - mins(10));
+        reporting.detail = json!({ "auto_fix": false });
+        assert_eq!(due(&reporting, &never(), false, t0()), Due::No);
+        assert_eq!(due(&reporting, &never(), true, t0()), Due::No);
+    }
+
+    #[test]
+    fn a_ci_red_ticket_launches_a_tree() {
+        let row = ticket_row("ci-red:master", t0());
+        assert!(row.hint_paths.is_empty());
+        assert_eq!(launch_kind(&row), LaunchKind::Tree);
+    }
+
+    #[test]
+    fn the_cap_parks_a_ci_red_ticket_after_two_launches() {
+        let mut row = ticket_row("ci-red:master", t0() - mins(60));
+        row.detail = json!({ "auto_fix": true });
+        assert_eq!(
+            due(&row, &launched(2, t0() - mins(10)), false, t0()),
+            Due::Park
+        );
+        assert_eq!(
+            due(&row, &launched(2, t0() - mins(5)), false, t0()),
+            Due::No
+        );
+    }
+
+    #[test]
+    fn master_red_and_direct_write_stay_excluded() {
+        assert!(!auto_launchable(MASTER_RED_KEY));
+        assert!(!auto_launchable("direct-write:master"));
+        assert!(!auto_launchable("migration:master:0286"));
+        assert!(!auto_launchable("remote-diverged:master"));
+        assert!(!auto_launchable("release-diverged"));
     }
 
     #[test]
