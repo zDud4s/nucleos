@@ -14,7 +14,7 @@ mod gc;
 mod links;
 mod registry;
 mod tree_state;
-pub(crate) use tree_state::{StaleMerge, abort_stale_merge, git_text, snapshot_worktree};
+pub(crate) use tree_state::{StaleMerge, abort_stale_merge, snapshot_worktree};
 use tree_state::{is_worktree_root, operation_in_progress};
 
 pub use gc::*;
