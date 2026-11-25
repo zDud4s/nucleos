@@ -459,17 +459,19 @@ pub(super) async fn land_allowed(
         .and_then(Value::as_str)
         .map(str::to_owned);
     if let Some(asked) = asked {
-        match decision_status(pool, &asked).await?.as_deref() {
+        let status = decision_status(pool, &asked).await?;
+        match status.as_deref() {
             Some(STATUS_OPEN) => {}
-            Some(_) => {
+            Some(_) if super::decisions::owner_answered(pool, &asked).await? => {
                 job.manifest.extra.remove(LAND_ATTEMPTS_KEY);
                 // The answer is a fresh allowance for the fix of the integrated tip too.
                 job.manifest.extra.remove(FINAL_FIX_KEY);
                 persist(pool, job).await?;
                 return Ok(true);
             }
-            None => {
-                // The decision is gone: ask again.
+            // Gone, stale or answered automatically: no owner answered, so the counters stay.
+            Some(_) | None => {
+                // The decision is not the owner's answer: ask again.
                 record.remove("decision_id");
                 job.manifest
                     .extra
@@ -869,5 +871,97 @@ mod tests {
         assert!(waited <= GATE_LOAD_CAP_SECS);
         assert!(waited > GATE_LOAD_CAP_SECS - 600, "{waited}");
         assert_eq!(load_step(waits, waited), LoadStep::CapReached);
+    }
+
+    const AT: &str = "2026-11-24T10:00:00+00:00";
+
+    /// A spent landing ladder whose question is the decision `d-land`, stored in `status` with
+    /// `origin`; `None` for either leaves the decision out (deleted).
+    async fn spent_land_job(pool: &SqlitePool, decision: Option<(&str, &str)>) -> TreeJob {
+        sqlx::query(
+            "INSERT INTO work_nodes (id, root_id, parent_id, depth, kind, title, goal, status,
+                                     tree_job_id, created_at, updated_at)
+             VALUES ('root-1', 'root-1', NULL, 0, 'root', 'Root', 'goal', 'running', 'job-1', ?, ?)",
+        )
+        .bind(AT)
+        .bind(AT)
+        .execute(pool)
+        .await
+        .unwrap();
+        if let Some((status, origin)) = decision {
+            sqlx::query(
+                "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
+                 VALUES ('d-land', 'job-1', 'root-1', 'q', 'x', ?, ?, ?)",
+            )
+            .bind(origin)
+            .bind(AT)
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let mut manifest =
+            super::super::model::Manifest::new("job-1", "feat/tree", "Ship it", "C:/p", &[]);
+        manifest.extra.insert(
+            LAND_ATTEMPTS_KEY.to_owned(),
+            json!({ "count": LAND_ATTEMPTS, "at": AT, "reason": "r", "decision_id": "d-land" }),
+        );
+        manifest
+            .extra
+            .insert(FINAL_FIX_KEY.to_owned(), json!({ "count": 1 }));
+        let job = TreeJob {
+            id: "job-1".to_owned(),
+            root_node_id: "root-1".to_owned(),
+            project_id: None,
+            feature_branch: Some("feat/tree".to_owned()),
+            goal: "Ship it".to_owned(),
+            state: "open".to_owned(),
+            manifest,
+            contract: None,
+            created_at: AT.to_owned(),
+            updated_at: AT.to_owned(),
+        };
+        store::save(pool, &job).await.unwrap();
+        job
+    }
+
+    #[tokio::test]
+    async fn only_an_owner_answer_gives_the_landing_ladder_back() {
+        // Stale, deleted and automatically answered: the count stays and the owner is asked again.
+        for decision in [
+            Some(("obsolete", "owner")),
+            None,
+            Some(("answered", "auto")),
+            Some(("answered", "driver")),
+            Some(("answered", "auto_default")),
+        ] {
+            let pool = crate::testdb::fresh_pool().await;
+            let mut job = spent_land_job(&pool, decision).await;
+            let mut parks = Vec::new();
+            assert!(!land_allowed(&pool, &mut job, &mut parks).await.unwrap());
+            assert_eq!(
+                land_record(&job)["count"],
+                json!(LAND_ATTEMPTS),
+                "{decision:?}"
+            );
+            assert!(
+                job.manifest.extra.contains_key(FINAL_FIX_KEY),
+                "{decision:?}"
+            );
+            assert_eq!(parks.len(), 1, "{decision:?}");
+        }
+        // An answer by hand is a fresh allowance, for the final fix too.
+        for origin in ["owner", "shell"] {
+            let pool = crate::testdb::fresh_pool().await;
+            let mut job = spent_land_job(&pool, Some(("answered", origin))).await;
+            let mut parks = Vec::new();
+            assert!(land_allowed(&pool, &mut job, &mut parks).await.unwrap());
+            assert!(
+                !job.manifest.extra.contains_key(LAND_ATTEMPTS_KEY),
+                "{origin}"
+            );
+            assert!(!job.manifest.extra.contains_key(FINAL_FIX_KEY), "{origin}");
+            assert!(parks.is_empty(), "{origin}");
+        }
     }
 }

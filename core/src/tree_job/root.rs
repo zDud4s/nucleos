@@ -282,18 +282,31 @@ async fn retry_failed_start(state: &AppState, job: &TreeJob, record: &Value) -> 
         if status.as_deref() == Some(decisions::STATUS_OPEN) {
             return Ok(());
         }
-        // Answered: a fresh allowance of attempts.
-        edit_start_record(state, &job.id, |extra| {
-            match extra.get_mut(ROOT_START_KEY).and_then(Value::as_object_mut) {
-                Some(record) => {
-                    record.remove("decision_id");
-                    record.insert("attempts".to_owned(), json!(0));
-                    true
+        if decisions::owner_answered(pool, decision).await? {
+            // The owner answered: a fresh allowance of attempts.
+            edit_start_record(state, &job.id, |extra| {
+                match extra.get_mut(ROOT_START_KEY).and_then(Value::as_object_mut) {
+                    Some(record) => {
+                        record.remove("decision_id");
+                        record.insert("attempts".to_owned(), json!(0));
+                        true
+                    }
+                    None => false,
                 }
-                None => false,
-            }
-        })
-        .await;
+            })
+            .await;
+        } else {
+            // Gone, stale or answered automatically: the attempts stay where they were. The
+            // record forgets the dead decision, so the cap asks the owner again.
+            edit_start_record(state, &job.id, |extra| {
+                match extra.get_mut(ROOT_START_KEY).and_then(Value::as_object_mut) {
+                    Some(record) => record.remove("decision_id").is_some(),
+                    None => false,
+                }
+            })
+            .await;
+            return Ok(());
+        }
     } else {
         let attempts = record["attempts"].as_u64().unwrap_or(0);
         let error = record["error"].as_str().unwrap_or("unknown");
@@ -895,6 +908,79 @@ mod tests {
 
         let (_, run) = root_run(&state).await;
         assert!(run.is_some(), "the answer gave the start a fresh try");
+    }
+
+    /// The attempts of the root's recorded start failure.
+    async fn start_attempts(state: &AppState) -> u64 {
+        let job = crate::tree_job::store::load(&state.pool, TREE)
+            .await
+            .unwrap()
+            .unwrap();
+        job.manifest.extra[super::ROOT_START_KEY]["attempts"]
+            .as_u64()
+            .unwrap()
+    }
+
+    /// Only an answer by hand is a fresh allowance of start attempts: a decision answered
+    /// automatically (or one that vanished) leaves the count where it was.
+    #[tokio::test]
+    async fn only_an_owner_answer_resets_the_root_start_attempts() {
+        for origin in [Some("auto"), Some("driver"), None] {
+            let container = space_free_tempdir("tree-root-auto-answer-");
+            let missing = container.path().join("repo");
+            let (state, _runner) = start_tree(&missing, Some(Duration::from_secs(5))).await;
+            for _ in 0..10 {
+                age_start_record(&state).await;
+                crate::tree_job::wrap::tick(&state).await;
+            }
+            let (root, _) = root_run(&state).await;
+            let asked = open_decisions(&state, &root).await;
+            assert_eq!(asked.len(), 1, "{origin:?}");
+            let spent = start_attempts(&state).await;
+            assert!(spent > 0, "{origin:?}");
+
+            match origin {
+                Some(origin) => {
+                    crate::tree_job::decisions::answer(&state.pool, &asked[0].0, "x", origin)
+                        .await
+                        .unwrap();
+                }
+                None => {
+                    sqlx::query("DELETE FROM decisions WHERE id = ?")
+                        .bind(&asked[0].0)
+                        .execute(&state.pool)
+                        .await
+                        .unwrap();
+                }
+            }
+            age_start_record(&state).await;
+            crate::tree_job::wrap::tick(&state).await;
+
+            assert!(start_attempts(&state).await >= spent, "{origin:?}");
+        }
+    }
+
+    /// The same sequence answered by hand does reset the count.
+    #[tokio::test]
+    async fn an_owner_answer_resets_the_root_start_attempts() {
+        let container = space_free_tempdir("tree-root-owner-answer-");
+        let missing = container.path().join("repo");
+        let (state, _runner) = start_tree(&missing, Some(Duration::from_secs(5))).await;
+        for _ in 0..10 {
+            age_start_record(&state).await;
+            crate::tree_job::wrap::tick(&state).await;
+        }
+        let (root, _) = root_run(&state).await;
+        let asked = open_decisions(&state, &root).await;
+        let spent = start_attempts(&state).await;
+
+        crate::tree_job::decisions::answer(&state.pool, &asked[0].0, "x", "shell")
+            .await
+            .unwrap();
+        age_start_record(&state).await;
+        crate::tree_job::wrap::tick(&state).await;
+
+        assert!(start_attempts(&state).await < spent);
     }
 
     /// Past its allowance (or once the owner is asked) a failed root start is exhausted, so
