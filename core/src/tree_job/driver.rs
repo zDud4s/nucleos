@@ -1082,7 +1082,7 @@ async fn merge(
     if super::path_fence::regate_if_moved(pool, job, name).await? {
         return Ok(());
     }
-    if super::path_fence::parked_by_fence(pool, job, name, node, parks).await? {
+    if super::path_fence::parked_by_fence(pool, job, name, node.clone(), parks).await? {
         return Ok(());
     }
     let repo = repo_of(pool, job).await?;

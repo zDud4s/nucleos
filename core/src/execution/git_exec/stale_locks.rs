@@ -131,7 +131,11 @@ mod tests {
     #[tokio::test]
     async fn a_worktrees_admin_head_lock_is_cleared_before_use() {
         let root = tempfile::tempdir().expect("tempdir");
-        let admin = root.path().join("repo").join("worktrees").join("integration-x");
+        let admin = root
+            .path()
+            .join("repo")
+            .join("worktrees")
+            .join("integration-x");
         std::fs::create_dir_all(&admin).expect("admin");
         lock_aged(&admin.join("HEAD.lock"), Duration::from_secs(900));
         let worktree = root.path().join("wt");

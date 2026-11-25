@@ -39,7 +39,9 @@ pub(super) enum Hold {
     Go,
     Wait,
     /// The cap is reached: ask the owner (once).
-    Ask { failures: usize },
+    Ask {
+        failures: usize,
+    },
 }
 
 /// `history` is the pair's finished requests, newest first, as `(status, when)`. Only the unbroken
@@ -126,7 +128,22 @@ pub(super) async fn refresh_leaf(worktree: &str, source: &str, target: &str) -> 
         Ok(_) => return Refresh::Skipped("the worktree has uncommitted changes".to_owned()),
         Err(error) => return Refresh::Skipped(error),
     }
-    let Err(error) = git(worktree, &["merge", "--no-edit", &target_ref]).await else {
+    // The same identity every other nucleos-made commit uses, so a machine without a global git
+    // identity can still merge.
+    let Err(error) = git(
+        worktree,
+        &[
+            "-c",
+            "user.name=nucleos",
+            "-c",
+            "user.email=nucleos@localhost",
+            "merge",
+            "--no-edit",
+            &target_ref,
+        ],
+    )
+    .await
+    else {
         return Refresh::Merged;
     };
     let files = git(worktree, &["diff", "--name-only", "--diff-filter=U"])
@@ -258,7 +275,10 @@ mod tests {
 
     #[test]
     fn no_failures_goes() {
-        assert_eq!(evaluate(&rows(&["succeeded", "failed"], 1), Utc::now()), Hold::Go);
+        assert_eq!(
+            evaluate(&rows(&["succeeded", "failed"], 1), Utc::now()),
+            Hold::Go
+        );
         assert_eq!(evaluate(&[], Utc::now()), Hold::Go);
     }
 
@@ -290,8 +310,18 @@ mod tests {
                 failures: MAX_CONSECUTIVE_FAILURES
             }
         );
-        let mixed = ["escalated", "failed", "escalated", "failed", "escalated", "failed"];
-        assert!(matches!(evaluate(&rows(&mixed, 1), Utc::now()), Hold::Ask { .. }));
+        let mixed = [
+            "escalated",
+            "failed",
+            "escalated",
+            "failed",
+            "escalated",
+            "failed",
+        ];
+        assert!(matches!(
+            evaluate(&rows(&mixed, 1), Utc::now()),
+            Hold::Ask { .. }
+        ));
     }
 
     #[test]
@@ -310,7 +340,11 @@ mod tests {
             .args(args)
             .output()
             .expect("git");
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     fn write_commit(dir: &Path, file: &str, text: &str, message: &str) {
@@ -338,7 +372,10 @@ mod tests {
         let root = dir.path().to_str().expect("utf8");
         assert_eq!(refresh_leaf(root, "leaf", "feature").await, Refresh::Merged);
         assert!(dir.path().join("other.txt").exists());
-        assert_eq!(refresh_leaf(root, "leaf", "feature").await, Refresh::UpToDate);
+        assert_eq!(
+            refresh_leaf(root, "leaf", "feature").await,
+            Refresh::UpToDate
+        );
     }
 
     #[tokio::test]
@@ -354,7 +391,9 @@ mod tests {
             refresh_leaf(root, "leaf", "feature").await,
             Refresh::Conflict(vec!["a.txt".to_owned()])
         );
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).expect("read"), "leaf\n");
+        // The abort checks the file out again, so `core.autocrlf` may give it CRLF on Windows.
+        let content = std::fs::read_to_string(dir.path().join("a.txt")).expect("read");
+        assert_eq!(content.replace("\r\n", "\n"), "leaf\n");
         assert!(!dir.path().join(".git").join("MERGE_HEAD").exists());
     }
 
