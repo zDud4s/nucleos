@@ -481,10 +481,10 @@ pub(super) async fn discard(
 
     // The registry: no SQL of ours, `mark_removed` already knows how.
     for row in matched {
-        if let Some(owner) = row.owner() {
-            if let Err(error) = worktree::mark_removed(pool, owner).await {
-                tracing::warn!(%error, path = %row.path, "discard: could not mark the worktree removed");
-            }
+        if let Some(owner) = row.owner()
+            && let Err(error) = worktree::mark_removed(pool, owner).await
+        {
+            tracing::warn!(%error, path = %row.path, "discard: could not mark the worktree removed");
         }
     }
 
