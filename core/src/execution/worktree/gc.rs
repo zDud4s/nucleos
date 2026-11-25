@@ -548,7 +548,14 @@ pub async fn reconcile_orphaned_worktrees(
                 );
             }
         }
+        // A dead run's base protection ref would pin its objects in the owner's repo forever.
+        if let Err(error) = release_dead_base_refs(pool, project_root).await {
+            tracing::warn!(%error, "could not sweep the base protection refs");
+        }
     }
+    // The orphans' slots go back too: a tree with no live owner must not keep a project's ceiling
+    // lowered. Idempotent, and startup runs it earlier as well.
+    crate::execution::concurrency::reconcile_orphaned_slots(pool).await?;
     Ok(collected)
 }
 

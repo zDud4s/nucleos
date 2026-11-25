@@ -216,6 +216,42 @@ pub async fn compute_merge(
     compute_merge_of(project_root, source, source, target, deadline).await
 }
 
+/// Config the owner's queue merge runs under: the LFS filter driver is neutral (an imported
+/// commit's `.gitattributes` may name `filter=lfs`, and the merge must run no driver for it) and
+/// no hook path is honoured. `core.fsmonitor=` comes from `worktree::git()`, which every git of
+/// the owner goes through.
+pub(super) const NEUTRAL_MERGE_CONFIG: [&str; 10] = [
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.clean=",
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.required=false",
+    "-c",
+    "core.hooksPath=",
+];
+
+/// The `git merge` words of the queue: neutral config first, then the `--no-ff` merge.
+pub(super) fn merge_args(source: &str, target: &str, merge_ref: &str) -> Vec<String> {
+    let mut words: Vec<String> = NEUTRAL_MERGE_CONFIG
+        .iter()
+        .map(|w| (*w).to_owned())
+        .collect();
+    words.extend(
+        [
+            "merge",
+            "--no-ff",
+            "-m",
+            &format!("merge {source} into {target}"),
+            merge_ref,
+        ]
+        .map(str::to_owned),
+    );
+    words
+}
+
 /// `compute_merge` of `merge_ref` (a branch or a sha) under the name `source`, which is the one the
 /// merge message and the errors use. Squashed checkpoints (`squash.rs`) merge a rebuilt tip that
 /// has no branch of its own while still reading as the leaf's branch.
@@ -240,18 +276,9 @@ pub async fn compute_merge_of(
 
     let old = revision(&integration, "HEAD", deadline).await?;
 
-    let merge = git(
-        &integration,
-        &[
-            "merge",
-            "--no-ff",
-            "-m",
-            &format!("merge {source} into {target}"),
-            merge_ref,
-        ],
-        deadline,
-    )
-    .await?;
+    let merge_words = merge_args(source, target, merge_ref);
+    let merge_words: Vec<&str> = merge_words.iter().map(String::as_str).collect();
+    let merge = git(&integration, &merge_words, deadline).await?;
     if !merge.succeeded() {
         // **The conflicted index is read HERE, before the abort**, because the abort is what
         // destroys it and both of the questions below are asked of it: whether anything conflicted

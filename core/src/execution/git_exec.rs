@@ -564,6 +564,121 @@ pub mod tests {
         );
     }
 
+    /// The owner's merge words open with the neutral filter config, and every git of the owner
+    /// carries `core.fsmonitor=` (from `worktree::git()`), so a hostile config runs nothing.
+    #[test]
+    fn the_queue_merge_passes_neutral_filter_and_fsmonitor_config() {
+        let words = compute::merge_args("feat/x", "master", "feat/x");
+        let has = |pair: &str| words.windows(2).any(|w| w[0] == "-c" && w[1] == pair);
+        for pair in [
+            "filter.lfs.smudge=",
+            "filter.lfs.clean=",
+            "filter.lfs.process=",
+            "filter.lfs.required=false",
+            "core.hooksPath=",
+        ] {
+            assert!(has(pair), "missing `-c {pair}` in {words:?}");
+        }
+        let merge_at = words.iter().position(|w| w == "merge").expect("a merge");
+        assert!(
+            words[..merge_at].iter().step_by(2).all(|w| w == "-c"),
+            "the config comes before the subcommand: {words:?}"
+        );
+        assert!(words.contains(&"--no-ff".to_owned()));
+
+        let command = crate::execution::worktree::git();
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-c" && w[1] == "core.fsmonitor="),
+            "worktree::git() must neutralize fsmonitor: {args:?}"
+        );
+    }
+
+    /// An imported commit may carry `.gitattributes` naming `filter=lfs`, with a driver configured
+    /// in the repository. The queue merge must run no driver for it.
+    #[tokio::test]
+    async fn a_gitattributes_lfs_filter_in_an_imported_commit_runs_no_driver() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let (_container, repo) = repo_with_a_branch_to_merge("nucleos-gitexec-lfs-");
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        let run = |args: &[&str]| {
+            let words: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+            assert!(git_ok(&repo, &words), "git {args:?}");
+        };
+
+        // The imported commit: attributes naming the lfs filter on the feature file. Not `*`: a
+        // machine with git-lfs installed globally would run the real clean filter on
+        // `.gitattributes` itself and commit a pointer instead of the attributes.
+        run(&["checkout", "feat/x"]);
+        std::fs::write(repo.join(".gitattributes"), "feature.txt filter=lfs\n")
+            .expect("write attributes");
+        run(&["add", "-A"]);
+        run(&["commit", "-m", "attributes"]);
+        run(&["checkout", "master"]);
+
+        // The driver is configured only afterwards, so the commit itself ran none. It leaves a canary.
+        let canary_dir = space_free_tempdir("nucleos-gitexec-canary-");
+        let canary = canary_dir
+            .path()
+            .join("driver-ran")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let driver = format!("sh -c 'touch {canary}; cat'");
+        run(&["config", "filter.lfs.smudge", &driver]);
+        run(&["config", "filter.lfs.clean", &driver]);
+        run(&["config", "filter.lfs.required", "true"]);
+
+        compute_merge(&repo, "feat/x", "master", deadline())
+            .await
+            .expect("the merge should compute without the driver");
+        assert!(
+            !Path::new(&canary).exists(),
+            "the queue merge ran the lfs driver"
+        );
+
+        // Control: the same driver does run when the config is not neutralized.
+        // On `master` there is no `.gitattributes` in the working copy, so a path checkout would
+        // apply no filter; switch to the branch that carries the attributes, then stage a change
+        // so the clean filter has to run.
+        run(&["checkout", "feat/x"]);
+        std::fs::write(repo.join("feature.txt"), "changed\n").expect("write feature");
+        // A machine with git-lfs installed carries `filter.lfs.process` in its system/global
+        // config, and git prefers `process` over `clean`; stage with those configs isolated so the
+        // local canary driver is the one that runs.
+        let staged = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["add", "feature.txt"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .status()
+            .expect("git should start");
+        assert!(staged.success(), "the control `git add` failed");
+        if !Path::new(&canary).exists() {
+            let origins = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["config", "--show-origin", "--get-regexp", r"filter\.lfs"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            eprintln!("canary missing; filter.lfs config:\n{origins}");
+        }
+        assert!(
+            Path::new(&canary).exists(),
+            "the canary must be reachable, or the test proves nothing"
+        );
+    }
+
     /// Two branches that changed the same line, and a `feat/x` that will be asked to land as a
     /// resolution. What each test does to `feat/x` before asking is what it is testing.
     fn repo_with_a_conflict(prefix: &str) -> (tempfile::TempDir, PathBuf) {

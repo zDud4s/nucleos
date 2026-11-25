@@ -905,6 +905,47 @@ fn repo_relative_fault(path: &str) -> Option<&'static str> {
     None
 }
 
+/// Setting key: how many per-chat sandbox repos may exist at once (sandbox plan D13).
+pub const SANDBOX_POOL_SIZE_KEY: &str = "sandbox.pool_size";
+/// Setting key: days a chat repo may sit unused before it is closed.
+pub const SANDBOX_CHAT_IDLE_DAYS_KEY: &str = "sandbox.chat_idle_days";
+const DEFAULT_SANDBOX_POOL_SIZE: usize = 16;
+const DEFAULT_SANDBOX_CHAT_IDLE_DAYS: u64 = 1;
+
+/// The sandbox's pool limits, read from the settings rows named above. A value that is missing,
+/// not a number or zero keeps the default: a typo must not make every chat repo expire at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxLimits {
+    pub pool_size: usize,
+    pub chat_idle_days: u64,
+}
+
+impl Default for SandboxLimits {
+    fn default() -> Self {
+        Self {
+            pool_size: DEFAULT_SANDBOX_POOL_SIZE,
+            chat_idle_days: DEFAULT_SANDBOX_CHAT_IDLE_DAYS,
+        }
+    }
+}
+
+impl SandboxLimits {
+    /// Builds the limits from the raw values of the two settings.
+    pub fn from_values(pool_size: Option<&str>, chat_idle_days: Option<&str>) -> Self {
+        let default = Self::default();
+        let number = |raw: Option<&str>| raw.and_then(|v| v.trim().parse::<u64>().ok());
+        Self {
+            pool_size: number(pool_size)
+                .filter(|n| *n > 0)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(default.pool_size),
+            chat_idle_days: number(chat_idle_days)
+                .filter(|n| *n > 0)
+                .unwrap_or(default.chat_idle_days),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     fn chat_choices() -> Vec<AssistantChoice> {
