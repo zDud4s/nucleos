@@ -496,23 +496,14 @@ pub async fn list_writes(
         .collect())
 }
 
-/// `Ask.project_id` for a session opened for no project at all (plan D4). It never reaches a route
-/// or a response: the row stores NULL, the embedded registry and the sidecar use [`embedded_key`],
-/// and the shell is told `null`.
-pub const NO_PROJECT: &str = "";
+/// A session opened for no project at all. A named `None`, so a caller says what it means.
+pub const NO_PROJECT: Option<&str> = None;
 
-/// The key the embedded registry and the sidecar know the no-project scope by. Not a valid project
-/// id (it has a space and parentheses), so it cannot collide with a real project's key.
-pub const NO_PROJECT_KEY: &str = "(no project)";
-
-/// The key the embedded registry and the sidecar know a scope by: [`NO_PROJECT_KEY`] for
-/// [`NO_PROJECT`], the project id itself otherwise.
-pub fn embedded_key(project: &str) -> &str {
-    if project == NO_PROJECT {
-        NO_PROJECT_KEY
-    } else {
-        project
-    }
+/// The name the browser sidecar knows a scope by. The sidecar requires a non-empty project string, so
+/// this is the one place no project gets a name: its value has a space and parentheses, so it cannot
+/// be a project id. It goes on the sidecar's wire only, never into a scope, a row or a route.
+pub fn sidecar_project(scope: Option<&str>) -> &str {
+    scope.unwrap_or("(no project)")
 }
 
 /// The one placement of the no-project embedded scope, for `prepare` and `attach` alike (plan D5).
@@ -530,7 +521,8 @@ pub fn no_project_placement() -> Placement {
 /// compiler noticing.
 #[derive(Debug, Clone, Copy)]
 pub struct Ask<'a> {
-    pub project_id: &'a str,
+    /// `None` for a session that belongs to no project.
+    pub project_id: Option<&'a str>,
     /// The run this session belongs to, when there is one. It names the throwaway profile, so every
     /// session of a run shares one browser and one directory to delete at the end of it.
     pub run_id: Option<i64>,
@@ -575,9 +567,12 @@ pub async fn open_with(
         });
     }
 
-    let sites = admitted_origins(pool, project_id)
-        .await
-        .map_err(|error| BrowserError::Failed(error.to_string()))?;
+    let sites = match project_id {
+        Some(project_id) => admitted_origins(pool, project_id)
+            .await
+            .map_err(|error| BrowserError::Failed(error.to_string()))?,
+        None => Allowed::default(),
+    };
 
     // Decided on the requested url alone, because the profile has to be chosen before the page runs
     // and the destination after a redirect is not knowable yet. The redirect case is handled below,
@@ -602,7 +597,7 @@ pub async fn open_with(
     // project profile (the embedded one IS that profile); for no project only in a throwaway, which
     // is all that scope ever has, under its one stable placement. Never for a visible window;
     // otherwise, or when the shell does not attach in time, the headless path below runs unchanged.
-    let no_project = project_id == NO_PROJECT;
+    let no_project = project_id.is_none();
     if !visible && (profile == Profile::Project || (no_project && profile == Profile::Ephemeral)) {
         let embedded_placement = if no_project {
             no_project_placement()
@@ -730,18 +725,19 @@ async fn reopen_ephemeral(
 /// and traceable back to the row that opened it.
 fn placement_for(
     profile: Profile,
-    project_id: &str,
+    project_id: Option<&str>,
     run_id: Option<i64>,
     row_id: i64,
     sites: &Allowed,
 ) -> Placement {
-    let placement = match profile {
+    let placement = match (profile, project_id) {
         // Both lists, always together. A placement carrying the sites and not the write grants would
         // be a fence enforcing half a decision, and the half it dropped is the permissive one.
-        Profile::Project => {
+        (Profile::Project, Some(project_id)) => {
             Placement::project(project_id, sites.read.clone()).writing_to(sites.write.clone())
         }
-        Profile::Ephemeral => match run_id {
+        // With no project there is no project profile to open: a throwaway is all there is.
+        (Profile::Ephemeral, _) | (Profile::Project, None) => match run_id {
             Some(run) => Placement::ephemeral(&format!("r{run}")),
             None => Placement::ephemeral(&format!("s{row_id}")),
         },
@@ -758,7 +754,7 @@ fn placement_for(
 async fn insert_session(
     pool: &SqlitePool,
     run_id: Option<i64>,
-    project_id: &str,
+    project_id: Option<&str>,
     url: &str,
     rule: &str,
     profile: Profile,
@@ -774,8 +770,8 @@ async fn insert_session(
     // The project the session was opened FOR, whichever profile it lands in. Spec §4.5 needs it for
     // the throwaway case above all: a wheel request from a throwaway is a request to establish a
     // session in the project, and without this the handover would have no project to establish it in.
-    // A session opened for no project stores NULL, never the in-memory sentinel.
-    .bind((project_id != NO_PROJECT).then_some(project_id))
+    // A session opened for no project stores NULL.
+    .bind(project_id)
     .bind(profile.as_str())
     .bind(url)
     .bind(rule)
@@ -801,7 +797,13 @@ pub async fn project_placement(
     let sites = admitted_origins(pool, project_id)
         .await
         .map_err(|error| BrowserError::Failed(error.to_string()))?;
-    Ok(placement_for(Profile::Project, project_id, None, 0, &sites))
+    Ok(placement_for(
+        Profile::Project,
+        Some(project_id),
+        None,
+        0,
+        &sites,
+    ))
 }
 
 async fn finish_session(
@@ -1161,16 +1163,52 @@ pub struct OpenSessionView {
     #[serde(flatten)]
     pub row: SessionRow,
     pub chat_id: Option<String>,
+    /// Whether the shell holds this session's tab (an embedded session) or the sidecar's own
+    /// window does (headless). The panel says so when a child opened headless (spec §5).
+    pub embedded: bool,
 }
 
-/// The open sessions, oldest first, each with the chat it answers to.
-pub async fn open_session_views(pool: &SqlitePool) -> sqlx::Result<Vec<OpenSessionView>> {
+/// The open sessions, oldest first, each with the chat it answers to and whether the shell holds
+/// its tab (`is_embedded` answers for a sidecar id; the registry lives in memory only).
+pub async fn open_session_views(
+    pool: &SqlitePool,
+    is_embedded: impl Fn(&str) -> bool,
+) -> sqlx::Result<Vec<OpenSessionView>> {
     let mut views = Vec::new();
     for row in open_sessions(pool).await? {
         let chat_id = panel::chat_of(pool, &row).await;
-        views.push(OpenSessionView { row, chat_id });
+        let embedded = is_embedded(&row.sidecar_id);
+        views.push(OpenSessionView {
+            row,
+            chat_id,
+            embedded,
+        });
     }
     Ok(views)
+}
+
+/// Close every open session that answers to `chat_id` (the `panel::owner_of` chat), because that
+/// conversation was archived: its agent tabs close with it, as a person's own do not. Returns how
+/// many it closed. Best effort per session — one that will not close does not keep the rest open.
+pub async fn close_sessions_of_archived_chat(
+    pool: &SqlitePool,
+    runtime: &BrowserRuntime,
+    chat_id: &str,
+    now: &str,
+) -> sqlx::Result<usize> {
+    let mut closed = 0;
+    for row in open_sessions(pool).await? {
+        if panel::chat_of(pool, &row).await.as_deref() != Some(chat_id) {
+            continue;
+        }
+        if close_with_reason(pool, runtime, row.id, "owner-archived", now)
+            .await
+            .unwrap_or(false)
+        {
+            closed += 1;
+        }
+    }
+    Ok(closed)
 }
 
 /// Close one session, over there and here.
@@ -1495,7 +1533,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(7),
                 url: "https://news.example.net/",
                 surface: Surface::Assistant,
@@ -1549,7 +1587,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: None,
                 url: "https://jira.example.org/browse/X-1",
                 surface: Surface::Assistant,
@@ -1581,7 +1619,7 @@ mod tests {
         let throwaway = insert_session(
             &db.pool,
             None,
-            "acme",
+            Some("acme"),
             "https://news.example.net/",
             "off-list",
             Profile::Ephemeral,
@@ -1592,7 +1630,7 @@ mod tests {
         let project = insert_session(
             &db.pool,
             None,
-            "acme",
+            Some("acme"),
             "https://jira.example.org/",
             "project-site",
             Profile::Project,
@@ -1632,7 +1670,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(7),
                 url: "https://news.example.net/",
                 surface: Surface::Assistant,
@@ -1968,7 +2006,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(7),
                 url: "https://jira.example.org/browse/X-1",
                 surface: Surface::Assistant,
@@ -2009,7 +2047,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(7),
                 url: "https://news.example.net/",
                 surface: Surface::Assistant,
@@ -2182,7 +2220,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(7),
                 url: "https://jira.example.org/browse/X-1",
                 surface: Surface::Assistant,
@@ -2228,7 +2266,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(7),
                 url: "https://news.example.net/",
                 surface: Surface::Assistant,
@@ -2279,7 +2317,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(7),
                 url: "https://jira.example.org/redirect?to=evil",
                 surface: Surface::Assistant,
@@ -2331,7 +2369,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(7),
                 url: "https://example.org/",
                 surface: Surface::Autonomous,
@@ -2372,7 +2410,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: None,
                 url: "https://example.org/",
                 surface: Surface::Assistant,
@@ -2398,7 +2436,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: None,
                 url: "https://example.org/",
                 surface: Surface::Assistant,
@@ -2426,7 +2464,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(1),
                 url: "https://example.org/",
                 surface: Surface::Assistant,
@@ -2466,7 +2504,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(1),
                 url: "https://example.org/",
                 surface: Surface::Assistant,
@@ -2533,7 +2571,7 @@ mod tests {
             &db.pool,
             &runtime,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(2),
                 url: "https://jira.example.org/",
                 surface: Surface::Assistant,
@@ -2689,7 +2727,7 @@ mod tests {
         assert!(runtime.embedded_supported());
         assert!(!runtime.embedded.has_live("acme"));
         let ask = Ask {
-            project_id: "acme",
+            project_id: Some("acme"),
             run_id: None,
             url: "https://news.example.net/",
             surface: Surface::Assistant,
@@ -2796,7 +2834,7 @@ mod tests {
 
     fn embedded_ask(url: &str) -> Ask<'_> {
         Ask {
-            project_id: "acme",
+            project_id: Some("acme"),
             run_id: None,
             url,
             surface: Surface::Assistant,
@@ -2911,11 +2949,11 @@ mod tests {
         runtime.force_embedded(true);
         runtime
             .embedded
-            .register(embedded_key(NO_PROJECT), "http://127.0.0.1:9333");
+            .register(NO_PROJECT, "http://127.0.0.1:9333");
         let none = no_project_placement();
         runtime
             .client
-            .embedded_prepare(embedded_key(NO_PROJECT), &none)
+            .embedded_prepare(sidecar_project(NO_PROJECT), &none)
             .await
             .unwrap();
 
@@ -2964,7 +3002,7 @@ mod tests {
         runtime.force_embedded(true);
         runtime
             .embedded
-            .register(embedded_key(NO_PROJECT), "http://127.0.0.1:9333");
+            .register(NO_PROJECT, "http://127.0.0.1:9333");
         let opened = open(&db.pool, &runtime, embedded_ask(url))
             .await
             .expect("opens");
@@ -3011,7 +3049,7 @@ mod tests {
         runtime.force_embedded(true);
         runtime
             .embedded
-            .register(embedded_key(NO_PROJECT), "http://127.0.0.1:9333");
+            .register(NO_PROJECT, "http://127.0.0.1:9333");
 
         let url = "https://news.example.net/";
         let (opened, acked) = tokio::join!(
@@ -3147,11 +3185,11 @@ mod tests {
         runtime.force_embedded(true);
         runtime
             .embedded
-            .register(embedded_key(NO_PROJECT), "http://127.0.0.1:9333");
+            .register(NO_PROJECT, "http://127.0.0.1:9333");
         let none = no_project_placement();
         runtime
             .client
-            .embedded_prepare(embedded_key(NO_PROJECT), &none)
+            .embedded_prepare(sidecar_project(NO_PROJECT), &none)
             .await
             .unwrap();
         let state = state_over(db.pool.clone(), runtime);
@@ -3192,7 +3230,11 @@ mod tests {
         );
         assert!(acked, "the open was queued for the shell");
         assert_eq!(response.status(), StatusCode::OK);
-        let row = session_row(&state.pool, 1).await.unwrap().expect("row");
+        let id: i64 = sqlx::query_scalar("SELECT id FROM browser_sessions")
+            .fetch_one(&state.pool)
+            .await
+            .expect("the one row");
+        let row = session_row(&state.pool, id).await.unwrap().expect("row");
         assert_eq!(row.sidecar_id, "e1");
         assert_eq!(row.project_id, None);
         assert_eq!(row.profile_kind, "ephemeral");
@@ -3486,7 +3528,9 @@ mod tests {
             ids.push((sidecar, id));
         }
 
-        let views = open_session_views(&db.pool).await.expect("views");
+        let views = open_session_views(&db.pool, |sidecar| sidecar == "by-run")
+            .await
+            .expect("views");
         let chat_of = |sidecar: &str| {
             let id = ids.iter().find(|(s, _)| *s == sidecar).unwrap().1;
             views
@@ -3509,6 +3553,21 @@ mod tests {
         assert_eq!(json["sidecar_id"], "by-run");
         assert_eq!(json["run_id"], 41);
         assert_eq!(json["chat_id"], "c-run");
+        assert_eq!(
+            json["embedded"], true,
+            "the registry says it is the shell's"
+        );
+        assert_eq!(
+            serde_json::to_value(
+                views
+                    .iter()
+                    .find(|v| v.row.sidecar_id == "by-stamp")
+                    .unwrap()
+            )
+            .expect("serialize")["embedded"],
+            false,
+            "a session the registry does not know is headless"
+        );
         assert!(
             json.get("row").is_none(),
             "the row is flattened, not nested"
@@ -3519,6 +3578,69 @@ mod tests {
             json["chat_id"].is_null(),
             "no owner chat is an explicit null"
         );
+        db.close().await;
+    }
+
+    /// Spec §5, "child archived": the agent tabs the archived chat owns close, whichever way they
+    /// answer to it (stamped, or through the run); another chat's tabs and a chatless run's stay.
+    #[tokio::test]
+    async fn archiving_a_chat_closes_the_agent_tabs_it_owns_and_only_those() {
+        let db = TempDb::new().await;
+        let (runtime, _seen) = stub_embedded_sidecar("https://news.example.net/").await;
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, mode, chat_id, created_at) \
+             VALUES (51, 'browse', 'running', 'assistant', 'c-arch', ?)",
+        )
+        .bind(NOW)
+        .execute(&db.pool)
+        .await
+        .expect("insert run");
+        let mut ids = Vec::new();
+        for (sidecar, run_id, owner_chat_id) in [
+            ("stamped", None, Some("c-arch")),
+            ("through-run", Some(51_i64), None),
+            ("other-chat", None, Some("c-other")),
+            ("nobody", None, None),
+        ] {
+            let id = sqlx::query(
+                "INSERT INTO browser_sessions \
+                    (sidecar_id, run_id, project_id, profile_kind, profile_id, requested_url, \
+                     final_url, rule, mode, owner_chat_id, opened_at) \
+                 VALUES (?, ?, NULL, 'ephemeral', 'embedded-none', 'https://example.org/', \
+                         'https://example.org/', 'off-list', 'agent', ?, ?)",
+            )
+            .bind(sidecar)
+            .bind(run_id)
+            .bind(owner_chat_id)
+            .bind(NOW)
+            .execute(&db.pool)
+            .await
+            .expect("insert session")
+            .last_insert_rowid();
+            ids.push((sidecar, id));
+        }
+
+        close_sessions_of_archived_chat(&db.pool, &runtime, "c-arch", NOW)
+            .await
+            .expect("sweep");
+
+        let reason_of = |sidecar: &str| {
+            let id = ids.iter().find(|(s, _)| *s == sidecar).unwrap().1;
+            (id, closed_reason(&db, id))
+        };
+        for sidecar in ["stamped", "through-run"] {
+            let (_, reason) = reason_of(sidecar);
+            assert_eq!(
+                reason.await.as_deref(),
+                Some("owner-archived"),
+                "{sidecar} closes with its chat"
+            );
+        }
+        for sidecar in ["other-chat", "nobody"] {
+            let (id, _) = reason_of(sidecar);
+            let row = session_row(&db.pool, id).await.unwrap().expect("row");
+            assert!(row.closed_at.is_none(), "{sidecar} stays open");
+        }
         db.close().await;
     }
 }

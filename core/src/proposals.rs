@@ -615,9 +615,10 @@ pub async fn create_agent_recruit(
 /// swapped in a call would compile, and the swap that mattered would put the wrong host in the
 /// dialogue — which is exactly the failure spec §5.2's measures exist to prevent.
 #[derive(Debug, Clone, Copy)]
-pub struct WheelAsk<'a> {
+pub struct WheelAsk<'a, P = &'a str> {
     pub run_id: Option<i64>,
-    pub project_id: &'a str,
+    /// `&str` or `Option<&str>`; `None` is a session with no project and is stored as NULL.
+    pub project_id: P,
     /// The row in `browser_sessions` this is about.
     pub session_id: i64,
     pub requested_url: &'a str,
@@ -647,7 +648,10 @@ pub struct WheelAsk<'a> {
 ///   only way for a person to tell is to be shown both.
 /// - `session_id` is the row in `browser_sessions`, so accepting can find the session without the
 ///   caller naming it — and so a proposal cannot be pointed at a different session after the fact.
-pub async fn create_wheel_request(pool: &SqlitePool, ask: WheelAsk<'_>) -> sqlx::Result<i64> {
+pub async fn create_wheel_request<'a, P: Into<Option<&'a str>>>(
+    pool: &SqlitePool,
+    ask: WheelAsk<'a, P>,
+) -> sqlx::Result<i64> {
     let WheelAsk {
         run_id,
         project_id,
@@ -657,6 +661,7 @@ pub async fn create_wheel_request(pool: &SqlitePool, ask: WheelAsk<'_>) -> sqlx:
         origin,
         reasoning,
     } = ask;
+    let project_id: Option<&str> = project_id.into();
     let now = chrono::Utc::now().to_rfc3339();
     let tool_input = serde_json::json!({
         "session_id": session_id,

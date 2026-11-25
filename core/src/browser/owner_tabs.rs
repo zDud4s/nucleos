@@ -62,8 +62,8 @@ impl Caller {
 #[derive(Debug, Clone)]
 pub struct Binding {
     pub tab: String,
-    /// The registration key the tab's shell registered under ([`super::NO_PROJECT_KEY`] for none).
-    pub project: String,
+    /// The scope the tab's shell registered under (`None` for no project).
+    pub project: Option<String>,
     pub holder: Holder,
     pub target_id: String,
     pub url: String,
@@ -191,7 +191,8 @@ pub enum TabState {
 #[derive(Debug, Clone, Serialize)]
 pub struct TabView {
     pub tab: String,
-    pub project: String,
+    /// `null` for no project.
+    pub project: Option<String>,
     pub conversation_id: Option<String>,
     pub tree_id: Option<String>,
     pub title: String,
@@ -227,10 +228,10 @@ pub fn host_of(url: &str) -> String {
 
 impl Registry {
     /// Binds (or re-binds) a tab. Returns the lease the change invalidated, to be detached.
-    pub fn bind_tab(
+    pub fn bind_tab<'a>(
         &self,
         tab: &str,
-        project: &str,
+        project: impl Into<Option<&'a str>>,
         holder: Holder,
         target_id: &str,
         url: &str,
@@ -252,7 +253,7 @@ impl Registry {
             tab.to_owned(),
             Binding {
                 tab: tab.to_owned(),
-                project: project.to_owned(),
+                project: project.into().map(str::to_owned),
                 holder,
                 target_id: target_id.to_owned(),
                 url: url.to_owned(),
@@ -853,7 +854,10 @@ mod tests {
         let (registry, _) = registry();
         bind(&registry, "t1", Holder::Chat("c1".into()));
         lease(&registry, "t1", &chat("c1"));
-        registry.lock().tabs.drop_where(|b| b.project == "p");
+        registry
+            .lock()
+            .tabs
+            .drop_where(|b| b.project.as_deref() == Some("p"));
         assert!(registry.binding_of("t1").is_none());
         assert!(registry.lease_of("t1").is_none());
     }
