@@ -67,10 +67,10 @@ impl DaemonClient {
             ("before", before),
         ]
         .into_iter()
-            .filter_map(|(key, value)| {
-                value.map(|value| format!("{key}={}", super::nodes::encode_segment(value)))
-            })
-            .collect();
+        .filter_map(|(key, value)| {
+            value.map(|value| format!("{key}={}", super::nodes::encode_segment(value)))
+        })
+        .collect();
         let path = if query.is_empty() {
             "/tree-decisions".to_owned()
         } else {

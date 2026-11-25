@@ -100,10 +100,7 @@ async fn get_tree_decisions(
         ));
     }
     let pool = &state.pool;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_LIMIT)
-        .clamp(1, MAX_LIMIT);
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let (rows, truncated) = decisions::page(
         pool,
         (status != STATUS_ALL).then_some(status),
@@ -442,7 +439,11 @@ mod tests {
         decisions::ask_ownerless(&state.pool, "d-old", "q")
             .await
             .unwrap();
-        assert!(decisions::mark_obsolete(&state.pool, "d-old", "gone").await.unwrap());
+        assert!(
+            decisions::mark_obsolete(&state.pool, "d-old", "gone")
+                .await
+                .unwrap()
+        );
 
         let page = list_page(&state, None, Some(2), None).await;
         let ids: Vec<&str> = page["decisions"]
@@ -468,14 +469,26 @@ mod tests {
     async fn prune_obsolete_deletes_only_old_obsolete_rows() {
         let state = test_state().await;
         for id in ["d-old", "d-new", "d-open"] {
-            decisions::ask_ownerless(&state.pool, id, "q").await.unwrap();
+            decisions::ask_ownerless(&state.pool, id, "q")
+                .await
+                .unwrap();
         }
-        assert!(decisions::mark_obsolete(&state.pool, "d-old", "x").await.unwrap());
-        assert!(decisions::mark_obsolete(&state.pool, "d-new", "x").await.unwrap());
-        sqlx::query("UPDATE decisions SET at = '2020-01-01T00:00:00Z' WHERE id IN ('d-old', 'd-open')")
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        assert!(
+            decisions::mark_obsolete(&state.pool, "d-old", "x")
+                .await
+                .unwrap()
+        );
+        assert!(
+            decisions::mark_obsolete(&state.pool, "d-new", "x")
+                .await
+                .unwrap()
+        );
+        sqlx::query(
+            "UPDATE decisions SET at = '2020-01-01T00:00:00Z' WHERE id IN ('d-old', 'd-open')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
 
         let deleted = decisions::prune_obsolete(&state.pool, chrono::Utc::now())
             .await

@@ -1010,7 +1010,8 @@ pub async fn page(
         "SELECT id, tree_id, node_id, question, answer, origin, at, status FROM decisions \
          {filter}ORDER BY at DESC, id DESC LIMIT ?"
     );
-    let mut query = sqlx::query_as::<_, Decision>(&sql);
+    // Audited: `sql` is built only from the literal fragments above; every value is bound.
+    let mut query = sqlx::query_as::<_, Decision>(sqlx::AssertSqlSafe(sql));
     if let Some(status) = status {
         query = query.bind(status);
     }
