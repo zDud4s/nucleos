@@ -1560,6 +1560,15 @@ mod tests {
     }
 
     #[test]
+    fn agents_block_scopes_the_resume_ban_to_the_interactive_resume() {
+        let block = include_str!("../../assets/nucleos-dev/agents-block.md");
+        assert!(block.contains("never run the interactive `claude --resume`"));
+        assert!(block.contains("trust dialog"));
+        assert!(block.contains("`-p --resume <session_id>`"));
+        assert!(block.contains("50% of the leaf budget"));
+    }
+
+    #[test]
     fn the_ticket_rules_never_wait_and_close_blocked_naming_the_ticket() {
         assert!(TICKET_RULES.contains("never wait"), "{TICKET_RULES}");
         assert!(TICKET_RULES.contains("`blocked`"), "{TICKET_RULES}");
