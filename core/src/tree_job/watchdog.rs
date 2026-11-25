@@ -173,8 +173,19 @@ async fn reset_if_answered(pool: &SqlitePool, node_id: &str) -> Result<(), Strin
         .fetch_optional(pool)
         .await
         .map_err(|e| e.to_string())?;
-    if status.as_deref() != Some(decisions::STATUS_OPEN) {
+    if status.as_deref() == Some(decisions::STATUS_OPEN) {
+        return Ok(());
+    }
+    if decisions::owner_answered(pool, &decision_id).await? {
         record_success(pool, node_id).await;
+    } else {
+        // Gone, stale or answered automatically: the failures stay where they were. Only the dead
+        // decision is forgotten, so the ladder asks again when it is spent.
+        sqlx::query("UPDATE node_watchdog SET decision_id = NULL WHERE node_id = ?")
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -653,15 +664,47 @@ mod tests {
         let state = state().await;
         seed_node(&state, None).await;
         fail_until_parked(&state).await;
-        sqlx::query("UPDATE decisions SET status = 'answered', answer = 'retry' WHERE node_id = ?")
-            .bind(NODE)
-            .execute(&state.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE decisions SET status = 'answered', answer = 'retry', origin = 'shell' \
+             WHERE node_id = ?",
+        )
+        .bind(NODE)
+        .execute(&state.pool)
+        .await
+        .unwrap();
 
         sweep(&state).await;
 
         assert_eq!(failures(&state).await, 0);
+    }
+
+    /// A decision that went stale, was deleted or was answered automatically is not the owner's
+    /// answer: the failures stay where they were.
+    #[tokio::test]
+    async fn a_decision_nobody_answered_by_hand_leaves_the_failures_alone() {
+        for update in [
+            "UPDATE decisions SET status = 'obsolete' WHERE node_id = ?",
+            "UPDATE decisions SET status = 'answered', answer = 'retry', origin = 'auto' \
+             WHERE node_id = ?",
+            "UPDATE decisions SET status = 'answered', answer = 'retry', origin = 'driver' \
+             WHERE node_id = ?",
+            "DELETE FROM decisions WHERE node_id = ?",
+        ] {
+            let state = state().await;
+            seed_node(&state, None).await;
+            fail_until_parked(&state).await;
+            let before = failures(&state).await;
+            assert!(before > 0, "{update}");
+            sqlx::query(update)
+                .bind(NODE)
+                .execute(&state.pool)
+                .await
+                .unwrap();
+
+            sweep(&state).await;
+
+            assert!(failures(&state).await >= before, "{update}");
+        }
     }
 
     #[tokio::test]
