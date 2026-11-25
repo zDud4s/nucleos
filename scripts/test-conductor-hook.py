@@ -1217,6 +1217,79 @@ def test_plain_manual_is_still_one_prompt():
         deny(fx.verdict("Read", source), "and the next prompt closes it")
 
 
+def _write_config(fx, **keys):
+    with open(os.path.join(fx.state_dir, "conductor.json"), "w", encoding="utf-8") as handle:
+        json.dump(keys, handle)
+
+
+def test_conductor_json_escape_prefix_replaces_manual():
+    with fixture("on") as fx:
+        _write_config(fx, mode="on", escape_prefix="Hands:")
+        source = {"file_path": fx.path("core", "src", "lib.rs")}
+        _prompt(fx, "manual: not the prefix any more")
+        deny(fx.verdict("Read", {"file_path": _sized(fx, "big.rs", 80000)}), "manual: no longer escapes")
+        _prompt(fx, "hands: do it")
+        allow(fx.verdict("Read", {"file_path": _sized(fx, "big.rs", 80000)}), "custom prefix escapes")
+        _prompt(fx, "next")
+        deny(fx.verdict("Read", {"file_path": _sized(fx, "big.rs", 80000)}), "and closes on the next prompt")
+        del source
+
+
+def test_conductor_json_allow_commands_and_read_roots():
+    with fixture("on") as fx:
+        outside = os.path.join(os.path.dirname(fx.cwd), "extra-notes")
+        os.makedirs(outside, exist_ok=True)
+        note = os.path.join(outside, "n.md")
+        with open(note, "w", encoding="utf-8") as handle:
+            handle.write("x" * 80000)  # over the small-read budget, so only a root lets it through
+        deny(fx.verdict("Bash", {"command": "make status"}), "control: command")
+        deny(fx.verdict("Read", {"file_path": note}), "control: read root")
+        _write_config(fx, mode="on", allow_commands=["make status"], allow_read_roots=[outside])
+        allow(fx.verdict("Bash", {"command": "make status --short"}), "allowed command with args")
+        deny(fx.verdict("Bash", {"command": "make status && rm x"}), "chained is never allowed")
+        deny(fx.verdict("Bash", {"command": "make statusx"}), "prefix must end at a word")
+        allow(fx.verdict("Read", {"file_path": note}), "allowed read root")
+        deny(
+            fx.verdict("Write", {"file_path": note, "content": "y"}),
+            "a read root is not a place to write",
+        )
+        deny(
+            fx.verdict("Bash", {"command": "NUCLEOS_CONDUCTOR=off make status"}),
+            "the env escape stays refused",
+        )
+
+
+def test_conductor_json_bad_keys_are_ignored():
+    with fixture("on") as fx:
+        _write_config(fx, mode="on", escape_prefix=5, allow_commands="make", allow_read_roots=[1, None])
+        deny(fx.verdict("Bash", {"command": "make"}), "malformed allow_commands")
+        _prompt(fx, "manual: still works")
+        allow(fx.verdict("Bash", {"command": "make"}), "default prefix remains")
+
+
+def test_user_prompt_submit_injects_the_conductor_reminder():
+    with fixture("on") as fx:
+        payload = {"hook_event_name": "UserPromptSubmit", "session_id": "s", "cwd": fx.cwd, "prompt": "do it"}
+        reminder = _need("conductor_prompt_reminder")
+        text = reminder(payload, fx.state)
+        for needle in ("conductor", "wf-leaf", "orchestrate", "tree_launch", "spec_finish"):
+            if needle not in text:
+                raise AssertionError(f"reminder lacks {needle!r}: {text!r}")
+        if reminder({**payload, "agent_id": "a1"}, fx.state):
+            raise AssertionError("a subagent gets no reminder")
+        if reminder({**payload, "hook_event_name": "SessionStart"}, fx.state):
+            raise AssertionError("only UserPromptSubmit carries it")
+        if reminder({**payload, "prompt": "manual: by hand"}, fx.state) != text:
+            raise AssertionError("conductor_prompt has not run yet, so the reminder still shows")
+        _prompt(fx, "manual: by hand")
+        if reminder(payload, fx.state):
+            raise AssertionError("a manual: prompt carries no reminder")
+        fx.set_mode("off")
+        _prompt(fx, "next")
+        if reminder(payload, fx.state):
+            raise AssertionError("mode off carries no reminder")
+
+
 def test_agent_cannot_write_manual_flag():
     with fixture("on") as fx:
         _project(fx)  # the flag is refused even where small edits are allowed
@@ -1683,6 +1756,10 @@ TESTS = [
     test_refusal_says_what_the_root_may_do_itself,
     test_notifications_neither_set_nor_clear_manual,
     test_notifications_do_not_reset_the_edit_budget,
+    test_conductor_json_escape_prefix_replaces_manual,
+    test_conductor_json_allow_commands_and_read_roots,
+    test_conductor_json_bad_keys_are_ignored,
+    test_user_prompt_submit_injects_the_conductor_reminder,
 ]
 
 
