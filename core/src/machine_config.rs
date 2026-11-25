@@ -53,6 +53,7 @@ pub const KEEP_AWAKE_FILE: &str = "keep_awake.yaml";
 pub const BACKGROUND_FILE: &str = "background.yaml";
 pub const GIT_FILE: &str = "git.yaml";
 pub const MACHINE_FILE: &str = "machine.yaml";
+pub const CENTRAL_FILE: &str = "central.yaml";
 
 /* -------------------------------------------------------------- the credentials -- */
 

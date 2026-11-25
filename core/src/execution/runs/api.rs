@@ -624,6 +624,14 @@ pub async fn create_run(
         }
     }
 
+    // Another machine holds the project: this one is read-only for it (`central/readonly.rs`). A
+    // database that cannot answer must not stop local work on a guess.
+    if let Some(project) = req.project_id.as_deref()
+        && let Ok(Some(reason)) = crate::central::readonly::refusal(&state.pool, project).await
+    {
+        return Err((StatusCode::CONFLICT, reason));
+    }
+
     // **The project's autopilot mode, asked at the door — and until this line nothing here asked
     // it.** `grep -n 'autopilot::Mode' core/src/execution/runs.rs` returned nothing, while `POST /jobs` has
     // always refused a job for a project whose mode does not permit one. A job IS a chain of

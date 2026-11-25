@@ -193,7 +193,7 @@ Review authority (mirrors `orchestrate`, per Rule 6): the final verification has
 ## Phase 6 - Wrap up
 
 1. **Pending deletions.** Ask for confirmation before any deletion; report declined deletions as unresolved.
-2. **Memory updates.** Collect executor/reviewer updates and append them to `<state_dir>/memory.md`. Maintenance auto-detects whether a consolidation pass is needed. Dispatch maintenance only when there are pending updates.
+2. **Memory updates.** Collect executor/reviewer updates and record them with the `memory_append` tool. Maintenance auto-detects whether a consolidation pass is needed. Dispatch maintenance only when there are pending updates.
 3. **Report to user:** Summary, Files changed (tests vs implementation), RED evidence, GREEN evidence, Refactor summary, Review verdict, Risks, Memory updates applied, and the Phase execution log.
 
 ## Hard rules

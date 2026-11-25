@@ -951,7 +951,7 @@ pub(super) async fn post_project_onboard(
 /// **Never fails the onboarding.** The hook and the gate are what onboarding promises; the
 /// workflow is a default on top of them, and a project whose files could not be placed is told so
 /// in the feed line (`materialize_after_pin`) rather than refused a hook it already has.
-async fn pin_default_workflow(
+pub(super) async fn pin_default_workflow(
     state: &AppState,
     id: &str,
     root: &std::path::Path,
