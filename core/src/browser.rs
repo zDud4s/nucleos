@@ -3136,6 +3136,77 @@ mod tests {
         db.close().await;
     }
 
+    /// Spec agente-de-browser-ligado §6: `browser_open` with no `project_id`, from a chat turn whose
+    /// run has no project (a chat with no `cwd`), goes to the shell in the no-project scope with the
+    /// throwaway profile, and the row records NULL.
+    #[tokio::test]
+    async fn browser_open_without_a_project_id_from_a_chat_with_no_cwd_opens_embedded_with_no_project()
+     {
+        let db = TempDb::new().await;
+        let (runtime, seen) = stub_embedded_sidecar("https://news.example.net/").await;
+        runtime.force_embedded(true);
+        runtime
+            .embedded
+            .register(embedded_key(NO_PROJECT), "http://127.0.0.1:9333");
+        let none = no_project_placement();
+        runtime
+            .client
+            .embedded_prepare(embedded_key(NO_PROJECT), &none)
+            .await
+            .unwrap();
+        let state = state_over(db.pool.clone(), runtime);
+        crate::attention::record_heartbeat(
+            &state.pool,
+            &crate::attention::AttentionScope::Global,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("heartbeat");
+        // The turn's run, stamped with no project: the chat has no cwd.
+        let run: i64 = sqlx::query_scalar(
+            "INSERT INTO runs (prompt, status, mode, project_id, created_at) \
+             VALUES ('p', 'running', 'worktree', NULL, '2026-10-22T10:00:00Z') RETURNING id",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+
+        let body = OpenBody {
+            project_id: None,
+            url: "https://news.example.net/".to_string(),
+            run_id: None,
+            visible: false,
+        };
+        let chat = axum::Extension(crate::auth::ChatBrowser {
+            run_id: run,
+            chat_id: "chat-1".to_string(),
+        });
+        let (response, acked) = tokio::join!(
+            post_open(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                Some(chat),
+                axum::Json(body),
+            ),
+            shell_acks_if_queued(&state.browser)
+        );
+        assert!(acked, "the open was queued for the shell");
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = session_row(&state.pool, 1).await.unwrap().expect("row");
+        assert_eq!(row.sidecar_id, "e1");
+        assert_eq!(row.project_id, None);
+        assert_eq!(row.profile_kind, "ephemeral");
+        assert!(state.browser.embedded.is_embedded("e1"));
+        let calls = seen.lock().unwrap().clone();
+        let attach = calls.last().expect("attach");
+        assert_eq!(attach["verb"], "attach");
+        assert_eq!(
+            attach["body"]["placement"],
+            serde_json::to_value(&none).unwrap()
+        );
+        db.close().await;
+    }
+
     /// The shell reports the tab gone: the row closes as `tab-closed` and the sidecar slot is freed,
     /// once; a second report finds nothing left to do.
     #[tokio::test]
