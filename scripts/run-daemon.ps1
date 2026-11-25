@@ -121,8 +121,9 @@ if ((Test-Path -LiteralPath $RunDir) -and -not $Stage) {
     }
     # nucleos-shell.exe is staged by scripts/update-shell.ps1, never overwritten here: a running
     # shell holds only its own image, so it does not block a daemon restart.
+    # A *.old.exe is a backup copy nothing stages over, so whoever holds it never blocks a restart.
     $candidates = @(Get-ChildItem -LiteralPath $RunDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ine 'nucleos-shell.exe' -and
+        Where-Object { $_.Name -ine 'nucleos-shell.exe' -and $_.Name -notlike '*.old.exe' -and
             ($_.Name -ieq 'nucleos-core.exe' -or $_.Name -like 'nucleos-*.exe' -or $_.Name -like '*-sidecar.exe') })
     foreach ($f in $candidates) {
         try {
