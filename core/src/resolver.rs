@@ -17,8 +17,8 @@ mod inherited;
 mod moot;
 
 use crate::state::AppState;
-use discards::record_discards;
 pub use discards::DISCARDED_UNKNOWN;
+use discards::record_discards;
 use gate_retry::{GateRequest, GateRunner, Refusals, Retry};
 use moot::settle_moot;
 
