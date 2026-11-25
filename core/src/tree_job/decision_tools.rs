@@ -43,7 +43,14 @@ fn refuse(status: StatusCode, message: impl Into<String>) -> Refusal {
 struct ListQuery {
     tree_id: Option<String>,
     status: Option<String>,
+    /// Page size: the newest `limit` matches (default 100, at most 500).
+    limit: Option<i64>,
+    /// The id of the oldest decision already seen; the page holds the ones before it.
+    before: Option<String>,
 }
+
+const DEFAULT_LIMIT: i64 = 100;
+const MAX_LIMIT: i64 = 500;
 
 #[derive(Debug, Deserialize)]
 struct AnswerBody {
@@ -93,18 +100,25 @@ async fn get_tree_decisions(
         ));
     }
     let pool = &state.pool;
-    let rows = match query.tree_id.as_deref() {
-        Some(tree_id) => decisions::for_tree(pool, tree_id).await,
-        None => decisions::list(pool).await,
-    }
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_LIMIT)
+        .clamp(1, MAX_LIMIT);
+    let (rows, truncated) = decisions::page(
+        pool,
+        (status != STATUS_ALL).then_some(status),
+        query.tree_id.as_deref(),
+        query.before.as_deref(),
+        limit,
+    )
+    .await
     .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")))?;
 
+    // Each tree's manifest is read at most once, and only for a row that is in the page.
     let mut jobs: HashMap<String, Option<TreeJob>> = HashMap::new();
     let mut out = Vec::new();
-    for decision in rows
-        .into_iter()
-        .filter(|d| status == STATUS_ALL || d.status == status)
-    {
+    let oldest = rows.first().map(|d| d.id.clone());
+    for decision in rows {
         let branch = match decision.tree_id.as_deref() {
             Some(tree_id) => {
                 if !jobs.contains_key(tree_id) {
@@ -130,7 +144,18 @@ async fn get_tree_decisions(
             "origin": decision.origin,
         }));
     }
-    Ok(Json(Value::Array(out)))
+    let mut body = json!({ "decisions": out });
+    if truncated {
+        body["truncated"] = json!({
+            "limit": limit,
+            "note": "Older decisions were left out.",
+            "how_to_get_more": format!(
+                "Call again with before={:?} (the first id above), or narrow with tree_id/status.",
+                oldest.unwrap_or_default()
+            ),
+        });
+    }
+    Ok(Json(body))
 }
 
 async fn post_tree_decision_answer(
@@ -364,17 +389,107 @@ mod tests {
         assert!(done.get("note").is_none(), "{done}");
     }
 
+    async fn list_page(
+        state: &AppState,
+        status: Option<&str>,
+        limit: Option<i64>,
+        before: Option<&str>,
+    ) -> Value {
+        let Json(value) = get_tree_decisions(
+            State(state.clone()),
+            Query(ListQuery {
+                tree_id: None,
+                status: status.map(str::to_owned),
+                limit,
+                before: before.map(str::to_owned),
+            }),
+        )
+        .await
+        .unwrap();
+        value
+    }
+
     async fn list(state: &AppState, tree_id: Option<&str>, status: Option<&str>) -> Vec<Value> {
         let Json(value) = get_tree_decisions(
             State(state.clone()),
             Query(ListQuery {
                 tree_id: tree_id.map(str::to_owned),
                 status: status.map(str::to_owned),
+                limit: None,
+                before: None,
             }),
         )
         .await
         .unwrap();
-        value.as_array().unwrap().clone()
+        value["decisions"].as_array().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn the_list_is_bounded_pages_newest_first_and_says_it_is_truncated() {
+        let state = test_state().await;
+        for n in 1..=5 {
+            decisions::ask_ownerless(&state.pool, &format!("d-{n}"), "q")
+                .await
+                .unwrap();
+            sqlx::query("UPDATE decisions SET at = ? WHERE id = ?")
+                .bind(format!("2026-11-0{n}T00:00:00Z"))
+                .bind(format!("d-{n}"))
+                .execute(&state.pool)
+                .await
+                .unwrap();
+        }
+        // An obsolete row must not reach an `open` list.
+        decisions::ask_ownerless(&state.pool, "d-old", "q")
+            .await
+            .unwrap();
+        assert!(decisions::mark_obsolete(&state.pool, "d-old", "gone").await.unwrap());
+
+        let page = list_page(&state, None, Some(2), None).await;
+        let ids: Vec<&str> = page["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["d-4", "d-5"]);
+        assert_eq!(page["truncated"]["limit"], 2);
+
+        let older = list_page(&state, None, Some(2), Some("d-4")).await;
+        assert_eq!(older["decisions"][0]["id"], "d-2");
+        assert_eq!(older["decisions"][1]["id"], "d-3");
+        assert!(older.get("truncated").is_some());
+
+        let last = list_page(&state, None, Some(2), Some("d-2")).await;
+        assert_eq!(last["decisions"].as_array().unwrap().len(), 1);
+        assert!(last.get("truncated").is_none(), "{last}");
+    }
+
+    #[tokio::test]
+    async fn prune_obsolete_deletes_only_old_obsolete_rows() {
+        let state = test_state().await;
+        for id in ["d-old", "d-new", "d-open"] {
+            decisions::ask_ownerless(&state.pool, id, "q").await.unwrap();
+        }
+        assert!(decisions::mark_obsolete(&state.pool, "d-old", "x").await.unwrap());
+        assert!(decisions::mark_obsolete(&state.pool, "d-new", "x").await.unwrap());
+        sqlx::query("UPDATE decisions SET at = '2020-01-01T00:00:00Z' WHERE id IN ('d-old', 'd-open')")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let deleted = decisions::prune_obsolete(&state.pool, chrono::Utc::now())
+            .await
+            .unwrap();
+
+        assert_eq!(deleted, 1);
+        let left: Vec<String> = decisions::list(&state.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert!(left.contains(&"d-new".to_owned()) && left.contains(&"d-open".to_owned()));
+        assert!(!left.contains(&"d-old".to_owned()));
     }
 
     #[tokio::test]
@@ -480,6 +595,8 @@ mod tests {
             Query(ListQuery {
                 tree_id: None,
                 status: Some("bogus".to_owned()),
+                limit: None,
+                before: None,
             }),
         )
         .await

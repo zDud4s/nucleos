@@ -882,20 +882,33 @@ impl NucleosTools {
     }
 
     #[tool(
-        description = "List tree decisions: [{id, tree, node, branch, question, status}]. Only \
-                       open ones by default; `status` is `open`, `answered` or `all`, `tree_id` \
-                       narrows to one tree job. Owner-level: refused from a run of a tree job."
+        description = "List tree decisions: {decisions: [{id, tree, node, branch, question, \
+                       status}], truncated?}. Only open ones by default; `status` is `open`, \
+                       `answered` or `all`, `tree_id` narrows to one tree job. Bounded to the \
+                       newest `limit` (default 100, at most 500); `truncated` says there are \
+                       older ones, and `before` (a decision id) pages back. Owner-level: \
+                       refused from a run of a tree job."
     )]
     pub(super) async fn decision_list(
         &self,
-        Parameters(DecisionListParams { tree_id, status }): Parameters<DecisionListParams>,
+        Parameters(DecisionListParams {
+            tree_id,
+            status,
+            limit,
+            before,
+        }): Parameters<DecisionListParams>,
     ) -> String {
         if let Some(refusal) = tree_run_decision_refusal(&self.served) {
             return json_result::<serde_json::Value>(Err(refusal));
         }
         json_result(
             self.client
-                .decision_list(tree_id.as_deref(), status.as_deref())
+                .decision_list(
+                    tree_id.as_deref(),
+                    status.as_deref(),
+                    limit,
+                    before.as_deref(),
+                )
                 .await,
         )
     }

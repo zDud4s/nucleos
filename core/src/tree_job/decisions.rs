@@ -956,6 +956,77 @@ pub async fn for_tree(pool: &SqlitePool, tree_id: &str) -> Result<Vec<Decision>,
     Ok(rows)
 }
 
+/// How many days an obsolete decision is kept before housekeeping deletes it.
+pub const OBSOLETE_KEEP_DAYS: i64 = 7;
+
+/// Deletes the obsolete decisions older than [`OBSOLETE_KEEP_DAYS`]; called by `run_housekeeping`.
+/// Open and answered rows are never touched.
+pub async fn prune_obsolete(
+    pool: &SqlitePool,
+    now: chrono::DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let cutoff = (now - chrono::Duration::days(OBSOLETE_KEEP_DAYS))
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let done = sqlx::query("DELETE FROM decisions WHERE status = ? AND at < ?")
+        .bind(STATUS_OBSOLETE)
+        .bind(cutoff)
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected())
+}
+
+/// One bounded page of decisions, filtered in SQL: `status` (`None` is every status), `tree_id`,
+/// and `before`, the id of a decision whose older neighbours are wanted (the previous page's first
+/// row). It takes the NEWEST `limit` matching rows and returns them oldest first, plus whether
+/// older ones were left out.
+pub async fn page(
+    pool: &SqlitePool,
+    status: Option<&str>,
+    tree_id: Option<&str>,
+    before: Option<&str>,
+    limit: i64,
+) -> Result<(Vec<Decision>, bool), DecisionError> {
+    // Only the conditions asked for are written, so `decisions_status` / `decisions_tree` stay
+    // usable (a `? IS NULL OR` guard would defeat them).
+    let mut conditions: Vec<&str> = Vec::new();
+    if status.is_some() {
+        conditions.push("status = ?");
+    }
+    if tree_id.is_some() {
+        conditions.push("tree_id = ?");
+    }
+    if before.is_some() {
+        conditions.push(
+            "(at < (SELECT at FROM decisions WHERE id = ?) \
+             OR (at = (SELECT at FROM decisions WHERE id = ?) AND id < ?))",
+        );
+    }
+    let filter = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {} ", conditions.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT id, tree_id, node_id, question, answer, origin, at, status FROM decisions \
+         {filter}ORDER BY at DESC, id DESC LIMIT ?"
+    );
+    let mut query = sqlx::query_as::<_, Decision>(&sql);
+    if let Some(status) = status {
+        query = query.bind(status);
+    }
+    if let Some(tree_id) = tree_id {
+        query = query.bind(tree_id);
+    }
+    if let Some(before) = before {
+        query = query.bind(before).bind(before).bind(before);
+    }
+    let mut rows = query.bind(limit.saturating_add(1)).fetch_all(pool).await?;
+    let truncated = rows.len() as i64 > limit;
+    rows.truncate(limit.max(0) as usize);
+    rows.reverse();
+    Ok((rows, truncated))
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, FixedOffset};
