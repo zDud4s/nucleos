@@ -13,6 +13,7 @@ import { NotchWindow } from "../app/NotchWindow";
 import { windowKind } from "../app/notch-mode";
 import { createAppRouter } from "../router";
 import { adoptStyleNonce } from "../lib/style-nonce";
+import { startTheme } from "../app/theme";
 import { CHAT_HELD_ID, NOW, answer, answerText, refusal } from "./daemon";
 import { answerFleet } from "./fleet-live";
 import { answerStory, answerStoryFleet, storyActive } from "./story";
@@ -36,6 +37,7 @@ import { holdMessage } from "../chats/held";
 
 /* Exactly what the app's entry does, first thing, for the same reason. */
 adoptStyleNonce();
+startTheme();
 
 /* The held message lives in memory only, so the preview says it here: see `CHAT_HELD_ID`. */
 holdMessage(CHAT_HELD_ID, { text: "yo", images: [] });

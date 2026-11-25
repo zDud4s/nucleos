@@ -987,14 +987,13 @@ th.fi-col-num .fi-sort-mark {
 
 /* The light theme's text is near black, and 14% of it was a mid-grey band that
    outweighed the names inside it. Lighter there, still clear of the hover. */
-@media (prefers-color-scheme: light) {
-  .fi-row-selected {
-    background: color-mix(in srgb, var(--text) 10%, transparent);
-  }
 
-  .fi-row-selected:hover {
-    background: color-mix(in srgb, var(--text) 14%, transparent);
-  }
+:root[data-theme="light"] .fi-row-selected {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+:root[data-theme="light"] .fi-row-selected:hover {
+  background: color-mix(in srgb, var(--text) 14%, transparent);
 }
 
 /* A row's box stands hidden until it is wanted — under the pointer, on the row

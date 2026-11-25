@@ -17,7 +17,7 @@
  *
  * **Colours arrive by reference, not by value.** `@theme inline` emits `var()`
  * rather than the resolved colour, so `tokens.css` stays the single source and its
- * `prefers-color-scheme: light` block keeps working without a line of duplication.
+ * `:root[data-theme="light"]` block keeps working without a line of duplication.
  * The names differ from the token names — `--color-bg` against `--bg` — because a
  * theme variable that references itself is a cycle.
  *

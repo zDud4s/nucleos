@@ -162,12 +162,11 @@
 /* On a light page the soft shadow alone leaves the notch's edge under 3:1 against the ground, so
    the drawing gets a 1px --border-strong outline: four 1px drop-shadows, one per side, because a
    filter cannot spread and the rail is three boxes that must read as one shape. */
-@media (prefers-color-scheme: light) {
-  .quota-notch-rail {
-    filter: drop-shadow(1px 0 0 var(--border-strong)) drop-shadow(-1px 0 0 var(--border-strong))
-      drop-shadow(0 1px 0 var(--border-strong)) drop-shadow(0 -1px 0 var(--border-strong))
-      drop-shadow(0 6px 18px rgba(0, 0, 0, 0.2));
-  }
+
+:root[data-theme="light"] .quota-notch-rail {
+  filter: drop-shadow(1px 0 0 var(--border-strong)) drop-shadow(-1px 0 0 var(--border-strong))
+    drop-shadow(0 1px 0 var(--border-strong)) drop-shadow(0 -1px 0 var(--border-strong))
+    drop-shadow(0 6px 18px rgba(0, 0, 0, 0.2));
 }
 
 /* The rail is the notch's handle (`QuotaNotch`, the drag); the cursor is how that is found out. */
@@ -837,7 +836,6 @@
 .quota-notch-global {
   position: static;
 }
-
 
 /**
  * The page, centred in whatever room the rail leaves it.
@@ -1867,7 +1865,6 @@
   border: none;
   border-top: 1px solid var(--border);
 }
-
 
 /**
  * The stop's two sentences lose their words and keep their boxes.
