@@ -19,9 +19,8 @@ fn names(text: &str, path: &str) -> bool {
 
 fn touches_diff(unit: &UnitReport, diff: &BTreeSet<String>) -> bool {
     let tail = unit.output_tail.as_deref().unwrap_or("");
-    diff.iter().any(|path| {
-        unit.failed_files.iter().any(|file| file == path) || names(tail, path)
-    })
+    diff.iter()
+        .any(|path| unit.failed_files.iter().any(|file| file == path) || names(tail, path))
 }
 
 /// The note for a red `ticket` whose every failed unit is pre-existing against the branch's `diff`
@@ -122,9 +121,12 @@ mod tests {
         assert_eq!(preexisting_note(&t, &diff(&["core/src/mine.rs"])), None);
         let windows = ticket(vec![unit(
             Some("already failing on master@abc"),
-            "core\src\mine.rs holds 2000 lines",
+            r"core\src\mine.rs holds 2000 lines",
         )]);
-        assert_eq!(preexisting_note(&windows, &diff(&["core/src/mine.rs"])), None);
+        assert_eq!(
+            preexisting_note(&windows, &diff(&["core/src/mine.rs"])),
+            None
+        );
     }
 
     #[test]
@@ -146,7 +148,10 @@ mod tests {
     fn an_errored_unit_is_not_a_pre_existing_red() {
         let mut errored = unit(Some("already failing on master@abc"), "x");
         errored.status = "errored".to_owned();
-        let t = ticket(vec![unit(Some("already failing on master@abc"), "x"), errored]);
+        let t = ticket(vec![
+            unit(Some("already failing on master@abc"), "x"),
+            errored,
+        ]);
         assert_eq!(preexisting_note(&t, &diff(&[])), None);
     }
 }

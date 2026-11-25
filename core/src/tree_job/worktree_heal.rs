@@ -22,13 +22,16 @@ pub(super) async fn ensure(
     }
     // A registration that points at the missing directory would make `worktree add` refuse.
     let _ = git(project_root, &["worktree", "prune"]).await;
-    let path = worktree.replace('\', "/");
+    let path = worktree.replace('\\', "/");
     let existing = match git_branch {
         Some(branch) => {
             let reference = format!("refs/heads/{branch}");
-            git(project_root, &["rev-parse", "--verify", "--quiet", &reference])
-                .await
-                .is_ok()
+            git(
+                project_root,
+                &["rev-parse", "--verify", "--quiet", &reference],
+            )
+            .await
+            .is_ok()
         }
         None => false,
     };
@@ -47,8 +50,13 @@ pub(super) async fn ensure(
             ));
         }
     };
-    added.map_err(|error| format!("the worktree {worktree} is missing and could not be remade: {error}"))?;
-    tracing::warn!(worktree, "re-created a node worktree that was gone at launch");
+    added.map_err(|error| {
+        format!("the worktree {worktree} is missing and could not be remade: {error}")
+    })?;
+    tracing::warn!(
+        worktree,
+        "re-created a node worktree that was gone at launch"
+    );
     Ok(())
 }
 
@@ -87,8 +95,11 @@ mod tests {
         let repo = repo();
         let root = repo.path().to_string_lossy().into_owned();
         let wt = repo.path().join(".claude").join("worktrees").join("tree-a");
-        let text = wt.to_string_lossy().replace('\', "/");
-        run(repo.path(), &["worktree", "add", "-q", "-b", "tree/a", &text]);
+        let text = wt.to_string_lossy().replace('\\', "/");
+        run(
+            repo.path(),
+            &["worktree", "add", "-q", "-b", "tree/a", &text],
+        );
         std::fs::remove_dir_all(&wt).unwrap();
         assert!(!wt.is_dir());
 
@@ -102,7 +113,7 @@ mod tests {
         let repo = repo();
         let root = repo.path().to_string_lossy().into_owned();
         let wt = repo.path().join(".claude").join("worktrees").join("tree-b");
-        let text = wt.to_string_lossy().replace('\', "/");
+        let text = wt.to_string_lossy().replace('\\', "/");
 
         ensure(&root, &text, Some("tree/b"), "main").await.unwrap();
 
