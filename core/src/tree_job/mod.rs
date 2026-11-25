@@ -31,13 +31,13 @@ pub mod http;
 mod ladder;
 mod land_conflict;
 pub mod landing;
+mod manifest_cache;
 mod merge_recovery;
 pub mod model;
 pub mod nested_prompt;
 pub mod nesting;
 #[cfg(test)]
 mod nesting_e2e;
-mod manifest_cache;
 mod no_change;
 pub mod node_run;
 pub mod obsolete;

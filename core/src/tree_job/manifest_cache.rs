@@ -29,7 +29,9 @@ static CACHE: LazyLock<Mutex<HashMap<String, Entry>>> = LazyLock::new(Mutex::def
 const MAX_ENTRIES: usize = 512;
 
 fn lock() -> std::sync::MutexGuard<'static, HashMap<String, Entry>> {
-    CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The cached job for `id` when its stored revision is still `rev`, as read from `pool`.
@@ -61,10 +63,15 @@ fn remember(pool: &SqlitePool, id: &str, rev: i64, job: &TreeJob) {
 
 /// [`super::store::load`] with the cache in front of the parse.
 pub(super) async fn load(pool: &SqlitePool, id: &str) -> Result<Option<TreeJob>, StoreError> {
-    let rev: Option<i64> = sqlx::query_scalar("SELECT rev FROM tree_job_rev WHERE id = ?")
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
+    // The counter outlives a deleted row (so a recreated id never repeats a revision), hence a hit
+    // also needs the row itself to exist: the primary-key probe of `tree_jobs` reads no manifest.
+    let rev: Option<i64> = sqlx::query_scalar(
+        "SELECT r.rev FROM tree_job_rev r WHERE r.id = ? \
+         AND EXISTS (SELECT 1 FROM tree_jobs j WHERE j.id = r.id)",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
     if let Some(rev) = rev
         && let Some(hit) = lookup(pool, id, rev)
     {
@@ -118,7 +125,10 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         let saved = job("c-1", "r-1", "one");
         store::save(&pool, &saved).await.unwrap();
-        assert_eq!(store::load(&pool, "c-1").await.unwrap(), Some(saved.clone()));
+        assert_eq!(
+            store::load(&pool, "c-1").await.unwrap(),
+            Some(saved.clone())
+        );
 
         // Change the row, then put the revision back as the trigger bumped it: the cache must
         // answer from memory, not from the changed row, or it is not a cache.
@@ -149,7 +159,10 @@ mod tests {
         changed.state = "parked".to_owned();
         changed.updated_at = "2026-10-30T12:00:00+00:00".to_owned();
         store::update(&pool, &changed).await.unwrap();
-        assert_eq!(store::load(&pool, "c-2").await.unwrap(), Some(changed.clone()));
+        assert_eq!(
+            store::load(&pool, "c-2").await.unwrap(),
+            Some(changed.clone())
+        );
 
         // A raw write of one column, with the same `updated_at` as before.
         sqlx::query("UPDATE tree_jobs SET project_id = 'other' WHERE id = 'c-2'")
@@ -174,7 +187,9 @@ mod tests {
     #[tokio::test]
     async fn a_deleted_and_recreated_job_never_reuses_an_old_revision() {
         let pool = crate::testdb::fresh_pool().await;
-        store::save(&pool, &job("c-3", "r-3", "first")).await.unwrap();
+        store::save(&pool, &job("c-3", "r-3", "first"))
+            .await
+            .unwrap();
         store::load(&pool, "c-3").await.unwrap();
         let before = rev_of(&pool, "c-3").await;
 
@@ -183,7 +198,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store::load(&pool, "c-3").await.unwrap(), None);
-        store::save(&pool, &job("c-3", "r-3", "second")).await.unwrap();
+        store::save(&pool, &job("c-3", "r-3", "second"))
+            .await
+            .unwrap();
 
         assert!(rev_of(&pool, "c-3").await > before);
         let loaded = store::load(&pool, "c-3").await.unwrap().unwrap();
@@ -194,12 +211,25 @@ mod tests {
     async fn two_databases_with_the_same_job_id_do_not_share_an_entry() {
         let first = crate::testdb::fresh_pool().await;
         let second = crate::testdb::fresh_pool().await;
-        store::save(&first, &job("c-4", "r-4", "in the first")).await.unwrap();
-        store::save(&second, &job("c-4", "r-4", "in the second")).await.unwrap();
+        store::save(&first, &job("c-4", "r-4", "in the first"))
+            .await
+            .unwrap();
+        store::save(&second, &job("c-4", "r-4", "in the second"))
+            .await
+            .unwrap();
 
-        assert_eq!(store::load(&first, "c-4").await.unwrap().unwrap().goal, "in the first");
-        assert_eq!(store::load(&second, "c-4").await.unwrap().unwrap().goal, "in the second");
-        assert_eq!(store::load(&first, "c-4").await.unwrap().unwrap().goal, "in the first");
+        assert_eq!(
+            store::load(&first, "c-4").await.unwrap().unwrap().goal,
+            "in the first"
+        );
+        assert_eq!(
+            store::load(&second, "c-4").await.unwrap().unwrap().goal,
+            "in the second"
+        );
+        assert_eq!(
+            store::load(&first, "c-4").await.unwrap().unwrap().goal,
+            "in the first"
+        );
     }
 
     #[tokio::test]
