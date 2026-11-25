@@ -401,7 +401,7 @@ pub(super) async fn replay_window(
 ) -> sqlx::Result<(Option<String>, Vec<(String, String)>, Vec<(String, String)>)> {
     let active = active(pool, chat_id).await;
     let floor = active.as_ref().map_or(0, |a| a.run_id);
-    let (older, tail) = super::send::history_window_after(pool, chat_id, floor).await?;
+    let (older, tail) = super::history::history_window_after(pool, chat_id, floor).await?;
     Ok((active.map(|a| a.summary), older, tail))
 }
 
@@ -423,7 +423,7 @@ pub(super) async fn local_history(
 ) -> (Vec<(String, String)>, Option<String>) {
     let active = active(pool, chat_id).await;
     let floor = active.as_ref().map_or(0, |a| a.run_id);
-    let tail = match super::send::history_window_after(pool, chat_id, floor).await {
+    let tail = match super::history::history_window_after(pool, chat_id, floor).await {
         Ok((_, tail)) => tail,
         Err(error) => {
             tracing::warn!(%error, "could not read chat history; answering without it");
