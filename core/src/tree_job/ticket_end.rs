@@ -86,7 +86,7 @@ async fn reopen_after_end(
 
 /// The target of the merge queued as `land_id`, read off the request. `None` when the row is
 /// missing or is not a merge: the ticket then stays as it is.
-async fn landed_target(pool: &SqlitePool, land_id: i64) -> Option<String> {
+pub(super) async fn landed_target(pool: &SqlitePool, land_id: i64) -> Option<String> {
     let stored: sqlx::Result<(String, String)> =
         sqlx::query_as("SELECT op, args FROM vcs_requests WHERE id = ?")
             .bind(land_id)
