@@ -883,14 +883,6 @@ span.calendar-skeleton-event {
   color-scheme: dark;
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .calendar-draft input:not([type="checkbox"]),
-  :root:not([data-theme="dark"]) .calendar-move input {
-    color-scheme: light;
-  }
-}
-
-/* An explicit choice of the light theme wins over the system's preference. */
 :root[data-theme="light"] .calendar-draft input:not([type="checkbox"]),
 :root[data-theme="light"] .calendar-move input {
   color-scheme: light;

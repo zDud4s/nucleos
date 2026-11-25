@@ -20,6 +20,9 @@
 
 pub mod artifacts;
 pub mod assistant_routes;
+pub mod bundle;
+pub mod cache;
+pub mod chat_repo;
 #[cfg(test)]
 mod corpus;
 mod crossing;
@@ -27,6 +30,8 @@ pub mod empty_dir;
 pub mod gate;
 #[cfg(test)]
 mod guard;
+pub mod real_run;
+pub mod repo;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

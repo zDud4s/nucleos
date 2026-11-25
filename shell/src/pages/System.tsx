@@ -7,6 +7,7 @@ import { registerPrefetcher } from "../lib/prefetch";
 import { formatBytes } from "../data/files";
 import { routeTriple, useRouteReport, type RoutePair } from "../data/route";
 import { NotchProviders } from "./NotchProviders";
+import { AppearanceSettings } from "./AppearanceSettings";
 import {
   scopeEngaged,
   useScopedKills,
@@ -217,7 +218,12 @@ export function System() {
             }
             /* A preference of this screen, not a limit: it lives with the machine's own settings,
                as one more panel beside them rather than under a heading of its own. */
-            trail={<NotchProviders />}
+            trail={
+              <>
+                <AppearanceSettings />
+                <NotchProviders />
+              </>
+            }
           />
         )}
       </div>
