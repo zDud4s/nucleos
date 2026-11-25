@@ -15,6 +15,7 @@ pub mod close;
 pub mod commands;
 pub mod decision_tools;
 pub mod decisions;
+mod decisions_view;
 pub mod docs_paths;
 pub mod driver;
 pub mod engine;

@@ -130,7 +130,7 @@ fn check_name(value: &str, what: &str) -> Result<(), OpenError> {
 }
 
 /// A path as the manifest keeps it: forward slashes, as `project_root` is.
-fn path_text(path: &Path) -> String {
+pub(super) fn path_text(path: &Path) -> String {
     let text = path.to_string_lossy().into_owned();
     if cfg!(windows) {
         text.replace('\\', "/")
@@ -403,7 +403,7 @@ fn junction_target(source: &Path) -> String {
 }
 
 /// A link name must stay inside the project: relative, with no `..`.
-fn safe_relative(link: &str) -> bool {
+pub(super) fn safe_relative(link: &str) -> bool {
     let path = Path::new(link);
     !link.is_empty()
         && path.is_relative()
@@ -487,6 +487,10 @@ pub(super) async fn discard_unbound_worktree(
         tracing::warn!(git_branch, %error, "unbound worktree's git branch not removed");
     }
 }
+
+// The sweep of finished tree worktrees lives in `root_orphan.rs`, beside the other worktree
+// collection; this is its public path.
+pub use super::root_orphan::sweep_finished_worktrees;
 
 // ----- open -----
 
@@ -906,7 +910,7 @@ fn refusal(error: OpenError) -> Refusal {
 /// `tree:` of the project's `speed.yaml`: the integration branch and the links. The integration
 /// branch defaults to the branch the main checkout is on, then to `master`. The `tree:` block of the
 /// project's own `project.yaml` lives in the state dir, outside the root, and is not read here.
-async fn project_tree_config(root: &str) -> (String, Vec<String>) {
+pub(super) async fn project_tree_config(root: &str) -> (String, Vec<String>) {
     let doc = std::fs::read_to_string(Path::new(root).join(".nucleos/workflow/speed.yaml"))
         .ok()
         .and_then(|text| serde_yaml::from_str::<serde_yaml::Value>(&text).ok());
@@ -1137,6 +1141,7 @@ mod tests {
     use crate::tree_job::http;
     use crate::tree_job::model::{Branch, Manifest};
     use crate::tree_job::node_run;
+    use crate::tree_job::root_orphan::has_work_changes;
     use crate::tree_job::store::{self, StoreError, TreeJob};
 
     /// A test build's tree admissions never measure the machine: the volume a daemon running trees
@@ -1673,6 +1678,89 @@ mod tests {
     #[test]
     fn git_branch_name_is_tree_slash_id_slash_name() {
         assert_eq!(git_branch_name(TREE, BRANCH), "tree/job-1/api");
+    }
+
+    // ----- sweep_finished_worktrees -----
+
+    async fn set_state(pool: &SqlitePool, name: &str, state: &str) {
+        let mut job = store::load(pool, TREE).await.unwrap().unwrap();
+        job.manifest.branches.get_mut(name).unwrap().state = state.to_owned();
+        store::update(pool, &job).await.unwrap();
+    }
+
+    /// An opened `api` worktree whose branch state is `state`.
+    async fn opened_as(state: &str) -> (SqlitePool, Checkout, PathBuf) {
+        let pool = crate::testdb::fresh_pool().await;
+        let checkout = Checkout::new();
+        checkout.feature_past_master();
+        seed_on(&pool, &checkout, vec![code(BRANCH, "queued")]).await;
+        open_branch(&pool, TREE, BRANCH, &checkout.config())
+            .await
+            .unwrap();
+        set_state(&pool, BRANCH, state).await;
+        let worktree = worktree_path(&checkout.repo, TREE, BRANCH);
+        (pool, checkout, worktree)
+    }
+
+    #[tokio::test]
+    async fn a_merged_clean_worktree_is_swept_with_its_branch() {
+        let (pool, checkout, worktree) = opened_as("merged").await;
+        let swept = sweep_finished_worktrees(&pool, std::time::Duration::ZERO).await;
+        assert_eq!(swept, 1);
+        assert!(worktree.symlink_metadata().is_err());
+        assert_eq!(checkout.tree_refs(), "");
+    }
+
+    #[tokio::test]
+    async fn a_worktree_of_a_moving_branch_is_not_swept() {
+        let (pool, _checkout, worktree) = opened_as("building").await;
+        assert_eq!(
+            sweep_finished_worktrees(&pool, std::time::Duration::ZERO).await,
+            0
+        );
+        assert!(worktree.exists());
+    }
+
+    #[tokio::test]
+    async fn a_dirty_merged_worktree_is_not_swept() {
+        let (pool, _checkout, worktree) = opened_as("merged").await;
+        std::fs::write(worktree.join("work.txt"), "unsaved").unwrap();
+        assert_eq!(
+            sweep_finished_worktrees(&pool, std::time::Duration::ZERO).await,
+            0
+        );
+        assert!(worktree.join("work.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn an_unmerged_worktree_is_not_swept() {
+        let (pool, _checkout, worktree) = opened_as("merged").await;
+        commit_file(&worktree, "ahead.txt", "x");
+        assert_eq!(
+            sweep_finished_worktrees(&pool, std::time::Duration::ZERO).await,
+            0
+        );
+        assert!(worktree.exists());
+    }
+
+    #[tokio::test]
+    async fn a_worktree_younger_than_the_minimum_age_is_not_swept() {
+        let (pool, _checkout, worktree) = opened_as("merged").await;
+        let hour = std::time::Duration::from_secs(3600);
+        assert_eq!(sweep_finished_worktrees(&pool, hour).await, 0);
+        assert!(worktree.exists());
+    }
+
+    #[test]
+    fn daemon_files_and_links_are_not_work_changes() {
+        let links = vec!["shell/node_modules".to_owned()];
+        let porcelain = " M AGENTS.md\n?? .nucleos-root-report.md\n M .claude/settings.json\n?? shell/node_modules";
+        assert!(!has_work_changes(porcelain, &links));
+        assert!(has_work_changes(
+            &format!("{porcelain}\n?? core/new.rs"),
+            &links
+        ));
+        assert!(!has_work_changes("", &links));
     }
 
     // ----- open_branch -----

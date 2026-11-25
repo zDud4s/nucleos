@@ -163,6 +163,12 @@ async fn feed_once(
     Ok(())
 }
 
+/// Whether the brake gates `engine`: an engine whose adapter opts out is never gated; one outside
+/// the account pool (no adapter) is gated as before.
+fn brake_applies(engine: &str) -> bool {
+    crate::accounts::adapters::adapter_for(engine).is_none_or(|adapter| adapter.run_brake_applies())
+}
+
 /// `Ok` when a run on `engine` may start at `now`; else the refusal text (starting "try later").
 /// Codex is never gated. Claude is refused during a pause (plan limit or failure breaker), when
 /// `max_per_hour` (0 = off) claude runs were already created in the last hour, and when the exec
@@ -177,7 +183,7 @@ pub async fn gate(
     engine: &str,
     max_per_hour: u32,
 ) -> Result<(), String> {
-    if engine == "codex" {
+    if !brake_applies(engine) {
         return Ok(());
     }
     let max_per_day = crate::accounts::settings::current().max_claude_runs_per_day;
@@ -331,7 +337,7 @@ pub async fn admit(
     engine: &str,
     limits: Limits,
 ) -> Result<Option<i64>, String> {
-    if engine == "codex" {
+    if !brake_applies(engine) {
         return Ok(None);
     }
     let user_turn = USER_TURN.try_with(|flag| *flag).unwrap_or(false);
