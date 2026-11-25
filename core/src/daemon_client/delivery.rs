@@ -187,6 +187,13 @@ impl DaemonClient {
         self.verify_request("/verify/status", &body).await
     }
 
+    /// Ends one verify unit by id (`POST /verify/cancel`): queued, running or a ghost row. A unit
+    /// that already finished is refused with its status.
+    pub async fn verify_cancel(&self, id: i64) -> Result<Value, String> {
+        self.verify_request("/verify/cancel", &serde_json::json!({ "id": id }))
+            .await
+    }
+
     /// Tells the daemon an IDE session's verify box is still there (`POST /verify/box/beat`).
     pub async fn verify_box_beat(&self, worktree: &str) -> Result<Value, String> {
         self.verify_request(
@@ -194,6 +201,12 @@ impl DaemonClient {
             &serde_json::json!({ "worktree": worktree }),
         )
         .await
+    }
+
+    /// The verify queue as the owner sees it (`POST /verify/queue`); `args` are the optional
+    /// filters (`project`, `worktree`, `status`, `include_finished`, `limit`).
+    pub async fn verify_queue(&self, args: &Value) -> Result<Value, String> {
+        self.verify_request("/verify/queue", args).await
     }
 
     /// The one request every verify call makes (`verify`, `verify_status`, `verify_box_beat`, and

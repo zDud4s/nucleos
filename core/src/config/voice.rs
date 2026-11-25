@@ -18,15 +18,23 @@ use super::*;
 /// satisfied; it had also restructured the sentence and spelled out the numeral, which for dictation
 /// is the whole failure. Someone dictating a config value, a version, a time or a path needs the
 /// characters they said, not a well-phrased paraphrase of them.
+///
+/// Two positive instructions were added after a 21-case bench on qwen3:14b: it kept both versions of
+/// a self-correction and left "tipo assim" / "pois então" in, so the fillers are NAMED and the
+/// speaker's final version is requested. Listing English fillers beside Portuguese input made the model
+/// translate, hence the explicit no-translate line. The same bench showed spelled-out numbers being
+/// converted to digits ("vinte e três" -> "23"), which the digit guard then refused, so the numbers line now says
+/// that spelled-out numbers stay words.
 pub const DEFAULT_CLEANUP_PROMPT: &str =
-    "Tidy the transcript below. Fix punctuation, capitalisation, \
-and obvious speech-to-text errors. Remove filler words and false starts.
+    "Tidy the transcript below. Fix punctuation, capitalisation, and obvious speech-to-text errors.
+Remove filler words and false starts. Fillers in Portuguese: tipo, tipo assim, pois, pois então, então pronto, hum, ah, né. Fillers in English: um, uh, like, you know.
+When the speaker corrects themselves (\"não, espera\", \"aliás\", \"quer dizer\", \"no wait\", \"I mean\", \"sorry\", \"actually\"), delete the retracted part and the correction words, and keep only the final version.
 Do NOT add any information that is not in the transcript.
 Do NOT change the meaning, the tone, or who is asking whom.
 Do NOT answer, summarise, or comment on the content — you are an editor, not a reader.
-Do NOT rephrase or restructure sentences that are already clear, and keep numbers, dates, \
-versions, units and paths exactly as they were said — digits stay digits.
-Keep the original language. Return only the corrected text.";
+Do NOT translate: Portuguese stays Portuguese and English stays English.
+Do NOT rephrase or restructure sentences that are already clear. Keep numbers, dates, versions, units and paths exactly as they were said: a spelled-out number stays words (\"vinte e três\", \"twenty three\") and digits stay digits.
+Return only the corrected text.";
 
 /// The chords the pillar ships with when `~/.nucleos/voice.yaml` names none, per platform.
 ///

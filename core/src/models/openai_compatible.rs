@@ -302,13 +302,22 @@ impl crate::models::local_agent::LocalChat for OpenAiCompatibleChat {
             request = request.bearer_auth(key);
         }
 
-        let response = request
-            .send()
-            .await
-            .map_err(classify)?
-            .json::<Value>()
-            .await
-            .map_err(classify)?;
+        let send = async {
+            request
+                .send()
+                .await
+                .map_err(classify)?
+                .json::<Value>()
+                .await
+                .map_err(classify)
+        };
+        // Only a keyless endpoint is a local server; the hosted routes always carry a key and have
+        // no GPU to share, so they bypass the gate.
+        let response = if self.key.is_none() {
+            crate::models::local_gate::run(send).await?
+        } else {
+            send.await?
+        };
 
         assistant_message_of(&response, self.provider)
     }
@@ -679,7 +688,7 @@ mod tests {
             &catalogue,
             "qwen/qwen3-8b",
             Some(8192),
-            crate::models::local_agent::TURN_NUM_CTX,
+            crate::models::local_ctx::local_num_ctx(),
         );
 
         assert_eq!(
@@ -711,7 +720,7 @@ mod tests {
             &catalogue,
             "qwen/qwen3-8b",
             Some(65536),
-            crate::models::local_agent::TURN_NUM_CTX,
+            crate::models::local_ctx::local_num_ctx(),
         );
 
         assert_eq!(
@@ -723,7 +732,7 @@ mod tests {
 
     /// Neither probed nor declared is refused, never guessed.
     ///
-    /// This is `local_agent::TURN_NUM_CTX`'s guard re-expressed on a wire that has no `num_ctx`
+    /// This is `local_ctx::local_num_ctx`'s guard re-expressed on a wire that has no `num_ctx`
     /// field to state it on. A turn ACCUMULATES — system message, question, then every tool schema
     /// and every tool result again on each round — so a window assumed from a vendor default is how
     /// a long conversation becomes a short one nobody was told about. Defaulting to any number here
@@ -743,7 +752,7 @@ mod tests {
             &catalogue,
             "qwen/qwen3-8b",
             None,
-            crate::models::local_agent::TURN_NUM_CTX,
+            crate::models::local_ctx::local_num_ctx(),
         );
 
         assert_eq!(

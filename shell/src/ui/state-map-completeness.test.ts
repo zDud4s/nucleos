@@ -99,7 +99,10 @@ const FORWARDED: Record<string, Record<string, string[]>> = {
   "execution/job/spawn.rs": { kind: [] },
   "integrations/notify.rs": { kind: [] },
   "execution/runner/auth_watch.rs": { kind: ["run_on_api_key", "run_on_subscription", "run_rate_limited"] },
-  "execution/runs/spawn.rs": { kind: ["shadow_run_completed", "worktree_run_completed"] },
+  // `fail_provisioning` also writes `feed_kind_for("worktree_provision_failed", ..)`, bound to a local `kind`.
+  "execution/runs/spawn.rs": {
+    kind: ["shadow_run_completed", "worktree_run_completed", "worktree_provision_failed"],
+  },
   // `announce_once` binds `crate::execution::land::RESOLUTION_FAILED_KIND` to a local first.
   "resolver.rs": { kind: ["land_resolution_failed"] },
   // The channels' own `say` queues a chat reply in `channel_outbox`; it is no feed writer, so it names no kind.
@@ -125,9 +128,15 @@ const FORWARDED: Record<string, Record<string, string[]>> = {
   "governance/triage.rs": { 'format!("email_{}",verdict.class)': [] },
   // `announce_close` writes the kind `work_nodes::feed_line` picked for the closed node.
   "http/nodes.rs": { kind: ["work_tree_parked", "work_tree_finished"] },
+  // `start` appends the line for a root run that did not start under `feed_kind_for(ROOT_START_FAILED_KIND, ..)`,
+  // which keeps that kind or holds it.
+  "tree_job/http.rs": { kind: ["work_tree_root_start_failed"] },
+  "tree_job/after.rs": { kind: ["work_tree_waiting_after", "work_tree_after_released"] },
 };
 
 const EMAIL_CLASS_KINDS = ["email_urgent"];
+// Written by core's `tree_job/after.rs` (sibling node); drop once that lands on master.
+const PENDING_CORE_KINDS = ["work_tree_waiting_after", "work_tree_after_released"];
 
 function stringConstants(body: string): Map<string, string> {
   return new Map([...body.matchAll(/const (\w+): &str = "([^"]+)";/g)].map(([, key, value]) => [key, value]));
@@ -380,7 +389,7 @@ describe("state-map completeness", () => {
     expect(kinds.size).toBeGreaterThanOrEqual(60);
     const mapped = new Set(statesOf("feed"));
     expect([...kinds].filter((kind) => !mapped.has(kind)).sort()).toEqual([]);
-    expect([...mapped].filter((kind) => !kinds.has(kind) && !EMAIL_CLASS_KINDS.includes(kind)).sort()).toEqual([]);
+    expect([...mapped].filter((kind) => !kinds.has(kind) && !EMAIL_CLASS_KINDS.includes(kind) && !PENDING_CORE_KINDS.includes(kind)).sort()).toEqual([]);
   });
 
   it("a feed kind the scan cannot read is named, not dropped", () => {

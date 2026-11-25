@@ -26,14 +26,19 @@ export function parseDays(raw: unknown): AnalyticsDays | undefined {
   return (WINDOWS as readonly number[]).includes(asked) ? (asked as AnalyticsDays) : undefined;
 }
 
-export function analyticsPath(projectId: string | undefined, days: AnalyticsDays): string {
-  return projectId === undefined
-    ? `/analytics?days=${days}`
-    : `/projects/${encodeURIComponent(projectId)}/analytics?days=${days}`;
+/** `&machine=<id>` for one machine, nothing for every machine. */
+export function machineParam(machine: string | undefined): string {
+  return machine === undefined ? "" : `&machine=${encodeURIComponent(machine)}`;
 }
 
-export function quotaPath(days: AnalyticsDays): string {
-  return `/analytics/quota?days=${days}`;
+export function analyticsPath(projectId: string | undefined, days: AnalyticsDays, machine?: string): string {
+  return projectId === undefined
+    ? `/analytics?days=${days}${machineParam(machine)}`
+    : `/projects/${encodeURIComponent(projectId)}/analytics?days=${days}${machineParam(machine)}`;
+}
+
+export function quotaPath(days: AnalyticsDays, machine?: string): string {
+  return `/analytics/quota?days=${days}${machineParam(machine)}`;
 }
 
 /** Inclusive UTC days, `YYYY-MM-DD`. */
@@ -159,6 +164,10 @@ export interface DeliveredBlock {
 export interface TopRun {
   /** The session's last run — an integer, linked as `/runs/$runId`. */
   run_id: number;
+  /** The machine the session ran on. */
+  machine_id: string;
+  /** Whether that machine is this one: only then does `run_id` open a run page here. */
+  local: boolean;
   /** `null` for a run that belongs to no project. */
   project_id: string | null;
   mode: string;
@@ -194,6 +203,8 @@ export interface QuotaHistoryPoint {
 }
 
 export interface QuotaHistorySeries {
+  /** The machine the readings come from; empty for a pre-central row. */
+  machine_id: string;
   provider: string;
   window: "5h" | "7d";
   fidelity: "official" | "derived";
@@ -209,19 +220,21 @@ export interface QuotaHistory {
   series: QuotaHistorySeries[];
 }
 
-export function useAnalytics(projectId: string | undefined, days: AnalyticsDays) {
+export function useAnalytics(projectId: string | undefined, days: AnalyticsDays, machine?: string) {
   return useQuery({
     queryKey:
-      projectId === undefined ? keys.analytics.global(days) : keys.projects.analytics(projectId, days),
-    queryFn: () => apiFetch<AnalyticsReport>(analyticsPath(projectId, days)),
+      projectId === undefined
+        ? keys.analytics.global(days, machine)
+        : keys.projects.analytics(projectId, days, machine),
+    queryFn: () => apiFetch<AnalyticsReport>(analyticsPath(projectId, days, machine)),
   });
 }
 
 /** Global only (§9.8); `enabled` is false in a project's view so the route is never asked there. */
-export function useQuotaHistory(days: AnalyticsDays, enabled: boolean) {
+export function useQuotaHistory(days: AnalyticsDays, enabled: boolean, machine?: string) {
   return useQuery({
-    queryKey: keys.analytics.quota(days),
-    queryFn: () => apiFetch<QuotaHistory>(quotaPath(days)),
+    queryKey: keys.analytics.quota(days, machine),
+    queryFn: () => apiFetch<QuotaHistory>(quotaPath(days, machine)),
     enabled,
   });
 }
@@ -233,17 +246,20 @@ export function useQuotaHistory(days: AnalyticsDays, enabled: boolean) {
 export function validateAnalyticsSearch(search: Record<string, unknown>): {
   days?: AnalyticsDays;
   section?: AnalyticsSection;
+  machine?: string;
 } {
   const days = parseDays(search.days);
   const section = parseSection(search.section);
+  const machine = typeof search.machine === "string" && search.machine !== "" ? search.machine : undefined;
   return {
     ...(days === undefined ? {} : { days }),
     ...(section === undefined ? {} : { section }),
+    ...(machine === undefined ? {} : { machine }),
   };
 }
 
 /** The sections the Analytics view draws, one at a time; the first is the one it opens on. */
-export const SECTIONS = ["summary", "pipeline", "devtime"] as const;
+export const SECTIONS = ["summary", "pipeline", "devtime", "context-fit"] as const;
 export type AnalyticsSection = (typeof SECTIONS)[number];
 
 export function parseSection(value: unknown): AnalyticsSection | undefined {

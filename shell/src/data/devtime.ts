@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "./client";
-import type { AnalyticsDays, DayRange } from "./analytics";
+import { machineParam, type AnalyticsDays, type DayRange } from "./analytics";
 import { keys } from "./keys";
 
 /**
@@ -190,8 +190,8 @@ function scoped(projectId: string | undefined): string {
   return projectId === undefined ? "/analytics/devtime" : `/projects/${encodeURIComponent(projectId)}/analytics/devtime`;
 }
 
-export function devtimePath(projectId: string | undefined, days: AnalyticsDays): string {
-  return `${scoped(projectId)}?days=${days}`;
+export function devtimePath(projectId: string | undefined, days: AnalyticsDays, machine?: string): string {
+  return `${scoped(projectId)}?days=${days}${machineParam(machine)}`;
 }
 
 export function devtimeFindingsPath(projectId: string | undefined, days: AnalyticsDays, query: FindingsQuery): string {
@@ -341,10 +341,11 @@ export function usePromoteAction() {
   });
 }
 
-export function useDevtime(projectId: string | undefined, days: AnalyticsDays) {
+export function useDevtime(projectId: string | undefined, days: AnalyticsDays, machine?: string) {
   return useQuery({
-    queryKey: projectId === undefined ? keys.analytics.devtime(days) : keys.projects.devtime(projectId, days),
-    queryFn: () => apiFetch<DevtimeOverview>(devtimePath(projectId, days)),
+    queryKey:
+      projectId === undefined ? keys.analytics.devtime(days, machine) : keys.projects.devtime(projectId, days, machine),
+    queryFn: () => apiFetch<DevtimeOverview>(devtimePath(projectId, days, machine)),
   });
 }
 

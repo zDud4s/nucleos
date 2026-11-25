@@ -46,6 +46,7 @@ pub const LOCAL_TOOLS: &[&str] = &[
     "list_jobs",
     "list_projects",
     "list_proposals",
+    "list_runs",
     "list_teams",
     // A chat that can teach the layer can also ask what people approved into it.
     "recall",
@@ -208,7 +209,7 @@ pub const TASK_TOOL_NAMES: [&str; 6] = [
 
 /// What an interactive (IDE/terminal) session's worktree box serves: `EVERY_BOX_TOOLS` plus the five
 /// work-node tools, so the `orchestrate` skill can run a node tree there, and the five launch tools
-/// (`create_job`, `create_run`, `get_job`, `get_run`, `list_jobs`), so that session can start work
+/// (`create_job`, `create_run`, `get_job`, `get_run`, `list_jobs`, `list_runs`), so that session can start work
 /// and follow it. Sorted.
 ///
 /// Not `EVERY_BOX_TOOLS`: that list is also served by `McpBox::All` and `McpBox::JobNode`, and a job
@@ -233,9 +234,12 @@ pub const TASK_TOOL_NAMES: [&str; 6] = [
 pub const WORKTREE_BOX_TOOLS: &[&str] = &[
     "create_job",
     "create_run",
+    "decision_answer",
+    "decision_list",
     "get_job",
     "get_run",
     "list_jobs",
+    "list_runs",
     "node_active",
     "node_close",
     "node_open",
@@ -447,6 +451,26 @@ pub fn tree_leaf_verify_refusal(served: &McpBox) -> Option<String> {
     })
 }
 
+/// Why `decision_answer` is refused here, when it is.
+///
+/// Answering a tree decision is an owner-level act: a run of a tree job (leaf, orchestrator, rescue
+/// or decision run) must never answer its own or another node's question. The daemon already
+/// refuses it (a run's key reaches only a short list of routes, and the decision routes are not on
+/// it); this is the second fence, read from the same sign `tree_leaf_verify_refusal` uses: the
+/// worktree is on a `tree/…` branch.
+pub fn tree_run_decision_refusal(served: &McpBox) -> Option<String> {
+    let McpBox::Worktree(own) = served else {
+        return None;
+    };
+    let branch = checked_out_branch(own)?;
+    branch.starts_with(TREE_BRANCH_PREFIX).then(|| {
+        "decision_answer and decision_list are not available to a run of a tree job: answering a decision is the \
+         owner's act, so a node cannot answer its own or another node's question. Record the \
+         question in your handoff and let the conductor answer it."
+            .to_owned()
+    })
+}
+
 /// What a `verify_status` answer becomes in this box. The worktree box reads only tickets of its
 /// own worktree: a ticket of another worktree, or one that names none, is refused with the same
 /// words as a ticket that does not exist, so the refusal does not reveal that it does. The other
@@ -553,6 +577,26 @@ mod tests {
         assert!(WORKTREE_BOX_TOOLS.contains(&"tree_branch_start"));
     }
 
+    /// `verify_queue` and `verify_cancel` are owner-only at the daemon (a run key gets 403), so an
+    /// autonomous agent in a worktree box must not be shown tools it cannot use.
+    #[test]
+    fn the_worktree_box_does_not_serve_the_owner_only_verify_tools() {
+        for tool in ["verify_queue", "verify_cancel"] {
+            assert!(
+                !WORKTREE_BOX_TOOLS.contains(&tool),
+                "{tool} is owner-only and must stay out of the worktree box"
+            );
+            assert!(
+                !JOB_NODE_TOOLS.contains(&tool),
+                "{tool} is not a job-node tool"
+            );
+            assert!(
+                !EVERY_BOX_TOOLS.contains(&tool),
+                "{tool} is not an every-box tool"
+            );
+        }
+    }
+
     /// A worktree whose `.git` file points at a gitdir with the given HEAD.
     fn linked_worktree(head: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -579,6 +623,29 @@ mod tests {
             .expect("a tree branch worktree refuses verify");
         assert!(refusal.contains("node_close"), "{refusal}");
         assert!(refusal.contains("controller"), "{refusal}");
+    }
+
+    /// A node of a tree job never answers a decision: the worktree of a `tree/…` branch is refused.
+    #[test]
+    fn decision_answer_is_refused_to_a_tree_run() {
+        let dir = linked_worktree("ref: refs/heads/tree/job-1/api\n");
+        let own = dir.path().join("tree").to_string_lossy().into_owned();
+        let refusal = tree_run_decision_refusal(&McpBox::Worktree(own))
+            .expect("a tree branch worktree refuses decision_answer");
+        assert!(refusal.contains("owner"), "{refusal}");
+    }
+
+    #[test]
+    fn decision_answer_is_allowed_to_the_conductor() {
+        let dir = linked_worktree("ref: refs/heads/feat/thing\n");
+        let own = dir.path().join("tree").to_string_lossy().into_owned();
+        assert_eq!(tree_run_decision_refusal(&McpBox::Worktree(own)), None);
+        assert_eq!(
+            tree_run_decision_refusal(&McpBox::Worktree("/no/such/dir".to_owned())),
+            None
+        );
+        assert_eq!(tree_run_decision_refusal(&McpBox::All), None);
+        assert_eq!(tree_run_decision_refusal(&McpBox::JobNode(1)), None);
     }
 
     #[test]
@@ -625,6 +692,7 @@ mod tests {
             ("list_teams", Method::GET, "/teams", true),
             ("create_run", Method::POST, "/runs", true),
             ("get_run", Method::GET, "/runs/{id}", true),
+            ("list_runs", Method::GET, "/runs", true),
             ("cancel_run", Method::POST, "/runs/{id}/cancel", true),
             ("create_job", Method::POST, "/jobs", true),
             ("get_job", Method::GET, "/jobs/{id}", true),
@@ -683,6 +751,14 @@ mod tests {
             ("vcs_request", Method::POST, "/vcs/requests", false),
             ("vcs_ticket", Method::GET, "/vcs/requests/{id}", false),
             ("github_read", Method::POST, "/github/requests", false),
+            // Owner-level: answering (and reading) a tree decision is the conductor's act.
+            (
+                "decision_answer",
+                Method::POST,
+                "/tree-decisions/{id}/answer",
+                false,
+            ),
+            ("decision_list", Method::GET, "/tree-decisions", false),
         ];
         for (tool, method, route, reachable) in corpus {
             assert!(

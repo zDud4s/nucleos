@@ -239,7 +239,7 @@ impl crate::models::local_agent::ToolBox for LocalToolBox {
             }
             "get_budget" => self.tools.get_budget().await,
             "get_kill" => self.tools.get_kill().await,
-            "get_run" => self.tools.get_run(Parameters(parsed!(IdParams))).await,
+            "get_run" => self.tools.get_run(Parameters(parsed!(RunGetParams))).await,
             // The fifth list a tool on `LOCAL_TOOLS` has to join, and the one nothing about adding
             // a tool reminds you of: this box dispatches to the methods DIRECTLY rather than
             // through the router, so a name offered here and unhandled here is a tool the model is
@@ -249,6 +249,11 @@ impl crate::models::local_agent::ToolBox for LocalToolBox {
             "list_jobs" => {
                 self.tools
                     .list_jobs(Parameters(parsed!(JobsListParams)))
+                    .await
+            }
+            "list_runs" => {
+                self.tools
+                    .list_runs(Parameters(parsed!(RunsListParams)))
                     .await
             }
             "get_email_queue" => self.tools.get_email_queue().await,
@@ -375,6 +380,50 @@ pub(super) fn json_result<T: Serialize>(result: Result<T, String>) -> String {
     match result {
         Ok(value) => serde_json::to_string(&value).unwrap_or_else(|e| error_json(e.to_string())),
         Err(msg) => error_json(msg),
+    }
+}
+
+/// `list_runs`: how many runs it answers when the caller gives no `limit`, and the most it ever does.
+pub(super) const RUNS_LIST_DEFAULT: i64 = 20;
+pub(super) const RUNS_LIST_MAX: i64 = 100;
+/// The prompt's first line is cut to this many characters.
+pub(super) const RUN_PROMPT_LINE_CHARS: usize = 120;
+
+/// The first non-empty line of `prompt`, cut to `RUN_PROMPT_LINE_CHARS` characters (an ellipsis
+/// marks a cut).
+pub(super) fn first_prompt_line(prompt: &str) -> String {
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if line.chars().count() <= RUN_PROMPT_LINE_CHARS {
+        return line.to_owned();
+    }
+    let mut cut: String = line.chars().take(RUN_PROMPT_LINE_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// Cuts the `GET /runs` index down to the fields `list_runs` promises. Order is the daemon's
+/// (newest first); anything not named here — cost, route columns, chat titles — is dropped.
+pub(super) fn summarize_runs(rows: &serde_json::Value) -> serde_json::Value {
+    let summary = |row: &serde_json::Value| {
+        let field = |name: &str| row.get(name).cloned().unwrap_or(serde_json::Value::Null);
+        serde_json::json!({
+            "id": field("id"),
+            "project_id": field("project_id"),
+            "status": field("status"),
+            "created_at": field("created_at"),
+            "completed_at": field("completed_at"),
+            "job_id": field("job_id"),
+            "tree_job_id": field("tree_job_id"),
+            "prompt": first_prompt_line(row.get("prompt_excerpt").and_then(|v| v.as_str()).unwrap_or("")),
+        })
+    };
+    match rows.as_array() {
+        Some(rows) => serde_json::Value::Array(rows.iter().map(summary).collect()),
+        None => rows.clone(),
     }
 }
 

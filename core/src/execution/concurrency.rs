@@ -39,6 +39,10 @@ pub enum NoRoom {
     /// The daemon is draining for an update (`shutdown.rs`): nothing new may start, whatever the
     /// ceilings say. Not a wall to wait out by retrying in a loop; the daemon is about to exit.
     Draining,
+    /// This node's central called its protocol outdated (`central/gate.rs`): no new work until a
+    /// later push is accepted. The scheduler, jobs and resumes claim slots without HTTP, so the
+    /// gate has to live here too.
+    ProtocolOutdated,
 }
 
 impl NoRoom {
@@ -52,6 +56,9 @@ impl NoRoom {
                 format!("the machine already has {limit} piece(s) of work in flight")
             }
             Self::Draining => "the daemon is draining to install an update".to_owned(),
+            Self::ProtocolOutdated => {
+                "this node's protocol is outdated for its central; update NucleOS".to_owned()
+            }
         }
     }
 }
@@ -217,6 +224,12 @@ async fn room_for_on(
     // an owner that already holds a slot got its own back, so work in flight is never refused.
     if crate::shutdown::is_draining() {
         return Ok(Some(NoRoom::Draining));
+    }
+    if crate::central::gate::refusal_on(&mut *conn)
+        .await?
+        .is_some()
+    {
+        return Ok(Some(NoRoom::ProtocolOutdated));
     }
     let house = house_limit_on(conn).await?;
     if slots_in_flight_on(conn).await? >= house {

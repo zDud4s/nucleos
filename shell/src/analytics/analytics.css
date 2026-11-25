@@ -48,6 +48,13 @@
   gap: var(--space-1) var(--space-3);
 }
 
+/* The window's dates and the info mark that explains the numbers, on one line. */
+.an-head-note-line {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
 .an-head-note,
 .an-note {
   margin: 0;

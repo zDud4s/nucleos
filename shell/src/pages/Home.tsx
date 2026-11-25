@@ -18,7 +18,7 @@ import {
 import { DAEMON_NAME } from "../copy";
 import { plural } from "../lib/plural";
 import { useWaitingCount } from "../data/waiting";
-import { ErrorNote, Meter, PageHeader, Skeleton, StaleNote, StatCard, Term, ceilingShare, usd, usePaletteGroup } from "../ui";
+import { ErrorNote, Meter, PageHeader, Panel, Skeleton, StaleNote, StatCard, Term, ceilingShare, usd, usePaletteGroup, useDelayedLoading } from "../ui";
 import { usePageKeys } from "../project/pageKeys";
 
 /**
@@ -168,9 +168,6 @@ export function Home() {
             <Cell stale={false} pending loading="Loading projects">{null}</Cell>
             <Cell stale={false} pending loading="Loading shadow decisions">{null}</Cell>
           </div>
-          <div className="app-home-cell app-home-spend" aria-hidden="true">
-            <Skeleton label="Loading spend" />
-          </div>
         </div>
       ) : (
       <div className="app-home-stats">
@@ -262,17 +259,116 @@ export function Home() {
           </Cell>
         </div>
 
-        <Cell stale={budgetStale}>
-          <SpendRow spend={spend} read={budget} />
-        </Cell>
       </div>
       )}
 
       {/* What has actually happened, which is the question the figures above raise
           and none of them answers. Five lines, not the cockpit's ten: this is the last
           block of the first screen, not a feed reader. */}
-      <FeedEmbed lines={5} />
+      <div className="app-home-body">
+        <FeedEmbed lines={8} />
+        <div className="app-home-side">
+          <Cell stale={budgetStale}>
+            <SpendRow spend={spend} read={budget} />
+          </Cell>
+          <SubsystemsCard subsystems={subsystems} pending={health.isPending} />
+          <ProjectsCard roster={roster} pending={projects.isPending} />
+        </div>
+      </div>
     </>
+  );
+}
+
+/** The word a subsystem row ends in. Words, not colour alone: the dot only repeats it. */
+const STATUS_WORD: Record<SubsystemReadout["status"], string> = {
+  ok: "ok",
+  degraded: "degraded",
+  down: "down",
+  disabled: "off",
+};
+
+/** One line per subsystem: the worst first, so a fault is never below the fold of the card. */
+function SubsystemsCard({
+  subsystems,
+  pending,
+}: {
+  subsystems: SubsystemReadout[] | undefined;
+  pending: boolean;
+}) {
+  const showSkeleton = useDelayedLoading(pending && subsystems === undefined);
+  const order = { down: 0, degraded: 1, ok: 2, disabled: 3 } as const;
+  // Only what is not well is listed; the healthy ones are one count, which is the signal anyway.
+  const rows = [...(subsystems ?? [])]
+    .filter((row) => row.status !== "ok")
+    .sort((a, b) => order[a.status] - order[b.status]);
+  const okCount = (subsystems ?? []).length - rows.length;
+  return (
+    <Panel
+      title="Subsystems"
+      aside={
+        <Link className="ap-link" to="/system">
+          Inspect
+        </Link>
+      }
+    >
+      {subsystems === undefined ? (
+        showSkeleton ? <Skeleton label="Loading subsystems" variant="row" count={4} /> : null
+      ) : (
+        <ul className="app-home-list" aria-label="Subsystems">
+          {rows.map((row, i) => (
+            <li key={row.name} className="app-home-li ui-enter" style={{ ["--i" as string]: i }}>
+              <span className="app-home-dot" data-status={row.status} aria-hidden="true" />
+              <span className="app-home-li-name">{displayName(row.name)}</span>
+              <span className="app-home-li-val" data-status={row.status}>
+                {STATUS_WORD[row.status]}
+              </span>
+            </li>
+          ))}
+          {okCount > 0 && (
+            <li className="app-home-li ui-enter" style={{ ["--i" as string]: rows.length }}>
+              <span className="app-home-dot" data-status="ok" aria-hidden="true" />
+              <span className="app-home-li-name">healthy</span>
+              <span className="app-home-li-val">{okCount}</span>
+            </li>
+          )}
+        </ul>
+      )}
+    </Panel>
+  );
+}
+
+/** The projects, with how many shadow decisions each holds. */
+function ProjectsCard({
+  roster,
+  pending,
+}: {
+  roster: ProjectSummary[] | undefined;
+  pending: boolean;
+}) {
+  const showSkeleton = useDelayedLoading(pending && roster === undefined);
+  return (
+    <Panel
+      title="Projects"
+      aside={
+        <Link className="ap-link" to="/projects">
+          All
+        </Link>
+      }
+    >
+      {roster === undefined ? (
+        showSkeleton ? <Skeleton label="Loading project list" variant="row" count={3} /> : null
+      ) : (
+        <ul className="app-home-list" aria-label="Projects">
+          {roster.map((project, i) => (
+            <li key={project.project_id} className="app-home-li ui-enter" style={{ ["--i" as string]: i }}>
+              <span className="app-home-dot" data-mode={project.mode} aria-hidden="true" />
+              <span className="app-home-li-name">{project.project_id}</span>
+              <span className="app-home-li-val">{project.mode}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Panel>
   );
 }
 

@@ -12,11 +12,12 @@ pub struct ModelsConfig {
     /// Absent keeps the established CLI path active, which lets local triage ship dark until an
     /// operator explicitly names a model that can keep message bodies on the machine.
     #[serde(default, deserialize_with = "deserialize_optional_model")]
-    #[schemars(extend("x-widget" = "model-picker"))]
+    #[schemars(extend("x-widget" = "local-model"))]
     pub local_triage_model: Option<String>,
     /// Absent leaves voice cleanup unarmed, so a transcript is delivered raw rather than not at all.
     /// Named here rather than in `~/.nucleos/voice.yaml` because pinning models is this file's whole job.
     #[serde(default, deserialize_with = "deserialize_optional_model")]
+    #[schemars(extend("x-widget" = "local-model"))]
     pub voice_cleanup_model: Option<String>,
     /// The cheap model background one-shots (the rotation compactor) ask the runner for. Absent
     /// picks the active runner's own default (`model_catalog::utility_default`), so a file written
@@ -52,6 +53,7 @@ pub struct ModelsConfig {
     /// either: this key changes the behaviour of a channel already in daily use, so an upgrade must
     /// change nothing at all until somebody asks for it by name.
     #[serde(default, deserialize_with = "deserialize_optional_model")]
+    #[schemars(extend("x-widget" = "local-model"))]
     pub local_assistant_model: Option<String>,
     /// Which model a hosted chat turn is sent to over OpenRouter — `openai_compatible.rs`'s
     /// `OpenAiCompatibleChat`, the second `LocalChat` implementation beside `runner::OllamaChat`. Not the
@@ -101,6 +103,11 @@ pub struct ModelsConfig {
     /// The context window this local server serves, DECLARED here because for one of the two
     /// engines nothing can discover it: Ollama answers `/api/show`, and an OpenAI-compatible
     /// `/v1/models` states no window at all.
+    ///
+    /// With the Ollama engine (`local_engine` absent or `ollama`) it ALSO sets the one `num_ctx`
+    /// every local Ollama call sends (default 8192, clamped to the smallest probed model window);
+    /// read once at startup. With `openai_compatible` it keeps only the meaning above: that
+    /// server's window, and the Ollama `num_ctx` stays at its default.
     ///
     /// Absent stays `None` and nothing invents a number. A guessed window is not a harmless default
     /// — it is a figure the daemon would then act on when deciding what fits in a turn — which is
@@ -494,8 +501,8 @@ impl ModelsConfig {
     /// Delegates to `catalogue_with_installed(&[])` rather than keeping a second copy of this
     /// logic -- "an empty installed list behaves exactly as today" is then true by construction,
     /// not by two implementations happening to agree, and
-    /// `um_api_tags_mudo_degrada_para_o_configurado_e_nunca_para_um_menu_vazio` /
-    /// `sem_modelo_local_configurado_os_instalados_nao_entram_no_menu` both lean on that.
+    /// `a_silent_api_tags_degrades_to_the_configured_model_and_never_to_an_empty_menu` /
+    /// `with_no_local_model_configured_the_installed_ones_do_not_enter_the_menu` both lean on that.
     pub fn catalogue(&self) -> Vec<AssistantChoice> {
         self.catalogue_with_installed(&[])
     }
@@ -776,6 +783,14 @@ impl ModelsConfig {
         levels
     }
 
+    /// The `local_context_tokens` that sets the shared Ollama `num_ctx`: only on the Ollama engine.
+    pub fn ollama_num_ctx_declaration(&self) -> Option<usize> {
+        crate::models::local_ctx::declared_ollama_num_ctx(
+            self.local_engine.as_deref(),
+            self.local_context_tokens,
+        )
+    }
+
     /// PURE: which local server a local turn is sent to, or why the route may not run at all.
     ///
     /// Sync, and it touches no network: `catalogue()` is sync and pure and this is what it asks, so
@@ -961,7 +976,7 @@ impl Default for ModelsConfig {
 }
 
 /// The small Ollama embedding model an untouched install uses.
-pub const DEFAULT_EMBEDDING_MODEL: &str = "nomic-embed-text";
+pub const DEFAULT_EMBEDDING_MODEL: &str = "qwen3-embedding:0.6b";
 
 pub(super) fn default_embedding_model() -> String {
     DEFAULT_EMBEDDING_MODEL.to_string()
@@ -1622,5 +1637,23 @@ mod agy_catalogue_tests {
         let chat = ModelsConfig::default().catalogue_for_chat(&[]);
         assert!(agy_ids(&chat).is_empty(), "{chat:?}");
         assert!(chat.iter().all(|c| !c.id.starts_with("agy/")), "{chat:?}");
+    }
+}
+
+#[cfg(test)]
+mod ollama_num_ctx_declaration_tests {
+    use super::*;
+
+    #[test]
+    fn the_key_sets_the_shared_num_ctx_only_on_the_ollama_engine() {
+        let mut config = ModelsConfig {
+            local_context_tokens: Some(32768),
+            ..ModelsConfig::default()
+        };
+        assert_eq!(config.ollama_num_ctx_declaration(), Some(32768));
+        config.local_engine = Some("ollama".to_string());
+        assert_eq!(config.ollama_num_ctx_declaration(), Some(32768));
+        config.local_engine = Some("openai_compatible".to_string());
+        assert_eq!(config.ollama_num_ctx_declaration(), None);
     }
 }

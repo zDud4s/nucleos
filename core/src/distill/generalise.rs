@@ -14,9 +14,9 @@ use chrono::{DateTime, Utc};
 use sqlx::{Row, SqlitePool};
 
 use self::plan::{
-    CLUSTER_THRESHOLD, Candidate, GroupMemory, MAX_EVIDENCE, MAX_GROUP_SIZE,
-    MAX_PASS_GROUPS_PER_DAY, Member, Outcome, Placement, Reach, Seal, Subject, due, members_hash,
-    memory_key, order_groups, scope_for, seal_start, settle, stale_keys, subjects_of,
+    Candidate, GroupMemory, MAX_EVIDENCE, MAX_GROUP_SIZE, MAX_PASS_GROUPS_PER_DAY, Member, Outcome,
+    Placement, Reach, Seal, Subject, due, members_hash, memory_key, order_groups, scope_for,
+    seal_start, settle, stale_keys, subjects_of,
 };
 use super::extract;
 use crate::embed::Embedder;
@@ -44,12 +44,14 @@ pub(crate) async fn form_groups(
     model: &str,
     now: DateTime<Utc>,
 ) -> sqlx::Result<Vec<Group>> {
+    // `k.trial = 0`: only the permanent is generalised (spec §7.2).
     let rows = sqlx::query(
         "SELECT k.id, k.scope_kind, k.scope_id, k.evidence, k.title, k.body FROM knowledge k
           WHERE k.source = 'distiller' AND k.created_at >= ? AND k.scope_kind <> 'machine'
             AND (k.status IN ('active', 'proposed')
                  OR (k.scope_kind = 'observation' AND k.status = 'observed'))
             AND COALESCE(k.distill_cause, '') <> 'generalised'
+            AND k.trial = 0
             AND NOT EXISTS (SELECT 1 FROM knowledge_events e
                              WHERE e.knowledge_id = k.id AND e.note = 'quoted_owner_text')
           ORDER BY k.id",
@@ -78,7 +80,7 @@ pub(crate) async fn form_groups(
     let clusters = crate::embed::cluster::cluster(
         &items,
         crate::embed::cluster::Params {
-            threshold: CLUSTER_THRESHOLD,
+            threshold: crate::embed::Thresholds::for_model(model).generalise_cluster,
             min_size: 1,
             max_size: MAX_GROUP_SIZE,
         },
@@ -125,8 +127,6 @@ pub(crate) struct NearNote {
     pub cosine: f32,
 }
 
-/// A note must be this close to a group's centroid to count: the grouping threshold (spec 5.2).
-pub(crate) const NOTE_FLOOR: f32 = CLUSTER_THRESHOLD;
 /// At most this many notes per group; a guess until there is data.
 pub(crate) const MAX_NOTES_PER_GROUP: usize = 5;
 
@@ -137,7 +137,8 @@ pub(crate) async fn notes_near(pool: &SqlitePool, group: &Group, model: &str) ->
         pool,
         model,
         &group.centroid,
-        NOTE_FLOOR,
+        // A note must be this close to a group's centroid to count: the grouping threshold (spec 5.2).
+        crate::embed::Thresholds::for_model(model).generalise_cluster,
         MAX_NOTES_PER_GROUP,
     )
     .await
@@ -327,6 +328,7 @@ pub(crate) async fn write_lesson(
         .await
         .ok();
     let model = embedder.model();
+    let thresholds = crate::embed::Thresholds::for_model(model);
     let member_ids: Vec<i64> = group.members.iter().map(|m| m.id).collect();
     let projects: BTreeSet<String> = group
         .members
@@ -366,9 +368,10 @@ pub(crate) async fn write_lesson(
             )
             .await?
         {
-            if similarity >= super::SIM_SAME {
+            if similarity >= thresholds.sim_same {
                 hit = Some(id);
-            } else if similarity >= super::SIM_NEAR && best.is_none_or(|(_, top)| similarity > top)
+            } else if similarity >= thresholds.sim_near
+                && best.is_none_or(|(_, top)| similarity > top)
             {
                 best = Some((id, similarity));
             }

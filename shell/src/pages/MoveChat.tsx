@@ -17,7 +17,7 @@ import { pairedMachine, type MachineId } from "../data/machineStore";
 import { useMachines, withMachine } from "../data/machines";
 import { requestNativeStepUp } from "../remote/nativeTransport";
 import { isRemote } from "../remote/host";
-import { Button, ErrorNote, Modal, Select } from "../ui";
+import { Button, ErrorNote, Modal, Select, Tip, Radio, StateView } from "../ui";
 
 type Project = { project_root: string | null; remote?: string | null };
 type When = "after_turn" | "now";
@@ -469,7 +469,7 @@ export function MoveChatDialog({
       }
     >
       <div className="chats-helpers">
-        <p>The current turn can finish; messages already queued move with this chat.</p>
+        <Tip name="About moving" tip="The current turn can finish; messages already queued move with this chat." />
         {originProblem !== null && <ErrorNote>{originProblem}</ErrorNote>}
         <label>
           Move to
@@ -477,12 +477,14 @@ export function MoveChatDialog({
             {destinations.map((machine) => <option key={machine.id} value={machine.id} disabled={!machine.reachable}>{machine.name}</option>)}
           </Select>
         </label>
-        {destinations.length === 0 && cwd !== null && <p>No other reachable machine has this chat's project.</p>}
+        {destinations.length === 0 && cwd !== null && (
+          <StateView kind="empty" size="inline" title="No other machine can take this chat" detail="None reachable has its project" />
+        )}
         {preview?.running === true && (
           <fieldset disabled={busy}>
             <legend>Running turn</legend>
-            <label><input type="radio" checked={when === "after_turn"} onChange={() => setWhen("after_turn")} /> Let it finish; new messages wait and move in the queue.</label>
-            <label><input type="radio" checked={when === "now"} onChange={() => setWhen("now")} /> Move now and cut the running turn.</label>
+            <label title="New messages wait and move in the queue"><Radio checked={when === "after_turn"} onChange={() => setWhen("after_turn")} /> Let it finish</label>
+            <label title="Cuts the running turn"><Radio checked={when === "now"} onChange={() => setWhen("now")} /> Move now</label>
           </fieldset>
         )}
         {preview !== null && <TransferNotes preview={preview} />}
@@ -496,8 +498,10 @@ export function MoveChatDialog({
 
 export function TransferNotes({ preview }: { preview: ChatTransferPreview }) {
   return <>
-    <h2>Before you move</h2>
-    <p>A running turn can finish first. While the move is frozen, new messages are refused until it arrives.</p>
+    <h2>
+      Before you move
+      <Tip name="About the freeze" tip="A running turn can finish first. While the move is frozen, new messages are refused until it arrives." />
+    </h2>
     <h3>What stops</h3>
     {preview.will_stop.length === 0 ? <p>Nothing else will stop.</p> : <ul>{preview.will_stop.map((item) => <li key={item}>{item}</li>)}</ul>}
     <h3>What stays behind</h3>

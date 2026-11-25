@@ -124,9 +124,27 @@ run() {
 #                               worktrees (see scripts/heavy.py `with_target_dir`).
 #   NUCLEOS_GATE_JOBS           cargo `-j` (build parallelism).
 #   NUCLEOS_GATE_TEST_THREADS   `--test-threads` for nextest / the libtest binaries.
+#   NUCLEOS_GATE_SKIP_CLIPPY    `1` skips the `core: clippy` step. Only the verify executor sets it,
+#                               on a test unit whose check unit passed for the same tree
+#                               (core/src/verify/skip_clippy.rs); every other caller keeps clippy.
 # gate_build_args sets `gate_args` (flags for a compiling subcommand), gate_threads sets `gate_tt`.
+# gate_seed_target: a cold warm target dir (no `debug/` yet) gets the registry crates' fingerprints
+# and artifacts from a recent sibling (scripts/gate_seed.py), so ~290 dependencies do not recompile
+# in every new worktree. Once per gate, fail-open, NUCLEOS_GATE_SEED=0 turns it off.
+gate_seed_target() {
+  [ -n "${NUCLEOS_TARGET_DIR:-}" ] || return 0
+  [ -z "${gate_seed_done:-}" ] || return 0
+  gate_seed_done=1
+  [ "${NUCLEOS_GATE_SEED:-}" != 0 ] || return 0
+  local seed_py
+  if [ "${OS:-}" = Windows_NT ]; then seed_py="${NUCLEOS_HEAVY_PYTHON:-python}"; else seed_py="${NUCLEOS_HEAVY_PYTHON:-python3}"; fi
+  "$seed_py" "$repo_root/scripts/gate_seed.py" "$NUCLEOS_TARGET_DIR" || true
+  return 0
+}
+
 gate_build_args() {
   gate_args=()
+  gate_seed_target
   [ -n "${NUCLEOS_TARGET_DIR:-}" ] && gate_args+=(--target-dir "$NUCLEOS_TARGET_DIR")
   [ -n "${NUCLEOS_GATE_JOBS:-}" ] && gate_args+=(-j "$NUCLEOS_GATE_JOBS")
   return 0
@@ -492,7 +510,13 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   run "core: fmt"    . cargo fmt --all -- --check
   # `cargo fmt` compiles nothing and takes no --target-dir, so it needs no flag.
   gate_build_args
-  run "core: clippy" . cargo clippy ${gate_args[@]+"${gate_args[@]}"} ${gate_clippy_pkgs[@]+"${gate_clippy_pkgs[@]}"} --all-targets -- -D warnings
+  # NUCLEOS_GATE_SKIP_CLIPPY=1: the verify executor sets it on a test unit whose group's check unit
+  # (the same clippy) already passed for this very tree; running it again costs ~6.5 minutes twice.
+  if [ "${NUCLEOS_GATE_SKIP_CLIPPY:-}" = 1 ]; then
+    echo "core: clippy skipped: the check unit already passed for this tree"
+  else
+    run "core: clippy" . cargo clippy ${gate_args[@]+"${gate_args[@]}"} ${gate_clippy_pkgs[@]+"${gate_clippy_pkgs[@]}"} --all-targets -- -D warnings
+  fi
   # Every target (lib, bin, tests/): `--lib` alone would skip the binary's http.rs tests. And every
   # selected workspace crate under core/ (all four unless NUCLEOS_GATE_CRATES narrowed it, see
   # above): `-p nucleos-core` alone would skip the modules moved down to core/crates/nucleos-base,
@@ -590,11 +614,20 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
   #
   # Guarded on shell/dist because `tauri::generate_context!()` embeds the built frontend at COMPILE
   # time: without it the crate does not compile, and the gate would report a Rust failure for a
-  # missing frontend. A fresh clone has to build the frontend once before the Rust side will build.
+  # missing frontend. shell/dist is gitignored, so a fresh clone or worktree has none: the gate builds
+  # it here (`npm ci` first if node_modules is absent) and only a failed build is a failure.
+  # Whether the branch touches shell/ at all is decided upstream: scripts/gate-diff.sh selects the
+  # tauri target only for such a diff.
   if [ ! -d shell/dist ]; then
-    echo "shell/dist missing — run (cd shell && npm run build) first; src-tauri embeds it at compile time" >&2
-    failures="$failures  shell/src-tauri: frontend not built"$'\n'
-  else
+    if [ ! -d shell/node_modules ]; then
+      run "shell/src-tauri: npm ci" shell npm ci
+    fi
+    run "shell/src-tauri: frontend build" shell npm run build
+    if [ ! -d shell/dist ] && [ -z "$failures" ]; then
+      failures="$failures  shell/src-tauri: frontend build failed"$'\n'
+    fi
+  fi
+  if [ -d shell/dist ]; then
     run "shell/src-tauri: fmt"    shell/src-tauri cargo fmt --all -- --check
     run "shell/src-tauri: clippy" shell/src-tauri cargo clippy --all-targets -- -D warnings
     run "shell/src-tauri: test"   shell/src-tauri cargo test
@@ -632,8 +665,10 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
   else
     run "hooks: filter"   . "$py" scripts/test-hook-filter.py
     run "hooks: conductor" . "$py" scripts/test-conductor-hook.py
+    run "hooks: agent model" . "$py" scripts/test-agent-model-hook.py
     run "gates: summary"  . "$py" scripts/test-gates-summary.py
     run "gates: own target" . "$py" scripts/test-own-cargo-target.py
+    run "gates: warm seed" . "$py" scripts/test-gate-seed.py
     run "gates: build slot" . "$py" scripts/test-build-slot.py
     run "daemon: from copy" . "$py" scripts/test-run-daemon.py
     # Hermetic like its neighbours: the network is behind one seam the test swaps out, so this

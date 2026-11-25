@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use super::{Closer, NewTask, Reporter, TaskKey, TaskKind, TaskRow};
-use super::{keys, offers, store};
+use super::{keys, offers, report_gate, store};
 use crate::execution::vcs::Op;
 
 /// Opens the ticket for `key`, or adds one more report to the live one: the same problem seen twice
@@ -27,6 +27,36 @@ pub async fn open_machine_ticket(
     now: DateTime<Utc>,
 ) -> sqlx::Result<TaskRow> {
     let report_text = title.clone();
+    open_machine_ticket_reporting(
+        pool,
+        project_id,
+        key,
+        title,
+        report_text,
+        detail,
+        hint_paths,
+        now,
+    )
+    .await
+}
+
+/// [`open_machine_ticket`] with its own report text, for a ticket whose launch goal needs more than
+/// the title (the goal is built from the title and the stored reports only).
+#[allow(clippy::too_many_arguments)]
+async fn open_machine_ticket_reporting(
+    pool: &SqlitePool,
+    project_id: &str,
+    key: TaskKey,
+    title: String,
+    report_text: String,
+    detail: Value,
+    hint_paths: Vec<String>,
+    now: DateTime<Utc>,
+) -> sqlx::Result<TaskRow> {
+    // The daemon re-detects the same problem every tick: the gate holds back a repeat (spec §6).
+    if let Some(held) = report_gate::gate(pool, project_id, &key, &detail, now).await? {
+        return Ok(held);
+    }
     let new = NewTask {
         key,
         kind: TaskKind::Incident,
@@ -83,6 +113,7 @@ struct EscalatedMerge {
     args: String,
     resolution_attempts: i64,
     live: bool,
+    state: String,
 }
 
 /// The escalated merges of one `(project, source, target)`.
@@ -91,6 +122,8 @@ struct ConflictGroup {
     request_ids: Vec<i64>,
     attempts: i64,
     any_live: bool,
+    /// `status/resolution_run_id` of each request: the resolver state the `sig` hashes.
+    states: Vec<String>,
 }
 
 /// Opens (or reports again) `conflict:<source>-><target>` for every escalated merge the resolver
@@ -114,7 +147,8 @@ pub async fn open_conflict_tickets(
                     SELECT 1 FROM runs
                      WHERE runs.id = conflict.resolution_run_id
                        AND runs.status IN ('running', 'awaiting_approval')
-                ) AS live
+                ) AS live,
+                conflict.status || '/' || COALESCE(conflict.resolution_run_id, 0) AS state
            FROM vcs_requests AS conflict
           WHERE conflict.status = 'escalated'
             AND conflict.op = 'merge'
@@ -146,6 +180,7 @@ pub async fn open_conflict_tickets(
         group.request_ids.push(row.id);
         group.attempts = group.attempts.max(row.resolution_attempts);
         group.any_live |= row.live;
+        group.states.push(row.state);
     }
     let mut reported = 0;
     for ((project_id, source, target), group) in groups {
@@ -158,12 +193,26 @@ pub async fn open_conflict_tickets(
             tracing::warn!(%source, %target, "tasks: a conflict whose branches make no ticket key");
             continue;
         };
+        // The branch shas are not known here (no repo access): the sig hashes the resolver state.
+        let ids = format!("{:?}", group.request_ids);
+        let attempts = group.attempts.to_string();
+        let live = group.any_live.to_string();
+        let mut parts = vec![
+            project_id.as_str(),
+            source.as_str(),
+            target.as_str(),
+            ids.as_str(),
+            attempts.as_str(),
+            live.as_str(),
+        ];
+        parts.extend(group.states.iter().map(String::as_str));
+        let sig = report_gate::sig_of(&parts);
         open_machine_ticket(
             pool,
             &project_id,
             key,
             format!("merge {source} into {target} conflicts and the resolver gave up"),
-            json!({ "request_ids": group.request_ids, "attempts": group.attempts }),
+            json!({ "request_ids": group.request_ids, "attempts": group.attempts, "sig": sig }),
             Vec::new(),
             now,
         )
@@ -171,6 +220,35 @@ pub async fn open_conflict_tickets(
         reported += 1;
     }
     Ok(reported)
+}
+
+/// Opens `conflict:<source>-><target>` for a tree landing that conflicts and that no resolver took
+/// within the grace. The detail carries the landing's `request_id`; the same request seen again
+/// adds no new report (`sig`). Fail-soft on keys: branches that make no key open nothing.
+pub async fn open_landing_conflict(
+    pool: &SqlitePool,
+    project_id: &str,
+    source: &str,
+    target: &str,
+    request_id: i64,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let Some(key) = conflict_key(source, target) else {
+        return Ok(false);
+    };
+    let ids = format!("[{request_id}]");
+    let sig = report_gate::sig_of(&[project_id, source, target, ids.as_str()]);
+    open_machine_ticket(
+        pool,
+        project_id,
+        key,
+        format!("landing {source} into {target} conflicts and no resolver took it"),
+        json!({ "request_ids": [request_id], "request_id": request_id, "sig": sig }),
+        Vec::new(),
+        now,
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Closes `conflict:<source>-><target>` after a merge of exactly those branches succeeded.
@@ -186,6 +264,68 @@ pub async fn close_conflict(
         return Ok(false);
     };
     close_machine_ticket(pool, project_id, &key, "merge succeeded", now).await
+}
+
+/// The `(project, source, target)` of the merge request `request_id`, when it is a merge.
+pub async fn merge_of_request(
+    pool: &SqlitePool,
+    request_id: i64,
+) -> sqlx::Result<Option<(String, String, String)>> {
+    let row: Option<(String, String, String)> =
+        sqlx::query_as("SELECT project_id, op, args FROM vcs_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(
+        row.and_then(|(project, op, args)| match Op::from_stored(&op, &args) {
+            Ok(Op::Merge { source, target }) => Some((
+                project,
+                source.as_str().to_owned(),
+                target.as_str().to_owned(),
+            )),
+            _ => None,
+        }),
+    )
+}
+
+/// Opens `conflict:<source>-><target>` for one landing the tree gave up waiting on a resolver for.
+/// It runs before the row is settled (a settled row is no longer an escalated merge, so
+/// [`open_conflict_tickets`] would never see it). `false` when the request is not a merge.
+pub async fn open_land_conflict(
+    pool: &SqlitePool,
+    request_id: i64,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let Some((project_id, source, target)) = merge_of_request(pool, request_id).await? else {
+        return Ok(false);
+    };
+    let Some(key) = conflict_key(&source, &target) else {
+        return Ok(false);
+    };
+    let sig = report_gate::sig_of(&[project_id.as_str(), source.as_str(), target.as_str()]);
+    open_machine_ticket(
+        pool,
+        &project_id,
+        key,
+        format!("landing {source} into {target} conflicts and no resolver took it"),
+        json!({ "request_ids": [request_id], "landing": true, "sig": sig }),
+        Vec::new(),
+        now,
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Closes the conflict ticket of the landing request `request_id` once it landed.
+pub async fn close_land_conflict(
+    pool: &SqlitePool,
+    request_id: i64,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let Some((project_id, source, target)) = merge_of_request(pool, request_id).await? else {
+        return Ok(false);
+    };
+    close_conflict(pool, &project_id, &source, &target, now).await
 }
 
 /// `group` as the crate part of a `fmt:` key: lowercased, and every character outside
@@ -341,6 +481,124 @@ pub async fn close_release_diverged(
     now: DateTime<Utc>,
 ) -> sqlx::Result<bool> {
     close_machine_ticket(pool, project_id, &release_diverged_key(), note, now).await
+}
+
+/// The key `remote-diverged:<branch>`.
+pub fn remote_diverged_key(branch: &str) -> TaskKey {
+    TaskKey::remote_diverged(branch)
+}
+
+/// Opens (or reports again) the `remote-diverged:<branch>` ticket: an automation's push found the
+/// remote branch on a history that neither contains nor is contained by the local green sha. Never
+/// auto-launched and never forced over; the owner decides which history wins. `detail` carries
+/// `branch`, `remote`, `local_sha` and `remote_sha`; a non-object is kept under `detail.detail`.
+pub async fn open_remote_diverged_ticket(
+    pool: &SqlitePool,
+    project_id: &str,
+    branch: &str,
+    detail: Value,
+    now: DateTime<Utc>,
+) -> sqlx::Result<TaskRow> {
+    let fields = match detail {
+        Value::Object(fields) => fields,
+        Value::Null => serde_json::Map::new(),
+        other => {
+            let mut fields = serde_json::Map::new();
+            fields.insert("detail".to_owned(), other);
+            fields
+        }
+    };
+    open_machine_ticket(
+        pool,
+        project_id,
+        remote_diverged_key(branch),
+        format!("the remote branch {branch} diverged from the local green sha"),
+        Value::Object(fields),
+        Vec::new(),
+        now,
+    )
+    .await
+}
+
+/// Closes the live `remote-diverged:<branch>` ticket by resolution. `false` when there is none.
+pub async fn close_remote_diverged(
+    pool: &SqlitePool,
+    project_id: &str,
+    branch: &str,
+    note: &str,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    close_machine_ticket(pool, project_id, &remote_diverged_key(branch), note, now).await
+}
+
+/// The key `ci-red:<branch>`; `None` for an empty branch.
+pub fn ci_red_key(branch: &str) -> Option<TaskKey> {
+    TaskKey::ci_red(branch)
+}
+
+/// Opens (or reports again) the `ci-red:<branch>` ticket: the CI of a pushed sha finished red. One
+/// live ticket per branch. The title is fixed and never carries log text; `detail` is kept as is
+/// (a non-object is kept under `detail.detail`).
+pub async fn open_ci_red_ticket(
+    pool: &SqlitePool,
+    project_id: &str,
+    branch: &str,
+    title: String,
+    detail: Value,
+    now: DateTime<Utc>,
+) -> sqlx::Result<TaskRow> {
+    let report_text = title.clone();
+    open_ci_red_ticket_reporting(pool, project_id, branch, title, report_text, detail, now).await
+}
+
+/// [`open_ci_red_ticket`] with its own report text: the launch goal carries the title and the reports,
+/// so the sha, run and failed jobs the agent needs go here (never the log: that stays in `detail`).
+pub async fn open_ci_red_ticket_reporting(
+    pool: &SqlitePool,
+    project_id: &str,
+    branch: &str,
+    title: String,
+    report_text: String,
+    detail: Value,
+    now: DateTime<Utc>,
+) -> sqlx::Result<TaskRow> {
+    let key = ci_red_key(branch).ok_or_else(|| {
+        sqlx::Error::Protocol(format!("empty branch for a ci-red ticket: '{branch}'"))
+    })?;
+    let detail = match detail {
+        Value::Null => Value::Object(serde_json::Map::new()),
+        object @ Value::Object(_) => object,
+        other => {
+            let mut fields = serde_json::Map::new();
+            fields.insert("detail".to_owned(), other);
+            Value::Object(fields)
+        }
+    };
+    open_machine_ticket_reporting(
+        pool,
+        project_id,
+        key,
+        title,
+        report_text,
+        detail,
+        Vec::new(),
+        now,
+    )
+    .await
+}
+
+/// Closes the live `ci-red:<branch>` ticket by resolution. `false` when there is none.
+pub async fn close_ci_red_ticket(
+    pool: &SqlitePool,
+    project_id: &str,
+    branch: &str,
+    note: &str,
+    now: DateTime<Utc>,
+) -> sqlx::Result<bool> {
+    let Some(key) = ci_red_key(branch) else {
+        return Ok(false);
+    };
+    close_machine_ticket(pool, project_id, &key, note, now).await
 }
 
 /// Why the target moved without the queue: a write the hook did not see (`Violation`) or one it
@@ -537,23 +795,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_ticks_open_one_ticket_with_two_reports() {
+    async fn two_ticks_with_the_same_resolver_state_open_one_ticket_with_one_report() {
         let pool = crate::testdb::fresh_pool().await;
         escalated(&pool, "feat/x", "master", MAX).await;
-        open_conflict_tickets(&pool, MAX, Utc::now()).await.unwrap();
-        open_conflict_tickets(&pool, MAX, Utc::now()).await.unwrap();
+        let now = Utc::now();
+        open_conflict_tickets(&pool, MAX, now).await.unwrap();
+        open_conflict_tickets(&pool, MAX, now + Duration::minutes(11))
+            .await
+            .unwrap();
         assert_eq!(ticket_count(&pool).await, 1);
         let ticket = live_conflict(&pool, "feat/x", "master")
             .await
             .expect("a live conflict ticket");
-        assert_eq!(ticket.report_count, 2);
+        assert_eq!(ticket.report_count, 1, "an unchanged sig is not a report");
+        assert!(ticket.detail["sig"].is_string());
+        assert!(ticket.detail["last_seen_at"].is_string());
         let reports: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM task_claim_reports WHERE task_id = ?")
                 .bind(ticket.id)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(reports, 2);
+        assert_eq!(reports, 1);
+    }
+
+    #[tokio::test]
+    async fn a_changed_resolver_state_reports_again_after_the_gap() {
+        let pool = crate::testdb::fresh_pool().await;
+        escalated(&pool, "feat/x", "master", MAX).await;
+        let now = Utc::now();
+        open_conflict_tickets(&pool, MAX, now).await.unwrap();
+        escalated(&pool, "feat/x", "master", MAX).await;
+        open_conflict_tickets(&pool, MAX, now + Duration::minutes(1))
+            .await
+            .unwrap();
+        let soon = live_conflict(&pool, "feat/x", "master").await.unwrap();
+        assert_eq!(soon.report_count, 1, "a new sig still waits for the gap");
+        open_conflict_tickets(&pool, MAX, now + Duration::minutes(11))
+            .await
+            .unwrap();
+        let later = live_conflict(&pool, "feat/x", "master").await.unwrap();
+        assert_eq!(later.report_count, 2);
     }
 
     #[tokio::test]
@@ -704,7 +986,7 @@ mod tests {
             "master",
             DirectWriteKind::Violation,
             json!({ "old": "b2", "new": "c3" }),
-            now,
+            now + Duration::minutes(11),
         )
         .await
         .unwrap();
@@ -757,7 +1039,7 @@ mod tests {
             &pool,
             "proj",
             json!({ "release": "master", "green": "c3" }),
-            now,
+            now + Duration::minutes(11),
         )
         .await
         .unwrap();
@@ -788,6 +1070,129 @@ mod tests {
                 .await
                 .unwrap(),
             "nothing left to close"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ci_red_ticket_is_one_per_branch_and_closes() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 15, 10, 0, 0).unwrap();
+        let title = "CI is red on master".to_owned();
+        let first = open_ci_red_ticket(
+            &pool,
+            "proj",
+            "master",
+            title.clone(),
+            json!({ "auto_fix": true }),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.key.as_str(), "ci-red:master");
+        assert!(first.key.is_machine());
+        let again = open_ci_red_ticket(
+            &pool,
+            "proj",
+            "master",
+            title,
+            json!({ "auto_fix": true }),
+            now + Duration::minutes(11),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.id, first.id, "one ticket per branch");
+        let live = store::live_by_key(&pool, "proj", &ci_red_key("master").unwrap(), now)
+            .await
+            .unwrap()
+            .expect("the ticket is live");
+        assert_eq!(live.report_count, 2);
+        let other = open_ci_red_ticket(
+            &pool,
+            "proj",
+            "fix/x",
+            "CI is red on fix/x".to_owned(),
+            json!({}),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_ne!(other.id, first.id, "another branch is another ticket");
+        assert!(
+            close_ci_red_ticket(&pool, "proj", "master", "green again", now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !close_ci_red_ticket(&pool, "proj", "master", "again", now)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_ci_red_after_the_close_is_a_new_ticket() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 15, 10, 0, 0).unwrap();
+        let open = || {
+            open_ci_red_ticket(
+                &pool,
+                "proj",
+                "master",
+                "CI is red on master".to_owned(),
+                json!({ "auto_fix": true }),
+                now,
+            )
+        };
+        let first = open().await.unwrap();
+        assert!(
+            close_ci_red_ticket(&pool, "proj", "master", "green", now)
+                .await
+                .unwrap()
+        );
+        let second = open().await.unwrap();
+        assert_ne!(second.id, first.id, "a closed ticket is never reopened");
+        assert_eq!(
+            second.key, first.key,
+            "same key, so the history still counts"
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_remote_diverged_twice_is_one_ticket_with_two_reports() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 15, 10, 0, 0).unwrap();
+        let detail = |remote_sha: &str| json!({ "branch": "master", "remote": "origin", "local_sha": "a1", "remote_sha": remote_sha });
+        let first = open_remote_diverged_ticket(&pool, "proj", "master", detail("r1"), now)
+            .await
+            .unwrap();
+        assert_eq!(first.key.as_str(), "remote-diverged:master");
+        assert!(first.key.is_machine());
+        assert_eq!(first.detail["remote_sha"], json!("r1"));
+        let again = open_remote_diverged_ticket(
+            &pool,
+            "proj",
+            "master",
+            detail("r2"),
+            now + Duration::minutes(11),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.id, first.id, "one ticket per branch");
+        let live = store::live_by_key(&pool, "proj", &remote_diverged_key("master"), now)
+            .await
+            .unwrap()
+            .expect("the ticket is live");
+        assert_eq!(live.report_count, 2);
+        assert_eq!(ticket_count(&pool).await, 1);
+        assert!(
+            close_remote_diverged(&pool, "proj", "master", "pushed", now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !close_remote_diverged(&pool, "proj", "master", "again", now)
+                .await
+                .unwrap()
         );
     }
 }

@@ -1,14 +1,14 @@
 # Run the daemon from a COPY of its binaries, so no cargo target dir is ever held open.
 #
 # Why: `cargo run -p nucleos-daemon` keeps <target>/debug/nucleos-core.exe (and the
-# *-sidecar.exe beside it) open for as long as the daemon lives, and on Windows every other
+# nucleos-<name>.exe beside it) open for as long as the daemon lives, and on Windows every other
 # cargo build or test that relinks that path then fails with "os error 5". That pushed sessions
 # onto private target dirs, which is what saturated CPU and disk on 2026-10-01. Running a copy
 # leaves the target dir rebuildable while the daemon runs.
 #
 # What is copied, and why all of it: only the sidecars are resolved relative to current_exe()
-# (core/src/sidecar.rs, binary_in: $NUCLEOS_SIDECAR_DIR/<name>-sidecar.exe, else beside the
-# exe). So every *-sidecar.exe goes next to the daemon, and NUCLEOS_SIDECAR_DIR is cleared for
+# (core/src/sidecar.rs, binary_in: $NUCLEOS_SIDECAR_DIR/nucleos-<name>.exe, else beside the
+# exe). So every nucleos-<name>.exe goes next to the daemon, and NUCLEOS_SIDECAR_DIR is cleared for
 # the child so they resolve beside the copy and not in the target dir.
 #
 # Why the runtime path is STABLE (no versioned copy dirs): a primary daemon re-registers the
@@ -23,14 +23,15 @@
 # daemon it starts would hold a broker token and a target slot for as long as it lives, and
 # inherit that slot's CARGO_TARGET_DIR into every build it runs.
 #
-# This script never kills anything. If the daemon is already running from the copy, it refuses
-# (exit 3) and says so; stopping it is the owner's decision. When only `--mcp-tools` servers hold
-# the copy (stdio MCP servers other Claude sessions spawned; the daemon is then already stopped),
-# it does not refuse and does not touch them: Windows lets a running image be RENAMED though not
-# overwritten or deleted, so each held file is moved aside to <name>.old-<stamp>-<pid> in the same
-# dir and fresh files are staged. The servers keep running from the renamed image, new sessions get
-# the new exe, and a later run sweeps the *.old-* files nothing holds any more. If a rename fails,
-# it falls back to the exit-3 refusal.
+# This script never kills anything. If the daemon (nucleos-core.exe, not the shell or a sidecar,
+# which get their own exit-3 message) is running from the copy, it refuses (exit 3) and says so (a
+# running shell or sidecar is named the same way); stopping it is the owner's decision. When only
+# `--mcp-tools` servers hold the copy (stdio MCP servers other Claude sessions spawned; the daemon
+# is then already stopped), it does not refuse and does not touch them: Windows lets a running image
+# be RENAMED though not overwritten or deleted, so each held file is moved aside to
+# <name>.old-<stamp>-<pid> in the same dir and fresh files are staged. The servers keep running from
+# the renamed image, new sessions get the new exe, and a later run sweeps the *.old-* files nothing
+# holds any more. If a rename fails, it falls back to the exit-3 refusal.
 #
 # -Stage: for a daemon that is already running. Builds, then copies the fresh nucleos-core.exe to
 # <RunDir>\nucleos-core.next.exe and stops; the running daemon, its sidecars and its remote shell
@@ -118,8 +119,12 @@ if ((Test-Path -LiteralPath $RunDir) -and -not $Stage) {
     foreach ($old in @(Get-ChildItem -LiteralPath $RunDir -File -Filter '*.exe.old-*' -ErrorAction SilentlyContinue)) {
         try { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction Stop } catch { }
     }
+    # nucleos-shell.exe is staged by scripts/update-shell.ps1, never overwritten here: a running
+    # shell holds only its own image, so it does not block a daemon restart.
+    # A *.old.exe is a backup copy nothing stages over, so whoever holds it never blocks a restart.
     $candidates = @(Get-ChildItem -LiteralPath $RunDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ieq 'nucleos-core.exe' -or $_.Name -like '*-sidecar.exe' })
+        Where-Object { $_.Name -ine 'nucleos-shell.exe' -and $_.Name -notlike '*.old.exe' -and
+            ($_.Name -ieq 'nucleos-core.exe' -or $_.Name -like 'nucleos-*.exe' -or $_.Name -like '*-sidecar.exe') })
     foreach ($f in $candidates) {
         try {
             $h = [IO.File]::Open($f.FullName, 'Open', 'ReadWrite', 'None')
@@ -135,10 +140,18 @@ if ($held.Count -gt 0) {
     # (see the header) instead of refusing.
     $daemons = @()
     $tools = @()
+    $others = @()
     foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)) {
         $path = $p.ExecutablePath
         if (-not $path -or -not ($held | Where-Object { $_ -ieq $path })) { continue }
-        if ([string]$p.CommandLine -match '(^|\s)--mcp-tools(\s|$)') { $tools += $p } else { $daemons += $p }
+        if ([string]$p.CommandLine -match '(^|\s)--mcp-tools(\s|$)') { $tools += $p }
+        elseif ((Split-Path -Leaf $path) -ieq 'nucleos-core.exe') { $daemons += $p }
+        else { $others += $p }   # the Tauri shell or a sidecar: holds the dir, but is not the daemon
+    }
+    if ($daemons.Count -eq 0 -and $others.Count -gt 0) {
+        $names = @($others | ForEach-Object { "$(Split-Path -Leaf $_.ExecutablePath) is running from $RunDir (pid $($_.ProcessId)); " +
+            "close it first -- Stop-Process -Id $($_.ProcessId)" }) -join '; '
+        Fail 3 "$names. Nothing was built or copied."
     }
     # Every held file needs a --mcp-tools owner; one held by something unidentified is refused.
     $unowned = @($held | Where-Object { $h1 = $_; -not ($tools | Where-Object { $_.ExecutablePath -ieq $h1 }) })
@@ -148,8 +161,10 @@ if ($held.Count -gt 0) {
     }
     else {
         $who = if ($daemons.Count -gt 0) { " (pid " + (@($daemons | ForEach-Object { $_.ProcessId }) -join ', ') + ")" } else { "" }
-        # `schtasks /End` is no use here: the task runs the daemon through `conhost --headless`, and
-        # /End kills only that conhost, leaving the daemon alive.
+        # The hint names the daemon's pid. (The task's own process is now the supervisor, so
+        # `schtasks /End` would also work, but only the supervisor would be killed first; its job
+        # object then takes the daemon down. Stop-Process on the daemon alone makes the supervisor
+        # restart it, so stop the supervisor's task for a real stop.)
         $stopHint = if ($daemons.Count -gt 0) {
             "Stop-Process -Id " + (@($daemons | ForEach-Object { $_.ProcessId }) -join ',')
         } else { "Stop-Process -Id <pid>" }
@@ -178,7 +193,7 @@ $out = Join-Path $TargetDir $BuildProfile
 if (-not $NoBuild) {
     Push-Location $RepoRoot
     try {
-        $cargoArgs = @('build', '-p', 'nucleos-daemon')
+        $cargoArgs = @('build', '-p', 'nucleos-daemon', '--target-dir', $TargetDir)
         if ($BuildProfile -eq 'release') { $cargoArgs += '--release' }
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -239,16 +254,21 @@ if ($moveAside.Count -gt 0) {
         ($moved -join ', ') + " and staging fresh")
 }
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
-$sidecars = @(Get-ChildItem -LiteralPath $out -Filter '*-sidecar.exe' -File)
+$sidecars = @(Get-ChildItem -LiteralPath $out -Filter 'nucleos-*.exe' -File |
+    Where-Object { $_.Name -notlike 'nucleos-core.*' -and $_.Name -ine 'nucleos-shell.exe' })
 Copy-Item -LiteralPath $core -Destination $RunDir -Force
 foreach ($s in $sidecars) { Copy-Item -LiteralPath $s.FullName -Destination $RunDir -Force }
+# Sidecars used to be <name>-sidecar.exe; drop copies an older run left behind (best effort).
+foreach ($old in @(Get-ChildItem -LiteralPath $RunDir -File -Filter '*-sidecar.exe' -ErrorAction SilentlyContinue)) {
+    try { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction Stop } catch { }
+}
 
 $srcDir = Join-Path $RepoRoot 'sidecars'
 if (Test-Path -LiteralPath $srcDir) {
     foreach ($d in @(Get-ChildItem -LiteralPath $srcDir -Directory)) {
         if (Test-Path -LiteralPath (Join-Path $d.FullName 'go.mod')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $out ($d.Name + '-sidecar.exe')))) {
-                [Console]::Error.WriteLine("run-daemon: WARNING: no $($d.Name)-sidecar.exe in $out; the supervisor will report it")
+            if (-not (Test-Path -LiteralPath (Join-Path $out ('nucleos-' + $d.Name + '.exe')))) {
+                [Console]::Error.WriteLine("run-daemon: WARNING: no nucleos-$($d.Name).exe in $out; the supervisor will report it")
             }
         }
     }
@@ -292,8 +312,8 @@ if ($NoStart) { exit 0 }
 # --- 5. start (foreground, like `cargo run`) ---------------------------------------------------
 
 # The daemon must not be a child of the agent session that ran this script: when that session
-# ends, a child daemon dies with it. The "NucleOS Daemon" logon task (conhost --headless
-# nucleos-core.exe --supervise) is the daemon's real parent, so when it exists and runs the staged
+# ends, a child daemon dies with it. The "NucleOS Daemon" logon task (nucleos-core.exe
+# --supervise, run directly: the supervisor is the root of the process tree) is the daemon's real parent, so when it exists and runs the staged
 # copy, start it through the task. The decision is a pure function, kept apart for testing.
 function Get-DaemonStartMode([bool]$TaskExists, [string]$TaskArguments, [string]$StagedExe, [bool]$Foreground) {
     if ($Foreground) { return 'direct-forced' }
@@ -314,7 +334,7 @@ if (-not $forceDirect) {
     }
     catch { $taskInfo = $null }
 }
-$taskArgs = if ($taskInfo) { [string](@($taskInfo.Actions | ForEach-Object { $_.Arguments }) -join ' ') } else { '' }
+$taskArgs = if ($taskInfo) { [string](@($taskInfo.Actions | ForEach-Object { ($_.Execute + ' ' + $_.Arguments) }) -join ' ') } else { '' }
 $mode = Get-DaemonStartMode ($null -ne $taskInfo) $taskArgs (Join-Path $RunDir 'nucleos-core.exe') $forceDirect
 if ($mode -eq 'task') {
     try {

@@ -44,6 +44,8 @@ export interface ProviderMarkProps {
    * its own default size.
    */
   size?: number;
+  /** `brand` paints the glyph in the provider's own hue (tokens); the default follows the text colour. */
+  tone?: "brand";
 }
 
 /**
@@ -64,11 +66,13 @@ export interface ProviderMarkProps {
  */
 const SIZE = 14;
 
-export function ProviderMark({ provider, size = SIZE }: ProviderMarkProps) {
-  const path = MARKS[provider.trim().toLowerCase()];
+export function ProviderMark({ provider, size = SIZE, tone }: ProviderMarkProps) {
+  const key = provider.trim().toLowerCase();
+  const path = MARKS[key];
   return (
     <svg
       className="ui-provider-mark"
+      data-brand={tone === "brand" ? (path === undefined ? "local" : key) : undefined}
       width={size}
       height={size}
       /* The source's own box. Every path here is drawn for 24x24, so the viewBox is the scale. */

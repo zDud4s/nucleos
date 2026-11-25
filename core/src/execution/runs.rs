@@ -7,12 +7,16 @@ use crate::search::{escape_like, fts_query};
 use crate::state::AppState;
 
 pub mod api;
+mod context_given;
 mod create;
 mod handoff;
 mod lifecycle;
+pub mod limit_brake;
+mod lineage;
 mod policy;
 mod resume;
 mod spawn;
+pub mod transient;
 pub(crate) mod verify_wake;
 
 pub use self::api::*;
@@ -1105,13 +1109,14 @@ pub mod tests {
         );
     }
 
-    /// A conflict whose worktree cannot be made counts an attempt but stays unclaimed, so the
-    /// resolver retries it while attempts remain: a transient failure (index.lock, a timeout) gets
-    /// another go. Request 513 in the field: its target `aut/integ` never existed, and with nothing
-    /// counted the resolver minted a failed run every minute; now it spends at most
-    /// `MAX_RESOLUTION_ATTEMPTS` and then goes to a person through the conflict ticket.
+    /// A conflict whose TARGET branch does not exist fails once and is settled, with every open
+    /// twin of it, so nothing retries. Request 513 in the field: its target `aut/integ` never
+    /// existed. The per-request attempt cap (`MAX_RESOLUTION_ATTEMPTS`) bounded only that one row,
+    /// and the same merge asked again arrived as a new row with fresh attempts: 39 identical
+    /// `worktree_provision_failed` lines in a day. A ref that is positively absent cannot appear
+    /// by retrying, so the request settles as `target-gone` instead of counting an attempt.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_conflict_whose_worktree_cannot_be_made_counts_an_attempt_and_stays_retryable() {
+    async fn a_conflict_whose_target_branch_is_missing_fails_once_and_settles_its_twins() {
         let _env_lock = crate::execution::worktree::test_env_lock();
         let wt_root = space_free_tempdir("nucleos-runs-wt-");
         let _env = WorktreeRootEnv::set(wt_root.path());
@@ -1119,6 +1124,9 @@ pub mod tests {
         let (_container, repo) = init_contained_repo("nucleos-runs-resolve-no-target-");
         let state = test_state().await;
         let request = escalated_merge(&state.pool, &repo).await;
+        // The same merge asked again: a fresh row, which used to bring fresh attempts.
+        let twin = escalated_merge(&state.pool, &repo).await;
+        assert_ne!(request, twin, "the same merge is admitted as a new row");
 
         let refused = create_resolution_run(
             &state,
@@ -1141,17 +1149,26 @@ pub mod tests {
         assert_eq!(
             resolution_run_id_of(&state.pool, request).await,
             None,
-            "the row stays unclaimed so the resolver can retry it"
+            "no resolution run owns the row: its tree was never born"
         );
-        let (attempts,): (i64,) =
-            sqlx::query_as("SELECT resolution_attempts FROM vcs_requests WHERE id = ?")
-                .bind(request)
+        for id in [request, twin] {
+            let (reason,): (Option<String>,) = sqlx::query_as(
+                "SELECT settled_reason FROM vcs_requests WHERE id = ? AND settled_at IS NOT NULL",
+            )
+            .bind(id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("a missing target settles the request and its twin");
+            assert_eq!(reason.as_deref(), Some("target-gone"));
+        }
+        let (failures,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM feed WHERE kind = 'worktree_provision_failed'")
                 .fetch_one(&state.pool)
                 .await
-                .expect("read the attempts back");
+                .expect("count the provisioning failures");
         assert_eq!(
-            attempts, 1,
-            "the failure counts toward the cap, so a permanent one cannot retry for ever"
+            failures, 1,
+            "the missing branch fails once, not once per request"
         );
     }
 
@@ -4028,6 +4045,44 @@ pub mod tests {
             Some(resume_run_id),
             "a superseded run must name the run that continues it"
         );
+    }
+
+    #[tokio::test]
+    async fn approve_resume_records_approval_approved_as_the_successor_reason() {
+        let (state, _runner) =
+            test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
+        let (original_run_id, proposal_id, _worktree_path) =
+            seed_resumable_action_approval(&state, Some("sess-a")).await;
+
+        resume_approved_run(&state, proposal_id).await.unwrap();
+
+        let reason: Option<String> =
+            sqlx::query_scalar("SELECT successor_reason FROM runs WHERE id = ?")
+                .bind(original_run_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(reason.as_deref(), Some("approval_approved"));
+    }
+
+    #[tokio::test]
+    async fn decline_records_approval_declined_as_the_successor_reason() {
+        let (state, runner) =
+            test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
+        let (proposal_id, _branch, _container) =
+            seed_real_worktree_approval(&state, "git push origin HEAD").await;
+        let paused = count(&state.pool, PAUSED).await;
+
+        decline_action(&state, proposal_id).await.unwrap();
+        wait_for_the_resume(&runner).await;
+
+        let reason: Option<String> =
+            sqlx::query_scalar("SELECT successor_reason FROM runs WHERE id = ?")
+                .bind(paused)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(reason.as_deref(), Some("approval_declined"));
     }
 
     #[tokio::test]
@@ -8946,7 +9001,7 @@ tests:
     /// readable. `off` refuses with 422 before the row exists; `shadow` reaches 400 and complains
     /// about the missing field, which is the door letting it through.
     #[tokio::test]
-    async fn uma_run_nao_vigiada_e_recusada_a_um_projecto_desligado() {
+    async fn an_unwatched_run_is_refused_to_a_switched_off_project() {
         let state = test_state().await;
         project_in_mode(&state.pool, "proj", "off").await;
 
@@ -8993,7 +9048,7 @@ tests:
     /// until a project is deliberately activated. If this test ever has to change, that is the
     /// decision being revisited, and it should be revisited out loud.
     #[tokio::test]
-    async fn um_projecto_em_shadow_ainda_pode_pedir_uma_run_de_worktree() {
+    async fn a_project_in_shadow_can_still_ask_for_a_worktree_run() {
         let state = test_state().await;
         project_in_mode(&state.pool, "proj", "shadow").await;
 
@@ -9037,7 +9092,7 @@ tests:
     /// narrowing is a line of code nothing defends, and the first person to "make it consistent"
     /// takes the shell's default mode away with it.
     #[tokio::test]
-    async fn uma_run_vigiada_nao_e_travada_por_um_projecto_desligado() {
+    async fn a_watched_run_is_not_blocked_by_a_switched_off_project() {
         let state = test_state().await;
         project_in_mode(&state.pool, "proj", "off").await;
 
@@ -11088,8 +11143,9 @@ tests:
         // are model names and ids, never transcript text. Four conversation fields join them: the
         // chat's id and title and two counts (turns, running_turns), never transcript text. Two more
         // name the conversation that launched the run (0195), an id and a title. One more names
-        // the pool account the run launched on (0274), or null.
-        assert_eq!(object.len(), 24);
+        // the pool account the run launched on (0274), or null. Two more, `job_id` and
+        // `tree_job_id`, are the ids of the job or tree the run belongs to, or null.
+        assert_eq!(object.len(), 26);
         for field in [
             "id",
             "project_id",
@@ -12074,6 +12130,7 @@ tests:
             agents: Vec::new(),
             append_system_prompt: Some("stand up straight".to_string()),
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             messages: None,
@@ -12197,6 +12254,8 @@ tests:
             cache_read_tokens: Some(20_000),
             num_turns: Some(3),
             context_fill: None,
+            initial_context: None,
+            tools_given: None,
             steerable: false,
             successor_run_id: None,
             chat_id: None,
@@ -12214,6 +12273,9 @@ tests:
             advised_effort: None,
             route_failed: None,
             account_id: None,
+            lineage: Vec::new(),
+            lineage_truncated: false,
+            part_of: None,
         }
         .with_prompt_budget();
 

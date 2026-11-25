@@ -7,6 +7,7 @@ import "../tailwind.css";
 import "../base.css";
 import "../ui.css";
 import "../app.css";
+import "../b2.css";
 import { createAppQueryClient } from "../app/queryClient";
 import { NotchWindow } from "../app/NotchWindow";
 import { windowKind } from "../app/notch-mode";
@@ -14,6 +15,7 @@ import { createAppRouter } from "../router";
 import { adoptStyleNonce } from "../lib/style-nonce";
 import { CHAT_HELD_ID, NOW, answer, answerText, refusal } from "./daemon";
 import { answerFleet } from "./fleet-live";
+import { answerStory, answerStoryFleet, storyActive } from "./story";
 import { holdMessage } from "../chats/held";
 
 /**
@@ -100,8 +102,14 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 
   // The fleet's stream, transcript and pins: a stream needs a Response of its own, which
   // `answer()` (plain data) cannot be.
-  const fleet = answerFleet(path);
+  // `?story=demo` is consulted first and answers only the routes it names (`story.ts`).
+  const story = storyActive();
+  const fleet = story ? (answerStoryFleet(path) ?? answerFleet(path)) : answerFleet(path);
   if (fleet !== null) return fleet;
+  const told = story ? answerStory(path) : undefined;
+  if (told !== undefined) {
+    return new Response(JSON.stringify(told), { status: 200, headers: { "content-type": "application/json" } });
+  }
 
   /*
     Three answers and not one, because the núcleo gives three. A refusal carries
@@ -143,6 +151,8 @@ const hover = params.get("hover");
 interface PreviewWindow {
   /** Set once the page has settled, so the driver shoots a finished frame and not a spinner. */
   ready: boolean;
+  /** Every path the router registers, as TanStack spells it (`/runs/$runId`); read by `scripts/screens.mjs`. */
+  routes?: string[];
 }
 
 declare global {
@@ -186,6 +196,8 @@ if (windowKind(window.location.search) === "notch") {
   );
 } else {
   const router = createAppRouter(path);
+  // The screens script takes its route list from here, so a new route is picked up without an edit.
+  window.__preview.routes = Object.keys(router.routesByPath);
   root.render(
     <QueryClientProvider client={queryClient}>
       <RouterProvider router={router} />

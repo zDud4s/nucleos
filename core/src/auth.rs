@@ -708,6 +708,8 @@ const REMOTE_ADMIN_SEGMENTS: &[&str] = &[
     "team-triggers",
     "teams",
     "themes",
+    // Admin-only on a paired device (tree decision queue: the owner answering from another machine).
+    "tree-decisions",
     "voice",
     "waiting",
     "web",
@@ -738,6 +740,7 @@ const REMOTE_DENIED_SEGMENTS: &[&str] = &[
     "backups",
     "browser",
     "capture-digests",
+    "central",
     "channels",
     "chats",
     "config",
@@ -806,6 +809,10 @@ const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
         "digests an agent session writes about its own capture",
     ),
     (
+        "central",
+        "the central role and node replication surface, control token or a node device only",
+    ),
+    (
         "chats",
         "only a shell page route; the chat API is `assistant`",
     ),
@@ -865,6 +872,14 @@ use remote::REMOTE_GATEWAY_ROUTES;
 pub use remote::{DEVICE_SESSION_HEADER, RemoteDevice, remote_device_permits};
 mod grave;
 pub use grave::{GRAVE_ROUTES, is_grave};
+mod chat_door;
+pub use chat_door::ChatBrowser;
+mod scoped_routes;
+use chat_door::{
+    CHAT_BROWSER_AGENT_ROUTE, CHAT_BROWSER_BODY_LIMIT, CHAT_BROWSER_ROUTES, chat_browser_admits,
+    chat_browser_agent_admits, owner_tab_admits, owner_tab_route,
+};
+use scoped_routes::{COUNCIL_ROUTES, TEAM_ROUTES};
 
 fn is_param(segment: &str) -> bool {
     segment.starts_with('{') && segment.ends_with('}')
@@ -906,134 +921,6 @@ pub fn mint_api_token(name: &str) -> (String, String) {
     let secret = mint_secret("api");
     (format!("api:{name}.{secret}"), secret)
 }
-
-/// Every route a council seat's tools reach, and nothing else.
-///
-/// This is the third of three independent reasons a seat cannot act, and the only one that holds
-/// without anybody's cooperation. `ToolPolicy::McpOnly` is the CLI refusing itself every tool but
-/// this server's; `hooks.rs` is the daemon refusing every name outside `mcp_tools::COUNCIL_TOOLS`
-/// — and that second one is COOPERATIVE, because the `PreToolUse` hook fires only if the
-/// `.claude/settings.json` resolved from the run's working directory registers it. A seat runs with
-/// no working directory of its own. So the question "what if the hook never fires" has to have an
-/// answer, and this table is it: with this key, `POST /runs` is 403 whatever the model decided.
-///
-/// It is why a seat gets a key of its own rather than the control token an orchestrator turn
-/// carries. That turn holds the controls because approving a proposal on the owner's word is its
-/// JOB; a council answers a question, and the design's third decision — reads only, never acts — is
-/// a promise this list is what actually keeps.
-///
-/// Every entry is a GET of the owner's own state, which is the same content
-/// `mcp_tools::COUNCIL_TOOLS` advertises. `GET /vcs/requests/{id}/wait` is absent for the reason
-/// `READ_ONLY_ROUTES` gives for excluding it, and so is `vcs_ticket` from the tool list: it is the
-/// read-back half of `vcs_request`, and a seat that cannot queue an operation has nothing to read
-/// back.
-const COUNCIL_ROUTES: &[(Method, &str)] = &[
-    (Method::GET, "/projects"),
-    (Method::GET, "/runs/{id}"),
-    (Method::GET, "/proposals"),
-    // Both are administrative for an API key and reachable here, and the difference is who is
-    // asking: an API key is a credential somebody pasted into a script, while this one is minted at
-    // startup, never leaves the daemon's own subprocesses, and reads back to the owner's own
-    // question. What a council costs and whether autonomy is switched off are two of the things a
-    // person convenes one to ask about.
-    (Method::GET, "/autopilot/budget"),
-    (Method::GET, "/autopilot/kill"),
-    // The public model catalogue, for `latest_models`: no owner data in it, and a seat asked which
-    // model to use should not answer from its training data.
-    (Method::GET, "/models/latest"),
-    (Method::GET, "/email/queue"),
-    (Method::GET, "/email/{id}"),
-    (Method::GET, "/files"),
-];
-
-/// Every route a team agent's tools reach, and nothing else.
-///
-/// The argument is `COUNCIL_ROUTES`', repeated because the position is the same: `team.rs` launches
-/// with `cwd: None`, so no `.claude/settings.json` of the owner's resolves and the `PreToolUse`
-/// hook may never fire. This table is the answer to "what if the hook never fires" — with this key,
-/// `POST /runs` is 403 whatever the model decided. Complete by construction, not by inspection.
-///
-/// It is pairs and not paths, and that is load-bearing: `http.rs` registers
-/// `.route("/files", get(get_files).delete(delete_file))`, so a list of paths alone would hand a
-/// department the deleting of the owner's folder along with the listing of it.
-///
-/// **Three deliberate differences from the council's list.**
-///
-/// `POST /web/search` and `POST /web/read` are here and are not there. A council answers from the
-/// state of the machine; a department investigates the world, and one that cannot open a page
-/// answers from what it half-remembers. The warning above `RUN_CREATING_ROUTES` — that a read
-/// "pulls a stranger's prose into this machine's store and index, where later callers will meet it"
-/// — is accepted rather than waved away, and it is what `web.rs` forcing `Requester::Autonomous`
-/// for this scope pays for: what a department plants arrives quarantined.
-///
-/// `GET /autopilot/budget` and `GET /autopilot/kill` are there and are not here. The council's
-/// reason — "what a council costs and whether autonomy is switched off are two of the things a
-/// person convenes one to ask about" — does not transfer: a department is not convened to answer
-/// about the machine, it is put to work in a domain.
-///
-/// `GET /projects`, `GET /runs/{id}` and `GET /proposals` are absent for that same reason. They are
-/// the state of the house, which is a council's subject and not a marketing department's.
-///
-/// And one thing that is absent from BOTH, deliberately: `POST /hooks/pretooluse-decision`.
-/// Including it would be worse than useless — `hooks::pretooluse_decision` checks the body's
-/// `run_id` against the token only for `Scope::Run`, so a new scope on that route could name
-/// somebody else's run, and every branch below reads that id's `mode`.
-///
-/// The list is NOT derived from `ToolEffect`. `ReadsOwn`/`ReadsUntrusted` answer "what does this do
-/// to the turn that called it"; `permits` answers "what does this key reach". Deriving one from the
-/// other would hand a department more reach than `ApiTokenLevel::ReadOnly` has — the kill switch,
-/// the budget and the blocking `wait` would all arrive.
-///
-/// `ASSISTANT_ROUTES` (below) is the sibling for an orchestrator turn: what the daemon's MCP tools
-/// reach with a key that is NOT the control token. Sandbox spec D5.
-const TEAM_ROUTES: &[(Method, &str)] = &[
-    // The run's own folder, and the only route of the teams design that this scope opens. Which
-    // folder is decided by the token, never by an argument — see `team.rs`.
-    (Method::POST, "/team-files/read"),
-    // The first of the three routes in this table that are not reads. It does not perform anything:
-    // it records what the department asked for, and the core acts later if a human agrees
-    // (`team::propose_action`). That is what keeps this table from growing one entry per action a
-    // department might want — a `POST /email/send` here would have been the first of six, and by the
-    // sixth this scope would no longer be describable in a sentence.
-    //
-    // Its GET twin, which lists the queue, is deliberately absent: a department may ask, and may not
-    // read what every other department has asked for.
-    //
-    // **This comment used to end "and the only one there will ever be", and the line below it used
-    // to open "The second and last".** Both were written as promises and neither survived the next
-    // feature. What they were reaching for is worth keeping and is said here once instead: a route
-    // is added to this table only when it lets a department SAY something — ask for an action, ask
-    // for a colleague, tell a colleague — never when it lets one DO something. That rule has held
-    // three times; the counting has not.
-    (Method::POST, "/team-actions"),
-    // Like the one above it, it records a request rather than performing one: nobody joins the
-    // catalogue until a person says so. Unlike it, the daemon answers differently depending on WHICH
-    // NODE of the run is calling — a specialist is refused — and that is decided inside the handler
-    // against `team_runs.director_run_id`, because `permits` answers about keys and a key belongs to
-    // the run rather than to a node.
-    (Method::POST, "/team-recruits"),
-    // Words for a colleague in the same department. The one route here whose effect is entirely
-    // INSIDE the run that calls it: nothing leaves the machine, nobody is asked to approve, and what
-    // it writes is read by another node holding this very same key.
-    //
-    // That containment is why the tool behind it is graded `WritesOwn` while the two above are
-    // `Acts` — see `mcp_tools::TOOL_EFFECTS`. It is also why this route needs no ceiling in
-    // `permits`: what bounds it is a per-run count the handler reads, and a scope cannot count.
-    (Method::POST, "/team-notes"),
-    // Words for the OWNER, in the one conversation this run was pointed at. It reaches outside the
-    // department, which every other entry in this table does not — and it is still a SAYING and not
-    // a DOING, which is the rule this table keeps: nothing runs, nothing is spent, and the daemon
-    // chooses the destination from a column the department cannot read or set.
-    (Method::POST, "/team-reports"),
-    // The public model catalogue (`latest_models`), so a director naming a model for a teammate
-    // does not guess from training data. Read-only and carries nothing of the owner's.
-    (Method::GET, "/models/latest"),
-    (Method::GET, "/email/queue"),
-    (Method::GET, "/email/{id}"),
-    (Method::GET, "/files"),
-    (Method::POST, "/web/search"),
-    (Method::POST, "/web/read"),
-];
 
 /// Routes that sit in NO fixed scope table: (method, route template, tool name). A run key reaches
 /// one only when the run's frozen loadout (`run_loadout`, written by the resolver) lists the tool;
@@ -1166,115 +1053,6 @@ async fn tree_run_admits(
         tree_route_id(path, "/nodes/", "/close")
     };
     node.is_some_and(|node| bound.iter().any(|(id, _, _)| id == node))
-}
-
-/// The chat turn a browser request was admitted for. `require_token` inserts it as a request
-/// extension, and `post_open` reads it to record who owns the session it opens.
-#[derive(Debug, Clone)]
-pub struct ChatBrowser {
-    pub run_id: i64,
-    pub chat_id: String,
-}
-
-/// The session routes a chat turn's run key may drive (owner decision of 2026-10-15: a chat's key
-/// drives the browser). POST only. The fixed scope tables stay pure and know nothing of this: the
-/// door is decided in `require_token` by `chat_browser_admits`, which reads the database, because
-/// whether a turn may touch a session depends on who owns that session.
-const CHAT_BROWSER_ROUTES: &[&str] = &[
-    "/browser/open",
-    "/browser/snapshot",
-    "/browser/act",
-    "/browser/look",
-    "/browser/screenshot",
-    "/browser/handoff",
-    "/browser/close",
-];
-
-/// The most a browser request body may be to be read ahead of the handler.
-const CHAT_BROWSER_BODY_LIMIT: usize = 1024 * 1024;
-
-#[derive(serde::Deserialize)]
-struct SessionRef {
-    session_id: i64,
-}
-
-/// Whether a run key belongs to a chat turn that may use this browser route. `/browser/open` is
-/// open to any chat turn; every other route needs a session its own chat (or its own run) owns.
-/// None for every other scope and for every error.
-async fn chat_browser_admits(
-    pool: &sqlx::SqlitePool,
-    scope: &Scope,
-    route: &str,
-    body: &[u8],
-) -> Option<ChatBrowser> {
-    let Scope::Run(id) = scope else {
-        return None;
-    };
-    let chat_id: String =
-        sqlx::query_scalar::<_, Option<String>>("SELECT chat_id FROM runs WHERE id = ?")
-            .bind(id)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten()
-            .flatten()
-            .filter(|chat| !chat.is_empty())?;
-    let turn = ChatBrowser {
-        run_id: *id,
-        chat_id,
-    };
-    if route == "/browser/open" {
-        return Some(turn);
-    }
-    let session: SessionRef = serde_json::from_slice(body).ok()?;
-    let row = match crate::browser::session_row(pool, session.session_id).await {
-        Ok(Some(row)) => row,
-        _ => return None,
-    };
-    match crate::browser::panel::owner_of(pool, &row).await {
-        crate::browser::panel::Owner::Chat(chat) if chat == turn.chat_id => Some(turn),
-        crate::browser::panel::Owner::Run(run) if run == *id => Some(turn),
-        _ => None,
-    }
-}
-
-/// The one assistant route a chat turn's key may reach (plan browser-agent-linked, D2): starting a
-/// linked browser agent. POST only. Like the chat-browser door, it is decided in `require_token`
-/// and the fixed scope tables know nothing of it; the handler still re-derives the sender from
-/// `RUN_ID_HEADER` and `relay::admit` still decides whether the task may travel.
-const CHAT_BROWSER_AGENT_ROUTE: &str = "/assistant/browser-agents";
-
-/// Whether this request may start a browser agent through the chat-turn door: the bearer is a
-/// conversation's key (`chat:` family, never a run's own `runs.token`), and it resolved to a run
-/// that belongs to a conversation and is running now — between turns a `chat:` key can resolve to
-/// a background task's launcher, which is not a chat turn. False for every other scope and for
-/// every error.
-///
-/// The `chat:` key is NOT out of the turn's reach: `assistant::chat_key` hands it to a rooted
-/// turn's CLI as `NUCLEOS_DAEMON_TOKEN`, so a turn with a shell can read it and call this route directly,
-/// skipping the MCP tool's classification. `post_browser_agent` therefore refuses a sender that
-/// has read untrusted text itself; this door only decides who may knock.
-async fn chat_browser_agent_admits(
-    pool: &sqlx::SqlitePool,
-    presented: &str,
-    scope: &Scope,
-) -> bool {
-    if !presented.starts_with("chat:") {
-        return false;
-    }
-    let Scope::Run(id) = scope else {
-        return false;
-    };
-    sqlx::query_scalar::<_, Option<String>>(
-        "SELECT chat_id FROM runs WHERE id = ? AND status = 'running'",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .flatten()
-    .is_some_and(|chat| !chat.is_empty())
 }
 
 /// A team run's key and the secret to store for it: `team:<team_run_id>.<secret>`.
@@ -1594,6 +1372,9 @@ pub async fn require_token(
                 scope = Scope::ApiToken(found.level);
                 device = Some(RemoteDevice {
                     id: found.id,
+                    device_id: found.id,
+                    node: found.kind == crate::remote::KIND_NODE,
+                    machine_id: found.machine_id.clone(),
                     owner: found.owner,
                     stepped_up: found.stepped_up,
                 });
@@ -1611,15 +1392,23 @@ pub async fn require_token(
     let mut allowed = match (req.extensions().get::<MatchedPath>(), &device) {
         // A paired device is graded by its own function: the deny list sits in front of `grants`.
         (Some(matched), Some(found)) => match &scope {
-            Scope::ApiToken(level) => {
-                remote_device_permits(*level, found.owner, req.method(), matched.as_str())
-            }
+            Scope::ApiToken(level) => remote_device_permits(
+                *level,
+                found.owner,
+                found.node,
+                req.method(),
+                matched.as_str(),
+            ),
             _ => false,
         },
         (None, Some(found)) => match &scope {
-            Scope::ApiToken(level) => {
-                remote_device_permits(*level, found.owner, req.method(), req.uri().path())
-            }
+            Scope::ApiToken(level) => remote_device_permits(
+                *level,
+                found.owner,
+                found.node,
+                req.method(),
+                req.uri().path(),
+            ),
             _ => false,
         },
         (Some(matched), None) => permits_route(&scope, req.method(), matched.as_str()),
@@ -1673,6 +1462,18 @@ pub async fn require_token(
             allowed = true;
             req.extensions_mut().insert(turn);
         }
+    }
+    // The owner-tab door: a run key that speaks for a conversation or a tree node, on the routes
+    // that lend it the owner's tabs bound to it.
+    if !allowed
+        && device.is_none()
+        && matches!(scope, Scope::Run(_))
+        && route
+            .as_deref()
+            .is_some_and(|r| owner_tab_route(r, req.method() == Method::POST))
+        && owner_tab_admits(&state.pool, &scope).await
+    {
+        allowed = true;
     }
     // The browser-agents door: a chat turn's conversation key may start a linked browser agent.
     // A paired device never uses it: the door is for a chat turn's own key, not a browser session.
@@ -1940,6 +1741,10 @@ mod tests {
             .route("/browser/writes/{project_id}", get(|| async {}))
             .route("/browser/embedded/prepare", post(|| async {}))
             .route("/browser/embedded/register", post(|| async {}))
+            .route(
+                "/browser/embedded/tabs/{tab}/bind",
+                post(|| async {}).delete(|| async {}),
+            )
             .route("/browser/embedded/requests", get(|| async {}))
             .route("/browser/embedded/requests/{id}/ack", post(|| async {}))
             .route("/browser/embedded/sessions/{id}/closed", post(|| async {}))
@@ -2113,11 +1918,11 @@ mod tests {
     /// The tests below this line grade an ordinary (non-owner) device unless they say otherwise;
     /// this shadows the glob-imported function with the owner flag fixed to false.
     fn remote_device_permits(level: ApiTokenLevel, method: &Method, route: &str) -> bool {
-        super::remote_device_permits(level, false, method, route)
+        super::remote_device_permits(level, false, false, method, route)
     }
 
     fn owner_permits(method: &Method, route: &str) -> bool {
-        super::remote_device_permits(ApiTokenLevel::Admin, true, method, route)
+        super::remote_device_permits(ApiTokenLevel::Admin, true, false, method, route)
     }
 
     /// Route templates under each owner segment, taken from `REMOTE_OWNER_ONLY` and the restart
@@ -2200,7 +2005,7 @@ mod tests {
             // The flag is meaningless below Admin: it never lifts a lower level.
             for level in [ApiTokenLevel::ReadOnly, ApiTokenLevel::RunCreating] {
                 assert!(
-                    !super::remote_device_permits(level, true, &method, route),
+                    !super::remote_device_permits(level, true, false, &method, route),
                     "{level:?} with the owner flag {method} {route}"
                 );
             }
@@ -3161,7 +2966,7 @@ mod tests {
                     "{level:?} {method}"
                 );
                 assert!(
-                    !super::remote_device_permits(level, true, &method, "/machine"),
+                    !super::remote_device_permits(level, true, false, &method, "/machine"),
                     "owner {level:?} {method}"
                 );
             }
@@ -4863,6 +4668,8 @@ mod tests {
             // acks a webview, whatever the key's level.
             ("POST", "/browser/embedded/prepare"),
             ("POST", "/browser/embedded/register"),
+            ("POST", "/browser/embedded/tabs/t1/bind"),
+            ("DELETE", "/browser/embedded/tabs/t1/bind"),
             ("GET", "/browser/embedded/requests"),
             ("POST", "/browser/embedded/requests/er-1/ack"),
             ("POST", "/browser/embedded/sessions/s1/closed"),
@@ -5208,6 +5015,8 @@ mod tests {
             ("GET", "/runs/7"),
             ("GET", "/proposals"),
             ("GET", "/vcs/requests/7/wait"),
+            ("POST", "/hooks/agent-outcome"),
+            ("POST", "/hooks/agent-model"),
             ("POST", HOOK_ROUTE),
         ] {
             assert_eq!(
@@ -5696,7 +5505,7 @@ mod tests {
     /// included. Safe today by being in no table; this is what says no to filing the reads beside the others.
     #[test]
     fn settings_routes_are_in_no_scope_table() {
-        let routes: [(Method, &str, &str); 6] = [
+        let routes: [(Method, &str, &str); 8] = [
             (Method::GET, "/settings", "/settings"),
             (
                 Method::GET,
@@ -5722,6 +5531,16 @@ mod tests {
                 Method::GET,
                 "/settings/{scope}/{name}",
                 "/settings/project:p1/autopilot",
+            ),
+            (
+                Method::PUT,
+                "/settings/{scope}/{name}",
+                "/settings/project:p1/automations",
+            ),
+            (
+                Method::GET,
+                "/settings/{scope}/{name}",
+                "/settings/project:p1/automations",
             ),
         ];
         for (method, pattern, path) in &routes {
@@ -6023,7 +5842,7 @@ mod tests {
     /// The hook reads those tables per decision and caches nothing, so a single `allow` row written
     /// through `POST /projects/{id}/shell-rules` binds the very next tool call of every in-flight
     /// run of that project — no restart, no second confirmation, and no moment at which a person is
-    /// shown what widened. A key that could write one is a key that can rewrite its own alçada,
+    /// shown what widened. A key that could write one is a key that can rewrite its own authority,
     /// which is a strictly larger power than anything a scoped key is sold as buying.
     ///
     /// Asserted as membership rather than through a request, like the `/settings` routes and
@@ -6826,6 +6645,10 @@ mod tests {
             .route("/browser/sessions/{id}/live", get(|| async {}))
             .route("/browser/embedded/prepare", post(|| async {}))
             .route("/browser/embedded/register", post(|| async {}))
+            .route(
+                "/browser/embedded/tabs/{tab}/bind",
+                post(|| async {}).delete(|| async {}),
+            )
             .route("/browser/embedded/requests", get(|| async {}))
             .route("/browser/embedded/requests/{id}/ack", post(|| async {}))
             .route("/browser/embedded/sessions/{id}/closed", post(|| async {}))

@@ -43,8 +43,20 @@ pub(super) async fn serve_turn(
         fresh_key,
         fingerprint,
         None,
+        false,
     )
     .await
+}
+
+/// Runs `fut` exempt from the spend brake when `user_typed`, else as it is (automated).
+///
+/// The task-local is set around the future itself, so a caller that moves `fut` into a spawned task
+/// still carries it.
+pub(super) async fn run_as<F: std::future::Future>(user_typed: bool, fut: F) -> F::Output {
+    match user_typed {
+        true => crate::execution::runs::limit_brake::as_user_turn(fut).await,
+        false => fut.await,
+    }
 }
 
 /// The briefing a turn left unread because a kept process was going to serve it (the block is a
@@ -108,13 +120,19 @@ pub(super) async fn serve_turn_briefed(
     fresh_key: Option<&sqlx::SqlitePool>,
     fingerprint: &str,
     late_briefing: Option<LateBriefing>,
+    // A person typed this turn (never a relay, a spontaneous turn, a compaction or a channel
+    // message): only such a turn is exempt from the spend brake's caps and pause.
+    user_typed: bool,
 ) -> Result<std::io::Result<crate::execution::runner::RunOutcome>, tokio::time::error::Elapsed> {
     if !may_live {
         request.progress_timeout = deadlines.silence;
         let served = within_ceiling(
             chat_id,
             deadlines.ceiling,
-            runner.run_prompt(request, session_tx, std::sync::Arc::clone(transcript)),
+            run_as(
+                user_typed,
+                runner.run_prompt(request, session_tx, std::sync::Arc::clone(transcript)),
+            ),
         )
         .await;
         // The process this turn spawned ends with it, and so does any question its hook was
@@ -249,6 +267,7 @@ pub(super) async fn serve_turn_briefed(
         chat_id,
         deadlines,
         fingerprint,
+        user_typed,
     )
     .await
 }
@@ -310,6 +329,7 @@ pub(super) fn spawn_live_process(
     session_tx: tokio::sync::mpsc::UnboundedSender<String>,
     chat_id: &str,
     fingerprint: &str,
+    user_typed: bool,
 ) -> LiveChat {
     let (messages, incoming) =
         tokio::sync::mpsc::unbounded_channel::<crate::execution::runner::LaterTurn>();
@@ -353,15 +373,19 @@ pub(super) fn spawn_live_process(
         // simply starts one per turn from then on and keeps working — at exactly the speed this
         // whole thing exists to improve, with nothing anywhere saying so. Slow for a knowable reason
         // is worth a line; slow for a reason nobody can find is what this avoids.
-        let ended = runner
-            .run_prompt_with_turns(
+        // A user-typed turn: exempt from the exec gate's caps and pause, but still recorded. Set
+        // inside the spawned task, because a task-local does not cross `tokio::spawn`.
+        let ended = run_as(
+            user_typed,
+            runner.run_prompt_with_turns(
                 request,
                 process_session_tx,
                 process_transcript,
                 std::sync::Arc::new(Mutex::new(None)),
                 Some(events_tx),
-            )
-            .await;
+            ),
+        )
+        .await;
         match ended {
             // The last few lines rather than the whole stream: it is a process's stderr, it can be
             // long, and what says why something stopped is at the end of it.
@@ -428,6 +452,7 @@ pub(super) fn spawn_live_process(
 }
 
 /// Starts a conversation's process, gathers the turn it was started with, and keeps it for the next.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn start_live_chat(
     runner: &std::sync::Arc<dyn crate::execution::runner::CommandRunner>,
     request: crate::execution::runner::RunRequest,
@@ -436,9 +461,17 @@ pub(super) async fn start_live_chat(
     chat_id: &str,
     deadlines: TurnDeadlines,
     fingerprint: &str,
+    user_typed: bool,
 ) -> Result<std::io::Result<crate::execution::runner::RunOutcome>, tokio::time::error::Elapsed> {
     let began = std::time::Instant::now();
-    let mut live = spawn_live_process(runner, request, session_tx, chat_id, fingerprint);
+    let mut live = spawn_live_process(
+        runner,
+        request,
+        session_tx,
+        chat_id,
+        fingerprint,
+        user_typed,
+    );
     let session_id = std::sync::Arc::clone(&live.session_id);
 
     // Open while the opening turn is gathered, exactly as in `serve_turn`.
@@ -770,6 +803,39 @@ fn notice_records(
 mod tests {
     use super::*;
     use crate::execution::runner::TurnEvent;
+
+    #[tokio::test]
+    async fn a_user_typed_turn_runs_under_the_user_turn_flag() {
+        let seen = run_as(true, async {
+            crate::execution::runs::limit_brake::is_user_turn()
+        })
+        .await;
+        assert!(seen);
+        // The flag is set inside the future, so it survives a spawned task.
+        let spawned = tokio::spawn(run_as(true, async {
+            crate::execution::runs::limit_brake::is_user_turn()
+        }))
+        .await
+        .unwrap();
+        assert!(spawned);
+    }
+
+    #[tokio::test]
+    async fn an_automated_turn_does_not_run_under_the_user_turn_flag() {
+        let seen = run_as(false, async {
+            crate::execution::runs::limit_brake::is_user_turn()
+        })
+        .await;
+        assert!(!seen);
+        // Even nested inside a person's turn it is only as exempt as its own flag says: a fresh
+        // task has no flag.
+        let spawned = tokio::spawn(run_as(false, async {
+            crate::execution::runs::limit_brake::is_user_turn()
+        }))
+        .await
+        .unwrap();
+        assert!(!spawned);
+    }
 
     fn carried_of(lines: &[&str]) -> std::collections::VecDeque<TurnEvent> {
         lines
