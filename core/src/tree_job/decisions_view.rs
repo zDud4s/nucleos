@@ -1,7 +1,6 @@
 //! The open decisions of a tree as `GET /trees/{id}` shows them: each parked branch's question put
 //! into the manifest, and the tree's open decisions as a list.
 
-use axum::Json;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
