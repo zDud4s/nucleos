@@ -476,6 +476,18 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                 )
                 .await
             }
+            // Saves the branch and/or worktree under `refs/nucleos/discarded/`, then removes them.
+            crate::execution::vcs::Op::Discard { branch, worktree } => {
+                discard::discard(
+                    self.pool.as_ref(),
+                    request,
+                    project_root,
+                    branch.as_ref(),
+                    worktree.as_deref(),
+                    deadline,
+                )
+                .await
+            }
         }
     }
 }
