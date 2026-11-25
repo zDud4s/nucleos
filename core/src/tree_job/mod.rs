@@ -21,6 +21,7 @@ pub mod driver;
 pub mod engine;
 mod final_verify;
 mod gate;
+mod gate_preexisting;
 mod gate_summary;
 #[cfg(test)]
 mod gate_tests;
@@ -58,4 +59,5 @@ pub mod start_log;
 pub mod store;
 mod ticket_end;
 pub mod watchdog;
+mod worktree_heal;
 pub mod wrap;
