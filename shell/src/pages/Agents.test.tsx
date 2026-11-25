@@ -440,6 +440,15 @@ describe("Agents - filtering the catalogue", () => {
     expect(screen.getByRole("link", { name: "auditor" })).toBeDefined();
   });
 
+  it("renders an agent whose engine is null (the router decides) without crashing", async () => {
+    daemon.apiFetch.mockImplementation(agentsFetch([agent({ id: "floater", name: "floater", engine: null })]));
+    await renderAgents();
+
+    expect(await screen.findByRole("link", { name: "floater" })).toBeDefined();
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search agents" }), { target: { value: "floater" } });
+    expect(screen.getByRole("link", { name: "floater" })).toBeDefined();
+  });
+
   it("says so when nothing matches", async () => {
     daemon.apiFetch.mockImplementation(agentsFetch([agent()]));
     await renderAgents();
