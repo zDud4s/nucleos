@@ -3108,12 +3108,6 @@ ol.ui-well {
   transition: border-color var(--dur-quick) var(--ease);
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .ui-select {
-    color-scheme: light;
-  }
-}
-
 :root[data-theme="light"] .ui-select {
   color-scheme: light;
 }
