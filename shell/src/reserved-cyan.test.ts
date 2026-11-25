@@ -31,6 +31,10 @@ const ALLOWED = new Map<string, { reason: string; only?: string }>([
     "system.css:.sy-settings-item-current",
     { reason: "the System settings list's current row, the same case as the rail's", only: "var(--accent-quiet)" },
   ],
+  ["b2.css:.nav-brand-mark", { reason: "B2 brand mark glow: identity, not state" }],
+  ["b2.css:.nav-brand-name", { reason: "B2 brand wordmark: identity, not state" }],
+  ["b2.css:.nav-item-active .nav-icon", { reason: "B2 rail's current row glyph: where you are is identity" }],
+  ["b2.css:.nav-item-active::before", { reason: "B2 rail's current row bar: where you are is identity" }],
   ["contacts.css:.contacts-avatar", { reason: "the contact's initials disc, the owner's call on 2026-10-05" }],
 ]);
 
