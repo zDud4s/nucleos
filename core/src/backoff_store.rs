@@ -5,7 +5,8 @@
 //! `(kind, key)`. It owns that table's SQL and nothing else: the delay math stays with each caller,
 //! which computes `attempts` and `next_allowed_at` and records them.
 //!
-//! Kinds in use: [`KIND_SPEC_BACKLOG`] (key: project id), [`KIND_RESOLVER`], [`KIND_FIX`].
+//! Kinds in use: [`KIND_SPEC_BACKLOG`] (key: project id), [`KIND_RESOLVER`] (key:
+//! `<request_id>/<head>`, a refused resolution), [`KIND_FIX`] (key: `<project_id>/<fix_branch>`).
 //!
 //! API (kept small and stable):
 //! - [`get`]: the row for `(kind, key)`, if any.
