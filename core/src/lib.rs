@@ -72,6 +72,7 @@ pub mod map {
     pub mod intent;
 }
 pub mod mcp_tools;
+pub mod memory_budget;
 pub use nucleos_base::mentions;
 pub mod models;
 pub mod node_scope;
