@@ -14,6 +14,7 @@ mod lifecycle;
 pub mod limit_brake;
 mod lineage;
 mod policy;
+mod replica_search;
 mod resume;
 mod spawn;
 pub mod transient;
@@ -24,6 +25,7 @@ pub use self::create::*;
 pub use self::handoff::*;
 pub use self::lifecycle::*;
 pub use self::policy::*;
+pub use self::replica_search::{replica_search, search_for_machine};
 pub use self::resume::*;
 pub use self::spawn::*;
 

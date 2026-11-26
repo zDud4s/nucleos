@@ -947,6 +947,7 @@ pub fn decode_cursor(raw: &str, order: FindingOrder) -> Option<FindingCursor> {
     (tag == order_tag(order)).then_some(FindingCursor { sort, key })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn devtime_findings(
     pool: &SqlitePool,
     rules: &DevtimeRulesConfig,
