@@ -161,7 +161,9 @@ func effective(e fixtures.Entry) (valid bool, canonical string) {
 	return valid, canonical
 }
 
-func TestConformance(t *testing.T) {
+// TestEveryFixtureConforms runs every non-scenario fixture through its decoder as a subtest, so
+// all failures are reported together rather than stopping at the first.
+func TestEveryFixtureConforms(t *testing.T) {
 	idx := loadIndex(t)
 	for _, e := range idx.Fixtures {
 		if e.Shape == "scenario" {
