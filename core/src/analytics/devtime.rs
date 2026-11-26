@@ -30,9 +30,9 @@ pub use turn_efficiency::{
 };
 mod agent_effectiveness;
 pub use agent_effectiveness::{AgentOutcomes, AgentTypeRow, AgentVerification, Agents};
+mod actions;
 #[path = "devtime_findings_machine.rs"]
 mod devtime_findings_machine;
-mod actions;
 pub use actions::{
     ActionError, ActionPair, ActionPairs, ShadowCursor, ShadowItem, ShadowPage, ShadowQuery,
     action_pairs, decode_shadow_cursor, encode_shadow_cursor, mark_shadow, promote_pair,
