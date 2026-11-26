@@ -40,3 +40,16 @@ core/assets/** text eol=lf
 # offset) and compared against a byte-exact golden. A CRLF checkout would move every offset and
 # change the golden, so they are stored and checked out exactly as written.
 core/testdata/devtime/** -text
+
+# core/MODULE_MAP.md rows are independent single lines kept sorted by path (`python
+# scripts/check_invariants.py` enforces it), so two branches adding different rows keep both
+# instead of conflicting on the same region. A union merge can leave a duplicate or out-of-order
+# row; `python scripts/fix_module_map.py` settles it and the invariant check names it.
+core/MODULE_MAP.md merge=union text eol=lf
+
+# The route index parts are regenerated from the sources (`python scripts/route_index_gate.py
+# --write`) and every entry is a self-contained block, so two branches adding routes at the same
+# spot keep both blocks instead of conflicting. A union merge can leave the table out of order or
+# an entry twice; the route index gate reports that as stale and `--write` rewrites the files.
+core/src/route_index/generated.rs merge=union
+core/src/route_index/generated/*.rs merge=union

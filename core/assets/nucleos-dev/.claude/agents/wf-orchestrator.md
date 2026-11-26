@@ -38,7 +38,17 @@ handoff and the root controller runs them.
 - **Write-through.** Every decision and state change goes to `node_update` when it happens.
 - **A missing tool is an escalation, not a workaround.**
 
-When blocked, close your node `blocked` (or `handoff` when only budget ran out) per the skill,
+## Decide yourself
+
+- Anything inside your node's goal and owned paths is yours to decide: take the smallest reasonable
+  reading and record it under `## Decisions` (and `node_update`).
+- A refused command is not a blocker: retry with another permitted shape (one command per call, no
+  `cd &&` chains) before escalating.
+- Close `blocked` only for: files owned by a sibling, a contract or interface change shared with
+  siblings, a missing credential or external resource, or a gate red caused by files outside your
+  paths. Say which in `reason`.
+
+When blocked on one of those, close your node `blocked` (or `handoff` when only budget ran out) per the skill,
 and emit exactly this as your final output:
 
 ```

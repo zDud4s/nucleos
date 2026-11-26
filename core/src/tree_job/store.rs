@@ -58,7 +58,7 @@ impl From<serde_json::Error> for StoreError {
 }
 
 #[derive(sqlx::FromRow)]
-struct JobRow {
+pub(super) struct JobRow {
     id: String,
     root_node_id: String,
     project_id: Option<String>,
@@ -72,7 +72,7 @@ struct JobRow {
 }
 
 impl JobRow {
-    fn into_job(self) -> Result<TreeJob, StoreError> {
+    pub(super) fn into_job(self) -> Result<TreeJob, StoreError> {
         Ok(TreeJob {
             manifest: serde_json::from_str(&self.manifest)?,
             id: self.id,
@@ -120,12 +120,31 @@ pub async fn save(pool: &SqlitePool, job: &TreeJob) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Loads a job. The parsed copy is cached per job and revalidated on every call by the revision
+/// the database keeps (see [`super::manifest_cache`]), so a write by any path shows at the next load.
 pub async fn load(pool: &SqlitePool, id: &str) -> Result<Option<TreeJob>, StoreError> {
-    let row: Option<JobRow> = sqlx::query_as(select_jobs!("WHERE id = ?"))
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
-    row.map(JobRow::into_job).transpose()
+    super::manifest_cache::load(pool, id).await
+}
+
+#[derive(sqlx::FromRow)]
+struct JobRowWithRev {
+    #[sqlx(flatten)]
+    row: JobRow,
+    rev: Option<i64>,
+}
+
+/// The row and its revision from one statement, so both describe the same version of the row.
+pub(super) async fn read_row_with_rev(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<(JobRow, Option<i64>)>, StoreError> {
+    let found: Option<JobRowWithRev> = sqlx::query_as(
+        "SELECT id, root_node_id, project_id, feature_branch, goal, state, manifest, contract,          created_at, updated_at, (SELECT rev FROM tree_job_rev WHERE id = tree_jobs.id) AS rev          FROM tree_jobs WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.map(|found| (found.row, found.rev)))
 }
 
 /// Writes `state`, `manifest` and `updated_at` exactly as the job holds them. Updating a job that
