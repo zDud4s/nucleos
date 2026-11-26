@@ -1,6 +1,7 @@
 //! Spec backlog: a registry of spec files, their criteria, dependencies and owner questions.
 
 pub mod audit;
+mod backoff;
 pub mod criteria;
 mod daemon;
 pub mod deps;
@@ -55,6 +56,20 @@ mod tests {
         .fetch_all(pool)
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn spec_tables_have_no_foreign_keys() {
+        let pool = crate::testdb::fresh_pool().await;
+        for table in ["specs", "spec_criteria", "spec_deps", "spec_questions"] {
+            let fks: Vec<(String,)> =
+                sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_list(?)")
+                    .bind(table)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert!(fks.is_empty(), "{table} must not reference {fks:?}");
+        }
     }
 
     #[tokio::test]

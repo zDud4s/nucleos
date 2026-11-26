@@ -939,7 +939,12 @@ impl NucleosTools {
         };
         match self.client.tree_status(&id).await {
             Ok(status) if detail == Detail::Summary => {
-                json_result(Ok::<_, String>(summarize_tree(status, node_id.as_deref())))
+                // Spend rides along when the cost route answers; an absent route is not an error.
+                let cost = self.client.tree_cost(&id).await.ok();
+                json_result(Ok::<_, String>(with_spent_usd(
+                    summarize_tree(status, node_id.as_deref()),
+                    cost.as_ref(),
+                )))
             }
             other => json_result(other),
         }
