@@ -231,7 +231,9 @@ async fn daemon_main() -> std::process::ExitCode {
         Ok(maintenance) => {
             tokio::spawn(storage::run_maintenance_loop(maintenance));
         }
-        Err(error) => tracing::warn!(%error, "could not open the maintenance pool; no periodic WAL checkpoint"),
+        Err(error) => {
+            tracing::warn!(%error, "could not open the maintenance pool; no periodic WAL checkpoint")
+        }
     }
 
     startup::reconcile_after_restart(&pool).await;

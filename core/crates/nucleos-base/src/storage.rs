@@ -145,7 +145,9 @@ async fn prewarm(pool: &SqlitePool) {
     while let Some(joined) = opening.join_next().await {
         match joined {
             Ok(Ok(conn)) => held.push(conn),
-            Ok(Err(error)) => tracing::warn!(%error, "storage: pool pre-warm could not open a connection"),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "storage: pool pre-warm could not open a connection")
+            }
             Err(error) => tracing::warn!(%error, "storage: pool pre-warm task failed"),
         }
     }
