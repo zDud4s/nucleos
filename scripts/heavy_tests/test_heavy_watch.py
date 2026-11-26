@@ -145,6 +145,10 @@ class WatchTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("NUCLEOS_HEAVY_CAPACITY", None)
+        # Hermetic: a ceiling or suite cap inherited from the caller's environment (a gate or
+        # tree run may set them) would change the head bar and the "weight-based" suffix.
+        os.environ.pop("NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS", None)
+        os.environ.pop("NUCLEOS_HEAVY_SUITE_CAP", None)
 
     def test_dynamic_view_names_what_holds_the_head(self) -> None:
         # 0.6 idle cores and 0.4 GB free with one job held: both thresholds fail, weight is moot.
