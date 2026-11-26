@@ -585,3 +585,102 @@ describe("the install step lists what will run", () => {
     expect(state.workflowChanges).toEqual([]);
   });
 });
+
+describe("the editor's entry points", () => {
+  const SOURCE = {
+    revision: "sha256:r1",
+    graph: { nodes: [{ id: "a", type: "command", command: "ls" }], edges: [] },
+    bodies: {},
+    problems: [],
+  };
+
+  /** The harness daemon plus the editor routes it does not know; those calls are recorded. */
+  async function openEditable(overrides: Partial<DaemonState>, refuse?: Error) {
+    const calls: { path: string; method?: string; body?: unknown }[] = [];
+    const state = daemonState({
+      projects: [project({ project_id: "nucleos", mode: "shadow" })],
+      ...overrides,
+    });
+    const base = daemonFetch(state);
+    daemon.apiFetch.mockImplementation(
+      async (path: string, init?: { method?: string; body?: unknown }) => {
+        if (path.endsWith("/graph/source")) return SOURCE;
+        if (path.endsWith("/graph/validate")) return { ok: true, errors: [] };
+        if (path.endsWith("/workflows/new") || path.endsWith("/copy-to-edit")) {
+          calls.push({ path, method: init?.method, body: init?.body });
+          if (refuse) throw refuse;
+          return undefined;
+        }
+        return base(path, init as never);
+      },
+    );
+    daemon.apiText.mockImplementation(daemonText(state));
+    daemon.probeHealth.mockResolvedValue(true);
+    await renderApp({ initialPath: "/projects/nucleos/workflows" });
+    return { state, calls };
+  }
+
+  /** A click with no hold arms the interlock; past its dwell the next click confirms. */
+  async function confirmInterlock(label: string, armed: string) {
+    // The Tip around the button is a focusable span that carries the same name; click the <button>.
+    const real = async (name: string) =>
+      (await screen.findAllByRole("button", { name })).find((el) => el.tagName === "BUTTON")!;
+    fireEvent.click(await real(label));
+    const button = await real(armed);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    fireEvent.click(button);
+  }
+
+  it("opens the editor straight away on an ejected copy", async () => {
+    await openEditable({
+      workflows: [installedWorkflow({ standing: "ejected", ejected_at: "2026-02-01T00:00:00Z" })],
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    expect(await screen.findByRole("button", { name: "Save" })).toBeTruthy();
+  });
+
+  it("asks before ejecting a referenced pin, then opens the editor", async () => {
+    const { state } = await openEditable({ workflows: [installedWorkflow()] });
+    await confirmInterlock("Eject to edit", "Eject and edit");
+    await waitFor(() => expect(state.workflowChanges[0]?.verb).toBe("eject"));
+    expect(await screen.findByRole("button", { name: "Save" })).toBeTruthy();
+  });
+
+  it("copies an adopted pin before editing it", async () => {
+    const { calls } = await openEditable({
+      workflows: [
+        installedWorkflow({
+          standing: "ejected",
+          origin: "adopted:.ai",
+          ejected_at: "2026-02-01T00:00:00Z",
+        }),
+      ],
+    });
+    await confirmInterlock("Copy to edit", "Copy it and edit");
+    await waitFor(() => expect(calls.length).toBe(1));
+    expect(calls[0].path).toContain("/harness/copy-to-edit");
+    expect(calls[0].method).toBe("POST");
+    expect(await screen.findByRole("button", { name: "Save" })).toBeTruthy();
+  });
+
+  it("creates a new workflow by name", async () => {
+    const { calls } = await openEditable({ workflows: [installedWorkflow()] });
+    fireEvent.click(await screen.findByRole("button", { name: "New workflow" }));
+    fireEvent.change(screen.getByLabelText("Workflow name"), { target: { value: "mine" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(calls.length).toBe(1));
+    expect(calls[0].method).toBe("POST");
+    expect(JSON.stringify(calls[0].body)).toContain("mine");
+  });
+
+  it("shows the refusal when the name is taken", async () => {
+    await openEditable(
+      { workflows: [installedWorkflow()] },
+      new ApiRefusal(409, "already_exists", "taken", { refusal: "already_exists" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "New workflow" }));
+    fireEvent.change(screen.getByLabelText("Workflow name"), { target: { value: "harness" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    expect(await screen.findByText(/already exists/)).toBeTruthy();
+  });
+});
