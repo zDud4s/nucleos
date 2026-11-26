@@ -2200,6 +2200,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dependency_loop_becomes_one_owner_question_and_no_tree() {
+        let pool = crate::testdb::fresh_pool().await;
+        let a = add_spec(&pool, "loop-a", SpecStatus::Extracted).await;
+        let b = add_spec(&pool, "loop-b", SpecStatus::Extracted).await;
+        let free = add_spec(&pool, "loop-free", SpecStatus::Extracted).await;
+        store::add_dep(&pool, &a, &b, DepSource::Owner)
+            .await
+            .unwrap();
+        store::add_dep(&pool, &b, &a, DepSource::Owner)
+            .await
+            .unwrap();
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = FakePreparer::new(&pool, &log, &[&free]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &cfg(),
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        let requested: Vec<_> = launcher
+            .requests()
+            .iter()
+            .map(|r| r.spec_id.clone())
+            .collect();
+        assert_eq!(requested, vec![free], "only the spec outside the loop runs");
+        assert_eq!(report.cycles.len(), 1);
+        for id in [&a, &b] {
+            assert_eq!(status_of(&pool, id).await, SpecStatus::NeedsOwner);
+        }
+        let mut asked = 0;
+        for id in [&a, &b] {
+            for q in store::list_questions(&pool, id).await.unwrap() {
+                assert_eq!(q.status, "open");
+                assert!(q.question.contains(&a) && q.question.contains(&b));
+                asked += 1;
+            }
+        }
+        assert_eq!(asked, 1, "one question for the whole loop");
+    }
+
+    #[tokio::test]
     async fn invalid_dependency_propagates_to_its_dependents() {
         let pool = crate::testdb::fresh_pool().await;
         let abandoned = add_spec(&pool, "invalid-root", SpecStatus::Abandoned).await;
