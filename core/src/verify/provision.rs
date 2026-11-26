@@ -61,12 +61,29 @@ static RECONCILE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 /// The MCP config an IDE session in `worktree` is launched with: the worktree box, no token and no
 /// `env` (the box falls back to the Credential Manager).
 pub fn worktree_mcp_config(exe: &str, worktree: &str) -> Value {
+    worktree_mcp_config_only(exe, worktree, &[])
+}
+
+/// [`worktree_mcp_config`] narrowed to `only` by a trailing `--only a,b,c`. An empty list emits no
+/// `--only`, so the box is served whole, exactly as `worktree_mcp_config` does.
+pub fn worktree_mcp_config_only(exe: &str, worktree: &str, only: &[&str]) -> Value {
+    let mut args = vec![
+        "--mcp-tools".to_owned(),
+        "--box".to_owned(),
+        "worktree".to_owned(),
+        "--worktree".to_owned(),
+        worktree.to_owned(),
+    ];
+    if !only.is_empty() {
+        args.push("--only".to_owned());
+        args.push(only.join(","));
+    }
     serde_json::json!({
         "mcpServers": {
             SERVER_NAME: {
                 "type": "stdio",
                 "command": exe,
-                "args": ["--mcp-tools", "--box", "worktree", "--worktree", worktree]
+                "args": args
             }
         }
     })
@@ -1026,6 +1043,27 @@ mod tests {
         let text = config.to_string().to_lowercase();
         assert!(!text.contains("token"), "{text}");
         assert!(!text.contains("bearer"), "{text}");
+    }
+
+    #[test]
+    fn a_narrowed_entry_appends_only_and_an_empty_list_changes_nothing() {
+        let config = worktree_mcp_config_only(EXE, "/w/a", &["record", "verify", "verify_status"]);
+        assert_eq!(
+            config["mcpServers"]["nucleos"]["args"],
+            serde_json::json!([
+                "--mcp-tools",
+                "--box",
+                "worktree",
+                "--worktree",
+                "/w/a",
+                "--only",
+                "record,verify,verify_status"
+            ])
+        );
+        assert_eq!(
+            worktree_mcp_config_only(EXE, "/w/a", &[]),
+            worktree_mcp_config(EXE, "/w/a")
+        );
     }
 
     #[tokio::test]
