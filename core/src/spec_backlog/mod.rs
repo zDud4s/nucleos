@@ -14,6 +14,7 @@ pub mod prompts;
 mod review;
 pub mod scan;
 pub mod store;
+mod stuck_audit;
 pub mod verdict;
 
 use sqlx::SqlitePool;

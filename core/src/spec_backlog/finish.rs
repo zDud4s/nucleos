@@ -97,6 +97,16 @@ pub trait TreeLauncher: Send + Sync {
     fn free_disk_bytes(&self) -> u64 {
         u64::MAX
     }
+
+    /// True when the tree waits on somebody (an open decision, a land at its cap).
+    async fn tree_stuck(&self, _tree_id: &str) -> bool {
+        false
+    }
+
+    /// Closes a stuck tree as superseded: its spec is already satisfied on master.
+    async fn supersede_tree(&self, tree_id: &str, _reason: &str) -> Result<(), String> {
+        Err(format!("this launcher cannot supersede tree {tree_id}"))
+    }
 }
 
 /// Extracts and audits a spec. Both write their result to the store.
@@ -496,6 +506,12 @@ async fn drive_spec(
         let mut relaunch: Option<String> = None;
         let waited = if let Some(tree_id) = adopted.take() {
             // A tree the spec already has: never a replacement beside it, even if it is gone.
+            use super::stuck_audit::{Reaudit, reaudit_if_stuck};
+            if reaudit_if_stuck(pool, launcher, preparer, &spec, &tree_id).await
+                == Reaudit::Superseded
+            {
+                return Ok(SpecRun::ended(trees, true));
+            }
             match launcher.wait_tree(&tree_id).await {
                 // No tree and no accepted launch: a crash fell between recording the id and
                 // creating the tree. Nothing vanished, so the same id is launched again (the

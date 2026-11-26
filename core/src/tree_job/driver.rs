@@ -216,8 +216,13 @@ async fn advance(state: &AppState, job_id: &str, gate: Option<GateFn>) {
         tracing::warn!(job = job_id, %error, "tree driver failed to advance the job");
     }
     for (node, question) in parks {
-        if let Err(error) = decisions::park_or_ask(&state.pool, job_id, &node, &question).await {
-            tracing::warn!(job = job_id, %node, %error, "tree driver could not park the branch");
+        // Only a newly created decision is announced: a park that already waits answers `None`.
+        match decisions::park_or_ask(&state.pool, job_id, &node, &question).await {
+            Ok(Some(_)) => super::owner_notice::announce_park(&state.pool, job_id, &question).await,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(job = job_id, %node, %error, "tree driver could not park the branch");
+            }
         }
     }
     // Outside the job's lock: the start goes through the routes that take it.
@@ -2799,6 +2804,50 @@ pub(super) mod tests {
             .get(LAND_ATTEMPTS_KEY)
             .and_then(|attempts| attempts.get("count"))
             .and_then(Value::as_i64)
+    }
+
+    async fn owner_notices(fx: &Fixture) -> Vec<String> {
+        sqlx::query_scalar("SELECT summary FROM feed WHERE kind = 'tree_needs_owner'")
+            .fetch_all(&fx.state.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_newly_parked_node_notifies_once() {
+        const JOB: &str = "drv-notice-once";
+        let fx = Fixture::new().await;
+        job_whose_branch_reported(&fx, JOB, "blocked").await;
+        let gate = FakeGate::answering(vec![]);
+
+        for _ in 0..3 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        let notices = owner_notices(&fx).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains(JOB), "{notices:?}");
+    }
+
+    #[tokio::test]
+    async fn a_land_stuck_after_retries_notifies() {
+        const JOB: &str = "drv-notice-land";
+        let fx = Fixture::new().await;
+        // `feat/tree` is `master`, so every landing is refused as nothing to land.
+        assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
+        assert!(git_in(&fx.repo, &["branch", "-f", "feat/tree", "master"]));
+        fx.seed_job(JOB, vec![merged_branch("api", None)], Some("integration"))
+            .await;
+        fx.root_done(JOB).await;
+        let gate = FakeGate::answering(vec![]);
+
+        for _ in 0..(LAND_ATTEMPTS + 4) {
+            fx.tick(JOB, &gate).await;
+        }
+
+        let notices = owner_notices(&fx).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("nothing to land"), "{notices:?}");
     }
 
     #[tokio::test]
