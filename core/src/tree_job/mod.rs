@@ -7,6 +7,7 @@ pub mod auto_resolve;
 mod autofmt;
 #[cfg(test)]
 mod autofmt_driver_tests;
+pub mod boot_counter;
 pub mod branch_start;
 pub mod budget;
 pub mod checklist;

@@ -7,17 +7,20 @@
 //! refusal.
 //!
 //! **The gate is slow, the tick is not.** The re-run is spawned and the tick moves on (`Retry::Pending`);
-//! the next tick reads what it recorded. **The guard is in memory**, keyed like the resolver's refusal
-//! set by (request, head): a head is retried at most once per daemon process, a new head (the agent
-//! resumed and committed again) gets its own. A restart forgets it and costs at most one more re-run
-//! of a gate; the announcement itself stays deduplicated durably (`announce_once`), so nobody is told
-//! twice. Making it durable would need a column on `vcs_requests` for a cost this small.
+//! the next tick reads what it recorded. **The guard is durable once the re-run has finished**, keyed
+//! like the resolver's refusal set by (request, head): the finished re-run is marked in the backoff
+//! store (kind `resolver`, key `<request>/<head>`), so a head is retried at most once, restarts
+//! included; a new head (the agent resumed and committed again) gets its own. A re-run that a restart
+//! cut short is not marked and runs again. After a restart the mark answers `Retry::Unrun`, so the
+//! refusal says the retry could not run; the announcement itself stays deduplicated durably
+//! (`announce_once`), so nobody is told twice.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::backoff_store::{self, KIND_RESOLVER};
 use crate::gate::GateOutcome;
 
 /// What the retry needs to measure the resolution again.
@@ -95,8 +98,8 @@ enum Slot {
     Done(Retry),
 }
 
-/// What the resolver remembers between ticks: the (request, head) pairs it refused, and the retry
-/// of each failed gate. Empty after a restart.
+/// What the resolver remembers between ticks: the (request, head) pairs it refused (also stored, so
+/// they outlive a restart), and the in-flight retry of each failed gate (empty after a restart).
 #[derive(Default)]
 pub(super) struct Refusals {
     refused: HashSet<(i64, String)>,
@@ -104,13 +107,17 @@ pub(super) struct Refusals {
 }
 
 impl Refusals {
-    /// `HashSet::insert`: whether the pair was new.
-    pub(super) fn insert(&mut self, key: (i64, String)) -> bool {
-        self.refused.insert(key)
+    /// Records the pair as refused (durably, see `refusal_store`) and says whether it was new.
+    pub(super) async fn insert(&mut self, pool: &sqlx::SqlitePool, key: (i64, String)) -> bool {
+        let known = self.refused.contains(&key);
+        self.refused.insert(key.clone());
+        let new = super::refusal_store::mark_refused(pool, key.0, &key.1).await;
+        new && !known
     }
 
-    pub(super) fn contains(&self, key: &(i64, String)) -> bool {
-        self.refused.contains(key)
+    /// Whether the pair was refused, by this process or one before the last restart.
+    pub(super) async fn contains(&self, pool: &sqlx::SqlitePool, key: &(i64, String)) -> bool {
+        self.refused.contains(key) || super::refusal_store::is_refused(pool, key.0, &key.1).await
     }
 
     /// Starts the one re-run of the gate for `key` the first time it is asked, and reports on it
@@ -123,6 +130,13 @@ impl Refusals {
     ) -> Retry {
         let slot = match self.retries.remove(&key) {
             None => {
+                // A retry that finished before a restart is remembered in the backoff store: the
+                // head is not measured a third time.
+                if retried_before(&request.pool, &key).await {
+                    return Retry::Unrun(
+                        "the gate was already re-run on this head before a restart".to_owned(),
+                    );
+                }
                 // `judged`: a red that every parent already has is not the resolution's.
                 let running = tokio::spawn(super::inherited::judged(runner.clone(), request));
                 self.retries.insert(key, Slot::Running(running));
@@ -136,17 +150,49 @@ impl Refusals {
                 self.retries.insert(key, Slot::Running(running));
                 return Retry::Pending;
             }
-            Slot::Running(running) => match running.await {
-                Ok(GateOutcome::Passed) => Retry::Passed,
-                Ok(GateOutcome::Failed { exit_code, output }) => {
-                    Retry::Failed(format!("exit {exit_code}: {}", excerpt(&output)))
-                }
-                Ok(GateOutcome::Errored { reason }) => Retry::Unrun(clip(&reason)),
-                Err(error) => Retry::Unrun(format!("the retry task died: {error}")),
-            },
+            Slot::Running(running) => {
+                let verdict = match running.await {
+                    Ok(GateOutcome::Passed) => Retry::Passed,
+                    Ok(GateOutcome::Failed { exit_code, output }) => {
+                        Retry::Failed(format!("exit {exit_code}: {}", excerpt(&output)))
+                    }
+                    Ok(GateOutcome::Errored { reason }) => Retry::Unrun(clip(&reason)),
+                    Err(error) => Retry::Unrun(format!("the retry task died: {error}")),
+                };
+                note_retried(&request.pool, &key).await;
+                verdict
+            }
         };
         self.retries.insert(key, Slot::Done(verdict.clone()));
         verdict
+    }
+}
+
+/// The backoff-store key of one (request, head): `<request_id>/<head>` (kind `resolver`).
+fn retry_key(key: &(i64, String)) -> String {
+    format!("{}/{}", key.0, key.1)
+}
+
+/// Whether the one re-run of this (request, head) already finished, before this process. A store
+/// error is logged and reads as "no": a lost mark only costs one more re-run.
+async fn retried_before(pool: &sqlx::SqlitePool, key: &(i64, String)) -> bool {
+    match backoff_store::get(pool, KIND_RESOLVER, &retry_key(key)).await {
+        Ok(state) => state.is_some(),
+        Err(error) => {
+            tracing::warn!(%error, request = key.0, "could not read a resolver retry mark");
+            false
+        }
+    }
+}
+
+/// Marks the re-run of this (request, head) as finished: one attempt, durable. There is no delay to
+/// wait out, so the allowed-at instant is the moment of the mark.
+async fn note_retried(pool: &sqlx::SqlitePool, key: &(i64, String)) {
+    if let Err(error) =
+        backoff_store::record_failure(pool, KIND_RESOLVER, &retry_key(key), 1, chrono::Utc::now())
+            .await
+    {
+        tracing::warn!(%error, request = key.0, "could not record a resolver retry mark");
     }
 }
 
@@ -221,6 +267,80 @@ pub(super) fn refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(pool: &sqlx::SqlitePool) -> GateRequest {
+        GateRequest {
+            pool: pool.clone(),
+            project_id: "p".to_owned(),
+            run_id: 1,
+            worktree: std::path::PathBuf::from("."),
+        }
+    }
+
+    fn red_runner() -> GateRunner {
+        Arc::new(|_| {
+            Box::pin(async {
+                GateOutcome::Failed {
+                    exit_code: 1,
+                    output: "test t ... FAILED".to_owned(),
+                }
+            })
+        })
+    }
+
+    /// A handle on the same database file, as the daemon has after a restart.
+    async fn reopen(pool: &sqlx::SqlitePool) -> sqlx::SqlitePool {
+        let file: String =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        sqlx::SqlitePool::connect(&format!("sqlite://{file}"))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_finished_retry_is_not_run_again_after_a_restart() {
+        let pool = crate::testdb::fresh_shared_pool().await;
+        let key = (7_i64, "abcd1234".to_owned());
+        let runner = red_runner();
+        let mut first = Refusals::default();
+        assert_eq!(
+            first.retry_gate(key.clone(), request(&pool), &runner).await,
+            Retry::Pending
+        );
+        let verdict = loop {
+            match first.retry_gate(key.clone(), request(&pool), &runner).await {
+                Retry::Pending => tokio::task::yield_now().await,
+                done => break done,
+            }
+        };
+        assert!(matches!(verdict, Retry::Failed(_)), "{verdict:?}");
+
+        // A new process: empty memory, same database.
+        let reopened = reopen(&pool).await;
+        let mut second = Refusals::default();
+        let after = second.retry_gate(key, request(&reopened), &runner).await;
+        assert!(matches!(after, Retry::Unrun(_)), "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn a_new_head_or_an_unfinished_retry_still_runs_after_a_restart() {
+        let pool = crate::testdb::fresh_shared_pool().await;
+        let runner = red_runner();
+        note_retried(&pool, &(7, "abcd1234".to_owned())).await;
+        let reopened = reopen(&pool).await;
+        assert!(retried_before(&reopened, &(7, "abcd1234".to_owned())).await);
+        let mut refusals = Refusals::default();
+        let other = (7_i64, "ffff0000".to_owned());
+        assert_eq!(
+            refusals
+                .retry_gate(other, request(&reopened), &runner)
+                .await,
+            Retry::Pending
+        );
+    }
 
     #[test]
     fn the_excerpt_names_the_failing_tests() {

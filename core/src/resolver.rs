@@ -15,6 +15,7 @@ mod discards;
 mod gate_retry;
 mod inherited;
 mod moot;
+mod refusal_store;
 
 use crate::state::AppState;
 pub use discards::DISCARDED_UNKNOWN;
@@ -1151,7 +1152,7 @@ async fn land_finished_with(
             // Ended with nothing the queue could land (failed, or stopped short of a committed
             // merge): said once per request, because the escalation would otherwise sit
             // `resolving` with nobody told. The empty head is the dedupe key.
-            if refused.insert((row.id, String::new())) {
+            if refused.insert(pool, (row.id, String::new())).await {
                 // Nobody has anything to do for a request whose branch is gone or already landed.
                 if request_is_moot(pool, &row).await {
                     tracing::debug!(
@@ -1174,7 +1175,7 @@ async fn land_finished_with(
             }
             continue;
         };
-        if refused.contains(&(row.id, head.clone())) {
+        if refused.contains(pool, &(row.id, head.clone())).await {
             continue;
         }
         let target = match crate::execution::vcs::Op::from_stored(&row.op, &row.args) {
@@ -1232,7 +1233,7 @@ async fn land_finished_with(
                             row.gate_output.as_deref(),
                             retry.as_ref(),
                         );
-                        refused.insert((row.id, head));
+                        refused.insert(pool, (row.id, head)).await;
                         announce_once(pool, &summary).await;
                         continue;
                     }
@@ -1272,7 +1273,7 @@ async fn land_finished_with(
             ),
             Err(refusal) => {
                 let head8 = short_head(&head).to_owned();
-                refused.insert((row.id, head));
+                refused.insert(pool, (row.id, head)).await;
                 // `NotAdmitted` was already announced by `land::submit` itself.
                 if !matches!(refusal, crate::execution::land::LandRefusal::NotAdmitted(_)) {
                     let summary = format!(
@@ -2875,8 +2876,8 @@ mod tests {
             .unwrap()
     }
 
-    /// The in-memory set is empty after every restart; the feed is not. A request announced before
-    /// the restart is not announced again by the first pass after it.
+    /// The in-memory set is empty after every restart; the feed and the backoff store are not. A
+    /// request announced before the restart is not announced again by the first pass after it.
     #[tokio::test]
     async fn a_resolution_announced_before_a_restart_is_not_announced_again() {
         let pool = test_pool().await;
@@ -2901,7 +2902,7 @@ mod tests {
     #[tokio::test]
     async fn a_gate_refusal_announced_before_a_restart_is_not_announced_again() {
         let pool = test_pool().await;
-        let _scenario = resolution_scenario(
+        let scenario = resolution_scenario(
             &pool,
             "nucleos-resolver-restart-gate-",
             "completed",
@@ -2909,19 +2910,23 @@ mod tests {
         )
         .await;
         gate(&pool, "failed").await;
-        // The retry is forgotten on a restart, so it runs again; the announcement is not repeated.
         let (always_red, runs) = fake_gate(vec![false]);
 
         let mut before_restart = Refusals::default();
-        tick(&pool, &mut before_restart, &always_red).await;
-        tick(&pool, &mut before_restart, &always_red).await;
+        tick_until_decided(&pool, &scenario, &mut before_restart, &always_red).await;
+        let runs_before = runs.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(runs_before, 1, "the one retry ran");
         let mut after_restart = Refusals::default();
         tick(&pool, &mut after_restart, &always_red).await;
         tick(&pool, &mut after_restart, &always_red).await;
 
         let summaries = resolution_failed_summaries(&pool).await;
         assert_eq!(summaries.len(), 1, "{summaries:?}");
-        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            runs_before,
+            "the refusal is durable: the restarted resolver does not run the gate again"
+        );
     }
 
     #[tokio::test]
