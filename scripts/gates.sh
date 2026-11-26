@@ -124,6 +124,8 @@ run() {
 #                               worktrees (see scripts/heavy.py `with_target_dir`).
 #   NUCLEOS_GATE_JOBS           cargo `-j` (build parallelism).
 #   NUCLEOS_GATE_TEST_THREADS   `--test-threads` for nextest / the libtest binaries.
+#   NUCLEOS_GATE_NO_FAIL_FAST   `1` runs `core: test` (nextest) with `--no-fail-fast` instead of the
+#                               default `--max-fail=1`, so every failure is reported.
 #   NUCLEOS_GATE_SKIP_CLIPPY    `1` skips the `core: clippy` step. Only the verify executor sets it,
 #                               on a test unit whose check unit passed for the same tree
 #                               (core/src/verify/skip_clippy.rs); every other caller keeps clippy.
@@ -530,13 +532,28 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   # cargo-nextest when it is installed: one process per test, scheduled across every core. Measured
   # 2026-10-07 on master, both under the same load: `cargo test` ran the suite in ~37 min (median
   # of the broker log), nextest in 15.5 min — libtest's binaries run one after another and each
-  # waits for its slowest test. `--no-fail-fast` keeps `cargo test`'s report of every failure.
-  # Without nextest (CI, a fresh machine) the gate is what it was.
+  # waits for its slowest test.
+  #
+  # Fail fast: `--max-fail=1` stops the run at the first test that fails for good. nextest counts a
+  # failure only after the `retries` of .config/nextest.toml are spent, so a flake that passes on
+  # its retry does not stop the run. NUCLEOS_GATE_NO_FAIL_FAST=1 restores `--no-fail-fast` (every
+  # failure reported) for a full diagnosis.
+  #
+  # Invariants first: the static guards (file_size, module_map, no_legacy_telegram,
+  # routes_still_used, engine_names, migration_numbers, context_files_are_generated) are compiled
+  # into nucleos-daemon's unit tests by core/src/test_wiring.rs, as `test_wiring::*`. They read
+  # sources, run in seconds, and a red ceiling would otherwise wait out the whole suite. The
+  # filter names the module, so a new guard wired there is picked up with no edit here, and an
+  # empty match makes nextest exit non-zero ("no tests to run"): the pre-step cannot pass vacuously.
+  # Without nextest (CI, a fresh machine) the gate is what it was, plus the same pre-step.
   if cargo nextest --version >/dev/null 2>&1; then
     gate_threads nextest
-    run "core: test"   . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} --no-fail-fast ${gate_tt[@]+"${gate_tt[@]}"}
+    if [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" = 1 ]; then gate_ff=--no-fail-fast; else gate_ff=--max-fail=1; fi
+    run "core: invariants" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon "$gate_ff" -E 'test(/^test_wiring::/)' ${gate_tt[@]+"${gate_tt[@]}"}
+    run "core: test"   . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} "$gate_ff" ${gate_tt[@]+"${gate_tt[@]}"}
   else
     gate_threads libtest
+    run "core: invariants" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-daemon test_wiring:: ${gate_tt[@]+"${gate_tt[@]}"}
     run "core: test"   . cargo test ${gate_args[@]+"${gate_args[@]}"} ${gate_pkgs[@]+"${gate_pkgs[@]}"} ${gate_tt[@]+"${gate_tt[@]}"}
   fi
 fi
