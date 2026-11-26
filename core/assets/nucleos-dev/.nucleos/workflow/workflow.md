@@ -24,7 +24,7 @@ Role assignments live in `<state_dir>/models.yaml`. Every node of a task tree ha
 - Go deeper only until each leaf fits `leaf_budget`, counting its reads with exact line ranges. A big file read whole does not justify more splitting: the packet gives line ranges.
 - Limits come from `speed.yaml` `nodes:` (`max_depth`, `max_width`, `leaf_budget`, `orchestrator_budget`, `ceiling`).
 - A node closed `handoff` because of the ceiling generates a rework row (`mcp__nucleos__record`, kind `rework`, `caught_by` `budget`, payload kind `decomposition`): a session past the threshold is a decomposition defect.
-- Rule 3 stands: exactly ONE final verify, by the ROOT. Nodes never run build or test tools; they return the commands in their handoff. The RED proof and the final verify stay with the root.
+- Rule 3 stands: exactly ONE final verify, by the ROOT. Nodes never run build or test tools; they return the commands in their handoff. The RED proof and the final verify stay with the root. The full suite runs once per tree, on the final integrated HEAD; a non-root branch gate runs only Check plus the tests that branch added or changed (and re-checks its earlier failures), and land does not repeat the suite on the same tree content.
 - Optional `subtree_verify` (`speed.yaml`, default `false`): when `true`, a sub-orchestrator MAY call `verify` with a scope restricted to its branch as an intermediate gate. The root's final verify remains the only ship/no-ship decision.
 
 ## Dispatch
