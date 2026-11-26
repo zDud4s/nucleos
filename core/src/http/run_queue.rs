@@ -119,6 +119,9 @@ pub(super) struct RunsQuery {
     /// Keyset cursor: the id of the last row of the page already shown; the answer is the page
     /// older than it. Absent, the newest page, as before the cursor existed.
     pub(super) before: Option<i64>,
+    /// Another machine's runs, from the central's replica; absent, blank or this machine's own id
+    /// is the native list.
+    pub(super) machine: Option<String>,
 }
 
 /// Every operation the shared git queue performs, and whether a project may declare it.
@@ -333,8 +336,9 @@ pub(super) async fn get_runs(
     } else {
         parse_search_limit(query.limit)?
     };
-    runs::search(
+    runs::search_for_machine(
         &state.pool,
+        query.machine.as_deref(),
         &runs::SearchFilter {
             project_id: query.project_id,
             status: query.status,
