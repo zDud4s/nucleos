@@ -17,6 +17,7 @@ import { PipelineSection } from "./PipelineSection";
 import { DevtimeSection } from "./DevtimeSection";
 import { ContextFitSection } from "./ContextFitSection";
 import { MachineFilter } from "../ui/MachineFilter";
+import { DevtimeView } from "./DevtimeView";
 import "./analytics.css";
 
 /**
@@ -138,7 +139,12 @@ export function AnalyticsView({ projectId, days: asked, onDaysChange, section: a
       {/* Its own query and its own failure: the pipeline never goes down with the run analytics. */}
       {section === "pipeline" ? <PipelineSection projectId={projectId} days={days} /> : null}
       {/* Likewise development time. */}
-      {section === "devtime" ? <DevtimeSection projectId={projectId} days={days} machine={machine} /> : null}
+      {section === "devtime" ? (
+        <>
+          <DevtimeSection projectId={projectId} days={days} machine={machine} />
+          <DevtimeView projectId={projectId} days={days} />
+        </>
+      ) : null}
       {/* Likewise context fit; its route is global, so a project's view has no such section. */}
       {section === "context-fit" && global ? <ContextFitSection days={days} /> : null}
     </div>
