@@ -5,6 +5,7 @@
 pub mod clone;
 pub mod context;
 pub mod gate;
+pub mod handoff;
 pub mod holder;
 pub mod ingest;
 pub mod link;
