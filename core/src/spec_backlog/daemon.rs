@@ -486,6 +486,16 @@ impl TreeLauncher for DaemonLauncher<'_> {
         // A volume that cannot be read counts as full: the spec waits, it is not failed.
         crate::health::available_space(&self.project_root).unwrap_or(0)
     }
+
+    async fn tree_stuck(&self, tree_id: &str) -> bool {
+        crate::tree_job::superseded::is_stuck(&self.state.pool, tree_id)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn supersede_tree(&self, tree_id: &str, reason: &str) -> Result<(), String> {
+        crate::tree_job::superseded::supersede(&self.state.pool, tree_id, reason).await
+    }
 }
 
 #[derive(Debug, Clone)]
