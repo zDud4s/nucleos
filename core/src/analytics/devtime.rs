@@ -30,6 +30,8 @@ pub use turn_efficiency::{
 };
 mod agent_effectiveness;
 pub use agent_effectiveness::{AgentOutcomes, AgentTypeRow, AgentVerification, Agents};
+#[path = "devtime_findings_machine.rs"]
+mod devtime_findings_machine;
 mod actions;
 pub use actions::{
     ActionError, ActionPair, ActionPairs, ShadowCursor, ShadowItem, ShadowPage, ShadowQuery,
@@ -953,20 +955,29 @@ pub async fn devtime_findings(
     window: Window,
     now: DateTime<Utc>,
     query: &FindingsQuery<'_>,
+    machine: Option<&str>,
 ) -> sqlx::Result<DevtimeFindings> {
     let since = stamp(window.start());
     let until = stamp(now.min(window.end()));
-    let page = store::findings_page(
-        pool,
-        scope.project(),
-        &since,
-        &until,
-        query.rule_id,
-        query.order,
-        query.limit,
-        query.cursor.as_ref(),
-    )
-    .await?;
+    // Another machine's findings are not replicated: no items, the rules stay.
+    let page = if devtime_findings_machine::is_foreign(pool, machine).await? {
+        store::FindingsPage {
+            items: Vec::new(),
+            next: None,
+        }
+    } else {
+        store::findings_page(
+            pool,
+            scope.project(),
+            &since,
+            &until,
+            query.rule_id,
+            query.order,
+            query.limit,
+            query.cursor.as_ref(),
+        )
+        .await?
+    };
     let views: Vec<RuleView> = precision::rule_report(pool, rules, Some(since.as_str()))
         .await?
         .iter()
@@ -1974,6 +1985,7 @@ mod tests {
             window,
             now(),
             &query,
+            None,
         )
         .await
         .unwrap();
@@ -1985,6 +1997,64 @@ mod tests {
         assert_eq!(alpha.rules.len(), RULES.len());
         assert!(alpha.items[0].feedback.is_none());
         assert_eq!(alpha.items[0].day, "2026-10-15");
+    }
+
+    async fn findings_of(pool: &SqlitePool, machine: Option<&str>) -> DevtimeFindings {
+        let query = FindingsQuery {
+            rule_id: None,
+            order: FindingOrder::Cost,
+            limit: 1,
+            cursor: None,
+        };
+        devtime_findings(
+            pool,
+            &precision_cfg(),
+            ThresholdsSource::File,
+            Scope::Global,
+            Window::new(7, now()).unwrap(),
+            now(),
+            &query,
+            machine,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn two_findings_on_this_machine() -> SqlitePool {
+        let pool = pool().await;
+        crate::analytics::tests::name_this_machine(&pool).await;
+        finding(&pool, "k1", "alpha", RULE, "2026-10-15T09:00:00.000Z", 10).await;
+        finding(&pool, "k2", "alpha", RULE, "2026-10-15T09:00:00.000Z", 5).await;
+        pool
+    }
+
+    #[tokio::test]
+    async fn findings_for_another_machine_have_no_items_but_keep_rules() {
+        let pool = two_findings_on_this_machine().await;
+        let own = findings_of(&pool, None).await;
+        assert!(own.next_cursor.is_some(), "limit 1 of 2 pages");
+        let foreign = findings_of(&pool, Some(crate::analytics::tests::NODE)).await;
+        assert!(foreign.items.is_empty());
+        assert_eq!(foreign.next_cursor, None);
+        assert_eq!(foreign.rules, own.rules);
+        assert_eq!(foreign.thresholds_source, ThresholdsSource::File);
+    }
+
+    #[tokio::test]
+    async fn findings_for_this_machine_id_match_the_unfiltered_list() {
+        let pool = two_findings_on_this_machine().await;
+        let all = findings_of(&pool, None).await;
+        let own = findings_of(&pool, Some(crate::analytics::tests::NATIVE)).await;
+        assert_eq!(own, all);
+        assert_eq!(all.items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn blank_machine_is_no_filter() {
+        let pool = two_findings_on_this_machine().await;
+        let all = findings_of(&pool, None).await;
+        assert_eq!(findings_of(&pool, Some("")).await, all);
+        assert_eq!(findings_of(&pool, Some("  ")).await, all);
     }
 
     #[tokio::test]
