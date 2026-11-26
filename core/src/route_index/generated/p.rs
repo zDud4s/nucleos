@@ -571,6 +571,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "post_project_workflow_adopt",
     },
     RouteEntry {
+        method: "POST",
+        path: "/projects/{id}/workflows/new",
+        purpose: "`new` is not a workflow name here: it would be read as one beside `{name}` routes.",
+        body: Body::Shapeless("NewRequest"),
+        handler: "post_project_workflow_new",
+    },
+    RouteEntry {
         method: "DELETE",
         path: "/projects/{id}/workflows/{name}",
         purpose: "Delete project workflow.",
@@ -583,6 +590,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Every command a bundle version would run in this project, verbatim, and which of them differ from what the project runs today.",
         body: Body::None,
         handler: "get_project_workflow_consent",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/projects/{id}/workflows/{name}/copy-to-edit",
+        purpose: "Post project workflow copy to edit.",
+        body: Body::None,
+        handler: "post_project_workflow_copy_to_edit",
     },
     RouteEntry {
         method: "GET",
@@ -604,6 +618,27 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Get project workflow graph.",
         body: Body::None,
         handler: "get_project_workflow_graph",
+    },
+    RouteEntry {
+        method: "PUT",
+        path: "/projects/{id}/workflows/{name}/graph",
+        purpose: "Put project workflow graph.",
+        body: Body::Shapeless("Value"),
+        handler: "put_project_workflow_graph",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/projects/{id}/workflows/{name}/graph/source",
+        purpose: "Get project workflow graph source.",
+        body: Body::None,
+        handler: "get_project_workflow_graph_source",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/projects/{id}/workflows/{name}/graph/validate",
+        purpose: "Post project workflow graph validate.",
+        body: Body::Shapeless("Value"),
+        handler: "post_project_workflow_graph_validate",
     },
     RouteEntry {
         method: "GET",

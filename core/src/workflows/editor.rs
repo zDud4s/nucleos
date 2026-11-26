@@ -13,6 +13,7 @@ use std::sync::{Mutex, PoisonError};
 use serde::Serialize;
 
 use super::graph::{self, GRAPH_FILE, Graph, Problem};
+use super::{Pin, Pins, Refused};
 
 const BUNDLE_FILE: &str = "bundle.yaml";
 const TEMP_SUFFIX: &str = ".nucleos-tmp";
@@ -45,6 +46,14 @@ pub enum EditError {
     },
     Invalid(Vec<Problem>),
     Io(String),
+    /// Nothing pinned under that name in this project.
+    NotInstalled,
+    /// Not a usable name, or one the routes reserve.
+    BadName,
+    /// A pin or a folder is already there.
+    Exists,
+    /// Copy-to-edit is for a folder this project adopted; anything else has a copy or none to take.
+    NotAdopted,
 }
 
 /// Read the graph without refusing an invalid one: a workflow broken by hand has to be openable to
@@ -363,6 +372,243 @@ fn commit(staged: &[(PathBuf, PathBuf)]) -> Result<(), EditError> {
     Ok(())
 }
 
+/* ------------------------------------------------------------ the pin side -- */
+
+/// The folder an editor save may write: this project's own ejected copy, and nothing else.
+///
+/// An adopted pin is refused here too — its folder was the project's before the app was, and
+/// [`copy_to_edit`] is how it becomes one the editor may write.
+pub fn editable_dir(project_root: &Path, pin: &Pin) -> Result<PathBuf, Refused> {
+    if pin.path.is_some() {
+        return Err(Refused::Adopted);
+    }
+    if pin.ejected_at.is_none() {
+        return Err(Refused::NotEjected);
+    }
+    let dir = super::ejected_path(project_root, &pin.name).ok_or(Refused::BadName)?;
+    if !dir.is_dir() {
+        return Err(Refused::NotEjected);
+    }
+    Ok(dir)
+}
+
+/// Keep the pin's node overlay in step with a saved graph: a row follows a node that was renamed
+/// (`renames` maps old id to new id), and a row for an id the graph no longer has is dropped.
+pub(crate) fn apply_graph_saved(
+    pins: &mut Pins,
+    name: &str,
+    ids: &BTreeSet<String>,
+    renames: &BTreeMap<String, String>,
+) -> Result<(), Refused> {
+    let pin = pins
+        .workflows
+        .iter_mut()
+        .find(|pin| pin.name == name)
+        .ok_or(Refused::NotInstalled)?;
+    for (old, new) in renames {
+        if ids.contains(old) || !ids.contains(new) || pin.nodes.contains_key(new) {
+            continue;
+        }
+        if let Some(row) = pin.nodes.remove(old) {
+            pin.nodes.insert(new.clone(), row);
+        }
+    }
+    pin.nodes.retain(|id, _| ids.contains(id));
+    Ok(())
+}
+
+/// [`apply_graph_saved`] against the settings store.
+pub async fn graph_saved(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+    name: &str,
+    ids: &BTreeSet<String>,
+    renames: &BTreeMap<String, String>,
+) -> Result<(), Refused> {
+    super::mutate_pins(pool, project_id, super::PINS_WRITER, |pins| {
+        apply_graph_saved(pins, name, ids, renames)
+    })
+    .await
+}
+
+/// Names the routes keep for themselves: `POST /workflows/new` and `/workflows/adopt`.
+const RESERVED: [&str; 2] = ["new", "adopt"];
+
+/// Pin a workflow the project made itself, shaped as an ejected one.
+pub(crate) fn apply_new(
+    pins: &mut Pins,
+    name: &str,
+    hash: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), Refused> {
+    if !super::valid_name(name) || RESERVED.contains(&name) {
+        return Err(Refused::BadName);
+    }
+    if pins.workflows.iter().any(|pin| pin.name == name) {
+        return Err(Refused::AlreadyEjected);
+    }
+    pins.workflows.push(Pin {
+        name: name.to_string(),
+        version: "0.1.0".to_string(),
+        origin: format!("project:{name}"),
+        hash: hash.to_string(),
+        ejected_at: Some(now.to_rfc3339()),
+        path: None,
+        nodes: BTreeMap::new(),
+    });
+    pins.workflows.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(())
+}
+
+fn refused(error: Refused) -> EditError {
+    match error {
+        Refused::BadName => EditError::BadName,
+        Refused::AlreadyEjected => EditError::Exists,
+        Refused::NotInstalled => EditError::NotInstalled,
+        other => EditError::Io(other.to_string()),
+    }
+}
+
+/// Create a workflow of the project's own: a minimal bundle, an empty graph, and its pin.
+pub async fn create_workflow(
+    pool: &sqlx::SqlitePool,
+    project_root: &Path,
+    project_id: &str,
+    name: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), EditError> {
+    if !super::valid_name(name) || RESERVED.contains(&name) {
+        return Err(EditError::BadName);
+    }
+    let dir = super::ejected_path(project_root, name).ok_or(EditError::BadName)?;
+    let hash = {
+        let dir = dir.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || write_new_bundle(&dir, &name))
+            .await
+            .map_err(|error| EditError::Io(error.to_string()))??
+    };
+    let pinned = super::mutate_pins(pool, project_id, super::PINS_WRITER, |pins| {
+        apply_new(pins, name, &hash, now)
+    })
+    .await;
+    if let Err(error) = pinned {
+        // `write_new_bundle` made the folder, so it is this call's to remove.
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(refused(error));
+    }
+    Ok(())
+}
+
+/// Writes `bundle.yaml` and an empty `graph.yaml` into a folder that does not exist yet.
+fn write_new_bundle(dir: &Path, name: &str) -> Result<String, EditError> {
+    if entry_at(dir)?.is_some() {
+        return Err(EditError::Exists);
+    }
+    let write = || -> Result<String, EditError> {
+        std::fs::create_dir_all(dir).map_err(|error| io(dir, error))?;
+        let bundle = format!("name: {name}\nversion: 0.1.0\norigin: project:{name}\n");
+        std::fs::write(dir.join(BUNDLE_FILE), bundle).map_err(|error| io(dir, error))?;
+        std::fs::write(dir.join(GRAPH_FILE), "nodes: []\nedges: []\n")
+            .map_err(|error| io(dir, error))?;
+        let files = super::file_hashes(dir).map_err(|error| io(dir, error))?;
+        Ok(super::digest_of(&files))
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(dir);
+    })
+}
+
+/// Turn an adopted pin into an ejected one: same version and overlay, a new origin and hash.
+pub(crate) fn apply_copy_to_edit(
+    pins: &mut Pins,
+    name: &str,
+    hash: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), Refused> {
+    let pin = pins
+        .workflows
+        .iter_mut()
+        .find(|pin| pin.name == name)
+        .ok_or(Refused::NotInstalled)?;
+    if pin.path.is_none() {
+        // Ejected, or still the library's: either way there is no adopted folder to take.
+        return Err(Refused::AlreadyEjected);
+    }
+    pin.path = None;
+    pin.origin = format!("project:{name}");
+    pin.hash = hash.to_string();
+    pin.ejected_at = Some(now.to_rfc3339());
+    Ok(())
+}
+
+/// Copy an adopted workflow's folder to where an ejected one lives and repoint the pin at it. The
+/// adopted folder is read, never changed.
+pub async fn copy_to_edit(
+    pool: &sqlx::SqlitePool,
+    project_root: &Path,
+    project_id: &str,
+    name: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), EditError> {
+    let (pins, _) = crate::project::rules::pins_versioned(project_id)
+        .map_err(|error| EditError::Io(error.to_string()))?;
+    let pin = pins
+        .workflows
+        .iter()
+        .find(|pin| pin.name == name)
+        .ok_or(EditError::NotInstalled)?;
+    if pin.path.is_none() {
+        return Err(EditError::NotAdopted);
+    }
+    let source = super::copy_path(project_root, pin).ok_or(EditError::BadName)?;
+    let target = super::ejected_path(project_root, name).ok_or(EditError::BadName)?;
+    let hash = {
+        let (source, target) = (source.clone(), target.clone());
+        tokio::task::spawn_blocking(move || copy_adopted(&source, &target))
+            .await
+            .map_err(|error| EditError::Io(error.to_string()))??
+    };
+    let pinned = super::mutate_pins(pool, project_id, super::PINS_WRITER, |pins| {
+        apply_copy_to_edit(pins, name, &hash, now)
+    })
+    .await;
+    if let Err(error) = pinned {
+        let _ = std::fs::remove_dir_all(&target);
+        return Err(match error {
+            Refused::AlreadyEjected => EditError::NotAdopted,
+            other => refused(other),
+        });
+    }
+    Ok(())
+}
+
+/// Copies exactly the files the bundle hash covers, so a cache or a link is not carried over.
+fn copy_adopted(source: &Path, target: &Path) -> Result<String, EditError> {
+    if target.starts_with(source) {
+        return Err(EditError::BadName);
+    }
+    if entry_at(target)?.is_some() {
+        return Err(EditError::Exists);
+    }
+    let copy = || -> Result<String, EditError> {
+        let files = super::file_hashes(source).map_err(|error| io(source, error))?;
+        for rel in files.keys() {
+            let to = target.join(rel);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| io(parent, error))?;
+            }
+            std::fs::copy(source.join(rel), &to).map_err(|error| io(&to, error))?;
+        }
+        std::fs::create_dir_all(target).map_err(|error| io(target, error))?;
+        let copied = super::file_hashes(target).map_err(|error| io(target, error))?;
+        Ok(super::digest_of(&copied))
+    };
+    copy().inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(target);
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,5 +834,188 @@ nodes:
         assert_eq!(text(dir.path(), GRAPH_FILE), BUILD_ONLY);
         assert!(!dir.path().join("a.md").exists());
         assert_eq!(temp_files(dir.path()), 0);
+    }
+
+    fn at() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-11-26T10:00:00Z")
+            .expect("a date")
+            .with_timezone(&chrono::Utc)
+    }
+
+    fn pin(name: &str, path: Option<&str>, ejected: bool) -> Pin {
+        Pin {
+            name: name.to_string(),
+            version: "1.2.0".to_string(),
+            origin: "library".to_string(),
+            hash: "sha256:old".to_string(),
+            ejected_at: ejected.then(|| "2026-01-01T00:00:00+00:00".to_string()),
+            path: path.map(str::to_string),
+            nodes: BTreeMap::new(),
+        }
+    }
+
+    fn overlay_on(pin: &mut Pin, ids: &[&str]) {
+        for id in ids {
+            pin.nodes
+                .insert(id.to_string(), super::super::NodeOverlay::default());
+        }
+    }
+
+    fn id_set(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn apply_graph_saved_drops_orphan_overlays_and_moves_renamed_ones() {
+        let mut one = pin("flow", None, true);
+        overlay_on(&mut one, &["plan", "gone", "old"]);
+        let mut pins = Pins {
+            workflows: vec![one],
+        };
+        let renames = BTreeMap::from([("old".to_string(), "new".to_string())]);
+        apply_graph_saved(&mut pins, "flow", &id_set(&["plan", "new"]), &renames)
+            .expect("the pin exists");
+        let kept: Vec<&str> = pins.workflows[0].nodes.keys().map(String::as_str).collect();
+        assert_eq!(kept, ["new", "plan"]);
+        assert_eq!(
+            apply_graph_saved(&mut pins, "other", &id_set(&[]), &BTreeMap::new()),
+            Err(Refused::NotInstalled)
+        );
+    }
+
+    #[test]
+    fn editable_dir_is_only_an_ejected_copy_that_is_there() {
+        let root = tempfile::tempdir().expect("a root");
+        assert_eq!(
+            editable_dir(root.path(), &pin("flow", None, false)),
+            Err(Refused::NotEjected)
+        );
+        assert_eq!(
+            editable_dir(root.path(), &pin("flow", None, true)),
+            Err(Refused::NotEjected)
+        );
+        assert_eq!(
+            editable_dir(root.path(), &pin("flow", Some("docs/flow"), true)),
+            Err(Refused::Adopted)
+        );
+        put(
+            root.path(),
+            ".nucleos/workflows/flow/graph.yaml",
+            "nodes: []\n",
+        );
+        assert!(editable_dir(root.path(), &pin("flow", None, true)).is_ok());
+    }
+
+    #[test]
+    fn apply_new_makes_an_ejected_shaped_pin() {
+        let mut pins = Pins {
+            workflows: vec![pin("zeta", None, true)],
+        };
+        apply_new(&mut pins, "alpha", "sha256:x", at()).expect("a free name");
+        let made = &pins.workflows[0];
+        assert_eq!(made.name, "alpha");
+        assert_eq!(made.version, "0.1.0");
+        assert_eq!(made.origin, "project:alpha");
+        assert_eq!(made.hash, "sha256:x");
+        assert_eq!(made.path, None);
+        assert!(made.ejected_at.is_some());
+        assert_eq!(pins.workflows[1].name, "zeta");
+    }
+
+    #[test]
+    fn apply_new_refuses_a_bad_reserved_or_taken_name() {
+        let mut pins = Pins {
+            workflows: vec![pin("taken", None, true)],
+        };
+        for bad in ["", "../x", "new", "adopt", ".hidden"] {
+            assert_eq!(
+                apply_new(&mut pins, bad, "h", at()),
+                Err(Refused::BadName),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            apply_new(&mut pins, "taken", "h", at()),
+            Err(Refused::AlreadyEjected)
+        );
+        assert_eq!(pins.workflows.len(), 1);
+    }
+
+    #[test]
+    fn write_new_bundle_writes_a_minimal_bundle_and_an_empty_graph() {
+        let root = tempfile::tempdir().expect("a root");
+        let dir = root.path().join(".nucleos/workflows/flow");
+        let hash = write_new_bundle(&dir, "flow").expect("written");
+        assert_eq!(
+            text(&dir, BUNDLE_FILE),
+            "name: flow\nversion: 0.1.0\norigin: project:flow\n"
+        );
+        assert_eq!(text(&dir, GRAPH_FILE), "nodes: []\nedges: []\n");
+        assert_eq!(
+            hash,
+            super::super::digest_of(&super::super::file_hashes(&dir).expect("hashes"))
+        );
+        assert!(read_source(&dir).expect("reads").problems.is_empty());
+        assert!(matches!(
+            write_new_bundle(&dir, "flow"),
+            Err(EditError::Exists)
+        ));
+    }
+
+    #[test]
+    fn apply_copy_to_edit_turns_an_adopted_pin_into_an_ejected_one() {
+        let mut adopted = pin("flow", Some("docs/flow"), false);
+        overlay_on(&mut adopted, &["plan"]);
+        let mut pins = Pins {
+            workflows: vec![adopted, pin("own", None, true), pin("lib", None, false)],
+        };
+        apply_copy_to_edit(&mut pins, "flow", "sha256:new", at()).expect("adopted");
+        let turned = &pins.workflows[0];
+        assert_eq!(turned.path, None);
+        assert_eq!(turned.origin, "project:flow");
+        assert_eq!(turned.hash, "sha256:new");
+        assert_eq!(turned.version, "1.2.0");
+        assert!(turned.ejected_at.is_some());
+        assert!(turned.nodes.contains_key("plan"));
+        for not_adopted in ["own", "lib"] {
+            assert_eq!(
+                apply_copy_to_edit(&mut pins, not_adopted, "h", at()),
+                Err(Refused::AlreadyEjected)
+            );
+        }
+        assert_eq!(
+            apply_copy_to_edit(&mut pins, "nope", "h", at()),
+            Err(Refused::NotInstalled)
+        );
+    }
+
+    #[test]
+    fn copy_adopted_copies_the_folder_and_leaves_the_original_untouched() {
+        let root = tempfile::tempdir().expect("a root");
+        let source = root.path().join("docs/flow");
+        put(&source, GRAPH_FILE, PLAN_THEN_BUILD);
+        put(&source, "nodes/plan.md", "think");
+        let before = super::super::file_hashes(&source).expect("hashes");
+        let target = root.path().join(".nucleos/workflows/flow");
+        let hash = copy_adopted(&source, &target).expect("copied");
+        assert_eq!(text(&target, "nodes/plan.md"), "think");
+        assert_eq!(hash, super::super::digest_of(&before));
+        assert_eq!(super::super::file_hashes(&source).expect("hashes"), before);
+        assert!(matches!(
+            copy_adopted(&source, &target),
+            Err(EditError::Exists)
+        ));
+    }
+
+    #[test]
+    fn copy_adopted_refuses_a_target_inside_the_source() {
+        let root = tempfile::tempdir().expect("a root");
+        put(root.path(), GRAPH_FILE, PLAN_THEN_BUILD);
+        let target = root.path().join(".nucleos/workflows/flow");
+        assert!(matches!(
+            copy_adopted(root.path(), &target),
+            Err(EditError::BadName)
+        ));
+        assert!(!target.exists());
     }
 }
