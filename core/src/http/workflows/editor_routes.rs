@@ -23,7 +23,10 @@ pub(super) fn routes() -> Router<AppState> {
             post(post_project_workflow_graph_validate),
         )
         // `new` is not a workflow name here: it would be read as one beside `{name}` routes.
-        .route("/projects/{id}/workflows/new", post(post_project_workflow_new))
+        .route(
+            "/projects/{id}/workflows/new",
+            post(post_project_workflow_new),
+        )
         .route(
             "/projects/{id}/workflows/{name}/copy-to-edit",
             post(post_project_workflow_copy_to_edit),
@@ -198,12 +201,7 @@ pub(super) async fn put_project_workflow_graph(
     if let Err(error) = editor::graph_saved(&state.pool, &id, &name, &ids, &renames).await {
         tracing::warn!(%error, project_id = %id, workflow = %name, "a saved graph's overlay was not updated");
     }
-    workflow_feed(
-        &state,
-        &id,
-        &format!("{name} graph saved from the editor"),
-    )
-    .await;
+    workflow_feed(&state, &id, &format!("{name} graph saved from the editor")).await;
     Ok(Json(serde_json::json!({ "revision": revision })))
 }
 
@@ -271,15 +269,29 @@ mod tests {
         }
     }
 
-    async fn call(world: &World, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    async fn call(
+        world: &World,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         workflow_call(world.state.clone(), method, uri, body).await
     }
 
     /// An ejected, empty workflow called `mine`, and the revision of its graph.
     async fn mine(world: &World) -> String {
-        let (status, body) = call(world, "POST", &format!("{URL}/new"), Some(json!({"name": "mine"}))).await;
+        let (status, body) = call(
+            world,
+            "POST",
+            &format!("{URL}/new"),
+            Some(json!({"name": "mine"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-        source(world).await["revision"].as_str().unwrap().to_string()
+        source(world).await["revision"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     async fn source(world: &World) -> Value {
@@ -337,20 +349,41 @@ mod tests {
         let world = world().await;
         let revision = mine(&world).await;
         let draft = json!({"nodes": [{"id": "gate", "type": "command"}], "edges": []});
-        let (status, body) = call(&world, "POST", &format!("{URL}/mine/graph/validate"), Some(json!({"graph": draft}))).await;
+        let (status, body) = call(
+            &world,
+            "POST",
+            &format!("{URL}/mine/graph/validate"),
+            Some(json!({"graph": draft})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["ok"], false);
         assert_eq!(body["errors"][0]["node"], "gate");
 
-        let (_, body) = call(&world, "POST", &format!("{URL}/mine/graph/validate"), Some(json!({"graph": plan_graph()}))).await;
+        let (_, body) = call(
+            &world,
+            "POST",
+            &format!("{URL}/mine/graph/validate"),
+            Some(json!({"graph": plan_graph()})),
+        )
+        .await;
         assert_eq!(body["ok"], true);
 
-        let (status, body) = call(&world, "POST", &format!("{URL}/mine/graph/validate"), Some(json!({"graph": {"nodes": 3}}))).await;
+        let (status, body) = call(
+            &world,
+            "POST",
+            &format!("{URL}/mine/graph/validate"),
+            Some(json!({"graph": {"nodes": 3}})),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["refusal"], "bad_graph");
 
         assert_eq!(source(&world).await["revision"], revision);
-        assert_eq!(std::fs::read_to_string(mine_dir(&world).join("graph.yaml")).unwrap(), "nodes: []\nedges: []\n");
+        assert_eq!(
+            std::fs::read_to_string(mine_dir(&world).join("graph.yaml")).unwrap(),
+            "nodes: []\nedges: []\n"
+        );
     }
 
     #[tokio::test]
@@ -358,7 +391,13 @@ mod tests {
         let world = world().await;
         let revision = mine(&world).await;
         let draft = json!({"nodes": [{"id": "a", "type": "command"}, {"id": "b", "type": "command"}], "edges": []});
-        let (status, body) = call(&world, "PUT", &format!("{URL}/mine/graph"), Some(put_body(draft, json!({}), &revision))).await;
+        let (status, body) = call(
+            &world,
+            "PUT",
+            &format!("{URL}/mine/graph"),
+            Some(put_body(draft, json!({}), &revision)),
+        )
+        .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(body["refusal"], "invalid_graph");
         assert_eq!(body["errors"].as_array().unwrap().len(), 2);
@@ -369,7 +408,17 @@ mod tests {
     async fn editor_put_refuses_a_stale_revision_and_writes_nothing() {
         let world = world().await;
         let revision = mine(&world).await;
-        let (status, body) = call(&world, "PUT", &format!("{URL}/mine/graph"), Some(put_body(plan_graph(), json!({"nodes/plan.md": "x"}), "sha256:stale"))).await;
+        let (status, body) = call(
+            &world,
+            "PUT",
+            &format!("{URL}/mine/graph"),
+            Some(put_body(
+                plan_graph(),
+                json!({"nodes/plan.md": "x"}),
+                "sha256:stale",
+            )),
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["refusal"], "revision_conflict");
         assert_eq!(body["revision"], revision);
@@ -380,23 +429,54 @@ mod tests {
     async fn editor_put_refuses_a_referenced_pin_and_an_adopted_pin() {
         let world = world().await;
         // Pinned from the library and never ejected: no copy of the project's own to write.
-        let (status, body) = call(&world, "POST", URL, Some(json!({"name": "harness", "version": "1.0"}))).await;
+        let (status, body) = call(
+            &world,
+            "POST",
+            URL,
+            Some(json!({"name": "harness", "version": "1.0"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         let put = put_body(plan_graph(), json!({}), "r");
-        let (status, body) = call(&world, "PUT", &format!("{URL}/harness/graph"), Some(put.clone())).await;
+        let (status, body) = call(
+            &world,
+            "PUT",
+            &format!("{URL}/harness/graph"),
+            Some(put.clone()),
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["refusal"], "not_ejected");
 
         std::fs::create_dir_all(world.project.path().join(".ai")).unwrap();
-        std::fs::write(world.project.path().join(".ai/graph.yaml"), "nodes:\n  - {id: plan, type: agent}\n").unwrap();
-        let (status, body) = call(&world, "POST", &format!("{URL}/adopt"), Some(json!({"name": "old", "path": ".ai"}))).await;
+        std::fs::write(
+            world.project.path().join(".ai/graph.yaml"),
+            "nodes:\n  - {id: plan, type: agent}\n",
+        )
+        .unwrap();
+        let (status, body) = call(
+            &world,
+            "POST",
+            &format!("{URL}/adopt"),
+            Some(json!({"name": "old", "path": ".ai"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         for (method, uri) in [("PUT", "old/graph"), ("GET", "old/graph/source")] {
-            let (status, body) = call(&world, method, &format!("{URL}/{uri}"), Some(put.clone()).filter(|_| method == "PUT")).await;
+            let (status, body) = call(
+                &world,
+                method,
+                &format!("{URL}/{uri}"),
+                Some(put.clone()).filter(|_| method == "PUT"),
+            )
+            .await;
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert_eq!(body["refusal"], "adopted");
         }
-        assert_eq!(std::fs::read_to_string(world.project.path().join(".ai/graph.yaml")).unwrap(), "nodes:\n  - {id: plan, type: agent}\n");
+        assert_eq!(
+            std::fs::read_to_string(world.project.path().join(".ai/graph.yaml")).unwrap(),
+            "nodes:\n  - {id: plan, type: agent}\n"
+        );
     }
 
     #[tokio::test]
@@ -404,12 +484,34 @@ mod tests {
         let world = world().await;
         let revision = mine(&world).await;
         let escaping = json!({"nodes": [{"id": "plan", "type": "agent", "body": "../../escape.md"}], "edges": []});
-        let (status, body) = call(&world, "PUT", &format!("{URL}/mine/graph"), Some(put_body(escaping, json!({}), &revision))).await;
+        let (status, body) = call(
+            &world,
+            "PUT",
+            &format!("{URL}/mine/graph"),
+            Some(put_body(escaping, json!({}), &revision)),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["refusal"], "bad_body_path");
-        let (status, body) = call(&world, "PUT", &format!("{URL}/mine/graph"), Some(put_body(plan_graph(), json!({"stray.md": "x"}), &revision))).await;
+        let (status, body) = call(
+            &world,
+            "PUT",
+            &format!("{URL}/mine/graph"),
+            Some(put_body(plan_graph(), json!({"stray.md": "x"}), &revision)),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        let (status, body) = call(&world, "PUT", &format!("{URL}/mine/graph"), Some(put_body(plan_graph(), json!({"nodes/plan.md": "x".repeat(300 * 1024)}), &revision))).await;
+        let (status, body) = call(
+            &world,
+            "PUT",
+            &format!("{URL}/mine/graph"),
+            Some(put_body(
+                plan_graph(),
+                json!({"nodes/plan.md": "x".repeat(300 * 1024)}),
+                &revision,
+            )),
+        )
+        .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
         assert_eq!(body["refusal"], "body_too_large");
     }
@@ -418,7 +520,17 @@ mod tests {
     async fn editor_put_writes_graph_and_bodies_and_the_revision_round_trips() {
         let world = world().await;
         let revision = mine(&world).await;
-        let (status, body) = call(&world, "PUT", &format!("{URL}/mine/graph"), Some(put_body(plan_graph(), json!({"nodes/plan.md": "think"}), &revision))).await;
+        let (status, body) = call(
+            &world,
+            "PUT",
+            &format!("{URL}/mine/graph"),
+            Some(put_body(
+                plan_graph(),
+                json!({"nodes/plan.md": "think"}),
+                &revision,
+            )),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let saved = body["revision"].as_str().unwrap().to_string();
         assert_ne!(saved, revision);
@@ -427,7 +539,17 @@ mod tests {
         assert_eq!(read["bodies"]["nodes/plan.md"], "think");
         assert_eq!(read["graph"]["nodes"][0]["id"], "plan");
         // The revision it answered is the one the next save needs.
-        let (status, body) = call(&world, "PUT", &format!("{URL}/mine/graph"), Some(put_body(plan_graph(), json!({"nodes/plan.md": "think more"}), &saved))).await;
+        let (status, body) = call(
+            &world,
+            "PUT",
+            &format!("{URL}/mine/graph"),
+            Some(put_body(
+                plan_graph(),
+                json!({"nodes/plan.md": "think more"}),
+                &saved,
+            )),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
@@ -436,7 +558,13 @@ mod tests {
         let world = world().await;
         let revision = mine(&world).await;
         for node in ["plan", "gone", "old"] {
-            let (status, body) = call(&world, "POST", &format!("{URL}/mine/nodes/{node}"), Some(json!({"command": "make check"}))).await;
+            let (status, body) = call(
+                &world,
+                "POST",
+                &format!("{URL}/mine/nodes/{node}"),
+                Some(json!({"command": "make check"})),
+            )
+            .await;
             assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         }
         let draft = json!({"nodes": [{"id": "plan", "type": "agent"}, {"id": "new", "type": "agent"}], "edges": []});
@@ -454,11 +582,25 @@ mod tests {
         let world = world().await;
         let revision = mine(&world).await;
         let (_, listed) = call(&world, "GET", URL, None).await;
-        let entry = listed.as_array().unwrap().iter().find(|entry| entry["name"] == "mine").expect("listed");
+        let entry = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "mine")
+            .expect("listed");
         assert_eq!(entry["version"], "0.1.0");
         assert!(entry["ejected_at"].is_string(), "{entry}");
-        assert_eq!(std::fs::read_to_string(mine_dir(&world).join("bundle.yaml")).unwrap(), "name: mine\nversion: 0.1.0\norigin: project:mine\n");
-        let (status, body) = call(&world, "PUT", &format!("{URL}/mine/graph"), Some(put_body(plan_graph(), json!({}), &revision))).await;
+        assert_eq!(
+            std::fs::read_to_string(mine_dir(&world).join("bundle.yaml")).unwrap(),
+            "name: mine\nversion: 0.1.0\norigin: project:mine\n"
+        );
+        let (status, body) = call(
+            &world,
+            "PUT",
+            &format!("{URL}/mine/graph"),
+            Some(put_body(plan_graph(), json!({}), &revision)),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
@@ -466,11 +608,23 @@ mod tests {
     async fn editor_new_refuses_an_existing_name() {
         let world = world().await;
         mine(&world).await;
-        let (status, body) = call(&world, "POST", &format!("{URL}/new"), Some(json!({"name": "mine"}))).await;
+        let (status, body) = call(
+            &world,
+            "POST",
+            &format!("{URL}/new"),
+            Some(json!({"name": "mine"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["refusal"], "already_exists");
         for bad in ["new", "adopt", "../x", ""] {
-            let (status, body) = call(&world, "POST", &format!("{URL}/new"), Some(json!({"name": bad}))).await;
+            let (status, body) = call(
+                &world,
+                "POST",
+                &format!("{URL}/new"),
+                Some(json!({"name": bad})),
+            )
+            .await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
             assert_eq!(body["refusal"], "bad_name");
         }
@@ -481,16 +635,29 @@ mod tests {
         let world = world().await;
         let adopted = world.project.path().join(".ai");
         std::fs::create_dir_all(adopted.join("nodes")).unwrap();
-        std::fs::write(adopted.join("graph.yaml"), "nodes:\n  - {id: plan, type: agent, body: nodes/plan.md}\n").unwrap();
+        std::fs::write(
+            adopted.join("graph.yaml"),
+            "nodes:\n  - {id: plan, type: agent, body: nodes/plan.md}\n",
+        )
+        .unwrap();
         std::fs::write(adopted.join("nodes/plan.md"), "think").unwrap();
-        let (status, body) = call(&world, "POST", &format!("{URL}/adopt"), Some(json!({"name": "mine", "path": ".ai"}))).await;
+        let (status, body) = call(
+            &world,
+            "POST",
+            &format!("{URL}/adopt"),
+            Some(json!({"name": "mine", "path": ".ai"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 
         let (status, body) = call(&world, "POST", &format!("{URL}/mine/copy-to-edit"), None).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         let read = source(&world).await;
         assert_eq!(read["bodies"]["nodes/plan.md"], "think");
-        assert_eq!(std::fs::read_to_string(adopted.join("nodes/plan.md")).unwrap(), "think");
+        assert_eq!(
+            std::fs::read_to_string(adopted.join("nodes/plan.md")).unwrap(),
+            "think"
+        );
 
         // Now its own copy, so there is nothing adopted left to take.
         let (status, body) = call(&world, "POST", &format!("{URL}/mine/copy-to-edit"), None).await;
