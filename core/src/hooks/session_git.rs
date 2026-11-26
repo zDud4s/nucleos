@@ -48,6 +48,8 @@ pub(super) fn queue_op(segment: &str, branch: &str) -> Option<crate::execution::
         .or_else(|| crate::execution::vcs::tag_from_command(segment, branch))
         .or_else(|| crate::execution::vcs::fetch_from_command(segment))
         .or_else(|| crate::execution::vcs::branch_delete_from_command(segment))
+        .or_else(|| crate::execution::vcs::branch_discard_from_command(segment))
+        .or_else(|| crate::execution::vcs::worktree_discard_from_command(segment))
         .or_else(|| crate::execution::vcs::rebase_from_command(segment, branch))
 }
 

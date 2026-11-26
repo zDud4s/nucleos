@@ -449,6 +449,17 @@ pub(super) struct VcsRequestParams {
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VcsDiscardParams {
+    /// Which project's repository. Call list_projects if you do not know it.
+    pub(super) project_id: String,
+    /// The branch to discard (a finished or abandoned `nucleos/*` branch). Give this, the
+    /// worktree, or both.
+    pub(super) branch: Option<String>,
+    /// The worktree directory to discard together with its branch.
+    pub(super) worktree: Option<String>,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
 pub(super) struct DeclareRefinementParams {
     /// `memory` for a fact about the project a later run would otherwise rediscover, `prompt` for a
     /// standing instruction, `skill` for how a recurring job is done here, `subagent` for a

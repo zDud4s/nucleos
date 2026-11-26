@@ -606,6 +606,7 @@ the contract, not a snapshot.
 | `execution/git_exec/worktrees.rs` | Preparing the worktrees the queue works in: integration, postgate and fix branches, reset or create, and the outcomes a failure becomes. |
 | `execution/git_exec/publish.rs` | Publishing a computed result onto the target branch, by update-ref or by fast-forward. |
 | `execution/git_exec/resolution.rs` | Checking a conflict resolution: what it discarded from either side, and which worktree holds a branch. |
+| `execution/git_exec/discard.rs` | `Op::Discard`: the refusals, the snapshot under `refs/nucleos/discarded/`, then removal of the branch and/or worktree. |
 | `execution/git_exec/executor.rs` | `GitExecutor`, the queue's executor, and the merge gate it runs before publishing. |
 | `execution/git_exec/ops.rs` | The other queued operations: rebase, fetch, branch delete, tag and push. |
 | `execution/git_exec/changed.rs` | Which files a commit or a branch changed. Read-only; used by the task claims (spec 2026-10-22 §3): the postgate's `hint_paths` and the land gate's changed-file set. |
