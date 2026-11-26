@@ -40,3 +40,7 @@ core/assets/** text eol=lf
 # offset) and compared against a byte-exact golden. A CRLF checkout would move every offset and
 # change the golden, so they are stored and checked out exactly as written.
 core/testdata/devtime/** -text
+
+# The shared channel-contract fixtures are read by the Rust core and embedded by the Go kit; both
+# sides must see the same bytes on every platform (events/malformed.json must stay malformed).
+sidecars/lib/channelkit/contract/fixtures/** -text
