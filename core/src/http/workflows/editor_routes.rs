@@ -467,7 +467,7 @@ mod tests {
                 &world,
                 method,
                 &format!("{URL}/{uri}"),
-                Some(put.clone()).filter(|_| method == "PUT"),
+                (method == "PUT").then(|| put.clone()),
             )
             .await;
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
