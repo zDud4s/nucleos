@@ -1,6 +1,7 @@
 //! Spec backlog: a registry of spec files, their criteria, dependencies and owner questions.
 
 pub mod audit;
+mod backoff;
 pub mod criteria;
 mod daemon;
 pub mod deps;

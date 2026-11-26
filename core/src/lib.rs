@@ -26,6 +26,7 @@ pub mod auth;
 pub mod automations;
 pub use nucleos_base::autostart;
 pub use nucleos_base::backup;
+pub mod backoff_store;
 pub mod brief;
 pub mod browser;
 pub use nucleos_base::browser_client;
