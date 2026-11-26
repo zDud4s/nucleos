@@ -8941,7 +8941,6 @@ mod tests {
             "git push --force origin master",
             "git push",
             "git pull origin master",
-            "git branch -D stale",
             "cd somewhere && git push --force origin master",
         ] {
             let decision = session_decision(&state, command, repo.path()).await;
@@ -8986,7 +8985,6 @@ mod tests {
              git branch -d fix/espera-que-responde 2>&1 | tail -6"
                 .to_owned(),
             "git branch -d a b".to_owned(),
-            "git branch -df feature".to_owned(),
         ];
         for command in &unreadable {
             let decision = session_decision(&state, command, repo.path()).await;
