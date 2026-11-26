@@ -6203,6 +6203,16 @@ mod tests {
             (Method::GET, "/projects/{id}/workflows/{name}/consent"),
             (Method::POST, "/projects/{id}/workflows/{name}/nodes/{node}"),
             (Method::POST, "/projects/{id}/workflows/adopt"),
+            // The editor's doors (spec 2026-11-25): each reads or writes a project's own copy of a
+            // workflow, which governs what an agent does, so none of them is for a scoped key.
+            (Method::GET, "/projects/{id}/workflows/{name}/graph/source"),
+            (
+                Method::POST,
+                "/projects/{id}/workflows/{name}/graph/validate",
+            ),
+            (Method::PUT, "/projects/{id}/workflows/{name}/graph"),
+            (Method::POST, "/projects/{id}/workflows/new"),
+            (Method::POST, "/projects/{id}/workflows/{name}/copy-to-edit"),
             // The only routes that write into the library every project reads its workflows from.
             (Method::POST, "/workflows/{name}/publish"),
             (Method::POST, "/projects/{id}/workflows/{name}/publish"),

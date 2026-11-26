@@ -62,6 +62,7 @@
 
 pub mod condition;
 pub mod consent;
+pub mod editor;
 pub mod effective;
 pub mod facts;
 pub mod graph;
