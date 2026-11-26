@@ -1113,7 +1113,10 @@ mod tests {
         let (registry, _clock) = registry(OPEN_WAIT);
         assert!(!registry.set_human("nope", true));
         assert!(!registry.is_human("nope"));
-        registry.lock().sessions.insert("s1".into(), "p".into());
+        registry
+            .lock()
+            .sessions
+            .insert("s1".into(), Some("p".into()));
         assert!(!registry.is_human("s1"));
         assert!(registry.set_human("s1", true));
         assert!(registry.is_human("s1"));
