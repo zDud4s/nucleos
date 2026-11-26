@@ -24,7 +24,6 @@ use super::offers::{self, Routed};
 use super::store::assignment::offer_is_live;
 use super::store::{self, begin, encode_holder, record_event_on};
 use super::{Holder, MASTER_RED_KEY, Status, TaskRow};
-use crate::execution::wave::stamp;
 
 /// One sweep over the `open`, unparked tickets. A ticket whose step fails is logged and the others
 /// still run.
@@ -162,6 +161,7 @@ async fn park(pool: &SqlitePool, task: &TaskRow, now: DateTime<Utc>) -> sqlx::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execution::wave::stamp;
     use crate::task_claims::launch::{LaunchKind, TicketLauncher, tick};
     use crate::task_claims::{HolderKind, TaskKind, testing};
     use async_trait::async_trait;

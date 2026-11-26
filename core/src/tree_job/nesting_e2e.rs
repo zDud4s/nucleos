@@ -371,8 +371,19 @@ async fn one_oversized_piece_becomes_an_orchestrator_whose_leaves_merge_into_it(
     assert_eq!(sha_of(&tree.fx.repo, &format!("{b_sha}^2")), tree.tip("b"));
     assert!(tree.reachable(&b_sha, "feat/tree"));
     let a_sha = tree.merge_sha("a").await;
+    // b's own history may hold a's merge as the feature branch merged into it just before b was
+    // submitted (the refresh), but never on its first-parent line, which is where a merge into b
+    // would sit.
+    let first_parent = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&tree.fx.repo)
+        .args(["rev-list", "--first-parent", &b_ref])
+        .output()
+        .expect("git should start");
     assert!(
-        !tree.reachable(&a_sha, &b_ref),
+        !String::from_utf8_lossy(&first_parent.stdout)
+            .lines()
+            .any(|line| line == a_sha),
         "a merged into the feature, not into b"
     );
     for file in ["a/one.txt", "b/one/x.txt", "b/two/x.txt"] {

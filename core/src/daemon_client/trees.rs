@@ -50,18 +50,27 @@ impl DaemonClient {
         json_or_refusal(response, &format!("answering decision {id}")).await
     }
 
-    /// `GET /tree-decisions?tree_id=&status=`: `[{id, tree, node, branch, question, status}]`.
+    /// `GET /tree-decisions?tree_id=&status=&limit=&before=`:
+    /// `{decisions: [{id, tree, node, branch, question, status}], truncated?}`.
     pub async fn decision_list(
         &self,
         tree_id: Option<&str>,
         status: Option<&str>,
+        limit: Option<i64>,
+        before: Option<&str>,
     ) -> Result<Value, String> {
-        let query: Vec<String> = [("tree_id", tree_id), ("status", status)]
-            .into_iter()
-            .filter_map(|(key, value)| {
-                value.map(|value| format!("{key}={}", super::nodes::encode_segment(value)))
-            })
-            .collect();
+        let limit = limit.map(|limit| limit.to_string());
+        let query: Vec<String> = [
+            ("tree_id", tree_id),
+            ("status", status),
+            ("limit", limit.as_deref()),
+            ("before", before),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| {
+            value.map(|value| format!("{key}={}", super::nodes::encode_segment(value)))
+        })
+        .collect();
         let path = if query.is_empty() {
             "/tree-decisions".to_owned()
         } else {

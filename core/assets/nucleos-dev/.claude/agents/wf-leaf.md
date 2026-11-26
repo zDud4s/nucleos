@@ -44,13 +44,23 @@ You have no `Task` on purpose. You do not delegate, and you do not get a second 
 - **No deletions.** Never run `rm -rf`, `rmdir`, `del`, `Remove-Item`, or `git clean`. List
   required deletions under Handoff `Pending deletions`; the controller executes them.
 - **No history.** Never commit, never push, never merge. The controller owns that.
-- **A missing tool is an escalation, not a workaround.**
+- **A missing tool is an escalation, not a workaround.** A refused command or a decision inside your paths is not a missing tool: see `## Decide yourself`.
+
+## Decide yourself
+
+- Anything inside your declared paths and task is yours to decide: take the smallest reasonable
+  reading and record it under `## Decisions` (and `node_update`). Do not ask, do not escalate.
+- A refused command is not a blocker. Retry with another permitted shape first: the Edit/Write
+  tools instead of a shell edit, one command per call, no `cd &&` when you are already in the cwd.
+- Close `blocked` only for: files owned by a sibling, a contract or interface change shared with
+  siblings, a missing credential or external resource, or a gate red caused by files outside your
+  paths. Say which of the four in `reason`.
 
 Finish with a handoff in the one format of `.nucleos/workflow/packets/handoff.md`, and close your
 node with it. Its validation field is `## Commands for the root`: the exact commands the
 controller must run, or `none`. Do not claim a result you did not run.
 
-When blocked, close your own node `blocked` and emit exactly this as your final output and exit non-zero:
+When blocked on one of the cases above, close your own node `blocked` and emit exactly this as your final output and exit non-zero:
 
 ```
 ## Escalation
