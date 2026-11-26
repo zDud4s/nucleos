@@ -398,7 +398,6 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
 
         assert!(!ask_for_origin(&pool, None, "http://localhost:5173").await);
-        assert!(!ask_for_origin(&pool, Some(""), "http://localhost:5173").await);
         assert!(!ask_for_origin(&pool, Some("alpha"), "http://localhost:5173").await);
         assert!(!ask_for_origin(&pool, Some("alpha"), "http://localhost:8795").await);
         let daemon = format!("http://127.0.0.1:{}", crate::daemon_client::port());

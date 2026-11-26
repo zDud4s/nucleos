@@ -608,6 +608,23 @@ pub async fn create_agent_recruit(
     Ok(proposal_id)
 }
 
+/// A project as a wheel request names it: `&str`, or `Option<&str>` where `None` is no project.
+pub trait WheelProject {
+    fn project(&self) -> Option<&str>;
+}
+
+impl WheelProject for &str {
+    fn project(&self) -> Option<&str> {
+        Some(self)
+    }
+}
+
+impl WheelProject for Option<&str> {
+    fn project(&self) -> Option<&str> {
+        *self
+    }
+}
+
 /// Everything a wheel request has to say, as one value.
 ///
 /// A struct rather than seven arguments, and the grouping is not only length: three of these are
@@ -648,9 +665,9 @@ pub struct WheelAsk<'a, P = &'a str> {
 ///   only way for a person to tell is to be shown both.
 /// - `session_id` is the row in `browser_sessions`, so accepting can find the session without the
 ///   caller naming it — and so a proposal cannot be pointed at a different session after the fact.
-pub async fn create_wheel_request<'a, P: Into<Option<&'a str>>>(
+pub async fn create_wheel_request(
     pool: &SqlitePool,
-    ask: WheelAsk<'a, P>,
+    ask: WheelAsk<'_, impl WheelProject>,
 ) -> sqlx::Result<i64> {
     let WheelAsk {
         run_id,
@@ -661,7 +678,7 @@ pub async fn create_wheel_request<'a, P: Into<Option<&'a str>>>(
         origin,
         reasoning,
     } = ask;
-    let project_id: Option<&str> = project_id.into();
+    let project_id: Option<&str> = project_id.project();
     let now = chrono::Utc::now().to_rfc3339();
     let tool_input = serde_json::json!({
         "session_id": session_id,
