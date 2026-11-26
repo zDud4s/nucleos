@@ -214,7 +214,8 @@ pub async fn import(pool: &SqlitePool, bundle: &Bundle) -> Result<ImportOutcome,
     // What it kept as a node is not the registry of a central: forget the copies and the link, and
     // let the next join pull the context again.
     for table in ["registry_copy", "holder_copy", "context_cursor"] {
-        sqlx::query(&format!("DELETE FROM {table}"))
+        // `table` comes from the fixed literal array above, never from input.
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
             .execute(&mut *tx)
             .await?;
     }
