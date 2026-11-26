@@ -226,6 +226,7 @@ pub(super) struct FindingsParams {
     order: Option<String>,
     limit: Option<String>,
     cursor: Option<String>,
+    machine: Option<String>,
 }
 
 async fn devtime_findings(
@@ -235,14 +236,11 @@ async fn devtime_findings(
 ) -> Result<Json<crate::analytics::devtime::DevtimeFindings>, Response> {
     use crate::devtime::store::FindingOrder;
     let now = chrono::Utc::now();
-    let window = window_of(
-        &DaysQuery {
-            days: params.days,
-            machine: None,
-        },
-        now,
-    )
-    .map_err(IntoResponse::into_response)?;
+    let days = DaysQuery {
+        days: params.days,
+        machine: params.machine,
+    };
+    let window = window_of(&days, now).map_err(IntoResponse::into_response)?;
     let order = match params.order.as_deref() {
         None | Some("cost") => FindingOrder::Cost,
         Some("recent") => FindingOrder::Recent,
@@ -283,6 +281,7 @@ async fn devtime_findings(
         window,
         now,
         &query,
+        days.machine(),
     )
     .await
     .map(Json)
