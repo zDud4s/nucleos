@@ -451,6 +451,10 @@ the contract, not a snapshot.
 | `tuner/gates.rs` | The gates at the application point: untouchable invariants, privilege ceiling (union of the project's existing bundle agents; a new capability goes to the `loadout` request flow), provenance (untrusted-content evidence means proposal only) and fixed-mode params (suggestion only). |
 | `tuner/gates/tier.rs` | Tier classification by allow-list: manifest-declared params are tier 1, project-local paths and overlay targets tier 2, shared scopes tier 3 or rejected. |
 | `tuner/gates/tests.rs` | Tests for each gate and for the tier classification. |
+| `tuner/materialize.rs` | Writes knowledge of kind skill/subagent to `.claude/skills` / `.claude/agents` only on an `Apply` verdict of the gates; never overwrites a hand-edited file (hash of what the tuner wrote); a subagent must name its tools. |
+| `tuner/materialize/tests.rs` | Tests for the materialization: paths, gates, ceiling, provenance, hand edits. |
+| `tuner/proposals.rs` | Tier 3 (and untrusted) changes prepared as a `Proposal` with measurements of the four metrics for the owner; no apply path. |
+| `tuner/proposals/tests.rs` | Tests for proposal preparation and rendering. |
 | `tree_job/autofmt_driver_tests.rs` | Test-only: the daemon-side formatter (`autofmt.rs`) through the real driver tick over a real repository and worktree (spawns a real `cargo fmt`): fmt-only red, the autofmt cap, a mixed red, a leaf blocked on `cargo fmt` and one blocked for another reason. |
 | `tree_job/gate_tests.rs` | Test-only: tests for the per-branch gate ticket dedupe (`gate.rs`). |
 | `tree_job/retry.rs` | Bounded retries of the tree driver: a gate that keeps measuring nothing, a landing that keeps failing or waits on a resolver nobody runs, and a green branch that waits on a base that will not merge. Each has an allowance persisted in the manifest; past it the owner is asked once. |

@@ -17,6 +17,8 @@
 //! The module knows the contract, never the meaning: no key of any bundle is named here.
 
 mod gates;
+pub mod materialize;
+pub mod proposals;
 
 pub use gates::{
     Ceiling, Classified, Evidence, PieceKind, SharedScope, Target, Tier, classify, route_capability,
