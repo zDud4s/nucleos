@@ -1821,7 +1821,7 @@ mod tests {
             sending_run_id, child_turn,
             "the relay is sent by the child's turn"
         );
-        assert_eq!(prompt, "[browser agent · Flights] fake output");
+        assert_eq!(prompt, "[agente de browser · Flights] fake output");
         // Hang guard only: a loaded machine can starve the task for a long while.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while std::time::Instant::now() < deadline {
