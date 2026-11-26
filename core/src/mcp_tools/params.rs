@@ -116,6 +116,10 @@ pub(super) struct DecisionListParams {
     pub(super) tree_id: Option<String>,
     /// `open` (the default) or `answered`; `all` lists both.
     pub(super) status: Option<String>,
+    /// Page size: the newest `limit` decisions (default 100, at most 500).
+    pub(super) limit: Option<i64>,
+    /// The id of the oldest decision already seen: the page holds the ones before it.
+    pub(super) before: Option<String>,
 }
 
 /// The body of `POST /trees/{id}/branch_start`, with the job id lifted out into the path.

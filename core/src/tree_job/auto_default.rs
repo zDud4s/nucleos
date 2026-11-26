@@ -263,6 +263,7 @@ pub async fn sweep(state: &AppState) {
             tracing::warn!(decision = %id, %error, "could not apply a default answer");
         }
     }
+    super::standing_answers::sweep(state).await;
     decision_run_tick(state).await;
 }
 

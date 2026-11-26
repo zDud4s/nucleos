@@ -423,16 +423,25 @@ pub(super) async fn pretooluse_decision_from(
     } else {
         std::borrow::Cow::Borrowed(&state.github.policy)
     };
+    let mut unrecognized = run_cache::unrecognized(
+        facts.as_ref().ok().and_then(|found| found.as_deref()),
+        &mode,
+    );
+    // A docs node's writes are fenced to its declared paths, so it never gets the tree-node
+    // "confined to the workspace" allowance; an unrecognized command asks a person, which a tree
+    // run turns into a deny.
+    if unrecognized == classifier::Unrecognized::TreeNode
+        && node_context::is_docs_node(&state, run_id).await
+    {
+        unrecognized = classifier::Unrecognized::AsksAPerson;
+    }
     let mut classification = rules.downgrade_if_unreadable(classifier::classify(
         &payload.tool_name,
         &payload.tool_input,
         cwd.as_deref().map(Path::new),
         policy.as_ref(),
         rules.declared(),
-        run_cache::unrecognized(
-            facts.as_ref().ok().and_then(|found| found.as_deref()),
-            &mode,
-        ),
+        unrecognized,
     ));
     if leaf_self_check_admitted(&state, &payload, run_id, cwd.as_deref(), &classification).await {
         classification = classifier::Classification {
@@ -1268,25 +1277,30 @@ pub(super) async fn pretooluse_decision_from(
     // A tree run's park is never answered (no timeout, and `reconcile_running` reads the parked
     // run as live), so it is spelled as a refusal the agent can act on. Same position and shape
     // as the two conversions above: it only ever converts a `pending_approval`.
-    if classification.decision.decision == "pending_approval"
-        && is_in_flight
-        && node_context::is_tree_run(&state, run_id).await
-    {
-        tracing::info!(
-            run_id,
-            tool_name = %payload.tool_name,
-            action_class = classification.action_class,
-            "pretooluse-decision: refused rather than parked — a tree run has nobody to ask"
-        );
-        record_refused_action(&state, &payload, &payload.tool_name, &classification.reason).await;
-        return Json(Decision {
-            decision: "deny".to_owned(),
-            reason: format!(
-                "{} {}",
-                classification.reason,
-                node_context::TREE_RUN_CANNOT_WAIT_FOR_APPROVAL
-            ),
-        });
+    // A conflict resolver run is the same: unattended, and its park sat a median hour while the
+    // merge it was resolving went stale.
+    if classification.decision.decision == "pending_approval" && is_in_flight {
+        let cannot_wait = if node_context::is_tree_run(&state, run_id).await {
+            Some(node_context::TREE_RUN_CANNOT_WAIT_FOR_APPROVAL)
+        } else if node_context::is_resolution_run(&state, run_id).await {
+            Some(node_context::RESOLVER_RUN_CANNOT_WAIT_FOR_APPROVAL)
+        } else {
+            None
+        };
+        if let Some(sentence) = cannot_wait {
+            tracing::info!(
+                run_id,
+                tool_name = %payload.tool_name,
+                action_class = classification.action_class,
+                "pretooluse-decision: refused rather than parked — this run has nobody to ask"
+            );
+            record_refused_action(&state, &payload, &payload.tool_name, &classification.reason)
+                .await;
+            return Json(Decision {
+                decision: "deny".to_owned(),
+                reason: format!("{} {sentence}", classification.reason),
+            });
+        }
     }
 
     // Spec B E3, D10: after the branches above that already turn a park into a refusal
@@ -2891,5 +2905,59 @@ mod tests {
         let (status, approvals) = run_status_and_action_approvals(&state, run_id).await;
         assert_eq!(status, "awaiting_approval");
         assert_eq!(approvals, 1);
+    }
+
+    /// Hands `run_id` to an escalated merge as its resolver, as `launch_once` does.
+    async fn make_resolver(state: &AppState, run_id: i64) {
+        sqlx::query(
+            "INSERT INTO vcs_requests
+               (op, args, project_id, project_root, origin, status, created_at, resolution_run_id)
+             VALUES ('merge', '{}', ?, 'C:/repo', 'shell', 'escalated', '2026-11-25T00:00:00Z', ?)",
+        )
+        .bind(PROJECT)
+        .bind(run_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_conflict_resolver_run_is_flagged_and_other_runs_are_not() {
+        let state = test_state().await;
+        let resolver = seed_run(&state, "worktree", None).await;
+        let other = seed_run(&state, "worktree", None).await;
+        make_resolver(&state, resolver).await;
+
+        assert!(node_context::is_resolution_run(&state, resolver).await);
+        assert!(!node_context::is_resolution_run(&state, other).await);
+        let facts = run_cache::run_facts(&state, resolver, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(facts.resolution);
+        assert_eq!(
+            run_cache::unrecognized(Some(facts.as_ref()), "worktree"),
+            crate::governance::classifier::Unrecognized::MayBeConfined
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gated_command_in_a_resolver_run_is_refused_not_parked() {
+        let state = test_state().await;
+        let run_id = seed_run(&state, "worktree", Some(1_000)).await;
+        make_resolver(&state, run_id).await;
+
+        let decision = decide(
+            &state,
+            run_id,
+            "Bash",
+            json!({"command": REDIRECTING_COMMAND}),
+        )
+        .await;
+
+        assert_eq!(decision.decision, "deny", "got {:?}", decision.reason);
+        let (status, approvals) = run_status_and_action_approvals(&state, run_id).await;
+        assert_eq!(status, "running");
+        assert_eq!(approvals, 0);
     }
 }

@@ -125,20 +125,55 @@ fn connect_options(db_path: &Path, busy_timeout: std::time::Duration) -> SqliteC
 
 /// Opens the shared pool on the daemon's database and runs the migrations.
 pub async fn open(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
-    open_with_acquire_timeout(db_path, POOL_ACQUIRE_TIMEOUT).await
+    let pool = open_with_acquire_timeout(db_path, POOL_ACQUIRE_TIMEOUT, true).await?;
+    prewarm(&pool).await;
+    Ok(pool)
 }
 
-/// [`open`] with a chosen pool acquire timeout, so the pool settings live in one place.
+/// Opens every connection of `pool` once, concurrently, then releases them all. The per-connection
+/// setup (`PRAGMA journal_mode = WAL` took 100 s at worst under load) then runs at startup instead
+/// of mid-load while it holds a pool slot. Best-effort: a connection that fails here is opened
+/// lazily by its first user, as before.
+async fn prewarm(pool: &SqlitePool) {
+    let mut opening = tokio::task::JoinSet::new();
+    for _ in 0..POOL_MAX_CONNECTIONS {
+        let pool = pool.clone();
+        opening.spawn(async move { pool.acquire().await });
+    }
+    // Held until every acquire finished, so the twelve are twelve distinct connections.
+    let mut held = Vec::new();
+    while let Some(joined) = opening.join_next().await {
+        match joined {
+            Ok(Ok(conn)) => held.push(conn),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "storage: pool pre-warm could not open a connection")
+            }
+            Err(error) => tracing::warn!(%error, "storage: pool pre-warm task failed"),
+        }
+    }
+    tracing::debug!(connections = held.len(), "storage: pool pre-warmed");
+}
+
+/// [`open`] with a chosen pool acquire timeout, so the pool settings live in one place. `keep_warm`
+/// asks sqlx to keep every connection open (`min_connections` = the maximum); tests leave it off.
 async fn open_with_acquire_timeout(
     db_path: &Path,
     acquire_timeout: std::time::Duration,
+    keep_warm: bool,
 ) -> Result<SqlitePool, sqlx::Error> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).map_err(sqlx::Error::Io)?;
     }
     let pool = SqlitePoolOptions::new()
         .max_connections(POOL_MAX_CONNECTIONS)
+        .min_connections(if keep_warm { POOL_MAX_CONNECTIONS } else { 0 })
         .acquire_timeout(acquire_timeout)
+        // Connections are kept for the daemon's life. sqlx's defaults retire an idle one after ten
+        // minutes and any one after thirty; the replacement pays `PRAGMA journal_mode = WAL` (a
+        // 17-20 s statement, 29 times in one stalled hour of the 2026-11-24 log, while it held a
+        // pool slot) and starts with a cold 16 MiB page cache on a 4.7 GB database.
+        .idle_timeout(None)
+        .max_lifetime(None)
         .connect_with(connect_options(db_path, BUSY_TIMEOUT))
         .await?;
     crate::storage::MIGRATOR.run(&pool).await?;
@@ -154,7 +189,7 @@ pub const TEST_POOL_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::
 /// [`open`] for a fresh private test database, with [`TEST_POOL_ACQUIRE_TIMEOUT`].
 #[cfg(any(test, feature = "testkit"))]
 pub async fn open_for_test(db_path: &Path) -> Result<SqlitePool, sqlx::Error> {
-    open_with_acquire_timeout(db_path, TEST_POOL_ACQUIRE_TIMEOUT).await
+    open_with_acquire_timeout(db_path, TEST_POOL_ACQUIRE_TIMEOUT, false).await
 }
 
 /// Opens a single-connection pool for long background writers (devtime ingest), so their
@@ -250,6 +285,118 @@ pub async fn truncate_wal(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
         .fetch_one(pool)
         .await?;
     Ok(busy == 0)
+}
+
+/// How often [`run_maintenance_loop`] checkpoints the WAL.
+pub const WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A WAL longer than this, still so after [`WAL_STUCK_TICKS`] checkpoints in a row, is truncated.
+pub const WAL_TRUNCATE_THRESHOLD_BYTES: i64 = 32 * 1024 * 1024;
+
+/// How many consecutive checkpoints must leave the log above the threshold before a TRUNCATE.
+pub const WAL_STUCK_TICKS: u32 = 3;
+
+/// A checkpoint slower than this is logged at warn.
+pub const SLOW_MAINTENANCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The delay before the first `PRAGMA optimize`, so it stays out of the startup burst.
+pub const OPTIMIZE_FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// How often `PRAGMA optimize` runs after the first time.
+pub const OPTIMIZE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Sets the rows `PRAGMA optimize` samples per index (`analysis_limit` = 400), which bounds its
+/// cost on a multi-gigabyte database. A literal, since sqlx refuses a formatted SQL string.
+const ANALYSIS_LIMIT_SQL: &str = "PRAGMA analysis_limit = 400";
+
+/// Runs `PRAGMA wal_checkpoint(<mode>)` and returns the frames now in the log. `truncate` picks
+/// TRUNCATE, otherwise PASSIVE (which never blocks a reader or a writer).
+pub async fn checkpoint_wal(pool: &SqlitePool, truncate: bool) -> Result<i64, sqlx::Error> {
+    let sql = if truncate {
+        "PRAGMA wal_checkpoint(TRUNCATE)"
+    } else {
+        "PRAGMA wal_checkpoint(PASSIVE)"
+    };
+    let (_busy, log_frames, _checkpointed): (i64, i64, i64) =
+        sqlx::query_as(sql).fetch_one(pool).await?;
+    Ok(log_frames)
+}
+
+/// Refreshes the query planner's statistics: a bounded `PRAGMA optimize`, which analyzes only the
+/// tables SQLite judges stale. The database had never been ANALYZEd.
+pub async fn optimize_planner(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    // One connection for both: `analysis_limit` is per connection.
+    let mut conn = pool.acquire().await?;
+    sqlx::query(ANALYSIS_LIMIT_SQL).execute(&mut *conn).await?;
+    sqlx::query("PRAGMA optimize").execute(&mut *conn).await?;
+    Ok(())
+}
+
+/// Keeps the database healthy in the background, on a pool of its own (never the shared one):
+/// a PASSIVE WAL checkpoint every [`WAL_CHECKPOINT_INTERVAL`], one TRUNCATE when the log stays above
+/// [`WAL_TRUNCATE_THRESHOLD_BYTES`] for [`WAL_STUCK_TICKS`] ticks, and `PRAGMA optimize` shortly
+/// after startup and then every [`OPTIMIZE_INTERVAL`]. Runs for the daemon's life, like its siblings.
+pub async fn run_maintenance_loop(pool: SqlitePool) {
+    use tokio::time::{Instant, MissedTickBehavior, interval_at};
+    let start = Instant::now();
+    let mut checkpoint = interval_at(start + WAL_CHECKPOINT_INTERVAL, WAL_CHECKPOINT_INTERVAL);
+    let mut optimize = interval_at(start + OPTIMIZE_FIRST_DELAY, OPTIMIZE_INTERVAL);
+    checkpoint.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    optimize.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut stuck_ticks = 0u32;
+    loop {
+        tokio::select! {
+            _ = checkpoint.tick() => {
+                let began = std::time::Instant::now();
+                let page_size = sqlx::query_scalar::<_, i64>("PRAGMA page_size")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap_or(4096)
+                    .max(512);
+                let threshold_frames = WAL_TRUNCATE_THRESHOLD_BYTES / page_size;
+                let mut truncated = false;
+                let result = match checkpoint_wal(&pool, false).await {
+                    Ok(frames) if frames > threshold_frames => {
+                        stuck_ticks += 1;
+                        if stuck_ticks >= WAL_STUCK_TICKS {
+                            stuck_ticks = 0;
+                            truncated = true;
+                            checkpoint_wal(&pool, true).await
+                        } else {
+                            Ok(frames)
+                        }
+                    }
+                    Ok(frames) => {
+                        stuck_ticks = 0;
+                        Ok(frames)
+                    }
+                    Err(error) => Err(error),
+                };
+                let elapsed = began.elapsed();
+                match result {
+                    Ok(frames) if elapsed > SLOW_MAINTENANCE => tracing::warn!(
+                        frames, truncated, elapsed_ms = elapsed.as_millis() as u64,
+                        "storage: WAL checkpoint was slow"
+                    ),
+                    Ok(frames) => tracing::debug!(
+                        frames, truncated, elapsed_ms = elapsed.as_millis() as u64,
+                        "storage: WAL checkpoint"
+                    ),
+                    Err(error) => tracing::warn!(%error, "storage: WAL checkpoint failed"),
+                }
+            }
+            _ = optimize.tick() => {
+                let began = std::time::Instant::now();
+                match optimize_planner(&pool).await {
+                    Ok(()) => tracing::debug!(
+                        elapsed_ms = began.elapsed().as_millis() as u64,
+                        "storage: PRAGMA optimize"
+                    ),
+                    Err(error) => tracing::warn!(%error, "storage: PRAGMA optimize failed"),
+                }
+            }
+        }
+    }
 }
 
 /// What the database file itself occupies, for the "Space" panel. Everything except the page
@@ -472,12 +619,52 @@ mod tests {
         let pool = open(&dir.path().join("t.db")).await.unwrap();
         assert_eq!(pool.options().get_max_connections(), POOL_MAX_CONNECTIONS);
         assert_eq!(pool.options().get_acquire_timeout(), POOL_ACQUIRE_TIMEOUT);
+        assert_eq!(pool.options().get_idle_timeout(), None);
+        assert_eq!(pool.options().get_max_lifetime(), None);
         assert_eq!(
             busy_timeout_ms(&pool).await,
             BUSY_TIMEOUT.as_millis() as i64
         );
         // Closed before the directory drops: SQLite holds the file open on Windows.
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn open_prewarms_every_connection_of_the_shared_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(&dir.path().join("t.db")).await.unwrap();
+        assert_eq!(pool.options().get_min_connections(), POOL_MAX_CONNECTIONS);
+        assert_eq!(pool.size(), POOL_MAX_CONNECTIONS);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn checkpoint_and_optimize_run_on_a_wal_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let shared = open_for_test(&path).await.unwrap();
+        sqlx::query("CREATE TABLE IF NOT EXISTS w (x INTEGER PRIMARY KEY, y INTEGER)")
+            .execute(&shared)
+            .await
+            .unwrap();
+        sqlx::query("CREATE INDEX IF NOT EXISTS w_y ON w (y)")
+            .execute(&shared)
+            .await
+            .unwrap();
+        for i in 0..50 {
+            sqlx::query("INSERT INTO w (y) VALUES (?)")
+                .bind(i % 5)
+                .execute(&shared)
+                .await
+                .unwrap();
+        }
+        let background = open_background(&path).await.unwrap();
+        let frames = checkpoint_wal(&background, false).await.unwrap();
+        assert!(frames >= 0);
+        checkpoint_wal(&background, true).await.unwrap();
+        optimize_planner(&background).await.unwrap();
+        background.close().await;
+        shared.close().await;
     }
 
     #[tokio::test]

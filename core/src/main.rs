@@ -225,6 +225,17 @@ async fn daemon_main() -> std::process::ExitCode {
         ),
     }
 
+    // WAL checkpoints and planner statistics on a connection of their own, so a slow one never holds
+    // a slot of the shared pool or queues behind a devtime ingest chunk.
+    match storage::open_background(&db_path).await {
+        Ok(maintenance) => {
+            tokio::spawn(storage::run_maintenance_loop(maintenance));
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not open the maintenance pool; no periodic WAL checkpoint")
+        }
+    }
+
     startup::reconcile_after_restart(&pool).await;
     // After the runs were reconciled and before the server or any loop can call `launch`: it clears
     // the empty launch reservations of unfinished tree jobs. It relaunches below, after AppState exists.

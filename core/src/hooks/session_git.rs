@@ -387,6 +387,7 @@ pub(super) async fn session_git_decision_within(
 /// What the session is told about a request it caused, by where the request stands. Pure, so every
 /// outcome can be asserted without a queue. The sentence always opens the same way, and never names
 /// a route the session cannot read: an editor session holds no control token.
+#[cfg(test)]
 pub(super) fn session_git_reason(
     id: i64,
     kind: &str,
