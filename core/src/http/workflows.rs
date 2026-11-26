@@ -3,6 +3,7 @@
 use super::*;
 
 mod checkout_sync;
+mod editor_routes;
 use checkout_sync::post_workflow_sync;
 
 pub(super) fn routes() -> Router<AppState> {
@@ -14,8 +15,9 @@ pub(super) fn routes() -> Router<AppState> {
         // own files. Two prefixes, because they are two nouns and not two views of one.
         //
         // Everything that changes a pin is a POST or a DELETE on the project's side; nothing here
-        // ever writes into the library, and that asymmetry is §6.3's second exit staying honest:
-        // "edit it in the library" means the editor, not a form in this app.
+        // ever writes into the library except publish, and that asymmetry is §6.3's second exit
+        // staying honest: "edit it in the library" means the editor, not a form in this app. The
+        // visual editor writes only a project's own ejected copy (`editor_routes`).
         .route("/workflows/library", get(get_workflow_library))
         // `nucleos-core --workflow-sync <path>`: materialize a project's pinned workflows into a
         // worktree somebody made by hand. House-wide rather than under a project because the
@@ -52,7 +54,7 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route(
             "/projects/{id}/workflows/{name}/graph",
-            get(get_project_workflow_graph),
+            get(get_project_workflow_graph).put(editor_routes::put_project_workflow_graph),
         )
         // Every command a bundle version would run in this project, verbatim, and which of them
         // differ from what the project runs today. What the install and update screens show before
@@ -84,6 +86,8 @@ pub(super) fn routes() -> Router<AppState> {
             "/projects/{id}/workflows/{name}/publish",
             post(post_project_workflow_publish),
         )
+        // The visual editor's doors, on the project's own copy (`workflows/editor.rs`).
+        .merge(editor_routes::routes())
 }
 
 /* ------------------------------------------------------------- workflows -- */

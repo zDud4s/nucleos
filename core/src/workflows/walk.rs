@@ -1369,7 +1369,10 @@ edges:
     #[test]
     fn the_autopilot_asset_parses_and_validates_for_the_walker() {
         let g = autopilot();
-        graph::validate(&g).expect("the seeded autopilot installs");
+        assert!(
+            graph::validate(&g).is_empty(),
+            "the seeded autopilot installs"
+        );
         assert_eq!(entry(&g).unwrap().id, "spec");
 
         let returns = return_edges(&g, "spec");

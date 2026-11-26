@@ -232,8 +232,41 @@ pub fn parse(contents: &str) -> Result<Graph, String> {
         Ok(None) => Graph::default(),
         Err(error) => return Err(error.to_string()),
     };
-    validate(&graph)?;
+    if let Some(first) = validate(&graph).into_iter().next() {
+        return Err(first.message);
+    }
     Ok(graph)
+}
+
+/// One thing wrong with a graph, located on what it is wrong about.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Problem {
+    /// The node id the problem belongs to. Absent for a node with no id, and for an edge whose
+    /// subject is not a node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Edges have no id, so this is the index into `edges` of the graph that was checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge: Option<usize>,
+    pub message: String,
+}
+
+impl Problem {
+    fn on_node(node: &str, message: String) -> Self {
+        Self {
+            node: Some(node.to_string()),
+            edge: None,
+            message,
+        }
+    }
+
+    fn on_edge(node: Option<&str>, edge: usize, message: String) -> Self {
+        Self {
+            node: node.map(str::to_string),
+            edge: Some(edge),
+            message,
+        }
+    }
 }
 
 /// The four rules a graph has to satisfy to be drawable at all.
@@ -241,15 +274,28 @@ pub fn parse(contents: &str) -> Result<Graph, String> {
 /// Each of them is something that would otherwise produce a picture that is wrong rather than a
 /// picture that is missing — an edge to nowhere drawn as a stub, two nodes sharing an id drawn as
 /// one, a verdict leaving something that has no exit code to have a verdict about.
-pub fn validate(graph: &Graph) -> Result<(), String> {
+///
+/// Every problem, not the first: the editor paints each one on what it is about. The order of the
+/// checks is fixed, so the first entry is what [`parse`] refuses with.
+pub fn validate(graph: &Graph) -> Vec<Problem> {
+    let mut problems = Vec::new();
     let mut ids = BTreeSet::new();
     let mut conditions: Vec<(&str, condition::Condition)> = Vec::new();
     for node in &graph.nodes {
         if node.id.trim().is_empty() {
-            return Err("a node has no id".to_string());
+            problems.push(Problem {
+                node: None,
+                edge: None,
+                message: "a node has no id".to_string(),
+            });
+            // Nothing else about it could be placed on anything.
+            continue;
         }
         if !ids.insert(node.id.as_str()) {
-            return Err(format!("two nodes share the id `{}`", node.id));
+            problems.push(Problem::on_node(
+                &node.id,
+                format!("two nodes share the id `{}`", node.id),
+            ));
         }
         // A command with nothing to run cannot do the thing its type says it does. Caught here
         // rather than at execution, because the canvas is where somebody is looking at the workflow
@@ -261,25 +307,34 @@ pub fn validate(graph: &Graph) -> Result<(), String> {
         // start at N) and the body a person wrote saying what to do. A node with only the first is
         // an ordinary node, and the built-in autopilot's four agent nodes are all of them.
         if node.kind == Kind::Command {
-            let Some(command) = node.command.as_deref() else {
-                return Err(format!("`{}` is a command node with no command", node.id));
-            };
-            // A reference has to name something, and the name has to be one a project could have
-            // declared — the same two rules `project_commands::validate` applies to the other side
-            // of the same lookup. `project:` alone reads as a command and would run as nothing.
-            if let CommandSource::Project(name) = command_source(command) {
-                if name.is_empty() {
-                    return Err(format!(
-                        "`{}` names a project command with no name",
-                        node.id
-                    ));
-                }
-                if name.chars().count() > crate::project::commands::MAX_NAME {
-                    return Err(format!(
-                        "`{}` names a project command longer than {} characters",
-                        node.id,
-                        crate::project::commands::MAX_NAME
-                    ));
+            match node.command.as_deref() {
+                None => problems.push(Problem::on_node(
+                    &node.id,
+                    format!("`{}` is a command node with no command", node.id),
+                )),
+                // A reference has to name something, and the name has to be one a project could
+                // have declared — the same two rules `project_commands::validate` applies to the
+                // other side of the same lookup. `project:` alone reads as a command and would run
+                // as nothing.
+                Some(command) => {
+                    if let CommandSource::Project(name) = command_source(command) {
+                        if name.is_empty() {
+                            problems.push(Problem::on_node(
+                                &node.id,
+                                format!("`{}` names a project command with no name", node.id),
+                            ));
+                        }
+                        if name.chars().count() > crate::project::commands::MAX_NAME {
+                            problems.push(Problem::on_node(
+                                &node.id,
+                                format!(
+                                    "`{}` names a project command longer than {} characters",
+                                    node.id,
+                                    crate::project::commands::MAX_NAME
+                                ),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -287,15 +342,17 @@ pub fn validate(graph: &Graph) -> Result<(), String> {
         // (it fails the node before a run exists); here only the reference's shape is checked.
         if let Some(reference) = node.agent.as_deref() {
             if node.kind != Kind::Agent {
-                return Err(format!(
-                    "`{}` has an `agent:` but is not an agent node",
-                    node.id
+                problems.push(Problem::on_node(
+                    &node.id,
+                    format!("`{}` has an `agent:` but is not an agent node", node.id),
                 ));
-            }
-            if let Err(error) = crate::agents::package::PackageRef::parse(reference) {
-                return Err(format!(
-                    "`{}` has an `agent:` that is not `name@X.Y.Z`: {error}",
-                    node.id
+            } else if let Err(error) = crate::agents::package::PackageRef::parse(reference) {
+                problems.push(Problem::on_node(
+                    &node.id,
+                    format!(
+                        "`{}` has an `agent:` that is not `name@X.Y.Z`: {error}",
+                        node.id
+                    ),
                 ));
             }
         }
@@ -306,16 +363,19 @@ pub fn validate(graph: &Graph) -> Result<(), String> {
             match node.kind {
                 Kind::Command => {
                     if let Err(error) = super::timeout::parse(timeout) {
-                        return Err(format!(
-                            "`{}` has a timeout that does not parse: {error}",
-                            node.id
+                        problems.push(Problem::on_node(
+                            &node.id,
+                            format!("`{}` has a timeout that does not parse: {error}", node.id),
                         ));
                     }
                 }
                 Kind::Agent => {
-                    return Err(format!(
-                        "`{}` is an agent node with a `timeout`; a model run's ceiling is the daemon's `run_timeout`, and a wall-clock ceiling on an agent node is not implemented",
-                        node.id
+                    problems.push(Problem::on_node(
+                        &node.id,
+                        format!(
+                            "`{}` is an agent node with a `timeout`; a model run's ceiling is the daemon's `run_timeout`, and a wall-clock ceiling on an agent node is not implemented",
+                            node.id
+                        ),
                     ));
                 }
                 Kind::Decision | Kind::Fan => {}
@@ -324,26 +384,25 @@ pub fn validate(graph: &Graph) -> Result<(), String> {
         // `job` and `project` are the engine's own fact namespaces, so a node of that name would
         // make `job.x` mean two things.
         if RESERVED_NAMESPACES.contains(&node.id.as_str()) {
-            return Err(format!(
-                "`{}` is a reserved name (the engine's own namespace), so no node can have that id",
-                node.id
+            problems.push(Problem::on_node(
+                &node.id,
+                format!(
+                    "`{}` is a reserved name (the engine's own namespace), so no node can have that id",
+                    node.id
+                ),
             ));
         }
         if node.kind == Kind::Decision {
-            let Some(source) = node.condition.as_deref() else {
-                return Err(format!(
-                    "`{}` is a decision node with no condition",
-                    node.id
-                ));
-            };
-            match condition::parse(source) {
-                Ok(parsed) => conditions.push((node.id.as_str(), parsed)),
-                Err(error) => {
-                    return Err(format!(
-                        "`{}` has a condition that does not parse: {error}",
-                        node.id
-                    ));
-                }
+            match node.condition.as_deref().map(condition::parse) {
+                None => problems.push(Problem::on_node(
+                    &node.id,
+                    format!("`{}` is a decision node with no condition", node.id),
+                )),
+                Some(Ok(parsed)) => conditions.push((node.id.as_str(), parsed)),
+                Some(Err(error)) => problems.push(Problem::on_node(
+                    &node.id,
+                    format!("`{}` has a condition that does not parse: {error}", node.id),
+                )),
             }
         }
     }
@@ -361,8 +420,11 @@ pub fn validate(graph: &Graph) -> Result<(), String> {
             });
             if !owned {
                 let namespace = key.split('.').next().unwrap_or(key);
-                return Err(format!(
-                    "`{id}` reads `{key}`, but `{namespace}` is neither a node here nor `job`/`project`"
+                problems.push(Problem::on_node(
+                    id,
+                    format!(
+                        "`{id}` reads `{key}`, but `{namespace}` is neither a node here nor `job`/`project`"
+                    ),
                 ));
             }
         }
@@ -370,61 +432,83 @@ pub fn validate(graph: &Graph) -> Result<(), String> {
 
     // The fan rules run in a second pass because every one of them asks whether some id exists, and
     // the loop above is what collects them. A fan is the one type whose fields point at other nodes.
-    for node in graph.nodes.iter().filter(|node| node.kind == Kind::Fan) {
+    for node in graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == Kind::Fan && !node.id.trim().is_empty())
+    {
         if node.each.is_empty() {
-            return Err(format!(
-                "`{}` is a fan node with no `each`, so nothing is repeated inside it",
-                node.id
+            problems.push(Problem::on_node(
+                &node.id,
+                format!(
+                    "`{}` is a fan node with no `each`, so nothing is repeated inside it",
+                    node.id
+                ),
             ));
         }
         for named in node.each.iter().chain(node.source.iter()) {
             // A fan that names itself is an infinite box, in the picture and in the engine.
             if *named == node.id {
-                return Err(format!("`{}` is a fan that names itself", node.id));
-            }
-            if !ids.contains(named.as_str()) {
-                return Err(format!(
-                    "`{}` names `{named}`, which is not a node here",
-                    node.id
+                problems.push(Problem::on_node(
+                    &node.id,
+                    format!("`{}` is a fan that names itself", node.id),
+                ));
+            } else if !ids.contains(named.as_str()) {
+                problems.push(Problem::on_node(
+                    &node.id,
+                    format!("`{}` names `{named}`, which is not a node here", node.id),
                 ));
             }
         }
         if node.source.is_none() {
-            return Err(format!(
-                "`{}` is a fan node with no `source`, so there is nothing to fan out over",
-                node.id
+            problems.push(Problem::on_node(
+                &node.id,
+                format!(
+                    "`{}` is a fan node with no `source`, so there is nothing to fan out over",
+                    node.id
+                ),
             ));
         }
         if let Some(join) = node.join.as_deref()
             && !JOIN_RULES.contains(&join)
         {
-            return Err(format!(
-                "`{}` joins with `{join}`, and the only rule the engine honours is `{}`",
-                node.id,
-                JOIN_RULES.join("`, `")
+            problems.push(Problem::on_node(
+                &node.id,
+                format!(
+                    "`{}` joins with `{join}`, and the only rule the engine honours is `{}`",
+                    node.id,
+                    JOIN_RULES.join("`, `")
+                ),
             ));
         }
     }
 
-    for edge in &graph.edges {
+    for (index, edge) in graph.edges.iter().enumerate() {
         for end in [&edge.from, &edge.to] {
             if !ids.contains(end.as_str()) {
-                return Err(format!("an edge names `{end}`, which is not a node here"));
+                problems.push(Problem::on_edge(
+                    None,
+                    index,
+                    format!("an edge names `{end}`, which is not a node here"),
+                ));
             }
         }
         if edge.verdict.is_some() {
-            let from = graph
-                .nodes
-                .iter()
-                .find(|node| node.id == edge.from)
-                .expect("checked above");
+            // A source that is not a node was reported just above.
+            let Some(from) = graph.nodes.iter().find(|node| node.id == edge.from) else {
+                continue;
+            };
             // A verdict is a claim about an exit code, and only a command has one. An agent node
             // with a `pass` edge would be drawn amber — the mark this design reserves for "here is
             // where the pipeline stops" — over something that cannot stop it.
             if from.kind != Kind::Command {
-                return Err(format!(
-                    "`{}` carries a verdict edge, and only a command node has an exit code to judge",
-                    edge.from
+                problems.push(Problem::on_edge(
+                    Some(&edge.from),
+                    index,
+                    format!(
+                        "`{}` carries a verdict edge, and only a command node has an exit code to judge",
+                        edge.from
+                    ),
                 ));
             }
         }
@@ -432,22 +516,34 @@ pub fn validate(graph: &Graph) -> Result<(), String> {
 
     // A decision is one-way: exactly one edge for `true` and one for `false`. Edges leaving any
     // other node keep `when` as free label text and are not looked at here.
+    let mut judged = BTreeSet::new();
     for node in graph
         .nodes
         .iter()
-        .filter(|node| node.kind == Kind::Decision)
+        .filter(|node| node.kind == Kind::Decision && !node.id.trim().is_empty())
     {
+        // Two decisions sharing an id share their edges: judge them once.
+        if !judged.insert(node.id.as_str()) {
+            continue;
+        }
         let (mut on_true, mut on_false) = (0usize, 0usize);
-        for edge in graph.edges.iter().filter(|edge| edge.from == node.id) {
+        for (index, edge) in graph.edges.iter().enumerate() {
+            if edge.from != node.id {
+                continue;
+            }
             match edge.when.as_deref().map(str::trim) {
                 Some("true") => on_true += 1,
                 Some("false") => on_false += 1,
                 other => {
-                    return Err(format!(
-                        "`{}` is a decision, so its edge to `{}` has to say `when: true` or `when: false`, not `{}`",
-                        node.id,
-                        edge.to,
-                        other.unwrap_or("nothing")
+                    problems.push(Problem::on_edge(
+                        Some(&node.id),
+                        index,
+                        format!(
+                            "`{}` is a decision, so its edge to `{}` has to say `when: true` or `when: false`, not `{}`",
+                            node.id,
+                            edge.to,
+                            other.unwrap_or("nothing")
+                        ),
                     ));
                 }
             }
@@ -458,20 +554,26 @@ pub fn validate(graph: &Graph) -> Result<(), String> {
             on_true == 1 && on_false == 0 && reaches(graph, node.id.as_str(), node.id.as_str());
         for (value, count) in [("true", on_true), ("false", on_false)] {
             if count == 0 && !(loops_back && value == "false") {
-                return Err(format!(
-                    "`{}` is a decision whose edges do not cover both `true` and `false` (missing `{value}`)",
-                    node.id
+                problems.push(Problem::on_node(
+                    &node.id,
+                    format!(
+                        "`{}` is a decision whose edges do not cover both `true` and `false` (missing `{value}`)",
+                        node.id
+                    ),
                 ));
             }
             if count > 1 {
-                return Err(format!(
-                    "`{}` has two `when: {value}` edges, and a decision goes one way",
-                    node.id
+                problems.push(Problem::on_node(
+                    &node.id,
+                    format!(
+                        "`{}` has two `when: {value}` edges, and a decision goes one way",
+                        node.id
+                    ),
                 ));
             }
         }
     }
-    Ok(())
+    problems
 }
 
 /// Fact namespaces the engine owns; no node may take one as its id.
@@ -788,6 +890,70 @@ edges:
         )
         .unwrap_err();
         assert!(refusal.contains("exit code"), "{refusal}");
+    }
+
+    /// Two bad nodes, a dangling edge and a verdict on an agent: four faults, four problems.
+    const BROKEN: &str = r#"
+nodes:
+  - {id: build, type: command}
+  - {id: pick, type: decision}
+  - {id: plan, type: agent}
+edges:
+  - {from: plan, to: nowhere}
+  - {from: plan, to: build, verdict: pass}
+"#;
+
+    fn broken() -> Graph {
+        serde_yaml::from_str(BROKEN).unwrap()
+    }
+
+    #[test]
+    fn validate_reports_every_problem_in_one_pass() {
+        let problems = validate(&broken());
+        assert!(problems.len() >= 4, "{problems:?}");
+        let said = problems
+            .iter()
+            .map(|p| p.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for phrase in ["no command", "no condition", "nowhere", "exit code"] {
+            assert!(said.contains(phrase), "missing `{phrase}` in {said}");
+        }
+    }
+
+    #[test]
+    fn a_problem_names_its_node_or_its_edge_index() {
+        let problems = validate(&broken());
+        let found = |phrase: &str| {
+            problems
+                .iter()
+                .find(|p| p.message.contains(phrase))
+                .unwrap_or_else(|| panic!("no problem says `{phrase}`: {problems:?}"))
+        };
+        let command = found("no command");
+        assert_eq!(
+            (command.node.as_deref(), command.edge),
+            (Some("build"), None)
+        );
+        let condition = found("no condition");
+        assert_eq!(
+            (condition.node.as_deref(), condition.edge),
+            (Some("pick"), None)
+        );
+        let dangling = found("nowhere");
+        assert_eq!((dangling.node.as_deref(), dangling.edge), (None, Some(0)));
+        let verdict = found("exit code");
+        assert_eq!(
+            (verdict.node.as_deref(), verdict.edge),
+            (Some("plan"), Some(1))
+        );
+    }
+
+    #[test]
+    fn parse_refuses_with_the_first_problem_in_the_old_words() {
+        let refusal = parse(BROKEN).unwrap_err();
+        assert_eq!(refusal, "`build` is a command node with no command");
+        assert_eq!(refusal, validate(&broken())[0].message);
     }
 
     #[test]

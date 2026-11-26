@@ -133,6 +133,10 @@ export interface WorkflowNodeData extends Record<string, unknown> {
   node: GraphNode;
   /** Lit, because this is where the run is. */
   running: boolean;
+  /** Editor only: the node can be connected from and to. */
+  editable?: boolean;
+  /** Editor only: what validation said about this node. */
+  problem?: string;
 }
 
 export type WorkflowFlowNode = Node<WorkflowNodeData, "workflowNode">;
@@ -141,6 +145,12 @@ export interface WorkflowEdgeData extends Record<string, unknown> {
   edge: GraphEdge;
   /** Either end switched off here, which makes the edge a path nothing takes in this project. */
   dimmed: boolean;
+  /** Editor only: this edge's position in the graph's edge list. */
+  index?: number;
+  /** Editor only: the edge the form is open on. */
+  selected?: boolean;
+  /** Editor only: what validation said about this edge. */
+  problem?: string;
 }
 
 export type WorkflowFlowEdge = Edge<WorkflowEdgeData, "workflowEdge">;
@@ -158,11 +168,36 @@ export interface WorkflowModel {
  * mechanism is built and tested here so that wiring it up is one prop rather than a redraw — and
  * saying that out loud is better than shipping a canvas that quietly never lights.
  */
+export interface ProblemMaps {
+  nodes: Record<string, string>;
+  edges: Record<number, string>;
+}
+
+/** Validation problems folded by what they are about; the first message per target wins. */
+export function problemMaps(problems: readonly { node?: string; edge?: number; message: string }[]): ProblemMaps {
+  const maps: ProblemMaps = { nodes: {}, edges: {} };
+  for (const p of problems) {
+    if (p.edge !== undefined) maps.edges[p.edge] ??= p.message;
+    else if (p.node !== undefined) maps.nodes[p.node] ??= p.message;
+  }
+  return maps;
+}
+
+export interface BuildOptions {
+  /** The editor's surface: nodes and edges carry what they need to be drawn as editable. */
+  editable?: boolean;
+  /** Validation problems keyed by what they are about; the message is the title shown. */
+  problems?: ProblemMaps;
+  selectedEdge?: number | null;
+}
+
 export function buildWorkflow(
   nodes: GraphNode[],
   edges: GraphEdge[],
   running: string | null,
+  opts: BuildOptions = {},
 ): WorkflowModel {
+  const editable = opts.editable === true;
   const at = placed(nodes, edges);
   const disabled = new Set(nodes.filter((node) => node.disabled).map((node) => node.id));
 
@@ -183,7 +218,12 @@ export function buildWorkflow(
       ]
         .filter((part) => part !== null)
         .join(", "),
-      data: { node, running: running === node.id },
+      data: {
+        node,
+        running: running === node.id,
+        ...(editable ? { editable: true } : {}),
+        ...(opts.problems?.nodes[node.id] === undefined ? {} : { problem: opts.problems.nodes[node.id] }),
+      },
     })),
     edges: edges.map((edge, index) => ({
       // The index is in the key because two nodes can be joined twice — a gate's `pass` and `fail`
@@ -193,7 +233,12 @@ export function buildWorkflow(
       source: edge.from,
       target: edge.to,
       type: "workflowEdge" as const,
-      data: { edge, dimmed: disabled.has(edge.from) || disabled.has(edge.to) },
+      data: {
+        edge,
+        dimmed: disabled.has(edge.from) || disabled.has(edge.to),
+        ...(editable ? { index, selected: opts.selectedEdge === index } : {}),
+        ...(opts.problems?.edges[index] === undefined ? {} : { problem: opts.problems.edges[index] }),
+      },
     })),
   };
 }
