@@ -1,0 +1,106 @@
+//! A row the resolver loop has set aside for a while (ticket #316).
+//!
+//! `next_conflict_except` is `ORDER BY id LIMIT 1`, and `launch_once` starts at most one resolution a
+//! tick. A head row that is refused WITHOUT spending an attempt therefore stays the head for ever
+//! and no younger escalated merge is ever looked at.
+//!
+//! Which refusals are the row's, and which are not:
+//! - **The row's own** — its stored operation does not parse, or parses as something other than a
+//!   merge. Nothing about the project, the disk or the plan will change that on the next tick, and
+//!   the next row is unaffected, so the row is skipped here for `SKIP_FOR`.
+//! - **Global** — `Busy`, `NoRoomOnDisk`, `AccountLimit`. They describe the project's slots, the
+//!   disk or the plan, so every other row would meet the same refusal: trying the next one is
+//!   pointless and skipping would only reorder the queue. Those are left alone.
+//!
+//! In memory on purpose: a restart re-examines the row once, which is cheap, and no migration is
+//! needed. The owner hears of a skipped row once per skip, in the feed.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How long a refused row stays out of `next_conflict_except`. Long enough that a permanent refusal
+/// costs one log line and one feed entry an hour, short enough that a row somebody repaired is
+/// picked up again without a restart.
+const SKIP_FOR: Duration = Duration::from_secs(60 * 60);
+
+static SKIPPED: Mutex<Option<HashMap<i64, Instant>>> = Mutex::new(None);
+
+/// The ids currently set aside; forgets the ones whose time is up.
+pub(super) fn active() -> Vec<i64> {
+    let mut guard = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let now = Instant::now();
+    map.retain(|_, until| *until > now);
+    map.keys().copied().collect()
+}
+
+/// Sets `id` aside until `until`; true when it was not already set aside.
+fn skip_until(id: i64, until: Instant) -> bool {
+    let mut guard = SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let now = Instant::now();
+    let fresh = map.get(&id).is_none_or(|old| *old <= now);
+    map.insert(id, until);
+    fresh
+}
+
+/// `[1,2,3]` for `json_each`, which is how a list of ids is bound to one placeholder.
+pub(super) fn as_json(ids: &[i64]) -> String {
+    serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_owned())
+}
+
+/// A refusal that is about the row itself: sets it aside, says why in the log, and — the first time
+/// — tells the owner in the feed, because nothing else will ever start this conflict. Returns `None`
+/// so `launch_once` can `return` it.
+pub(super) async fn refuse_row(
+    pool: &sqlx::SqlitePool,
+    candidate: &super::Candidate,
+    why: &str,
+) -> Option<i64> {
+    tracing::warn!(
+        vcs_request_id = candidate.id,
+        why,
+        "resolver: an escalated merge cannot be started; setting it aside so the next one can be"
+    );
+    if skip_until(candidate.id, Instant::now() + SKIP_FOR) {
+        let _ = crate::feed::append(
+            pool,
+            Some(candidate.project_id.as_str()),
+            "vcs_resolution_skipped",
+            &format!(
+                "the resolver cannot start vcs request {} ({why}); it is set aside and needs a person",
+                candidate.id
+            ),
+            None,
+            Some(&crate::feed::Subject::Vcs(candidate.id)),
+        )
+        .await;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_skipped_id_is_listed_until_its_time_is_up() {
+        // Ids far from anything the other tests insert: the set is process-wide.
+        let (live, gone) = (9_000_001, 9_000_002);
+        assert!(skip_until(live, Instant::now() + Duration::from_secs(60)));
+        assert!(skip_until(gone, Instant::now() - Duration::from_secs(1)));
+        let ids = active();
+        assert!(ids.contains(&live));
+        assert!(!ids.contains(&gone), "an expired skip is forgotten");
+        // A second skip of a live id is not news; of an expired one it is.
+        assert!(!skip_until(live, Instant::now() + Duration::from_secs(60)));
+        assert!(skip_until(gone, Instant::now() + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn ids_bind_as_a_json_array() {
+        assert_eq!(as_json(&[]), "[]");
+        assert_eq!(as_json(&[3, 5]), "[3,5]");
+    }
+}
