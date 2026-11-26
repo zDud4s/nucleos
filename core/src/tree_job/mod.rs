@@ -57,6 +57,7 @@ pub mod run_end;
 mod stalled;
 pub mod start_log;
 pub mod store;
+pub mod superseded;
 mod ticket_end;
 pub mod watchdog;
 pub mod wrap;
