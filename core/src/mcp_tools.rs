@@ -256,6 +256,43 @@ mod tests {
     /// `--box worktree --worktree <abs>` names the IDE session's box; the path must be there and
     /// absolute, and the other boxes read exactly as before.
     #[test]
+    fn only_narrows_what_the_server_serves_and_absent_changes_nothing() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(only_from_args(&args(&["--box", "worktree"])), Ok(None));
+        assert_eq!(
+            only_from_args(&args(&["--only", "record, verify,verify_status"])),
+            Ok(Some(vec![
+                "record".to_owned(),
+                "verify".to_owned(),
+                "verify_status".to_owned()
+            ]))
+        );
+        assert!(only_from_args(&args(&["--only", ","])).is_err());
+
+        let client = || crate::daemon_client::DaemonClient::new("http://unused".into(), "x".into());
+        let wide = NucleosTools::for_box(client(), McpBox::Worktree("/work/a".to_owned()));
+        let narrow = NucleosTools::for_box(client(), McpBox::Worktree("/work/a".to_owned()))
+            .with_only(Some(vec!["record".to_owned(), "verify".to_owned()]));
+        for name in WORKTREE_BOX_TOOLS {
+            assert!(wide.serves(name), "{name} unchanged without --only");
+            assert_eq!(
+                narrow.serves(name),
+                *name == "record" || *name == "verify",
+                "{name} under --only"
+            );
+        }
+        // `--only` cannot widen the box: a name the box does not serve stays unserved.
+        let widened = NucleosTools::for_box(client(), McpBox::Worktree("/work/a".to_owned()))
+            .with_only(Some(vec!["set_kill".to_owned()]));
+        assert!(!widened.serves("set_kill"));
+    }
+
+    #[test]
     fn the_worktree_box_is_read_from_the_launch_arguments() {
         let args = |values: &[&str]| {
             values

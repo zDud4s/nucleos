@@ -576,8 +576,29 @@ pub(crate) async fn held_reason(state: &AppState) -> Option<String> {
     let seen = *ACCOUNT_LIMIT_SEEN
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    seen.filter(|seen| seen.elapsed() < ACCOUNT_LIMIT_FRESH)
-        .map(|_| "the account limit holds new claude runs".to_owned())
+    if seen.is_some_and(|seen| seen.elapsed() < ACCOUNT_LIMIT_FRESH) {
+        return Some("the account limit holds new claude runs".to_owned());
+    }
+    // The sighting above dies with the process. The brake `create_run` consults keeps its pause in
+    // `schema_meta`, so a restart during a limit still finds it. A resolution always launches claude.
+    stored_pause(&state.pool, chrono::Utc::now()).await
+}
+
+/// The reason the stored claude-run pause (plan limit or failure breaker) still holds at `now`.
+/// A database error reads as no pause: the brake itself fails open the same way.
+async fn stored_pause(
+    pool: &sqlx::SqlitePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let until = crate::execution::runs::limit_brake::paused_until(pool)
+        .await
+        .ok()
+        .flatten()
+        .filter(|until| *until > now)?;
+    Some(format!(
+        "the account limit holds new claude runs until {}",
+        until.to_rfc3339()
+    ))
 }
 
 /// Records whether the last launch attempt was refused by the account limit.
@@ -3461,6 +3482,38 @@ mod tests {
             _git_env: git_env,
             _env_lock: env_lock,
         }
+    }
+
+    /// A restart forgets the in-memory sighting, but the stored brake pause is still there, so the
+    /// hold survives it. Runs against the stored pause directly, with the static cleared.
+    #[tokio::test]
+    async fn the_account_limit_hold_survives_a_restart_through_the_stored_pause() {
+        let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
+            None,
+            crate::state::DEFAULT_RUN_TIMEOUT,
+        )
+        .await;
+        note_account_limit(false);
+        let now = chrono::Utc::now();
+        assert_eq!(stored_pause(&state.pool, now).await, None, "no pause yet");
+
+        let until = now + chrono::Duration::hours(1);
+        crate::execution::runs::limit_brake::record_pause(&state.pool, until)
+            .await
+            .unwrap();
+
+        let reason = stored_pause(&state.pool, now).await;
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.contains("account limit")),
+            "the stored pause reads as an account-limit hold: {reason:?}"
+        );
+        assert_eq!(
+            stored_pause(&state.pool, until + chrono::Duration::seconds(1)).await,
+            None,
+            "a pause that has ended holds nothing"
+        );
     }
 
     /// `create_resolution_run` refuses before its claim when the worktree cannot be made, and the
