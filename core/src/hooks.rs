@@ -1166,7 +1166,8 @@ mod tests {
         );
     }
 
-    /// Spec B D2/S1 at E3 in enforce: a resolution lineage is never asked, and parks as today.
+    /// Spec B D2/S1 at E3 in enforce: a resolution lineage is never asked. Its park used to be a
+    /// `pending_approval`; the resolver run is unattended, so it is now refused instead of parked.
     #[tokio::test]
     async fn a_park_in_a_resolution_lineage_is_todays_park() {
         let judge = VerdictJudge::answering_keys(&[
@@ -1188,7 +1189,7 @@ mod tests {
 
         assert_eq!(
             decide(&app, &bash(run_id, PARKED)).await.decision,
-            "pending_approval"
+            "deny"
         );
 
         assert!(judge.asked_keys().is_empty(), "never asked (D2/S1)");

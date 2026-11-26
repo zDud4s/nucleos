@@ -423,16 +423,25 @@ pub(super) async fn pretooluse_decision_from(
     } else {
         std::borrow::Cow::Borrowed(&state.github.policy)
     };
+    let mut unrecognized = run_cache::unrecognized(
+        facts.as_ref().ok().and_then(|found| found.as_deref()),
+        &mode,
+    );
+    // A docs node's writes are fenced to its declared paths, so it never gets the tree-node
+    // "confined to the workspace" allowance; an unrecognized command asks a person, which a tree
+    // run turns into a deny.
+    if unrecognized == classifier::Unrecognized::TreeNode
+        && node_context::is_docs_node(&state, run_id).await
+    {
+        unrecognized = classifier::Unrecognized::AsksAPerson;
+    }
     let mut classification = rules.downgrade_if_unreadable(classifier::classify(
         &payload.tool_name,
         &payload.tool_input,
         cwd.as_deref().map(Path::new),
         policy.as_ref(),
         rules.declared(),
-        run_cache::unrecognized(
-            facts.as_ref().ok().and_then(|found| found.as_deref()),
-            &mode,
-        ),
+        unrecognized,
     ));
     if leaf_self_check_admitted(&state, &payload, run_id, cwd.as_deref(), &classification).await {
         classification = classifier::Classification {

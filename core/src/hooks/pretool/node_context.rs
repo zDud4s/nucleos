@@ -203,6 +203,33 @@ pub(super) async fn own_report_decision(
     })
 }
 
+/// Whether `run_id` is bound to a node of a docs-layer branch, whose writes are fenced to its
+/// declared paths. A failed lookup answers `true`: the stricter reading.
+pub(super) async fn is_docs_node(state: &AppState, run_id: i64) -> bool {
+    match sqlx::query_scalar::<_, i64>(
+        "SELECT 1
+         FROM work_nodes n
+         JOIN tree_jobs j ON j.id = n.tree_job_id
+         WHERE n.run_id = ?
+           AND EXISTS (
+               SELECT 1 FROM json_each(j.manifest, '$.branches') b
+               WHERE json_extract(b.value, '$.layer') = 'docs'
+                 AND json_extract(b.value, '$.node_id') = n.id
+           )
+         LIMIT 1",
+    )
+    .bind(run_id.to_string())
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(found) => found.is_some(),
+        Err(error) => {
+            tracing::warn!(run_id, %error, "pretooluse-decision: could not look up docs node");
+            true
+        }
+    }
+}
+
 /// Restricts a docs branch to declared writes and shell actions that alter its checkout. This is
 /// before the classifier so a refusal is immediate rather than an approval a tree run cannot answer.
 pub(super) async fn docs_write_decision(
