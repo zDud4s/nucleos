@@ -113,6 +113,14 @@ async fn daemon_main() -> std::process::ExitCode {
 
     let log_dir = data_dir.join("logs");
     let _log_guard = logging::init(&log_dir);
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        primary = is_primary,
+        data_dir = %data_dir.display(),
+        log_dir = %log_dir.display(),
+        "daemon starting"
+    );
     // The executable a swap replaced waits here to be deleted; a supervisor still running from it
     // keeps it locked, and then it goes at a later start.
     if let Ok(exe) = std::env::current_exe()
