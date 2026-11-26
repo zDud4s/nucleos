@@ -1278,6 +1278,29 @@ mod tests {
         assert_eq!(admits(&["M", "F", "M", "F"], "M", true), Verdict::TooDeep);
     }
 
+    /// A link lifts only the cycle: a linked pair whose chain spent its ceiling is still refused.
+    #[tokio::test]
+    async fn a_linked_pair_is_still_refused_once_its_chain_spent_the_ceiling() {
+        let pool = test_pool().await;
+        let now = timestamp("2026-08-22T00:00:00Z");
+        seed_chat(&pool, "M", false).await;
+        seed_chat(&pool, "F", false).await;
+        seed_owner_present(&pool, now).await;
+        crate::chats::links::open(&pool, "F", Some("M"), "browser", None)
+            .await
+            .expect("link the child to its mother");
+        let sending = seed_chain(&pool, &["M", "F"]).await;
+        set_cost(&pool, sending, 5.0).await;
+
+        assert_eq!(
+            admit(&pool, "F", "M", sending, Origin::Shell, "answer", now).await,
+            Err(Refusal::ChainOverBudget {
+                spent_usd: 5.0,
+                limit_usd: 5.0
+            })
+        );
+    }
+
     /// `admit` reads the link itself, in either direction: a mother whose child is linked to her
     /// may send it a message, and the child may answer. Once the link is closed both hops are the
     /// plain cycles they would be between any two conversations.
