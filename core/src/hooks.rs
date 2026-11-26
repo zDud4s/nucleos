@@ -8981,9 +8981,9 @@ mod tests {
         let repo = rostered_repo(&state, "hook-session-branch-delete").await;
 
         let unreadable = [
-            "git worktree remove C:/Projects/nucleos-espera && echo \"worktree removed\" && \
-             git branch -d fix/espera-que-responde 2>&1 | tail -6"
-                .to_owned(),
+            // A `worktree remove` in front would now be queued as a discard on its own, so the
+            // unreadable deletion is the only segment that matches.
+            "echo \"done\" && git branch -d fix/espera-que-responde 2>&1 | tail -6".to_owned(),
             "git branch -d a b".to_owned(),
         ];
         for command in &unreadable {
@@ -9006,7 +9006,7 @@ mod tests {
         for command in [
             "git branch -d feature".to_owned(),
             "git branch --delete feature".to_owned(),
-            "git worktree remove x && git branch -d feature".to_owned(),
+            "git worktree list && git branch -d feature".to_owned(),
             format!("cd {here} && git branch -d feature"),
             format!("cd {here}\ngit branch -d feature"),
             format!("git -C {here} branch -d feature"),
