@@ -547,6 +547,16 @@ pub(super) async fn settle_request(
     }
 }
 
+/// Leads the reason of a failure whose conflict was gone. The reason is what travels from
+/// `settle_escalated` to the attempt counter, so `retry::count_land_attempt` reads it to leave
+/// such a landing out of the tree's own allowance.
+pub(super) const CONFLICT_GONE_PREFIX: &str = "the conflict is gone; the merge is retried";
+
+/// Whether `reason` is the failure of a landing whose conflict was gone.
+pub(super) fn is_conflict_gone(reason: &str) -> bool {
+    reason.starts_with(CONFLICT_GONE_PREFIX)
+}
+
 async fn settle_escalated(
     pool: &SqlitePool,
     id: i64,
@@ -586,7 +596,7 @@ async fn settle_escalated(
     // false`) so the caller submits the merge again.
     if settled_reason.as_deref() == Some(crate::resolver::CONFLICT_GONE) {
         return Ok(RequestEnd::Failed {
-            reason: format!("the conflict is gone; the merge is retried ({reason})"),
+            reason: format!("{CONFLICT_GONE_PREFIX} ({reason})"),
             escalated: false,
         });
     }
@@ -2494,6 +2504,11 @@ mod tests {
             ),
             "{end:?}"
         );
+        // The reason carries the marker the attempt counter reads to skip the count.
+        let RequestEnd::Failed { reason, .. } = end else {
+            unreachable!()
+        };
+        assert!(is_conflict_gone(&reason), "{reason}");
     }
 
     /// Gap 4. With `claim_conflict = false` the escalated row stays the resolver's to pick up, the
