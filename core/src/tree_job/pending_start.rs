@@ -148,7 +148,13 @@ async fn retry_pending_start(
     if let Some(base) = waits_for_base
         && base_still_unmerged(&job.manifest, base)
     {
-        // Waiting for a base is not waiting for room: it does not hold the queue back.
+        // Waiting for a base is not waiting for room: it does not hold the queue back. But the wait
+        // is shown in the tree's start refusals, once, so a base parked on a decision is not silent.
+        let parked_on = parked_decision(pool, &job.manifest, base).await;
+        let reason = waiting_reason(base, parked_on.as_deref());
+        if let Err(error) = note_waiting(pool, &job.id, name, &reason).await {
+            tracing::warn!(job = %job.id, branch = name, %error, "could not record the wait for a base");
+        }
         return Ok(Replay::Settled);
     }
     // A branch already added by an earlier, half-finished replay needs no admission: the replay
@@ -267,6 +273,77 @@ fn base_still_unmerged(manifest: &Manifest, base: &str) -> bool {
         .branches
         .get(base)
         .is_some_and(|branch| branch.state != "merged")
+}
+
+/// PURE: why a start is still queued behind `base`, with the decision the base is parked on if known.
+fn waiting_reason(base: &str, parked_on: Option<&str>) -> String {
+    match parked_on {
+        Some(decision) => format!("waiting for base {base} (parked on {decision})"),
+        None => format!("waiting for base {base}"),
+    }
+}
+
+/// The open decision of the node bound to `base` when that base is parked; None otherwise.
+async fn parked_decision(pool: &SqlitePool, manifest: &Manifest, base: &str) -> Option<String> {
+    let branch = manifest.branches.get(base)?;
+    if branch.state != "parked" {
+        return None;
+    }
+    let node = branch.node_id.as_deref()?;
+    sqlx::query_scalar(
+        "SELECT id FROM decisions WHERE tree_id = ? AND node_id = ? AND status = ? ORDER BY rowid LIMIT 1",
+    )
+    .bind(&manifest.tree_id)
+    .bind(node)
+    .bind(decisions::STATUS_OPEN)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+}
+
+/// PURE: adds the wait of `name` to the refusals in `extra`; false (nothing changed) when an entry
+/// of the same branch and reason is already there, so a sweep that repeats it writes nothing.
+fn push_wait(
+    extra: &mut std::collections::BTreeMap<String, Value>,
+    name: &str,
+    reason: &str,
+) -> bool {
+    let seen = extra
+        .get(super::start_log::REFUSALS_KEY)
+        .and_then(Value::as_array)
+        .is_some_and(|list| {
+            list.iter()
+                .any(|e| e["branch"] == json!(name) && e["reason"] == json!(reason))
+        });
+    if seen {
+        return false;
+    }
+    let entry = json!({
+        "at": now(),
+        "branch": name,
+        "status": 409,
+        "reason": reason,
+    });
+    super::start_log::push_refusal(extra, entry)
+}
+
+/// Records the wait for a base once per (branch, reason), under the job's lock.
+async fn note_waiting(
+    pool: &SqlitePool,
+    job_id: &str,
+    name: &str,
+    reason: &str,
+) -> Result<(), String> {
+    let lock = job_lock(job_id);
+    let _guard = lock.lock().await;
+    let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    if !push_wait(&mut job.manifest.extra, name, reason) {
+        return Ok(());
+    }
+    persist(pool, &mut job).await
 }
 
 /// The base a pending start waits for was dropped, or is no longer in the tree.
@@ -616,6 +693,28 @@ mod tests {
         let created: Value = serde_json::from_slice(&bytes).unwrap();
         let root = created["root_node_id"].as_str().unwrap().to_owned();
         (state, container, root)
+    }
+
+    #[test]
+    fn a_wait_for_a_base_is_recorded_once_per_reason() {
+        let mut extra = std::collections::BTreeMap::new();
+        let plain = waiting_reason("api", None);
+        assert_eq!(plain, "waiting for base api");
+        assert!(push_wait(&mut extra, "ui", &plain));
+        assert!(!push_wait(&mut extra, "ui", &plain), "a sweep repeats it");
+        let parked = waiting_reason("api", Some("d-1"));
+        assert_eq!(parked, "waiting for base api (parked on d-1)");
+        assert!(push_wait(&mut extra, "ui", &parked));
+        assert!(push_wait(&mut extra, "other", &plain));
+        assert!(
+            !push_wait(&mut extra, "ui", &plain),
+            "not only the last entry counts"
+        );
+        let list = extra[super::super::start_log::REFUSALS_KEY]
+            .as_array()
+            .unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0]["branch"], "ui");
     }
 
     #[test]
