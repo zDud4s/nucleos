@@ -16,7 +16,7 @@ mod rearm;
 mod registry;
 mod sandbox_checkpoint;
 mod tree_state;
-pub(crate) use tree_state::{StaleMerge, abort_stale_merge};
+pub(crate) use tree_state::{StaleMerge, abort_stale_merge, snapshot_worktree};
 use tree_state::{is_worktree_root, operation_in_progress};
 
 pub use gc::*;
@@ -802,7 +802,7 @@ fn component_eq(left: &std::path::Component<'_>, right: &std::path::Component<'_
 /// String comparison gets this wrong in both directions here: git prints `C:/x/y` where we hold
 /// `C:\x\y`, and Windows paths differ in case without differing. Components normalise the
 /// separator; `component_eq` handles the case rule.
-fn paths_equal(left: &Path, right: &Path) -> bool {
+pub(crate) fn paths_equal(left: &Path, right: &Path) -> bool {
     let left: Vec<_> = left.components().collect();
     let right: Vec<_> = right.components().collect();
     left.len() == right.len() && left.iter().zip(&right).all(|(a, b)| component_eq(a, b))
@@ -856,7 +856,7 @@ fn is_dangerous_removal_path(path: &Path, project_root: &Path) -> bool {
 
 /// What git's own bookkeeping says about a worktree path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Registration {
+pub(crate) enum Registration {
     Absent,
     Present,
 }
@@ -868,7 +868,7 @@ enum Registration {
 /// actually matters — did git refuse, or did it start and not finish — lives in its worktree list,
 /// not in its prose. A failure to ask is an error and never `Absent`: "we could not find out" must
 /// not be allowed to read as "git has nothing".
-async fn registration(project_root: &Path, path: &Path) -> io::Result<Registration> {
+pub(crate) async fn registration(project_root: &Path, path: &Path) -> io::Result<Registration> {
     let output = git()
         .arg("-C")
         .arg(project_root)
@@ -1392,6 +1392,37 @@ pub async fn remove(project_root: &Path, path: &Path, backoff: &[Duration]) -> i
     preserve_uncommitted(path, DEFAULT_PRESERVATION_BYTE_CEILING)
         .await
         .map_err(preservation_failure)?;
+    let result = retry_with_backoff(backoff, || try_remove_once(project_root, path)).await;
+    let _ = git()
+        .arg("-C")
+        .arg(project_root)
+        .arg("worktree")
+        .arg("prune")
+        .output()
+        .await;
+    result
+}
+
+/// Removes a worktree whose state a caller has ALREADY saved under a ref, without the
+/// `preserve_uncommitted` commit that [`remove`] makes first.
+///
+/// Exists for the vcs `Discard`: its snapshot is the safeguard, and `preserve_uncommitted` would
+/// commit onto a branch about to be deleted and refuse a merge in progress outright. Everything
+/// else is [`remove`]'s: the dangerous-path refusal, the retry, the `worktree prune` afterwards.
+pub(crate) async fn remove_saved(
+    project_root: &Path,
+    path: &Path,
+    backoff: &[Duration],
+) -> io::Result<()> {
+    if is_dangerous_removal_path(path, project_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to remove a worktree at a dangerous path: {}",
+                path.display()
+            ),
+        ));
+    }
     let result = retry_with_backoff(backoff, || try_remove_once(project_root, path)).await;
     let _ = git()
         .arg("-C")
@@ -4887,7 +4918,10 @@ y
             .await
             .expect("no merge is not an error");
 
-        assert!(aborted.is_none(), "nothing was aborted");
+        assert!(
+            aborted.is_none(),
+            "nothing was in progress, so nothing was aborted"
+        );
         assert!(info.path.exists());
     }
 
@@ -5163,6 +5197,269 @@ y
             &[OsStr::new("commit"), OsStr::new("-am"), OsStr::new("ours")]
         ));
         repo
+    }
+
+    /// Parents of `commitish`, as full hashes, read from `repo`.
+    fn parents_of(repo: &Path, commitish: &str) -> Vec<String> {
+        git_stdout(
+            repo,
+            &[
+                OsStr::new("rev-list"),
+                OsStr::new("--parents"),
+                OsStr::new("-n"),
+                OsStr::new("1"),
+                OsStr::new(commitish),
+            ],
+        )
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_owned)
+        .collect()
+    }
+
+    fn rev_parse(repo: &Path, name: &str) -> String {
+        git_stdout(repo, &[OsStr::new("rev-parse"), OsStr::new(name)])
+    }
+
+    fn discarded_refs(repo: &Path) -> String {
+        git_stdout(
+            repo,
+            &[
+                OsStr::new("for-each-ref"),
+                OsStr::new("--format=%(refname)"),
+                OsStr::new("refs/nucleos/discarded/"),
+            ],
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn snapshot_worktree_without_merge_head_has_single_parent() {
+        let repo = repo_with_a_conflict();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        let info = create(repo.path(), Owner::Run(9101))
+            .await
+            .expect("create worktree");
+        std::fs::write(info.path.join("loose.txt"), "loose\n").expect("write untracked");
+
+        let reference = snapshot_worktree(&info.path, "plain", "snapshot of plain")
+            .await
+            .expect("snapshot");
+
+        assert!(reference.starts_with("refs/nucleos/discarded/plain-"));
+        let parents = parents_of(repo.path(), &reference);
+        assert_eq!(parents, vec![rev_parse(&info.path, "HEAD")]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn save_stale_merge_state_still_uses_head_and_merge_head() {
+        let repo = repo_with_a_conflict();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        let info = create(repo.path(), Owner::Run(9102))
+            .await
+            .expect("create worktree");
+        stage_conflict(&info.path, "feat/x")
+            .await
+            .expect("a conflicting merge is what this stages");
+
+        let reference = tree_state::save_stale_merge_state(&info.path)
+            .await
+            .expect("save state");
+
+        assert_eq!(
+            parents_of(repo.path(), &reference),
+            vec![
+                rev_parse(&info.path, "HEAD"),
+                rev_parse(repo.path(), "feat/x")
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discard_worktree_saves_uncommitted_and_untracked_in_snapshot() {
+        let repo = repo_with_a_conflict();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        let info = create(repo.path(), Owner::Run(9103))
+            .await
+            .expect("create worktree");
+        std::fs::write(info.path.join("seed.txt"), "edited\n").expect("edit tracked");
+        std::fs::write(info.path.join("loose.txt"), "untracked\n").expect("write untracked");
+
+        let reference = snapshot_worktree(&info.path, "wt", "snapshot")
+            .await
+            .expect("snapshot");
+
+        let show = |file: &str| {
+            git_stdout(
+                repo.path(),
+                &[
+                    OsStr::new("show"),
+                    OsStr::new(&format!("{reference}:{file}")),
+                ],
+            )
+        };
+        assert_eq!(show("seed.txt"), "edited");
+        assert_eq!(show("loose.txt"), "untracked");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discard_worktree_with_merge_in_progress_keeps_merge_head_as_second_parent() {
+        let repo = repo_with_a_conflict();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        let info = create(repo.path(), Owner::Run(9104))
+            .await
+            .expect("create worktree");
+        stage_conflict(&info.path, "feat/x")
+            .await
+            .expect("a conflicting merge is what this stages");
+
+        let reference = snapshot_worktree(&info.path, "merging", "snapshot")
+            .await
+            .expect("snapshot");
+
+        let parents = parents_of(repo.path(), &reference);
+        assert_eq!(parents.len(), 2);
+        assert_eq!(parents[1], rev_parse(repo.path(), "feat/x"));
+        let subject = git_stdout(
+            repo.path(),
+            &[
+                OsStr::new("log"),
+                OsStr::new("-1"),
+                OsStr::new("--format=%s"),
+                OsStr::new(&reference),
+            ],
+        );
+        assert!(subject.contains("merge in progress"), "got: {subject}");
+        assert!(
+            operation_in_progress(&info.path).await.unwrap().is_some(),
+            "the merge must still be in progress: the snapshot never aborts it"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discard_leaves_real_index_and_branch_untouched_until_removal() {
+        let repo = repo_with_a_conflict();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        let info = create(repo.path(), Owner::Run(9105))
+            .await
+            .expect("create worktree");
+        std::fs::write(info.path.join("seed.txt"), "edited\n").expect("edit tracked");
+        std::fs::write(info.path.join("loose.txt"), "untracked\n").expect("write untracked");
+        let status = |path: &Path| {
+            git_stdout(
+                path,
+                &[
+                    OsStr::new("status"),
+                    OsStr::new("--porcelain=v1"),
+                    OsStr::new("--untracked-files=all"),
+                ],
+            )
+        };
+        let status_before = status(&info.path);
+        let branch_before = rev_parse(repo.path(), &info.branch);
+
+        snapshot_worktree(&info.path, "untouched", "snapshot")
+            .await
+            .expect("snapshot");
+
+        assert_eq!(
+            status(&info.path),
+            status_before,
+            "index and tree untouched"
+        );
+        assert_eq!(rev_parse(repo.path(), &info.branch), branch_before);
+        assert!(info.path.join("loose.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(info.path.join("seed.txt")).unwrap(),
+            "edited\n"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discard_deletes_nothing_when_snapshot_exceeds_byte_ceiling() {
+        let repo = repo_with_a_conflict();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        let info = create(repo.path(), Owner::Run(9106))
+            .await
+            .expect("create worktree");
+        // A sparse file: its length is above the ceiling without writing the bytes.
+        let big = std::fs::File::create(info.path.join("big.bin")).expect("create big file");
+        big.set_len(DEFAULT_PRESERVATION_BYTE_CEILING + 1)
+            .expect("size big file");
+        drop(big);
+
+        let error = snapshot_worktree(&info.path, "big", "snapshot")
+            .await
+            .expect_err("over the ceiling must fail");
+
+        assert!(error.to_string().contains("ceiling"), "got: {error}");
+        assert_eq!(discarded_refs(repo.path()), "", "no ref may be written");
+        assert!(info.path.join("big.bin").exists());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discard_ref_name_collision_gets_suffix() {
+        let repo = repo_with_a_conflict();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        let info = create(repo.path(), Owner::Run(9107))
+            .await
+            .expect("create worktree");
+
+        // A clean tree with no merge: the ref points straight at the tip, no new commit.
+        let first = snapshot_worktree(&info.path, "feat/same", "snapshot")
+            .await
+            .expect("first snapshot");
+        let second = snapshot_worktree(&info.path, "feat/same", "snapshot")
+            .await
+            .expect("second snapshot");
+        let third = snapshot_worktree(&info.path, "feat/same", "snapshot")
+            .await
+            .expect("third snapshot");
+
+        let head = rev_parse(&info.path, "HEAD");
+        for reference in [&first, &second, &third] {
+            assert!(reference.starts_with("refs/nucleos/discarded/feat-same-"));
+            assert_eq!(&rev_parse(repo.path(), reference), &head);
+        }
+        assert!(first != second && second != third && first != third);
+        assert_eq!(discarded_refs(repo.path()).lines().count(), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discarded_ref_restores_with_git_branch() {
+        let repo = repo_with_a_conflict();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        let info = create(repo.path(), Owner::Run(9108))
+            .await
+            .expect("create worktree");
+        std::fs::write(info.path.join("loose.txt"), "untracked\n").expect("write untracked");
+        let reference = snapshot_worktree(&info.path, "restore", "snapshot")
+            .await
+            .expect("snapshot");
+
+        assert!(git_ok(
+            repo.path(),
+            &[
+                OsStr::new("branch"),
+                OsStr::new("restored"),
+                OsStr::new(&reference)
+            ]
+        ));
+
+        assert_eq!(
+            git_stdout(
+                repo.path(),
+                &[OsStr::new("show"), OsStr::new("restored:loose.txt")]
+            ),
+            "untracked"
+        );
     }
 
     /// The base is the whole reason `create_at` exists: a resolution's tree has to be born on the

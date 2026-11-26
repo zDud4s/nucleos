@@ -226,7 +226,10 @@ pub async fn drain_once(
     // `None`, which leaves git judging against HEAD as it always did, and git still refuses anything
     // unmerged either way. So the fallback costs a refusal and never a lost commit.
     let mut claimed = claimed;
-    if matches!(claimed.op, Op::BranchDelete { .. } | Op::Merge { .. }) {
+    if matches!(
+        claimed.op,
+        Op::BranchDelete { .. } | Op::Merge { .. } | Op::Discard { .. }
+    ) {
         match crate::execution::land::integration_branch(
             pool,
             &claimed.project_id,

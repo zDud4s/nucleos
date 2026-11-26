@@ -422,6 +422,31 @@ impl NucleosTools {
     }
 
     #[tool(
+        description = "Discard a finished or abandoned branch and/or its worktree through the \
+                       NucleOS queue. Nothing is lost: the tip is first saved under \
+                       refs/nucleos/discarded/<name>-<time>, and the answer carries that `ref`, its \
+                       `oid`, and `ahead` (commits not yet in the integration branch). To undo: \
+                       `git branch <name> <ref>`. Refused — and nothing changed — for master/main, \
+                       the integration or release branch, the main checkout, a branch with a live \
+                       owner, or one a queued request still names. Status is `discarded`, \
+                       `already_gone`, or a failure with its reason."
+    )]
+    pub(super) async fn vcs_discard(
+        &self,
+        Parameters(VcsDiscardParams {
+            project_id,
+            branch,
+            worktree,
+        }): Parameters<VcsDiscardParams>,
+    ) -> String {
+        json_result(
+            self.client
+                .vcs_discard(&project_id, branch.as_deref(), worktree.as_deref())
+                .await,
+        )
+    }
+
+    #[tool(
         // The two halves of this sentence are a SAFETY CLAIM made to the model, and they are
         // hand-written where the grading they describe is not. `the_github_read_description_grades_
         // every_operation_the_way_the_code_does` is what holds them together: it splits this string
