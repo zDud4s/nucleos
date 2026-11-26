@@ -12,13 +12,17 @@ use checkpoint_message::fallback_checkpoint_message;
 pub use checkpoint_message::{CheckpointContext, checkpoint_message, is_checkpoint_message};
 mod gc;
 mod links;
+mod rearm;
 mod registry;
+mod sandbox_checkpoint;
 mod tree_state;
 pub(crate) use tree_state::{StaleMerge, abort_stale_merge};
 use tree_state::{is_worktree_root, operation_in_progress};
 
 pub use gc::*;
+pub use rearm::*;
 pub use registry::*;
+pub use sandbox_checkpoint::*;
 
 pub const GC_BACKOFF: &[Duration] = &[
     Duration::from_secs(1),
@@ -54,12 +58,54 @@ pub fn worktree_root(project_root: &Path) -> PathBuf {
         return PathBuf::from(root);
     }
 
-    nested_worktree_root(project_root)
+    default_tree_root(project_root)
 }
 
 /// The default root inside the project, ignoring any override; swept even when one is set.
 fn nested_worktree_root(project_root: &Path) -> PathBuf {
     project_root.join(ARTIFACTS_DIR).join("worktrees")
+}
+
+/// The default tree root: `<parent of the project>/.nucleos-trees/<project>`, a directory outside
+/// every checkout (D11). A tree inside the owner's checkout is reachable from anything that can
+/// read the checkout; one beside it is not. `run-N` folders are created under this root.
+///
+/// Forward slashes only come into play where a path is written into a git config
+/// (see `sandbox::repo`), never here.
+pub fn default_tree_root(project_root: &Path) -> PathBuf {
+    let parent = project_root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(std::env::temp_dir, Path::to_path_buf);
+    let name = project_root
+        .file_name()
+        .map_or_else(|| "project".into(), |n| n.to_os_string());
+    parent.join(".nucleos-trees").join(name)
+}
+
+/// Refuses a tree root a build cannot live under: one with a space in it, or a relative one.
+///
+/// A relative root is resolved twice, against two different directories: `git -C project_root`
+/// places the worktree under the project, while every later `tokio::fs` call on the stored path
+/// resolves against the daemon's own working directory. Removal refuses a path it cannot place,
+/// so allowing one would create a worktree that can never be cleaned up.
+pub fn check_root(root: &Path) -> io::Result<()> {
+    if root.to_string_lossy().contains(' ') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worktree root path contains a space — set NUCLEOS_WORKTREE_ROOT to a space-free path (cargo builds fail to link under spaced paths)",
+        ));
+    }
+    if !root.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "worktree root path is relative ({}) — set NUCLEOS_WORKTREE_ROOT to an absolute path",
+                root.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Where `worktree_root` used to point, before this default moved inside the project: a SIBLING of
@@ -354,26 +400,7 @@ pub async fn create_at(
     base: Option<&str>,
 ) -> io::Result<WorktreeInfo> {
     let root = worktree_root(project_root);
-    if root.to_string_lossy().contains(' ') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "worktree root path contains a space — set NUCLEOS_WORKTREE_ROOT to a space-free path (cargo builds fail to link under spaced paths)",
-        ));
-    }
-
-    // A relative root is resolved twice, against two different directories: `git -C project_root`
-    // places the worktree under the project, while every later `tokio::fs` call on the stored path
-    // resolves against the daemon's own working directory. Removal refuses a path it cannot place,
-    // so allowing one here would create a worktree that can never be cleaned up.
-    if !root.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "worktree root path is relative ({}) — set NUCLEOS_WORKTREE_ROOT to an absolute path",
-                root.display()
-            ),
-        ));
-    }
+    check_root(&root)?;
 
     let name = owner.dir_name();
     let branch = owner.branch_name();
@@ -725,6 +752,11 @@ fn unlink_links(root: &Path) -> io::Result<usize> {
 }
 
 pub async fn try_remove_once(project_root: &Path, path: &Path) -> io::Result<()> {
+    // Windows: `git worktree remove` follows the `shell\node_modules` junction and empties the
+    // main checkout's folder. `rmdir` on a junction removes the link only, so it goes first;
+    // `unlink_links` below stays as the net for every other link.
+    #[cfg(windows)]
+    rearm::unlink_node_modules_junction(path).await;
     // A missing directory has nothing to unlink; git decides what that means.
     if path.is_dir() {
         let tree = path.to_path_buf();
@@ -1915,6 +1947,112 @@ mod tests {
         .expect("commit count should be a number")
     }
 
+    fn sandbox_test_profile() -> crate::sandbox::Profile {
+        let mut env = std::collections::BTreeMap::new();
+        for key in [
+            "PATH",
+            "SystemRoot",
+            "windir",
+            "ComSpec",
+            "TEMP",
+            "TMP",
+            "HOME",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                env.insert(key.to_owned(), value);
+            }
+        }
+        env.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
+        crate::sandbox::Profile {
+            writable: Vec::new(),
+            readable: Vec::new(),
+            egress: crate::sandbox::Egress::Closed,
+            env,
+            env_applied: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_excludes_the_forbidden_paths_by_pathspec() {
+        let repo = init_space_free_repo();
+        for (name, body) in [
+            ("ai/x.txt", "x"),
+            (".claude/s.json", "{}"),
+            ("AGENTS.md", "a"),
+            ("sub/AGENTS.md", "a"),
+            ("ok.txt", "ok"),
+        ] {
+            let path = repo.path().join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, body).expect("write file");
+        }
+        let rules = crate::sandbox::bundle::CommitRules::project_default();
+
+        checkpoint_in_sandbox(
+            repo.path(),
+            "chore: checkpoint",
+            &rules,
+            &sandbox_test_profile(),
+        )
+        .await
+        .expect("checkpoint");
+
+        let tracked = git_stdout(
+            repo.path(),
+            &[
+                OsStr::new("ls-tree"),
+                OsStr::new("-r"),
+                OsStr::new("--name-only"),
+                OsStr::new("HEAD"),
+            ],
+        );
+        assert!(tracked.lines().any(|l| l == "ok.txt"), "{tracked}");
+        for forbidden in ["ai/x.txt", ".claude/s.json", "AGENTS.md", "sub/AGENTS.md"] {
+            assert!(
+                !tracked.lines().any(|l| l == forbidden),
+                "{forbidden} in {tracked}"
+            );
+            assert!(
+                repo.path().join(forbidden).is_file(),
+                "{forbidden} stays on disk"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_base_protection_ref_is_removed_at_the_end() {
+        let repo = init_space_free_repo();
+        let sha = git_stdout(repo.path(), &[OsStr::new("rev-parse"), OsStr::new("HEAD")]);
+
+        crate::sandbox::bundle::protect_base(repo.path(), 5, &sha)
+            .await
+            .expect("protect");
+        let pinned = git_stdout(
+            repo.path(),
+            &[
+                OsStr::new("rev-parse"),
+                OsStr::new("refs/nucleos/base/run-5"),
+            ],
+        );
+        assert_eq!(pinned, sha);
+
+        crate::sandbox::bundle::release_base(repo.path(), 5)
+            .await
+            .expect("release");
+        assert!(!git_ok(
+            repo.path(),
+            &[
+                OsStr::new("show-ref"),
+                OsStr::new("--verify"),
+                OsStr::new("--quiet"),
+                OsStr::new("refs/nucleos/base/run-5"),
+            ],
+        ));
+        crate::sandbox::bundle::release_base(repo.path(), 5)
+            .await
+            .expect("a second release is a no-op");
+    }
+
     fn env_lock() -> MutexGuard<'static, ()> {
         super::test_env_lock()
     }
@@ -1947,25 +2085,33 @@ mod tests {
         }
     }
 
-    /// The worktree root now lives INSIDE the project, not beside it — `p/.nucleos/worktrees`,
-    /// not `p`'s sibling `nucleos-worktrees/p`. A sibling root is what let a nested worktree ride
-    /// unseen by the project's own git status for as long as this module has existed; moving it
-    /// inside is only safe once creation itself keeps it invisible (see
-    /// `creation_alone_hides_the_worktree_root_from_git` and
-    /// `a_default_worktree_is_invisible_to_the_project_checkout`), but the location itself is
-    /// pinned here, as pure path arithmetic with no filesystem involved.
+    /// The default root is `<parent>/.nucleos-trees/<project>`: outside the project's checkout,
+    /// pinned as pure path arithmetic with no filesystem involved.
     #[test]
-    fn worktree_root_derives_a_directory_inside_the_project() {
+    fn the_default_root_is_outside_every_checkout() {
         let _lock = env_lock();
         let _env = WorktreeRootEnv::set(None);
-        let actual = worktree_root(Path::new(r"C:\work\repo"));
-        let expected = Path::new(r"C:\work\repo")
-            .join(ARTIFACTS_DIR)
-            .join("worktrees");
+        let parent = std::env::temp_dir().join("projects");
+        let project = parent.join("repo");
+        let actual = worktree_root(&project);
+        let expected = parent.join(".nucleos-trees").join("repo");
         assert_eq!(
             actual.components().collect::<Vec<_>>(),
             expected.components().collect::<Vec<_>>()
         );
+        assert!(!actual.starts_with(&project), "{}", actual.display());
+        assert!(!actual.components().any(|c| c.as_os_str() == ARTIFACTS_DIR));
+    }
+
+    #[test]
+    fn a_root_with_spaces_is_refused() {
+        let spaced = std::env::temp_dir().join("with space").join("trees");
+        let err = check_root(&spaced).expect_err("a spaced root must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("space"), "{err}");
+        let relative = check_root(Path::new("relative/root")).expect_err("relative is refused");
+        assert!(relative.to_string().contains("relative"), "{relative}");
+        check_root(&std::env::temp_dir().join("trees")).expect("a clean root passes");
     }
 
     #[test]
@@ -1997,7 +2143,7 @@ mod tests {
     }
 
     /// The nested default this task is moving `worktree_root` to, pinned above by
-    /// `worktree_root_derives_a_directory_inside_the_project`.
+    /// the nested `<project>/.nucleos/worktrees` shape.
     ///
     /// Built through the env override rather than by clearing it: the literal, still-unmodified
     /// default is the OLD sibling location, which sits beside the repository rather than inside
@@ -5151,5 +5297,160 @@ y
             is_merged_cleanly(&refused),
             "the clean stage carries a typed marker: {refused}"
         );
+    }
+
+    // ---- Phase 2e: migration of existing trees and startup reconciliation ----
+
+    fn rearm_profile() -> crate::sandbox::Profile {
+        let mut env = std::collections::BTreeMap::new();
+        for key in [
+            "PATH",
+            "SystemRoot",
+            "windir",
+            "ComSpec",
+            "TEMP",
+            "TMP",
+            "HOME",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                env.insert(key.to_owned(), value);
+            }
+        }
+        crate::sandbox::Profile {
+            writable: Vec::new(),
+            readable: Vec::new(),
+            egress: crate::sandbox::Egress::Closed,
+            env,
+            env_applied: true,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn startup_removes_orphan_trees_and_returns_their_slots() {
+        let pool = test_pool().await;
+        let repo = init_space_free_repo();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        sqlx::query(
+            "INSERT INTO autopilot_state (project_id, mode, project_root)
+             VALUES ('project-a', 'active', ?)",
+        )
+        .bind(repo.path().to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let orphan = create(repo.path(), Owner::Run(301))
+            .await
+            .expect("create orphan");
+        // The dead run's slot and base protection ref, both left behind by the crash.
+        sqlx::query(
+            "INSERT INTO project_slots (project_id, slot, owner_kind, owner_id, claimed_at)
+             VALUES ('project-a', 1, 'run', 301, '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let head = git_stdout(repo.path(), &[OsStr::new("rev-parse"), OsStr::new("HEAD")]);
+        assert!(git_ok(
+            repo.path(),
+            &[
+                OsStr::new("update-ref"),
+                OsStr::new("refs/nucleos/base/run-301"),
+                OsStr::new(head.as_str()),
+            ]
+        ));
+
+        let collected = reconcile_orphaned_worktrees(&pool, Duration::ZERO, &[])
+            .await
+            .expect("reconcile");
+
+        assert_eq!(collected, 1);
+        assert!(!orphan.path.exists());
+        let slots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_slots")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(slots, 0, "the orphan's slot must be returned");
+        assert!(
+            !git_ok(
+                repo.path(),
+                &[
+                    OsStr::new("show-ref"),
+                    OsStr::new("--verify"),
+                    OsStr::new("--quiet"),
+                    OsStr::new("refs/nucleos/base/run-301"),
+                ]
+            ),
+            "the protection ref must be released"
+        );
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_worktrees_table_migration_adds_the_pinned_account_and_keeps_old_rows() {
+        let pool = crate::testdb::pool_migrated_through(329).await;
+        sqlx::query(
+            "INSERT INTO worktrees
+             (owner_kind, owner_id, project_id, project_root, path, branch, created_at, base_sha)
+             VALUES ('run', 9, 'proj', '/repo', '/trees/run-9', 'nucleos/run-9', 't', 'abc')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        crate::testdb::apply_migrations_after(&pool, 329).await;
+
+        let (path, base, pinned): (String, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT path, base_sha, pinned_account FROM worktrees
+             WHERE owner_kind = 'run' AND owner_id = 9",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(path, "/trees/run-9");
+        assert_eq!(base.as_deref(), Some("abc"));
+        assert_eq!(pinned, None, "an old row has no pinned account");
+        set_pinned_account(&pool, Owner::Run(9), Some("default:claude"))
+            .await
+            .unwrap();
+        let pinned: Option<String> = sqlx::query_scalar(
+            "SELECT pinned_account FROM worktrees WHERE owner_kind = 'run' AND owner_id = 9",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pinned.as_deref(), Some("default:claude"));
+        pool.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tree_created_before_arming_is_recreated_not_inherited() {
+        let repo = init_space_free_repo();
+        let root = space_free_tempdir();
+        let _env = WorktreeRootOverride::set(repo.path(), root.path());
+        let info = create(repo.path(), Owner::Run(302))
+            .await
+            .expect("create a legacy tree");
+        assert!(is_legacy_tree(&info.path));
+        std::fs::write(info.path.join("wip.txt"), "unsaved\n").unwrap();
+
+        let outcome = rearm_tree(repo.path(), &info.path, &info.branch, &rearm_profile())
+            .await
+            .expect("rearm");
+
+        assert!(matches!(outcome, Rearmed::Recreated));
+        // Not inherited: `.git` is a directory of its own now, not a link into the owner's repo.
+        assert!(info.path.join(".git").is_dir());
+        assert!(!is_legacy_tree(&info.path));
+        // Not lost: the uncommitted file was preserved onto the branch and is checked out.
+        assert_eq!(
+            std::fs::read_to_string(info.path.join("wip.txt")).unwrap(),
+            "unsaved\n"
+        );
+        // A second arming has nothing left to do.
+        let again = rearm_tree(repo.path(), &info.path, &info.branch, &rearm_profile())
+            .await
+            .expect("rearm again");
+        assert!(matches!(again, Rearmed::Kept));
     }
 }

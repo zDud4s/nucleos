@@ -14,7 +14,7 @@ reference screen.
 
 ## 2. Tokens
 
-Dark is the base, light the override (`prefers-color-scheme`). Only colour and shadow change per theme.
+Dark is the base, light the override (`:root[data-theme="light"]`). The owner picks System, Light or Dark in System > Machine; System follows `prefers-color-scheme`. Only colour and shadow change per theme.
 
 | Group | Tokens |
 |---|---|

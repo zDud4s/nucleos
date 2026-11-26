@@ -1693,6 +1693,22 @@ pub mod tests {
             args.iter()
                 .any(|arg| arg.as_str() == Some(cwd.to_string_lossy().as_ref()))
         );
+        // The server itself is narrowed, not only the CLI's allow-list.
+        let only_at = args
+            .iter()
+            .position(|arg| arg == "--only")
+            .expect("a plain run's box carries --only");
+        assert_eq!(args[only_at + 1], "record,verify,verify_status");
+    }
+
+    #[test]
+    fn a_tree_worktree_box_config_carries_no_only() {
+        let cwd = std::env::temp_dir();
+        let mcp = JobNodeMcp::for_worktree_box(8_200_900, Some(&cwd)).expect("a config");
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&mcp.path).unwrap()).unwrap();
+        let args = config["mcpServers"]["nucleos"]["args"].as_array().unwrap();
+        assert!(!args.iter().any(|arg| arg == "--only"), "{args:?}");
     }
 
     #[test]
@@ -12487,5 +12503,129 @@ tests:
             read_untrusted_since(&state.pool, 999_999).await.unwrap(),
             "an absent row reads untrusted"
         );
+    }
+
+    /// A real run works in a repo of its own; at its end the commits are imported at once to
+    /// `nucleos/run-N`, and the owner's checkout is written only when the switch is set.
+    #[tokio::test]
+    async fn a_real_run_imports_to_a_branch_and_never_writes_the_checkout_without_the_switch() {
+        use crate::sandbox::bundle::{CommitRules, Import};
+        use crate::sandbox::real_run::finish_real_run;
+        use crate::sandbox::repo::create_unit_repo;
+
+        let scratch = crate::execution::git_exec::testkit::space_free_tempdir("nucleos-real-run-");
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+                .args(["-c", "filter.lfs.clean=", "-c", "filter.lfs.smudge="])
+                .args([
+                    "-c",
+                    "filter.lfs.process=",
+                    "-c",
+                    "filter.lfs.required=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let owner = scratch.path().join("owner");
+        std::fs::create_dir_all(&owner).unwrap();
+        git(&owner, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(owner.join("a.txt"), "base").unwrap();
+        git(&owner, &["add", "-A"]);
+        git(&owner, &["commit", "--quiet", "-m", "base"]);
+        let base = git(&owner, &["rev-parse", "HEAD"]);
+
+        let global = scratch.path().join("global.conf");
+        std::fs::write(&global, "").unwrap();
+        let mut env = std::collections::BTreeMap::new();
+        for key in [
+            "PATH",
+            "SystemRoot",
+            "windir",
+            "ComSpec",
+            "TEMP",
+            "TMP",
+            "HOME",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                env.insert(key.to_owned(), value);
+            }
+        }
+        env.insert("GIT_CONFIG_GLOBAL".to_owned(), global.display().to_string());
+        env.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
+        let profile = crate::sandbox::Profile {
+            writable: Vec::new(),
+            readable: Vec::new(),
+            egress: crate::sandbox::Egress::Closed,
+            env,
+            env_applied: true,
+        };
+        let objects = owner.join(".git").join("objects");
+        let rules = CommitRules::project_default();
+
+        let end = |unit: &std::path::Path, n: u64, switch: bool| {
+            let (owner, base, rules, profile) = (&owner, &base, &rules, &profile);
+            let unit = unit.to_path_buf();
+            async move {
+                finish_real_run(
+                    &Import {
+                        owner_repo: owner,
+                        unit_dir: &unit,
+                        run_n: n,
+                        base_sha: base,
+                        rules,
+                        profile,
+                    },
+                    switch,
+                )
+                .await
+            }
+        };
+
+        // Run 1: no switch. The branch exists; the checkout is exactly as it was.
+        let unit1 = scratch.path().join("trees").join("run-1");
+        create_unit_repo(&unit1, &objects, &base, &profile)
+            .await
+            .unwrap();
+        std::fs::write(unit1.join("b.txt"), "work").unwrap();
+        git(&unit1, &["add", "-A"]);
+        git(&unit1, &["commit", "--quiet", "-m", "feat: work"]);
+        let done = end(&unit1, 1, false).await.expect("imported");
+        assert_eq!(done.branch, "nucleos/run-1");
+        assert!(!done.switched);
+        assert_eq!(
+            git(&owner, &["rev-parse", "refs/heads/nucleos/run-1"]),
+            done.tip
+        );
+        assert_eq!(git(&owner, &["rev-parse", "HEAD"]), base);
+        assert_eq!(git(&owner, &["symbolic-ref", "--short", "HEAD"]), "main");
+        assert!(!owner.join("b.txt").exists(), "the checkout was written");
+        assert_eq!(git(&owner, &["status", "--porcelain"]), "");
+
+        // Run 2: with the switch, the owner's checkout moves to the branch.
+        let unit2 = scratch.path().join("trees").join("run-2");
+        create_unit_repo(&unit2, &objects, &base, &profile)
+            .await
+            .unwrap();
+        std::fs::write(unit2.join("c.txt"), "more").unwrap();
+        git(&unit2, &["add", "-A"]);
+        git(&unit2, &["commit", "--quiet", "-m", "feat: more"]);
+        let done = end(&unit2, 2, true).await.expect("imported");
+        assert!(done.switched);
+        assert_eq!(
+            git(&owner, &["symbolic-ref", "--short", "HEAD"]),
+            "nucleos/run-2"
+        );
+        assert!(owner.join("c.txt").is_file());
     }
 }

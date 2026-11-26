@@ -12,6 +12,7 @@ import { createAppQueryClient } from "./app/queryClient";
 import { NotchWindow } from "./app/NotchWindow";
 import { windowKind } from "./app/notch-mode";
 import { adoptStyleNonce } from "./lib/style-nonce";
+import { startTheme } from "./app/theme";
 
 /**
  * Import order is the cascade order, and it is fixed here rather than by
@@ -37,6 +38,9 @@ import { adoptStyleNonce } from "./lib/style-nonce";
   refuses one in a packaged build and nowhere else.
 */
 adoptStyleNonce();
+
+// Every window, before its first render, so the first paint is already in the chosen theme.
+startTheme();
 
 const queryClient = createAppQueryClient();
 const root = ReactDOM.createRoot(document.getElementById("root") as HTMLElement);

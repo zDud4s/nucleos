@@ -293,10 +293,8 @@
   outline-offset: 1px;
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .learned-scope-chooser input {
-    color-scheme: light;
-  }
+:root[data-theme="light"] .learned-scope-chooser input {
+  color-scheme: light;
 }
 
 /* The compact variant: a section of a panel that stacks several, headed by `SectionHead`. */
