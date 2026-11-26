@@ -215,7 +215,9 @@ pub async fn sweep(
     }
     let idle_before = (now - chrono::Duration::minutes(IDLE_MINUTES)).to_rfc3339();
     let chats: Vec<String> = sqlx::query_scalar(
-        "SELECT chat_id FROM runs
+        // `INDEXED BY`: with no statistics the planner prefers the `status` index and walks every
+        // completed run; the partial index (0351) holds only these candidates, already grouped.
+        "SELECT chat_id FROM runs INDEXED BY runs_chat_exchanges
           WHERE chat_id IS NOT NULL AND mode = 'assistant' AND status = 'completed'
             AND from_relay_id IS NULL AND stdout <> ''
           GROUP BY chat_id
