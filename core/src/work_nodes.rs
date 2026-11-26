@@ -416,7 +416,8 @@ pub async fn open_linked(
                     && depth > max_depth
                 {
                     return Err(NodeError::Conflict(format!(
-                        "depth {depth} exceeds the limit of {max_depth}"
+                        "depth {depth} exceeds the limit of {max_depth}; do this piece yourself as a \
+                         leaf and note the excess in your report"
                     )));
                 }
                 let siblings: Vec<NodeRow> = sqlx::query_as(select_nodes!(
@@ -1317,7 +1318,12 @@ mod tests {
         let deep = child_args(&parent, "leaf", "deep", &[]);
         match open(&pool, None, &limits, &deep).await {
             Err(NodeError::Conflict(message)) => {
-                assert_eq!(message, "depth 7 exceeds the limit of 6");
+                // A limit is not a failure: the refusal tells the caller to do the piece as a leaf.
+                assert_eq!(
+                    message,
+                    "depth 7 exceeds the limit of 6; do this piece yourself as a leaf and note \
+                     the excess in your report"
+                );
             }
             other => panic!("expected a depth conflict, got {other:?}"),
         }

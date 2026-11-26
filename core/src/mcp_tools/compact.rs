@@ -649,6 +649,34 @@ mod tests {
         assert!(out.get("finished_collapsed").is_none());
     }
 
+    #[test]
+    fn tree_summary_shows_each_branchs_depth_and_why_it_descended() {
+        let reason = "piece api-x estimated 180000 tokens > leaf_budget 120000";
+        let status = json!({
+            "id": "tree-1", "state": "running", "goal": "g",
+            "manifest": {"branches": {
+                "api": {"state": "running", "node_id": "n1"},
+                "api-x": {"state": "running", "node_id": "n2", "parent": "api"},
+            }},
+            "nodes": [
+                {"branch": "api", "kind": "leaf", "depth": 1, "descent": null},
+                {"branch": "api-x", "kind": "orchestrator", "depth": 2,
+                 "descent": {"kind": "orchestrator", "depth": 2, "reason": reason}},
+            ],
+            "open_decisions": [],
+        });
+
+        let out = summarize_tree(status, None);
+
+        let branches = out["branches"].as_array().unwrap();
+        let find = |name: &str| branches.iter().find(|b| b["branch"] == name).unwrap();
+        assert_eq!(find("api")["depth"], json!(1));
+        assert!(find("api").get("descent_reason").is_none(), "a plain leaf");
+        assert_eq!(find("api-x")["depth"], json!(2));
+        assert_eq!(find("api-x")["kind"], json!("orchestrator"));
+        assert_eq!(find("api-x")["descent_reason"], json!(reason));
+    }
+
     fn big_node_tree() -> Value {
         let mut nodes = vec![
             json!({"id": "root", "parent_id": null, "depth": 0, "kind": "root",
