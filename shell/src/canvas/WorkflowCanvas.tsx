@@ -27,6 +27,7 @@ import {
   type WorkflowEdgeData,
   type WorkflowFlowEdge,
   type WorkflowFlowNode,
+  type ProblemMaps,
   type WorkflowNodeData,
 } from "./workflow-model";
 
@@ -115,7 +116,7 @@ function edgeOf(shape: NodeShape, disabled: boolean, running: boolean) {
 }
 
 function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
-  const { node, running } = data as WorkflowNodeData;
+  const { node, running, editable = false, problem } = data as WorkflowNodeData;
   const shape = nodeShape(node.type, node.role);
   // The pulse repeats forever, and motion animates through the Web Animations API — which the
   // global `prefers-reduced-motion` clamp in `base.css` does not reach. So the component asks
@@ -163,7 +164,7 @@ function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
 
   return (
     <>
-      <Handle type="target" position={Position.Left} isConnectable={false} />
+      <Handle type="target" position={Position.Left} isConnectable={editable} />
       {/*
         `motion.div` for one thing only: the short spring on the node that is running. §11 allows
         motion in three places and calls none of them decorative — this is the second, and its
@@ -198,6 +199,8 @@ function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
             : { duration: still ? 0 : 0.2 }
         }
         aria-current={selected ? true : undefined}
+        aria-invalid={problem === undefined ? undefined : true}
+        title={problem}
         className={[
           "flex w-[200px] flex-col gap-1 bg-surface px-3 py-2 text-left",
           // Rounded for an agent, square for everything that runs a program. `rounded-lg` and not
@@ -212,6 +215,7 @@ function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
         ].join(" ")}
         style={{
           ...edgeOf(shape, node.disabled, running),
+          ...(problem === undefined ? {} : { borderColor: "var(--tone-danger-border)" }),
           boxShadow: shadow === "" ? undefined : shadow,
         }}
       >
@@ -247,7 +251,7 @@ function WorkflowNode({ data, selected }: NodeProps<WorkflowFlowNode>) {
           {node.disabled ? <span className="text-xs text-text-faint">off here</span> : null}
         </div>
       </motion.div>
-      <Handle type="source" position={Position.Right} isConnectable={false} />
+      <Handle type="source" position={Position.Right} isConnectable={editable} />
     </>
   );
 }
@@ -284,17 +288,26 @@ function WorkflowEdgeLine({
     targetY,
     targetPosition,
   });
-  const { edge, dimmed } = (data ?? { edge: { from: "", to: "" }, dimmed: false }) as WorkflowEdgeData;
+  const { edge, dimmed, selected, problem } = (data ?? {
+    edge: { from: "", to: "" },
+    dimmed: false,
+  }) as WorkflowEdgeData;
   const label = edge.verdict ?? edge.when;
 
   return (
     <>
+      {problem === undefined ? null : <title>{problem}</title>}
       <BaseEdge
         id={id}
         path={path}
         style={{
-          stroke: "var(--border-strong)",
-          strokeWidth: 1.5,
+          stroke:
+            problem !== undefined
+              ? "var(--tone-danger-border)"
+              : selected === true
+                ? "var(--text)"
+                : "var(--border-strong)",
+          strokeWidth: selected === true ? 2.5 : 1.5,
           // An edge with a switched-off end is a path nothing takes here, and it fades with the
           // node rather than disappearing — the same reason the node stays. A `fail` line is dashed
           // at a longer period, so the two stay apart even where they meet.
@@ -335,6 +348,13 @@ export interface WorkflowCanvasProps {
    * somebody on the keyboard without yanking it away from somebody clicking around the graph.
    */
   onSelect: (id: string | null, via?: SelectedBy) => void;
+  /** The editor's surface: connecting, deleting and edge selection are live. Positions stay derived. */
+  editable?: boolean;
+  problems?: ProblemMaps;
+  selectedEdge?: number | null;
+  onSelectEdge?: (index: number | null) => void;
+  onConnect?: (from: string, to: string) => void;
+  onDelete?: (what: { nodes: string[]; edges: number[] }) => void;
 }
 
 export type SelectedBy = "keyboard" | "pointer";
@@ -350,8 +370,20 @@ const ARIA_LABELS = {
     "Press enter or space to open this node in the inspector, and escape to close it.",
 };
 
-function WorkflowSurface({ nodes, edges, running = null, selected, onSelect }: WorkflowCanvasProps) {
-  const model = buildWorkflow(nodes, edges, running);
+function WorkflowSurface({
+  nodes,
+  edges,
+  running = null,
+  selected,
+  onSelect,
+  editable = false,
+  problems,
+  selectedEdge = null,
+  onSelectEdge,
+  onConnect,
+  onDelete,
+}: WorkflowCanvasProps) {
+  const model = buildWorkflow(nodes, edges, running, { editable, problems, selectedEdge });
   // Whether the selection about to arrive was asked for by a key. Set in the capture phase of the
   // keydown, read by `onNodesChange` in the same event, and cleared by any pointer.
   const byKey = useRef(false);
@@ -402,9 +434,42 @@ function WorkflowSurface({ nodes, edges, running = null, selected, onSelect }: W
         onNodeClick={(_event, node) => {
           if (node.id === selected) onSelect(null, "pointer");
         }}
-        onPaneClick={() => onSelect(null, "pointer")}
-        // Edges carry nothing to open, and as tab stops they doubled the walk through the graph.
-        edgesFocusable={false}
+        onPaneClick={() => {
+          onSelect(null, "pointer");
+          if (editable) onSelectEdge?.(null);
+        }}
+        // Read-only edges carry nothing to open, and as tab stops they doubled the walk through the
+        // graph. In the editor an edge is something to select and delete, so it is focusable.
+        edgesFocusable={editable}
+        onEdgeClick={
+          editable
+            ? (_event, edge) => {
+                const index = Number(edge.id.slice(edge.id.lastIndexOf("#") + 1));
+                if (Number.isInteger(index)) onSelectEdge?.(index);
+              }
+            : undefined
+        }
+        onConnect={
+          editable
+            ? (connection) => {
+                if (connection.source !== null && connection.target !== null) {
+                  onConnect?.(connection.source, connection.target);
+                }
+              }
+            : undefined
+        }
+        onBeforeDelete={
+          editable
+            ? async ({ nodes: gone, edges: goneEdges }) => {
+                onDelete?.({
+                  nodes: gone.map((n) => n.id),
+                  edges: goneEdges.map((e) => Number(e.id.slice(e.id.lastIndexOf("#") + 1))),
+                });
+                // The draft owns the change; xyflow's own copy of the lists is controlled.
+                return false;
+              }
+            : undefined
+        }
         ariaLabelConfig={ARIA_LABELS}
         /*
           Not draggable, and this is the difference from the fleet canvas rather than an omission.
@@ -413,11 +478,11 @@ function WorkflowSurface({ nodes, edges, running = null, selected, onSelect }: W
           the bundle, and drawing one here would be editing a file this surface does not own.
         */
         nodesDraggable={false}
-        nodesConnectable={false}
+        nodesConnectable={editable}
         elementsSelectable
-        // Nothing here deletes anything, and a stray Backspace over the canvas must not look as if
-        // it did: the bundle owns both lists.
-        deleteKeyCode={null}
+        // Read-only: nothing here deletes anything, and a stray Backspace must not look as if it
+        // did. In the editor the keys go to `onBeforeDelete`, which hands the ids to the draft.
+        deleteKeyCode={editable ? ["Delete", "Backspace"] : null}
         proOptions={{ hideAttribution: false }}
         fitView
       />
