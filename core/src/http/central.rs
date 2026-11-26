@@ -9,6 +9,7 @@ use axum::routing::{post, put};
 use crate::central::role::{self, Role};
 
 mod context;
+mod handoff;
 mod hello;
 mod holder;
 mod ingest;
@@ -37,6 +38,7 @@ pub(super) fn routes() -> Router<AppState> {
         .merge(registry::routes())
         .merge(machines::routes())
         .merge(take::routes())
+        .merge(handoff::routes())
 }
 
 /// Only the control token: not an API key of any level, not a run, not a paired device. The same
