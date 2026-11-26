@@ -387,6 +387,17 @@ class BrokerTests(unittest.TestCase):
         self.assertIn("incomplete", err)
         self.assertNotIn("PARTIAL", err)
 
+    def test_max_fail_run_is_recorded_incomplete_and_never_narrows(self) -> None:
+        # scripts/gates.sh runs `cargo nextest run ... --max-fail=1`: nextest stops early, so the
+        # record holds the failures seen so far and the next run must be a full one.
+        argv = ["cargo", "nextest", "run", "-p", "x", "--max-fail=1"]
+        self.run_cmd(argv, NEXTEST_OUT, 100)
+        self.assertIs(self.records()[0]["complete"], False)
+        rc, err, args = self.run_cmd(argv, "", 0)
+        self.assertEqual(args, ["nextest", "run", "-p", "x", "--max-fail=1"],
+                         "no --no-fail-fast added")
+        self.assertIn("not narrowed", err)
+
     def test_record_without_complete_flag_is_not_narrowed(self) -> None:
         argv = ["cargo", "test"]
         self.run_cmd(argv, CARGO_OUT, 101)
