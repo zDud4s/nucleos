@@ -126,6 +126,7 @@ pub mod tool_loadout;
 pub use nucleos_base::transcribe;
 pub mod tree_cost;
 pub mod tree_job;
+pub mod tuner;
 pub use nucleos_base::trust;
 pub mod verify;
 pub use nucleos_base::verify_sched;
