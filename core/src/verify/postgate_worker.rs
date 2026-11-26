@@ -42,7 +42,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::execution::git_exec;
@@ -59,6 +59,8 @@ use crate::verify::{self, Caller, VerifyArgs};
 
 mod automation_emit;
 mod correction;
+#[cfg(test)]
+mod correction_backoff;
 mod incident;
 mod promotion;
 mod revert;
@@ -1179,7 +1181,7 @@ mod tests {
     use crate::verify::runs::PRIORITY_POSTGATE;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// How long a gate may show no progress before it is called hung. Each step is real work (git
     /// subprocesses, worktrees, SQLite) and the module's ~40 tests run in parallel, so on a loaded
@@ -3237,26 +3239,24 @@ gate_after_land: true
     /// tried `CORRECTION_ATTEMPTS` times, `CORRECTION_BACKOFF` apart; after the last it is given up.
     #[test]
     fn correction_retry_allows_three_attempts_spaced_by_the_backoff() {
-        let base = Instant::now();
+        let base = chrono::Utc::now();
         assert_eq!(CORRECTION_ATTEMPTS, 3);
         assert_eq!(CORRECTION_BACKOFF, Duration::from_secs(10 * 60));
+        let wait = chrono::Duration::from_std(CORRECTION_BACKOFF).unwrap();
 
         assert!(may_try(None, base), "a branch never tried is tried at once");
 
-        let tried = Attempts {
-            count: 1,
-            last: base,
+        let tried = crate::backoff_store::BackoffState {
+            attempts: 1,
+            next_allowed_at: base + wait,
         };
         assert!(!may_try(Some(&tried), base), "not in the same instant");
         assert!(
-            !may_try(
-                Some(&tried),
-                base + CORRECTION_BACKOFF - Duration::from_secs(1)
-            ),
+            !may_try(Some(&tried), base + wait - chrono::Duration::seconds(1)),
             "not a second before the backoff is over"
         );
         assert!(
-            may_try(Some(&tried), base + CORRECTION_BACKOFF),
+            may_try(Some(&tried), base + wait),
             "once the backoff has passed"
         );
 
@@ -3273,7 +3273,7 @@ gate_after_land: true
     {
         let f = correction_fixture().await;
         let pool = &f.state.pool;
-        // The retry count is process-wide, so the branch name must not collide with another test.
+        // The count lives in the test's own database; a unique branch name is just a name nobody has.
         let missing = format!(
             "fix/missing-{}-{}",
             std::process::id(),
