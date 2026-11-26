@@ -660,6 +660,13 @@ mod tests {
         // A repo unrelated to the owner's: its second commit builds on one the owner never had.
         let third = fx.scratch.path().join("third");
         owner_repo(&third);
+        // Same-second commits with the same content hash identically, so rewrite the base to
+        // make it a commit the owner never had.
+        std::fs::write(third.join("a.txt"), "different base").unwrap();
+        run(
+            &third,
+            &["commit", "--quiet", "--amend", "-a", "-m", "other base"],
+        );
         std::fs::write(third.join("c.txt"), "more").unwrap();
         run(&third, &["add", "-A"]);
         run(&third, &["commit", "--quiet", "-m", "second"]);
