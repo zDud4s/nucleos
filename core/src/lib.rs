@@ -113,6 +113,7 @@ pub mod state;
 pub use nucleos_base::storage;
 pub use nucleos_base::supervise;
 pub mod task_claims;
+pub mod task_metrics;
 pub mod team;
 pub use nucleos_base::team_notes;
 pub use nucleos_base::test_select;
