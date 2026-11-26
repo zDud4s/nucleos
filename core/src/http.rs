@@ -72,6 +72,7 @@ mod tasks;
 mod tasks_session;
 mod team;
 mod themes;
+mod tuner_changes;
 mod workflow_params;
 mod workflows;
 
@@ -171,6 +172,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(engines::routes())
         .merge(settings::routes())
         .merge(workflow_params::routes())
+        .merge(tuner_changes::routes())
         .merge(crate::route_index::routes())
         .merge(team::routes())
         .merge(themes::routes())
