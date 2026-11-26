@@ -63,6 +63,8 @@ pub(super) async fn queueable_operation(
         // deletion names its branch; neither has a half the command line leaves out.
         .or_else(|| crate::execution::vcs::fetch_from_command(command))
         .or_else(|| crate::execution::vcs::branch_delete_from_command(command))
+        .or_else(|| crate::execution::vcs::branch_discard_from_command(command))
+        .or_else(|| crate::execution::vcs::worktree_discard_from_command(command))
         .or_else(|| crate::execution::vcs::rebase_from_command(command, &branch))?;
     crate::execution::vcs::resolve_repo(&state.pool, project_id)
         .await

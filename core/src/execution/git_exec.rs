@@ -16,6 +16,7 @@ use std::time::Duration;
 
 mod changed;
 mod compute;
+mod discard;
 mod executor;
 mod ops;
 mod publish;

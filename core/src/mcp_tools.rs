@@ -1156,6 +1156,7 @@ mod tests {
                 "tree_launch",
                 "tree_status",
                 "triage_email",
+                "vcs_discard",
                 "vcs_request",
                 "vcs_ticket",
                 "verify",
@@ -1204,6 +1205,7 @@ mod tests {
     #[test]
     fn queueing_a_merge_is_an_action_and_reading_a_ticket_is_not() {
         assert_eq!(tool_effect("vcs_request"), ToolEffect::Acts);
+        assert_eq!(tool_effect("vcs_discard"), ToolEffect::Acts);
         assert_eq!(tool_effect("vcs_ticket"), ToolEffect::ReadsOwn);
     }
 
