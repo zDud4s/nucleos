@@ -966,6 +966,15 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Decision>, DecisionError> {
     Ok(rows)
 }
 
+/// The decision `id`, or `None` when there is none.
+pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Decision>, DecisionError> {
+    let row: Option<Decision> = sqlx::query_as(select_decisions!("WHERE id = ?"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row)
+}
+
 /// The decisions still waiting for an answer, oldest first.
 pub async fn open(pool: &SqlitePool) -> Result<Vec<Decision>, DecisionError> {
     let rows: Vec<Decision> = sqlx::query_as(select_decisions!("WHERE status = ? ORDER BY at, id"))
@@ -1343,6 +1352,17 @@ mod tests {
         let other = park(&pool, TREE, OTHER_NODE, "pick C or D").await.unwrap();
         assert_ne!(other.id, parked.id);
         assert_eq!(decision_rows(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn get_returns_the_row_by_id_or_none() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_two_branches(&pool, "building", "red").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        park(&pool, TREE, OTHER_NODE, "pick C or D").await.unwrap();
+
+        assert_eq!(get(&pool, &parked.id).await.unwrap(), Some(parked));
+        assert_eq!(get(&pool, "no-such-id").await.unwrap(), None);
     }
 
     // ----- answer_dropping -----

@@ -168,6 +168,44 @@ const GATE_TAIL_CHARS: i64 = 4000;
 /// by a worktree-provisioning failure there, which counts the attempt without claiming the row.
 /// Returns how many rows were released.
 async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
+    // Read first: almost every tick has nothing to release, and an UPDATE that changes no row still
+    // takes SQLite's write lock. The same predicate as the release below, as a plain SELECT.
+    let ids: Vec<i64> = match sqlx::query_scalar(
+        "SELECT id FROM vcs_requests
+          WHERE status = 'escalated'
+            AND op = 'merge'
+            AND from_resolution = 0
+            AND settled_at IS NULL
+            AND resolution_run_id IS NOT NULL
+            AND resolution_attempts < ?
+            AND resolution_run_id IN (
+                SELECT id FROM runs
+                 WHERE status IN ('cancelled', 'interrupted')
+                    OR (status = 'completed' AND gate_status IN ('errored', 'failed')
+                        AND successor_run_id IS NULL)
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM vcs_requests AS settled
+                 WHERE settled.project_id = vcs_requests.project_id
+                   AND settled.args = vcs_requests.args
+                   AND settled.status = 'succeeded'
+                   AND settled.id > vcs_requests.id
+            )",
+    )
+    .bind(MAX_RESOLUTION_ATTEMPTS)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::warn!(%error, "resolver: could not look for unfinished resolutions");
+            return 0;
+        }
+    };
+    if ids.is_empty() {
+        return 0;
+    }
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
     // A failed gate may be a real regression the agent introduced, so the next attempt is shown the
     // gate's output. The link to the old run is cleared by the release below, so the tail is
     // carried on the request's `output_tail` (which `launch_once` puts in the prompt) first, bounded.
@@ -217,9 +255,11 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
                    AND settled.args = vcs_requests.args
                    AND settled.status = 'succeeded'
                    AND settled.id > vcs_requests.id
-            )",
+            )
+            AND id IN (SELECT value FROM json_each(?))",
     )
     .bind(MAX_RESOLUTION_ATTEMPTS)
+    .bind(&ids_json)
     .execute(pool)
     .await;
     match released {
@@ -1409,6 +1449,39 @@ mod tests {
 
     async fn test_pool() -> sqlx::SqlitePool {
         crate::testdb::fresh_pool().await
+    }
+
+    /// With nothing to release, `release_unfinished` returns 0 and leaves every row as it was.
+    #[tokio::test]
+    async fn release_unfinished_with_no_match_changes_nothing() {
+        let pool = test_pool().await;
+        // An escalated conflict still being resolved by a running run: not releasable.
+        let request = escalated_merge(&pool, false).await;
+        insert_run(&pool, 1, "running").await;
+        sqlx::query("UPDATE vcs_requests SET resolution_run_id = 1 WHERE id = ?")
+            .bind(request)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before: (Option<i64>, i64, Option<String>) = sqlx::query_as(
+            "SELECT resolution_run_id, resolution_attempts, output_tail FROM vcs_requests WHERE id = ?",
+        )
+        .bind(request)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(release_unfinished(&pool).await, 0);
+
+        let after: (Option<i64>, i64, Option<String>) = sqlx::query_as(
+            "SELECT resolution_run_id, resolution_attempts, output_tail FROM vcs_requests WHERE id = ?",
+        )
+        .bind(request)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(before, after);
+        assert_eq!(after.0, Some(1));
     }
 
     #[test]

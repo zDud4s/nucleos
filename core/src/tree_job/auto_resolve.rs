@@ -268,10 +268,8 @@ pub async fn resolve_decision(
     {
         tracing::warn!(job = %job.id, %error, "could not write the self-decision feed line");
     }
-    let decision = decisions::list(pool)
+    let decision = decisions::get(pool, decision_id)
         .await?
-        .into_iter()
-        .find(|d| d.id == decision_id)
         .ok_or_else(|| DecisionError::NotFound(decision_id.to_owned()))?;
     Ok(Outcome::Resolved(Box::new(decision)))
 }
