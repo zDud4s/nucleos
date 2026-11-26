@@ -152,8 +152,15 @@ mod tests {
         let old = test_state().await;
         let uid = as_central_with_a_project(&old).await;
         let old_app = router(old);
-        let (status, text) =
-            send(&old_app, "GET", "/central/handoff/export", CONTROL, None, None).await;
+        let (status, text) = send(
+            &old_app,
+            "GET",
+            "/central/handoff/export",
+            CONTROL,
+            None,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{text}");
         let bundle = json(&text);
         assert_eq!(bundle["projects"][0]["project_uid"], uid.as_str());
@@ -189,8 +196,15 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(json(&text)["revoked"], 0);
-        let (status, text) =
-            send(&old_app, "GET", "/central/handoff/export", CONTROL, None, None).await;
+        let (status, text) = send(
+            &old_app,
+            "GET",
+            "/central/handoff/export",
+            CONTROL,
+            None,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT, "{text}");
         assert_eq!(json(&text)["refusal"], "not_central");
     }
@@ -222,8 +236,15 @@ mod tests {
         as_central_with_a_project(&state).await;
         let app = router(state);
         let join = serde_json::json!({ "origin": "not an origin", "code": "x" });
-        let (status, text) =
-            send(&app, "POST", "/central/join", CONTROL, None, Some(join.clone())).await;
+        let (status, text) = send(
+            &app,
+            "POST",
+            "/central/join",
+            CONTROL,
+            None,
+            Some(join.clone()),
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT, "{text}");
         assert_eq!(json(&text)["refusal"], "central_cannot_join");
         let (status, _) = send(&app, "POST", "/central/handoff/demote", CONTROL, None, None).await;
