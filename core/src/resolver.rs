@@ -16,6 +16,7 @@ mod gate_retry;
 mod inherited;
 mod moot;
 mod refusal_store;
+mod skips;
 
 use crate::state::AppState;
 pub use discards::DISCARDED_UNKNOWN;
@@ -325,7 +326,14 @@ struct Candidate {
 /// Separated from `launch_once` so the filter can be tested against a pool alone. It is the part
 /// that decides which conflicts a person never has to look at, and it should not need an agent
 /// runner to prove.
-async fn next_conflict(pool: &sqlx::SqlitePool) -> sqlx::Result<Option<Candidate>> {
+///
+/// **`skipped` is the per-row escape from a head that cannot be started** (ticket #316): ids the
+/// loop has set aside for a while (`skips`), so a row whose own stored operation is unusable does
+/// not stay `ORDER BY id LIMIT 1` for ever in front of the younger ones.
+async fn next_conflict_except(
+    pool: &sqlx::SqlitePool,
+    skipped: &[i64],
+) -> sqlx::Result<Option<Candidate>> {
     sqlx::query_as(
         "SELECT id, op, args, project_id, project_root, output_tail, resolution_attempts
            FROM vcs_requests AS conflict
@@ -335,6 +343,7 @@ async fn next_conflict(pool: &sqlx::SqlitePool) -> sqlx::Result<Option<Candidate
             AND resolution_attempts < ?
             AND from_resolution = 0
             AND settled_at IS NULL
+            AND id NOT IN (SELECT value FROM json_each(?))
             AND NOT EXISTS (
                 SELECT 1
                   FROM vcs_requests AS attempted
@@ -354,8 +363,14 @@ async fn next_conflict(pool: &sqlx::SqlitePool) -> sqlx::Result<Option<Candidate
           LIMIT 1",
     )
     .bind(MAX_RESOLUTION_ATTEMPTS)
+    .bind(skips::as_json(skipped))
     .fetch_optional(pool)
     .await
+}
+
+#[cfg(test)]
+async fn next_conflict(pool: &sqlx::SqlitePool) -> sqlx::Result<Option<Candidate>> {
+    next_conflict_except(pool, &[]).await
 }
 
 /// A running resolution whose conflict has stopped being one.
@@ -652,7 +667,7 @@ async fn launch_once(state: &AppState) -> Option<i64> {
     }
     note_hold(None);
 
-    let candidate = match next_conflict(&state.pool).await {
+    let candidate = match next_conflict_except(&state.pool, &skips::active()).await {
         Ok(candidate) => candidate?,
         // Best-effort like every other polling loop here: a failed poll is the next tick's problem.
         Err(error) => {
@@ -669,20 +684,12 @@ async fn launch_once(state: &AppState) -> Option<i64> {
         match crate::execution::vcs::Op::from_stored(&candidate.op, &candidate.args) {
             Ok(crate::execution::vcs::Op::Merge { source, target }) => (source, target),
             Ok(other) => {
-                tracing::warn!(
-                    vcs_request_id = candidate.id,
-                    op = other.kind(),
-                    "resolver: a row selected as a merge parsed as something else"
-                );
-                return None;
+                let why = format!("a row selected as a merge parsed as {}", other.kind());
+                return skips::refuse_row(&state.pool, &candidate, &why).await;
             }
             Err(error) => {
-                tracing::warn!(
-                    vcs_request_id = candidate.id,
-                    %error,
-                    "resolver: an escalated merge's stored operation could not be parsed"
-                );
-                return None;
+                let why = format!("its stored operation could not be parsed: {error}");
+                return skips::refuse_row(&state.pool, &candidate, &why).await;
             }
         };
 
@@ -736,6 +743,11 @@ async fn launch_once(state: &AppState) -> Option<i64> {
             .await;
             Some(run_id)
         }
+        // `Busy`, `NoRoomOnDisk` and `AccountLimit` are deliberately NOT skipped per row: they
+        // describe the project's slots, the disk or the plan, not the row, so the next row would meet
+        // the same refusal and skipping the head would only reorder the queue. Only a refusal about
+        // the row itself (the parse arms above) sets it aside.
+        //
         // Nothing was claimed: `Busy` is refused before the run row exists, so the conflict keeps its
         // attempt and the next tick asks again. Not a warning — a busy project deferring its own
         // resolution is the documented consequence of charging a resolution a slot.
@@ -1729,6 +1741,28 @@ mod tests {
         assert!(
             next_conflict(&pool).await.unwrap().is_none(),
             "every conflict has been attempted; a fresh agent per tick is the failure this prevents"
+        );
+    }
+
+    /// A head the loop has set aside does not hide the younger rows behind it (ticket #316), and
+    /// once nothing is set aside the oldest row is the head again.
+    #[tokio::test]
+    async fn a_skipped_head_lets_the_next_conflict_be_chosen() {
+        let pool = test_pool().await;
+        let head = escalated_merge_of(&pool, "feat/head", false).await;
+        let next = escalated_merge_of(&pool, "feat/next", false).await;
+        let last = escalated_merge_of(&pool, "feat/last", false).await;
+
+        let id = |c: sqlx::Result<Option<Candidate>>| c.unwrap().map(|c| c.id);
+        assert_eq!(id(next_conflict_except(&pool, &[]).await), Some(head));
+        assert_eq!(id(next_conflict_except(&pool, &[head]).await), Some(next));
+        assert_eq!(
+            id(next_conflict_except(&pool, &[head, next]).await),
+            Some(last)
+        );
+        assert_eq!(
+            id(next_conflict_except(&pool, &[head, next, last]).await),
+            None
         );
     }
 
