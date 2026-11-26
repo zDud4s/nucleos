@@ -36,6 +36,11 @@ use crate::execution::vcs::{Branch, Op, Origin, ResolvedRepo};
 
 pub mod claim_gate;
 pub mod migration_gate;
+mod tree_migrations;
+
+#[cfg(test)]
+pub(crate) use tree_migrations::seed_tree;
+pub(crate) use tree_migrations::{implicit_migration_step, is_tree_branch, steps_for};
 
 /// Decision #7's feed kind: a conflict resolution the agent could not produce, or that admission
 /// otherwise refused. Named so it reads as this module's own line among `vcs_request_finished` and
