@@ -467,6 +467,32 @@ mod tests {
     }
 
     #[test]
+    fn d1_gives_the_same_finding_in_a_subagent_lane_as_in_the_main_lane() {
+        let main = out_of(
+            "
+            turn main 0
+            read main 2 path=core/src/a.rs aid=r1
+            read main 4 path=core/src/a.rs aid=r2
+            read main 6 path=core/src/a.rs aid=r3
+        ",
+        );
+        let sub = out_of(
+            "
+            turn main 0
+            read agent:x1 2 path=core/src/a.rs aid=r1
+            read agent:x1 4 path=core/src/a.rs aid=r2
+            read agent:x1 6 path=core/src/a.rs aid=r3
+        ",
+        );
+        let (m, s) = (found(&main, "D1"), found(&sub, "D1"));
+        assert_eq!((m.len(), s.len()), (1, 1));
+        assert_eq!(m[0].attempt_ids, s[0].attempt_ids);
+        assert_eq!(m[0].count, s[0].count);
+        assert_eq!(m[0].confidence, s[0].confidence);
+        assert_eq!(s[0].lane, "agent:x1");
+    }
+
+    #[test]
     fn d1_silent_on_paging() {
         let out = out_of(
             "
