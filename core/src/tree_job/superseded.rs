@@ -16,7 +16,10 @@ use super::{decisions, obsolete, store};
 /// True when tree `tree_id` is live and waits on somebody: it has an open decision, or its land
 /// record reached `LAND_ATTEMPTS`. A missing or finished tree is not stuck.
 pub async fn is_stuck(pool: &SqlitePool, tree_id: &str) -> Result<bool, String> {
-    let Some(job) = store::load(pool, tree_id).await.map_err(|e| e.to_string())? else {
+    let Some(job) = store::load(pool, tree_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
         return Ok(false);
     };
     if job.state == JOB_TERMINAL_STATE {
@@ -45,7 +48,10 @@ pub async fn is_stuck(pool: &SqlitePool, tree_id: &str) -> Result<bool, String> 
 pub async fn supersede(pool: &SqlitePool, tree_id: &str, reason: &str) -> Result<(), String> {
     let lock = job_lock(tree_id);
     let _guard = lock.lock().await;
-    let Some(mut job) = store::load(pool, tree_id).await.map_err(|e| e.to_string())? else {
+    let Some(mut job) = store::load(pool, tree_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
         return Ok(());
     };
     if job.state == JOB_TERMINAL_STATE {
