@@ -68,7 +68,11 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert!(summary.chars().count() <= 300, "{}", summary.chars().count());
+        assert!(
+            summary.chars().count() <= 300,
+            "{}",
+            summary.chars().count()
+        );
     }
 
     #[tokio::test]
