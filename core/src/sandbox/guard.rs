@@ -103,6 +103,33 @@ fn names_standalone(source: &str, needle: &str) -> bool {
     })
 }
 
+/// Spec A6: no child CLI survives an ungraceful daemon death, so every module that starts one also
+/// puts its pid in the kill-on-close litter (`KEPT_ALIVE`).
+#[test]
+fn every_module_that_starts_a_cli_holds_it_in_the_litter() {
+    let mut callers = Vec::new();
+    for path in source_scan::rust_files() {
+        let module = source_scan::module_path(&path);
+        if is_door_or_primitive(&module) || source_scan::is_test_only_module(&path) {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("a source file should be readable");
+        let source: String = source_scan::production_code(&source)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if names_standalone(&source, "start_cli(") && !source.contains("fn start_cli(") {
+            callers.push((module, source.contains("KEPT_ALIVE.adopt(")));
+        }
+    }
+    assert!(callers.len() >= 3, "claude, agy and codex: {callers:?}");
+    assert!(
+        callers.iter().all(|(_, held)| *held),
+        "a CLI started without KEPT_ALIVE.adopt outlives the daemon: {callers:?}"
+    );
+}
+
 /// D7: the switch is read from the daemon's config directory and no route can change it, so no
 /// module outside the sandbox may name the file or the functions that read it.
 #[test]
