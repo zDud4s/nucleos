@@ -174,6 +174,6 @@ mod tests {
         supersede(&pool, TREE, "late").await.unwrap();
 
         let stored = store::load(&pool, TREE).await.unwrap().unwrap();
-        assert!(stored.manifest.extra.get("landing").is_none());
+        assert!(!stored.manifest.extra.contains_key("landing"));
     }
 }
