@@ -1693,6 +1693,22 @@ pub mod tests {
             args.iter()
                 .any(|arg| arg.as_str() == Some(cwd.to_string_lossy().as_ref()))
         );
+        // The server itself is narrowed, not only the CLI's allow-list.
+        let only_at = args
+            .iter()
+            .position(|arg| arg == "--only")
+            .expect("a plain run's box carries --only");
+        assert_eq!(args[only_at + 1], "record,verify,verify_status");
+    }
+
+    #[test]
+    fn a_tree_worktree_box_config_carries_no_only() {
+        let cwd = std::env::temp_dir();
+        let mcp = JobNodeMcp::for_worktree_box(8_200_900, Some(&cwd)).expect("a config");
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&mcp.path).unwrap()).unwrap();
+        let args = config["mcpServers"]["nucleos"]["args"].as_array().unwrap();
+        assert!(!args.iter().any(|arg| arg == "--only"), "{args:?}");
     }
 
     #[test]

@@ -34,6 +34,10 @@ pub(super) const GATE_FAILURES: &str = "gate_failures";
 pub(super) const LAND_ATTEMPTS: i64 = ladder::retry_cap(Kind::Land) + 1;
 /// The key of `Manifest.extra` that counts them: `{count, at, reason, decision_id?}`.
 pub(super) const LAND_ATTEMPTS_KEY: &str = "land_attempts";
+/// How many conflict-gone landings are re-submitted without counting an attempt; reset with a
+/// fresh allowance (an owner's answer).
+pub(super) const LAND_GONE_FREE: i64 = 3;
+const LAND_GONE_FREE_KEY: &str = "land_gone_free";
 /// The key of `Manifest.extra` stamping (RFC 3339) when an escalated landing was first seen
 /// waiting on the conflict resolver.
 pub(super) const LAND_ESCALATED_SINCE: &str = "land_escalated_since";
@@ -412,6 +416,23 @@ pub(super) async fn count_land_attempt(
         super::final_verify::request(job, reason);
         return persist(pool, job).await;
     }
+    // A landing whose conflict was gone (somebody resolved it) is not the tree's failure: the
+    // merge is submitted again without spending an attempt. Bounded, so a row that keeps coming
+    // back conflict-gone still reaches the ladder.
+    if super::landing::is_conflict_gone(reason) {
+        let free = job
+            .manifest
+            .extra
+            .get(LAND_GONE_FREE_KEY)
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if free < LAND_GONE_FREE {
+            job.manifest
+                .extra
+                .insert(LAND_GONE_FREE_KEY.to_owned(), json!(free + 1));
+            return persist(pool, job).await;
+        }
+    }
     let count = land_record(job)
         .get("count")
         .and_then(Value::as_i64)
@@ -468,6 +489,7 @@ pub(super) async fn land_allowed(
             Some(STATUS_OPEN) => {}
             Some(_) if super::decisions::owner_answered(pool, &asked).await? => {
                 job.manifest.extra.remove(LAND_ATTEMPTS_KEY);
+                job.manifest.extra.remove(LAND_GONE_FREE_KEY);
                 // The answer is a fresh allowance for the fix of the integrated tip too.
                 job.manifest.extra.remove(FINAL_FIX_KEY);
                 // ... and for the grace of the next escalated landing: the grace of the answered
@@ -990,6 +1012,38 @@ mod tests {
         };
         store::save(pool, &job).await.unwrap();
         job
+    }
+
+    #[tokio::test]
+    async fn a_conflict_gone_landing_does_not_consume_an_attempt_and_the_skip_is_bounded() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut job = spent_land_job(&pool, None).await;
+        job.manifest.extra.remove(LAND_ATTEMPTS_KEY);
+        let gone = format!(
+            "{} (the merge conflicted)",
+            super::super::landing::CONFLICT_GONE_PREFIX
+        );
+        let mut parks = Vec::new();
+
+        for _ in 0..LAND_GONE_FREE {
+            count_land_attempt(&pool, &mut job, &gone, &mut parks)
+                .await
+                .unwrap();
+            assert!(land_record(&job).is_empty(), "no attempt is counted");
+        }
+        assert!(parks.is_empty());
+
+        // Past the bound the same reason counts, so a looping row reaches the ladder.
+        count_land_attempt(&pool, &mut job, &gone, &mut parks)
+            .await
+            .unwrap();
+        assert_eq!(land_record(&job)["count"], json!(1));
+
+        // A different failure always counts.
+        count_land_attempt(&pool, &mut job, "the queue failed", &mut parks)
+            .await
+            .unwrap();
+        assert_eq!(land_record(&job)["count"], json!(2));
     }
 
     #[tokio::test]
