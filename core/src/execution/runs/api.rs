@@ -179,29 +179,40 @@ pub async fn list_awaiting_approval(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec
     .await
 }
 
-/// The tail of the grouped shape: folds every chat turn of the filtered set into one row per
-/// conversation, and passes every other run through as it is. Both arms carry the same 24 columns.
-pub(super) const GROUPED_BY_CHAT: &str = "), g AS (SELECT chat_id AS g_chat_id, COUNT(*) AS g_turns,      SUM(status = 'running') AS g_running, SUM(cost_usd) AS g_cost, MAX(id) AS g_last      FROM f WHERE mode = 'assistant' AND chat_id IS NOT NULL GROUP BY chat_id)      SELECT * FROM (      SELECT f.*, NULL AS chat_title, NULL AS turns, NULL AS running_turns FROM f      WHERE NOT (f.mode = 'assistant' AND f.chat_id IS NOT NULL)      UNION ALL      SELECT f.id, f.project_id, f.status, f.mode, f.created_at, f.completed_at,      g.g_cost AS cost_usd, f.prompt_excerpt, f.model, f.effort, f.runner, f.route_mode,      f.route_decision_id, f.advised_runner, f.advised_model, f.advised_effort,      f.route_failed, f.account_id, f.chat_id, f.launched_by_chat_id, f.launched_by_chat_title, f.job_id, f.tree_job_id,      (SELECT title FROM chats WHERE chats.chat_id = g.g_chat_id) AS chat_title,      g.g_turns AS turns, g.g_running AS running_turns      FROM g JOIN f ON f.id = g.g_last)";
+/// The grouped shape's middle: folds every chat turn of the filtered set into one row per
+/// conversation, and passes every other run through as it is. It works on the light columns only
+/// (`f`: the ones an index can hold), so the wide ones are read after the page is cut, for the rows
+/// of that page alone. Both arms carry the same six columns.
+const GROUPED_BY_CHAT: &str = "), g AS (SELECT chat_id AS g_chat_id, COUNT(*) AS g_turns,      SUM(status = 'running') AS g_running, SUM(cost_usd) AS g_cost, MAX(id) AS g_last      FROM f WHERE mode = 'assistant' AND chat_id IS NOT NULL GROUP BY chat_id),      p AS (SELECT * FROM (      SELECT f.id AS id, f.created_at AS created_at, f.cost_usd AS cost_usd,      NULL AS chat_title, NULL AS turns, NULL AS running_turns FROM f      WHERE NOT (f.mode = 'assistant' AND f.chat_id IS NOT NULL)      UNION ALL      SELECT f.id, f.created_at, g.g_cost,      (SELECT title FROM chats WHERE chats.chat_id = g.g_chat_id), g.g_turns, g.g_running      FROM g JOIN f ON f.id = g.g_last)";
 
 /// Searches run metadata newest-first. The result is an index, so it never returns stdout or stderr.
 /// With `group_by_chat`, every chat turn folds into one row per conversation.
+///
+/// Two steps: the page of ids is picked from the light columns, which the covering index
+/// `runs_search_cover` (0351) holds, and only then are the wide columns read, for at most `limit`
+/// rows. The wide ones (`launched_by_chat_id`, `account_id`, ...) sit after the multi-megabyte
+/// `prompt`/`stderr`/`stdout`, so reading them for every visited row walked each row's overflow pages.
 pub async fn search(
     pool: &sqlx::SqlitePool,
     filter: &SearchFilter,
 ) -> sqlx::Result<Vec<RunSearchResult>> {
-    let columns = format!(
-        "id, project_id, status, mode, created_at, completed_at, cost_usd,          substr(prompt, 1, {PROMPT_EXCERPT_CHARS}) AS prompt_excerpt,          model, effort, runner, route_mode, route_decision_id,          advised_runner, advised_model, advised_effort, route_failed, account_id, chat_id,          launched_by_chat_id,          (SELECT title FROM chats WHERE chats.chat_id = runs.launched_by_chat_id)          AS launched_by_chat_title,
-          job_id,
-          (SELECT n.tree_job_id FROM work_node_runs r JOIN work_nodes n ON n.id = r.node_id
-           WHERE r.run_id = runs.id AND n.tree_job_id IS NOT NULL LIMIT 1) AS tree_job_id"
-    );
+    // The columns of one run, qualified: the grouped shape joins `runs` to the picked ids, and
+    // `cost` is the run's own cost or the folded conversation's.
+    let columns = |cost: &str| {
+        format!(
+            "runs.id AS id, runs.project_id AS project_id, runs.status AS status, runs.mode AS mode,              runs.created_at AS created_at, runs.completed_at AS completed_at, {cost} AS cost_usd,              substr(runs.prompt, 1, {PROMPT_EXCERPT_CHARS}) AS prompt_excerpt,              runs.model AS model, runs.effort AS effort, runs.runner AS runner,              runs.route_mode AS route_mode, runs.route_decision_id AS route_decision_id,              runs.advised_runner AS advised_runner, runs.advised_model AS advised_model,              runs.advised_effort AS advised_effort, runs.route_failed AS route_failed,              runs.account_id AS account_id, runs.chat_id AS chat_id,              runs.launched_by_chat_id AS launched_by_chat_id,              (SELECT title FROM chats WHERE chats.chat_id = runs.launched_by_chat_id)              AS launched_by_chat_title,              runs.job_id AS job_id,              (SELECT n.tree_job_id FROM work_node_runs r JOIN work_nodes n ON n.id = r.node_id               WHERE r.run_id = runs.id AND n.tree_job_id IS NOT NULL LIMIT 1) AS tree_job_id"
+        )
+    };
     let mut query = if filter.group_by_chat {
-        sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!(
-            "WITH f AS (SELECT {columns} FROM runs WHERE 1 = 1"
-        ))
+        sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "WITH f AS (SELECT id, mode, status, created_at, cost_usd, chat_id FROM runs WHERE 1 = 1",
+        )
     } else {
+        // The inner `runs` shadows the outer one: the filters, the cursor and the order all name
+        // the inner table's columns, and only the picked ids reach the outer.
         sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!(
-            "SELECT {columns}, NULL AS chat_title, NULL AS turns, NULL AS running_turns              FROM runs WHERE 1 = 1"
+            "SELECT {}, NULL AS chat_title, NULL AS turns, NULL AS running_turns              FROM runs WHERE runs.id IN (SELECT id FROM runs WHERE 1 = 1",
+            columns("runs.cost_usd")
         ))
     };
     push_search_filters(&mut query, filter);
@@ -215,7 +226,16 @@ pub async fn search(
     }
     query
         .push(" ORDER BY created_at DESC, id DESC LIMIT ")
-        .push_bind(filter.limit);
+        .push_bind(filter.limit)
+        .push(")");
+    if filter.group_by_chat {
+        query.push(format!(
+            " SELECT {}, p.chat_title AS chat_title, p.turns AS turns,              p.running_turns AS running_turns              FROM p JOIN runs ON runs.id = p.id ORDER BY p.created_at DESC, p.id DESC",
+            columns("p.cost_usd")
+        ));
+    } else {
+        query.push(" ORDER BY runs.created_at DESC, runs.id DESC");
+    }
 
     query
         .build_query_as::<RunSearchResult>()

@@ -104,6 +104,7 @@ prompt block is the single source; if they differ, the prompt wins.
 | "The file is big, so split it across children" | A big file read whole is not a reason to split; read with exact line ranges, and split only when the reading still exceeds `leaf_budget`. |
 | "The two parts touch the same files but run fine in parallel" | Concurrent siblings need disjoint `owned_paths`; the daemon refuses the overlap and a forced one corrupts the tree. Sequence them, merge them, or split deeper by file. |
 | "I'll record the decisions in the handoff at the end" | Write through `node_update` as you decide; a node that dies before the end leaves no decisions. |
+| "A tool refused my command, so I'll close blocked" | Retry with another permitted shape first (Edit/Write, one command per call); close `blocked` only for a sibling's files, a shared contract change, a missing credential or resource, or a gate red from files outside your paths. |
 | "I'll read the child's handoff to be safe" | Read it only if the child closed `blocked` or `failed`; reading every handoff rebuilds the child's context in yours. |
 | "I have budget left, one more child" | At about 80% of the budget you write the handoff and close `handoff`; the ceiling is a wall, not a target. |
 | "I'll run the tests to check my branch" | Only the controller verifies; outside a tree, you only when `subtree_verify` is true; a second test run is unmeasured and slows the tree. |

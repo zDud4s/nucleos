@@ -70,7 +70,7 @@ pub(super) fn write_target_ok(
 /// that writes nothing (a `python -` that only prints). The caller still runs `write_target_ok` on
 /// every path: this only says what the shape writes.
 pub(super) fn shell_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
-    if has_ansi_c_or_locale_quote(segment) || has_ansi_c_or_locale_quote(command) {
+    if has_ansi_c_or_locale_quote_outside_body(segment, command) {
         return None;
     }
     if segment.contains("<<") {
@@ -146,10 +146,22 @@ fn tee_targets(words: &[String]) -> Option<Vec<String>> {
     if files.is_empty() { None } else { Some(files) }
 }
 
-/// A segment holding a heredoc opener: `cat > f <<EOF` (and `>>`, and `cat <<EOF > f`) or
-/// `python - <<EOF`.
-fn heredoc_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
-    // One heredoc on the line, so the body is unambiguous.
+/// Whether the line has a `$'..'` or `$".."` form the shell would decode. The text of a heredoc body
+/// is data (a quoted delimiter expands nothing; an unquoted one with `$` is refused by its own
+/// guard), so `r'x$'` inside a python body is not one.
+pub(super) fn has_ansi_c_or_locale_quote_outside_body(segment: &str, command: &str) -> bool {
+    match heredoc_parts(segment, command) {
+        Some((_, body, _)) if !body.is_empty() => {
+            has_ansi_c_or_locale_quote(&segment.replacen(&body, "", 1))
+                || has_ansi_c_or_locale_quote(&command.replacen(&body, "", 1))
+        }
+        _ => has_ansi_c_or_locale_quote(segment) || has_ansi_c_or_locale_quote(command),
+    }
+}
+
+/// The words of a heredoc segment (opener included), its body, and whether the delimiter was
+/// quoted (so the body is not expanded). One heredoc on the line, so the body is unambiguous.
+pub(super) fn heredoc_parts(segment: &str, command: &str) -> Option<(Vec<String>, String, bool)> {
     if command.matches("<<").count() != 1 || segment.matches("<<").count() != 1 {
         return None;
     }
@@ -177,6 +189,13 @@ fn heredoc_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
     let mut words = shell_words(&segment[..at]);
     words.extend(shell_words(&after[token_end..]));
     let body = heredoc_body(command, delimiter, dash)?;
+    Some((words, body, quoted))
+}
+
+/// A segment holding a heredoc opener: `cat > f <<EOF` (and `>>`, and `cat <<EOF > f`) or
+/// `python - <<EOF`.
+fn heredoc_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
+    let (words, body, quoted) = heredoc_parts(segment, command)?;
     match words.first().map(String::as_str)? {
         "cat" => {
             if !quoted && body.contains(['$', '`']) {
@@ -186,6 +205,10 @@ fn heredoc_edit_targets(segment: &str, command: &str) -> Option<Vec<String>> {
         }
         "python" | "python3" | "py" => {
             if words.len() != 2 || words[1] != "-" {
+                return None;
+            }
+            // An unquoted delimiter lets the shell expand the body before python sees it.
+            if !quoted && body.contains(['$', '`']) {
                 return None;
             }
             python_body_paths(&body)

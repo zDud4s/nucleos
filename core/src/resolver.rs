@@ -45,6 +45,13 @@ pub async fn legacy_cleanup(pool: &sqlx::SqlitePool) {
 /// latency on a conflict costs nothing next to a launch nobody wanted.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How often the loop looks for an escalated conflict nobody has picked up yet, between full ticks.
+/// A tick of that look is `launch_once` alone, which is one indexed read when there is nothing to
+/// do; the minute-long cadence above stays for every other pass, which can touch git. Escalations
+/// are written by several paths, so polling this cheaply is what cuts the pickup latency without
+/// threading a wake-up through all of them.
+const LAUNCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Looks for conflicts to resolve, forever. Spawned once by `main.rs`.
 ///
 /// Five passes on one tick, and they are separate because they are about different rows at
@@ -65,33 +72,43 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 /// because of work that is about to be cancelled for being pointless.
 pub async fn run_resolution_loop(state: AppState) {
     let mut interval = tokio::time::interval(POLL_INTERVAL);
+    let mut launch_interval = tokio::time::interval(LAUNCH_POLL_INTERVAL);
     let mut refused = Refusals::default();
     loop {
-        interval.tick().await;
-        // Steps that only read and then write one self-contained row are bounded, so a wedged one
-        // costs its own tick and not the loop. `cancel_settled` (aborts a run, then writes the
-        // feed), `launch_once` (mints a run row and spawns an agent) and `land_finished` (enqueues
-        // a vcs request across several statements) are NOT wrapped: dropping their future at an
-        // await point could leave a half-cancelled run, a run row without its agent, or a
-        // half-landed request. They keep their own inner deadlines.
-        cancel_settled(&state).await;
-        step_with_timeout("release_unfinished", release_unfinished(&state.pool)).await;
-        step_with_timeout("open_conflict_tickets", open_conflict_tickets(&state.pool)).await;
-        launch_once(&state).await;
-        land_finished(&state.pool, &mut refused).await;
-        step_with_timeout("record_discards", record_discards(&state.pool)).await;
-        step_with_timeout("settle_moot", settle_moot(&state.pool)).await;
-        step_with_timeout(
-            "close_settled_conflicts",
-            crate::task_claims::autoclose::close_settled_conflicts(&state.pool),
-        )
-        .await;
-        step_with_timeout(
-            "scan_direct_writes",
-            crate::task_claims::direct_write::scan_all(&state.pool),
-        )
-        .await;
+        tokio::select! {
+            _ = interval.tick() => full_tick(&state, &mut refused).await,
+            _ = launch_interval.tick() => {
+                launch_once(&state).await;
+            }
+        }
     }
+}
+
+/// One full pass of the resolution loop.
+async fn full_tick(state: &AppState, refused: &mut Refusals) {
+    // Steps that only read and then write one self-contained row are bounded, so a wedged one
+    // costs its own tick and not the loop. `cancel_settled` (aborts a run, then writes the
+    // feed), `launch_once` (mints a run row and spawns an agent) and `land_finished` (enqueues
+    // a vcs request across several statements) are NOT wrapped: dropping their future at an
+    // await point could leave a half-cancelled run, a run row without its agent, or a
+    // half-landed request. They keep their own inner deadlines.
+    cancel_settled(state).await;
+    step_with_timeout("release_unfinished", release_unfinished(&state.pool)).await;
+    step_with_timeout("open_conflict_tickets", open_conflict_tickets(&state.pool)).await;
+    launch_once(state).await;
+    land_finished(&state.pool, refused).await;
+    step_with_timeout("record_discards", record_discards(&state.pool)).await;
+    step_with_timeout("settle_moot", settle_moot(&state.pool)).await;
+    step_with_timeout(
+        "close_settled_conflicts",
+        crate::task_claims::autoclose::close_settled_conflicts(&state.pool),
+    )
+    .await;
+    step_with_timeout(
+        "scan_direct_writes",
+        crate::task_claims::direct_write::scan_all(&state.pool),
+    )
+    .await;
 }
 
 /// Longest one bounded step of a tick may run before it is abandoned until the next tick.
@@ -152,6 +169,44 @@ const GATE_TAIL_CHARS: i64 = 4000;
 /// by a worktree-provisioning failure there, which counts the attempt without claiming the row.
 /// Returns how many rows were released.
 async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
+    // Read first: almost every tick has nothing to release, and an UPDATE that changes no row still
+    // takes SQLite's write lock. The same predicate as the release below, as a plain SELECT.
+    let ids: Vec<i64> = match sqlx::query_scalar(
+        "SELECT id FROM vcs_requests
+          WHERE status = 'escalated'
+            AND op = 'merge'
+            AND from_resolution = 0
+            AND settled_at IS NULL
+            AND resolution_run_id IS NOT NULL
+            AND resolution_attempts < ?
+            AND resolution_run_id IN (
+                SELECT id FROM runs
+                 WHERE status IN ('cancelled', 'interrupted')
+                    OR (status = 'completed' AND gate_status IN ('errored', 'failed')
+                        AND successor_run_id IS NULL)
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM vcs_requests AS settled
+                 WHERE settled.project_id = vcs_requests.project_id
+                   AND settled.args = vcs_requests.args
+                   AND settled.status = 'succeeded'
+                   AND settled.id > vcs_requests.id
+            )",
+    )
+    .bind(MAX_RESOLUTION_ATTEMPTS)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::warn!(%error, "resolver: could not look for unfinished resolutions");
+            return 0;
+        }
+    };
+    if ids.is_empty() {
+        return 0;
+    }
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
     // A failed gate may be a real regression the agent introduced, so the next attempt is shown the
     // gate's output. The link to the old run is cleared by the release below, so the tail is
     // carried on the request's `output_tail` (which `launch_once` puts in the prompt) first, bounded.
@@ -201,9 +256,11 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
                    AND settled.args = vcs_requests.args
                    AND settled.status = 'succeeded'
                    AND settled.id > vcs_requests.id
-            )",
+            )
+            AND id IN (SELECT value FROM json_each(?))",
     )
     .bind(MAX_RESOLUTION_ATTEMPTS)
+    .bind(&ids_json)
     .execute(pool)
     .await;
     match released {
@@ -740,7 +797,7 @@ async fn launch_once(state: &AppState) -> Option<i64> {
         // attempt and the next tick asks again. Not a warning — a busy project deferring its own
         // resolution is the documented consequence of charging a resolution a slot.
         Err(crate::execution::runs::CreateRunError::Busy) => {
-            tracing::info!(
+            tracing::debug!(
                 vcs_request_id = candidate.id,
                 project_id = %candidate.project_id,
                 "resolver: the project is full; its conflict waits for a slot"
@@ -874,10 +931,14 @@ fn resolution_prompt(source: &str, target: &str, output_tail: Option<&str>) -> S
          - Never assign PATH, RUSTUP_HOME or CARGO_HOME, and do not go looking for tools. `cargo` and \
          `git` are already on PATH; an assignment to one of those variables is held for a person to \
          approve, and a resolution that stops there is one nobody gets the benefit of.\n\
-         - Run ONE shell command at a time. No `&&` chains, no `;` between commands, no pipes, no `$(...)` — the classifier \
-         holds compound shell for a person to approve, and a resolution that stops to be approved \
-         for a `git log` is one nobody gets the benefit of. This costs you a few extra calls and \
+         - Resolve conflict markers with the Edit tool (or Write), never with a shell heredoc, \
+         `sed -i` or a script: a file edit is not a shell command and needs nobody's approval.\n\
+         - Run ONE simple shell command at a time. No `&&` chains, no `;` between commands, no pipes, no `$(...)` — the classifier \
+         holds compound shell, and nobody is awake to approve it: it is refused, and a resolution \
+         that stops there is one nobody gets the benefit of. This costs you a few extra calls and \
          saves the whole run.\n\
+         - Before you commit, run `python scripts/check_invariants.py` as the final check, and fix \
+         what it reports.\n\
          \n\
          If the two sides genuinely cannot be reconciled — contradictory intent, not merely awkward \
          — stop and say so instead of committing a guess. Leaving it for a person is a correct \
@@ -1410,6 +1471,39 @@ mod tests {
 
     async fn test_pool() -> sqlx::SqlitePool {
         crate::testdb::fresh_pool().await
+    }
+
+    /// With nothing to release, `release_unfinished` returns 0 and leaves every row as it was.
+    #[tokio::test]
+    async fn release_unfinished_with_no_match_changes_nothing() {
+        let pool = test_pool().await;
+        // An escalated conflict still being resolved by a running run: not releasable.
+        let request = escalated_merge(&pool, false).await;
+        insert_run(&pool, 1, "running").await;
+        sqlx::query("UPDATE vcs_requests SET resolution_run_id = 1 WHERE id = ?")
+            .bind(request)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before: (Option<i64>, i64, Option<String>) = sqlx::query_as(
+            "SELECT resolution_run_id, resolution_attempts, output_tail FROM vcs_requests WHERE id = ?",
+        )
+        .bind(request)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(release_unfinished(&pool).await, 0);
+
+        let after: (Option<i64>, i64, Option<String>) = sqlx::query_as(
+            "SELECT resolution_run_id, resolution_attempts, output_tail FROM vcs_requests WHERE id = ?",
+        )
+        .bind(request)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(before, after);
+        assert_eq!(after.0, Some(1));
     }
 
     #[test]
@@ -2091,7 +2185,7 @@ mod tests {
         // classifier is right to hold compound shell; the resolver is the one run that cannot afford
         // to be held, so it is told to spend the extra calls instead.
         assert!(
-            prompt.contains("ONE shell command at a time"),
+            prompt.contains("ONE simple shell command at a time"),
             "the resolver's autonomy is what compound shell costs, and the prompt is where that is \
              cheapest to avoid"
         );

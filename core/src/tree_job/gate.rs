@@ -338,6 +338,25 @@ impl VerifyIo<'_> {
     }
 }
 
+impl VerifyIo<'_> {
+    /// The files the branch changed against its tree's feature branch (repo-relative, `/`-separated);
+    /// `None` when git cannot say, so the red stays the branch's own.
+    async fn branch_diff(&self) -> Option<std::collections::BTreeSet<String>> {
+        let job = store::load(self.pool, self.job_id).await.ok()??;
+        let range = format!("{}...HEAD", job.manifest.feature_branch);
+        let names = super::driver::git(self.worktree, &["diff", "--name-only", &range])
+            .await
+            .ok()?;
+        Some(
+            names
+                .lines()
+                .map(|line| line.trim().replace('\\', "/"))
+                .filter(|line| !line.is_empty())
+                .collect(),
+        )
+    }
+}
+
 impl GateIo for VerifyIo<'_> {
     async fn record_failures(&self, ticket: &Ticket, red: bool) {
         if self.kind != Kind::Test {
@@ -441,7 +460,14 @@ impl GateIo for VerifyIo<'_> {
     }
 
     async fn inherited(&self, ticket: &Ticket) -> Option<String> {
-        crate::verify::inherit::inherited_red(self.pool, ticket, chrono::Utc::now()).await
+        if let Some(note) =
+            crate::verify::inherit::inherited_red(self.pool, ticket, chrono::Utc::now()).await
+        {
+            return Some(note);
+        }
+        // Only a test step's red can be a repo-wide check on a file the branch did not touch.
+        let diff = self.branch_diff().await?;
+        super::gate_preexisting::preexisting_note(ticket, &diff)
     }
 
     async fn submit(&self) -> Result<i64, String> {

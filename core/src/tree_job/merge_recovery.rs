@@ -77,6 +77,7 @@ pub(super) fn clear(job: &mut TreeJob, name: &str) -> bool {
         return false;
     };
     let had = branch.extra.remove(MERGE_RETRIES).is_some();
+    branch.extra.remove(super::merge_gate::HOLD_PARKED);
     branch.extra.remove(MERGE_BACKOFF_UNTIL).is_some() || had
 }
 
