@@ -19,8 +19,7 @@
 mod gates;
 
 pub use gates::{
-    classify, route_capability, Ceiling, Classified, Evidence, PieceKind, SharedScope, Target,
-    Tier,
+    Ceiling, Classified, Evidence, PieceKind, SharedScope, Target, Tier, classify, route_capability,
 };
 
 use serde_json::Value;

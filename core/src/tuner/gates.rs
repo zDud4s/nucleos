@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use crate::loadout::CLAUDE_WEB_BUILTINS;
 use crate::tool_loadout::{self, RequestError, Requested};
 
-pub use tier::{classify, Classified, PieceKind, SharedScope, Target, Tier};
+pub use tier::{Classified, PieceKind, SharedScope, Target, Tier, classify};
 
 /// Path segments (extension ignored) of content the owner keeps out of git, and the tuner out of
 /// reach of: memory, decisions, plans and specs.
@@ -124,7 +124,11 @@ pub(super) fn invariant_violation(target: &Target) -> Option<String> {
         return None;
     };
     for segment in path.split('/') {
-        let stem = segment.split('.').next().unwrap_or(segment).to_ascii_lowercase();
+        let stem = segment
+            .split('.')
+            .next()
+            .unwrap_or(segment)
+            .to_ascii_lowercase();
         let lowered = segment.to_ascii_lowercase();
         if OWNER_CONTENT.contains(&stem.as_str()) {
             return Some(format!(

@@ -3,7 +3,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::tuner::{evaluate, Change, ProposalReason, Verdict};
+use crate::tuner::{Change, ProposalReason, Verdict, evaluate};
 use crate::workflows::param_manifest::{ParamDecl, ParamType};
 use crate::workflows::param_store::Mode;
 
@@ -89,14 +89,28 @@ fn every_shared_kind_is_a_proposal_never_applied() {
         let verdict = evaluate(&change(Target::Shared(scope)), &Ceiling::default());
         assert_eq!(verdict, Verdict::Proposal(ProposalReason::Tier3));
     }
-    let verdict = evaluate(&change(Target::NewCapability("x".into())), &Ceiling::default());
+    let verdict = evaluate(
+        &change(Target::NewCapability("x".into())),
+        &Ceiling::default(),
+    );
     assert_eq!(verdict, Verdict::Proposal(ProposalReason::Tier3));
 }
 
 #[test]
 fn a_path_outside_the_project_is_rejected() {
-    for path in ["../x.md", "/etc/x", "a/../b.md", "C:/x.md", "a\\b.md", "", "a//b.md"] {
-        assert!(rejected(&evaluate(&change(piece(path)), &Ceiling::default())), "{path}");
+    for path in [
+        "../x.md",
+        "/etc/x",
+        "a/../b.md",
+        "C:/x.md",
+        "a\\b.md",
+        "",
+        "a//b.md",
+    ] {
+        assert!(
+            rejected(&evaluate(&change(piece(path)), &Ceiling::default())),
+            "{path}"
+        );
     }
 }
 
@@ -104,16 +118,33 @@ fn a_path_outside_the_project_is_rejected() {
 
 #[test]
 fn memory_decisions_plans_and_specs_are_untouchable() {
-    for path in ["memory.md", "x/Decisions.md", "plans/p.md", "docs/specs/s.md", "memory/m.md"] {
-        assert!(rejected(&evaluate(&change(piece(path)), &Ceiling::default())), "{path}");
+    for path in [
+        "memory.md",
+        "x/Decisions.md",
+        "plans/p.md",
+        "docs/specs/s.md",
+        "memory/m.md",
+    ] {
+        assert!(
+            rejected(&evaluate(&change(piece(path)), &Ceiling::default())),
+            "{path}"
+        );
     }
 }
 
 #[test]
 fn gates_and_git_files_are_untouchable() {
-    for path in ["scripts/gates.sh", ".github/workflows/ci.yml", ".git/config", ".githooks/pre-commit"] {
+    for path in [
+        "scripts/gates.sh",
+        ".github/workflows/ci.yml",
+        ".git/config",
+        ".githooks/pre-commit",
+    ] {
         let target = Target::Overlay { path: path.into() };
-        assert!(rejected(&evaluate(&change(target), &Ceiling::default())), "{path}");
+        assert!(
+            rejected(&evaluate(&change(target), &Ceiling::default())),
+            "{path}"
+        );
     }
 }
 
@@ -129,7 +160,13 @@ fn project_code_is_never_touched() {
 
 #[test]
 fn evidence_with_an_untrusted_tool_use_is_proposal_only() {
-    for tool in ["WebFetch", "websearch", "mcp__nucleos__web_read", "get_email", "download_file"] {
+    for tool in [
+        "WebFetch",
+        "websearch",
+        "mcp__nucleos__web_read",
+        "get_email",
+        "download_file",
+    ] {
         let mut c = change(Target::Param(decl(1)));
         c.evidence = Evidence::from_tools(&["Read", tool]);
         assert!(
