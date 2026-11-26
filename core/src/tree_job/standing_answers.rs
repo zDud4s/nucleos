@@ -76,9 +76,12 @@ pub(super) fn owned_by_working_sibling<'a>(
         .collect()
 }
 
+/// An open decision as the sweep reads it: id, tree id, node id, question.
+type OpenRow = (String, Option<String>, Option<String>, String);
+
 /// One pass over the open decisions. A failure on one is logged and stops no other.
 pub(super) async fn sweep(state: &AppState) {
-    let rows: Result<Vec<(String, Option<String>, Option<String>, String)>, _> = sqlx::query_as(
+    let rows: Result<Vec<OpenRow>, _> = sqlx::query_as(
         "SELECT id, tree_id, node_id, question FROM decisions WHERE status = ? ORDER BY at, id",
     )
     .bind(STATUS_OPEN)
