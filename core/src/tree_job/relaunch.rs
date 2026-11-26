@@ -442,6 +442,10 @@ pub async fn relaunch_resumed(state: &AppState, resumed: &store::Resumed) -> Rel
             ));
             continue;
         }
+        if let Some(reason) = super::boot_counter::gate(pool, node, key).await {
+            note_skipped(pool, &mut relaunched, node, reason).await;
+            continue;
+        }
         match stored_launch(pool, node, key).await {
             Ok(Some(launch)) => {
                 match start_again(state, &launch, key, launch.prompt.clone()).await {
@@ -504,6 +508,10 @@ pub async fn relaunch_resumed(state: &AppState, resumed: &store::Resumed) -> Rel
                     continue;
                 }
             };
+            if let Some(reason) = super::boot_counter::gate(pool, &node, &key).await {
+                note_skipped(pool, &mut relaunched, &node, reason).await;
+                continue;
+            }
             match relaunch_node(state, &node, &run_id, &key, None).await {
                 Ok(new_run) => {
                     handled.insert(node.clone());
