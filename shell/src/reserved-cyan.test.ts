@@ -27,6 +27,13 @@ const ALLOWED = new Map<string, { reason: string; only?: string }>([
     "app.css:.nav-item-active",
     { reason: "the rail's current row: where you are is identity, not state", only: "var(--accent-quiet)" },
   ],
+  ["b2.css:.nav-brand-mark", { reason: "the B2 brand mark's glow", only: "var(--accent)" }],
+  ["b2.css:.nav-brand-name", { reason: "the B2 wordmark is the product's identity", only: "var(--accent)" }],
+  [
+    "b2.css:.nav-item-active .nav-icon",
+    { reason: "the B2 rail's current row: where you are is identity, not state", only: "var(--accent)" },
+  ],
+  ["b2.css:.nav-item-active::before", { reason: "the B2 rail's current-row marker", only: "var(--accent)" }],
   [
     "system.css:.sy-settings-item-current",
     { reason: "the System settings list's current row, the same case as the rail's", only: "var(--accent-quiet)" },
