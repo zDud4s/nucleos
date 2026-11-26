@@ -385,6 +385,19 @@ pub fn summarize_tree(status: Value, node_id: Option<&str>) -> Value {
     cap_value(Value::Object(out), DEFAULT_CAP, FULL_HINT)
 }
 
+/// Adds `spent_usd` (from `GET /trees/{id}/cost`) to a tree summary. A cost that is absent, an
+/// error, or without a number leaves the summary as it was: the endpoint may not exist yet.
+/// The field is one small number, added after the cap, so the summary stays well under 16000.
+pub fn with_spent_usd(mut summary: Value, cost: Option<&Value>) -> Value {
+    let spent = cost
+        .and_then(|cost| cost.get("spent_usd"))
+        .filter(|spent| spent.is_number());
+    if let (Some(spent), Some(map)) = (spent, summary.as_object_mut()) {
+        map.insert("spent_usd".to_owned(), spent.clone());
+    }
+    summary
+}
+
 // ----- node_tree -----
 
 /// Work-node statuses that are still in play: such a node is listed, the `done` ones are counted.
@@ -608,6 +621,23 @@ mod tests {
         assert!(pending[0]["reason"].as_str().unwrap().len() < 600);
         assert_eq!(pending[1]["since"], Value::Null);
         assert_eq!(pending[1]["reason"], Value::Null);
+    }
+
+    #[test]
+    fn spent_usd_is_added_when_the_cost_answers_and_skipped_otherwise() {
+        let base = summarize_tree(big_tree(), None);
+        let with = with_spent_usd(base.clone(), Some(&json!({"spent_usd": 1.5, "budget": {}})));
+        assert_eq!(with["spent_usd"], json!(1.5));
+        assert!(size(&with) <= 16_000);
+        assert_eq!(with_spent_usd(base.clone(), None), base);
+        assert_eq!(
+            with_spent_usd(base.clone(), Some(&json!({"error": "gone"}))),
+            base
+        );
+        assert_eq!(
+            with_spent_usd(base.clone(), Some(&json!({"spent_usd": "x"}))),
+            base
+        );
     }
 
     #[test]
