@@ -377,6 +377,8 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     ("tree_launch", ToolEffect::Acts),
     ("tree_status", ToolEffect::ReadsOwn),
     ("triage_email", ToolEffect::Acts),
+    // `Acts`: it deletes a branch and its worktree from the repository (a snapshot ref is kept).
+    ("vcs_discard", ToolEffect::Acts),
     ("vcs_request", ToolEffect::Acts),
     ("vcs_ticket", ToolEffect::ReadsOwn),
     // `WritesOwn`: it enqueues work on this machine's own verification queue and writes its own

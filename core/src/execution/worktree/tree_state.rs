@@ -99,7 +99,7 @@ pub(crate) enum StaleMerge {
 
 /// Runs `git -C <worktree_path> <args>` (optionally with `GIT_INDEX_FILE`) and returns trimmed
 /// stdout, or an error carrying stderr.
-async fn git_text(
+pub(crate) async fn git_text(
     worktree_path: &Path,
     args: &[&str],
     index_file: Option<&Path>,
@@ -121,10 +121,19 @@ async fn git_text(
 }
 
 /// Saves everything in the working tree (conflict markers, modified and untracked non-ignored
-/// files) as a commit parented on HEAD and MERGE_HEAD, under `refs/nucleos/discarded/`, and returns
-/// the ref name. The real index is never touched: the tree is built through a temporary index file
-/// in the worktree's git directory. Fails, saving nothing, when the changes exceed the byte ceiling.
-async fn save_stale_merge_state(worktree_path: &Path) -> io::Result<String> {
+/// files) as a commit under `refs/nucleos/discarded/<name>-<unix secs>` and returns the ref name.
+///
+/// Parents are HEAD and, only when `MERGE_HEAD` resolves, MERGE_HEAD too. A tree with no changes
+/// and no merge in progress needs no new commit: the ref points at the tip. The real index and
+/// branch are never touched: the tree is built through a temporary index file in the worktree's
+/// git directory, and a stale merge is not aborted. Fails, saving nothing, when the changes exceed
+/// the byte ceiling. `message` is the commit message; a merge in progress is noted in it. A name
+/// collision gets a `-<n>` suffix, and the ref is verified to resolve before returning.
+pub(crate) async fn snapshot_worktree(
+    worktree_path: &Path,
+    name: &str,
+    message: &str,
+) -> io::Result<String> {
     let status = git()
         .arg("-C")
         .arg(worktree_path)
@@ -148,38 +157,47 @@ async fn save_stale_merge_state(worktree_path: &Path) -> io::Result<String> {
     .await?;
 
     let head = git_text(worktree_path, &["rev-parse", "HEAD"], None).await?;
-    let merge_head = git_text(worktree_path, &["rev-parse", "MERGE_HEAD"], None).await?;
-    let index_path = git_text(
+    let merge_head = git_text(
         worktree_path,
-        &["rev-parse", "--git-path", "nucleos-snapshot-index"],
+        &["rev-parse", "--verify", "--quiet", "MERGE_HEAD^{commit}"],
         None,
     )
-    .await?;
-    let index_path = Path::new(&index_path);
-    let index_path = if index_path.is_absolute() {
-        index_path.to_path_buf()
+    .await
+    .ok()
+    .filter(|merge_head| !merge_head.is_empty());
+
+    let commit = if status.stdout.is_empty() && merge_head.is_none() {
+        head
     } else {
-        worktree_path.join(index_path)
-    };
-    // A leftover from an earlier failed attempt would seed the snapshot with stale entries.
-    let _ = std::fs::remove_file(&index_path);
+        let index_path = git_text(
+            worktree_path,
+            &["rev-parse", "--git-path", "nucleos-snapshot-index"],
+            None,
+        )
+        .await?;
+        let index_path = Path::new(&index_path);
+        let index_path = if index_path.is_absolute() {
+            index_path.to_path_buf()
+        } else {
+            worktree_path.join(index_path)
+        };
+        // A leftover from an earlier failed attempt would seed the snapshot with stale entries.
+        let _ = std::fs::remove_file(&index_path);
 
-    let built = async {
-        git_text(worktree_path, &["add", "-A"], Some(&index_path)).await?;
-        git_text(worktree_path, &["write-tree"], Some(&index_path)).await
-    }
-    .await;
-    let _ = std::fs::remove_file(&index_path);
-    let tree = built?;
+        let built = async {
+            git_text(worktree_path, &["add", "-A"], Some(&index_path)).await?;
+            git_text(worktree_path, &["write-tree"], Some(&index_path)).await
+        }
+        .await;
+        let _ = std::fs::remove_file(&index_path);
+        let tree = built?;
 
-    let dir_name = worktree_path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "worktree".to_owned());
-    let message = format!("nucleos gc: state of {dir_name} before a stale merge was discarded");
-    let commit = git_text(
-        worktree_path,
-        &[
+        let message = if merge_head.is_some() {
+            format!("{message} (merge in progress)")
+        } else {
+            message.to_owned()
+        };
+        let mut args = vec![
             "-c",
             "user.name=nucleos",
             "-c",
@@ -188,16 +206,15 @@ async fn save_stale_merge_state(worktree_path: &Path) -> io::Result<String> {
             &tree,
             "-p",
             &head,
-            "-p",
-            &merge_head,
-            "-m",
-            &message,
-        ],
-        None,
-    )
-    .await?;
+        ];
+        if let Some(merge_head) = merge_head.as_deref() {
+            args.extend(["-p", merge_head]);
+        }
+        args.extend(["-m", &message]);
+        git_text(worktree_path, &args, None).await?
+    };
 
-    let safe_name: String = dir_name
+    let safe_name: String = name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
@@ -211,9 +228,60 @@ async fn save_stale_merge_state(worktree_path: &Path) -> io::Result<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
-    let reference = format!("refs/nucleos/discarded/{safe_name}-{seconds}");
-    git_text(worktree_path, &["update-ref", &reference, &commit], None).await?;
+    let base = format!("refs/nucleos/discarded/{safe_name}-{seconds}");
+    let mut reference = base.clone();
+    let mut attempt = 1_u32;
+    loop {
+        let exists = git_text(
+            worktree_path,
+            &["rev-parse", "--verify", "--quiet", &reference],
+            None,
+        )
+        .await
+        .is_ok();
+        // The empty old value makes `update-ref` refuse to overwrite a ref that appeared meanwhile.
+        if !exists
+            && git_text(
+                worktree_path,
+                &["update-ref", &reference, &commit, ""],
+                None,
+            )
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        attempt += 1;
+        if attempt > 1000 {
+            return Err(io::Error::other(format!(
+                "could not create a free ref name under {base}"
+            )));
+        }
+        reference = format!("{base}-{attempt}");
+    }
+    let resolved = git_text(
+        worktree_path,
+        &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+        None,
+    )
+    .await?;
+    if resolved != commit {
+        return Err(io::Error::other(format!(
+            "snapshot ref {reference} does not point at {commit}"
+        )));
+    }
     Ok(reference)
+}
+
+/// Saves a stale merge's full state (HEAD and MERGE_HEAD as parents) via [`snapshot_worktree`],
+/// named after the worktree directory. Nothing is saved when the changes exceed the byte ceiling.
+pub(super) async fn save_stale_merge_state(worktree_path: &Path) -> io::Result<String> {
+    let dir_name = worktree_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "worktree".to_owned());
+    let message = format!("nucleos gc: state of {dir_name} before a stale merge was discarded");
+    snapshot_worktree(worktree_path, &dir_name, &message).await
 }
 
 /// Clears a merge left stopped in `worktree_path`; `None` means there was none.

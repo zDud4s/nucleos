@@ -70,6 +70,16 @@ Metrics, rework, intent and event rows are not files you write: the controller r
 
 The resolved speed can add review, never remove it: `review_required` from `python <bundle_dir>/scripts/resolve_speed.py` is `true` under `thorough` whatever the size and risk, and under every other speed it is exactly this rule.
 
+## Recovering a discarded branch or worktree
+
+A vcs Discard does not destroy work: before deleting a branch or worktree it pins the tip under `refs/nucleos/discarded/<name>-<unix secs>`, and, when the worktree held uncommitted changes, a snapshot commit of that state. Recover with plain git:
+
+- Branch only: `git branch <name> refs/nucleos/discarded/<name>-<unix secs>`
+- Branch and worktree: `git worktree add <path> -b <name> <ref>`
+- Uncommitted state: the snapshot commit is reachable from the same ref family; check it out (`git checkout <snapshot commit>`, or branch from it as above) to get the files that were never committed.
+
+List the candidates with `git for-each-ref refs/nucleos/discarded/`. The refs are kept for 30 days by default and then pruned; set `NUCLEOS_DISCARDED_RETENTION_DAYS` to change that. Recover inside the window: a pruned ref leaves the commits to ordinary `git gc`.
+
 ## Spec sessions: exit criteria and closing report
 
 A session asked to *work on* a spec or plan (not to discuss one) opens a checklist first and does not end before it does.

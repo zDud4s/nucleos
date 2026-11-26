@@ -471,8 +471,10 @@ pub fn fetch_from_command(command: &str) -> Option<Op> {
 /// The distinction between the two spellings is not stylistic: `-d` refuses when the branch holds
 /// commits no other ref reaches, and `-D` deletes anyway. That refusal is git's, computed from the
 /// commit graph, and it is the entire reason this operation can be offered at all — the queue never
-/// has to decide what is safe to lose. `-D` asks git to stop answering that question, so it falls
-/// back to the grant like every other unqueueable spelling.
+/// has to decide what is safe to lose. That stays true: this parser reads `-d` only. `-D` is no
+/// longer ignored but FORWARDED, by `branch_discard_from_command`, to `Op::Discard`, which still
+/// does not decide what is safe to lose either — it saves the tip (and the worktree state) under
+/// `refs/nucleos/discarded/` first, and the snapshot is what makes the loss reversible.
 pub fn branch_delete_from_command(command: &str) -> Option<Op> {
     let tokens: Vec<&str> = command.split_whitespace().collect();
     let [program, subcommand, flag, branch] = tokens.as_slice() else {
@@ -489,6 +491,59 @@ pub fn branch_delete_from_command(command: &str) -> Option<Op> {
     }
     Some(Op::BranchDelete {
         branch: Branch::new(branch).ok()?,
+    })
+}
+/// PURE: the forced branch deletion a shell command asks for, as `Op::Discard`, or `None`.
+///
+/// `git branch -D <b>`, `git branch --delete --force <b>` and `git branch -d -f <b>` (either order
+/// of the pair). Case-sensitive on `-D` for the reason `branch_delete_from_command` gives: `-d` and
+/// `-D` differ by case alone, and a lone `-d` stays that parser's. The flag is mandatory —
+/// `git branch <name>` is a creation and is never read here.
+pub fn branch_discard_from_command(command: &str) -> Option<Op> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    if !tokens.first()?.eq_ignore_ascii_case("git")
+        || !tokens.get(1)?.eq_ignore_ascii_case("branch")
+    {
+        return None;
+    }
+    let is_delete = |t: &str| t == "-d" || t.eq_ignore_ascii_case("--delete");
+    let is_force = |t: &str| t == "-f" || t.eq_ignore_ascii_case("--force");
+    let branch = match tokens.as_slice() {
+        [_, _, "-D", branch] => branch,
+        [_, _, a, b, branch] if (is_delete(a) && is_force(b)) || (is_force(a) && is_delete(b)) => {
+            branch
+        }
+        _ => return None,
+    };
+    Some(Op::Discard {
+        branch: Some(Branch::new(branch).ok()?),
+        worktree: None,
+    })
+}
+/// PURE: the worktree removal a shell command asks for, as `Op::Discard`, or `None`.
+///
+/// `git worktree remove <path>`, with `--force` or `-f` before the path. `add`, `list`, `prune`,
+/// `move`, `lock` and the rest are not removals and are never read. The worktree's branch is NOT
+/// named, so it is not deleted — what git itself would do. A path starting with `-` is a flag.
+pub fn worktree_discard_from_command(command: &str) -> Option<Op> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    if !tokens.first()?.eq_ignore_ascii_case("git")
+        || !tokens.get(1)?.eq_ignore_ascii_case("worktree")
+        || !tokens.get(2)?.eq_ignore_ascii_case("remove")
+    {
+        return None;
+    }
+    let path = match &tokens[3..] {
+        [path] => path,
+        [flag, path] if *flag == "-f" || flag.eq_ignore_ascii_case("--force") => path,
+        _ => return None,
+    };
+    if path.starts_with('-') {
+        return None;
+    }
+    Some(Op::Discard {
+        branch: None,
+        worktree: Some(PathBuf::from(path)),
     })
 }
 /// Global git flags that swallow the token after them, so a verb scan does not read their VALUE as
@@ -741,9 +796,10 @@ pub fn unqueueable_but_shared(command: &str) -> Option<String> {
                 || (carries(args, &["-d", "--delete"]) && carries(args, &["-f", "--force"])) =>
         {
             Some(
-            "`-D` deletes a branch whose commits may be reachable from nowhere else, and it is the \
-             spelling that asks git not to check. The queue performs `git branch -d <branch>`, where \
-             git's own refusal is the safety."
+            "`-D` deletes a branch whose commits may be reachable from nowhere else, and this \
+             spelling is not one the queue can read. It queues `git branch -D <branch>` (or \
+             `--delete --force`, `-d -f`) as a command of its own, saving the tip under \
+             `refs/nucleos/discarded/` first; `git branch -d <branch>` keeps git's own refusal."
                 .to_owned(),
             )
         }
@@ -822,5 +878,128 @@ pub fn unqueueable_but_shared(command: &str) -> Option<String> {
                 .to_owned(),
         ),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod discard_command_tests {
+    use super::*;
+
+    fn discard_branch(name: &str) -> Op {
+        Op::Discard {
+            branch: Some(name.into()),
+            worktree: None,
+        }
+    }
+
+    #[test]
+    fn branch_discard_from_command_maps_capital_d_and_force_delete() {
+        for command in [
+            "git branch -D feature",
+            "git branch --delete --force feature",
+            "git branch -d -f feature",
+            "git branch --force --delete feature",
+        ] {
+            assert_eq!(
+                branch_discard_from_command(command),
+                Some(discard_branch("feature")),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_delete_from_command_still_rejects_capital_d() {
+        for command in [
+            "git branch -D feature",
+            "git branch --delete --force feature",
+            "git branch -d -f feature",
+        ] {
+            assert_eq!(branch_delete_from_command(command), None, "{command}");
+        }
+        assert_eq!(
+            branch_delete_from_command("git branch -d feature"),
+            Some(Op::BranchDelete {
+                branch: "feature".into()
+            })
+        );
+    }
+
+    #[test]
+    fn branch_discard_from_command_rejects_create_shape() {
+        for command in [
+            "git branch feature",
+            "git branch",
+            "git branch -d feature",
+            "git branch --delete feature",
+            "git branch -D",
+            "git branch -D one two",
+            "git branch -D --evil",
+            "git branch -m old new",
+            "git branch -dr origin/feature",
+            "git branch -D feature 2>&1",
+            "gh branch -D feature",
+        ] {
+            assert_eq!(branch_discard_from_command(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn worktree_discard_from_command_maps_worktree_remove_with_and_without_force() {
+        for command in [
+            "git worktree remove ../wt",
+            "git worktree remove --force ../wt",
+            "git worktree remove -f ../wt",
+        ] {
+            assert_eq!(
+                worktree_discard_from_command(command),
+                Some(Op::Discard {
+                    branch: None,
+                    worktree: Some(PathBuf::from("../wt")),
+                }),
+                "{command}"
+            );
+        }
+    }
+
+    /// The op names no branch, so the executor has nothing to delete but the worktree.
+    #[test]
+    fn worktree_remove_command_keeps_branch() {
+        let Some(Op::Discard { branch, worktree }) =
+            worktree_discard_from_command("git worktree remove --force ../wt")
+        else {
+            panic!("a worktree removal is a Discard");
+        };
+        assert_eq!(branch, None);
+        assert!(worktree.is_some());
+    }
+
+    #[test]
+    fn worktree_discard_from_command_rejects_other_worktree_subcommands() {
+        for command in [
+            "git worktree add ../wt",
+            "git worktree add ../wt -b feature",
+            "git worktree list",
+            "git worktree prune",
+            "git worktree move a b",
+            "git worktree remove",
+            "git worktree remove --force",
+            "git worktree remove a b",
+            "git worktree remove --evil",
+            "git worktree remove -f -f ../wt",
+            "git worktree remove ../wt 2>&1",
+            "git branch -D feature",
+        ] {
+            assert_eq!(worktree_discard_from_command(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_discard_command_is_never_read_as_another_operation() {
+        for command in ["git branch -D feature", "git worktree remove ../wt"] {
+            assert_eq!(branch_delete_from_command(command), None, "{command}");
+            assert_eq!(merge_from_command(command, "master"), None, "{command}");
+            assert_eq!(rebase_from_command(command, "master"), None, "{command}");
+        }
     }
 }

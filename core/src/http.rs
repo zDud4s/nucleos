@@ -11786,7 +11786,7 @@ mod tests {
         let (status, listed) = reach_request(state, "GET", "/vcs/declarable-ops", None).await;
         assert_eq!(status, StatusCode::OK);
         let served = listed.as_array().unwrap();
-        assert_eq!(served.len(), 7, "{listed}");
+        assert_eq!(served.len(), 8, "{listed}");
 
         let mut names: Vec<&str> = served
             .iter()
