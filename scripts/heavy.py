@@ -13,7 +13,11 @@ priority; the head of the queue (priority, then arrival) is admitted by the admi
 (`NUCLEOS_HEAVY_ADMISSION`): `dynamic` (default) while fewer than NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS (default 12; ceiling also limited by RAM: total/6 GB, floor 4) jobs are held
 and the live probe shows room (free RAM, default min(10 GB, a quarter of total), idle cores, and
 a settle window since the last admission when that room is close to the floors),
-or nothing is held; an unreadable probe falls back to `static`, the held weights plus its own
+or nothing is held; and at most NUCLEOS_HEAVY_SUITE_CAP (default 3, 0 = off, never above the
+held-jobs ceiling) full test suites (unfiltered `cargo nextest`/`cargo test` over several crates
+or the workspace) are held, counted for their whole run, test phase included (rule `suite_cap`,
+shown on the 30 s stderr line and in `status`): they are process/git/disk bound, so the idle-CPU
+probe cannot see them; an unreadable probe falls back to `static`, the held weights plus its own
 fitting the capacity (`NUCLEOS_HEAVY_CAPACITY`, default 4; setting it forces `static`);
 `shadow` decides as static and only logs the cost model's opinion. Underneath it sits the
 runtime: process liveness (pid + creation time), the directory mutex, running the child
@@ -860,10 +864,13 @@ def _disk_sample(hc, directory: Path, force: bool = False) -> dict | None:
         return None
 
 
-def _wait_line(waited_s: float, position: int, hold: float | None) -> str:
+def _wait_line(waited_s: float, position: int, hold: float | str | None) -> str:
     """The 30 s stderr line of a queued request; `hold` is the disk busy % while the head is
-    held by the disk rule, else None."""
-    why = f"; disk busy {hold:.0f}%" if hold is not None else ""
+    held by the disk rule, or the text of the suite-cap rule, else None."""
+    if isinstance(hold, str):
+        why = f"; {hold}"
+    else:
+        why = f"; disk busy {hold:.0f}%" if hold is not None else ""
     return f"heavy: waiting {int(waited_s)}s, position {position} in the queue{why}\n"
 
 
@@ -978,7 +985,9 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
         if dyn:
             try:
                 ok, adm = hc.dynamic_fit(n, p, 0.0, hc.dynamic_max_jobs(p), True, disk=dk,
-                                         held_pred_cores=hc.held_pred_cores(reserve))
+                                         held_pred_cores=hc.held_pred_cores(reserve),
+                                         head_cls=r.get("cls"),
+                                         suites_held=hc.held_suites(reserve))
             except Exception:
                 break
             if not ok:
@@ -1189,12 +1198,17 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                             held_pred = hc.held_pred_cores(held_ents)
                             fit, adm = hc.dynamic_fit(len(held_recs), pr, since,
                                                       hc.dynamic_max_jobs(pr), static_fit,
-                                                      disk=dk, held_pred_cores=held_pred)
+                                                      disk=dk, held_pred_cores=held_pred,
+                                                      head_cls=rec.get("cls"),
+                                                      suites_held=hc.held_suites(held_ents))
                         except Exception:
                             fit, adm = static_fit, None
                         # Why the head is waiting, for the 30 s stderr line below.
-                        hold = (adm.get("disk_busy_pct")
-                                if (not fit and adm and adm.get("rule") == "disk") else None)
+                        hold = None
+                        if not fit and adm and adm.get("rule") == "disk":
+                            hold = adm.get("disk_busy_pct")
+                        elif not fit and adm and adm.get("rule") == "suite_cap":
+                            hold = f"suite cap {adm.get('suites_held')}/{adm.get('suite_cap')}"
                         if fit and adm:
                             rec["adm"] = adm
                         if not fit and adm:
@@ -4339,6 +4353,13 @@ def cmd_status() -> int:
             print(f"disk: no sample  threshold 0% ({gate})")
     except Exception as exc:
         print(f"disk: unreadable ({exc})")
+    try:
+        hc = _cost_mod()
+        cap_n = hc.suite_cap()
+        state = "off" if cap_n <= 0 else f"rule suite_cap, max {cap_n}"
+        print(f"suites: {hc.held_suites(held)} held  ({state})")
+    except Exception as exc:
+        print(f"suites: unreadable ({exc})")
     light_runs = _entries(d / "light", reap=False)
     print(f"light: {len(light_runs)}")
     for f, rec in light_runs:
