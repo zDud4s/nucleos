@@ -303,9 +303,9 @@ pub const OPTIMIZE_FIRST_DELAY: std::time::Duration = std::time::Duration::from_
 /// How often `PRAGMA optimize` runs after the first time.
 pub const OPTIMIZE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
-/// Rows `PRAGMA optimize` samples per index (`analysis_limit`), which bounds its cost on a
-/// multi-gigabyte database.
-const ANALYSIS_LIMIT: i64 = 400;
+/// Sets the rows `PRAGMA optimize` samples per index (`analysis_limit` = 400), which bounds its
+/// cost on a multi-gigabyte database. A literal, since sqlx refuses a formatted SQL string.
+const ANALYSIS_LIMIT_SQL: &str = "PRAGMA analysis_limit = 400";
 
 /// Runs `PRAGMA wal_checkpoint(<mode>)` and returns the frames now in the log. `truncate` picks
 /// TRUNCATE, otherwise PASSIVE (which never blocks a reader or a writer).
@@ -325,9 +325,7 @@ pub async fn checkpoint_wal(pool: &SqlitePool, truncate: bool) -> Result<i64, sq
 pub async fn optimize_planner(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     // One connection for both: `analysis_limit` is per connection.
     let mut conn = pool.acquire().await?;
-    sqlx::query(&format!("PRAGMA analysis_limit = {ANALYSIS_LIMIT}"))
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(ANALYSIS_LIMIT_SQL).execute(&mut *conn).await?;
     sqlx::query("PRAGMA optimize").execute(&mut *conn).await?;
     Ok(())
 }
