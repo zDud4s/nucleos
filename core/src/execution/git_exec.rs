@@ -4566,7 +4566,7 @@ integration_steps:
         };
         let reverted = match executor
             .execute(&request(Op::Revert {
-                merge_sha: red.clone(),
+                merge_sha: crate::execution::vcs::CommitSha::from(red.as_str()),
                 target: "integ".into(),
             }))
             .await
