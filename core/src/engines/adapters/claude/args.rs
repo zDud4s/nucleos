@@ -171,6 +171,27 @@ pub fn settings_args(cwd: &std::path::Path) -> Vec<String> {
 /// The full `claude` argument vector for one run. Pure, so the flags that decide what a run can
 /// reach are asserted in tests instead of inspected on a live process.
 pub fn cli_args(request: &RunRequest, model: &str) -> Vec<String> {
+    cli_args_with(request, model, false)
+}
+
+/// Whether a launch gets the lean profile: the setting is on and the turn is not owner-typed.
+pub fn lean_wanted(setting_on: bool, user_turn: bool) -> bool {
+    setting_on && !user_turn
+}
+
+/// [`lean_wanted`] for the launch running on this task: owner turns are marked the same way the
+/// limit brake marks them (`limit_brake::as_user_turn`), and the setting is read from the snapshot.
+pub fn lean_for_launch(setting_on: bool) -> bool {
+    lean_wanted(
+        setting_on,
+        crate::execution::runs::limit_brake::is_user_turn(),
+    )
+}
+
+/// [`cli_args`] plus, when `lean`, the flags that keep the owner's user-level settings (plugins,
+/// hooks) out of the run. Never `--bare`: it skips the keychain and OAuth runs die "Not logged in".
+/// Project/local settings, the daemon's `--settings <file>` and the strict project MCP config stay.
+pub fn cli_args_with(request: &RunRequest, model: &str, lean: bool) -> Vec<String> {
     // The request wins: the runner is built once at startup, the request is made per run, so the
     // reverse ordering would leave a per-run choice unexpressible.
     let model = request.model.as_deref().unwrap_or(model);
@@ -276,6 +297,10 @@ pub fn cli_args(request: &RunRequest, model: &str) -> Vec<String> {
     // CLI is pointed at it. Only when it exists: a run nobody wired has nothing to point at.
     if let Some(cwd) = &request.cwd {
         args.extend(settings_args(cwd));
+    }
+    if lean {
+        args.push("--setting-sources".to_string());
+        args.push("project,local".to_string());
     }
     if let Some(path) = &request.mcp_config {
         args.push("--mcp-config".to_string());
