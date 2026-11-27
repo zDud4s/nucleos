@@ -293,6 +293,19 @@ pub fn wake(state: &AppState, channel: &str) {
     state.channels.outbox.waiter(channel).notify_waiters();
 }
 
+/// Stable name for B.8 callers (`replies.rs`, `post_system`, hello): same as [`wake`].
+pub fn wake_channel(state: &AppState, channel: &str) {
+    wake(state, channel);
+}
+
+/// `hello` plus the wake: leased rows go back to `pending` and a waiter already parked on the
+/// channel sees them at once. Registry callers use this instead of `release_all` + `wake`.
+pub async fn release_all_and_wake(state: &AppState, channel: &str) -> sqlx::Result<u64> {
+    let released = release_all(&state.pool, channel).await?;
+    wake_channel(state, channel);
+    Ok(released)
+}
+
 /// Inside the caller's transaction (`access::forget`): every `pending` or `leased` action of
 /// `channel` addressed to a conversation that is no longer allowed becomes `failed` with reason
 /// `revoked`. Allowed = a remaining `channel_identities.conversation_ref` or one of
@@ -1307,6 +1320,31 @@ mod tests {
         wake(&state, "fake");
         let woke = tokio::time::timeout(std::time::Duration::from_secs(60), notified).await;
         assert!(woke.is_ok());
+    }
+
+    #[tokio::test]
+    async fn wake_channel_and_release_wake_an_armed_waiter() {
+        let state = crate::channels::testkit::state().await;
+        let notify = state.channels.outbox.waiter("fake");
+        let mut notified = std::pin::pin!(notify.notified());
+        notified.as_mut().enable();
+        wake_channel(&state, "fake");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(60), notified)
+                .await
+                .is_ok()
+        );
+
+        let leased = insert(&state.pool, "fake", "leased", 1).await;
+        let mut notified = std::pin::pin!(notify.notified());
+        notified.as_mut().enable();
+        assert_eq!(release_all_and_wake(&state, "fake").await.unwrap(), 1);
+        assert_eq!(row(&state.pool, leased).await.0, "pending");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(60), notified)
+                .await
+                .is_ok()
+        );
     }
 
     // ---- the routes (RB) ------------------------------------------------------------------
