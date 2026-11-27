@@ -308,6 +308,17 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     vcs_request_settled: { tone: "info", label: "git request no longer needs you" },
     vcs_resolution_started: { tone: "info", label: "conflict resolution started" },
     vcs_resolution_cancelled: { tone: "off", label: "conflict resolution stopped" },
+    // `Op::Discard` (`execution/git_exec/discard.rs`): a refusal touched nothing; a discard saved the work under
+    // `refs/nucleos/discarded/` first, and says so when the branch was ahead of its base.
+    vcs_discard_refused: { tone: "paused", label: "discard refused" },
+    vcs_discard: { tone: "info", label: "branch discarded" },
+    vcs_discard_ahead: { tone: "info", label: "discarded branch was ahead" },
+    // The worktree GC prunes old `refs/nucleos/discarded/` refs (`execution/worktree/gc.rs`): a fact.
+    discarded_refs_pruned: { tone: "info", label: "discarded refs pruned" },
+    // A stuck tree whose spec master already meets is closed as superseded (`spec_backlog/stuck_audit.rs`): a fact.
+    spec_tree_superseded: { tone: "info", label: "stuck tree superseded" },
+    // A tree waits for the owner (`tree_job/owner_notice.rs`): a question put to the reader.
+    tree_needs_owner: { tone: "pending", label: "tree needs you" },
     vcs_resolution_discarded: { tone: "danger", label: "resolution discarded changes" },
     land_resolution_failed: { tone: "danger", label: "resolution could not be landed" },
     postgate_red: { tone: "danger", label: "target went red after a merge" },
