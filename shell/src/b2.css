@@ -118,12 +118,12 @@
   background: var(--accent);
 }
 
-/* A count that summons wears the pending tone, solid, as the board's pill. */
+/* A count that summons wears the accent, solid, as the board's pill. */
 .nav-badge {
   min-width: 1.125rem;
   height: 1.125rem;
-  background: var(--tone-pending-fg);
-  color: var(--bg);
+  background: var(--accent);
+  color: var(--accent-ink);
   font-weight: var(--weight-semibold);
 }
 
