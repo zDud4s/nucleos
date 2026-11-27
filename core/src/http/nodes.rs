@@ -103,15 +103,19 @@ fn required(field: &str, value: Option<String>) -> Result<String, Refusal> {
     value.ok_or_else(|| refuse(StatusCode::BAD_REQUEST, format!("{field} is required")))
 }
 
-fn depth_refusal_message(refusal: DepthRefusal) -> &'static str {
-    match refusal {
+/// What a refused opener does instead: the work stays in the node and the excess is reported.
+const DEGRADE_HINT: &str = "do it as a leaf and note the excess";
+
+fn depth_refusal_message(refusal: DepthRefusal) -> String {
+    let message = match refusal {
         DepthRefusal::SameScopeAsParent => "child has the same scope as its parent",
         DepthRefusal::SingleChildChain => {
             "child has the same scope as its parent and would only extend the chain"
         }
         DepthRefusal::RepeatedGoal => "child repeats the goal of an ancestor (repeated goal)",
         DepthRefusal::TreeNodeCeiling => "tree has reached its node ceiling",
-    }
+    };
+    format!("{message}; {DEGRADE_HINT}")
 }
 
 /// Builds the root-first ancestor chain required by the structural opening guard.
