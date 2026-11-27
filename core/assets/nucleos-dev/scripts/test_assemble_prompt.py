@@ -76,6 +76,21 @@ class AssemblePrompt(unittest.TestCase):
         self.assertIn("mcp__nucleos__record", r.stdout)
         self.assertNotIn("." + "ai/", r.stdout)
 
+    def test_execute_dispatch_names_the_model_from_models_yaml(self):
+        # Without `model=` the spawn inherits the controller's session model, not `execute.model`.
+        args = ("--packet", ".nucleos/workflow/packets/execute.md", "--memory-tags", "workflow")
+        (self.state / "models.yaml").write_text(
+            "session: {tool: claude, model: claude-opus-5-5}\n"
+            "execute: {tool: claude, model: claude-sonnet-5-5, mode: agent}\n", encoding="utf-8")
+        r = self.run_script(*args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("subagent_type=wf-executor, model=sonnet)", r.stdout)
+
+    def test_dispatch_without_models_yaml_names_no_model(self):
+        r = self.run_script("--packet", ".nucleos/workflow/packets/execute.md", "--memory-tags", "workflow")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("subagent_type=wf-executor)", r.stdout)
+
     def test_a_tag_outside_the_vocabulary_stops(self):
         r = self.run_script("--packet", ".nucleos/workflow/packets/execute.md", "--memory-tags", "nope")
         self.assertEqual(r.returncode, 2)
