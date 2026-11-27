@@ -1398,6 +1398,9 @@ def drop_token_weight(directory: Path, me_ctime) -> bool:
         return False
 
 
+_FMT_LIGHT_ENTRY = {"n": 0, "mem_mb": 300.0, "run_s": 10.0, "cores": 1.0, "light": True}
+
+
 def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: str,
                    warm: bool) -> bool:
     """Start a proven-small class without a token while the budget is full. On True the run
@@ -1406,17 +1409,22 @@ def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: s
     which leaves the request in the ordinary queue. The light lane is not disk-gated: it only
     runs proven-small, non-build classes, which write little."""
     try:
-        if warm or kind == "cargo" or _is_cargo(argv):
+        # `cargo fmt` is the one cargo command admitted: it needs no target dir (it leases no
+        # slot) and runs a few seconds, but behind suites it timed out leaf agents on the token.
+        fmt = _cargo_subcommand(argv) == "fmt"
+        if warm or (not fmt and (kind == "cargo" or _is_cargo(argv))):
             return False
-        if verdict is not None and getattr(verdict, "kind", None) == "cargo":
+        if not fmt and verdict is not None and getattr(verdict, "kind", None) == "cargo":
             return False
         hc = _cost_mod()
         cls = rec.get("cls")
         if hc is None or not hc.light_enabled() or not isinstance(cls, str) or not cls:
             return False
-        if cls.split("|", 1)[0] == "cargo":
+        if not fmt and cls.split("|", 1)[0] == "cargo":
             return False
         entry = hc.light_entry(hc.load_light(directory), cls)
+        if entry is None and fmt:
+            entry = dict(_FMT_LIGHT_ENTRY)  # nothing learned yet: rustfmt is small by nature
         if entry is None:
             return False
         p = hc.probe()
