@@ -94,7 +94,8 @@ fn tampered_gate_script(
             (Ok(_), Ok(_)) => {
                 return Some(format!(
                     "gate script `{relative}` differs from the project root's copy; the run modified \
-                     the command that measures it"
+                     the command that measures it (compared against {})",
+                    crate::gate_trunk::compared_references(project_root, worktree)
                 ));
             }
             (Err(error), _) => {
