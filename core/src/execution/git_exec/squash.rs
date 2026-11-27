@@ -369,7 +369,10 @@ mod tests {
         assert!(!squash_applies("tree/feat", "master"), "the trunk landing");
         assert!(!squash_applies("tree/job/leaf", "master"));
         assert!(!squash_applies("tree/job/leaf", "main"));
-        assert!(!squash_applies("tree/job/leaf", "tree/job/other"), "leaf into leaf");
+        assert!(
+            !squash_applies("tree/job/leaf", "tree/job/other"),
+            "leaf into leaf"
+        );
         assert!(!squash_applies("feat/x", "tree/feat"));
     }
 

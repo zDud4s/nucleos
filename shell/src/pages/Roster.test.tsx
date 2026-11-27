@@ -180,7 +180,7 @@ describe("the roster", () => {
 
     // The count, where the items are waiting, then the word a reader with no column head hears.
     expect(within(card("asking")).getByText("3")).toBeTruthy();
-    expect(within(card("asking")).getByText("2 proposals and 1 shadow decision")).toBeTruthy();
+    expect(within(card("asking")).queryByText(/proposal|shadow decision/)).toBeNull();
     expect(within(card("asking")).getByText("to review")).toBeTruthy();
     expect(within(card("asking")).getByText("Open")).toBeTruthy();
 
@@ -216,12 +216,12 @@ describe("the roster", () => {
     expect(within(card("bare")).queryByText("passed")).toBeNull();
   });
 
-  it("says the bare total to review when the daemon gave no split", async () => {
+  it("says the bare total to review", async () => {
     await openRoster([fine("asking", { open_review_items: 5 })]);
     await screen.findByRole("region", { name: "Needs you" });
     expect(within(card("asking")).getByText("5")).toBeTruthy();
     expect(within(card("asking")).getByText("to review")).toBeTruthy();
-    // No split to give: nothing is claimed about proposals or shadow decisions.
+    // Nothing is claimed about proposals or shadow decisions.
     expect(within(card("asking")).queryByText(/proposal|shadow decision/)).toBeNull();
   });
 
