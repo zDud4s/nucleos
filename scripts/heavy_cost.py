@@ -617,6 +617,73 @@ def disk_threshold() -> float:
     return v if v >= 0 else 90.0
 
 
+DEFAULT_SUSTAINED_PCT = 80.0
+DEFAULT_SUSTAINED_N = 4
+DEFAULT_SUSTAINED_S = 60.0
+HIST_NAME = "disk_hist.json"
+
+
+def disk_sustained(disk, now=None) -> float | None:
+    """The lowest busy % of the recent samples when the disk has been busy above the SUSTAINED
+    threshold in at least N consecutive recent samples, else None. `disk["hist"]` is a list of
+    [ts, busy_pct] (or bare busy numbers: always recent), oldest first, kept by disk_probe.
+    Tunables: NUCLEOS_HEAVY_DISK_SUSTAINED_PCT (default 80; 0 = off),
+    NUCLEOS_HEAVY_DISK_SUSTAINED_N (default 4 samples), NUCLEOS_HEAVY_DISK_SUSTAINED_S (default
+    60: samples older than this are ignored). Heavy admission only; never raises."""
+    try:
+        if not isinstance(disk, dict):
+            return None
+        try:
+            thr = float(os.environ.get("NUCLEOS_HEAVY_DISK_SUSTAINED_PCT", ""))
+            if thr < 0:
+                thr = DEFAULT_SUSTAINED_PCT
+        except ValueError:
+            thr = DEFAULT_SUSTAINED_PCT
+        if thr <= 0:
+            return None
+        n = int(_env_pos("NUCLEOS_HEAVY_DISK_SUSTAINED_N", float(DEFAULT_SUSTAINED_N)))
+        win = _env_pos("NUCLEOS_HEAVY_DISK_SUSTAINED_S", DEFAULT_SUSTAINED_S)
+        t = time.time() if now is None else now
+        vals: list[float] = []
+        for e in disk.get("hist") or []:
+            if isinstance(e, (list, tuple)) and len(e) == 2:
+                ts, b = e
+                if not _num(ts) or t - ts > win:
+                    continue
+            else:
+                b = e
+            if _num(b):
+                vals.append(float(b))
+        tail = vals[-max(1, n):]
+        if len(tail) >= max(1, n) and min(tail) >= thr:
+            return min(tail)
+        return None
+    except Exception:
+        return None
+
+
+def _record_hist(cache_dir, s: dict, now: float) -> None:
+    """Append sample `s` to disk_hist.json in `cache_dir` (last 20 samples within 5 minutes) and
+    set s["hist"]. Best effort (concurrent writers may drop a sample)."""
+    try:
+        path = Path(cache_dir) / HIST_NAME
+        try:
+            h = json.loads(path.read_text(encoding="utf-8"))
+            h = [e for e in h if isinstance(e, list) and len(e) == 2 and _num(e[0])
+                 and _num(e[1]) and 0 <= now - e[0] <= 300] if isinstance(h, list) else []
+        except Exception:
+            h = []
+        if _num(s.get("busy_pct")):
+            h.append([now, s["busy_pct"]])
+        h = h[-20:]
+        s["hist"] = h
+        tmp = path.with_name(f"{HIST_NAME}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(h), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 def disk_saturated(disk) -> float | None:
     """The disk's busy percentage when `disk` (a disk_probe record) says it is saturated, else
     None. Saturated means busy_pct >= disk_threshold() (NUCLEOS_HEAVY_DISK_BUSY_PCT, default 90,
@@ -626,10 +693,13 @@ def disk_saturated(disk) -> float | None:
     try:
         if not isinstance(disk, dict):
             return None
+        sus = disk_sustained(disk)
         thr = disk_threshold()
         busy = disk.get("busy_pct")
         if thr <= 0 or not _num(busy) or busy < thr:
-            return None
+            return sus
+        if sus is not None:
+            return max(sus, busy)
         qthr = _env_pos("NUCLEOS_HEAVY_DISK_QUEUE", 0.0)
         if qthr > 0:
             q = disk.get("queue")
@@ -673,6 +743,7 @@ def disk_probe(cache_dir=None, paths=(), now=None) -> dict | None:
                 pass
         s = _win_disk_sample(list(paths), _env_pos("NUCLEOS_HEAVY_DISK_WINDOW_S", 1.0))
         if s is not None and cache is not None:
+            _record_hist(cache_dir, s, time.time())
             try:
                 tmp = cache.with_name(f"disk.json.{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(s), encoding="utf-8")
@@ -697,12 +768,84 @@ MIN_DYNAMIC_MAX_JOBS = 4
 SETTLE_ALWAYS_HELD = 8
 
 
+def heavy_state_dir() -> Path:
+    """The heavy broker's state dir: NUCLEOS_HEAVY_DIR, else ~/.nucleos/heavy."""
+    override = os.environ.get("NUCLEOS_HEAVY_DIR")
+    if override:
+        return Path(override)
+    return Path.home() / ".nucleos" / "heavy"
+
+
+CONFIG_NAME = "config.json"
+_CONFIG_CACHE: dict = {}  # path -> (mtime_ns, size, parsed dict)
+
+
+def read_config(directory=None) -> dict:
+    """The broker-side config `directory/config.json` (default: the state dir), a JSON object.
+    Re-read when its mtime/size changes (a stat per call otherwise). Missing, unreadable,
+    corrupt or not an object: {} (never raises)."""
+    try:
+        path = Path(directory) / CONFIG_NAME if directory else heavy_state_dir() / CONFIG_NAME
+        key = str(path)
+        try:
+            st = os.stat(path)
+        except OSError:
+            _CONFIG_CACHE.pop(key, None)
+            return {}
+        sig = (st.st_mtime_ns, st.st_size)
+        hit = _CONFIG_CACHE.get(key)
+        if hit and hit[0] == sig:
+            return hit[1]
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        _CONFIG_CACHE[key] = (sig, data)
+        return data
+    except Exception:
+        return {}
+
+
+def write_config(updates: dict, directory=None) -> dict:
+    """Merge `updates` into config.json (a None value removes the key); atomic. Returns the
+    new config. A corrupt existing file is replaced."""
+    d = Path(directory) if directory else heavy_state_dir()
+    cfg = dict(read_config(d))
+    for k, v in updates.items():
+        if v is None:
+            cfg.pop(k, None)
+        else:
+            cfg[k] = v
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / CONFIG_NAME
+    tmp = path.with_name(f"{CONFIG_NAME}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+    _CONFIG_CACHE.pop(str(path), None)
+    return cfg
+
+
+def config_max_jobs(directory=None) -> int | None:
+    """`max_jobs` from config.json when it is an int >= 1 (bools and garbage ignored), else None."""
+    v = read_config(directory).get("max_jobs")
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+        return v
+    return None
+
+
 def dynamic_max_jobs(p=None) -> int:
-    """Ceiling on held jobs in dynamic admission. NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS (an int >= 1)
-    is used verbatim. Otherwise the default 12, limited by RAM when the probe `p` carries a usable
+    """Ceiling on held jobs in dynamic admission. Precedence: (1) `max_jobs` in the broker's
+    config.json (state dir; an int >= 1; re-read on change, so it reaches already-running
+    requesters); (2) NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS (an int >= 1) verbatim; (3) the default 12,
+    limited by RAM when the probe `p` carries a usable
     total: one job budgets CEILING_JOB_BUDGET_MB (6 GB), floor 4, so a 64 GB machine gets 11
-    and one up to 24 GB stays at 4. Garbage or a value below 1 takes the default path: a zero ceiling would
-    deadlock the queue."""
+    and one up to 24 GB stays at 4. Garbage or a value below 1 falls through to the next level:
+    a zero ceiling would deadlock the queue."""
+    cv = config_max_jobs()
+    if cv is not None:
+        return cv
     try:
         v = int(os.environ.get("NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS", ""))
         if v >= 1:
