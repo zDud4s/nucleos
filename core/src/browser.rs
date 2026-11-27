@@ -1260,43 +1260,6 @@ pub async fn close_with_reason(
     }
 }
 
-/// Close the open sessions of a chat that has just been archived: those it owns directly and those
-/// opened by a run of that chat (the `panel::owner_of` rule). Spec agente-de-browser-ligado §5,
-/// criterion 20 — an archived conversation leaves no agent tab behind. Returns how many closed.
-///
-/// One session failing to close does not stop the others: the row is closed in any case and the
-/// error is logged.
-pub async fn close_sessions_of_archived_chat(
-    pool: &SqlitePool,
-    runtime: &BrowserRuntime,
-    chat_id: &str,
-    now: &str,
-) -> sqlx::Result<usize> {
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM browser_sessions
-          WHERE closed_at IS NULL
-            AND (owner_chat_id = ?1
-                 OR (COALESCE(owner_chat_id, '') = ''
-                     AND run_id IN (SELECT id FROM runs WHERE chat_id = ?1)))
-          ORDER BY opened_at",
-    )
-    .bind(chat_id)
-    .fetch_all(pool)
-    .await?;
-    let mut closed = 0;
-    for id in ids {
-        match close_with_reason(pool, runtime, id, "owner-archived", now).await {
-            Ok(true) => closed += 1,
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(chat = chat_id, session = id, %error, "an archived chat's session did not close cleanly");
-                closed += 1;
-            }
-        }
-    }
-    Ok(closed)
-}
-
 /// Retire every open session, because the process holding them went away.
 ///
 /// Spec §9.1: the sidecar restarting costs every live session and nothing durable. What would be
