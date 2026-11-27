@@ -528,6 +528,7 @@ async fn top_leaks(
             limit: SUMMARY_SCAN,
             cursor: None,
         },
+        None,
     )
     .await?;
     let mut by_rule: std::collections::BTreeMap<String, LeakSummary> = Default::default();
