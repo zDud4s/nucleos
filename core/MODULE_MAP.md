@@ -241,6 +241,7 @@ the contract, not a snapshot.
 | `execution/job/tests_account_limit.rs` | Database-level tests of account-aware job retry: switching to another account and parking until the earliest reset. |
 | `execution/job/tests_agent_launcher.rs` | Database-level tests of the default agent launcher through a real context. |
 | `execution/job/tests_command_nodes.rs` | Database-level tests of command nodes in the job engine. |
+| `execution/job/tests_store_migration.rs` | Database-level test of migration 0229, which turns `job_items` into `job_nodes`, on a database filled with old-shaped rows. |
 | `execution/job/tests_plan_landing.rs` | Database-level tests of plan landing and replan in the job engine. |
 | `execution/job/tests_start_snapshot.rs` | Database-level tests of the graph snapshot taken at job start. |
 | `execution/job/tests_walk_state_parity.rs` | Database-level tests of walk state parity with the legacy reading. |
