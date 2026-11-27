@@ -141,6 +141,20 @@ PHASE_COCKPIT = {
 
 ENTRY = re.compile(r"^- (\d{4}-\d{2}-\d{2}) \[([a-z-]+)\]")
 
+# Where each phase's model sits in `<state_dir>/models.yaml`. The tree phases have no entry there.
+PHASE_MODEL_KEY = {
+    "plan": ("plan",),
+    "execute": ("execute",),
+    "review": ("review",),
+    "rescue": ("rescue",),
+    "maintenance": ("maintenance",),
+    "bootstrap": ("bootstrap",),
+    "red": ("execute",),
+    "green": ("execute",),
+    "refactor": ("execute",),
+    "synthesize": ("run_pipeline", "synthesize"),
+}
+
 # A Read with no explicit range stops at 2000 lines. An archive longer than that would be
 # silently truncated for the phase while the sha still matched the whole file -- the manifest
 # would be honest and the cockpit would not have what it claims. Refuse instead.
@@ -157,6 +171,26 @@ def load_contract() -> dict:
     except ImportError:  # pragma: no cover - PyYAML ships with the toolchain here
         raise Stop("PyYAML is required to read prompt-contract.yaml")
     return yaml.safe_load(CONTRACT.read_bytes().decode("utf-8"))
+
+
+def phase_model(phase: str) -> str | None:
+    """The `model=` family models.yaml sets for a Claude phase, or None when it sets none.
+
+    Agent-mode dispatch is prose: models.yaml reaches the spawn only if the controller passes
+    `model=`, and a cockpit with no `model:` otherwise inherits the controller's session model.
+    Printing the value beside the prompt keeps it in front of the controller. Fails open.
+    """
+    try:
+        import yaml
+        entry = yaml.safe_load((STATE / "models.yaml").read_bytes().decode("utf-8"))
+        for key in PHASE_MODEL_KEY[phase]:
+            entry = entry[key]
+        if entry["tool"] != "claude":
+            return None
+        found = re.search(r"\b(sonnet|opus|haiku)\b", entry["model"])
+    except Exception:
+        return None
+    return found.group(1) if found else None
 
 
 def read(path: Path) -> str:
@@ -492,7 +526,9 @@ def main() -> int:
         print("dispatch (dispatcher mode -- the archive IS the stdin file):")
         print(f"  cat {rel} | <tool command>")
     else:
-        print(f"dispatch (agent mode -- subagent_type={PHASE_COCKPIT[args.phase]}), "
+        family = phase_model(args.phase)
+        model = f", model={family}" if family else ""
+        print(f"dispatch (agent mode -- subagent_type={PHASE_COCKPIT[args.phase]}{model}), "
               f"prompt parameter:")
         print()
         print(f"Your entire job for this phase is in `{rel}`.")
