@@ -622,6 +622,8 @@ pub struct QueueDepth {
     /// Age in seconds of the oldest queued unit, `None` when nothing is queued.
     pub oldest_queued_age_secs: Option<i64>,
     pub running: i64,
+    /// Rows the last worktree sweep expired.
+    pub expired_last_sweep: u64,
 }
 
 /// Queued units by priority, the age of the oldest one and the running count (a read only).
@@ -645,7 +647,79 @@ pub async fn queue_depth(pool: &SqlitePool, now_ms: i64) -> sqlx::Result<QueueDe
         queued_by_priority: by_priority,
         oldest_queued_age_secs: oldest.map(|ms| ((now_ms - ms) / 1000).max(0)),
         running,
+        expired_last_sweep: LAST_SWEEP_EXPIRED.load(std::sync::atomic::Ordering::Relaxed),
     })
+}
+
+/// How many rows the last `expire_vanished_worktrees` pass ended, for `queue_depth`.
+static LAST_SWEEP_EXPIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The most rows one worktree sweep ends; the rest wait for the next pass, so a huge backlog never
+/// holds the write lock for long.
+const MAX_EXPIRED_PER_SWEEP: usize = 200;
+
+/// Whether `worktree` is certainly gone. Only a definite `NotFound` on an absolute path says so: an
+/// empty or relative path, a permission error or any other I/O error is "unknown", and unknown
+/// never expires a row.
+fn worktree_is_gone(worktree: &str) -> bool {
+    let path = Path::new(worktree);
+    if worktree.trim().is_empty() || !path.is_absolute() {
+        return false;
+    }
+    matches!(
+        std::fs::metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Ends every `queued` row whose worktree no longer exists on disk as `errored`, so rows left by
+/// trees that were removed stop sorting ahead of live work. Returns the ids ended.
+///
+/// Idempotent (a second pass finds nothing), read-only when nothing matches (so the executor's
+/// frequent pass takes no write lock), and fail-safe: a row whose path cannot be judged is kept,
+/// and the `UPDATE` is conditioned on `status = 'queued'`, so a `running` row, or one claimed
+/// between the read and the write, is never touched.
+pub async fn expire_vanished_worktrees(pool: &SqlitePool) -> sqlx::Result<Vec<i64>> {
+    let rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, worktree FROM verify_runs WHERE status = 'queued'")
+            .fetch_all(pool)
+            .await?;
+    // Checked once per distinct path: a worktree usually has many queued units.
+    let mut gone: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let doomed: Vec<i64> = rows
+        .into_iter()
+        .filter(|(_, worktree)| {
+            *gone
+                .entry(worktree.clone())
+                .or_insert_with(|| worktree_is_gone(worktree))
+        })
+        .map(|(id, _)| id)
+        .take(MAX_EXPIRED_PER_SWEEP)
+        .collect();
+    if doomed.is_empty() {
+        LAST_SWEEP_EXPIRED.store(0, std::sync::atomic::Ordering::Relaxed);
+        return Ok(doomed);
+    }
+    let finished_at = chrono::Utc::now().to_rfc3339();
+    let mut ended = Vec::with_capacity(doomed.len());
+    for id in doomed {
+        let result = sqlx::query(
+            "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ? \
+             WHERE id = ? AND status = 'queued'",
+        )
+        .bind(&finished_at)
+        .bind("expired:orphan: the worktree this verification was queued for no longer exists")
+        .bind(id)
+        .execute(pool)
+        .await;
+        match result {
+            Ok(done) if done.rows_affected() > 0 => ended.push(id),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, id, "verify: cannot expire a queued unit"),
+        }
+    }
+    LAST_SWEEP_EXPIRED.store(ended.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    Ok(ended)
 }
 
 /// One row as a reader sees it.
@@ -1412,6 +1486,75 @@ mod tests {
         // Half the deadline: a write would sit on the lock until the deadline (or fail), a read would not.
         assert!(started.elapsed() < std::time::Duration::from_secs(15));
         holder.execute("ROLLBACK").await.unwrap();
+    }
+
+    async fn queue_in(pool: &SqlitePool, worktree: &str, priority: i64, at_ms: i64) -> i64 {
+        let mut r = request(None, priority);
+        r.worktree = worktree.to_owned();
+        enqueue(pool, &r, at_ms).await.unwrap().id
+    }
+
+    #[tokio::test]
+    async fn expire_vanished_worktrees_ends_only_queued_rows_of_missing_paths() {
+        let pool = test_pool().await;
+        let live = std::env::temp_dir();
+        let live = live.to_str().unwrap();
+        let gone_dir = std::env::temp_dir().join("nucleos-verify-queue-gone-4801");
+        let _ = std::fs::remove_dir_all(&gone_dir);
+        let gone = gone_dir.to_str().unwrap();
+
+        let q_live = queue_in(&pool, live, 2, 100).await;
+        let q_gone = queue_in(&pool, gone, 2, 100).await;
+        let q_relative = queue_in(&pool, "relative/wt", 2, 100).await;
+        let running = queue_in(&pool, gone, 2, 100).await;
+        claim(&pool, running).await.unwrap().unwrap();
+
+        let ended = expire_vanished_worktrees(&pool).await.unwrap();
+
+        assert_eq!(ended, vec![q_gone]);
+        let state = get(&pool, q_gone).await.unwrap().unwrap();
+        assert_eq!(state.status, STATUS_ERRORED);
+        assert!(state.output_tail.unwrap().contains("expired"));
+        for id in [q_live, q_relative] {
+            assert_eq!(get(&pool, id).await.unwrap().unwrap().status, STATUS_QUEUED);
+        }
+        assert_eq!(
+            get(&pool, running).await.unwrap().unwrap().status,
+            STATUS_RUNNING,
+            "a running row is never touched"
+        );
+    }
+
+    #[tokio::test]
+    async fn expire_vanished_worktrees_is_idempotent() {
+        let pool = test_pool().await;
+        let gone = std::env::temp_dir().join("nucleos-verify-queue-gone-4802");
+        let _ = std::fs::remove_dir_all(&gone);
+        queue_in(&pool, gone.to_str().unwrap(), 2, 100).await;
+
+        assert_eq!(expire_vanished_worktrees(&pool).await.unwrap().len(), 1);
+        assert!(expire_vanished_worktrees(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn queue_depth_counts_by_priority_and_reports_the_oldest_age() {
+        let pool = test_pool().await;
+        assert_eq!(
+            queue_depth(&pool, 5_000)
+                .await
+                .unwrap()
+                .oldest_queued_age_secs,
+            None
+        );
+        queue_in(&pool, "/a", 0, 1_000).await;
+        queue_in(&pool, "/b", 2, 2_000).await;
+        queue_in(&pool, "/c", 2, 3_000).await;
+
+        let depth = queue_depth(&pool, 5_000).await.unwrap();
+
+        assert_eq!(depth.queued, 3);
+        assert_eq!(depth.queued_by_priority, vec![(0, 1), (2, 2)]);
+        assert_eq!(depth.oldest_queued_age_secs, Some(4));
     }
 
     #[test]
