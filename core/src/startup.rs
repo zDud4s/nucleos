@@ -22,7 +22,10 @@ pub(super) fn runs_scheduled_routine(machine: &config::MachineConfig) -> bool {
 /// over it would take away email, chats, runs and the autopilot itself because a picture could not
 /// be drawn. It is said out loud and then let go — the same shape [`crate::backup`] uses for a
 /// restore that could not be applied.
-pub(super) fn seeded_library() -> Option<std::path::PathBuf> {
+///
+/// A seed or a restore also leaves one feed line, so the person sees it where they look; failing
+/// to write that line is logged and let go like the seed itself.
+pub(super) async fn seeded_library(pool: &sqlx::SqlitePool) -> Option<std::path::PathBuf> {
     let root = workflows::library_root()?;
     match seed::seed(&root) {
         // The ordinary case, on every start after the first, and it says nothing.
@@ -32,20 +35,50 @@ pub(super) fn seeded_library() -> Option<std::path::PathBuf> {
                 name = seed::NAME,
                 version = seed::VERSION,
                 "seeded the built-in workflow"
+            );
+            seed_feed_line(
+                pool,
+                &format!(
+                    "Installed the built-in workflow {}/{}",
+                    seed::NAME,
+                    seed::VERSION
+                ),
             )
+            .await;
         }
         // The one case a person needs told: their disk changed under a name that means one thing.
-        Ok(seed::Seeded::Restored) => tracing::warn!(
-            name = seed::NAME,
-            version = seed::VERSION,
-            "the built-in workflow had been changed on disk and was restored; publish a new version \
-             to keep your own"
-        ),
+        Ok(seed::Seeded::Restored) => {
+            tracing::warn!(
+                name = seed::NAME,
+                version = seed::VERSION,
+                "the built-in workflow had been changed on disk and was restored; publish a new version \
+                 to keep your own"
+            );
+            seed_feed_line(
+                pool,
+                &format!(
+                    "The built-in workflow {}/{} had been changed on disk and was restored; publish a new version to keep your own",
+                    seed::NAME,
+                    seed::VERSION
+                ),
+            )
+            .await;
+        }
         Err(error) => {
             tracing::warn!(%error, "could not seed the built-in workflow; the library is short one")
         }
     }
     Some(root)
+}
+
+const WORKFLOW_SEEDED_KIND: &str = "workflow_seeded";
+
+async fn seed_feed_line(pool: &sqlx::SqlitePool, summary: &str) {
+    if let Err(error) =
+        crate::feed::append(pool, None, WORKFLOW_SEEDED_KIND, summary, None, None).await
+    {
+        tracing::warn!(%error, "could not write the built-in workflow feed line");
+    }
 }
 
 pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
