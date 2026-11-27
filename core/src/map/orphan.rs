@@ -44,7 +44,7 @@
 //! never **implements**. This hands over a fact and a hash; the owner judges, as §5 requires of
 //! everything else here.
 
-use crate::execution::git_exec::run_git;
+use crate::execution::git_exec::{CommandResult, run_git};
 use crate::map::join::{Citation, Evidence, citations, evidence};
 use crate::map::scanned;
 use serde::Serialize;
@@ -99,12 +99,14 @@ pub const WINDOW: usize = 1_000;
 /// [`Orphan::Unreadable`] about a repository that was merely cold. Twenty seconds clears that with
 /// room and is still short enough that whoever clicked gets a sentence rather than a window that
 /// never finishes.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "testkit")))]
 const PICKAXE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Tests only bound a hang: with the suite running in parallel on a saturated disk a throwaway
+/// Tests only bound a hang. `feature = "testkit"` as well as `cfg(test)`: the `http.rs` tests run
+/// in the binary crate, where this library is compiled WITHOUT `cfg(test)` and the production
+/// ceilings applied (ticket #176). With the suite running in parallel on a saturated disk a throwaway
 /// repository's pickaxe can outlast the production ceiling and turn into `Unreadable`.
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 const PICKAXE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long one blob read or one working-tree search is given.
@@ -113,12 +115,50 @@ const PICKAXE_TIMEOUT: Duration = Duration::from_secs(600);
 /// this repository's largest module measured 0.71 s in total, so this is ~70× the cost of the call
 /// it bounds; what it is really guarding is a git that has stopped answering, and by then the
 /// pickaxe's own deadline is the one doing the work.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "testkit")))]
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Tests only bound a hang; see the test variant of [`PICKAXE_TIMEOUT`].
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 const READ_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How many times one git call is tried before its failure is believed.
+const ATTEMPTS: u32 = 3;
+
+/// `run_git`, asked again when the first answer looks like the machine and not the repository.
+///
+/// **Why this exists (ticket #176).** Every failure this module cannot tell from a corrupt
+/// repository becomes [`Orphan::Unreadable`] for the whole answer: a spawn that errored, a non-zero
+/// exit from a repository `rev-parse` then calls fine. Under a saturated machine (the suite running
+/// in parallel, a virus scanner holding a freshly written object) both happen to perfectly good
+/// repositories, so a transient hiccup was reported as a verdict. A call that failed that way is
+/// repeated after a short, growing pause; only a failure that survives every attempt is reported.
+///
+/// `settled` says which `Ok` answers are final. A call for which a non-zero exit is a real answer
+/// (`git show` of a path that did not exist then) passes `|_| true` and is repeated only on `Err`.
+/// The cost on the healthy path is nil: the first settled answer returns.
+async fn run_git_settled(
+    root: &Path,
+    argv: &[&OsStr],
+    timeout: Duration,
+    settled: impl Fn(&CommandResult) -> bool,
+) -> Result<CommandResult, String> {
+    let mut attempt = 1;
+    loop {
+        let result = run_git(root, argv, timeout).await;
+        let final_answer = result.as_ref().is_ok_and(&settled);
+        if final_answer || attempt >= ATTEMPTS {
+            return result;
+        }
+        tracing::debug!(
+            root = %root.display(),
+            attempt,
+            "git did not give a settled answer; trying again"
+        );
+        tokio::time::sleep(Duration::from_millis(150 * u64::from(attempt))).await;
+        attempt += 1;
+    }
+}
 
 /// What marks a commit's line in the pickaxe's output.
 ///
@@ -399,7 +439,11 @@ async fn named_today(
         .collect();
     let borrowed: Vec<&OsStr> = argv.iter().map(OsString::as_os_str).collect();
 
-    let answer = match run_git(root, &borrowed, READ_TIMEOUT).await {
+    let answer = match run_git_settled(root, &borrowed, READ_TIMEOUT, |answer| {
+        answer.succeeded() || answer.exit_code == Some(1)
+    })
+    .await
+    {
         // Exit 1 is `git grep`'s way of saying nothing matched, which is an answer and not a
         // failure — the one place in this module where a non-zero exit is the good news.
         Ok(answer) if answer.exit_code == Some(1) => return Present::Named(Vec::new()),
@@ -464,7 +508,7 @@ async fn boundary(root: &Path, window: usize) -> Result<Option<String>, Orphan> 
         .map(|arg| OsStr::new(*arg))
         .collect();
 
-    match run_git(root, &argv, READ_TIMEOUT).await {
+    match run_git_settled(root, &argv, READ_TIMEOUT, CommandResult::succeeded).await {
         Ok(answer) if answer.succeeded() => {
             let edge = answer.stdout.trim();
             Ok(if edge.is_empty() {
@@ -536,7 +580,7 @@ async fn pickaxe(
         argv.push(OsStr::new(range));
     }
 
-    match run_git(root, &argv, PICKAXE_TIMEOUT).await {
+    match run_git_settled(root, &argv, PICKAXE_TIMEOUT, CommandResult::succeeded).await {
         Ok(answer) if answer.succeeded() => Ok(parse(&answer.stdout)),
         Ok(answer) => {
             tracing::warn!(
@@ -703,7 +747,8 @@ async fn blob(root: &Path, rev: &str, path: &str) -> Blob {
         .map(|arg| OsStr::new(*arg))
         .collect();
 
-    match run_git(root, &argv, READ_TIMEOUT).await {
+    // A non-zero exit is an answer here (the path was not there), so only an `Err` is repeated.
+    match run_git_settled(root, &argv, READ_TIMEOUT, |_| true).await {
         Ok(answer) if answer.succeeded() => Blob::Read(answer.stdout),
         Ok(_) => Blob::Absent,
         Err(reason) => {
@@ -726,7 +771,7 @@ async fn blob(root: &Path, rev: &str, path: &str) -> Blob {
 /// good repository that their project has none.
 async fn why_not(root: &Path) -> Present {
     let argv: Vec<&OsStr> = ["rev-parse", "--git-dir"].iter().map(OsStr::new).collect();
-    match run_git(root, &argv, READ_TIMEOUT).await {
+    match run_git_settled(root, &argv, READ_TIMEOUT, |_| true).await {
         Ok(answer) if answer.succeeded() => Present::Unreadable,
         Ok(_) => Present::NoRepository,
         Err(reason) => {

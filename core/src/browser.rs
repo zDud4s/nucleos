@@ -3122,6 +3122,47 @@ mod tests {
             .unwrap()
     }
 
+    /// Archiving a chat closes the sessions it owns and leaves other chats' sessions open.
+    #[tokio::test]
+    async fn archiving_a_chat_closes_only_that_chats_sessions() {
+        let db = TempDb::new().await;
+        let (runtime, _seen) = stub_embedded_sidecar("https://news.example.net/").await;
+        let mine = open_embedded_session(&db, &runtime, "https://news.example.net/").await;
+        set_owner_chat(&db.pool, mine.id, "chat-a").await.unwrap();
+        runtime.embedded.poll();
+        let (opened, ()) = tokio::join!(
+            open(
+                &db.pool,
+                &runtime,
+                embedded_ask("https://news.example.net/")
+            ),
+            shell_acks_the_open(&runtime)
+        );
+        let Opened::Session(other) = opened.expect("opens") else {
+            panic!("expected a session");
+        };
+        set_owner_chat(&db.pool, other.id, "chat-b").await.unwrap();
+
+        let closed = close_sessions_of_archived_chat(&db.pool, &runtime, "chat-a", NOW)
+            .await
+            .unwrap();
+        assert_eq!(closed, 1);
+        assert_eq!(
+            closed_reason(&db, mine.id).await.as_deref(),
+            Some("owner-archived")
+        );
+        assert!(
+            session_row(&db.pool, other.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .closed_at
+                .is_none(),
+            "another chat's session stays open"
+        );
+        db.close().await;
+    }
+
     /// The sidecar pool holds three sessions: more open/close cycles than that only work when every
     /// close frees the slot, so each cycle must reach the sidecar and close its row.
     #[tokio::test]
