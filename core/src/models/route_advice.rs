@@ -707,7 +707,7 @@ pub fn choose(
 }
 
 /// The glob that keeps fable out of a request.
-const FABLE_GLOB: &str = "*fable*";
+pub(super) const FABLE_GLOB: &str = "*fable*";
 
 /// Whether `stage` names an orchestration phase (a tree's orchestrator or an orchestrating node).
 fn is_orchestration_stage(stage: &str) -> bool {
