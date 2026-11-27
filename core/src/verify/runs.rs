@@ -36,6 +36,10 @@ pub const STATUS_FAILED: &str = "failed";
 pub const STATUS_ERRORED: &str = "errored";
 /// A unit that did not run because a green with the same fingerprint is still fresh (spec section 5.3).
 pub const STATUS_SKIPPED_CACHED: &str = "skipped_cached";
+/// A queued unit that never ran because the same caller asked for the same group at a newer HEAD
+/// (`verify::supersede`). Terminal and not a failure: the ticket reads `superseded`, which is
+/// neither a pass nor a red.
+pub const STATUS_SUPERSEDED: &str = "superseded";
 pub const STATUS_QUEUED: &str = "queued";
 pub const STATUS_RUNNING: &str = "running";
 
@@ -294,7 +298,13 @@ pub async fn enqueue(pool: &SqlitePool, request: &Request, now_ms: i64) -> sqlx:
     // IMMEDIATE takes the write lock up front: in a deferred transaction two equal submits could
     // both run the join SELECT, both miss, and both insert (or the second would get SQLITE_BUSY).
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(fingerprint) = &request.fingerprint {
+    // A recheck (`flake-check`) or a bisection probe exists to run again: it never joins a unit
+    // that is already in flight, whatever the fingerprint says.
+    let rerun = matches!(
+        request.requested_by.as_str(),
+        REQUESTED_BY_FLAKE_CHECK | REQUESTED_BY_BISECT | REQUESTED_BY_PROBE
+    );
+    if let Some(fingerprint) = request.fingerprint.as_ref().filter(|_| !rerun) {
         let existing: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM verify_runs WHERE status IN ('queued', 'running') \
              AND project_id IS ? AND worktree = ? AND group_name IS ? AND kind IS ? \
@@ -345,6 +355,19 @@ pub async fn enqueue(pool: &SqlitePool, request: &Request, now_ms: i64) -> sqlx:
     .last_insert_rowid();
     tx.commit().await?;
     Ok(Submitted { id, joined: false })
+}
+
+/// When a `verify` request's oldest unit was queued: the queue position a follow-up request can
+/// inherit. Cache-hit rows carry no enqueue time, so a fully cached request yields `None`.
+pub async fn ticket_queued_since(pool: &SqlitePool, request_id: i64) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar(
+        "SELECT MIN(enqueued_ms) FROM verify_runs \
+         WHERE origin = ? AND origin_id = ? AND enqueued_ms IS NOT NULL",
+    )
+    .bind(ORIGIN_VERIFY)
+    .bind(request_id)
+    .fetch_one(pool)
+    .await
 }
 
 /// Records the workflow task on the unit rows one `verify` request created: the rows it queued and
@@ -486,7 +509,70 @@ pub async fn cancel_queued(
 /// writes only if something matches. The executor calls this on every pass (every 500 ms and
 /// after every submit), and even an `UPDATE` that changes nothing takes SQLite's single write
 /// lock, so it would wait behind any long writer and fail with "database is locked".
+///
+/// Also ends every `queued` unit whose ticket's `worktree` is an absolute path that no longer
+/// exists on disk (a removed run/tree worktree, whatever the caller): its units cannot run there
+/// and nobody can act on the result. The filesystem is checked outside SQL, once per distinct
+/// path, and the rows are then ended by id, still conditioned on `status = 'queued'`. A ticket
+/// with a `pending` wake is kept here too. A relative or empty worktree is left alone.
 pub async fn cancel_orphaned_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(i64, i64)>> {
+    let mut ended_rows = cancel_ended_run_queued(pool).await?;
+    ended_rows.extend(cancel_missing_worktree_queued(pool).await?);
+    Ok(ended_rows)
+}
+
+async fn cancel_missing_worktree_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(i64, i64)>> {
+    let candidates: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT v.id, v.origin_id, q.worktree FROM verify_runs v \
+         JOIN verify_requests q ON q.id = v.origin_id \
+         WHERE v.status = 'queued' AND v.origin = ? \
+         AND NOT EXISTS (SELECT 1 FROM verify_wakes w WHERE w.ticket_id = q.id \
+                         AND w.state = 'pending')",
+    )
+    .bind(ORIGIN_VERIFY)
+    .fetch_all(pool)
+    .await?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut exists: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut gone: Vec<(i64, i64, String)> = Vec::new();
+    for (id, ticket, worktree) in candidates {
+        let present = *exists.entry(worktree.clone()).or_insert_with(|| {
+            let path = Path::new(&worktree);
+            !path.is_absolute() || path.exists()
+        });
+        if !present {
+            gone.push((id, ticket, worktree));
+        }
+    }
+    if gone.is_empty() {
+        return Ok(Vec::new());
+    }
+    let finished_at = chrono::Utc::now().to_rfc3339();
+    let mut ended = Vec::new();
+    for (id, ticket, worktree) in gone {
+        let reason = tail(&format!(
+            "orphaned: the worktree of this verification ({worktree}) no longer exists, so it \
+             cannot run and nobody can read the result"
+        ));
+        let result = sqlx::query(
+            "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ? \
+             WHERE id = ? AND status = 'queued'",
+        )
+        .bind(&finished_at)
+        .bind(reason)
+        .bind(id)
+        .execute(pool)
+        .await?;
+        if result.rows_affected() > 0 {
+            ended.push((id, ticket));
+        }
+    }
+    Ok(ended)
+}
+
+async fn cancel_ended_run_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(i64, i64)>> {
     let ended = crate::execution::runs::ENDED_RUN_STATUSES;
     let placeholders = vec!["?"; ended.len()].join(", ");
     // Shared by the read and the write so they cannot drift. Binds, in order: origin, then each
@@ -525,6 +611,41 @@ pub async fn cancel_orphaned_queued(pool: &SqlitePool) -> sqlx::Result<Vec<(i64,
         query = query.bind(*status);
     }
     query.fetch_all(pool).await
+}
+
+/// Depth of the verify queue, for `verify_status`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct QueueDepth {
+    /// `(priority, queued count)`, most urgent first.
+    pub queued_by_priority: Vec<(i64, i64)>,
+    pub queued: i64,
+    /// Age in seconds of the oldest queued unit, `None` when nothing is queued.
+    pub oldest_queued_age_secs: Option<i64>,
+    pub running: i64,
+}
+
+/// Queued units by priority, the age of the oldest one and the running count (a read only).
+pub async fn queue_depth(pool: &SqlitePool, now_ms: i64) -> sqlx::Result<QueueDepth> {
+    let by_priority: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT priority, COUNT(*) FROM verify_runs WHERE status = 'queued' \
+         GROUP BY priority ORDER BY priority",
+    )
+    .fetch_all(pool)
+    .await?;
+    let oldest: Option<i64> =
+        sqlx::query_scalar("SELECT MIN(enqueued_ms) FROM verify_runs WHERE status = 'queued'")
+            .fetch_one(pool)
+            .await?;
+    let running: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM verify_runs WHERE status = 'running'")
+            .fetch_one(pool)
+            .await?;
+    Ok(QueueDepth {
+        queued: by_priority.iter().map(|(_, n)| n).sum(),
+        queued_by_priority: by_priority,
+        oldest_queued_age_secs: oldest.map(|ms| ((now_ms - ms) / 1000).max(0)),
+        running,
+    })
 }
 
 /// One row as a reader sees it.
@@ -875,6 +996,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_recheck_never_joins_a_unit_in_flight() {
+        let pool = test_pool().await;
+        let first = enqueue(&pool, &request(Some("fp"), 1), 100).await.unwrap();
+        let mut recheck = request(Some("fp"), 1);
+        recheck.requested_by = REQUESTED_BY_FLAKE_CHECK.to_owned();
+        let second = enqueue(&pool, &recheck, 101).await.unwrap();
+        assert!(!second.joined);
+        assert_ne!(first.id, second.id);
+    }
+
+    #[tokio::test]
     async fn joining_raises_the_priority_of_a_queued_row() {
         let pool = test_pool().await;
         let first = enqueue(&pool, &request(Some("fp"), 1), 100).await.unwrap();
@@ -1122,6 +1254,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_ticket_queued_since_is_its_oldest_unit_enqueue_time() {
+        let pool = test_pool().await;
+        for (origin_id, at) in [(7, 150), (7, 100), (8, 50)] {
+            let mut r = request(None, 1);
+            r.origin = ORIGIN_VERIFY.to_owned();
+            r.origin_id = Some(origin_id);
+            enqueue(&pool, &r, at).await.unwrap();
+        }
+        assert_eq!(ticket_queued_since(&pool, 7).await.unwrap(), Some(100));
+        assert_eq!(ticket_queued_since(&pool, 8).await.unwrap(), Some(50));
+        assert_eq!(ticket_queued_since(&pool, 99).await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn a_queued_unit_of_an_ended_or_missing_run_fails_fast_with_a_reason() {
         let pool = test_pool().await;
         let ended = seed_owner_run(&pool, "failed").await;
@@ -1152,6 +1298,7 @@ mod tests {
             2,
             "only the ended and the missing run: {orphaned:?}"
         );
+        // (seeded worktree 'w' is relative, so the worktree sweep leaves it alone)
         assert!(got.contains(&(u_ended, t_ended)));
         let state = get(&pool, u_ended).await.unwrap().unwrap();
         assert_eq!(state.status, STATUS_ERRORED);
@@ -1167,6 +1314,74 @@ mod tests {
         for id in [u_live, u_owner, u_woken] {
             assert_eq!(get(&pool, id).await.unwrap().unwrap().status, STATUS_QUEUED);
         }
+    }
+
+    async fn seed_ticket_unit_in(pool: &SqlitePool, worktree: &str, argv: &str) -> (i64, i64) {
+        let (ticket, unit) = seed_ticket_unit(pool, "tree-x", argv).await;
+        sqlx::query("UPDATE verify_requests SET worktree = ? WHERE id = ?")
+            .bind(worktree)
+            .bind(ticket)
+            .execute(pool)
+            .await
+            .unwrap();
+        (ticket, unit)
+    }
+
+    #[tokio::test]
+    async fn a_queued_unit_whose_worktree_is_gone_is_ended_unless_woken_or_still_there() {
+        let pool = test_pool().await;
+        let here = std::env::temp_dir();
+        let gone = here.join("nucleos-orphan-worktree-that-does-not-exist");
+        let (t_gone, u_gone) = seed_ticket_unit_in(&pool, gone.to_str().unwrap(), "a").await;
+        let (_, u_here) = seed_ticket_unit_in(&pool, here.to_str().unwrap(), "b").await;
+        let (_, u_rel) = seed_ticket_unit_in(&pool, "relative/path", "c").await;
+        let (t_woken, u_woken) = seed_ticket_unit_in(&pool, gone.to_str().unwrap(), "d").await;
+        sqlx::query(
+            "INSERT INTO verify_wakes (ticket_id, run_id, root_run_id, state, created_at) \
+             VALUES (?, 1, 1, 'pending', '2026-11-03T00:00:00Z')",
+        )
+        .bind(t_woken)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let ended = cancel_orphaned_queued(&pool).await.unwrap();
+
+        assert_eq!(ended, vec![(u_gone, t_gone)]);
+        let state = get(&pool, u_gone).await.unwrap().unwrap();
+        assert_eq!(state.status, STATUS_ERRORED);
+        assert!(state.output_tail.unwrap().contains("no longer exists"));
+        for id in [u_here, u_rel, u_woken] {
+            assert_eq!(get(&pool, id).await.unwrap().unwrap().status, STATUS_QUEUED);
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_depth_counts_queued_by_priority_oldest_age_and_running() {
+        let pool = test_pool().await;
+        let mut a = request(None, 2);
+        a.argv = vec!["a".into()];
+        let mut b = request(None, 0);
+        b.argv = vec!["b".into()];
+        let mut c = request(None, 0);
+        c.argv = vec!["c".into()];
+        enqueue(&pool, &a, 1_000).await.unwrap();
+        enqueue(&pool, &b, 5_000).await.unwrap();
+        let running = enqueue(&pool, &c, 6_000).await.unwrap().id;
+        sqlx::query("UPDATE verify_runs SET status = 'running' WHERE id = ?")
+            .bind(running)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let depth = queue_depth(&pool, 11_000).await.unwrap();
+
+        assert_eq!(depth.queued_by_priority, vec![(0, 1), (2, 1)]);
+        assert_eq!(depth.queued, 2);
+        assert_eq!(depth.oldest_queued_age_secs, Some(10));
+        assert_eq!(depth.running, 1);
+        let empty = queue_depth(&test_pool().await, 1).await.unwrap();
+        assert_eq!(empty.oldest_queued_age_secs, None);
     }
 
     /// The executor sweeps every 500 ms and after every submit; with nothing to end it must stay
