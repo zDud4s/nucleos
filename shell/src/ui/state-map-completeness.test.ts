@@ -131,6 +131,8 @@ const FORWARDED: Record<string, Record<string, string[]>> = {
   // `start` appends the line for a root run that did not start under `feed_kind_for(ROOT_START_FAILED_KIND, ..)`,
   // which keeps that kind or holds it.
   "tree_job/http.rs": { kind: ["work_tree_root_start_failed"] },
+  // `discard.rs::feed_line` forwards its `kind` argument; its three callers pass these literals.
+  "execution/git_exec/discard.rs": { kind: ["vcs_discard_refused", "vcs_discard", "vcs_discard_ahead"] },
   "tree_job/after.rs": { kind: ["work_tree_waiting_after", "work_tree_after_released"] },
 };
 

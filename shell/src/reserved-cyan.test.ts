@@ -51,6 +51,11 @@ const ALLOWED = new Map<string, { reason: string; only?: string }>([
     "b2.css:.nav-switch-wordmark-os",
     { reason: "the wordmark's OS: identity, the owner's choice W2 on 2026-11-22", only: "var(--accent)" },
   ],
+  // Sidebar count badges, the owner's decision of 2026-11-27: the counts stay in the accent.
+  ["app.css:.app-notify-count", { reason: "sidebar count badge, owner's decision 2026-11-27" }],
+  ["app.css:.nav-collapsed .app-notify-count", { reason: "collapsed sidebar count badge, owner's decision 2026-11-27" }],
+  ["app.css:.nav-collapsed .nav-badge", { reason: "collapsed sidebar count badge, owner's decision 2026-11-27" }],
+  ["b2.css:.nav-badge", { reason: "B2 sidebar count badge, owner's decision 2026-11-27" }],
 ]);
 
 function tsxFiles(dir: string): string[] {

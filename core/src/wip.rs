@@ -114,18 +114,9 @@ macro_rules! open_proposals_term {
     };
 }
 
-/// **The `shadow_decisions` term is scoped to `runs.mode = 'shadow'`, and that scope is not
-/// incidental — it is the fix for a real defect, not a tidy-up.** A `worktree`-mode decision was
-/// already ENFORCED: the command ran, and there is no verdict left for a human to give it. If the
-/// classifier had withheld it instead, it became a `pending_approval` proposal, which the FIRST
-/// term above already counts — so an unfiltered second term either double-counts a proposal or
-/// counts an enforced action as if it were still waiting on someone, and a project that has only
-/// ever run in `worktree` mode can accumulate thousands of such rows with nobody ever able to clear
-/// them. That breaks the promise at the top of this module: this brake is NOT self-clearing without
-/// the filter, because nothing will ever present a `worktree`-mode row for review, so it can never
-/// be reviewed, so it never releases. Restricting the term to `shadow`-mode runs is what makes
-/// "releases the moment the human reviews something" true again — shadow decisions are the only
-/// ones a human can still render a verdict on.
+/// The unreviewed-shadow-decisions term, reported beside the proposals but NOT part of the brake:
+/// shadow decisions are evidence for review, not WIP. It is scoped to `runs.mode = 'shadow'`
+/// because a `worktree`-mode decision was already enforced and has no verdict left to give.
 macro_rules! open_shadow_decisions_term {
     ($project:literal) => {
         concat!(
@@ -141,66 +132,31 @@ macro_rules! open_shadow_decisions_term {
 
 pub(crate) use {open_proposals_term, open_shadow_decisions_term};
 
-/// How much a project has waiting on the human right now.
+/// What a project has waiting on the human right now.
 ///
-/// Both kinds of waiting, not just proposals. A shadow run never mints a proposal — it records
-/// `shadow_decisions` for review instead — so counting proposals alone meant the brake was inert in
-/// the one mode whose entire purpose is to accumulate reviewable evidence. A busy watched branch
-/// could pile up an unbounded backlog while this kept answering Allow, which is precisely the
-/// failure §8.4 describes: the system generating faster than the human reviews.
+/// Only `proposals` is WIP. Unreviewed shadow decisions are evidence for review, not work in
+/// progress, so they are reported beside the proposals but never brake new work.
 ///
 /// Kept as one query so the roster's `queue_full` flag and this gate stay the same arithmetic --
-/// and, since the macros above, literally the same text as the roster's own.
-///
-/// **Carried as its two parts rather than as the total, and that is a real defect fixed rather
-/// than a nicety.**
-/// The brake says "13 items already waiting for review" and the person opens the proposals list,
-/// which is the only screen the word suggests -- and finds it empty. Measured on `nucleos`
-/// 2026-09-08: of the 13, **zero** were proposals and **all 13** were unreviewed shadow decisions,
-/// which live on a different screen entirely. Nothing was broken and nothing was drifting; the
-/// number simply never said which of two queues it was counting, so the only way to find out was
-/// to read this file. Split, it points at the screen that can clear it.
+/// literally the same text as the roster's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenReviewItems {
     /// Pending proposals, excluding the kinds that are notes rather than queue --
     /// see [`open_proposals_term`], which is where that exclusion is argued.
     pub proposals: i64,
     /// Unreviewed decisions from `shadow`-mode runs -- what `crate::governance::shadow::list_unreviewed`
-    /// serves, scoped identically, which `autopilot.rs` holds with a cross-module test.
+    /// serves. Reported only; it does not count towards [`OpenReviewItems::total`].
     pub shadow_decisions: i64,
 }
 
 impl OpenReviewItems {
-    /// What the brake compares against the ceiling.
+    /// What the brake compares against the ceiling: pending proposals only.
     pub fn total(self) -> i64 {
-        self.proposals + self.shadow_decisions
-    }
-
-    /// Where to send the person, said in the order that puts the non-empty queue first. `None` when
-    /// there is nothing waiting at all -- a caller with nothing to explain should say nothing.
-    pub fn describe(self) -> Option<String> {
-        match (self.proposals, self.shadow_decisions) {
-            (0, 0) => None,
-            (0, shadow) => Some(format!("{shadow} shadow {}", decisions(shadow))),
-            (proposals, 0) => Some(format!("{proposals} {}", nouns(proposals))),
-            (proposals, shadow) => Some(format!(
-                "{proposals} {} and {shadow} shadow {}",
-                nouns(proposals),
-                decisions(shadow)
-            )),
-        }
+        self.proposals
     }
 }
 
-fn nouns(count: i64) -> &'static str {
-    if count == 1 { "proposal" } else { "proposals" }
-}
-
-fn decisions(count: i64) -> &'static str {
-    if count == 1 { "decision" } else { "decisions" }
-}
-
-/// Both terms in one round trip, because the caller that wants the split always wants the total too.
+/// Both terms in one round trip, so a caller that reports the split reads it with the total.
 pub async fn open_review_items(
     pool: &SqlitePool,
     project_id: &str,
@@ -250,26 +206,9 @@ pub async fn wip_permits_new_run(pool: &SqlitePool, project_id: &str) -> WipDeci
     let open = items.total();
 
     if queue_full(open, Some(limit)) {
-        // "items", not "proposals". `open_review_items` counts unreviewed `shadow_decisions`
-        // too, and for a project that has spent time in shadow mode they are nearly all of it: this
-        // said "85 proposals already waiting" for a project whose `/proposals` had exactly one, so
-        // the one person who went to look concluded the brake was broken and went hunting. A brake's
-        // reason is read precisely when something has stopped — naming the wrong queue sends the
-        // reader to a page that disagrees with it.
-        //
-        // And the breakdown, because "items" alone still sends the reader to the wrong screen.
-        // Measured on `nucleos` 2026-09-08, this project's 13 were 0 proposals and 13 shadow
-        // decisions -- so the person who followed the word "review" to the proposals list found it
-        // empty a second time, for a different reason than the first. Naming both queues is what
-        // makes the sentence actionable: it says which page clears the brake.
-        let where_they_are = items
-            .describe()
-            .map(|split| format!(" ({split})"))
-            .unwrap_or_default();
+        // Only pending proposals fill the queue, so the reason names them.
         return WipDecision::Defer {
-            reason: format!(
-                "{open} items already waiting for review{where_they_are} (limit {limit})"
-            ),
+            reason: format!("{open} proposals already waiting for review (limit {limit})"),
         };
     }
     WipDecision::Allow
@@ -443,25 +382,21 @@ mod tests {
         assert!(queue_full(5, Some(3)));
     }
 
-    /// The brake counted `proposals`, and a shadow run never mints one — it records
-    /// `shadow_decisions` for the human to review instead. So the one mode whose entire purpose is
-    /// to accumulate reviewable evidence was the one mode the review-backlog brake ignored, and a
-    /// busy watched branch could pile up an unbounded queue while `wip_permits_new_run` kept
-    /// answering Allow.
+    /// Shadow decisions are evidence for review, not WIP: however many are unreviewed, they are
+    /// reported but never fill the queue or brake new work.
     #[tokio::test]
-    async fn unreviewed_shadow_decisions_count_towards_the_queue() {
+    async fn unreviewed_shadow_decisions_do_not_count_towards_the_queue() {
         let pool = test_pool().await;
         add_project(&pool, "project-a").await;
-        add_unreviewed_shadow_decisions(&pool, "project-a", 3).await;
+        add_unreviewed_shadow_decisions(&pool, "project-a", 5).await;
 
+        let items = open_review_items(&pool, "project-a").await.unwrap();
+        assert_eq!(items.total(), 0);
+        assert_eq!(items.shadow_decisions, 5, "still reported on their own");
         assert_eq!(
-            open_review_items(&pool, "project-a").await.unwrap().total(),
-            3
-        );
-        assert!(matches!(
             wip_permits_new_run(&pool, "project-a").await,
-            WipDecision::Defer { .. }
-        ));
+            WipDecision::Allow
+        );
     }
 
     /// A `worktree`-mode decision was already ENFORCED — the command ran — so there is no verdict
@@ -488,29 +423,8 @@ mod tests {
         );
     }
 
-    /// The §8.4 case this module exists for must stay intact: a shadow run mints no proposal, so
-    /// its unreviewed decisions are the only signal the brake has that a busy watched branch is
-    /// piling up review work faster than a human clears it. Restricting the term to `shadow` mode
-    /// must not simply switch the brake off — it must keep braking on the mode it was built for.
-    #[tokio::test]
-    async fn a_shadow_mode_decision_still_brakes() {
-        let pool = test_pool().await;
-        add_project(&pool, "project-a").await;
-        add_unreviewed_decisions_in_mode(&pool, "project-a", "shadow", 5).await;
-
-        assert_eq!(
-            open_review_items(&pool, "project-a").await.unwrap().total(),
-            5
-        );
-        let WipDecision::Defer { reason } = wip_permits_new_run(&pool, "project-a").await else {
-            panic!("unreviewed shadow decisions must still brake new work");
-        };
-        assert!(reason.contains('5'), "got: {reason}");
-    }
-
-    /// The FIRST term is untouched by this change: pending proposals still count in full, and the
-    /// `skipped-item` / `fleet-exclusion` exclusions argued at length above still hold. Only the
-    /// SECOND term (`shadow_decisions`) gained a mode filter.
+    /// Pending proposals count in full, and the `skipped-item` / `fleet-exclusion` exclusions
+    /// argued above still hold; shadow and worktree decisions are not part of the total.
     #[tokio::test]
     async fn proposals_still_count_and_the_exclusions_stay_out() {
         let pool = test_pool().await;
@@ -523,45 +437,22 @@ mod tests {
 
         assert_eq!(
             open_review_items(&pool, "project-a").await.unwrap().total(),
-            3,
-            "2 pending proposals + 1 shadow decision; skipped items, exclusions and the \
+            2,
+            "2 pending proposals; the shadow decision, skipped items, exclusions and the \
              worktree decisions must not count"
         );
     }
 
     #[tokio::test]
-    async fn a_reviewed_shadow_decision_releases_the_brake() {
-        // Self-clearing is the property that makes this brake tolerable: it has to throttle on what
-        // is actually saturated, and release the moment the human clears it.
-        let pool = test_pool().await;
-        add_project(&pool, "project-a").await;
-        add_unreviewed_shadow_decisions(&pool, "project-a", 3).await;
-        sqlx::query("UPDATE shadow_decisions SET human_verdict = 'approve' WHERE id = 1")
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            open_review_items(&pool, "project-a").await.unwrap().total(),
-            2
-        );
-        assert!(matches!(
-            wip_permits_new_run(&pool, "project-a").await,
-            WipDecision::Allow
-        ));
-    }
-
-    #[tokio::test]
-    async fn proposals_and_shadow_decisions_add_up() {
+    async fn shadow_decisions_are_reported_apart_from_proposals() {
         let pool = test_pool().await;
         add_project(&pool, "project-a").await;
         add_pending_proposals(&pool, "project-a", 2).await;
         add_unreviewed_shadow_decisions(&pool, "project-a", 1).await;
 
-        assert_eq!(
-            open_review_items(&pool, "project-a").await.unwrap().total(),
-            3
-        );
+        let items = open_review_items(&pool, "project-a").await.unwrap();
+        assert_eq!((items.proposals, items.shadow_decisions), (2, 1));
+        assert_eq!(items.total(), 2);
     }
 
     /// A skipped item is not a review backlog, and counting it as one would close the autonomy this
