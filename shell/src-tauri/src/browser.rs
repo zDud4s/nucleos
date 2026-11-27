@@ -793,6 +793,9 @@ fn watch_process_failures(webview: &tauri::Webview, app: &AppHandle, tab_id: &st
                         kind: process_failed_kind(kind.0),
                     };
                     let _ = app.emit_to(MAIN_LABEL, PROCESS_FAILED_EVENT, payload);
+                    // The association ends with the process (spec §7); the daemon ignores a tab
+                    // that has none.
+                    crate::browser_bind::clear_binding_in_background(&app, &id);
                     Ok(())
                 }));
             let mut token = 0i64;
@@ -1609,8 +1612,13 @@ pub fn browser_tab_close(app: AppHandle, tab_id: String) -> Result<(), String> {
     let state = app.state::<Browser>();
     let mut registry = state.registry();
     let removed = registry.remove_tab(&tab_id);
+    let was_owner = removed.as_ref().is_some_and(|k| k.role == Role::Owner);
     let retire = removed.is_some_and(|key| should_retire_none_agent(&registry, &key));
     drop(registry);
+    if was_owner {
+        // An owner tab's association ends with the tab (spec agente-nas-abas-do-dono §2).
+        crate::browser_bind::clear_binding_in_background(&app, &tab_id);
+    }
     let closed = match app.get_webview(&label_for(&tab_id)) {
         Some(webview) => webview.close().map_err(|e| e.to_string()),
         None => Ok(()),
