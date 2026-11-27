@@ -258,9 +258,24 @@ async fn step(
     let declined = all_declined(pool, &task, now).await?;
     match due(&task, &history, declined, now) {
         Due::No => Ok(()),
+        // The claim lapses when its holder (a session lease, a run) ends, but the tree it was
+        // launched as may still be running (mid-merge, say): no second tree for the same ticket.
+        Due::Launch if ticket_tree_is_live(pool, task.id).await? => Ok(()),
         Due::Launch => launch(pool, launcher, &task, now).await,
         Due::Park => park(pool, &task, now).await,
     }
+}
+
+/// Whether a tree launched for ticket `id` (`ticket-<id>-<attempt>`) has not finished yet. Every end
+/// of a tree (landing, abandon, held) sets its state to `finished`.
+async fn ticket_tree_is_live(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
+    let found: i64 =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tree_jobs WHERE id GLOB ? AND state != ?)")
+            .bind(format!("ticket-{id}-[0-9]*"))
+            .bind(crate::tree_job::model::JOB_TERMINAL_STATE)
+            .fetch_one(pool)
+            .await?;
+    Ok(found != 0)
 }
 
 /// Counts the attempt first (compare-and-swap on the count read with the row: a second tick that read
@@ -801,6 +816,40 @@ mod tests {
             events(&pool, id).await,
             [("launched".to_owned(), None, format!("fake-{id}-1"))]
         );
+    }
+
+    async fn insert_tree(pool: &SqlitePool, id: &str, state: &str) {
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, goal, state, manifest, created_at, updated_at)
+             VALUES (?, ?, 'g', ?, '{}', 't', 't')",
+        )
+        .bind(id)
+        .bind(format!("root-{id}"))
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_open_ticket_whose_tree_is_still_running_is_not_launched_again() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        insert_tree(&pool, &format!("ticket-{id}-1"), "running").await;
+        // A tree of another ticket whose id shares the prefix digits does not count.
+        insert_tree(&pool, &format!("ticket-{id}9-1"), "running").await;
+        let launcher = FakeLauncher::default();
+        tick(&pool, &launcher, t0()).await.unwrap();
+        assert!(launcher.calls().is_empty());
+        assert_eq!(task(&pool, id).await.launch_attempts, 0);
+        // Once the tree finished without landing, the ticket launches again.
+        sqlx::query("UPDATE tree_jobs SET state = 'finished' WHERE id = ?")
+            .bind(format!("ticket-{id}-1"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &launcher, t0() + mins(1)).await.unwrap();
+        assert_eq!(launcher.calls(), [(id, LaunchKind::Leaf, 1)]);
     }
 
     #[tokio::test]
