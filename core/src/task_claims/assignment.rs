@@ -202,7 +202,10 @@ pub async fn offer_is_live(
 }
 
 /// The id of a non-finished tree job reserved for ticket `task_id` (`ticket-<id>-<k>`).
-async fn reserved_tree(conn: &mut SqliteConnection, task_id: i64) -> sqlx::Result<Option<String>> {
+pub(in crate::task_claims) async fn reserved_tree(
+    conn: &mut SqliteConnection,
+    task_id: i64,
+) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar("SELECT id FROM tree_jobs WHERE id LIKE ? AND state != 'finished' LIMIT 1")
         .bind(format!("ticket-{task_id}-%"))
         .fetch_optional(conn)
