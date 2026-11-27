@@ -539,7 +539,7 @@ mod tests {
             &state.pool,
             &state.browser,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(7),
                 url: "https://jira.example.org/login",
                 surface: Surface::Assistant,

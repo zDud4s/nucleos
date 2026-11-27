@@ -15,7 +15,7 @@ use super::*;
 #[derive(Debug, Deserialize)]
 pub struct OpenBody {
     /// Absent or null: the calling turn's stamped project, else no project ([`resolve_scope`]).
-    /// An explicit `""` or [`NO_PROJECT_KEY`] is refused ([`explicit_project`]).
+    /// An explicit `""` or the sidecar's reserved name is refused ([`explicit_project`]).
     #[serde(default)]
     pub project_id: Option<String>,
     pub url: String,
@@ -67,16 +67,16 @@ pub struct ActBody {
 /// The project a `POST /browser/open` body names, checked before it is resolved.
 ///
 /// Absent or `null` passes through as `None` (resolved from the calling run by [`resolve_scope`]).
-/// An explicit `""` or [`NO_PROJECT_KEY`] is a 400: the no-project scope is reached only by
-/// omitting the field, never by spelling one of its internal names.
+/// An explicit `""` or the name the sidecar is sent for no project ([`sidecar_project`]) is a 400:
+/// the no-project scope is reached only by omitting the field.
 #[allow(clippy::result_large_err)] // the error is the ready-made axum response, as in access::resolve_channel
 pub(crate) fn explicit_project(
     requested: Option<&str>,
 ) -> Result<Option<&str>, axum::response::Response> {
     match requested {
         Some("") => Err(super::embedded::bad_request("project_id is empty")),
-        Some(NO_PROJECT_KEY) => Err(super::embedded::bad_request(
-            "project_id is the reserved no-project key",
+        Some(name) if name == sidecar_project(None) => Err(super::embedded::bad_request(
+            "project_id is a reserved name",
         )),
         other => Ok(other),
     }
@@ -86,29 +86,26 @@ pub(crate) fn explicit_project(
 ///
 /// An explicit id is kept as given (and validated downstream exactly as before). An absent one
 /// resolves to the calling run's stamped `runs.project_id`; a run with no project, no run at all,
-/// or a lookup that fails is [`NO_PROJECT`].
+/// or a lookup that fails is `None` (no project).
 pub(crate) async fn resolve_scope(
     pool: &sqlx::SqlitePool,
     run_id: Option<i64>,
     requested: Option<&str>,
-) -> String {
+) -> Option<String> {
     if let Some(requested) = requested {
-        return requested.to_owned();
+        return Some(requested.to_owned());
     }
-    let Some(run_id) = run_id else {
-        return NO_PROJECT.to_owned();
-    };
+    let run_id = run_id?;
     let stamped: Result<Option<Option<String>>, sqlx::Error> =
         sqlx::query_scalar("SELECT project_id FROM runs WHERE id = ?")
             .bind(run_id)
             .fetch_optional(pool)
             .await;
     match stamped {
-        Ok(Some(Some(project))) if !project.is_empty() => project,
-        Ok(_) => NO_PROJECT.to_owned(),
+        Ok(project) => project.flatten().filter(|project| !project.is_empty()),
         Err(error) => {
             tracing::warn!(%error, run = run_id, "could not read the calling run's project; browsing in no project");
-            NO_PROJECT.to_owned()
+            None
         }
     }
 }
@@ -135,7 +132,7 @@ pub async fn post_open(
     // No project named: the calling turn's own project, or no project at all.
     let project_id = resolve_scope(&state.pool, run_id, requested).await;
     let ask = Ask {
-        project_id: &project_id,
+        project_id: project_id.as_deref(),
         run_id,
         url: &body.url,
         // The assistant, always, in this version. Spec §6.0b: the autonomous path is a seam and not
@@ -485,7 +482,8 @@ pub async fn post_close(
 
 /// `GET /browser/sessions` — what is open right now, each with the chat it answers to.
 pub async fn list_open_sessions(State(state): State<AppState>) -> axum::response::Response {
-    match open_session_views(&state.pool).await {
+    let registry = &state.browser.embedded;
+    match open_session_views(&state.pool, |id| registry.is_embedded(id)).await {
         Ok(sessions) => axum::Json(sessions).into_response(),
         Err(error) => db_error(error),
     }
@@ -658,15 +656,18 @@ mod tests {
     async fn an_absent_project_id_resolves_to_the_calling_turns_stamped_project() {
         let pool = crate::testdb::fresh_pool().await;
         let run = run_stamped(&pool, Some("acme")).await;
-        assert_eq!(resolve_scope(&pool, Some(run), None).await, "acme");
+        assert_eq!(
+            resolve_scope(&pool, Some(run), None).await.as_deref(),
+            Some("acme")
+        );
     }
 
     #[tokio::test]
     async fn an_absent_project_id_with_no_stamped_project_is_the_no_project_scope() {
         let pool = crate::testdb::fresh_pool().await;
         let run = run_stamped(&pool, None).await;
-        assert_eq!(resolve_scope(&pool, Some(run), None).await, NO_PROJECT);
-        assert_eq!(resolve_scope(&pool, None, None).await, NO_PROJECT);
+        assert_eq!(resolve_scope(&pool, Some(run), None).await, None);
+        assert_eq!(resolve_scope(&pool, None, None).await, None);
     }
 
     #[tokio::test]
@@ -674,12 +675,14 @@ mod tests {
         let pool = crate::testdb::fresh_pool().await;
         let run = run_stamped(&pool, Some("acme")).await;
         assert_eq!(
-            resolve_scope(&pool, Some(run), Some("other")).await,
-            "other"
+            resolve_scope(&pool, Some(run), Some("other"))
+                .await
+                .as_deref(),
+            Some("other")
         );
     }
 
-    /// An explicit `""` or the internal no-project key is a 400; absent still resolves from the run.
+    /// An explicit `""` or the sidecar's reserved name is a 400; absent still resolves from the run.
     #[test]
     fn an_explicit_empty_or_no_project_key_project_id_is_refused() {
         assert_eq!(
@@ -687,7 +690,9 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            explicit_project(Some(NO_PROJECT_KEY)).unwrap_err().status(),
+            explicit_project(Some(sidecar_project(None)))
+                .unwrap_err()
+                .status(),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(explicit_project(None).ok(), Some(None));
