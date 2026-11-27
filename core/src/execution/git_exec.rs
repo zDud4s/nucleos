@@ -4520,6 +4520,83 @@ integration_steps:
         );
     }
 
+    /// A red integration is reverted on the integration branch through the queue while `master`
+    /// stays where it was; the green that follows the revert is what promotes.
+    #[tokio::test]
+    async fn a_revert_in_integration_leaves_master_intact_and_the_later_green_promotes() {
+        use crate::execution::vcs::{Branch, Op, VcsExecutor};
+
+        let _lock = crate::execution::worktree::test_env_lock();
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        let (_container, repo, _remote, pool) = gated_push_fixture(RELEASE_RULES).await;
+        let before = sha_of(&repo, "refs/heads/master");
+        git_stdout(&repo, &["branch", "integ"]);
+        git_must(&repo, &["checkout", "integ"]);
+        git_must(&repo, &["merge", "--no-ff", "-m", "red land", "feat/x"]);
+        git_must(&repo, &["checkout", "master"]);
+        let red = sha_of(&repo, "refs/heads/integ");
+        assert_ne!(red, before);
+
+        assert!(
+            crate::verify::postgate::start(&pool, "alpha", "integ", &red, None)
+                .await
+                .expect("start the gate on the red tip")
+        );
+        assert!(
+            crate::verify::postgate::finish_red(&pool, "alpha", &red, &["core".to_owned()])
+                .await
+                .expect("the gate judged the tip red")
+        );
+
+        let executor = GitExecutor {
+            pool: Some(pool.clone()),
+            timeout: LOADED_MACHINE_BUDGET,
+            ..GitExecutor::default()
+        };
+        let request = |op: Op| crate::execution::vcs::ClaimedRequest {
+            id: 1,
+            op,
+            project_id: "alpha".to_owned(),
+            project_root: repo.to_string_lossy().into_owned(),
+            from_resolution: false,
+            run_id: None,
+            approved_map_blob: None,
+            integration_branch: None,
+        };
+        let reverted = match executor
+            .execute(&request(Op::Revert {
+                merge_sha: red.clone(),
+                target: "integ".into(),
+            }))
+            .await
+        {
+            Outcome::Succeeded { sha, .. } => sha.expect("a revert names what it published"),
+            other => panic!("the revert of the red merge must publish, got {other:?}"),
+        };
+        assert_eq!(sha_of(&repo, "refs/heads/integ"), reverted);
+        assert_eq!(
+            sha_of(&repo, "refs/heads/master"),
+            before,
+            "the revert lives in the integration branch; master is intact"
+        );
+
+        crate::verify::postgate::mark_covered(&pool, "alpha", "integ", &reverted)
+            .await
+            .expect("the gate judged the revert green");
+        let promoted = executor
+            .execute(&request(Op::Promote {
+                from: Branch::new("integ").expect("a branch"),
+                to: Branch::new("master").expect("a branch"),
+            }))
+            .await;
+        assert!(
+            matches!(&promoted, Outcome::Succeeded { .. }),
+            "the later green promotes, got {promoted:?}"
+        );
+        assert_eq!(sha_of(&repo, "refs/heads/master"), reverted);
+    }
+
     /// The claim gate guards the paths of a claimed task on the integration branch exactly as it did
     /// on `master`: setting `release_branch` changes who is guarded by nothing.
     #[tokio::test]
