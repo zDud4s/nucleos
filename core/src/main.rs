@@ -742,6 +742,7 @@ async fn daemon_main() -> std::process::ExitCode {
         )),
         data_dir.clone(),
     );
+    let workflow_library = seeded_library(&pool).await;
     let state = AppState {
         startup_config: (),
         token: Token(token_value),
@@ -755,7 +756,7 @@ async fn daemon_main() -> std::process::ExitCode {
         files_trash,
         // `None` when this machine has no home directory to hang a library off. Resolved here and
         // not per request, like `files_root` above: it is a fact about the machine.
-        workflow_library: seeded_library(),
+        workflow_library,
         secrets: std::sync::Arc::new(secrets::OsCredentialStore),
         // The root every file above was read from, so a project's state directory hangs off the
         // same home the daemon reads. `None` was already warned about where it was resolved.

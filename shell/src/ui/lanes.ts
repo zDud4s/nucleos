@@ -173,6 +173,7 @@ const LANE_OF: Record<string, FeedLane> = {
   workflow_changed: "machine",
   workflow_param_written: "machine",
   workflow_param_mode: "machine",
+  workflow_seeded: "machine",
   command_finished: "machine",
   action_authorized: "machine",
   proposal_record_failed: "machine",
