@@ -5,6 +5,7 @@ use super::*;
 mod filter_rewrite;
 mod job_tools;
 mod leaf_self_check;
+mod node_checkout;
 mod node_context;
 mod own_merge;
 mod run_cache;
@@ -13,6 +14,7 @@ mod web_builtin;
 use filter_rewrite::filter_rewrite;
 use job_tools::{job_id_of, job_node_web_builtin};
 use leaf_self_check::leaf_self_check_admitted;
+use node_checkout::node_checkout_decision;
 
 pub async fn pretooluse_decision(
     State(state): State<AppState>,
@@ -325,6 +327,14 @@ pub(super) async fn pretooluse_decision_from(
     // path, at any fill, before the classifier (which refuses writes outside the cwd) and the
     // node scope fence.
     if let Some(decision) = node_context::own_report_decision(&state, &payload, run_id).await {
+        return decision;
+    }
+
+    // A node run stays in its own worktree (ticket #44): no write outside it, no mutating git aimed
+    // at the main checkout or run on the integration branch. After the report allowance above.
+    if let Some(decision) =
+        node_checkout_decision(&state, &payload, run_id, cwd.as_deref().map(Path::new)).await
+    {
         return decision;
     }
 
@@ -1632,6 +1642,119 @@ mod tests {
 
     fn assert_allowed(decision: &Decision, what: &str) {
         assert_eq!(decision.decision, "allow", "{what}: {}", decision.reason);
+    }
+
+    /// A main checkout (`main/.git` a directory, HEAD on master) and a linked worktree of it
+    /// (`wt/.git` a file) whose HEAD is `wt_head`, under one temp dir.
+    fn checkout_pair(wt_head: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        let admin = main.join(".git").join("worktrees").join("wt");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(main.join(".git").join("HEAD"), "ref: refs/heads/master\n").unwrap();
+        std::fs::write(admin.join("HEAD"), format!("ref: refs/heads/{wt_head}\n")).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", admin.to_string_lossy().replace('\\', "/")),
+        )
+        .unwrap();
+        (tmp, main, wt)
+    }
+
+    /// `node_checkout_decision` for a node run whose cwd is `cwd`: `Some(reason)` on a refusal.
+    async fn checkout_refusal(cwd: &Path, tool: &str, input: Value) -> Option<String> {
+        let state = test_state().await;
+        let (run_id, _, _) = seed_node_run(&state, "worktree", "leaf", Some(1_000)).await;
+        sqlx::query("UPDATE runs SET cwd = ? WHERE id = ?")
+            .bind(cwd.to_str().unwrap())
+            .bind(run_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let payload = payload(run_id, tool, input);
+        node_checkout_decision(&state, &payload, run_id, Some(cwd))
+            .await
+            .map(|Json(decision)| {
+                assert_eq!(decision.decision, "deny");
+                decision.reason
+            })
+    }
+
+    #[tokio::test]
+    async fn a_node_run_may_write_inside_its_worktree_but_not_into_the_main_checkout() {
+        let (_tmp, main, wt) = checkout_pair("tree/x");
+        let inside = json!({"file_path": wt.join("src").join("lib.rs").to_str().unwrap()});
+        assert_eq!(checkout_refusal(&wt, "Write", inside).await, None);
+        let relative = json!({"file_path": "src/lib.rs"});
+        assert_eq!(checkout_refusal(&wt, "Edit", relative).await, None);
+        for (tool, key) in [
+            ("Write", "file_path"),
+            ("Edit", "file_path"),
+            ("NotebookEdit", "notebook_path"),
+        ] {
+            let outside = json!({ key: main.join("src").join("lib.rs").to_str().unwrap() });
+            let reason = checkout_refusal(&wt, tool, outside).await;
+            assert!(reason.is_some_and(|r| r.contains("own worktree")), "{tool}");
+        }
+        let climbing = json!({"file_path": "../main/src/lib.rs"});
+        assert!(checkout_refusal(&wt, "Write", climbing).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_node_run_may_not_aim_a_mutating_git_at_the_main_checkout() {
+        let (_tmp, main, wt) = checkout_pair("tree/x");
+        let main_dir = main.to_str().unwrap().replace('\\', "/");
+        for command in [
+            format!("git -C {main_dir} commit -m x"),
+            format!("cd {main_dir} && git add ."),
+            format!("git --git-dir={main_dir}/.git --work-tree={main_dir} commit -m x"),
+            "git -C ../main reset --hard".to_owned(),
+        ] {
+            let refusal = checkout_refusal(&wt, "Bash", json!({ "command": command })).await;
+            assert!(refusal.is_some(), "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_run_on_a_tree_branch_may_commit_in_its_worktree() {
+        let (_tmp, _main, wt) = checkout_pair("tree/x");
+        for command in [
+            "git commit -m x",
+            "git add -A && git commit -m x",
+            "git status",
+            "git -C . log -1",
+        ] {
+            let refusal = checkout_refusal(&wt, "Bash", json!({ "command": command })).await;
+            assert_eq!(refusal, None, "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_run_whose_head_is_the_integration_branch_may_not_change_it() {
+        let (_tmp, _main, wt) = checkout_pair("master");
+        let refusal = checkout_refusal(&wt, "Bash", json!({"command": "git commit -m x"})).await;
+        assert!(refusal.is_some_and(|r| r.contains("integration branch")));
+        // Leaving the branch is the way out, and reading it is harmless.
+        for command in ["git checkout -b tree/y", "git log -1"] {
+            let refusal = checkout_refusal(&wt, "Bash", json!({ "command": command })).await;
+            assert_eq!(refusal, None, "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_with_no_node_is_not_held_to_a_worktree() {
+        let (_tmp, main, wt) = checkout_pair("master");
+        let state = test_state().await;
+        let run_id = seed_run(&state, "worktree", None).await;
+        let input = json!({"file_path": main.join("a.rs").to_str().unwrap()});
+        let payload = payload(run_id, "Write", input);
+        assert!(
+            node_checkout_decision(&state, &payload, run_id, Some(&wt))
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
