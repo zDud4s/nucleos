@@ -319,6 +319,24 @@ pub async fn browser_tab_unbind(app: AppHandle, tab_id: String) -> Result<(), St
     Ok(())
 }
 
+/// Best-effort removal of the binding of `tab_id` when the tab is closed or its WebView2 process
+/// fails (spec §2 "Fim da associação", §7). Fire and forget: a daemon that is down or has no binding
+/// (404) forgets it anyway after 30 s without polling. The UI is told either way.
+pub(crate) fn clear_binding_in_background(app: &AppHandle, tab_id: &str) {
+    if check_tab_id(tab_id).is_err() {
+        return;
+    }
+    let (app, tab_id) = (app.clone(), tab_id.to_string());
+    tauri::async_runtime::spawn(async move {
+        let _ = call_daemon(reqwest::Method::DELETE, &tab_id, None).await;
+        let _ = app.emit_to(
+            crate::browser::MAIN_LABEL,
+            TAB_UNBOUND_EVENT,
+            serde_json::json!({ "tabId": tab_id }),
+        );
+    });
+}
+
 /// The owner CDP endpoint of a project (`null` = no project), or `null` if that environment is not
 /// built yet or has no CDP. `register` carries it to the daemon.
 #[tauri::command]
