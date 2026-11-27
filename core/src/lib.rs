@@ -18,6 +18,7 @@
 
 pub use nucleos_base::agent;
 pub mod accounts;
+pub mod agent_report;
 pub mod agents;
 pub mod assistant_types;
 pub mod assistants;

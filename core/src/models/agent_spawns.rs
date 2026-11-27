@@ -122,6 +122,7 @@ pub async fn record_outcome(
     .await;
     if recorded {
         super::agent_report::guard_apply(pool).await;
+        crate::agent_report::guard_runs_surface(pool).await;
     }
     recorded
 }
