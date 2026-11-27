@@ -364,16 +364,24 @@ impl TicketLauncher for DaemonTicketLauncher {
             .await
             .map_err(|error| error.to_string())?;
         let id = format!("ticket-{}-{attempt}", task.id);
-        let body = json!({
-            "id": id,
-            "goal": goal_of(task, &block, kind),
-            "feature_branch": format!("fix/ticket-{}", task.id),
-            "project_root": root,
-            "project_id": task.project_id,
-        });
+        let body = tree_body(task, &id, goal_of(task, &block, kind), &root);
         post_tree(&self.state, body).await?;
         Ok(id)
     }
+}
+
+/// The `POST /trees` body of a ticket's tree. `land: integration` makes a finished tree land
+/// `fix/ticket-N` on the integration branch; without it the tree defaults to `hold`, finishes held,
+/// and the ticket is reopened with the fix never landed (ticket #280).
+fn tree_body(task: &TaskRow, id: &str, goal: String, root: &str) -> Value {
+    json!({
+        "id": id,
+        "goal": goal,
+        "feature_branch": format!("fix/ticket-{}", task.id),
+        "project_root": root,
+        "project_id": task.project_id,
+        "land": "integration",
+    })
 }
 
 async fn post_tree(state: &AppState, body: Value) -> Result<(), String> {
@@ -444,6 +452,14 @@ mod tests {
         );
         let tree = goal_of(&ticket, &block, LaunchKind::Tree);
         assert!(!tree.contains("Keep it to one branch"), "{tree}");
+    }
+
+    #[test]
+    fn a_ticket_tree_is_launched_to_land_on_the_integration_branch() {
+        let ticket = testing::row("file:core/a.rs", 7);
+        let body = tree_body(&ticket, "ticket-7-1", "goal".to_owned(), "/root");
+        assert_eq!(body["land"], "integration", "{body}");
+        assert_eq!(body["feature_branch"], "fix/ticket-7", "{body}");
     }
 
     fn t0() -> DateTime<Utc> {

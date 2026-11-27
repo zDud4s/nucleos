@@ -21,6 +21,7 @@ pub mod docs_paths;
 pub mod driver;
 pub mod engine;
 mod final_verify;
+mod fix_prompt;
 mod gate;
 mod gate_preexisting;
 mod gate_summary;
