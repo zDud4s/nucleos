@@ -128,6 +128,10 @@ pub struct VerifyArgs {
     /// selecting them from a diff. Anyone else naming it is refused before a row exists.
     #[serde(default)]
     pub groups: Option<Vec<String>>,
+    /// Run every unit even when this worktree already ended it at the same fingerprint (a pass,
+    /// a failure or a timeout), and open a ticket even when an equal empty one was just answered.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// The body of `POST /verify/status`.
@@ -530,6 +534,31 @@ async fn submit_with(
     let kind = args.kind.as_str();
     let priority = terms.priority(caller);
     let label = caller.label();
+    // An empty "nothing changed" ticket this caller was just answered with, over the same base and
+    // tree, is answered again instead of opening one more row per poll.
+    if !args.force
+        && plan.units.is_empty()
+        && plan.note.as_deref() == Some(verify_plan::NOTHING_CHANGED_NOTE)
+    {
+        match verify_store::recent_empty_request(
+            pool,
+            &project_id,
+            &worktree,
+            kind,
+            scope,
+            &label,
+            base.as_deref(),
+            submitted_tree.as_deref(),
+            verify_plan::NOTHING_CHANGED_NOTE,
+            verify_store::NOTHING_CHANGED_WINDOW_SECS,
+        )
+        .await
+        {
+            Ok(Some(existing)) => return Ok((existing, map_trusted)),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "verify: cannot look for an equal empty request"),
+        }
+    }
     let id = verify_store::insert_request(
         pool,
         &NewRequest {
@@ -658,6 +687,63 @@ async fn submit_with(
                 Err(error) => {
                     // A cache that cannot be read is a miss: the unit runs, which is never wrong.
                     tracing::warn!(%error, request = id, "verify: cannot read the cache");
+                }
+            }
+        }
+
+        // This worktree already ended this very unit at this very fingerprint: a pass is reused, a
+        // red or a timeout is not run again until an input changes or the request is forced. The
+        // post-gate, a probe and a recheck of failed tests exist to run again.
+        if !args.force
+            && caller != Caller::Probe
+            && priority != verify_runs::PRIORITY_POSTGATE
+            && terms.recheck.is_none()
+            && let Some(fingerprint) = &unit.fingerprint
+        {
+            match verify_store::prior_run(
+                pool,
+                &worktree,
+                unit.group.as_deref(),
+                kind,
+                &unit.argv,
+                fingerprint,
+            )
+            .await
+            {
+                Ok(Some(prior)) => {
+                    let recorded = verify_store::record_prior_skip(
+                        pool,
+                        &project_id,
+                        &worktree,
+                        scope,
+                        id,
+                        unit.group.as_deref(),
+                        kind,
+                        &unit.argv,
+                        fingerprint,
+                        &prior,
+                    )
+                    .await;
+                    match recorded {
+                        Ok(recorded) => {
+                            unit.run_id = Some(recorded);
+                            // Only a pass reads as reused; a red keeps its own status and tail.
+                            if prior.status == verify_runs::STATUS_PASSED {
+                                unit.cached_from = Some(prior.id);
+                            }
+                            units.push(unit);
+                            continue;
+                        }
+                        Err(error) => {
+                            failure = Some(internal(error));
+                            units.push(unit);
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, request = id, "verify: cannot read the prior runs");
                 }
             }
         }
@@ -1406,6 +1492,7 @@ tests:
             cover: false,
             task_id: None,
             groups: None,
+            force: false,
         }
     }
 
