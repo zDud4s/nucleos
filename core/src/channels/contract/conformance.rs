@@ -257,6 +257,112 @@ fn explicit_defaults_encode_to_the_canonical_form() {
     );
 }
 
+fn compat_of(rel: &str) -> bool {
+    let hello = value_of("hello", rel);
+    compatible(hello["version"].as_str().expect("a hello version"))
+}
+
+#[test]
+fn compatible_follows_the_hello_fixtures() {
+    // C.4: same major, and not newer than ours in the minor.
+    assert!(compat_of("hello/telegram-full.json"));
+    assert!(compat_of("hello/compat-patch.json"));
+    assert!(!compat_of("hello/compat-newer-minor.json"));
+    assert!(!compat_of("hello/compat-future-major.json"));
+}
+
+#[test]
+fn minimal_hello_decodes_to_false_flags_and_empty_lists() {
+    let hello = decode::<HelloShape>(&read("hello/minimal.json")).expect("minimal decodes");
+    let caps = &hello.capabilities;
+    assert!(!caps.buttons && !caps.edit && !caps.typing && !caps.threads && !caps.reply_to);
+    assert!(caps.media_in.is_empty() && caps.media_out.is_empty());
+    assert_eq!(caps.max_text, 2000);
+}
+
+#[test]
+fn the_contract_version_error_equals_its_fixture() {
+    // C.5: the 409 the core answers a future-major adapter with.
+    let hello = decode::<HelloShape>(&read("hello/compat-future-major.json")).expect("decodes");
+    let body = serde_json::to_value(ErrorResponse::contract_version(&hello)).expect("encodes");
+    assert_eq!(body, read_json("errors/contract-version.json"));
+    assert_eq!(body["contract_version"], CONTRACT_VERSION);
+}
+
+#[test]
+fn a_thread_without_parent_yields_the_bad_request_body() {
+    let err = decode::<EventShape>(&read("events/thread-without-parent.json"))
+        .expect_err("a thread needs its parent");
+    let mut body = serde_json::to_value(ErrorResponse::from(err)).expect("encodes");
+    // The fixture carries a human `detail`; the generated body has only code and pointer.
+    let mut want = read_json("errors/bad-request.json");
+    want.as_object_mut().expect("an object").remove("detail");
+    body.as_object_mut().map(|o| o.remove("detail"));
+    assert_eq!(body, want);
+}
+
+#[test]
+fn error_fixtures_decode_as_error_responses() {
+    for rel in [
+        "errors/channel-mismatch.json",
+        "errors/media-too-large.json",
+        "errors/not-leased.json",
+    ] {
+        let body = value_of("error_response", rel);
+        assert!(body["error"].is_string(), "{rel}");
+    }
+}
+
+#[test]
+fn conversation_keys_are_channel_colon_reference() {
+    // C.7: the key of message-full, and its parent.
+    let event = value_of("event", "events/message-full.json");
+    let conv = &event["conversation"];
+    let key = ConversationKey::new("telegram", conv["ref"].as_str().expect("a ref"));
+    assert_eq!(key.chat_id(), "telegram:-100123:5");
+    let parent = ConversationKey::new("telegram", conv["parent"].as_str().expect("a parent"));
+    assert_eq!(parent.chat_id(), "telegram:-100123");
+    assert_eq!(ConversationKey::parse("telegram:-100123:5"), Some(key));
+}
+
+#[test]
+fn ack_fixtures_carry_their_fields() {
+    // C.9
+    let ok = decode::<AckShape>(&read("acks/ok.json")).expect("ok");
+    assert_eq!(ok.platform_refs.len(), 2);
+    assert_eq!(ok.ok, Some(true));
+
+    let retry = decode::<AckShape>(&read("acks/failed-retryable.json")).expect("retryable");
+    let failed = retry.failed.expect("a failure");
+    assert!(failed.retryable);
+    assert_eq!(failed.retry_after_ms, Some(45_000));
+
+    let no_delay =
+        decode::<AckShape>(&read("acks/failed-retryable-no-delay.json")).expect("no delay");
+    assert_eq!(no_delay.failed.expect("a failure").retry_after_ms, None);
+
+    let permanent = decode::<AckShape>(&read("acks/failed-permanent.json")).expect("permanent");
+    let failed = permanent.failed.expect("a failure");
+    assert!(!failed.retryable);
+    assert_eq!(failed.reason, "thread_not_found");
+
+    let unsupported =
+        decode::<AckShape>(&read("acks/unsupported-capability.json")).expect("unsupported");
+    let failed = unsupported.failed.expect("a failure");
+    assert!(!failed.retryable);
+    assert_eq!(failed.reason, "unsupported_capability");
+}
+
+#[test]
+fn outbox_fixtures_carry_their_buttons_and_silence() {
+    // C.8: send-full has a row of two buttons.
+    let send = value_of("action", "outbox/send-full.json");
+    assert_eq!(send["buttons"][0].as_array().map(Vec::len), Some(2));
+    assert_eq!(send["silent"], true);
+    let answer = value_of("action", "outbox/answer-action.json");
+    assert_eq!(answer["type"], "answer_action");
+}
+
 #[test]
 fn event_time_is_kept_verbatim() {
     let event = value_of("event", "events/message-group-image.json");
