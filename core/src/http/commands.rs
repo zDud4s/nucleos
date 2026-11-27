@@ -215,10 +215,9 @@ pub(super) struct ProjectRules {
     /// the brake is off.
     pub(super) wip_limit: Option<i64>,
     pub(super) open_review_items: i64,
-    /// The two queues that total is made of, so the panel can name the screen that clears it.
-    /// A total alone reads as "the proposals list", which on this project was empty while the
-    /// brake held: all of it was unreviewed shadow decisions (`wip::OpenReviewItems`).
+    /// Pending proposals: what `open_review_items` counts.
     pub(super) open_proposals: i64,
+    /// Unreviewed shadow decisions: evidence for review, not WIP, so they never hold the brake.
     pub(super) open_shadow_decisions: i64,
     /// Whether that ceiling is currently refusing new autonomous work.
     pub(super) queue_full: bool,
