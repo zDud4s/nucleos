@@ -112,6 +112,12 @@ impl JobNodeMcp {
     /// A transient worktree box for a tree node, kept outside the worktree so it cannot become an
     /// IDE sidecar or modify the checkout.
     pub fn for_worktree_box(run_id: i64, cwd: Option<&std::path::Path>) -> Option<Self> {
+        Self::worktree_box(run_id, cwd, &[])
+    }
+
+    /// The shared builder: `only` is the `--only` list written into the server's args (empty = the
+    /// whole worktree box).
+    fn worktree_box(run_id: i64, cwd: Option<&std::path::Path>, only: &[&str]) -> Option<Self> {
         let cwd = cwd?;
         let path = std::env::temp_dir().join(format!(
             "nucleos-worktree-{}-{run_id}-{}.json",
@@ -120,9 +126,10 @@ impl JobNodeMcp {
         ));
         let written = (|| -> std::io::Result<()> {
             let exe = std::env::current_exe()?;
-            let config = crate::verify::provision::worktree_mcp_config(
+            let config = crate::verify::provision::worktree_mcp_config_only(
                 &exe.to_string_lossy(),
                 &cwd.to_string_lossy(),
+                only,
             );
             let bytes = serde_json::to_vec(&config).map_err(std::io::Error::other)?;
             crate::storage::write_atomic(&path, &bytes)
@@ -148,7 +155,9 @@ impl JobNodeMcp {
     /// verification tools and the ledger only. The run's own key reaches no broader route than
     /// `/verify`, `/verify/status` and `/workflow/records` for these (see `auth::grants`).
     pub fn for_plain_worktree(run_id: i64, cwd: Option<&std::path::Path>) -> Option<Self> {
-        Self::for_worktree_box(run_id, cwd).map(|mut mcp| {
+        // The server itself is narrowed too (`--only`), so the box announces and dispatches just
+        // these tools and not only the CLI's allow-list.
+        Self::worktree_box(run_id, cwd, &PLAIN_WORKTREE_TOOLS).map(|mut mcp| {
             mcp.allowed = PLAIN_WORKTREE_TOOLS
                 .iter()
                 .map(|tool| (*tool).to_owned())

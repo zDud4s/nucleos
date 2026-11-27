@@ -164,23 +164,89 @@ pub fn advice(
     decide_wait(&report_input, settings)
 }
 
-/// `GET /cost/wait-advice` returns the safe action when no wait estimate was supplied.
-pub async fn wait_advice_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let settings = load_settings(&state.pool).await.unwrap_or_default();
-    let report = cache_report(&state.pool).await.ok();
+/// Cache TTL assumed when the report has no measured one: the 5-minute default. An assumption,
+/// used only so the rotate rule can fire; keep-warm stays off without a measured TTL.
+const ASSUMED_TTL_S: i64 = 300;
+
+/// Query of `GET /cost/wait-advice`. Without `expected_wait_s` nothing is decided or recorded.
+#[derive(Debug, serde::Deserialize)]
+pub struct WaitAdviceQuery {
+    pub context_tokens: Option<i64>,
+    pub expected_wait_s: Option<i64>,
+    pub session_id: Option<String>,
+}
+
+/// Decides a wait from the query, falling back to the assumed TTL when nothing is measured yet.
+pub fn advise_query(
+    query: &WaitAdviceQuery,
+    settings: &WaitSettings,
+    report: Option<&super::report::CacheReport>,
+) -> (WaitInput, WaitAction) {
+    let measured = report
+        .filter(|r| r.has_data)
+        .and_then(|r| r.effective_ttl_s.value);
     let input = WaitInput {
-        context_tokens: 0,
-        expected_wait_s: 0,
-        ttl_s: 0,
-        resume_probability: None,
-        write_multiplier: 1.0,
+        context_tokens: query.context_tokens.unwrap_or(0).max(0),
+        expected_wait_s: query.expected_wait_s.unwrap_or(0).max(0),
+        ttl_s: measured.unwrap_or(ASSUMED_TTL_S),
+        resume_probability: report.and_then(|r| r.p_resume),
+        write_multiplier: 2.0,
         needs_live_session: true,
     };
-    let action = report
+    let action = if measured.is_some() {
+        decide_wait(&input, settings)
+    } else {
+        let no_keep_warm = WaitSettings {
+            keep_warm_enabled: false,
+            ..settings.clone()
+        };
+        decide_wait(&input, &no_keep_warm)
+    };
+    (input, action)
+}
+
+/// `GET /cost/wait-advice?context_tokens=&expected_wait_s=&session_id=` decides the wait and logs
+/// it in `cache_waits`; close it with `POST /cost/wait-advice/{id}/outcome`. With no
+/// `expected_wait_s` it returns the safe action (`park`) and records nothing.
+pub async fn wait_advice_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<WaitAdviceQuery>,
+) -> impl IntoResponse {
+    if query.expected_wait_s.is_none() {
+        return axum::Json(serde_json::json!({ "action": WaitAction::Park.as_str() }));
+    }
+    let settings = load_settings(&state.pool).await.unwrap_or_default();
+    let report = cache_report(&state.pool).await.ok();
+    let (input, action) = advise_query(&query, &settings, report.as_ref());
+    let wait_id = record(&state.pool, query.session_id.as_deref(), &input, action)
+        .await
+        .ok();
+    let ttl_assumed = report
         .as_ref()
-        .map(|report| advice(&input, &settings, report))
-        .unwrap_or(WaitAction::Park);
-    axum::Json(serde_json::json!({ "action": action.as_str() }))
+        .is_none_or(|r| !r.has_data || r.effective_ttl_s.value.is_none());
+    axum::Json(serde_json::json!({
+        "action": action.as_str(),
+        "wait_id": wait_id,
+        "ttl_s": input.ttl_s,
+        "ttl_assumed": ttl_assumed,
+    }))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct WaitOutcome {
+    pub returned: bool,
+}
+
+/// `POST /cost/wait-advice/{id}/outcome` closes a recorded decision with what happened.
+pub async fn wait_outcome_handler(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    axum::Json(body): axum::Json<WaitOutcome>,
+) -> axum::http::StatusCode {
+    match close(&state.pool, id, body.returned).await {
+        Ok(()) => axum::http::StatusCode::OK,
+        Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 /// Decides one wait. The first matching rule wins, so Rotate beats a keep-warm that would pass.
@@ -329,6 +395,21 @@ mod tests {
             advice(&wait, &keep_warm_on(), &report),
             WaitAction::KeepWarm
         );
+    }
+
+    #[test]
+    fn query_without_measured_ttl_rotates_a_big_context_and_never_keeps_warm() {
+        let q = |c, w| WaitAdviceQuery {
+            context_tokens: Some(c),
+            expected_wait_s: Some(w),
+            session_id: None,
+        };
+        let (_, rotate) = advise_query(&q(BIG_CONTEXT, 600), &keep_warm_on(), None);
+        assert_eq!(rotate, WaitAction::Rotate);
+        let (_, short) = advise_query(&q(BIG_CONTEXT, 200), &keep_warm_on(), None);
+        assert_eq!(short, WaitAction::Park);
+        let (_, small) = advise_query(&q(SMALL_CONTEXT, 10_800), &keep_warm_on(), None);
+        assert_eq!(small, WaitAction::Park);
     }
 
     #[test]
