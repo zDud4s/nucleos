@@ -2,22 +2,28 @@
 //! it. This module holds what both sides share: the wire protocol version, the `schema_meta` keys
 //! the feature owns, the role of this daemon, and the rules the central publishes.
 
+pub mod clone;
+pub mod context;
 pub mod gate;
+pub mod handoff;
+pub mod holder;
 pub mod ingest;
 pub mod link;
 pub mod metrics;
 pub mod origin;
 pub mod outbox;
 pub mod payload;
+pub mod readonly;
 pub mod registry;
 pub mod role;
 pub mod rules;
 pub mod sender;
 pub mod span_days;
+pub mod take;
 
 /// The wire protocol version this build speaks. A node is accepted while the central's window
 /// (`Rules::min_protocol..=max_protocol`) contains the version it announces.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// `schema_meta` key holding this daemon's role (`central`, `node` or `unset`).
 pub const ROLE_KEY: &str = "central.role";
@@ -49,4 +55,16 @@ pub async fn meta_set(pool: &sqlx::SqlitePool, key: &str, value: &str) -> sqlx::
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_version_is_two() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+        let rules = rules::Authored::default();
+        assert_eq!((rules.min_protocol, rules.max_protocol), (2, 2));
+    }
 }

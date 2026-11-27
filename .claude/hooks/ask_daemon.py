@@ -1202,6 +1202,30 @@ def conductor_mode(state):
     return mode if mode in CONDUCTOR_MODES else CONDUCTOR_UNREADABLE_MODE
 
 
+def conductor_config(state):
+    """The optional keys of `<state_dir>/conductor.json` beyond `mode`, each validated; `{}` on any
+    problem. `escape_prefix` (str), `allow_read_roots` and `allow_commands` (lists of str)."""
+    try:
+        state_dir = state.get("state_dir")
+        if not isinstance(state_dir, str) or not state_dir:
+            return {}
+        with open(os.path.join(state_dir, CONDUCTOR_FILE), encoding="utf-8-sig") as handle:
+            loaded = json.load(handle)
+        if not isinstance(loaded, dict):
+            return {}
+        config = {}
+        prefix = loaded.get("escape_prefix")
+        if isinstance(prefix, str) and prefix.strip():
+            config["escape_prefix"] = prefix.strip().lower()
+        for key in ("allow_read_roots", "allow_commands"):
+            value = loaded.get(key)
+            if isinstance(value, list):
+                config[key] = [v.strip() for v in value if isinstance(v, str) and v.strip()]
+        return config
+    except Exception:
+        return {}
+
+
 def conductor_flag_path(session_id, state):
     """This session's `manual:` flag file, or None for an unsafe id (as `pending_path` does)."""
     if not isinstance(session_id, str) or not SESSION_ID_SHAPE.fullmatch(session_id):
@@ -1273,16 +1297,17 @@ def conductor_prompt(payload, state):
             pass  # never keep the `manual:` flag below from being handled
         prompt = payload.get("prompt")
         head = prompt.strip().lower() if isinstance(prompt, str) else ""
-        if head.startswith("manual:off"):
+        escape = conductor_config(state).get("escape_prefix", "manual:")
+        if head.startswith(escape + "off"):
             if os.path.exists(path):
                 os.remove(path)
             return
-        if not head.startswith("manual:"):
+        if not head.startswith(escape):
             # A sticky `manual:on` survives ordinary prompts; a one-prompt `manual:` does not.
             if os.path.exists(path) and not _conductor_flag_sticky(path):
                 os.remove(path)
             return
-        sticky = head.startswith("manual:on")
+        sticky = head.startswith(escape + "on")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
@@ -1486,7 +1511,14 @@ def _conductor_material_read_refusal(tool, tool_input, state, cwd):
             or ".." in re.split(r"[\\/]", pattern)
         ):
             return CONDUCTOR_REFUSAL
-    return "" if _conductor_material(_conductor_path(path, cwd), state, cwd) else CONDUCTOR_REFUSAL
+    target = _conductor_path(path, cwd)
+    if _conductor_material(target, state, cwd):
+        return ""
+    # Extra read-only roots the owner named in conductor.json; never a place to write.
+    for root in conductor_config(state).get("allow_read_roots", []):
+        if _under(target, _conductor_path(root, cwd)):
+            return ""
+    return CONDUCTOR_REFUSAL
 
 
 def _conductor_write_refusal(tool, tool_input, state, cwd, session_id=None):
@@ -2080,6 +2112,12 @@ def _conductor_command_refusal(command, cwd, state=None):
     # The spelling tolerance of `claimed_land_override`, but any mention counts, not only a setting.
     if CONDUCTOR_ENV.lower() in re.sub(r"[\\`'\"+${}]", "", command).lower():
         return CONDUCTOR_ENV_REFUSAL
+    stripped = command.strip()
+    if stripped and not any(m in stripped for m in CONDUCTOR_METACHARACTERS):
+        # The owner's extra commands (conductor.json): the whole command, or it followed by arguments.
+        for allowed in conductor_config(state or {}).get("allow_commands", []):
+            if stripped == allowed or stripped.startswith(allowed + " "):
+                return ""
     return "" if _conductor_command_accepted(command, state or {}, cwd) else CONDUCTOR_REFUSAL
 
 
@@ -2143,6 +2181,30 @@ def conductor_context(payload):
         if payload.get("hook_event_name") != "SessionStart" or not is_root_call(payload):
             return ""
         return CONDUCTOR_CONTEXT if conductor_mode(conductor_state(payload)) == "on" else ""
+    except Exception:
+        return ""
+
+
+CONDUCTOR_PROMPT_REMINDER = (
+    "You are the conductor: this top-level session launches, it does not execute. Route by size: "
+    "small (one file, no decision) -> `Agent` with `wf-leaf`; medium (one feature, 2-6 files) -> "
+    "`Agent` + the `orchestrate` skill; large (several specs, or \"finish everything\") -> "
+    "`tree_launch` / `spec_finish`. See the `conduct` skill."
+)
+
+
+def conductor_prompt_reminder(payload, state=None):
+    """The decision table a top-level session gets on each owner prompt, or "". Silent on every
+    error, for a subagent, in mode `off`, for a `manual:` prompt and for harness notifications."""
+    try:
+        if payload.get("hook_event_name") != "UserPromptSubmit" or not is_root_call(payload):
+            return ""
+        state = state if isinstance(state, dict) else conductor_state(payload)
+        if conductor_mode(state) == "off" or _conductor_manual(payload, state):
+            return ""
+        if _conductor_automatic_prompt(payload.get("prompt")):
+            return ""
+        return CONDUCTOR_PROMPT_REMINDER
     except Exception:
         return ""
 
@@ -2408,6 +2470,43 @@ def agent_model_decision(payload: dict):
     return None
 
 
+GENERATED_CONTEXT_FILES = ("memory.md", "decisions.md", "memory-archive.md")
+
+# The same sentence as `hooks/pretool/generated_context.rs`, which refuses a governed run's edit.
+GENERATED_CONTEXT_REFUSAL = (
+    "memory.md, decisions.md and memory-archive.md are generated from the project's context "
+    "entries and take no direct edits. Add a fact with the `memory_append` tool and a decision "
+    "with the `decision_append` tool; a correction is an append with `supersedes` (find the ids "
+    "with `context_list`)."
+)
+
+
+def generated_context_refusal(payload):
+    """The refusal sentence when a file-writing tool names one of the three generated files directly
+    under the project's state dir, else None. Every failure (no pointer, odd input) is no refusal."""
+    try:
+        if payload.get("tool_name") not in SCOPE_FENCED_TOOLS:
+            return None
+        tool_input = payload.get("tool_input")
+        cwd = payload.get("cwd")
+        if not isinstance(tool_input, dict) or not isinstance(cwd, str):
+            return None
+        state_dir = _workflow_state_dir(cwd)
+        if not state_dir:
+            return None
+        want = os.path.normcase(os.path.abspath(state_dir))
+        for key in ("file_path", "notebook_path"):
+            path = tool_input.get(key)
+            if not isinstance(path, str) or not path:
+                continue
+            full = os.path.normcase(os.path.abspath(os.path.join(cwd, path)))
+            if os.path.dirname(full) == want and os.path.basename(full) in GENERATED_CONTEXT_FILES:
+                return GENERATED_CONTEXT_REFUSAL
+    except Exception:
+        return None
+    return None
+
+
 def interactive_session(payload: dict) -> None:
     """A session a person opened. Answers to the conductor policy first (`conductor_gate`), then
     refuses queue operations; may add context. The one thing it ever approves is a call to one of the
@@ -2419,6 +2518,9 @@ def interactive_session(payload: dict) -> None:
     tool = payload.get("tool_name")
     session_id = payload.get("session_id")
     tool_input = payload.get("tool_input")
+    generated = generated_context_refusal(payload)
+    if generated:
+        deny(generated)
     # The node fence: an edit outside the paths of the work node this session drives is refused
     # with the daemon's sentence. Only the file-writing tools ask, and every failure lets it through.
     if tool in SCOPE_FENCED_TOOLS:
@@ -2725,7 +2827,7 @@ def main() -> None:
             extra = claims_context(
                 payload, want_incidents=True, force=True, always_list=(event == "SessionStart"),
             )
-            hint = conductor_context(payload)
+            hint = conductor_context(payload) or conductor_prompt_reminder(payload)
             if hint:
                 extra = f"{extra}\n\n{hint}" if extra else hint
         if event == "SubagentStop" and os.environ.get("NUCLEOS_RUN_ID") is None:

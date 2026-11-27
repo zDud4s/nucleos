@@ -43,6 +43,31 @@ impl DaemonClient {
         }
     }
 
+    /// Queues a discard and returns the daemon's answer to the SAME POST: for a discard the route
+    /// waits itself and replies `{id, status, ref, oid, ahead, recover, failure_reason}`, which the
+    /// ticket route does not carry (no `ref`), so this does not poll `vcs_ticket`.
+    pub async fn vcs_discard(
+        &self,
+        project_id: &str,
+        branch: Option<&str>,
+        worktree: Option<&str>,
+    ) -> Result<Value, String> {
+        let body = vcs_submit_body(project_id, "discard", branch, worktree)?;
+        let response = self
+            .request(reqwest::Method::POST, "/vcs/requests")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "the daemon refused the request: {}",
+                response.status()
+            ));
+        }
+        response.json().await.map_err(|e| e.to_string())
+    }
+
     /// Reads something from GitHub, through the daemon that holds the credential.
     ///
     /// The flat parameters become a typed `ReadOp` HERE, before anything is sent, so a bad
@@ -140,6 +165,12 @@ impl DaemonClient {
     /// arguments as the box resolved them; the daemon validates it and picks the project.
     pub async fn record(&self, body: &Value) -> Result<Value, String> {
         self.verify_request("/workflow/records", body).await
+    }
+
+    /// `POST /context/entries`: one of `memory_append`, `decision_append` and `list`, with the
+    /// worktree the box resolved. The daemon picks the project.
+    pub async fn context_call(&self, body: &Value) -> Result<Value, String> {
+        self.verify_request("/context/entries", body).await
     }
 
     /// `POST /tasks/{op}`: the body is the tool's arguments as the box resolved them (the worktree,

@@ -669,4 +669,55 @@ mod tests {
         assert!(repo.join("db/0004_b.sql").is_file());
         assert!(!repo.join("db/0003_b.sql").exists());
     }
+
+    #[test]
+    fn the_implicit_step_parses_as_a_renumber_config() {
+        let step = crate::execution::land::implicit_migration_step();
+        let config = RenumberConfig::from_value(&step.config).expect("valid config");
+        assert_eq!(config.dir, "core/migrations");
+        assert!(NumberPattern::parse(&config.pattern).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_tree_branch_colliding_on_a_migration_lands_renumbered() {
+        let (_c, repo) = base_repo();
+        write_all(&repo, &[("core/migrations/0321_a.sql", "-- a\n")]);
+        sh(&repo, &["add", "-A"]);
+        sh(&repo, &["commit", "-m", "target migration"]);
+        branch(
+            &repo,
+            "feat/tree",
+            &[
+                ("core/migrations/0321_central_role.sql", "-- role\n"),
+                (
+                    "core/src/role.rs",
+                    "const SQL: &str = include_str!(\"../migrations/0321_central_role.sql\");\n",
+                ),
+            ],
+        );
+        let (base, merge) = land(&repo, "feat/tree");
+        let step = StepRun {
+            integration: &repo,
+            base: &base,
+            merge: &merge,
+            source: "feat/tree",
+            target: "master",
+        };
+        let config = crate::execution::land::implicit_migration_step().config;
+        super::run(&step, &config, GIT_TIMEOUT).await.expect("runs");
+
+        assert!(repo.join("core/migrations/0322_central_role.sql").is_file());
+        assert!(!repo.join("core/migrations/0321_central_role.sql").exists());
+        assert!(repo.join("core/migrations/0321_a.sql").is_file());
+        assert_eq!(
+            text(&repo, "core/src/role.rs"),
+            "const SQL: &str = include_str!(\"../migrations/0322_central_role.sql\");\n"
+        );
+        // A second run over the same merge changes nothing.
+        let status = sh(&repo, &["status", "--porcelain"]);
+        super::run(&step, &config, GIT_TIMEOUT)
+            .await
+            .expect("second run");
+        assert_eq!(sh(&repo, &["status", "--porcelain"]), status);
+    }
 }

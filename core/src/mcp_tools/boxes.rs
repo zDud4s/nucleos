@@ -232,14 +232,17 @@ pub const TASK_TOOL_NAMES: [&str; 6] = [
 /// not bar a later `create_run` here; `call_tool` refuses that call instead, through
 /// `effect_of_call_via_daemon`. The launch tools take no worktree: they are not fenced to this one.
 pub const WORKTREE_BOX_TOOLS: &[&str] = &[
+    "context_list",
     "create_job",
     "create_run",
     "decision_answer",
+    "decision_append",
     "decision_list",
     "get_job",
     "get_run",
     "list_jobs",
     "list_runs",
+    "memory_append",
     "node_active",
     "node_close",
     "node_open",
@@ -749,6 +752,7 @@ mod tests {
             ),
             ("set_kill", Method::POST, "/autopilot/kill", false),
             ("vcs_request", Method::POST, "/vcs/requests", false),
+            ("vcs_discard", Method::POST, "/vcs/requests", false),
             ("vcs_ticket", Method::GET, "/vcs/requests/{id}", false),
             ("github_read", Method::POST, "/github/requests", false),
             // Owner-level: answering (and reading) a tree decision is the conductor's act.

@@ -116,6 +116,10 @@ pub(super) struct DecisionListParams {
     pub(super) tree_id: Option<String>,
     /// `open` (the default) or `answered`; `all` lists both.
     pub(super) status: Option<String>,
+    /// Page size: the newest `limit` decisions (default 100, at most 500).
+    pub(super) limit: Option<i64>,
+    /// The id of the oldest decision already seen: the page holds the ones before it.
+    pub(super) before: Option<String>,
 }
 
 /// The body of `POST /trees/{id}/branch_start`, with the job id lifted out into the path.
@@ -446,6 +450,17 @@ pub(super) struct VcsRequestParams {
     pub(super) source: Option<String>,
     /// The branch being merged INTO.
     pub(super) target: Option<String>,
+}
+
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct VcsDiscardParams {
+    /// Which project's repository. Call list_projects if you do not know it.
+    pub(super) project_id: String,
+    /// The branch to discard (a finished or abandoned `nucleos/*` branch). Give this, the
+    /// worktree, or both.
+    pub(super) branch: Option<String>,
+    /// The worktree directory to discard together with its branch.
+    pub(super) worktree: Option<String>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]

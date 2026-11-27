@@ -251,6 +251,8 @@ export interface RunFilters {
   group?: "chat";
   /** `hide` leaves conversation turns out of the list; the runs a chat started stay. */
   chatTurns?: "hide";
+  /** Another machine's runs, from the central's replica; blank or absent is this machine's. */
+  machine?: string;
 }
 
 /** A filter set as a plain record, which is what the query key is built from. */
@@ -263,6 +265,7 @@ export function runFilterFields(filters: RunFilters): Record<string, string | un
     chat: blankToUndefined(filters.chat),
     group: filters.group,
     chatTurns: filters.chatTurns,
+    machine: blankToUndefined(filters.machine),
   };
 }
 
@@ -289,6 +292,7 @@ export function runsQuery(filters: RunFilters, before?: number): string {
   if (fields.chat !== undefined) params.set("chat_id", fields.chat);
   if (fields.group !== undefined) params.set("group", fields.group);
   if (fields.chatTurns !== undefined) params.set("chat_turns", fields.chatTurns);
+  if (fields.machine !== undefined) params.set("machine", fields.machine);
   params.set("limit", String(RUN_LIST_LIMIT));
   // The keyset cursor (`GET /runs?before=<id>`): the page older than run `id`
   // in the daemon's own newest-first order. Absent on the first page, so that

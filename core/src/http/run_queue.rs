@@ -119,6 +119,9 @@ pub(super) struct RunsQuery {
     /// Keyset cursor: the id of the last row of the page already shown; the answer is the page
     /// older than it. Absent, the newest page, as before the cursor existed.
     pub(super) before: Option<i64>,
+    /// Another machine's runs, from the central's replica; absent, blank or this machine's own id
+    /// is the native list.
+    pub(super) machine: Option<String>,
 }
 
 /// Every operation the shared git queue performs, and whether a project may declare it.
@@ -333,8 +336,9 @@ pub(super) async fn get_runs(
     } else {
         parse_search_limit(query.limit)?
     };
-    runs::search(
+    runs::search_for_machine(
         &state.pool,
+        query.machine.as_deref(),
         &runs::SearchFilter {
             project_id: query.project_id,
             status: query.status,
@@ -548,8 +552,9 @@ pub(super) async fn submit_vcs_request(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
     Json(body): Json<VcsRequestBody>,
-) -> Result<Json<vcs::Ticket>, axum::response::Response> {
+) -> Result<axum::response::Response, axum::response::Response> {
     let origin = vcs_origin(&scope).map_err(IntoResponse::into_response)?;
+    let is_discard = matches!(body.operation, vcs::Op::Discard { .. });
     // A push is accepted only from the owner's top-level session: the owner's control / admin
     // token. A run (or anything else that reaches this route) is refused with who may.
     if matches!(body.operation, vcs::Op::Push { .. })
@@ -569,9 +574,48 @@ pub(super) async fn submit_vcs_request(
     }
     let mut body = body;
     forget_client_worktree(&mut body.operation);
-    submit_vcs_request_inner(state, origin, body)
+    let pool = state.pool.clone();
+    let Json(ticket) = submit_vcs_request_inner(state, origin, body)
         .await
-        .map_err(IntoResponse::into_response)
+        .map_err(IntoResponse::into_response)?;
+    if !is_discard {
+        return Ok(Json(ticket).into_response());
+    }
+    Ok(Json(discard_reply(&pool, ticket).await).into_response())
+}
+
+/// A discard is answered with what it did, not just a ticket: the caller needs the snapshot ref to
+/// recover from. Waits like `/vcs/requests/{id}/wait`, then reads the result the executor left in
+/// `output_tail`. Read-only, so a client that disconnects while waiting costs nothing.
+async fn discard_reply(pool: &sqlx::SqlitePool, ticket: vcs::Ticket) -> serde_json::Value {
+    let ticket = vcs::wait_for(pool, ticket.id, vcs::DEFAULT_WAIT)
+        .await
+        .unwrap_or(ticket);
+    let mut reply = serde_json::json!({
+        "id": ticket.id,
+        "status": ticket.status,
+        "ref": null,
+        "oid": ticket.result_sha,
+        "failure_reason": ticket.failure_reason,
+    });
+    if ticket.status == "succeeded" {
+        let tail: Option<String> =
+            sqlx::query_scalar("SELECT output_tail FROM vcs_requests WHERE id = ?")
+                .bind(ticket.id)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten();
+        if let Some(detail) = tail
+            .and_then(|tail| serde_json::from_str::<serde_json::Value>(&tail).ok())
+            .and_then(|value| value.as_object().cloned())
+        {
+            for (key, value) in detail {
+                reply[key] = value;
+            }
+        }
+    }
+    reply
 }
 
 /// A rebase's `worktree` is the requester's own checkout, stamped by the session hook

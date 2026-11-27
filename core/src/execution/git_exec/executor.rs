@@ -169,6 +169,20 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                             Ok(steps) => steps,
                             Err(outcome) => return outcome,
                         };
+                        // A tree's own feature branch renumbers a colliding migration here (one
+                        // predicate, shared with `migration_gate`); no pool leaves the steps as is.
+                        let steps = match self.pool.as_ref() {
+                            Some(pool) => {
+                                crate::execution::land::steps_for(
+                                    pool,
+                                    &request.project_id,
+                                    source.as_str(),
+                                    steps,
+                                )
+                                .await
+                            }
+                            None => steps,
+                        };
                         let mut step_reports: Vec<StepReport> = Vec::new();
                         let mut deadline = deadline;
                         // The map blob a combined step-and-map approval already covered.
@@ -472,6 +486,18 @@ impl crate::execution::vcs::VcsExecutor for GitExecutor {
                     remote.as_str(),
                     branch.as_str(),
                     sha.as_str(),
+                    deadline,
+                )
+                .await
+            }
+            // Saves the branch and/or worktree under `refs/nucleos/discarded/`, then removes them.
+            crate::execution::vcs::Op::Discard { branch, worktree } => {
+                discard::discard(
+                    self.pool.as_ref(),
+                    request,
+                    project_root,
+                    branch.as_ref(),
+                    worktree.as_deref(),
                     deadline,
                 )
                 .await

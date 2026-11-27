@@ -143,7 +143,7 @@ When Size is `large`, or the plan would not fit one controller within `nodes.orc
 
 **Launch modes.** Same protocol in both; pick by the harness resolved for `tree_orchestrate`, and use the report mode when in doubt.
 - *Direct* (Claude Code): launch the branch orchestrators in one message, in the background, through the `wf-tree-orchestrator` cockpit (`Agent`; routing phase `tree_orchestrate`), prompt from `tree.py prompt`. They launch their own children (a mid-level orchestrator, when a piece exceeds `leaf_budget`, launches its own in turn) and return one aggregated report. This is the one exception to the synchronous rule in Phase 2: dispatched phases stay synchronous; tree orchestrators are not phases.
-- *Partition by report* (any harness): the orchestrator launches nothing and returns `outcome: split` with the children's pieces; a piece over `leaf_budget` is an orchestrator piece, not a leaf, and is split again one level down. You open and launch them, run `tree.py prompt` for each (cockpits have no Bash), and `record` each as it returns. Same shape in phase 2 of the roadmap, where the daemon launches.
+- *Partition by report* (any harness): the orchestrator launches nothing and returns `outcome: split` with the children's pieces; a piece over `leaf_budget` is an orchestrator piece, not a leaf, and is split again one level down. Recursive rule: a piece that fits `leaf_budget` is a leaf, otherwise an orchestrator applying the same rule to its own pieces; pieces under 25% of `leaf_budget` (about 30k) merge with a neighbour; splitting stops when a piece fits or `check_child` refuses. You open and launch them, run `tree.py prompt` for each (cockpits have no Bash), and `record` each as it returns. Same shape in phase 2 of the roadmap, where the daemon launches.
 
 **Fix trees.** Group the `keep` findings by file; each group is a piece owned by those files. One group is a leaf, several are an orchestrator with leaves. Hang them under the branch node (branch review) or under the root (integration review). The reviewer who found them never fixes them.
 
@@ -206,7 +206,7 @@ If accepted without changes, surface unresolved findings under `Risks` with "Rev
 ## Phase 4 - Wrap up
 
 1. **Pending deletions.** Ask for confirmation before any deletion; report declined deletions as unresolved.
-2. **Memory updates.** Collect executor/reviewer updates and append them to `<state_dir>/memory.md`. Maintenance auto-detects whether a consolidation pass is needed (size, contradictions, density triggers in its SKILL — no flag from the orchestrator). Dispatch maintenance only when there are pending updates to apply.
+2. **Memory updates.** Collect executor/reviewer updates and record them with the `memory_append` tool. Maintenance auto-detects whether a consolidation pass is needed (size, contradictions, density triggers in its SKILL — no flag from the orchestrator). Dispatch maintenance only when there are pending updates to apply.
 3. **Report to user:** Summary, Files changed, Validation, Risks, Memory updates applied, and Phase execution log. Per-phase log line columns: `tool`, `model`, `source=auto|config` (`auto` when the value came from the planner's `## Selected models` block, `config` when from `<state_dir>/models.yaml`), and when `source=auto`, the `reason` from the planner. `configured`, `resolved`, and `command` columns are unchanged.
 
 Examples:

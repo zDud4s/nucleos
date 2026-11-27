@@ -7,38 +7,8 @@ mod startup;
 #[cfg(windows)]
 mod supervisor;
 
-// The file-reading guards under `core/tests/`. They only read files, so they run inside a unit-test
-// binary rather than as integration tests (which made every `cargo test` build this executable a
-// second time). They live in THIS crate's tests and not in `nucleos-core`'s because they read the
-// sources of every crate (base, core, app and this binary): the gate narrows its crates to the ones
-// a diff reaches, and this one is the only crate every core diff reaches, so an app- or daemon-only
-// change still runs them. Their paths are computed from `core/`, two levels above this package.
 #[cfg(test)]
-#[path = "../tests/module_map.rs"]
-mod module_map;
-
-#[cfg(test)]
-#[path = "../tests/file_size.rs"]
-mod file_size;
-
-// The phase-4 guards: no v1 Telegram plumbing left, shared routes still used.
-#[cfg(test)]
-#[path = "../tests/no_legacy_telegram.rs"]
-mod no_legacy_telegram;
-
-#[cfg(test)]
-#[path = "../tests/routes_still_used.rs"]
-mod routes_still_used;
-
-// No engine named outside engines/adapters/ except a list that only shrinks (motor por contrato §6.9).
-#[cfg(test)]
-#[path = "../tests/engine_names.rs"]
-mod engine_names;
-
-// No two migrations share a number (a silent merge of two branches breaks every DB test).
-#[cfg(test)]
-#[path = "../tests/migration_numbers.rs"]
-mod migration_numbers;
+mod test_wiring;
 
 use nucleos_app::*;
 use nucleos_core::*;
@@ -74,16 +44,6 @@ const OPENROUTER_KEY: &str = "openrouter-api-key";
 /// The Gemini API key, in Credential Manager like OpenRouter's. The name lives in `engines` because
 /// the engine row's gate reads the same credential from the library crate.
 const GEMINI_KEY: &str = nucleos_core::engines::GEMINI_KEY;
-
-/// The configured role controls shared-machine work, independently of development-instance mode.
-fn starts_channel_sidecar(is_primary_instance: bool, machine: &config::MachineConfig) -> bool {
-    is_primary_instance && machine.role == config::MachineRole::Primary
-}
-
-/// Scheduled routine loops belong to the configured primary machine, not the development instance.
-fn runs_scheduled_routine(machine: &config::MachineConfig) -> bool {
-    machine.role == config::MachineRole::Primary
-}
 
 /// A machine-scoped document from the settings snapshot, or its default when none is stored.
 fn machine_doc<T: settings::Document + Default>() -> T {
@@ -263,6 +223,17 @@ async fn daemon_main() -> std::process::ExitCode {
             %error,
             "could not open the write queue; verify and quota writes share the main pool"
         ),
+    }
+
+    // WAL checkpoints and planner statistics on a connection of their own, so a slow one never holds
+    // a slot of the shared pool or queues behind a devtime ingest chunk.
+    match storage::open_background(&db_path).await {
+        Ok(maintenance) => {
+            tokio::spawn(storage::run_maintenance_loop(maintenance));
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not open the maintenance pool; no periodic WAL checkpoint")
+        }
     }
 
     startup::reconcile_after_restart(&pool).await;

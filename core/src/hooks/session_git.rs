@@ -48,6 +48,8 @@ pub(super) fn queue_op(segment: &str, branch: &str) -> Option<crate::execution::
         .or_else(|| crate::execution::vcs::tag_from_command(segment, branch))
         .or_else(|| crate::execution::vcs::fetch_from_command(segment))
         .or_else(|| crate::execution::vcs::branch_delete_from_command(segment))
+        .or_else(|| crate::execution::vcs::branch_discard_from_command(segment))
+        .or_else(|| crate::execution::vcs::worktree_discard_from_command(segment))
         .or_else(|| crate::execution::vcs::rebase_from_command(segment, branch))
 }
 
@@ -387,6 +389,7 @@ pub(super) async fn session_git_decision_within(
 /// What the session is told about a request it caused, by where the request stands. Pure, so every
 /// outcome can be asserted without a queue. The sentence always opens the same way, and never names
 /// a route the session cannot read: an editor session holds no control token.
+#[cfg(test)]
 pub(super) fn session_git_reason(
     id: i64,
     kind: &str,

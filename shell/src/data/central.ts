@@ -4,12 +4,20 @@ import { apiFetch } from "./client";
 import { keys } from "./keys";
 import { POLL } from "./poll";
 
+/** Who holds a project now, and at which epoch. */
+export interface Holder {
+  machine_id: string;
+  epoch: number;
+}
+
 /** One project of the central registry, with the machines that hold it. */
 export interface CentralProject {
   project_uid: string;
   slug: string;
   remote: string | null;
   machines: { machine_id: string; name: string }[];
+  /** `null` for a registry from before holders existed. */
+  holder: Holder | null;
 }
 
 /** `GET /central/projects`: the registry (or this node's copy), the sync time and the send state. */

@@ -13,7 +13,11 @@ priority; the head of the queue (priority, then arrival) is admitted by the admi
 (`NUCLEOS_HEAVY_ADMISSION`): `dynamic` (default) while fewer than NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS (default 12; ceiling also limited by RAM: total/6 GB, floor 4) jobs are held
 and the live probe shows room (free RAM, default min(10 GB, a quarter of total), idle cores, and
 a settle window since the last admission when that room is close to the floors),
-or nothing is held; an unreadable probe falls back to `static`, the held weights plus its own
+or nothing is held; and at most NUCLEOS_HEAVY_SUITE_CAP (default 3, 0 = off, never above the
+held-jobs ceiling) full test suites (unfiltered `cargo nextest`/`cargo test` over several crates
+or the workspace) are held, counted for their whole run, test phase included (rule `suite_cap`,
+shown on the 30 s stderr line and in `status`): they are process/git/disk bound, so the idle-CPU
+probe cannot see them; an unreadable probe falls back to `static`, the held weights plus its own
 fitting the capacity (`NUCLEOS_HEAVY_CAPACITY`, default 4; setting it forces `static`);
 `shadow` decides as static and only logs the cost model's opinion. Underneath it sits the
 runtime: process liveness (pid + creation time), the directory mutex, running the child
@@ -781,6 +785,25 @@ def _wkey(path: Path) -> tuple[int, int]:
     return prio, _epoch_ns(path)
 
 
+LOCK_AGE_STEP_S = 600.0  # a worktree-lock waiter gains one priority level per step waited
+
+
+def _wkey_aged(path: Path, now_ns: int | None = None) -> tuple[int, int]:
+    """`_wkey` with aging: every LOCK_AGE_STEP_S spent waiting lifts the priority one level
+    (never below 0), so a low-priority gate is not starved for ever by a steady stream of
+    higher-priority arrivals (ticket #117: waits of ~1700 s ending in exit 75). Ties still
+    break by arrival, so equal priorities stay FIFO. Used to ORDER waiters only."""
+    prio, arrival = _wkey(path)
+    try:  # not `_env_float`: it reads "0" as unset, and 0 must turn aging off
+        step = float(os.environ.get("NUCLEOS_HEAVY_LOCK_AGE_S", ""))
+    except ValueError:
+        step = LOCK_AGE_STEP_S
+    if step > 0 and arrival > 0 and prio > 0:
+        now = time.time_ns() if now_ns is None else now_ns
+        prio = max(0, prio - int(max(0, now - arrival) / 1e9 // step))
+    return prio, arrival
+
+
 def _effective_prios(state: Path, items: list[tuple[Path, dict]], alive=None
                      ) -> dict[str, int]:
     """Queue-file name -> effective priority: the entry's own, lifted to the best priority
@@ -841,10 +864,13 @@ def _disk_sample(hc, directory: Path, force: bool = False) -> dict | None:
         return None
 
 
-def _wait_line(waited_s: float, position: int, hold: float | None) -> str:
+def _wait_line(waited_s: float, position: int, hold: float | str | None) -> str:
     """The 30 s stderr line of a queued request; `hold` is the disk busy % while the head is
-    held by the disk rule, else None."""
-    why = f"; disk busy {hold:.0f}%" if hold is not None else ""
+    held by the disk rule, or the text of the suite-cap rule, else None."""
+    if isinstance(hold, str):
+        why = f"; {hold}"
+    else:
+        why = f"; disk busy {hold:.0f}%" if hold is not None else ""
     return f"heavy: waiting {int(waited_s)}s, position {position} in the queue{why}\n"
 
 
@@ -959,7 +985,9 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
         if dyn:
             try:
                 ok, adm = hc.dynamic_fit(n, p, 0.0, hc.dynamic_max_jobs(p), True, disk=dk,
-                                         held_pred_cores=hc.held_pred_cores(reserve))
+                                         held_pred_cores=hc.held_pred_cores(reserve),
+                                         head_cls=r.get("cls"),
+                                         suites_held=hc.held_suites(reserve))
             except Exception:
                 break
             if not ok:
@@ -1170,12 +1198,17 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                             held_pred = hc.held_pred_cores(held_ents)
                             fit, adm = hc.dynamic_fit(len(held_recs), pr, since,
                                                       hc.dynamic_max_jobs(pr), static_fit,
-                                                      disk=dk, held_pred_cores=held_pred)
+                                                      disk=dk, held_pred_cores=held_pred,
+                                                      head_cls=rec.get("cls"),
+                                                      suites_held=hc.held_suites(held_ents))
                         except Exception:
                             fit, adm = static_fit, None
                         # Why the head is waiting, for the 30 s stderr line below.
-                        hold = (adm.get("disk_busy_pct")
-                                if (not fit and adm and adm.get("rule") == "disk") else None)
+                        hold = None
+                        if not fit and adm and adm.get("rule") == "disk":
+                            hold = adm.get("disk_busy_pct")
+                        elif not fit and adm and adm.get("rule") == "suite_cap":
+                            hold = f"suite cap {adm.get('suites_held')}/{adm.get('suite_cap')}"
                         if fit and adm:
                             rec["adm"] = adm
                         if not fit and adm:
@@ -1622,7 +1655,7 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
                         return False, time.time() - t0, arrival
                     if holder is None:
                         ahead = [f for f, _ in _entries(wdir, alive=_alive_c)
-                                 if f.name != wfile.name and _wkey(f) < mine]
+                                 if f.name != wfile.name and _wkey_aged(f) < _wkey_aged(wfile)]
                         if not ahead:
                             lock.write_text(json.dumps(dict(rec, acquired=time.time())),
                                             encoding="utf-8")
@@ -1635,7 +1668,8 @@ def acquire_lock(directory: Path, h: str, rec: dict, wait_cap: float,
             now = time.time()
             if now - t0 >= wait_cap:
                 sys.stderr.write(
-                    f"heavy: waited {int(now - t0)}s for the worktree lock; nothing was "
+                    f"heavy: QUEUE TIMEOUT (exit {EXIT_QUEUE_TIMEOUT}, not a build or test "
+                    f"failure): waited {int(now - t0)}s for the worktree lock; nothing was "
                     "compiled - try again, re-run with the Bash tool timeout set to 600000"
                     + (f" (held by {_holder_line(last_holder, est_for(last_holder))})"
                        if last_holder else "")
@@ -1680,7 +1714,8 @@ def release_lock(directory: Path, h: str):
             _unlink(lock)
         except OSError:
             pass
-        waiting = sorted(_entries(wdir), key=lambda it: _wkey(it[0]))
+        now_ns = time.time_ns()
+        waiting = sorted(_entries(wdir), key=lambda it: _wkey_aged(it[0], now_ns))
         if not waiting:
             return None
         f, wrec = waiting[0]
@@ -2369,6 +2404,8 @@ def run_child(argv: list[str], env: dict | None, job, low: bool = False,
         show_bar = "CARGO_TERM_PROGRESS_WHEN" in env or _isatty(err)
         env.setdefault("CARGO_TERM_PROGRESS_WHEN", "always")
         env.setdefault("CARGO_TERM_PROGRESS_WIDTH", "100")
+    if env is not None and _is_cargo(argv):
+        sanitize_cargo_env(env)
     before = os.times()
     flags = 0
     if low and os.name == "nt":
@@ -2469,6 +2506,76 @@ def _real(path) -> str:
 def _is_cargo(argv: list[str]) -> bool:
     base = os.path.basename(argv[0]).lower() if argv else ""
     return os.path.splitext(base)[0] == "cargo"
+
+
+def _strip_stale_b(flags: list[str]) -> tuple[list[str], bool]:
+    """Drop `-B <dir>` / `-B<dir>` / `-Clink-arg=-B<dir>` whose absolute dir does not exist
+    (a toolchain path of another user profile). Returns (flags, changed)."""
+    out, changed, i = [], False, 0
+    while i < len(flags):
+        f, path, skip = flags[i], None, 0
+        nxt = flags[i + 1] if i + 1 < len(flags) else ""
+        if f in ("-B", "-Clink-arg=-B") and nxt:
+            path, skip = nxt, 1  # `-B <dir>` as two tokens
+        elif f.startswith("-Clink-arg=-B"):
+            path = f[len("-Clink-arg=-B"):]
+        elif f.startswith("-B"):
+            path = f[2:]
+        elif f == "-C" and nxt.startswith("link-arg=-B"):
+            path, skip = nxt[len("link-arg=-B"):], 1
+        if path and os.path.isabs(path) and not os.path.isdir(path):
+            changed, i = True, i + 1 + skip
+            continue
+        out.append(f)
+        i += 1
+    return out, changed
+
+
+def sanitize_cargo_env(env: dict, home: str | None = None) -> dict:
+    """Neutralise stale toolchain paths a cargo child would inherit: a `-B <dir>` link arg
+    (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, or rustflags in $CARGO_HOME/config.toml) naming a
+    directory that does not exist, and an absolute RUSTC_WRAPPER (sccache) that is missing.
+    Edits env in place and returns it. Fail-open: any doubt leaves env as it was."""
+    try:
+        wrapper = env.get("RUSTC_WRAPPER")
+        if wrapper and os.path.isabs(wrapper) and not os.path.exists(wrapper):
+            env["RUSTC_WRAPPER"] = ""
+        enc = env.get("CARGO_ENCODED_RUSTFLAGS")
+        if enc:
+            flags, changed = _strip_stale_b(enc.split("\x1f"))
+            if changed:
+                env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+        rf = env.get("RUSTFLAGS")
+        if rf:
+            flags, changed = _strip_stale_b(rf.split())
+            if changed:
+                env["RUSTFLAGS"] = " ".join(flags)
+        if enc or rf:
+            return env  # these override every config tier below
+        import tomllib
+
+        home = home or env.get("CARGO_HOME") or str(Path.home() / ".cargo")
+        cfg = Path(home) / "config.toml"
+        if not cfg.is_file():
+            cfg = Path(home) / "config"
+        data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+        tables = [("CARGO_BUILD_RUSTFLAGS", (data.get("build") or {}).get("rustflags"))]
+        for triple, t in (data.get("target") or {}).items():
+            if isinstance(t, dict) and not triple.startswith("cfg("):
+                key = "CARGO_TARGET_" + re.sub(r"[^A-Za-z0-9]", "_", triple).upper() + "_RUSTFLAGS"
+                tables.append((key, t.get("rustflags")))
+        for key, flags in tables:
+            if isinstance(flags, str):
+                flags = flags.split()
+            if not isinstance(flags, list) or key in env:
+                continue
+            flags = [str(f) for f in flags]
+            clean, changed = _strip_stale_b(flags)
+            if changed and not any(re.search(r"\s", f) for f in clean):
+                env[key] = " ".join(clean)
+    except Exception:
+        pass
+    return env
 
 
 def pool_argv(argv: list[str], verdict) -> list[str] | None:
@@ -4246,6 +4353,13 @@ def cmd_status() -> int:
             print(f"disk: no sample  threshold 0% ({gate})")
     except Exception as exc:
         print(f"disk: unreadable ({exc})")
+    try:
+        hc = _cost_mod()
+        cap_n = hc.suite_cap()
+        state = "off" if cap_n <= 0 else f"rule suite_cap, max {cap_n}"
+        print(f"suites: {hc.held_suites(held)} held  ({state})")
+    except Exception as exc:
+        print(f"suites: unreadable ({exc})")
     light_runs = _entries(d / "light", reap=False)
     print(f"light: {len(light_runs)}")
     for f, rec in light_runs:

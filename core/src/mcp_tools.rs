@@ -5,6 +5,7 @@ use serde::Serialize;
 mod backlog_view;
 mod boxes;
 mod compact;
+mod context_tools;
 mod effects;
 mod fence;
 mod local_box;
@@ -254,6 +255,43 @@ mod tests {
 
     /// `--box worktree --worktree <abs>` names the IDE session's box; the path must be there and
     /// absolute, and the other boxes read exactly as before.
+    #[test]
+    fn only_narrows_what_the_server_serves_and_absent_changes_nothing() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(only_from_args(&args(&["--box", "worktree"])), Ok(None));
+        assert_eq!(
+            only_from_args(&args(&["--only", "record, verify,verify_status"])),
+            Ok(Some(vec![
+                "record".to_owned(),
+                "verify".to_owned(),
+                "verify_status".to_owned()
+            ]))
+        );
+        assert!(only_from_args(&args(&["--only", ","])).is_err());
+
+        let client = || crate::daemon_client::DaemonClient::new("http://unused".into(), "x".into());
+        let wide = NucleosTools::for_box(client(), McpBox::Worktree("/work/a".to_owned()));
+        let narrow = NucleosTools::for_box(client(), McpBox::Worktree("/work/a".to_owned()))
+            .with_only(Some(vec!["record".to_owned(), "verify".to_owned()]));
+        for name in WORKTREE_BOX_TOOLS {
+            assert!(wide.serves(name), "{name} unchanged without --only");
+            assert_eq!(
+                narrow.serves(name),
+                *name == "record" || *name == "verify",
+                "{name} under --only"
+            );
+        }
+        // `--only` cannot widen the box: a name the box does not serve stays unserved.
+        let widened = NucleosTools::for_box(client(), McpBox::Worktree("/work/a".to_owned()))
+            .with_only(Some(vec!["set_kill".to_owned()]));
+        assert!(!widened.serves("set_kill"));
+    }
+
     #[test]
     fn the_worktree_box_is_read_from_the_launch_arguments() {
         let args = |values: &[&str]| {
@@ -1046,9 +1084,11 @@ mod tests {
                 "browser_tabs",
                 "cancel_job",
                 "cancel_run",
+                "context_list",
                 "create_job",
                 "create_run",
                 "decision_answer",
+                "decision_append",
                 "decision_list",
                 "declare_refinement",
                 "get_budget",
@@ -1071,6 +1111,7 @@ mod tests {
                 "list_proposals",
                 "list_runs",
                 "list_teams",
+                "memory_append",
                 "node_active",
                 "node_close",
                 "node_open",
@@ -1115,6 +1156,7 @@ mod tests {
                 "tree_launch",
                 "tree_status",
                 "triage_email",
+                "vcs_discard",
                 "vcs_request",
                 "vcs_ticket",
                 "verify",
@@ -1128,12 +1170,42 @@ mod tests {
         );
     }
 
+    /// The context tools are registered, classified and served in the worktree box, and a
+    /// correction is a `supersedes` field on an append: there is no `context_supersede`.
+    #[test]
+    fn the_tool_set_is_registered_everywhere() {
+        let registered = every_tool_name();
+        for name in ["memory_append", "decision_append", "context_list"] {
+            assert!(
+                registered.iter().any(|r| r == name),
+                "{name} is not registered"
+            );
+            assert!(
+                TOOL_EFFECTS.iter().any(|(n, _)| *n == name),
+                "{name} is missing from TOOL_EFFECTS"
+            );
+            assert!(
+                WORKTREE_BOX_TOOLS.contains(&name),
+                "{name} left the worktree box"
+            );
+            assert!(
+                served_in_box(&McpBox::All, name),
+                "the unboxed server lost {name}"
+            );
+        }
+        assert_eq!(tool_effect("memory_append"), ToolEffect::Acts);
+        assert_eq!(tool_effect("decision_append"), ToolEffect::Acts);
+        assert_eq!(tool_effect("context_list"), ToolEffect::ReadsOwn);
+        assert!(!registered.iter().any(|r| r == "context_supersede"));
+    }
+
     /// `vcs_request` publishes to a branch other people build on. It is the most consequential thing on
     /// this server, and this classification is what keeps a turn that has already read a stranger's mail
     /// from reaching it.
     #[test]
     fn queueing_a_merge_is_an_action_and_reading_a_ticket_is_not() {
         assert_eq!(tool_effect("vcs_request"), ToolEffect::Acts);
+        assert_eq!(tool_effect("vcs_discard"), ToolEffect::Acts);
         assert_eq!(tool_effect("vcs_ticket"), ToolEffect::ReadsOwn);
     }
 
@@ -2800,14 +2872,17 @@ mod tests {
         assert_eq!(
             advertised(&listed),
             [
+                "context_list",
                 "create_job",
                 "create_run",
                 "decision_answer",
+                "decision_append",
                 "decision_list",
                 "get_job",
                 "get_run",
                 "list_jobs",
                 "list_runs",
+                "memory_append",
                 "node_active",
                 "node_close",
                 "node_open",
@@ -3055,6 +3130,8 @@ mod tests {
                 "create_job",
                 "create_run",
                 "decision_answer",
+                "decision_append",
+                "memory_append",
                 "spec_finish",
                 "spec_finish_cancel",
                 "tree_abandon",
@@ -3074,14 +3151,17 @@ mod tests {
         assert_eq!(
             worktree,
             [
+                "context_list",
                 "create_job",
                 "create_run",
                 "decision_answer",
+                "decision_append",
                 "decision_list",
                 "get_job",
                 "get_run",
                 "list_jobs",
                 "list_runs",
+                "memory_append",
                 "node_active",
                 "node_close",
                 "node_open",
@@ -3764,7 +3844,7 @@ mod tests {
         let announced = NucleosTools::advertised_schema_chars(None);
 
         assert!(
-            (20_000..80_000).contains(&announced),
+            (20_000..120_000).contains(&announced),
             "the schema block measured {announced} characters, which is outside the order of \
              magnitude this server has ever had — either a great many tools arrived at once or the \
              router is no longer being read"

@@ -854,9 +854,48 @@ def dynamic_probe() -> dict | None:
         return None
 
 
+DEFAULT_SUITE_CAP = 3
+
+
+def is_suite_class(cls) -> bool:
+    """A full test suite: an unfiltered `cargo nextest` / `cargo test` spanning several crates
+    (`-p a -p b`, `--workspace`, or no scope at all). Its test phase is process/git/disk bound,
+    so it costs the machine far more than the CPU probe shows. Never raises."""
+    try:
+        tool, sub, scope, f, _c = str(cls).split("|")[:5]
+        return (tool == "cargo" and sub in ("nextest", "test") and f == "a"
+                and (scope in ("ws", "-") or "+" in scope))
+    except Exception:
+        return False
+
+
+def suite_cap() -> int:
+    """Max concurrent full suites held (NUCLEOS_HEAVY_SUITE_CAP, default 3; 0 = off). Garbage or
+    negative takes the default."""
+    try:
+        v = int(os.environ.get("NUCLEOS_HEAVY_SUITE_CAP", ""))
+        if v >= 0:
+            return v
+    except ValueError:
+        pass
+    return DEFAULT_SUITE_CAP
+
+
+def held_suites(held_recs) -> int:
+    """How many held records (rec dicts or (Path, rec) tuples) are full suites, whatever their
+    weight: the weight drops to 1 after the compile, the test phase is what this counts."""
+    n = 0
+    for item in held_recs or []:
+        rec = item[1] if isinstance(item, tuple) else item
+        if isinstance(rec, dict) and is_suite_class(rec.get("cls")):
+            n += 1
+    return n
+
+
 def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
                 static_fit: bool, disk: dict | None = None,
-                held_pred_cores: float = 0.0) -> tuple[bool, dict]:
+                held_pred_cores: float = 0.0, head_cls: str | None = None,
+                suites_held: int = 0) -> tuple[bool, dict]:
     """Dynamic admission decision for the head of the queue. Returns (ok, adm); `adm` is the
     record kept with the admission (it is meaningful on a denial too, the caller ignores it).
 
@@ -906,6 +945,16 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     if busy is not None:
         why.append("disk")
         return False, {**adm("disk"), "disk_busy_pct": busy}
+    # Per-class cap, checked before the probe (it is a count, so it also holds on the static
+    # fallback): a full suite's test phase is not CPU-bound and the idle probe cannot see it.
+    # It never exceeds the held-jobs ceiling, so NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS still bounds it.
+    try:
+        scap = min(suite_cap(), int(ceiling))
+        if scap > 0 and is_suite_class(head_cls) and suites_held >= scap:
+            why.append("suite_cap")
+            return False, {**adm("suite_cap"), "suites_held": suites_held, "suite_cap": scap}
+    except Exception:
+        why.clear()
     if not usable:
         return bool(static_fit), adm("static_fallback")
     # Evaluate every condition (no early return) so a denial lists all of its reasons.

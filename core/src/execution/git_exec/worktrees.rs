@@ -236,6 +236,10 @@ pub(super) async fn reset_or_create_worktree(
         });
     }
 
+    // A lock a killed git left (`HEAD.lock`, `index.lock`, a ref lock) makes `reset --hard` fail for
+    // ever; sweep the old ones before the first command is pointed at the tree.
+    super::stale_locks::clear_stale_worktree_locks(project_root, &integration).await;
+
     // It already existed, so it may be mid-merge, dirty, or both. `merge --abort` fails loudly when
     // there is no merge to abort, which is the ordinary case — its exit code is deliberately unread.
     let _ = git(&integration, &["merge", "--abort"], deadline).await;

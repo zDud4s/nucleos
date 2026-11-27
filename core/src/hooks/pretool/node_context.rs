@@ -59,9 +59,9 @@ async fn node_verdict(
 
 /// The sentence a tree run gets instead of a park nobody would ever answer.
 pub(super) const TREE_RUN_CANNOT_WAIT_FOR_APPROVAL: &str = "this run belongs to an autonomous tree job, so it cannot wait for an approval nobody will \
-     answer, and nothing is waiting on one. Write files inside your worktree with the Write tool, \
-     not with shell redirects. If the action is truly needed, close the node as blocked and give \
-     the reason.";
+     answer, and nothing is waiting on one. Retry first: edit files with the Edit or Write \
+     tool instead of shell redirects, and run one simple command per call (no `cd &&` chains). \
+     Close the node as blocked only if no permitted route exists, and give the reason.";
 
 /// Whether the run works for a node of a tree job (a branch node bound to the job, or the job's
 /// root). Such a run is refused rather than parked: nothing answers a tree run's park, and
@@ -79,6 +79,20 @@ pub(super) async fn is_tree_run(state: &AppState, run_id: i64) -> bool {
     .fetch_optional(&state.pool)
     .await
     .unwrap_or(None);
+    answer.is_some()
+}
+
+/// The sentence a conflict resolver run gets instead of a park nobody would answer in time.
+pub(super) const RESOLVER_RUN_CANNOT_WAIT_FOR_APPROVAL: &str = "this run resolves a merge conflict unattended, so it cannot wait for an approval and nothing      is waiting on one. Edit conflicted files with the Edit tool, not shell heredocs or `sed -i`,      and run one simple command at a time inside this worktree. If the action is truly needed, stop      and say why in your final message.";
+
+/// Whether the run is the resolver of an escalated merge. Fails closed like `is_tree_run`.
+pub(super) async fn is_resolution_run(state: &AppState, run_id: i64) -> bool {
+    let answer: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM vcs_requests WHERE resolution_run_id = ? LIMIT 1")
+            .bind(run_id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
     answer.is_some()
 }
 
@@ -187,6 +201,33 @@ pub(super) async fn own_report_decision(
             reason: "a node may write its own handoff report".to_owned(),
         })
     })
+}
+
+/// Whether `run_id` is bound to a node of a docs-layer branch, whose writes are fenced to its
+/// declared paths. A failed lookup answers `true`: the stricter reading.
+pub(super) async fn is_docs_node(state: &AppState, run_id: i64) -> bool {
+    match sqlx::query_scalar::<_, i64>(
+        "SELECT 1
+         FROM work_nodes n
+         JOIN tree_jobs j ON j.id = n.tree_job_id
+         WHERE n.run_id = ?
+           AND EXISTS (
+               SELECT 1 FROM json_each(j.manifest, '$.branches') b
+               WHERE json_extract(b.value, '$.layer') = 'docs'
+                 AND json_extract(b.value, '$.node_id') = n.id
+           )
+         LIMIT 1",
+    )
+    .bind(run_id.to_string())
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(found) => found.is_some(),
+        Err(error) => {
+            tracing::warn!(run_id, %error, "pretooluse-decision: could not look up docs node");
+            true
+        }
+    }
 }
 
 /// Restricts a docs branch to declared writes and shell actions that alter its checkout. This is

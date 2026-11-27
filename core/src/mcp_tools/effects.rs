@@ -170,6 +170,8 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     // already in flight, which is an effect on the world and not a reading of it.
     ("cancel_job", ToolEffect::Acts),
     ("cancel_run", ToolEffect::Acts),
+    // The project's own entries, which only its own machines write; no stranger's words arrive here.
+    ("context_list", ToolEffect::ReadsOwn),
     // A job is a chain of runs, so it is at least as much of an act as one run is.
     ("create_job", ToolEffect::Acts),
     ("create_run", ToolEffect::Acts),
@@ -181,6 +183,10 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     ("declare_refinement", ToolEffect::Acts),
     // `Acts`: it answers a parked tree decision and resumes or relaunches the branch's paid run.
     ("decision_answer", ToolEffect::Acts),
+    // `Acts`: an entry is read by every later run of the project and syncs to its other machines,
+    // so a turn that has just read a stranger's words must not be able to write one (memory
+    // poisoning). The same grade as `memory_append`.
+    ("decision_append", ToolEffect::Acts),
     // The decisions table is this machine's own; the question was written by a node of the tree.
     ("decision_list", ToolEffect::ReadsOwn),
     ("get_budget", ToolEffect::ReadsOwn),
@@ -227,6 +233,7 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     // in the Teams tab, so there is no path by which a stranger's text arrives in this answer and
     // therefore nothing for `effect_of_call` to second-guess by argument.
     ("list_teams", ToolEffect::ReadsOwn),
+    ("memory_append", ToolEffect::Acts),
     // Work nodes live in this machine own database and describe the caller own work, so the
     // reads are `ReadsOwn` and the writes `WritesOwn`.
     ("node_active", ToolEffect::ReadsOwn),
@@ -370,6 +377,8 @@ pub(super) const TOOL_EFFECTS: &[(&str, ToolEffect)] = &[
     ("tree_launch", ToolEffect::Acts),
     ("tree_status", ToolEffect::ReadsOwn),
     ("triage_email", ToolEffect::Acts),
+    // `Acts`: it deletes a branch and its worktree from the repository (a snapshot ref is kept).
+    ("vcs_discard", ToolEffect::Acts),
     ("vcs_request", ToolEffect::Acts),
     ("vcs_ticket", ToolEffect::ReadsOwn),
     // `WritesOwn`: it enqueues work on this machine's own verification queue and writes its own

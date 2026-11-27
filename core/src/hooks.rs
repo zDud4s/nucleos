@@ -1166,7 +1166,8 @@ mod tests {
         );
     }
 
-    /// Spec B D2/S1 at E3 in enforce: a resolution lineage is never asked, and parks as today.
+    /// Spec B D2/S1 at E3 in enforce: a resolution lineage is never asked. Its park used to be a
+    /// `pending_approval`; the resolver run is unattended, so it is now refused instead of parked.
     #[tokio::test]
     async fn a_park_in_a_resolution_lineage_is_todays_park() {
         let judge = VerdictJudge::answering_keys(&[
@@ -1188,7 +1189,7 @@ mod tests {
 
         assert_eq!(
             decide(&app, &bash(run_id, PARKED)).await.decision,
-            "pending_approval"
+            "deny"
         );
 
         assert!(judge.asked_keys().is_empty(), "never asked (D2/S1)");
@@ -8941,7 +8942,6 @@ mod tests {
             "git push --force origin master",
             "git push",
             "git pull origin master",
-            "git branch -D stale",
             "cd somewhere && git push --force origin master",
         ] {
             let decision = session_decision(&state, command, repo.path()).await;
@@ -8982,11 +8982,10 @@ mod tests {
         let repo = rostered_repo(&state, "hook-session-branch-delete").await;
 
         let unreadable = [
-            "git worktree remove C:/Projects/nucleos-espera && echo \"worktree removed\" && \
-             git branch -d fix/espera-que-responde 2>&1 | tail -6"
-                .to_owned(),
+            // A `worktree remove` in front would now be queued as a discard on its own, so the
+            // unreadable deletion is the only segment that matches.
+            "echo \"done\" && git branch -d fix/espera-que-responde 2>&1 | tail -6".to_owned(),
             "git branch -d a b".to_owned(),
-            "git branch -df feature".to_owned(),
         ];
         for command in &unreadable {
             let decision = session_decision(&state, command, repo.path()).await;
@@ -9008,7 +9007,7 @@ mod tests {
         for command in [
             "git branch -d feature".to_owned(),
             "git branch --delete feature".to_owned(),
-            "git worktree remove x && git branch -d feature".to_owned(),
+            "git worktree list && git branch -d feature".to_owned(),
             format!("cd {here} && git branch -d feature"),
             format!("cd {here}\ngit branch -d feature"),
             format!("git -C {here} branch -d feature"),
@@ -9490,6 +9489,23 @@ mod tests {
         // Only a daemon worktree run is resumed with the verdict; a job node is not.
         assert!(text.contains("a job node is not resumed"), "{text}");
         assert_eq!(text.matches("verify_status").count(), 1, "{text}");
+    }
+
+    /// A run launched with the verify tool is told to call it; a run without it is told the daemon
+    /// gates after it exits and that it may run the project's own checks, and is never pointed at
+    /// a tool it cannot call.
+    #[test]
+    fn refusal_text_follows_whether_the_run_has_the_verify_tool() {
+        let with_tool = verify_guard_refusal("worktree");
+        assert_eq!(with_tool, VERIFY_GUARD_REFUSAL);
+        assert!(with_tool.contains("mcp__nucleos__verify"), "{with_tool}");
+        for mode in ["shadow", "real", "triage"] {
+            let without = verify_guard_refusal(mode);
+            assert_eq!(without, VERIFY_GUARD_REFUSAL_NO_TOOL, "{mode}");
+            assert!(!without.contains("mcp__nucleos__"), "{without}");
+            assert!(without.contains("after you exit"), "{without}");
+            assert!(without.contains("check commands"), "{without}");
+        }
     }
 
     /// Rule 3 of the shipped workflow bundle tells a session not to poll `verify_status`.

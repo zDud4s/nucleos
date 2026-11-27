@@ -1459,11 +1459,9 @@ mod tests {
     }
 
     async fn decision_now(state: &AppState, id: &str) -> decisions::Decision {
-        decisions::list(&state.pool)
+        decisions::get(&state.pool, id)
             .await
             .unwrap()
-            .into_iter()
-            .find(|decision| decision.id == id)
             .expect("the decision is still there")
     }
 

@@ -179,6 +179,7 @@ export const keys = {
   central: {
     projects: ["central", "projects"] as const,
     machines: ["central", "machines"] as const,
+    cloneDefault: ["central", "clone-default"] as const,
   },
 
   notifications: {
@@ -291,6 +292,9 @@ export const keys = {
     /** One workflow's graph, overlay already painted on by the núcleo. */
     workflowGraph: (projectId: string, name: string) =>
       ["projects", projectId, "workflows", name, "graph"] as const,
+    /** One workflow's raw editable source (graph, bodies, revision) — the editor's baseline. */
+    workflowSource: (projectId: string, name: string) =>
+      ["projects", projectId, "workflows", name, "source"] as const,
     /**
      * What is in a folder nobody has registered yet — `GET /projects/detect`.
      *

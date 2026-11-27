@@ -7,6 +7,7 @@ use std::time::Duration;
 use sqlx::SqlitePool;
 
 use super::audit::{self, AuditReport, SpecLineage, VerifyRunner};
+use super::backoff::{backing_off, clear_backoff, note_failure};
 use super::extract::{self, ExtractionRunner};
 use super::finish::{
     FinishConfig, FinishDeps, FinishError, FinishReport, FinishScope, SpecPreparer, TreeLauncher,
@@ -485,6 +486,16 @@ impl TreeLauncher for DaemonLauncher<'_> {
         // A volume that cannot be read counts as full: the spec waits, it is not failed.
         crate::health::available_space(&self.project_root).unwrap_or(0)
     }
+
+    async fn tree_stuck(&self, tree_id: &str) -> bool {
+        crate::tree_job::superseded::is_stuck(&self.state.pool, tree_id)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn supersede_tree(&self, tree_id: &str, reason: &str) -> Result<(), String> {
+        crate::tree_job::superseded::supersede(&self.state.pool, tree_id, reason).await
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -717,43 +728,6 @@ fn intent_is_past_ceiling(created_at: &str) -> bool {
     age > chrono::Duration::hours(INTENT_CEILING_HOURS)
 }
 
-/// Per project: consecutive failed passes and when the sweep may try again.
-static PASS_BACKOFF: std::sync::Mutex<BTreeMap<String, (u32, std::time::Instant)>> =
-    std::sync::Mutex::new(BTreeMap::new());
-
-const BACKOFF_BASE: Duration = Duration::from_secs(60);
-const BACKOFF_MAX: Duration = Duration::from_secs(60 * 60);
-
-/// Records a failed pass and returns the length of the streak; the next try waits 1, 2, 4... minutes
-/// (an hour at most).
-fn note_failure(project_id: &str) -> u32 {
-    let mut map = PASS_BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
-    let failures = map.get(project_id).map_or(0, |(count, _)| *count) + 1;
-    let delay = BACKOFF_BASE
-        .saturating_mul(1u32 << (failures - 1).min(16))
-        .min(BACKOFF_MAX);
-    map.insert(
-        project_id.to_owned(),
-        (failures, std::time::Instant::now() + delay),
-    );
-    failures
-}
-
-fn clear_backoff(project_id: &str) {
-    PASS_BACKOFF
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(project_id);
-}
-
-fn backing_off(project_id: &str) -> bool {
-    PASS_BACKOFF
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(project_id)
-        .is_some_and(|(_, until)| std::time::Instant::now() < *until)
-}
-
 /// Settles a finish intent from the pass that served it. A pass with nothing deferred, or one that
 /// failed (the feed says so), deletes it; a pass that held specs for disk keeps it for the next
 /// sweep, until it is `INTENT_CEILING_HOURS` old, when it is announced once and dropped. Only the
@@ -772,7 +746,7 @@ pub async fn settle_intent(
     let whole_project = matches!(scope, FinishScope::All { .. });
     let settled = match result {
         Ok(report) if report.deferred.is_empty() && report.retry.is_empty() => {
-            clear_backoff(project_id);
+            clear_backoff(pool, project_id).await;
             whole_project
         }
         Ok(_) if !whole_project => {
@@ -784,7 +758,7 @@ pub async fn settle_intent(
         // Specs held for a later pass (a refused launch, a tree live at the ceiling, an error) keep
         // the intent whatever its age: the sweep adopts them after a backoff.
         Ok(report) if report.deferred.is_empty() => {
-            note_failure(project_id);
+            note_failure(pool, project_id).await;
             false
         }
         Ok(report) => {
@@ -810,13 +784,13 @@ pub async fn settle_intent(
             // An error in one pass is not a verdict: the intent stays and the sweep retries after a
             // backoff, until the intent is as old as the ceiling. Said once per streak, not per try.
             tracing::warn!(%error, %project_id, "the spec finish failed");
-            let failures = note_failure(project_id);
+            let failures = note_failure(pool, project_id).await;
             let past_ceiling = intent_is_past_ceiling(created_at);
             if failures == 1 || past_ceiling {
                 super::finish::announce_failure(pool, project_id, &error.to_string()).await;
             }
             if past_ceiling {
-                clear_backoff(project_id);
+                clear_backoff(pool, project_id).await;
             }
             past_ceiling
         }
@@ -843,7 +817,7 @@ where
     };
     let mut passes = tokio::task::JoinSet::new();
     for (project_id, created_at) in intents {
-        if backing_off(&project_id) {
+        if backing_off(&state.pool, &project_id).await {
             continue;
         }
         let Some(claim) = super::finish::claim_project(&project_id) else {
@@ -1695,7 +1669,10 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("no root"));
         assert!(claim_project("sweep-failing").is_some());
-        assert!(backing_off("sweep-failing"), "the retry waits");
+        assert!(
+            backing_off(&state.pool, "sweep-failing").await,
+            "the retry waits"
+        );
 
         // Inside the backoff the sweep does not run the pass again.
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1712,7 +1689,7 @@ mod tests {
         assert_eq!(feed_lines(&state, "sweep-failing").await.len(), 1);
 
         // Once the backoff is over a clean pass settles the intent.
-        clear_backoff("sweep-failing");
+        clear_backoff(&state.pool, "sweep-failing").await;
         let pass = |_state: AppState, _project: String| async { Ok(FinishReport::default()) };
         sweep_with(&state, pass).await;
         assert!(intents(&state).await.is_empty());
@@ -1731,7 +1708,7 @@ mod tests {
         sweep_with(&state, pass).await;
 
         assert!(intents(&state).await.is_empty());
-        assert!(!backing_off("sweep-failing-old"));
+        assert!(!backing_off(&state.pool, "sweep-failing-old").await);
     }
 
     #[tokio::test]

@@ -44,6 +44,10 @@ pub(super) fn routes() -> Router<AppState> {
             "/projects/{id}/analytics/devtime/findings",
             get(get_project_devtime_findings),
         )
+        .route(
+            "/projects/{id}/analytics/devtime/summary",
+            get(get_project_devtime_summary),
+        )
 }
 
 /// `days` read as text, so `days=abc` gets this module's 400 and not the extractor's.
@@ -226,6 +230,7 @@ pub(super) struct FindingsParams {
     order: Option<String>,
     limit: Option<String>,
     cursor: Option<String>,
+    machine: Option<String>,
 }
 
 async fn devtime_findings(
@@ -235,14 +240,11 @@ async fn devtime_findings(
 ) -> Result<Json<crate::analytics::devtime::DevtimeFindings>, Response> {
     use crate::devtime::store::FindingOrder;
     let now = chrono::Utc::now();
-    let window = window_of(
-        &DaysQuery {
-            days: params.days,
-            machine: None,
-        },
-        now,
-    )
-    .map_err(IntoResponse::into_response)?;
+    let days = DaysQuery {
+        days: params.days,
+        machine: params.machine,
+    };
+    let window = window_of(&days, now).map_err(IntoResponse::into_response)?;
     let order = match params.order.as_deref() {
         None | Some("cost") => FindingOrder::Cost,
         Some("recent") => FindingOrder::Recent,
@@ -283,6 +285,7 @@ async fn devtime_findings(
         window,
         now,
         &query,
+        days.machine(),
     )
     .await
     .map(Json)
@@ -470,6 +473,128 @@ pub(super) async fn post_devtime_action_promote(
         .map_err(action_refusal)
 }
 
+/* ------------------------------------------------------ devtime summary -- */
+
+/// Findings read to build the summary, heaviest first: what falls past the cap is the lightest tail.
+const SUMMARY_SCAN: i64 = 200;
+/// Rules in the short summary (spec §6.3 asks for a short one).
+const SUMMARY_RULES: usize = 3;
+/// The window of the summary: the last week.
+const SUMMARY_DAYS: i64 = 7;
+
+/// One rule's row of the per-project summary: how many cases, how sure the rule is, the lever and
+/// one example to open. No minutes: `cost_ms` is a sort weight and is never summed (spec §6.7).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(super) struct LeakSummary {
+    rule_id: String,
+    lever: String,
+    cases: i64,
+    /// `None` below the rule's `min_cases` ("few cases"), never a number.
+    precision: Option<f64>,
+    example_session_id: String,
+    example_finding_key: String,
+}
+
+/// `leaks` plus `text`, the few lines an agent reads (empty when there is nothing to say, so the
+/// caller appends nothing).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(super) struct DevtimeSummary {
+    days: i64,
+    leaks: Vec<LeakSummary>,
+    text: String,
+}
+
+/// The rules with the most cases in the window, the heaviest finding of each as its example.
+/// Findings the owner marked "not rework" are left out: telling an agent about them would repeat
+/// the error the mark corrected.
+async fn top_leaks(
+    pool: &sqlx::SqlitePool,
+    rules: &crate::config::DevtimeRulesConfig,
+    project: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> sqlx::Result<DevtimeSummary> {
+    use crate::devtime::store::FindingOrder;
+    let window = crate::analytics::Window::new(SUMMARY_DAYS, now).expect("7 is an allowed window");
+    let page = crate::analytics::devtime::devtime_findings(
+        pool,
+        rules,
+        crate::config::ThresholdsSource::Default,
+        crate::analytics::Scope::Project(project),
+        window,
+        now,
+        &crate::analytics::devtime::FindingsQuery {
+            rule_id: None,
+            order: FindingOrder::Cost,
+            limit: SUMMARY_SCAN,
+            cursor: None,
+        },
+    )
+    .await?;
+    let mut by_rule: std::collections::BTreeMap<String, LeakSummary> = Default::default();
+    for item in page.items.iter().filter(|item| {
+        item.feedback
+            .as_ref()
+            .is_none_or(|mark| mark.verdict != "not_rework")
+    }) {
+        // Cost order: a rule's first finding is its heaviest and stays the example.
+        by_rule
+            .entry(item.rule_id.clone())
+            .and_modify(|leak| leak.cases += item.count.max(1))
+            .or_insert_with(|| LeakSummary {
+                rule_id: item.rule_id.clone(),
+                lever: item.lever.clone(),
+                cases: item.count.max(1),
+                precision: item.rule.as_ref().and_then(|rule| rule.precision),
+                example_session_id: item.session_id.clone(),
+                example_finding_key: item.finding_key.clone(),
+            });
+    }
+    let mut leaks: Vec<LeakSummary> = by_rule.into_values().collect();
+    leaks.sort_by(|a, b| {
+        b.cases
+            .cmp(&a.cases)
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+    leaks.truncate(SUMMARY_RULES);
+    let text = render_leaks(&leaks);
+    Ok(DevtimeSummary {
+        days: SUMMARY_DAYS,
+        leaks,
+        text,
+    })
+}
+
+fn render_leaks(leaks: &[LeakSummary]) -> String {
+    if leaks.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Recurring rework in this project's recent Claude Code sessions:\n");
+    for leak in leaks {
+        let precision = leak
+            .precision
+            .map_or_else(|| "few cases".to_string(), |p| format!("{:.0}%", p * 100.0));
+        out.push_str(&format!(
+            "- {} ({} cases, precision {precision}): lever {}; e.g. session {}\n",
+            leak.rule_id, leak.cases, leak.lever, leak.example_session_id
+        ));
+    }
+    out
+}
+
+/// `GET /projects/{id}/analytics/devtime/summary`: the short top-leaks summary an app chat or the
+/// SessionStart hook hands the agent (spec §6.3). 404 for a project off the roster.
+pub(super) async fn get_project_devtime_summary(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<DevtimeSummary>, Refusal> {
+    known_project(&state, &id, "devtime summary").await?;
+    let (rules, _) = devtime_rules();
+    top_leaks(&state.pool, &rules, &id, chrono::Utc::now())
+        .await
+        .map(Json)
+        .map_err(|error| failed(error, "devtime summary"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::devtime_rules;
@@ -534,6 +659,64 @@ mod tests {
         let (rules, _) = devtime_rules();
 
         assert_eq!(rules.thresholds.d3_search_burst, STORED_BURST);
+    }
+
+    #[tokio::test]
+    async fn top_leaks_group_by_rule_skip_not_rework_and_stay_in_the_project() {
+        // Inline: `devtime::store::fixture` is cfg(test) of another crate, so not visible from here.
+        async fn finding(
+            pool: &sqlx::SqlitePool,
+            key: &str,
+            project: &str,
+            rule: &str,
+            at: &str,
+            cost_ms: i64,
+        ) {
+            sqlx::query(
+                "INSERT INTO devtime_findings (finding_key, project_id, session_id, scope, rule_id,
+                     rule_version, level, waste, lever, confidence, lane, started_at, ended_at,
+                     cost_ms, count, rules_version, parser_version)
+                 VALUES (?, ?, 's1', 'session', ?, 1, 'base', 'rework', 'spec_gap', 'inferred',
+                         'main', ?, ?, ?, 1, 'v1', 1)",
+            )
+            .bind(key)
+            .bind(project)
+            .bind(rule)
+            .bind(at)
+            .bind(at)
+            .bind(cost_ms)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let pool = crate::testdb::fresh_pool().await;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-17T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let at = "2026-10-15T09:00:00.000Z";
+        finding(&pool, "k1", "alpha", "A1", at, 10).await;
+        finding(&pool, "k2", "alpha", "A1", at, 30).await;
+        finding(&pool, "k3", "alpha", "A1", at, 5).await;
+        finding(&pool, "k4", "beta", "A1", at, 99).await;
+        crate::devtime::precision::mark_case(&pool, "k3", "not_rework", None)
+            .await
+            .unwrap();
+
+        let summary = super::top_leaks(&pool, &Default::default(), "alpha", now)
+            .await
+            .unwrap();
+
+        assert_eq!(summary.leaks.len(), 1);
+        assert_eq!(
+            summary.leaks[0].cases, 2,
+            "k3 is marked, k4 is another project"
+        );
+        assert_eq!(summary.leaks[0].example_finding_key, "k2", "the heaviest");
+        assert!(summary.text.contains("A1") && summary.text.contains("2 cases"));
+        let none = super::top_leaks(&pool, &Default::default(), "gamma", now)
+            .await
+            .unwrap();
+        assert_eq!(none.text, "", "nothing to say, nothing to append");
     }
 
     /// `ThresholdsSource`'s own default is `File`, which the page shows no note for: no document has

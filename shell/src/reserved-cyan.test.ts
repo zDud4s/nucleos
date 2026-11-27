@@ -27,10 +27,21 @@ const ALLOWED = new Map<string, { reason: string; only?: string }>([
     "app.css:.nav-item-active",
     { reason: "the rail's current row: where you are is identity, not state", only: "var(--accent-quiet)" },
   ],
+  ["b2.css:.nav-brand-mark", { reason: "the B2 brand mark's glow", only: "var(--accent)" }],
+  ["b2.css:.nav-brand-name", { reason: "the B2 wordmark is the product's identity", only: "var(--accent)" }],
+  [
+    "b2.css:.nav-item-active .nav-icon",
+    { reason: "the B2 rail's current row: where you are is identity, not state", only: "var(--accent)" },
+  ],
+  ["b2.css:.nav-item-active::before", { reason: "the B2 rail's current-row marker", only: "var(--accent)" }],
   [
     "system.css:.sy-settings-item-current",
     { reason: "the System settings list's current row, the same case as the rail's", only: "var(--accent-quiet)" },
   ],
+  ["b2.css:.nav-brand-mark", { reason: "B2 sidebar brand glow" }],
+  ["b2.css:.nav-brand-name", { reason: "B2 sidebar brand wordmark" }],
+  ["b2.css:.nav-item-active .nav-icon", { reason: "B2 rail's current row icon: where you are is identity" }],
+  ["b2.css:.nav-item-active::before", { reason: "B2 rail's current row marker bar" }],
   ["contacts.css:.contacts-avatar", { reason: "the contact's initials disc, the owner's call on 2026-10-05" }],
   // B2 sidebar, the owner's call on 2026-11-22: cyan is the theme's identity, so the
   // current row (icon and edge) wear it. Still never a status colour.

@@ -14,12 +14,11 @@
 //! Neither a transaction nor a lock on the pool outlives a call: the queue is asked with none held.
 //! `decisions::park` takes the job's lock itself, so parks are collected and made after it is freed.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
@@ -52,10 +51,14 @@ use crate::state::AppState;
 use crate::tree_cost::budget::{self as tree_budget, Permit};
 use crate::verify::ScopeVerdict;
 use crate::work_nodes::{self, CLOSE_STATUSES, CloseArgs, NodeLimits};
+use gate_task::spawn_gate;
 
 mod catchup;
+mod conflict;
+use conflict::{conflict_attempts, park_if_unclaimed};
 #[cfg(test)]
 mod catchup_tests;
+mod gate_task;
 
 /// How long the production gate waits for the verify queue.
 const GATE_WAIT: Duration = Duration::from_secs(900);
@@ -212,8 +215,13 @@ async fn advance(state: &AppState, job_id: &str, gate: Option<GateFn>) {
         tracing::warn!(job = job_id, %error, "tree driver failed to advance the job");
     }
     for (node, question) in parks {
-        if let Err(error) = decisions::park_or_ask(&state.pool, job_id, &node, &question).await {
-            tracing::warn!(job = job_id, %node, %error, "tree driver could not park the branch");
+        // Only a newly created decision is announced: a park that already waits answers `None`.
+        match decisions::park_or_ask(&state.pool, job_id, &node, &question).await {
+            Ok(Some(_)) => super::owner_notice::announce_park(&state.pool, job_id, &question).await,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(job = job_id, %node, %error, "tree driver could not park the branch");
+            }
         }
     }
     // Outside the job's lock: the start goes through the routes that take it.
@@ -507,7 +515,19 @@ async fn at_work(
                 return Ok(());
             }
         }
-        _ => return Ok(()),
+        // No report and no run yet: nothing to do until the node's run starts.
+        None => return Ok(()),
+        // A result this driver has no step for must not stall the branch silently.
+        Some(other) => {
+            tracing::warn!(
+                job = %job.id,
+                branch = name,
+                node = %node,
+                state = other,
+                "tree driver has no step for this node result: the branch is left as it is"
+            );
+            return Ok(());
+        }
     }
     // Rust the branch owns is formatted before its gate, so a rustfmt red does not happen.
     let owned_ctx = super::checkpoint_ctx::for_branch(job, name, false);
@@ -642,78 +662,6 @@ pub(super) async fn git(root: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
-// ---- the gate task -----------------------------------------------------------------------------
-
-/// The `(job, branch)` pairs whose gate is running in this process.
-fn gating() -> &'static StdMutex<HashSet<(String, String)>> {
-    static GATING: OnceLock<StdMutex<HashSet<(String, String)>>> = OnceLock::new();
-    GATING.get_or_init(Default::default)
-}
-
-/// Frees the `(job, branch)` pair when the gate task ends, however it ends.
-struct GateGuard((String, String));
-
-impl Drop for GateGuard {
-    fn drop(&mut self) {
-        gating()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.0);
-    }
-}
-
-/// Starts the gate of one branch in a task of its own, unless one is already running for it. The
-/// task records the verdict under the job's lock; the tick does not wait for it.
-fn spawn_gate(state: &AppState, gate: &GateFn, job_id: &str, branch: &str) {
-    let key = (job_id.to_owned(), branch.to_owned());
-    let fresh = gating()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key.clone());
-    if !fresh {
-        return;
-    }
-    let guard = GateGuard(key);
-    let future = gate(job_id.to_owned(), branch.to_owned());
-    let state = state.clone();
-    let (job_id, branch) = (job_id.to_owned(), branch.to_owned());
-    tokio::spawn(async move {
-        let _guard = guard;
-        let verdict = future.await;
-        record_verdict(&state, &job_id, &branch, verdict).await;
-    });
-}
-
-/// Records the gate task's answer under the job's lock, then asks the park it may call for
-/// outside it (`park` takes the lock itself).
-async fn record_verdict(
-    state: &AppState,
-    job_id: &str,
-    branch: &str,
-    verdict: Result<GateVerdict, NotMeasured>,
-) {
-    if let Err(NotMeasured::Running(reason) | NotMeasured::Failed(reason)) = &verdict {
-        tracing::warn!(job = job_id, branch, %reason, "the gate measured nothing");
-    }
-    let applied = {
-        let lock = job_lock(job_id);
-        let _guard = lock.lock().await;
-        super::retry::apply_gate_answer(&state.pool, job_id, branch, verdict).await
-    };
-    match applied {
-        Ok(Some((node, question))) => {
-            if let Err(error) = decisions::park_or_ask(&state.pool, job_id, &node, &question).await
-            {
-                tracing::warn!(job = job_id, branch, %error, "could not park the ungated branch");
-            }
-        }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(job = job_id, branch, %error, "could not record the gate verdict")
-        }
-    }
-}
-
 // ---- red: fix, then park -----------------------------------------------------------------------
 
 async fn red(
@@ -833,97 +781,6 @@ async fn repo_of(pool: &SqlitePool, job: &TreeJob) -> Result<ResolvedRepo, Strin
     })
 }
 
-/// How many merge requests of the branch the conflict resolver was given so far.
-fn conflict_attempts(job: &TreeJob, name: &str) -> i64 {
-    job.manifest
-        .branches
-        .get(name)
-        .and_then(|branch| branch.extra.get("conflict_attempts"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-}
-
-/// Stamps `conflict_since` (RFC 3339) on a branch whose conflict is left to the resolver, keeping it
-/// across passes for the same merge request (`conflict_request_id`) and renewing it for a new one.
-/// Returns `(stamped, overdue)`: whether a stamp was written, and whether the conflict has waited
-/// past [`RESOLVER_GRACE`].
-fn note_unclaimed_conflict(job: &mut TreeJob, name: &str) -> (bool, bool) {
-    let Some(branch) = job.manifest.branches.get_mut(name) else {
-        return (false, false);
-    };
-    let request = branch.extra.get("conflict_request_id").cloned();
-    let since = branch
-        .extra
-        .get("conflict_since")
-        .and_then(Value::as_str)
-        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok());
-    let same = branch.extra.get("conflict_since_request") == request.as_ref();
-    if let Some(since) = since
-        && same
-    {
-        let late = (Utc::now() - since.with_timezone(&Utc))
-            .to_std()
-            .is_ok_and(|waited| waited > RESOLVER_GRACE);
-        return (false, late);
-    }
-    branch
-        .extra
-        .insert("conflict_since".to_owned(), Value::from(now()));
-    match request {
-        Some(request) => branch
-            .extra
-            .insert("conflict_since_request".to_owned(), request),
-        None => branch.extra.remove("conflict_since_request"),
-    };
-    (true, false)
-}
-
-/// A conflict left to the resolver that no resolver run picked up within [`RESOLVER_GRACE`] (quota
-/// pause, kill switch, resolver loop down) is claimed, so a late resolver never spends on it, and
-/// resolved inside the tree by a resolve-conflict run of the branch's node (`merge_recovery`); the
-/// owner is asked only when that cannot run. Inside the grace it only keeps the stamp.
-async fn park_if_unclaimed(
-    state: &AppState,
-    job: &mut TreeJob,
-    name: &str,
-    node: Option<&str>,
-    reason: &str,
-    parks: &mut Vec<Park>,
-) -> Result<(), String> {
-    let pool = &state.pool;
-    let (stamped, overdue) = note_unclaimed_conflict(job, name);
-    if !overdue {
-        if stamped {
-            persist(pool, job).await?;
-        }
-        return Ok(());
-    }
-    if let Some(branch) = job.manifest.branches.get_mut(name) {
-        branch.extra.remove("conflict_since");
-        branch.extra.remove("conflict_since_request");
-    }
-    let settled = settle_merge(pool, job, name, Duration::ZERO, true)
-        .await
-        .map_err(|e| e.to_string())?;
-    if let MergeSettlement::NotMerged { reason: queue_said } = &settled
-        && let Some(node) = node
-    {
-        // The tree resolves it itself with a resolve-conflict run (B4); the owner is asked only
-        // when that cannot start or its attempts are spent.
-        if merge_recovery::resolve_in_tree(state, job, name, node, queue_said).await? {
-            return Ok(());
-        }
-        parks.push((
-            node.to_owned(),
-            format!(
-                "The merge of branch {name} conflicts and no conflict resolver picked it up within {} minutes: {reason}",
-                RESOLVER_GRACE.as_secs() / 60
-            ),
-        ));
-    }
-    Ok(())
-}
-
 async fn merge(
     state: &AppState,
     job: &mut TreeJob,
@@ -1033,10 +890,16 @@ async fn merge(
     if super::path_fence::regate_if_moved(pool, job, name).await? {
         return Ok(());
     }
-    if super::path_fence::parked_by_fence(pool, job, name, node, parks).await? {
+    if super::path_fence::parked_by_fence(pool, job, name, node.clone(), parks).await? {
         return Ok(());
     }
     let repo = repo_of(pool, job).await?;
+    if matches!(
+        super::merge_gate::before_submit(state, job, name, node.as_deref(), &repo, parks).await?,
+        super::merge_gate::Gate::Done
+    ) {
+        return Ok(());
+    }
     submit_merge(pool, &repo, job, name, Origin::Daemon)
         .await
         .map_err(|e| e.to_string())?;
@@ -1096,11 +959,7 @@ fn is_empty_tree(manifest: &Manifest) -> bool {
         && manifest
             .branches
             .values()
-            .all(|branch| match branch.state.as_str() {
-                "dropped" => true,
-                "done" => branch.layer == "docs",
-                _ => false,
-            })
+            .all(|b| b.state == "dropped" || (b.state == "done" && b.layer == "docs"))
 }
 
 async fn landing_step(
@@ -2909,6 +2768,50 @@ pub(super) mod tests {
             .get(LAND_ATTEMPTS_KEY)
             .and_then(|attempts| attempts.get("count"))
             .and_then(Value::as_i64)
+    }
+
+    async fn owner_notices(fx: &Fixture) -> Vec<String> {
+        sqlx::query_scalar("SELECT summary FROM feed WHERE kind = 'tree_needs_owner'")
+            .fetch_all(&fx.state.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_newly_parked_node_notifies_once() {
+        const JOB: &str = "drv-notice-once";
+        let fx = Fixture::new().await;
+        job_whose_branch_reported(&fx, JOB, "blocked").await;
+        let gate = FakeGate::answering(vec![]);
+
+        for _ in 0..3 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        let notices = owner_notices(&fx).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains(JOB), "{notices:?}");
+    }
+
+    #[tokio::test]
+    async fn a_land_stuck_after_retries_notifies() {
+        const JOB: &str = "drv-notice-land";
+        let fx = Fixture::new().await;
+        // `feat/tree` is `master`, so every landing is refused as nothing to land.
+        assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
+        assert!(git_in(&fx.repo, &["branch", "-f", "feat/tree", "master"]));
+        fx.seed_job(JOB, vec![merged_branch("api", None)], Some("integration"))
+            .await;
+        fx.root_done(JOB).await;
+        let gate = FakeGate::answering(vec![]);
+
+        for _ in 0..(LAND_ATTEMPTS + 4) {
+            fx.tick(JOB, &gate).await;
+        }
+
+        let notices = owner_notices(&fx).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("nothing to land"), "{notices:?}");
     }
 
     #[tokio::test]

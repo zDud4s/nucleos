@@ -97,6 +97,16 @@ pub trait TreeLauncher: Send + Sync {
     fn free_disk_bytes(&self) -> u64 {
         u64::MAX
     }
+
+    /// True when the tree waits on somebody (an open decision, a land at its cap).
+    async fn tree_stuck(&self, _tree_id: &str) -> bool {
+        false
+    }
+
+    /// Closes a stuck tree as superseded: its spec is already satisfied on master.
+    async fn supersede_tree(&self, tree_id: &str, _reason: &str) -> Result<(), String> {
+        Err(format!("this launcher cannot supersede tree {tree_id}"))
+    }
 }
 
 /// Extracts and audits a spec. Both write their result to the store.
@@ -496,6 +506,12 @@ async fn drive_spec(
         let mut relaunch: Option<String> = None;
         let waited = if let Some(tree_id) = adopted.take() {
             // A tree the spec already has: never a replacement beside it, even if it is gone.
+            use super::stuck_audit::{Reaudit, reaudit_if_stuck};
+            if reaudit_if_stuck(pool, launcher, preparer, &spec, &tree_id).await
+                == Reaudit::Superseded
+            {
+                return Ok(SpecRun::ended(trees, true));
+            }
             match launcher.wait_tree(&tree_id).await {
                 // No tree and no accepted launch: a crash fell between recording the id and
                 // creating the tree. Nothing vanished, so the same id is launched again (the
@@ -1179,6 +1195,10 @@ mod tests {
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
         delay: Duration,
+        /// When non-zero, the first `rendezvous` launches wait until that many have arrived,
+        /// so overlap does not depend on scheduler timing. Gives up after a generous timeout.
+        rendezvous: AtomicUsize,
+        arrived: AtomicUsize,
     }
 
     impl FakeLauncher {
@@ -1192,7 +1212,14 @@ mod tests {
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 delay: Duration::from_millis(40),
+                rendezvous: AtomicUsize::new(0),
+                arrived: AtomicUsize::new(0),
             }
+        }
+
+        fn with_rendezvous(self, launches: usize) -> Self {
+            self.rendezvous.store(launches, Ordering::SeqCst);
+            self
         }
 
         fn requests(&self) -> Vec<TreeRequest> {
@@ -1225,6 +1252,15 @@ mod tests {
                 .push(format!("tree:{}", request.spec_id));
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            let target = self.rendezvous.load(Ordering::SeqCst);
+            if target > 0 && self.arrived.fetch_add(1, Ordering::SeqCst) < target {
+                let _ = tokio::time::timeout(Duration::from_secs(30), async {
+                    while self.arrived.load(Ordering::SeqCst) < target {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await;
+            }
             tokio::time::sleep(self.delay).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             Ok(TreeOutcome {
@@ -2180,6 +2216,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_dependency_loop_becomes_one_owner_question_and_no_tree() {
+        let pool = crate::testdb::fresh_pool().await;
+        let a = add_spec(&pool, "loop-a", SpecStatus::Extracted).await;
+        let b = add_spec(&pool, "loop-b", SpecStatus::Extracted).await;
+        let free = add_spec(&pool, "loop-free", SpecStatus::Extracted).await;
+        store::add_dep(&pool, &a, &b, DepSource::Owner)
+            .await
+            .unwrap();
+        store::add_dep(&pool, &b, &a, DepSource::Owner)
+            .await
+            .unwrap();
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        let prep = FakePreparer::new(&pool, &log, &[&free]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &cfg(),
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        let requested: Vec<_> = launcher
+            .requests()
+            .iter()
+            .map(|r| r.spec_id.clone())
+            .collect();
+        assert_eq!(requested, vec![free], "only the spec outside the loop runs");
+        assert_eq!(report.cycles.len(), 1);
+        for id in [&a, &b] {
+            assert_eq!(status_of(&pool, id).await, SpecStatus::NeedsOwner);
+        }
+        let mut asked = 0;
+        for id in [&a, &b] {
+            for q in store::list_questions(&pool, id).await.unwrap() {
+                assert_eq!(q.status, "open");
+                assert!(q.question.contains(&a) && q.question.contains(&b));
+                asked += 1;
+            }
+        }
+        assert_eq!(asked, 1, "one question for the whole loop");
+    }
+
+    #[tokio::test]
     async fn invalid_dependency_propagates_to_its_dependents() {
         let pool = crate::testdb::fresh_pool().await;
         let abandoned = add_spec(&pool, "invalid-root", SpecStatus::Abandoned).await;
@@ -2976,7 +3061,7 @@ mod tests {
         ];
         let refs: Vec<&String> = ids.iter().collect();
         let log = Log::default();
-        let launcher = FakeLauncher::new(&log);
+        let launcher = FakeLauncher::new(&log).with_rendezvous(2);
         let prep = FakePreparer::new(&pool, &log, &refs);
         let mut config = cfg();
         config.max_parallel = 2;
@@ -3088,7 +3173,7 @@ mod tests {
             .await
             .unwrap();
         let log = Log::default();
-        let launcher = FakeLauncher::new(&log);
+        let launcher = FakeLauncher::new(&log).with_rendezvous(2);
         let prep = FakePreparer::new(&pool, &log, &[&first, &second, &dependent]);
         let mut config = cfg();
         config.max_parallel = 2;

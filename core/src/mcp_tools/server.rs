@@ -37,6 +37,11 @@ pub struct NucleosTools {
     /// place that wraps content (`filter_outgoing`, `LocalToolBox::call`) and the one place that
     /// tells the model the value (`get_info`'s legend) reads THIS field, so they cannot disagree.
     nonce: String,
+    /// A further narrowing of the box, from `--only a,b,c`: when set, only these names are announced
+    /// and dispatched (and only if the box serves them too). It is not a box of its own, so the
+    /// tree boxes keep their exact surface; a plain worktree run uses it to drop the work-node and
+    /// launch tools it was never meant to see.
+    pub(super) only: Option<Vec<String>>,
 }
 
 impl NucleosTools {
@@ -53,7 +58,14 @@ impl NucleosTools {
             tool_router: Self::tool_router(),
             served,
             nonce: fresh_nonce(),
+            only: None,
         }
+    }
+
+    /// Narrows this server to the named tools (`--only`). `None` leaves the box as it was.
+    pub fn with_only(mut self, only: Option<Vec<String>>) -> Self {
+        self.only = only;
+        self
     }
 
     /// This turn's boundary value. See the field.
@@ -68,16 +80,20 @@ impl NucleosTools {
         self
     }
 
-    /// The whole router: the three `#[tool_router]` impls, `tools.rs`, `ops_tools.rs` and
-    /// `task_tools.rs`, added together. Split only to keep each file under the size ceiling;
+    /// The whole router: the four `#[tool_router]` impls, `tools.rs`, `ops_tools.rs`,
+    /// `task_tools.rs` and `context_tools.rs`, added together. Split only to keep each file under the size ceiling;
     /// every caller asks for this one.
     pub(super) fn tool_router() -> ToolRouter<Self> {
-        Self::work_tools() + Self::ops_tools() + Self::task_tools()
+        Self::work_tools() + Self::ops_tools() + Self::task_tools() + Self::context_tools()
     }
 
     /// Whether this instance will announce and dispatch one name.
     pub(super) fn serves(&self, tool: &str) -> bool {
         served_in_box(&self.served, tool)
+            && self
+                .only
+                .as_ref()
+                .is_none_or(|only| only.iter().any(|name| name == tool))
     }
 
     /// What this server ANNOUNCES, in characters of JSON.
@@ -166,9 +182,14 @@ impl ServerHandler for NucleosTools {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         if !self.serves(&request.name) {
+            let reason = if served_in_box(&self.served, &request.name) {
+                "is not a tool this box can use (narrowed by --only)"
+            } else {
+                "is not a tool this box can use"
+            };
             return Ok(
                 rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
-                    "{} is not a tool this box can use",
+                    "{} {reason}",
                     request.name,
                 ))])
                 .into(),
@@ -289,6 +310,25 @@ pub fn box_from_args(args: &[String]) -> Result<McpBox, String> {
     }
 }
 
+/// The tools this process is narrowed to, read from `--only a,b,c`; `None` when the flag is absent
+/// (the box is then served whole). An empty list is an error rather than "serve nothing": a
+/// launcher that emits `--only` with no names has made a mistake worth failing at startup.
+pub fn only_from_args(args: &[String]) -> Result<Option<Vec<String>>, String> {
+    let Some(list) = flag_value(args, "--only") else {
+        return Ok(None);
+    };
+    let names: Vec<String> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() {
+        return Err("--only needs a comma-separated list of tool names".to_owned());
+    }
+    Ok(Some(names))
+}
+
 /// The argument after `flag`, if the flag is there and something follows it.
 pub(super) fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter()
@@ -310,6 +350,7 @@ pub(super) fn beats_for(served: &McpBox, in_run: bool) -> bool {
 /// stay broad.
 pub async fn run_stdio(
     served: McpBox,
+    only: Option<Vec<String>>,
     client: crate::daemon_client::DaemonClient,
 ) -> Result<(), String> {
     // The worktree box keeps its session live for the daemon. Errors are ignored and nothing is
@@ -327,7 +368,7 @@ pub async fn run_stdio(
             }
         });
     }
-    let tools = NucleosTools::for_box(client, served);
+    let tools = NucleosTools::for_box(client, served).with_only(only);
     let service = tools
         .serve((tokio::io::stdin(), tokio::io::stdout()))
         .await

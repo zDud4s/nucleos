@@ -385,6 +385,19 @@ pub fn summarize_tree(status: Value, node_id: Option<&str>) -> Value {
     cap_value(Value::Object(out), DEFAULT_CAP, FULL_HINT)
 }
 
+/// Adds `spent_usd` (from `GET /trees/{id}/cost`) to a tree summary. A cost that is absent, an
+/// error, or without a number leaves the summary as it was: the endpoint may not exist yet.
+/// The field is one small number, added after the cap, so the summary stays well under 16000.
+pub fn with_spent_usd(mut summary: Value, cost: Option<&Value>) -> Value {
+    let spent = cost
+        .and_then(|cost| cost.get("spent_usd"))
+        .filter(|spent| spent.is_number());
+    if let (Some(spent), Some(map)) = (spent, summary.as_object_mut()) {
+        map.insert("spent_usd".to_owned(), spent.clone());
+    }
+    summary
+}
+
 // ----- node_tree -----
 
 /// Work-node statuses that are still in play: such a node is listed, the `done` ones are counted.
@@ -611,12 +624,57 @@ mod tests {
     }
 
     #[test]
+    fn spent_usd_is_added_when_the_cost_answers_and_skipped_otherwise() {
+        let base = summarize_tree(big_tree(), None);
+        let with = with_spent_usd(base.clone(), Some(&json!({"spent_usd": 1.5, "budget": {}})));
+        assert_eq!(with["spent_usd"], json!(1.5));
+        assert!(size(&with) <= 16_000);
+        assert_eq!(with_spent_usd(base.clone(), None), base);
+        assert_eq!(
+            with_spent_usd(base.clone(), Some(&json!({"error": "gone"}))),
+            base
+        );
+        assert_eq!(
+            with_spent_usd(base.clone(), Some(&json!({"spent_usd": "x"}))),
+            base
+        );
+    }
+
+    #[test]
     fn tree_summary_filters_to_one_node_even_when_finished() {
         let out = summarize_tree(big_tree(), Some("n3"));
         let branches = out["branches"].as_array().unwrap();
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0]["branch"], json!("done-3"));
         assert!(out.get("finished_collapsed").is_none());
+    }
+
+    #[test]
+    fn tree_summary_shows_each_branchs_depth_and_why_it_descended() {
+        let reason = "piece api-x estimated 180000 tokens > leaf_budget 120000";
+        let status = json!({
+            "id": "tree-1", "state": "running", "goal": "g",
+            "manifest": {"branches": {
+                "api": {"state": "running", "node_id": "n1"},
+                "api-x": {"state": "running", "node_id": "n2", "parent": "api"},
+            }},
+            "nodes": [
+                {"branch": "api", "kind": "leaf", "depth": 1, "descent": null},
+                {"branch": "api-x", "kind": "orchestrator", "depth": 2,
+                 "descent": {"kind": "orchestrator", "depth": 2, "reason": reason}},
+            ],
+            "open_decisions": [],
+        });
+
+        let out = summarize_tree(status, None);
+
+        let branches = out["branches"].as_array().unwrap();
+        let find = |name: &str| branches.iter().find(|b| b["branch"] == name).unwrap();
+        assert_eq!(find("api")["depth"], json!(1));
+        assert!(find("api").get("descent_reason").is_none(), "a plain leaf");
+        assert_eq!(find("api-x")["depth"], json!(2));
+        assert_eq!(find("api-x")["kind"], json!("orchestrator"));
+        assert_eq!(find("api-x")["descent_reason"], json!(reason));
     }
 
     fn big_node_tree() -> Value {

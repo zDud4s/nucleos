@@ -112,6 +112,12 @@ impl JobNodeMcp {
     /// A transient worktree box for a tree node, kept outside the worktree so it cannot become an
     /// IDE sidecar or modify the checkout.
     pub fn for_worktree_box(run_id: i64, cwd: Option<&std::path::Path>) -> Option<Self> {
+        Self::worktree_box(run_id, cwd, &[])
+    }
+
+    /// The shared builder: `only` is the `--only` list written into the server's args (empty = the
+    /// whole worktree box).
+    fn worktree_box(run_id: i64, cwd: Option<&std::path::Path>, only: &[&str]) -> Option<Self> {
         let cwd = cwd?;
         let path = std::env::temp_dir().join(format!(
             "nucleos-worktree-{}-{run_id}-{}.json",
@@ -120,9 +126,10 @@ impl JobNodeMcp {
         ));
         let written = (|| -> std::io::Result<()> {
             let exe = std::env::current_exe()?;
-            let config = crate::verify::provision::worktree_mcp_config(
+            let config = crate::verify::provision::worktree_mcp_config_only(
                 &exe.to_string_lossy(),
                 &cwd.to_string_lossy(),
+                only,
             );
             let bytes = serde_json::to_vec(&config).map_err(std::io::Error::other)?;
             crate::storage::write_atomic(&path, &bytes)
@@ -142,7 +149,36 @@ impl JobNodeMcp {
             schema_diet: Vec::new(),
         })
     }
+
+    /// The restricted worktree box of a plain (non-job, non-tree) `worktree` run: the same server
+    /// and per-run config file as [`Self::for_worktree_box`], but the CLI is pre-approved for the
+    /// verification tools and the ledger only. The run's own key reaches no broader route than
+    /// `/verify`, `/verify/status` and `/workflow/records` for these (see `auth::grants`).
+    pub fn for_plain_worktree(run_id: i64, cwd: Option<&std::path::Path>) -> Option<Self> {
+        // The server itself is narrowed too (`--only`), so the box announces and dispatches just
+        // these tools and not only the CLI's allow-list.
+        Self::worktree_box(run_id, cwd, &PLAIN_WORKTREE_TOOLS).map(|mut mcp| {
+            mcp.allowed = PLAIN_WORKTREE_TOOLS
+                .iter()
+                .map(|tool| (*tool).to_owned())
+                .collect();
+            mcp
+        })
+    }
 }
+
+/// Whether a run of this `mode` is launched with the `verify` tool on an MCP box: every `worktree`
+/// run is (a tree node and a job node through their box, a plain run through
+/// [`JobNodeMcp::for_plain_worktree`]); shadow, real, triage and the other modes keep no MCP server.
+/// The one predicate behind the box choice in `create_run` and the wording of the verification
+/// guard's refusal, so the two cannot drift apart.
+pub fn mode_has_verify_tool(mode: &str) -> bool {
+    mode == "worktree"
+}
+
+/// What a plain `worktree` run is allowed to call on the worktree box. A subset of
+/// `WORKTREE_BOX_TOOLS`; nothing that launches or steers work.
+pub const PLAIN_WORKTREE_TOOLS: [&str; 3] = ["record", "verify", "verify_status"];
 
 impl Drop for JobNodeMcp {
     fn drop(&mut self) {

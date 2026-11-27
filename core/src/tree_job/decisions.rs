@@ -328,6 +328,32 @@ pub async fn park(
     Ok(decision)
 }
 
+/// The question with its digits removed: two questions that differ only in a count or a number
+/// ("after 5 attempt(s)" against "after 6") are the same cause.
+pub(super) fn cause_key(question: &str) -> String {
+    question.chars().filter(|c| !c.is_ascii_digit()).collect()
+}
+
+/// The open decision of `node_id` in `tree_id` asking the same cause as `question`, if any. A
+/// raise that finds one reuses it instead of inserting a twin.
+pub(super) async fn open_twin(
+    pool: &SqlitePool,
+    tree_id: &str,
+    node_id: &str,
+    question: &str,
+) -> Result<Option<Decision>, DecisionError> {
+    let open: Vec<Decision> = sqlx::query_as(select_decisions!(
+        "WHERE tree_id = ? AND node_id = ? AND status = ? ORDER BY at, rowid"
+    ))
+    .bind(tree_id)
+    .bind(node_id)
+    .bind(STATUS_OPEN)
+    .fetch_all(pool)
+    .await?;
+    let key = cause_key(question);
+    Ok(open.into_iter().find(|row| cause_key(&row.question) == key))
+}
+
 /// Opens a decision for the owner without parking anyone: the open row and one `work_tree_parked`
 /// feed line land together, and no branch or manifest moves. For a start the disk refused, which
 /// the driver retries by itself: the caller keeps working, and the question only tells the owner
@@ -342,7 +368,8 @@ pub async fn ask_pending(
     ask_pending_with_id(pool, tree_id, node_id, question, &new_id()).await
 }
 
-/// [`ask_pending`] under a caller-chosen `id`, insert-or-ignore: when a row with this id exists
+/// [`ask_pending`] under a caller-chosen `id`, insert-or-ignore: when the node already has an open
+/// decision for the same cause, that one is returned and nothing is written. When a row with this id exists
 /// already (an earlier ask whose id never reached the caller's record), nothing is written, no
 /// feed line is added, and the returned decision carries the id with this call's fields.
 pub(super) async fn ask_pending_with_id(
@@ -357,6 +384,9 @@ pub(super) async fn ask_pending_with_id(
             "tree job {tree_id} not found"
         )));
     };
+    if let Some(twin) = open_twin(pool, tree_id, node_id, question).await? {
+        return Ok(twin);
+    }
     let decision = Decision {
         id: id.to_owned(),
         tree_id: Some(tree_id.to_owned()),
@@ -535,7 +565,7 @@ async fn ask_root(
     .await?;
     let window_start = Utc::now() - chrono::Duration::minutes(OBSOLETE_SUPPRESS_MINUTES);
     if latest.is_some_and(|(q, status, at)| {
-        q == question
+        cause_key(&q) == cause_key(question)
             && status == STATUS_OBSOLETE
             && chrono::DateTime::parse_from_rfc3339(&at)
                 .is_ok_and(|created| created.with_timezone(&Utc) > window_start)
@@ -936,6 +966,15 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Decision>, DecisionError> {
     Ok(rows)
 }
 
+/// The decision `id`, or `None` when there is none.
+pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Decision>, DecisionError> {
+    let row: Option<Decision> = sqlx::query_as(select_decisions!("WHERE id = ?"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row)
+}
+
 /// The decisions still waiting for an answer, oldest first.
 pub async fn open(pool: &SqlitePool) -> Result<Vec<Decision>, DecisionError> {
     let rows: Vec<Decision> = sqlx::query_as(select_decisions!("WHERE status = ? ORDER BY at, id"))
@@ -954,6 +993,78 @@ pub async fn for_tree(pool: &SqlitePool, tree_id: &str) -> Result<Vec<Decision>,
             .fetch_all(pool)
             .await?;
     Ok(rows)
+}
+
+/// How many days an obsolete decision is kept before housekeeping deletes it.
+pub const OBSOLETE_KEEP_DAYS: i64 = 7;
+
+/// Deletes the obsolete decisions older than [`OBSOLETE_KEEP_DAYS`]; called by `run_housekeeping`.
+/// Open and answered rows are never touched.
+pub async fn prune_obsolete(
+    pool: &SqlitePool,
+    now: chrono::DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let cutoff = (now - chrono::Duration::days(OBSOLETE_KEEP_DAYS))
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    let done = sqlx::query("DELETE FROM decisions WHERE status = ? AND at < ?")
+        .bind(STATUS_OBSOLETE)
+        .bind(cutoff)
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected())
+}
+
+/// One bounded page of decisions, filtered in SQL: `status` (`None` is every status), `tree_id`,
+/// and `before`, the id of a decision whose older neighbours are wanted (the previous page's first
+/// row). It takes the NEWEST `limit` matching rows and returns them oldest first, plus whether
+/// older ones were left out.
+pub async fn page(
+    pool: &SqlitePool,
+    status: Option<&str>,
+    tree_id: Option<&str>,
+    before: Option<&str>,
+    limit: i64,
+) -> Result<(Vec<Decision>, bool), DecisionError> {
+    // Only the conditions asked for are written, so `decisions_status` / `decisions_tree` stay
+    // usable (a `? IS NULL OR` guard would defeat them).
+    let mut conditions: Vec<&str> = Vec::new();
+    if status.is_some() {
+        conditions.push("status = ?");
+    }
+    if tree_id.is_some() {
+        conditions.push("tree_id = ?");
+    }
+    if before.is_some() {
+        conditions.push(
+            "(at < (SELECT at FROM decisions WHERE id = ?) \
+             OR (at = (SELECT at FROM decisions WHERE id = ?) AND id < ?))",
+        );
+    }
+    let filter = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {} ", conditions.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT id, tree_id, node_id, question, answer, origin, at, status FROM decisions \
+         {filter}ORDER BY at DESC, id DESC LIMIT ?"
+    );
+    // Audited: `sql` is built only from the literal fragments above; every value is bound.
+    let mut query = sqlx::query_as::<_, Decision>(sqlx::AssertSqlSafe(sql));
+    if let Some(status) = status {
+        query = query.bind(status);
+    }
+    if let Some(tree_id) = tree_id {
+        query = query.bind(tree_id);
+    }
+    if let Some(before) = before {
+        query = query.bind(before).bind(before).bind(before);
+    }
+    let mut rows = query.bind(limit.saturating_add(1)).fetch_all(pool).await?;
+    let truncated = rows.len() as i64 > limit;
+    rows.truncate(limit.max(0) as usize);
+    rows.reverse();
+    Ok((rows, truncated))
 }
 
 #[cfg(test)]
@@ -1241,6 +1352,17 @@ mod tests {
         let other = park(&pool, TREE, OTHER_NODE, "pick C or D").await.unwrap();
         assert_ne!(other.id, parked.id);
         assert_eq!(decision_rows(&pool).await, 2);
+    }
+
+    #[tokio::test]
+    async fn get_returns_the_row_by_id_or_none() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_two_branches(&pool, "building", "red").await;
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        park(&pool, TREE, OTHER_NODE, "pick C or D").await.unwrap();
+
+        assert_eq!(get(&pool, &parked.id).await.unwrap(), Some(parked));
+        assert_eq!(get(&pool, "no-such-id").await.unwrap(), None);
     }
 
     // ----- answer_dropping -----
@@ -2201,5 +2323,47 @@ mod tests {
         seed_launch(&pool, "decision-d-stale").await;
         seed_launch(&pool, "decision-d-gone").await;
         assert_eq!(last_owner_answer_seq(&pool, NODE).await.unwrap(), owner_seq);
+    }
+
+    /// Incident 2026-11-24 (14039 rows from 16 questions): a raise of a cause the node already has
+    /// open writes no second row, even when only a count in the wording moved.
+    #[tokio::test]
+    async fn ask_pending_twice_for_one_cause_leaves_one_row() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "running", ROOT)]).await;
+        let first = ask_pending(&pool, TREE, ROOT, "landing failed after 5 attempt(s)")
+            .await
+            .unwrap();
+        let again = ask_pending(&pool, TREE, ROOT, "landing failed after 6 attempt(s)")
+            .await
+            .unwrap();
+
+        assert_eq!(again.id, first.id);
+        assert_eq!(decision_rows(&pool).await, 1);
+        assert_eq!(feed_rows(&pool).await, 1);
+        let other = ask_pending(&pool, TREE, ROOT, "a different question")
+            .await
+            .unwrap();
+        assert_ne!(other.id, first.id);
+        assert_eq!(decision_rows(&pool).await, 2);
+    }
+
+    /// A recently obsoleted root question stays quiet when only its count changed.
+    #[tokio::test]
+    async fn ask_root_does_not_remint_an_obsolete_question_that_differs_by_a_count() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed_tree(&pool, &[("root", "dropped", ROOT)]).await;
+        let first = park_or_ask(&pool, TREE, ROOT, "landing failed after 5 attempt(s)")
+            .await
+            .unwrap()
+            .expect("asked once");
+        assert!(mark_obsolete(&pool, &first.id, "moved on").await.unwrap());
+
+        let again = park_or_ask(&pool, TREE, ROOT, "landing failed after 6 attempt(s)")
+            .await
+            .unwrap();
+
+        assert_eq!(again, None);
+        assert_eq!(decision_rows(&pool).await, 1);
     }
 }

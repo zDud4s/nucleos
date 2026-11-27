@@ -43,6 +43,8 @@ import {
   Tip,
   Well,
 } from "../ui";
+import { useCopyToEdit, useNewWorkflow } from "../data/workflow-editor";
+import { WorkflowEditor } from "./WorkflowEditor";
 import { WorkflowConsentPanel } from "./WorkflowConsent";
 import { ProjectDocument } from "./ProjectDocument";
 import { useFocusOnMount, useInlinePanel, WorkflowChain, WorkflowGraph } from "./WorkflowGraph";
@@ -87,6 +89,8 @@ export function Workflows({ projectId }: WorkflowsProps) {
   const queryClient = useQueryClient();
   const now = useNow(NOW_EVERY_MS);
   const [openDiff, setOpenDiff] = useState<string | null>(null);
+  // A workflow just created opens already editing.
+  const [created, setCreated] = useState<string | null>(null);
 
   // Everything this page read, read again: the pins with their diffs and graphs under the project
   // prefix, and the library beside them.
@@ -110,6 +114,8 @@ export function Workflows({ projectId }: WorkflowsProps) {
     <div className="flex flex-col gap-6">
       {installed.isError ? <StaleNote dataUpdatedAt={installed.dataUpdatedAt} /> : null}
 
+      <NewWorkflow projectId={projectId} onCreated={setCreated} />
+
       {nothing ? (
         <NothingInstalled library={library.data} />
       ) : (
@@ -119,6 +125,7 @@ export function Workflows({ projectId }: WorkflowsProps) {
             projectId={projectId}
             row={row}
             now={now}
+            startEditing={created === row.name}
             diffOpen={openDiff === row.name}
             onToggleDiff={() => setOpenDiff(openDiff === row.name ? null : row.name)}
           />
@@ -133,6 +140,69 @@ export function Workflows({ projectId }: WorkflowsProps) {
 
       <ReadAt at={installed.dataUpdatedAt} onReread={reread} />
     </div>
+  );
+}
+
+/** A new, empty workflow of this project's own: a name, then the editor. */
+function NewWorkflow({ projectId, onCreated }: { projectId: string; onCreated: (name: string) => void }) {
+  const create = useNewWorkflow();
+  const triggerId = useId();
+  const panel = useInlinePanel(triggerId);
+  const [name, setName] = useState("");
+
+  if (!panel.open) {
+    return (
+      <span className="self-start">
+        <Button id={triggerId} onClick={panel.show}>
+          New workflow
+        </Button>
+      </span>
+    );
+  }
+  const trimmed = name.trim();
+  return (
+    <form
+      aria-label="New workflow"
+      className="flex flex-col gap-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (trimmed === "") return;
+        create.mutate(
+          { projectId, name: trimmed },
+          {
+            onSuccess: () => {
+              onCreated(trimmed);
+              setName("");
+              panel.close(false);
+            },
+          },
+        );
+      }}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          aria-label="Workflow name"
+          autoFocus
+          value={name}
+          spellCheck={false}
+          onChange={(event) => setName(event.target.value)}
+          className="rounded-md border border-border bg-surface-sunken px-2 py-1 font-mono text-xs text-text"
+        />
+        <Button type="submit" variant="primary" disabled={trimmed === "" || create.isPending}>
+          Create
+        </Button>
+        <Button variant="quiet" onClick={() => panel.close()}>
+          Cancel
+        </Button>
+      </div>
+      {create.isError ? (
+        isApiRefusal(create.error) ? (
+          <RefusalNote refusal={create.error} sentences={REFUSALS} />
+        ) : (
+          <ErrorNote>The {DAEMON_NAME} gave no reply, so nothing was created.</ErrorNote>
+        )
+      ) : null}
+    </form>
   );
 }
 
@@ -292,14 +362,19 @@ function InstalledRow({
   now,
   diffOpen,
   onToggleDiff,
+  startEditing = false,
 }: {
   projectId: string;
   row: Installed;
   now: number;
   diffOpen: boolean;
   onToggleDiff: () => void;
+  /** Open already editing: a workflow that was just created. */
+  startEditing?: boolean;
 }) {
   const eject = useEjectWorkflow();
+  const copyToEdit = useCopyToEdit();
+  const [editing, setEditing] = useState(startEditing);
   const update = useUpdateWorkflow();
   const queryClient = useQueryClient();
   const forget = useForgetWorkflow();
@@ -323,7 +398,8 @@ function InstalledRow({
       ?.path ?? null;
 
   const tone = standingTone(row.standing);
-  const failed = [eject, update, forget].find((mutation) => mutation.isError);
+  const failed = [eject, copyToEdit, update, forget].find((mutation) => mutation.isError);
+  const adopted = row.origin.startsWith("adopted:");
   const overrides = row.overridden_nodes;
 
   return (
@@ -434,6 +510,38 @@ function InstalledRow({
         )}
 
         {/*
+          The visual editor. An ejected copy opens it straight away; a pin still tied to the library
+          has to leave it first (the same eject, behind its own hold), and an adopted one is copied.
+        */}
+        {editing || row.standing === "missing" ? null : row.standing === "ejected" && !adopted ? (
+          <Button onClick={() => setEditing(true)}>Edit</Button>
+        ) : adopted ? (
+          <Tip tip="Makes a copy of this workflow in the project, and edits the copy.">
+            <ConfirmButton
+              variant="ghost"
+              label="Copy to edit"
+              confirmLabel="Copy it and edit"
+              disabled={copyToEdit.isPending}
+              onConfirm={() =>
+                copyToEdit.mutate({ projectId, name: row.name }, { onSuccess: () => setEditing(true) })
+              }
+            />
+          </Tip>
+        ) : (
+          <Tip tip="Ejecting gives this project its own copy, and it stops receiving updates.">
+            <ConfirmButton
+              variant="ghost"
+              label="Eject to edit"
+              confirmLabel="Eject and edit"
+              disabled={eject.isPending}
+              onConfirm={() =>
+                eject.mutate({ projectId, name: row.name }, { onSuccess: () => setEditing(true) })
+              }
+            />
+          </Tip>
+        )}
+
+        {/*
           Also an interlock. Removing the pin takes this project's overrides with it — they live on
           the pin — and it happened on one click. An ejected copy is never deleted by this (the
           daemon refuses to delete somebody's files as a side effect of a list operation), so the
@@ -520,7 +628,9 @@ function InstalledRow({
         Only for a workflow this machine can actually produce a graph for. A `missing` pin has
         nothing to draw and the heading above already says what it is missing.
       */}
-      {row.standing === "missing" ? null : (
+      {editing ? (
+        <WorkflowEditor projectId={projectId} name={row.name} onExit={() => setEditing(false)} />
+      ) : row.standing === "missing" ? null : (
         <WorkflowGraph
           projectId={projectId}
           name={row.name}
@@ -538,6 +648,14 @@ const REFUSALS: Record<string, string> = {
   no_library: "this machine has no workflow library.",
   no_such_bundle: "the library has no bundle at that version.",
   not_installed: "this project does not use that workflow.",
+  revision_conflict: "the files changed on disk since they were read.",
+  not_ejected: "only this project's own copy can be edited: eject it first.",
+  adopted: "this workflow is adopted: copy it to edit.",
+  not_adopted: "this workflow is not adopted, so there is nothing to copy.",
+  already_exists: "a workflow with that name already exists.",
+  bad_graph: "that graph cannot be written.",
+  bad_body_path: "an instructions file points outside the workflow's folder.",
+  body_too_large: "an instructions file is too large.",
   already_ejected: "this project already has its own copy: the diff is the thing to look at.",
   bad_name: "that is not a usable workflow name.",
   invalid_graph: "this version's graph does not parse, so its commands cannot be listed.",
