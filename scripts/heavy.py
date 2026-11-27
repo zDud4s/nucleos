@@ -2863,6 +2863,21 @@ def target_slots() -> int:
         return 4
 
 
+def target_slots_source() -> str:
+    """Where `target_slots()` read its value: `default` or `env NUCLEOS_HEAVY_TARGET_SLOTS=<raw>`."""
+    raw = os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS")
+    return f"env NUCLEOS_HEAVY_TARGET_SLOTS={raw}" if raw else "default"
+
+
+def _wait_split(wait_token: float, wait_slot: float) -> dict:
+    """The wait fields of a row. `wait_token_s` stays the whole token+slot wait (readers such as
+    heavy_watch depend on it); the split names the part spent waiting for a target slot and the
+    part spent in the token queue."""
+    slot = max(0.0, min(float(wait_slot), float(wait_token)))
+    return {"wait_token_s": round(wait_token, 3), "wait_slot_s": round(slot, 3),
+            "wait_queue_s": round(max(0.0, wait_token - slot), 3)}
+
+
 def slot_dir(k: int) -> Path:
     return _td_root() / f".cargo-target-pool-{k}"
 
@@ -3322,6 +3337,7 @@ def append_log(row: dict, directory: Path) -> None:
     buffered text-mode writes (split at the buffer size) interleaved their rows."""
     if _SRC_STATE is not None:
         row.setdefault("src_state", _SRC_STATE)
+    row.setdefault("slots", target_slots())
     try:
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / "log.jsonl"
@@ -3639,7 +3655,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         agent = opts["agent"] or os.environ.get("NUCLEOS_HEAVY_AGENT")
         directory = state_dir()
         directory.mkdir(parents=True, exist_ok=True)
-        wait_token = wait_lock = 0.0
+        wait_token = wait_lock = wait_slot = 0.0
         cap = wait_max_s(opts["wait-max"], opts["agent"])
         if deadline is not None:
             cap = max(0.0, min(cap, deadline - time.time()))
@@ -3847,6 +3863,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                     break
                 release_token(directory)
                 holding = False
+                t_sw = time.time()
                 while not any_slot_free(directory, held_session()):
                     if time.time() - t_q >= cap:
                         sys.stderr.write(
@@ -3857,9 +3874,11 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                         lock_hash = None
                         _log_timeout(directory, agent, prio, kind, weight,
                                      wait_lock, argv, waited_on="slot",
-                                     wait_token=time.time() - t_q)
+                                     wait_token=time.time() - t_q,
+                                     wait_slot=wait_slot + time.time() - t_sw)
                         return EXIT_QUEUE_TIMEOUT
                     time.sleep(poll)
+                wait_slot += time.time() - t_sw
             wait_token = time.time() - t_q
             env = dict(os.environ)
             if light:
@@ -3877,12 +3896,14 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 lease = None
                 pool = False
                 sys.stderr.write(f"heavy: target slot lease failed: {exc}\n")
+            wait_slot += time.time() - t_s
             if pool and lease is None:
                 _release_all(directory, lock_hash, holding)
                 lock_hash = None
                 holding = False
                 _log_timeout(directory, agent, prio, kind, weight, wait_lock, argv,
-                             waited_on="slot", wait_token=time.time() - t_s)
+                             waited_on="slot", wait_token=time.time() - t_s,
+                             wait_slot=time.time() - t_s)
                 return EXIT_QUEUE_TIMEOUT
         if lease is not None:
             try:
@@ -3933,7 +3954,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             "v": LOG_VERSION, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "worktree": os.getcwd(), "agent": agent,
             "prio": prio, "eff_prio": prio, "kind": kind, "weight": weight,
-            "wait_lock_s": round(wait_lock, 3), "wait_token_s": round(wait_token, 3),
+            "wait_lock_s": round(wait_lock, 3), **_wait_split(wait_token, wait_slot),
             "token": bool(holding), "nested": nested, "in_held": in_held,
         }
         if rec.get("adm"):
@@ -4206,7 +4227,8 @@ def _record_fingerprint(directory: Path, fp, root: str, code: int, stats: dict) 
 
 
 def _log_timeout(directory, agent, prio, kind, weight, waited, argv, *,
-                 waited_on: str = "lock", wait_token: float = 0.0) -> None:
+                 waited_on: str = "lock", wait_token: float = 0.0,
+                 wait_slot: float = 0.0) -> None:
     """A run that gave up waiting still leaves a row, so `report` counts the exit 75.
 
     `waited` is the lock wait (`wait_lock_s`); `wait_token` is the token/slot wait
@@ -4215,7 +4237,7 @@ def _log_timeout(directory, agent, prio, kind, weight, waited, argv, *,
         "v": LOG_VERSION, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "worktree": os.getcwd(), "agent": agent, "prio": prio, "eff_prio": prio,
         "kind": kind, "weight": weight, "wait_lock_s": round(waited, 3),
-        "wait_token_s": round(wait_token, 3),
+        **_wait_split(wait_token, wait_slot),
         "run_s": 0.0, "compiled": False, "fp_hit": False, "fp_miss": False,
         "exit": EXIT_QUEUE_TIMEOUT, "waited_on": waited_on, "argv0": argv[0], "argv": _log_argv(argv),
     }, directory)
@@ -4390,7 +4412,7 @@ def cmd_status() -> int:
         print(text)
     try:
         n = target_slots()
-        print(f"target slots: {n}  root: {_td_root()}")
+        print(f"target slots: {n} (source: {target_slots_source()})  root: {_td_root()}")
         for k in range(1, n + 1):
             rec = _read_slot(d, k)
             who = (f"pid={rec.get('pid')} worktree={rec.get('worktree')}" if _slot_busy(rec)
