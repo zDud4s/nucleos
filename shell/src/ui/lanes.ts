@@ -116,6 +116,7 @@ const LANE_OF: Record<string, FeedLane> = {
   run_on_api_key: "runs",
   run_on_subscription: "runs",
   run_rate_limited: "runs",
+  run_auth_refused: "runs",
   account_needs_login: "runs",
   account_limit_hit: "runs",
   account_unpinned: "machine",
