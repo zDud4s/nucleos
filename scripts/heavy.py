@@ -103,7 +103,7 @@ GDB_FIXED_PATH = r"C:\Projects\mingw64\bin\gdb.exe"
 GDB_DEFAULT_TIMEOUT_S = 120.0
 GDB_MAX_PROCESSES = 6
 
-SUBCOMMANDS = ("status", "report", "hold-worktree", "warm", "idle", "gc")
+SUBCOMMANDS = ("status", "report", "hold-worktree", "warm", "idle", "gc", "config")
 SWEEP_EVERY_S = 3600.0
 PROGRESS_LEGACY_STALE_S = 86400.0
 TMP_STALE_S = 3600.0
@@ -4611,6 +4611,45 @@ def cmd_report(args: list[str]) -> int:
     return 0
 
 
+def cmd_config(args: list[str]) -> int:
+    """`config show` | `config set max_jobs N` | `config unset [max_jobs]`: the broker-side
+    admission ceiling in `<state dir>/config.json`. It wins over NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS
+    and reaches running requesters on their next admission."""
+    hc = _cost_mod()
+    usage = "usage: heavy.py config show | set max_jobs N | unset [max_jobs]"
+    if hc is None:
+        print("config: cost module unavailable", file=sys.stderr)
+        return 1
+    d = state_dir()
+    sub = args[0] if args else "show"
+    if sub == "show" and len(args) <= 1:
+        cfg = hc.read_config(d)
+        env = os.environ.get("NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS", "")
+        cv = hc.config_max_jobs(d)
+        print(f"file: {d / hc.CONFIG_NAME}")
+        print(f"config: {json.dumps(cfg, sort_keys=True)}")
+        print(f"max_jobs: file={cv if cv is not None else '-'} env={env or '-'} "
+              f"effective={hc.dynamic_max_jobs()} (file > env > default {hc.DEFAULT_DYNAMIC_MAX_JOBS})")
+        return 0
+    if sub == "set" and len(args) == 3 and args[1] == "max_jobs":
+        try:
+            n = int(args[2])
+        except ValueError:
+            n = 0
+        if n < 1:
+            print("config: max_jobs must be an integer >= 1", file=sys.stderr)
+            return 2
+        hc.write_config({"max_jobs": n}, d)
+        print(f"max_jobs = {n}")
+        return 0
+    if sub == "unset" and len(args) <= 2 and (len(args) == 1 or args[1] == "max_jobs"):
+        hc.write_config({"max_jobs": None}, d)
+        print("max_jobs unset")
+        return 0
+    print(usage, file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str]) -> int:
     try:
         if argv and argv[0] == "status":
@@ -4623,6 +4662,8 @@ def main(argv: list[str]) -> int:
             return cmd_idle()
         if argv and argv[0] == "gc":
             return cmd_gc()
+        if argv and argv[0] == "config":
+            return cmd_config(argv[1:])
         if argv and argv[0] == "hold-worktree":
             try:
                 return broker_run(argv[1:], held=True)
