@@ -63,6 +63,11 @@ export interface BrowserSession {
    * daemon) reads as `null`, no conversation.
    */
   chat_id?: string | null;
+  /**
+   * Whether the session lives in a tab of the shell; `false` for a headless one. Optional: absent
+   * means the daemon does not say, and nothing is claimed either way.
+   */
+  embedded?: boolean;
   refusal: string | null;
   /** The proposal that asked for the wheel, once one exists. Null means nothing to decide yet. */
   proposal_id: number | null;

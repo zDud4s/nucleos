@@ -1880,6 +1880,35 @@ mod tests {
         assert!(body["link"]["created_at"].is_string());
     }
 
+    /// A browser agent created with no parent gets its task from the person, through the ordinary
+    /// message route: a new root, not a relay.
+    #[tokio::test]
+    async fn a_person_message_to_a_panel_only_child_is_a_new_root() {
+        let state = state().await;
+        let child = chat(&state).await;
+        let (status, body) = link(&state, &child, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/assistant/message",
+            None,
+            Some(serde_json::json!({ "chat_id": child, "text": "find a hotel" })),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let from_relay_id: Option<i64> =
+            sqlx::query_scalar("SELECT from_relay_id FROM runs WHERE id = ?")
+                .bind(body["turn_id"].as_i64().expect("a turn id"))
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(from_relay_id, None);
+        assert_eq!(count(&state, "SELECT COUNT(*) FROM chat_relays").await, 0);
+    }
+
     #[tokio::test]
     async fn get_link_returns_the_active_link_and_the_last_delivery() {
         let state = state().await;

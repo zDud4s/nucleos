@@ -260,10 +260,11 @@ pub(super) async fn record_images(pool: &SqlitePool, id: i64, kept: &[String]) -
 /// indirection to size the future. A message a person typed that cannot be sent goes back to the
 /// FRONT of the queue under its old id (`chats::requeue`); if the refusal was only that another turn
 /// took the slot first, nothing was tried and that turn's drain sends it, otherwise the queue is held
-/// and a notice says so. A relay-born message that cannot be sent is dropped, as before.
+/// and a notice says so. A relay-born message that cannot be sent is dropped, as before; a linked
+/// child's reply also leaves a notice in its parent (`linked::refused_after_queue`).
 ///
-/// A relay-born message gets a second look here that a person's own message does not — see the
-/// `Some(relay_id)` branch below for why the gap between `relay::admit` deciding and this drain
+/// A relay-born message gets a second look here that a person's own message does not — see
+/// `linked::queued_relay_still_goes` for why the gap between `relay::admit` deciding and this drain
 /// spending the turn is the one place its answer can go stale.
 pub(super) async fn drain_queued(state: &crate::state::AppState, chat_id: &str) {
     drain_inner(state, chat_id, true).await;
@@ -343,6 +344,9 @@ async fn drain_inner(state: &crate::state::AppState, chat_id: &str, respect_hold
             chat_id,
             "a message that had been waiting was dropped: its conversation was archived"
         );
+        if let Some(relay_id) = relay_id {
+            super::linked::refused_after_queue(&state.pool, relay_id, "no_such_destination").await;
+        }
         return;
     }
     let sent = match relay_id {
@@ -350,77 +354,9 @@ async fn drain_inner(state: &crate::state::AppState, chat_id: &str, respect_hold
         // own doc gives — a relay carries `chat_relays.body`, plain text, never an attachment — so
         // `carried` is not even parsed here.
         Some(relay_id) => {
-            // `relay::admit` certified this hop once, at the moment `relay_send_to_chat` called
-            // it — but a message that had to queue is sent LATER, here, by a drain that can run
-            // minutes after that certificate was issued. Everything `admit` checked at that moment
-            // can have changed since: the owner it saw present can have walked away, and the
-            // destination it checked against can have been archived while the message sat
-            // waiting. `admit`'s answer has an expiry, in other words, and this is the one path
-            // where the gap between deciding and spending can be long enough for the answer to
-            // have changed — so the two time-sensitive brakes are asked again, here, right before
-            // the turn they would gate is actually spent.
-            //
-            // A message a person typed is never re-checked this way — see `relay_id => None`,
-            // below. Re-confirming "is anyone there" before delivering someone their own words, in
-            // their own conversation, would be refusing them their own conversation for the crime
-            // of having stepped away from the keyboard; the presence brake exists to gate
-            // autonomy, not to gate a person talking to themselves. A relay has no such standing —
-            // it was admitted on ANOTHER conversation's say-so, for an owner who never typed it —
-            // which is exactly the case the brake exists to catch.
-            //
-            // The house budget is deliberately left uncounted here, matching `relay::admit`'s own
-            // choice not to touch it (see that function's doc comment): `budget.rs` already counts
-            // every relay-born run on its own terms. The chain's OWN ceiling is asked again, below,
-            // for the reason presence is: turns of the same chain can have spent while this waited.
-            //
-            // A brake that catches something here drops the message rather than retrying it:
-            // `take_queued` has already deleted its row, so there is nothing left to retry — the
-            // same trade this function's own doc comment already makes for a send that fails
-            // outright, extended to a send this drain now declines to even attempt.
-            let now = chrono::Utc::now();
-            if !crate::attention::owner_is_present(&state.pool, now).await {
-                tracing::warn!(
-                    chat_id,
-                    relay_id,
-                    "a relayed message that had been waiting was dropped: the owner is no longer present"
-                );
+            // A relay's admission expires while it waits: ask again right before spending the turn.
+            if !super::linked::queued_relay_still_goes(state, chat_id, relay_id).await {
                 return;
-            }
-            let room = match crate::relay::root_of_relay(&state.pool, relay_id).await {
-                Ok(root) => crate::relay::chain_has_room(&state.pool, root, now).await,
-                Err(error) => Err(crate::relay::Refusal::Unreadable {
-                    step: "chain walk",
-                    error: error.to_string(),
-                }),
-            };
-            if let Err(refusal) = room {
-                tracing::warn!(
-                    chat_id,
-                    relay_id,
-                    ?refusal,
-                    "a relayed message that had been waiting was dropped: its chain has no room left"
-                );
-                return;
-            }
-            match crate::chats::brain_of(&state.pool, chat_id).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    tracing::warn!(
-                        chat_id,
-                        relay_id,
-                        "a relayed message that had been waiting was dropped: its destination is gone or archived"
-                    );
-                    return;
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        chat_id,
-                        relay_id,
-                        "a relayed message that had been waiting was dropped: its destination could not be read"
-                    );
-                    return;
-                }
             }
             Box::pin(send_relayed_message(
                 state, chat_id, &text, origin, relay_id,
@@ -464,7 +400,8 @@ async fn drain_inner(state: &crate::state::AppState, chat_id: &str, respect_hold
         chat_id,
         "a message that had been waiting could not be sent"
     );
-    if relay_id.is_some() {
+    if let Some(relay_id) = relay_id {
+        super::linked::refused_after_queue(&state.pool, relay_id, "internal").await;
         return;
     }
     put_back_refused(state, chat_id, &taken, &refusal, respect_hold).await;

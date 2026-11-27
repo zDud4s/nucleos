@@ -26,7 +26,7 @@ impl BrowserRuntime {
 /// within the registry's bound; `None` when embedding does not apply or did not happen (no
 /// registration, timeout, redirect off the list, row update failed), and the caller then opens
 /// headless on the same row. `placement` is the project's real one, the same value `prepare` used
-/// (for the no-project scope, `no_project_placement()`). The registry is keyed by `embedded_key`.
+/// (for the no-project scope, `no_project_placement()`). The registry is keyed by `ask.project_id`.
 pub(super) async fn try_open(
     pool: &SqlitePool,
     runtime: &BrowserRuntime,
@@ -35,13 +35,12 @@ pub(super) async fn try_open(
     sites: &Allowed,
     placement: &Placement,
 ) -> Option<SessionRow> {
-    let key = embedded_key(ask.project_id);
-    if !runtime.embedded_supported() || !runtime.embedded.has_live(key) {
+    if !runtime.embedded_supported() || !runtime.embedded.has_live(ask.project_id) {
         return None;
     }
     let session = runtime
         .embedded
-        .open(&runtime.client, key, ask.url, placement)
+        .open(&runtime.client, ask.project_id, ask.url, placement)
         .await?;
     // The same redirect trap as the headless path: the fence refused a document that landed off the
     // list, so the shell's tab holds nothing. An embedded tab cannot be re-profiled, so it is closed
@@ -54,7 +53,7 @@ pub(super) async fn try_open(
         ask.requester,
         &sites.read,
     );
-    if ask.project_id != NO_PROJECT && matches!(after.outcome, Outcome::Open(Profile::Ephemeral)) {
+    if ask.project_id.is_some() && matches!(after.outcome, Outcome::Open(Profile::Ephemeral)) {
         runtime.embedded.queue_close(&session.id);
         close_attached_target(runtime, &session.id).await;
         return None;
