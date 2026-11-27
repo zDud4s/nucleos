@@ -337,6 +337,20 @@ impl Executor {
             }
             Err(error) => tracing::warn!(%error, "verify executor: cannot sweep orphaned units"),
         }
+        // Units queued for a worktree that has been removed will never be wanted again.
+        match verify_runs::expire_vanished_worktrees(&self.writes()).await {
+            Ok(expired) => {
+                for unit in expired {
+                    tracing::warn!(
+                        unit,
+                        "verify executor: expired a queued unit whose worktree is gone"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "verify executor: cannot sweep vanished worktrees")
+            }
+        }
         loop {
             let queued = match verify_runs::queued(&self.pool).await {
                 Ok(queued) => queued,
