@@ -143,6 +143,8 @@ pub fn run() {
         .setup(|app| {
             // Release bundles start the daemon that ships beside the shell, if none answers.
             daemon::ensure_running();
+            // The no-project agent browser profile is disposable: what a last run left goes now.
+            browser::sweep_none_agent_dirs_at_startup(app.handle());
             // Shell-GUI autostart convenience only — the daemon owns its OWN persistence via a
             // Windows Scheduled Task (Part A), independent of this.
             //

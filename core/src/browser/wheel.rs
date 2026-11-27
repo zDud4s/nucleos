@@ -216,7 +216,7 @@ pub async fn open_window_with_agent(
     crate::chats::rename(&state.pool, &chat_id, Some(&format!("Browser · {host}"))).await?;
 
     let ask = browser::Ask {
-        project_id,
+        project_id: Some(project_id),
         run_id: None,
         url,
         surface: browser_policy::Surface::Assistant,
@@ -286,7 +286,7 @@ pub async fn request(state: &AppState, session_id: i64, reason: &str) -> Result<
         &state.pool,
         crate::proposals::WheelAsk {
             run_id: row.run_id,
-            project_id: row.project_id.as_deref().unwrap_or_default(),
+            project_id: row.project_id.as_deref(),
             session_id,
             requested_url: &row.requested_url,
             final_url: &landed,
@@ -1273,7 +1273,7 @@ mod tests {
             &state.pool,
             &state.browser,
             Ask {
-                project_id: "acme",
+                project_id: Some("acme"),
                 run_id: Some(7),
                 url: "https://jira.example.org/login",
                 surface: Surface::Assistant,
