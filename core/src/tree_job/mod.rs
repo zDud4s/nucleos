@@ -28,6 +28,7 @@ mod gate_summary;
 mod gate_tests;
 mod ghosts;
 pub mod handoff_park;
+mod handoff_recover;
 pub mod heartbeat;
 pub mod http;
 mod ladder;

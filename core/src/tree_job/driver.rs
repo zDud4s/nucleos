@@ -454,8 +454,20 @@ async fn at_work(
     // The report is written by `node_close` while the run is still alive, so a run that is over
     // with no report died before closing (typically a daemon restart relaunched it and it died
     // within seconds). A node already closed `done` through another path is not that case.
+    // A run that wrote its `done` handoff file and exited without `node_close` (ticket #355) is
+    // recorded through the close path, so its gate starts; any other file falls through to the rescue.
+    let recovered = report.result.is_none()
+        && report.run_id.is_some()
+        && match super::handoff_recover::record_done_for_node(state, &node).await {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::warn!(job = %job.id, node = %node, %error, "could not read the node's handoff file");
+                false
+            }
+        };
     let outcome_of = match report.result.as_deref() {
         Some(result) => Some(result),
+        None if recovered => Some("done"),
         None if report.run_id.is_some() => {
             let closed_done = work_nodes::get(pool, &node)
                 .await
@@ -501,8 +513,14 @@ async fn at_work(
                         outcome
                     };
                     let suffix = rescue::stopped_suffix(ended, handoff.as_deref());
-                    if rescue::attempt(state, &node, run, &suffix).await? {
-                        return Ok(());
+                    // A rescue that cannot start is a rescue spent: an error here used to end the
+                    // pass for the branch every tick and never reach the owner question (#355).
+                    match rescue::attempt(state, &node, run, &suffix).await {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(job = %job.id, node = %node, %error, "tree driver could not rescue the node");
+                        }
                     }
                 }
                 let question = if no_report {
