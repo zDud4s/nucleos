@@ -5834,6 +5834,13 @@ mod tests {
         git_in_project(dir.path(), &["config", "user.email", "test@x"]);
         git_in_project(dir.path(), &["config", "user.name", "test"]);
         git_in_project(dir.path(), &["config", "core.autocrlf", "false"]);
+        // Hermetic against the developer's global config: no signing, no hooks, no filesystem
+        // monitor, no background maintenance spawned after a commit (ticket #176).
+        git_in_project(dir.path(), &["config", "commit.gpgsign", "false"]);
+        git_in_project(dir.path(), &["config", "core.hooksPath", "/dev/null"]);
+        git_in_project(dir.path(), &["config", "core.fsmonitor", "false"]);
+        git_in_project(dir.path(), &["config", "gc.auto", "0"]);
+        git_in_project(dir.path(), &["config", "maintenance.auto", "false"]);
         dir
     }
 
