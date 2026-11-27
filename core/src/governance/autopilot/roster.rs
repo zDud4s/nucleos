@@ -23,20 +23,14 @@ pub struct ProjectSummary {
     /// Whether the shell should unlock the promote-to-active control. Computed here rather than in
     /// the shell so the displayed gate and the enforced rule are the same arithmetic (`shadow.rs`).
     pub promotable: bool,
-    /// WIP brake (§8.4): proposals waiting on the human, the effective ceiling (`None` = brake off),
+    /// WIP brake (§8.4): pending proposals waiting on the human, the effective ceiling (`None` = brake off),
     /// and whether the project is currently deferring new work because of it. A project can be idle
     /// purely because its queue is full, so the UI has to be able to say so.
     pub open_review_items: i64,
-    /// The two queues `open_review_items` is the sum of, so a screen can say WHICH one is full.
-    ///
-    /// The total on its own is what produced the report this field exists to answer: the panel said
-    /// the queue was full, the proposals list was empty, and both were telling the truth about
-    /// different queues. Measured on `nucleos` 2026-09-08 -- 0 proposals, 13 shadow decisions --
-    /// which is exactly the shape that makes a correct total look like a broken one.
-    ///
-    /// Summed in Rust rather than in SQL so the parts and the whole cannot disagree: there is no
-    /// second expression here that could be changed without the first.
+    /// Pending proposals: exactly what `open_review_items` counts.
     pub open_proposals: i64,
+    /// Unreviewed shadow decisions: evidence for review, not WIP. Reported for screens, but they
+    /// never count towards `open_review_items` or `queue_full`.
     pub open_shadow_decisions: i64,
     pub wip_limit: Option<i64>,
     pub queue_full: bool,
@@ -166,7 +160,8 @@ pub async fn project_roster(pool: &SqlitePool) -> sqlx::Result<Vec<ProjectSummar
                     Some((status, at)) => (Some(status.clone()), Some(at.clone())),
                     None => (None, None),
                 };
-                let open_review_items = open_proposals + open_shadow_decisions;
+                // Proposals only: shadow decisions are reported but do not brake (`wip.rs`).
+                let open_review_items = open_proposals;
                 Ok(ProjectSummary {
                     project_id,
                     mode,

@@ -7,7 +7,7 @@ import { apiFetch, isApiRefusal } from "../data/client";
 import { keys } from "../data/keys";
 import { registerPrefetcher } from "../lib/prefetch";
 import { useLiveJobs, useLiveRuns } from "../data/fleet";
-import { folderOf, gateOf, headline, inAttentionOrder, whereWaiting } from "../data/roster";
+import { folderOf, gateOf, headline, inAttentionOrder } from "../data/roster";
 import { useProjects, type ProjectSummary } from "../data/system";
 import { UI_LOCALE } from "../lib/locale";
 import { CentralProjects } from "./CentralProjects";
@@ -628,7 +628,6 @@ function FolderLine({ project }: { project: ProjectSummary }) {
 function Row({ project, tier, flight, i }: { project: ProjectSummary; tier: Tier; flight: string | null; i: number }) {
   const gate = gateOf(project);
   const lastGate = project.last_gate_at ?? null;
-  const split = whereWaiting(project);
   const quiet = tier === "quiet";
   const hasFacts = project.open_review_items > 0 || gate !== "none" || flight !== null || lastGate !== null;
 
@@ -670,7 +669,6 @@ function Row({ project, tier, flight, i }: { project: ProjectSummary; tier: Tier
             <span className="min-w-0">
               <span className="font-mono tabular-nums text-tone-pending-fg">{project.open_review_items}</span>
               <span className={CELL_WORD}> to review</span>
-              {split !== null && <span className="block text-xs text-text-faint">{split}</span>}
             </span>
           ) : (
             <Gap />

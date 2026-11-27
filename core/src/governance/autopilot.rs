@@ -2334,12 +2334,10 @@ pub mod tests {
             vec![ProjectSummary {
                 pending: 3,
                 classes_total: 1,
-                // The one unreviewed shadow decision seeded above. It counts here as well as in
-                // `pending`, because the WIP brake throttles on everything waiting for a human and
-                // a shadow run mints no proposal to stand for it. The overlap is deliberate:
-                // `pending` is what the person is shown, `open_review_items` is what the brake
-                // measures, and both have to see the same backlog.
-                open_review_items: 1,
+                // The one unreviewed shadow decision seeded above is shown in `pending` and
+                // reported in `open_shadow_decisions`, but it is not WIP: the brake counts
+                // proposals only, so `open_review_items` stays 0.
+                open_review_items: 0,
                 open_shadow_decisions: 1,
                 ..idle_summary("project-pending", Mode::Active)
             }]
@@ -2461,7 +2459,7 @@ pub mod tests {
         .await
         .unwrap();
 
-        // A shadow-mode unreviewed decision: must count in both readers.
+        // A shadow-mode unreviewed decision: reported by both readers, but not part of the queue.
         let shadow_run_id = sqlx::query(
             "INSERT INTO runs (project_id, prompt, status, mode, created_at)
              VALUES ('project-a', 'shadow work', 'completed', 'shadow', '2026-08-24T00:00:00Z')",
@@ -2514,19 +2512,20 @@ pub mod tests {
             "the roster's open_review_items must never disagree with the daemon's wip gate"
         );
         assert_eq!(
-            gate, 2,
-            "1 pending proposal + 1 shadow decision; neither the 5 worktree decisions              nor the 3 excluded-kind proposals may count"
+            gate, 1,
+            "1 pending proposal; neither the shadow decision, the 5 worktree decisions \
+             nor the 3 excluded-kind proposals may count"
+        );
+        assert_eq!(
+            roster[0].open_shadow_decisions, 1,
+            "the shadow decision is still reported on its own"
         );
     }
 
-    /// Seeds the exact shape that produced the report: a queue the brake calls full, and a
-    /// proposals list with nothing in it. Both are correct -- every waiting item is a shadow
-    /// decision -- and the total alone cannot say so, which is why the split exists.
-    ///
-    /// Measured on `nucleos` 2026-09-08 the real numbers were 0 and 13; this is the same shape at
-    /// fixture scale, plus the excluded kinds that must not show up in either half.
+    /// A project whose only waiting items are unreviewed shadow decisions is not braked: they are
+    /// reported in their own field, but they are evidence for review and not WIP.
     #[tokio::test]
-    async fn the_split_says_which_queue_is_holding_the_project() {
+    async fn unreviewed_shadow_decisions_do_not_fill_the_queue() {
         let pool = test_pool().await;
         sqlx::query(
             "INSERT INTO autopilot_state (project_id, mode) VALUES ('project-a', 'active')",
@@ -2535,9 +2534,7 @@ pub mod tests {
         .await
         .unwrap();
 
-        // Pending proposals, but only of the kinds that are notes rather than queue. The counted
-        // half is therefore zero, which is what makes the proposals screen empty while the brake
-        // holds -- the coincidence that made a correct total look like a broken one.
+        // Pending proposals, but only of the kinds that are notes rather than queue.
         sqlx::query(
             "INSERT INTO proposals (kind, status, run_id, project_id, reasoning, created_at)
              VALUES ('skipped-item', 'pending', 1, 'project-a', 'test', '2026-08-24T00:00:00Z'),
@@ -2559,8 +2556,17 @@ pub mod tests {
                 roster[0].open_shadow_decisions,
                 roster[0].open_review_items
             ),
-            (0, 3, 3),
-            "the two excluded kinds count in neither half, the 4 worktree decisions in neither,              and the total is the sum of what is left"
+            (0, 3, 0),
+            "the two excluded kinds count in neither half, the 4 worktree decisions in neither, \
+             and the 3 shadow decisions are reported but are not part of the queue"
+        );
+        assert!(
+            !roster[0].queue_full,
+            "shadow decisions alone must not fill the queue"
+        );
+        assert_eq!(
+            crate::wip::wip_permits_new_run(&pool, "project-a").await,
+            crate::wip::WipDecision::Allow
         );
 
         let items = crate::wip::open_review_items(&pool, "project-a")
@@ -2571,22 +2577,14 @@ pub mod tests {
             (roster[0].open_proposals, roster[0].open_shadow_decisions),
             "the roster's split and the brake's split are one query, expanded twice"
         );
-        assert_eq!(
-            items.describe().as_deref(),
-            Some("3 shadow decisions"),
-            "with nothing in the proposals half, the sentence must not mention proposals at all"
-        );
+        assert_eq!(items.total(), 0, "the brake counts proposals only");
     }
 
-    /// The gate counts a queue; `shadow::list_unreviewed` serves the rows of it. If those two ever
-    /// disagree, the brake holds for items nobody can find -- which is unclearable by construction,
-    /// because the brake only releases when a human reviews something.
+    /// The roster reports `open_shadow_decisions`; `shadow::list_unreviewed` serves the rows of it.
+    /// They must agree, or a screen shows a count the review list cannot open.
     ///
-    /// This is the cross-module half the earlier guard could not cover: that test compares the
-    /// roster against `wip.rs`, and since both now expand the same macro it can no longer catch a
-    /// filter that drifts in a THIRD module. `shadow.rs` is that third module, and it carries its
-    /// own hand-written copy of `runs.mode = 'shadow'`. Deleting the filter on either side turns
-    /// 3 into 7 on exactly one side of this assertion.
+    /// `shadow.rs` carries its own hand-written copy of `runs.mode = 'shadow'`. Deleting the filter
+    /// on either side turns 3 into 7 on exactly one side of this assertion.
     #[tokio::test]
     async fn the_queue_the_brake_counts_is_the_queue_a_human_can_open() {
         let pool = test_pool().await;
@@ -2608,7 +2606,7 @@ pub mod tests {
         assert_eq!(
             reviewable.len() as i64,
             roster[0].open_shadow_decisions,
-            "every shadow decision the brake counts must be one the review screen offers"
+            "every shadow decision the roster reports must be one the review screen offers"
         );
         assert_eq!(
             reviewable.len(),

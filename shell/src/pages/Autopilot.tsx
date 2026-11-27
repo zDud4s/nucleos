@@ -78,7 +78,6 @@ import { apiFetch } from "../data/client";
 import { keys } from "../data/keys";
 import { newIdempotencyKey } from "../lib/idempotency";
 import { registerPrefetcher } from "../lib/prefetch";
-import { whereWaiting } from "../data/roster";
 import {
   EASE,
   caption,
@@ -906,7 +905,7 @@ function FanCard({
 /**
  * The reading, in a sunken well. In shadow and off it is the evidence: classes clearing the bar,
  * one segment per class in the mode's tone. Once a project acts the evidence is history, and what
- * matters is how full its review queue is — proposals and shadow decisions together, which is
+ * matters is how full its review queue is — the pending proposals, which is
  * what `open_review_items` counts and what the ceiling holds.
  */
 function FanVisor({ project }: { project: ProjectSummary }) {
@@ -965,10 +964,6 @@ function FanVisor({ project }: { project: ProjectSummary }) {
 
 /** The two facts under the well: what is waiting for a verdict, and how full the queue is. */
 function FanFacts({ project }: { project: ProjectSummary }) {
-  // Which queue, not just how many: a person reading the bare number went to the proposals list
-  // and found it empty, because on that project all of it was shadow decisions. `null` when the
-  // daemon sent no split, and then the line says only what the total is.
-  const waitingWhere = whereWaiting(project);
   if (project.mode === "active") {
     return (
       <dl className="ap-fan-facts">
@@ -997,8 +992,8 @@ function FanFacts({ project }: { project: ProjectSummary }) {
           {project.wip_limit === null
             ? project.open_review_items
             : `${project.open_review_items} of ${project.wip_limit}`}
-          <span className="ap-fan-fact-sub" title={waitingWhere ?? undefined}>
-            {waitingWhere ?? (project.wip_limit === null ? "no ceiling" : "waiting for review")}
+          <span className="ap-fan-fact-sub">
+            {project.wip_limit === null ? "no ceiling" : "waiting for review"}
           </span>
         </dd>
       </div>
@@ -1746,9 +1741,6 @@ function JobsPanel({
   const live = jobs.data ?? [];
 
   const target = rows.find((row) => row.project_id === selected);
-  // Which queue is holding it, not just how many items: a person reading the bare number went to
-  // the proposals list and found it empty, because all of it was shadow decisions.
-  const targetWaitingWhere = target === undefined ? null : whereWaiting(target);
   const blocked = target === undefined || target.queue_full || target.mode === "off";
 
   return (
@@ -1794,8 +1786,7 @@ function JobsPanel({
         )}
         {target !== undefined && target.queue_full && (
           <p className="ap-hedge">
-            {target.open_review_items} of {target.wip_limit ?? "no ceiling"} waiting
-            {targetWaitingWhere === null ? "" : ` (${targetWaitingWhere})`}.{" "}
+            {target.open_review_items} of {target.wip_limit ?? "no ceiling"} waiting.{" "}
             <Link className="ap-link" to="/waiting">
               Review {plural(target.open_review_items, "item")}
             </Link>
