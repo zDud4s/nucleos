@@ -264,6 +264,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     run_on_api_key: { tone: "paused", label: "runs billed to an API key" },
     run_on_subscription: { tone: "info", label: "runs back on the subscription" },
     run_rate_limited: { tone: "danger", label: "usage limit reached" },
+    run_auth_refused: { tone: "danger", label: "credentials refused" },
     // Accounts (`core/src/accounts/`). A login that expired waits on a hand, so it is a question
     // put to the reader. An account at its limit is held until its window resets while new work
     // goes to the others, so Ember and not red. A removed account's chats going back to Auto is a fact.
