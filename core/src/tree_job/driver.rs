@@ -28,6 +28,7 @@ use sqlx::SqlitePool;
 use super::autofmt;
 use super::decisions;
 use super::engine::{apply_transition, branch_node_may_close};
+use super::fix_prompt::{fix_suffix, last_findings};
 use super::http::job_lock;
 use super::ladder::{self, Kind, Spent, Step};
 use super::landing::{
@@ -63,8 +64,6 @@ mod gate_task;
 const GATE_WAIT: Duration = Duration::from_secs(900);
 /// How long a conflict may wait for a resolver run before the owner is asked instead.
 pub(super) const RESOLVER_GRACE: Duration = Duration::from_secs(15 * 60);
-/// Longest tail of the gate's findings that goes into a relaunch prompt.
-const FINDINGS_MAX: usize = 3000;
 
 /// What a gate measured for one branch. `Err` from a [`GateFn`] means nothing was measured (see
 /// [`NotMeasured`]), so the branch stays where it was. `retry::apply_gate_answer` records it:
@@ -665,42 +664,6 @@ pub(super) async fn git(root: &str, args: &[&str]) -> Result<String, String> {
 
 // ---- red: fix, then park -----------------------------------------------------------------------
 
-/// The findings of the last red gate of the branch.
-fn last_findings(branch: &super::model::Branch) -> String {
-    let entry = branch
-        .gates
-        .iter()
-        .rev()
-        .find(|entry| entry.get("verdict").and_then(Value::as_str) == Some("red"));
-    let text = entry
-        .and_then(|entry| entry.get("log_tail").and_then(Value::as_str))
-        .unwrap_or("the gate failed without output");
-    let failures = entry
-        .and_then(|entry| entry.get("failures").and_then(Value::as_str))
-        .unwrap_or("");
-    super::gate_summary::findings(failures, text, FINDINGS_MAX)
-}
-
-/// True when the gate findings name a failed formatter step (`FAIL core: fmt`, `  core: fmt`).
-fn findings_show_fmt_failure(findings: &str) -> bool {
-    findings.lines().any(|line| line.trim().ends_with(": fmt"))
-}
-
-/// The prompt suffix of a gate-fix relaunch; a formatter failure gets the command that fixes it,
-/// because the node rules otherwise forbid every cargo command.
-fn fix_suffix(findings: &str) -> String {
-    let mut suffix =
-        format!("\n\nThe gate failed on your branch with these findings:\n{findings}\n\n");
-    if findings_show_fmt_failure(findings) {
-        suffix.push_str(
-            "The formatter failed: run `cargo fmt -p nucleos-core` (or the crate of the files you changed) from the worktree root \u{2014} do not format by hand and do not run bare `rustfmt` \u{2014} then finish the node again.",
-        );
-    } else {
-        suffix.push_str("Fix them, then finish the node again.");
-    }
-    suffix
-}
-
 async fn red(
     state: &AppState,
     job: &mut TreeJob,
@@ -1106,6 +1069,7 @@ pub(super) mod tests {
     use serde_json::{Value, json};
     use tokio::sync::Notify;
 
+    use super::super::fix_prompt::findings_show_fmt_failure;
     use super::*;
 
     /// Fix relaunches before the rescue run, and conflict merge requests before the park, as the
