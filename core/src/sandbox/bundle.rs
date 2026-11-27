@@ -679,7 +679,14 @@ mod tests {
         let fx = Fixture::new();
         // A repo unrelated to the owner's: its second commit builds on one the owner never had.
         let third = fx.scratch.path().join("third");
-        owner_repo(&third);
+        // Built by hand, not with `owner_repo`: identical content, message and author would give
+        // the same commit id whenever both are made in the same second, and the owner would then
+        // hold the prerequisite after all.
+        std::fs::create_dir_all(&third).unwrap();
+        run(&third, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(third.join("a.txt"), "unrelated history").unwrap();
+        run(&third, &["add", "-A"]);
+        run(&third, &["commit", "--quiet", "-m", "unrelated base"]);
         std::fs::write(third.join("c.txt"), "more").unwrap();
         run(&third, &["add", "-A"]);
         run(&third, &["commit", "--quiet", "-m", "second"]);
