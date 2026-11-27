@@ -234,7 +234,19 @@ const chromium = spawn(browser, [
   "--disable-gpu",
   "--window-size=1280,900",
   "about:blank",
-]);
+], {
+  // Never an unread pipe: a browser that logs more than the pipe holds blocks on its next write,
+  // before it ever writes DevToolsActivePort. stderr is drained into a tail for the failure message.
+  stdio: ["ignore", "ignore", "pipe"],
+});
+let browserTail = "";
+chromium.stderr.on("data", (chunk) => {
+  browserTail = (browserTail + chunk.toString("utf8")).slice(-4000);
+});
+let browserExit = null;
+chromium.on("exit", (code, signal) => {
+  browserExit = `exited with code ${code}${signal ? ` (signal ${signal})` : ""}`;
+});
 /* Everything below can fail. None of it can leave the browser or its profile behind. */
 ownUntilExit(chromium, profile);
 
@@ -258,7 +270,10 @@ async function debuggerUrl() {
     }
     await new Promise((ok) => setTimeout(ok, 250));
   }
-  throw new Error("the browser never opened a debugging port");
+  throw new Error(
+    `the browser never opened a debugging port (${browser}, ${browserExit ?? "still running"})\n` +
+      `--- browser stderr, last 4000 chars ---\n${browserTail || "(empty)"}`,
+  );
 }
 
 const socket = new WebSocket(await debuggerUrl());
