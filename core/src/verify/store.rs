@@ -513,6 +513,92 @@ pub async fn recent_empty_request(
     .await
 }
 
+/// Where a request sits: the project, worktree, kind, scope and the caller's label.
+pub struct Place<'a> {
+    pub project_id: &'a str,
+    pub worktree: &'a str,
+    pub kind: &'a str,
+    pub scope: &'a str,
+    pub label: &'a str,
+}
+
+/// The empty "nothing changed" ticket this caller was just answered with over the same base and
+/// tree, so a poll gets the same row back instead of opening one more per minute.
+pub async fn recent_empty(
+    pool: &SqlitePool,
+    place: &Place<'_>,
+    base: Option<&str>,
+    tree: Option<&str>,
+) -> Option<i64> {
+    let found = recent_empty_request(
+        pool,
+        place.project_id,
+        place.worktree,
+        place.kind,
+        place.scope,
+        place.label,
+        base,
+        tree,
+        crate::verify::plan::NOTHING_CHANGED_NOTE,
+        NOTHING_CHANGED_WINDOW_SECS,
+    )
+    .await;
+    found.unwrap_or_else(|error| {
+        tracing::warn!(%error, "verify: cannot look for an equal empty request");
+        None
+    })
+}
+
+/// Records `unit` as not run again when this worktree already ended it at the same fingerprint.
+/// `Ok(true)` when a skip row was written (the unit now carries its `run_id`, and `cached_from`
+/// when the earlier run was a pass); a failed lookup reads as "no prior run".
+pub async fn skip_if_prior(
+    pool: &SqlitePool,
+    place: &Place<'_>,
+    request_id: i64,
+    unit: &mut PlannedUnit,
+) -> sqlx::Result<bool> {
+    let Some(fingerprint) = unit.fingerprint.clone() else {
+        return Ok(false);
+    };
+    let found = prior_run(
+        pool,
+        place.worktree,
+        unit.group.as_deref(),
+        place.kind,
+        &unit.argv,
+        &fingerprint,
+    )
+    .await;
+    let prior = match found {
+        Ok(Some(prior)) => prior,
+        Ok(None) => return Ok(false),
+        Err(error) => {
+            tracing::warn!(%error, request = request_id, "verify: cannot read the prior runs");
+            return Ok(false);
+        }
+    };
+    let recorded = record_prior_skip(
+        pool,
+        place.project_id,
+        place.worktree,
+        place.scope,
+        request_id,
+        unit.group.as_deref(),
+        place.kind,
+        &unit.argv,
+        &fingerprint,
+        &prior,
+    )
+    .await?;
+    unit.run_id = Some(recorded);
+    // Only a pass reads as reused; a red keeps its own status and tail.
+    if prior.status == verify_runs::STATUS_PASSED {
+        unit.cached_from = Some(prior.id);
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

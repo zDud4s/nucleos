@@ -536,28 +536,21 @@ async fn submit_with(
     let label = caller.label();
     // An empty "nothing changed" ticket this caller was just answered with, over the same base and
     // tree, is answered again instead of opening one more row per poll.
+    let place = verify_store::Place {
+        project_id: &project_id,
+        worktree: &worktree,
+        kind,
+        scope,
+        label: &label,
+    };
     if !args.force
         && plan.units.is_empty()
         && plan.note.as_deref() == Some(verify_plan::NOTHING_CHANGED_NOTE)
+        && let Some(existing) =
+            verify_store::recent_empty(pool, &place, base.as_deref(), submitted_tree.as_deref())
+                .await
     {
-        match verify_store::recent_empty_request(
-            pool,
-            &project_id,
-            &worktree,
-            kind,
-            scope,
-            &label,
-            base.as_deref(),
-            submitted_tree.as_deref(),
-            verify_plan::NOTHING_CHANGED_NOTE,
-            verify_store::NOTHING_CHANGED_WINDOW_SECS,
-        )
-        .await
-        {
-            Ok(Some(existing)) => return Ok((existing, map_trusted)),
-            Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "verify: cannot look for an equal empty request"),
-        }
+        return Ok((existing, map_trusted));
     }
     let id = verify_store::insert_request(
         pool,
@@ -698,52 +691,17 @@ async fn submit_with(
             && caller != Caller::Probe
             && priority != verify_runs::PRIORITY_POSTGATE
             && terms.recheck.is_none()
-            && let Some(fingerprint) = &unit.fingerprint
         {
-            match verify_store::prior_run(
-                pool,
-                &worktree,
-                unit.group.as_deref(),
-                kind,
-                &unit.argv,
-                fingerprint,
-            )
-            .await
-            {
-                Ok(Some(prior)) => {
-                    let recorded = verify_store::record_prior_skip(
-                        pool,
-                        &project_id,
-                        &worktree,
-                        scope,
-                        id,
-                        unit.group.as_deref(),
-                        kind,
-                        &unit.argv,
-                        fingerprint,
-                        &prior,
-                    )
-                    .await;
-                    match recorded {
-                        Ok(recorded) => {
-                            unit.run_id = Some(recorded);
-                            // Only a pass reads as reused; a red keeps its own status and tail.
-                            if prior.status == verify_runs::STATUS_PASSED {
-                                unit.cached_from = Some(prior.id);
-                            }
-                            units.push(unit);
-                            continue;
-                        }
-                        Err(error) => {
-                            failure = Some(internal(error));
-                            units.push(unit);
-                            break;
-                        }
-                    }
+            match verify_store::skip_if_prior(pool, &place, id, &mut unit).await {
+                Ok(true) => {
+                    units.push(unit);
+                    continue;
                 }
-                Ok(None) => {}
+                Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(%error, request = id, "verify: cannot read the prior runs");
+                    failure = Some(internal(error));
+                    units.push(unit);
+                    break;
                 }
             }
         }
