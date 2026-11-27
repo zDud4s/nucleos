@@ -180,7 +180,7 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
     // after `verify::runs::MAX_INTERRUPTIONS` instead of looping.
     match verify::runs::requeue_interrupted(pool).await {
         Ok((requeued, given_up)) if requeued + given_up > 0 => tracing::warn!(
-            "requeued {requeued} verification unit(s) interrupted by the restart; gave up on {given_up}"
+            "requeued {requeued} verification unit(s) interrupted by the restart (they wait their turn under the concurrent-unit cap); gave up on {given_up}"
         ),
         Ok(_) => {}
         Err(error) => tracing::error!(%error, "verification queue reconciliation failed"),

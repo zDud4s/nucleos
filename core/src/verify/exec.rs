@@ -71,7 +71,7 @@ const BROKER_SPAWN_FAILED_MARKER: &str = "heavy: spawn failed: ";
 /// How a finished process maps onto a row's status and exit code. `via_broker` says the argv
 /// ran behind the heavy-command broker prefix.
 fn status_of(outcome: &ArgvOutcome, via_broker: bool) -> (&'static str, Option<i64>) {
-    if outcome.timed_out || outcome.error.is_some() {
+    if outcome.timed_out || outcome.error.is_some() || infra_reason(outcome).is_some() {
         return (
             verify_runs::STATUS_ERRORED,
             outcome.exit_code.map(i64::from),
@@ -94,12 +94,42 @@ fn status_of(outcome: &ArgvOutcome, via_broker: bool) -> (&'static str, Option<i
     }
 }
 
+/// Windows exit codes of a process that could not be created or initialised
+/// (STATUS_DLL_INIT_FAILED_LOGOFF, STATUS_DLL_INIT_FAILED, DBG_TERMINATE_PROCESS): the machine
+/// failed, not the code under test.
+const INFRA_EXIT_CODES: [u32; 3] = [0xC000_026B, 0xC000_0142, 0x4001_0004];
+
+/// True when `code` is one of [`INFRA_EXIT_CODES`], in its unsigned or its signed `i32` form.
+pub(crate) fn is_infra_exit_code(code: i32) -> bool {
+    INFRA_EXIT_CODES.contains(&u32::from_ne_bytes(code.to_ne_bytes()))
+}
+
+/// Why an outcome is an infrastructure failure rather than a verdict on the code: the unit timeout,
+/// or a process-creation / DLL-init exit code. `None` for everything else.
+pub(crate) fn infra_reason(outcome: &ArgvOutcome) -> Option<String> {
+    if outcome.timed_out {
+        return Some(format!(
+            "unit timeout after {}s",
+            outcome.duration.as_secs()
+        ));
+    }
+    match outcome.exit_code {
+        Some(code) if is_infra_exit_code(code) => Some(format!(
+            "process-creation/DLL-init exit code {:#010X}",
+            u32::from_ne_bytes(code.to_ne_bytes())
+        )),
+        _ => None,
+    }
+}
+
 /// The tail recorded for an outcome: why it errored, if it did, then the output.
 fn tail_of(outcome: &ArgvOutcome) -> String {
     let head = if outcome.timed_out {
         Some(format!("timed out after {}s", outcome.duration.as_secs()))
+    } else if let Some(error) = outcome.error.clone() {
+        Some(error)
     } else {
-        outcome.error.clone()
+        infra_reason(outcome).map(|reason| format!("infra error: {reason}"))
     };
     match head {
         Some(head) if outcome.tail.is_empty() => head,
@@ -128,6 +158,9 @@ struct InFlight {
     counter: u64,
     /// Warm worktree dirs in use, with how many units hold each.
     in_use: HashMap<PathBuf, usize>,
+    /// How many units are reserved or running: held under the global cap
+    /// (`VerifyConfig::max_concurrent_units`).
+    units: usize,
     /// Warm worktree dirs the sweep is removing right now; no unit may hold one.
     removing: HashSet<PathBuf>,
     /// Ids of the rows this executor claimed and whose unit has not ended: a `running` row outside
@@ -188,6 +221,7 @@ impl Drop for Reservation {
         {
             let mut state = self.executor.lock();
             state.used -= self.weight;
+            state.units = state.units.saturating_sub(1);
             state.live.remove(&self.id);
             self.executor.cancels.remove(self.id);
             for dir in self.dirs.drain(..) {
@@ -377,6 +411,17 @@ impl Executor {
             // Pick and reserve under one short lock, so two passes never overcommit.
             let picked = {
                 let mut state = self.lock();
+                // The global cap on concurrent units: the rest stay queued, never failed.
+                let max_units = self.limits.max_concurrent_units();
+                if state.units >= max_units {
+                    tracing::debug!(
+                        running = state.units,
+                        max_units,
+                        queued = queued.len(),
+                        "verify executor: at the concurrent-unit cap; units stay queued"
+                    );
+                    break;
+                }
                 let capacity = self.capacity();
                 let book = self.admission.get();
                 // The most a unit can ever be granted: with a shared book, the smaller of the
@@ -426,6 +471,7 @@ impl Executor {
                             None => None,
                         };
                         state.used += weight;
+                        state.units += 1;
                         Some((chosen.id, weight, chosen.project_id.clone(), grant))
                     }
                     (None, Some(book)) => {
@@ -470,6 +516,13 @@ impl Executor {
                 let counter = state.counter;
                 state.last_start.insert(project, counter);
             }
+            tracing::info!(
+                id = claimed.id,
+                project = claimed.project_id.as_deref().unwrap_or(""),
+                requested_by = %claimed.requested_by,
+                weight,
+                "verify executor: unit started"
+            );
             tokio::spawn(run_unit(Arc::clone(self), claimed, reservation));
             started += 1;
         }
@@ -530,7 +583,7 @@ impl Executor {
                     continue;
                 }
             }
-            touched += sqlx::query(
+            let given_up = sqlx::query(
                 "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ?, \
                  interruptions = interruptions + 1 \
                  WHERE id = ? AND status = 'running' AND interruptions + 1 >= ?",
@@ -542,7 +595,8 @@ impl Executor {
             .execute(&self.writes())
             .await?
             .rows_affected();
-            touched += sqlx::query(
+            // Back to the queue, not to the machine: the unit waits its turn under the global cap.
+            let requeued = sqlx::query(
                 "UPDATE verify_runs SET status = 'queued', started_at = NULL, \
                  interruptions = interruptions + 1 WHERE id = ? AND status = 'running'",
             )
@@ -550,6 +604,19 @@ impl Executor {
             .execute(&self.writes())
             .await?
             .rows_affected();
+            if given_up > 0 {
+                tracing::warn!(
+                    id,
+                    "verify executor: orphaned unit given up (interrupted too often)"
+                );
+            }
+            if requeued > 0 {
+                tracing::warn!(
+                    id,
+                    "verify executor: orphaned unit requeued; it waits its turn under the cap"
+                );
+            }
+            touched += given_up + requeued;
         }
         if touched > 0 {
             self.wake.notify_one();
@@ -699,8 +766,47 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             error: None,
         },
     };
+    if outcome.timed_out {
+        tracing::warn!(
+            id = claimed.id,
+            secs = outcome.duration.as_secs(),
+            "verify executor: unit timed out"
+        );
+    }
+    if let Some(reason) = infra_reason(&outcome) {
+        // An infrastructure failure measured nothing about the code: not red, no fix round. It goes
+        // back to the queue a bounded number of times, then surfaces as an errored unit.
+        match verify_runs::requeue_infra(&executor.writes(), claimed.id).await {
+            Ok(true) => {
+                tracing::warn!(
+                    id = claimed.id,
+                    %reason,
+                    "verify executor: infrastructure failure; unit requeued for a retry"
+                );
+                drop(reservation);
+                return;
+            }
+            Ok(false) => tracing::warn!(
+                id = claimed.id,
+                %reason,
+                "verify executor: infrastructure failure; retries exhausted, surfacing an infra error"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                id = claimed.id,
+                "verify executor: cannot requeue an infrastructure failure"
+            ),
+        }
+    }
     let (status, exit_code) = status_of(&outcome, !executor.config.broker_prefix.is_empty());
     let tail = tail_of(&outcome);
+    tracing::info!(
+        id = claimed.id,
+        status,
+        exit_code = exit_code.unwrap_or(-1),
+        duration_ms = i64::try_from(outcome.duration.as_millis()).unwrap_or(i64::MAX),
+        "verify executor: unit finished"
+    );
     // The full output is still in `outcome.tail` here; `finish` keeps only 4000 characters of it. The
     // ids are written BEFORE `finish` makes the row terminal: a reader that sees `failed` must already
     // find them, or it would classify the unit as "no ids".
@@ -943,6 +1049,123 @@ mod tests {
             duration: Duration::from_secs(3),
             timed_out,
             error: error.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn infra_exit_codes_are_recognised_signed_and_unsigned() {
+        for code in [0xC000_026B_u32, 0xC000_0142, 0x4001_0004] {
+            let signed = i32::from_ne_bytes(code.to_ne_bytes());
+            assert!(is_infra_exit_code(signed), "{code:#X}");
+            let o = outcome(Some(signed), false, None);
+            assert!(infra_reason(&o).is_some());
+            assert_eq!(status_of(&o, false).0, verify_runs::STATUS_ERRORED);
+            assert!(tail_of(&o).starts_with("infra error:"));
+        }
+        assert!(is_infra_exit_code(-1_073_741_502));
+        assert!(!is_infra_exit_code(1));
+        assert!(!is_infra_exit_code(0));
+        let red = outcome(Some(101), false, None);
+        assert!(infra_reason(&red).is_none());
+        assert_eq!(status_of(&red, false).0, verify_runs::STATUS_FAILED);
+    }
+
+    #[test]
+    fn a_unit_timeout_is_an_infra_failure() {
+        let o = outcome(None, true, None);
+        assert!(infra_reason(&o).unwrap().contains("unit timeout"));
+        assert_eq!(status_of(&o, false).0, verify_runs::STATUS_ERRORED);
+    }
+
+    #[tokio::test]
+    async fn an_infra_failure_is_requeued_a_bounded_number_of_times() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        let id = ex
+            .submit(request(wt.path(), &["git", "--version"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        for attempt in 0..verify_runs::MAX_INFRA_RETRIES {
+            verify_runs::claim(&ex.pool, id).await.unwrap().unwrap();
+            assert!(
+                verify_runs::requeue_infra(&ex.pool, id).await.unwrap(),
+                "attempt {attempt}"
+            );
+            let state = ex.get(id).await.unwrap().unwrap();
+            assert_eq!(state.status, verify_runs::STATUS_QUEUED);
+        }
+        verify_runs::claim(&ex.pool, id).await.unwrap().unwrap();
+        assert!(!verify_runs::requeue_infra(&ex.pool, id).await.unwrap());
+        assert_eq!(
+            ex.get(id).await.unwrap().unwrap().status,
+            verify_runs::STATUS_RUNNING
+        );
+    }
+
+    #[tokio::test]
+    async fn units_beyond_the_global_cap_stay_queued() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let config = VerifyConfig {
+            max_concurrent_units: 2,
+            ..VerifyConfig::default()
+        };
+        let ex = Executor::new(test_pool().await, config, Some(root.path().to_path_buf()));
+        // Two units already running (as far as the cap is concerned).
+        ex.lock().units = 2;
+        let id = ex
+            .submit(request(wt.path(), &["git", "--version"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(ex.start_ready().await, 0);
+        let state = ex.get(id).await.unwrap().unwrap();
+        assert_eq!(state.status, verify_runs::STATUS_QUEUED);
+        // A slot frees up: the queued unit runs, it was never failed.
+        ex.lock().units = 1;
+        assert_eq!(ex.start_ready().await, 1);
+        assert_eq!(
+            wait_terminal(&ex, id).await.status,
+            verify_runs::STATUS_PASSED
+        );
+        assert_eq!(ex.lock().units, 1, "the finished unit gave its slot back");
+    }
+
+    #[tokio::test]
+    async fn requeued_orphans_wait_their_turn_under_the_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let config = VerifyConfig {
+            max_concurrent_units: 1,
+            ..VerifyConfig::default()
+        };
+        let ex = Executor::new(test_pool().await, config, Some(root.path().to_path_buf()));
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            let fingerprint = format!("fp{n}");
+            let id = ex
+                .submit(request(
+                    wt.path(),
+                    &["git", "--version"],
+                    Some(&fingerprint),
+                    0,
+                ))
+                .await
+                .unwrap()
+                .id;
+            verify_runs::claim(&ex.pool, id).await.unwrap().unwrap();
+            ids.push(id);
+        }
+        assert_eq!(ex.reap_orphans().await.unwrap(), 3);
+        // The cap is full, so none of the requeued orphans starts from scratch yet.
+        ex.lock().units = 1;
+        assert_eq!(ex.start_ready().await, 0);
+        for id in ids {
+            let state = ex.get(id).await.unwrap().unwrap();
+            assert_eq!(state.status, verify_runs::STATUS_QUEUED);
+            assert_eq!(state.interruptions, 1);
         }
     }
 

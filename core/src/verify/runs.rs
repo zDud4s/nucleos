@@ -55,6 +55,11 @@ pub const PRIORITY_POSTGATE: i64 = 3;
 /// daemon down does not loop forever.
 pub const MAX_INTERRUPTIONS: i64 = 3;
 
+/// How many times a unit that ended on an infrastructure failure (unit timeout, process-creation
+/// or DLL-init exit codes) goes back to the queue before it surfaces as an infra error. Counted on
+/// `interruptions`, so it stays below `MAX_INTERRUPTIONS`.
+pub const MAX_INFRA_RETRIES: i64 = 2;
+
 /// The gate's output is already capped at 1 MiB (`gate::GATE_OUTPUT_CAP`); a row keeps only what a
 /// person reads to see why it went red.
 const OUTPUT_TAIL_CHARS: usize = 4000;
@@ -623,6 +628,22 @@ pub async fn requeue_interrupted(pool: &SqlitePool) -> sqlx::Result<(u64, u64)> 
     .await?
     .rows_affected();
     Ok((requeued, given_up))
+}
+
+/// Puts a `running` row whose process died of an infrastructure failure back in the queue, unless
+/// it has already been retried `MAX_INFRA_RETRIES` times. `true` when it was requeued.
+pub async fn requeue_infra(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE verify_runs SET status = 'queued', started_at = NULL, \
+         interruptions = interruptions + 1 \
+         WHERE id = ? AND status = 'running' AND interruptions < ?",
+    )
+    .bind(id)
+    .bind(MAX_INFRA_RETRIES)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(done > 0)
 }
 
 /// Ends one row that is still in `from` (`queued` or `running`) as `errored`, with `reason` as its
