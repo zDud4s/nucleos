@@ -124,35 +124,84 @@ async fn has_live_run(state: &AppState, job: &TreeJob) -> Result<bool, String> {
     Ok(false)
 }
 
-/// The `Branch.extra` keys that hold a verify ticket a branch's gate waits on (see `gate.rs`).
-const TICKET_KEYS: [&str; 3] = ["gate_ticket", "gate_check_ticket", "gate_recheck_ticket"];
+/// The key on `manifest.extra` that holds the gate-progress signature last seen.
+const GATE_SIG_KEY: &str = "gate_progress_sig";
+/// The `Branch.extra` key that holds the branch's gate tickets as `tree_status` shows them.
+pub(crate) const GATE_VIEW_KEY: &str = "gate_progress";
 
-/// Whether a branch still in play waits on a verify ticket that is queued or running. That wait is
-/// the verify queue's, not a stall: nothing is nudged, parked or diagnosed until the ticket ends.
-/// Read-only (`classify: false`): no master proof is started by looking.
-async fn waits_on_verify_ticket(state: &AppState, job: &TreeJob) -> Result<bool, String> {
-    for branch in job.manifest.branches.values() {
+/// The gate tickets of every branch still in play, as `gate::describe_ticket` shows them, with the
+/// branch name. Read-only (`classify: false`): no master proof is started by looking.
+pub(super) async fn gate_progress(
+    state: &AppState,
+    job: &TreeJob,
+) -> Result<Vec<(String, serde_json::Value)>, String> {
+    let mut out = Vec::new();
+    for (name, branch) in &job.manifest.branches {
         if TERMINAL_STATES.contains(&branch.state.as_str()) {
             continue;
         }
-        for key in TICKET_KEYS {
-            let Some(id) = branch
-                .extra
-                .get(key)
-                .and_then(|held| held.get("ticket"))
-                .and_then(serde_json::Value::as_i64)
-            else {
-                continue;
-            };
-            let read = crate::verify::read_ticket_with(&state.pool, None, id, false)
-                .await
-                .map_err(|e| e.to_string())?;
-            if read.is_some_and(|(ticket, _)| !ticket.done) {
-                return Ok(true);
-            }
+        for view in super::gate::branch_progress(&state.pool, branch).await? {
+            out.push((name.clone(), view));
         }
     }
-    Ok(false)
+    Ok(out)
+}
+
+/// Whether any of those tickets is still queued or running. That wait is the verify queue's, not a
+/// stall: nothing is nudged, parked or diagnosed until the ticket ends. `tree_status` names it
+/// `waiting_on_verify` so it is told apart from a stuck branch.
+fn waits_on_verify(progress: &[(String, serde_json::Value)]) -> bool {
+    progress
+        .iter()
+        .any(|(_, view)| view["waiting_on_verify"] == json!(true))
+}
+
+/// Stamps the job's `updated_at` when a gate ticket changes state (a unit starts, passes or fails,
+/// or the ticket ends), so a branch that is progressing in the queue is not read as frozen.
+/// Answers whether it wrote.
+async fn stamp_gate_progress(
+    state: &AppState,
+    job: &mut TreeJob,
+    progress: &[(String, serde_json::Value)],
+    now: DateTime<Utc>,
+) -> Result<bool, String> {
+    let signature = progress
+        .iter()
+        .map(|(name, view)| format!("{name}={}", super::gate::progress_signature(view)))
+        .collect::<Vec<_>>()
+        .join(";");
+    let seen = job
+        .manifest
+        .extra
+        .get(GATE_SIG_KEY)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if seen == signature {
+        return Ok(false);
+    }
+    job.manifest
+        .extra
+        .insert(GATE_SIG_KEY.to_owned(), json!(signature));
+    // What `tree_status` shows per branch (`Branch.extra` is flattened into the branch).
+    for (name, branch) in &mut job.manifest.branches {
+        let views: Vec<&serde_json::Value> = progress
+            .iter()
+            .filter(|(owner, _)| owner == name)
+            .map(|(_, view)| view)
+            .collect();
+        if views.is_empty() {
+            branch.extra.remove(GATE_VIEW_KEY);
+        } else {
+            branch.extra.insert(GATE_VIEW_KEY.to_owned(), json!(views));
+        }
+    }
+    if !signature.is_empty() {
+        job.updated_at = now.to_rfc3339_opts(SecondsFormat::Secs, false);
+    }
+    store::update(&state.pool, job)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 async fn has_open_decision(state: &AppState, job: &TreeJob) -> Result<bool, String> {
@@ -185,12 +234,20 @@ pub(super) async fn check(
         let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
             return Ok(());
         };
+        let progress = if job.state == JOB_TERMINAL_STATE {
+            Vec::new()
+        } else {
+            gate_progress(state, &job).await?
+        };
+        if job.state != JOB_TERMINAL_STATE {
+            stamp_gate_progress(state, &mut job, &progress, now).await?;
+        }
         if job.state == JOB_TERMINAL_STATE
             || !quiet(&job, now)
             || has_live_run(state, &job).await?
             || has_open_decision(state, &job).await?
             || paused_on_quota(state, &job, now).await?
-            || waits_on_verify_ticket(state, &job).await?
+            || waits_on_verify(&progress)
         {
             return Ok(());
         }
@@ -713,6 +770,14 @@ mod tests {
             .execute(&fx.state.pool)
             .await
             .unwrap();
+        // The ticket ending is itself a change: it stamps the job, then the quiet time restarts.
+        at += chrono::Duration::minutes(STALL_SECS / 60 + 1);
+        check(&fx.state, JOB, at).await.unwrap();
+        assert_eq!(
+            feed_lines(&fx).await,
+            0,
+            "{key}: the end of the ticket is progress"
+        );
         at += chrono::Duration::minutes(STALL_SECS / 60 + 1);
         check(&fx.state, JOB, at).await.unwrap();
         assert_eq!(feed_lines(&fx).await, 1, "{key}: stalled once it ended");
@@ -731,6 +796,48 @@ mod tests {
     #[tokio::test]
     async fn a_branch_waiting_on_a_queued_gate_recheck_ticket_is_not_stalled() {
         waiting_on_a_queued_ticket_is_not_stalled("gate_recheck_ticket").await;
+    }
+
+    #[tokio::test]
+    async fn a_gate_ticket_changing_state_stamps_the_job_and_names_the_wait() {
+        let fx = Fixture::new().await;
+        fx.seed_job(JOB, vec![code_branch("api", "green", None)], None)
+            .await;
+        let (ticket, run) = queued_ticket(&fx).await;
+        wait_on(&fx, "gate_check_ticket", ticket).await;
+
+        let first = Utc::now() + chrono::Duration::minutes(5);
+        check(&fx.state, JOB, first).await.unwrap();
+        let job = fx.job(JOB).await;
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&job.updated_at)
+                .unwrap()
+                .timestamp(),
+            first.timestamp()
+        );
+        let progress = gate_progress(&fx.state, &job).await.unwrap();
+        assert!(waits_on_verify(&progress));
+        assert_eq!(progress[0].1["units"][0]["status"], "queued");
+
+        // Unchanged ticket: no new stamp.
+        check(&fx.state, JOB, first + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+        assert_eq!(fx.job(JOB).await.updated_at, job.updated_at);
+
+        sqlx::query("UPDATE verify_runs SET status = 'running' WHERE id = ?")
+            .bind(run)
+            .execute(&fx.state.pool)
+            .await
+            .unwrap();
+        let later = first + chrono::Duration::minutes(10);
+        check(&fx.state, JOB, later).await.unwrap();
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&fx.job(JOB).await.updated_at)
+                .unwrap()
+                .timestamp(),
+            later.timestamp()
+        );
     }
 
     #[tokio::test]

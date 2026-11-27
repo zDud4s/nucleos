@@ -33,6 +33,10 @@ const KEY: &str = "gate_ticket";
 /// The key of `Branch.extra` that holds the ticket of the branch's build check, same shape.
 const CHECK_KEY: &str = "gate_check_ticket";
 
+/// The key of `Branch.extra` that holds the HEAD whose test step already inherited the check's queue
+/// time; a later gate of that HEAD queues as new.
+const INHERITED_KEY: &str = "gate_inherited_head";
+
 /// The key of `Branch.extra` that holds the ticket of a fix's recheck of the failed tests.
 const RECHECK_KEY: &str = "gate_recheck_ticket";
 
@@ -65,6 +69,14 @@ pub(super) trait GateIo {
 
 /// The verdict of a finished ticket; a red is asked whether the base already has it.
 async fn verdict_from(io: &impl GateIo, ticket: &Ticket) -> Result<GateVerdict, NotMeasured> {
+    // The caller's own newer ticket replaced this one before it ran: that gate answers, so this is
+    // waiting, never a counted failed attempt.
+    if ticket.verdict.as_deref() == Some("superseded") {
+        return Err(NotMeasured::Running(format!(
+            "scope verification ticket {} was superseded by a newer request; the newer gate answers",
+            ticket.ticket
+        )));
+    }
     let verdict = verdict_of(scope_outcome(ticket));
     if let Ok(GateVerdict::Red { .. }) = verdict {
         if let Some(note) = io.inherited(ticket).await {
@@ -88,7 +100,7 @@ pub(super) async fn gate_at_head(
     wait: Duration,
 ) -> Result<GateVerdict, NotMeasured> {
     let mut id = None;
-    // The reason of a remembered ticket that ended without measuring after the last wait gave up.
+    // Why a remembered ticket ended without measuring after the last wait gave up.
     let mut ended = None;
     if let Some(stored) = io.stored().await?
         && stored.head == head
@@ -103,16 +115,14 @@ pub(super) async fn gate_at_head(
                     return Ok(verdict);
                 }
                 // It ended without measuring: only now is a fresh unit allowed.
-                Err(NotMeasured::Failed(reason) | NotMeasured::Running(reason)) => {
-                    ended = Some(reason);
-                }
+                Err(not_measured) => ended = Some(not_measured),
             },
             // Vanished (the queue lost it): it too measured nothing, so it counts once.
             None => {
-                ended = Some(format!(
+                ended = Some(NotMeasured::Failed(format!(
                     "scope verification ticket {} vanished",
                     stored.ticket
-                ));
+                )));
             }
         }
     }
@@ -136,9 +146,12 @@ pub(super) async fn gate_at_head(
     };
     if !ticket.done {
         if let Some(reason) = ended {
-            return Err(NotMeasured::Failed(format!(
-                "{reason}; a fresh unit (ticket {id}) is running"
-            )));
+            let fresh = |reason: String| format!("{reason}; a fresh unit (ticket {id}) is running");
+            // A superseded ticket was waiting, not failing: it spends no attempt.
+            return Err(match reason {
+                NotMeasured::Failed(reason) => NotMeasured::Failed(fresh(reason)),
+                NotMeasured::Running(reason) => NotMeasured::Running(fresh(reason)),
+            });
         }
         return Err(NotMeasured::Running(format!(
             "scope verification ticket {id} is still running ({} of {} units queued); a later tick reads it",
@@ -231,9 +244,49 @@ struct VerifyIo<'a> {
     job_id: &'a str,
     branch: &'a str,
     worktree: &'a str,
+    /// The HEAD this gate measures.
+    head: &'a str,
+}
+
+/// The queue time the test step inherits from the build check: the check's oldest unit, only when
+/// the check measured the same `head` and that head has not inherited it already (`inherited`).
+pub(super) fn inherit_since(
+    stored: Option<&Stored>,
+    inherited: Option<&str>,
+    head: &str,
+    oldest: Option<i64>,
+) -> Option<i64> {
+    if inherited == Some(head) {
+        return None;
+    }
+    stored.filter(|stored| stored.head == head).and(oldest)
 }
 
 impl VerifyIo<'_> {
+    /// Record that this head's test step inherited the check's queue time, so a later gate of the
+    /// same head queues as new.
+    async fn mark_inherited(&self) {
+        let lock = job_lock(self.job_id);
+        let _guard = lock.lock().await;
+        let result = match store::load(self.pool, self.job_id).await {
+            Ok(Some(mut job)) => match job.manifest.branches.get_mut(self.branch) {
+                Some(held) => {
+                    held.extra
+                        .insert(INHERITED_KEY.to_owned(), json!(self.head));
+                    store::update(self.pool, &job)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                None => return,
+            },
+            Ok(None) => return,
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, job = self.job_id, branch = self.branch, "gate: cannot record the inherited head");
+        }
+    }
+
     /// The queue terms of this branch's next ticket (spec A7): a branch in `fixing` re-gates a fix,
     /// which the queue serves before a new branch's gate; one whose last gate hit the unit time
     /// ceiling is measured again with a ceiling sized to its scope. A branch that cannot be read
@@ -245,7 +298,33 @@ impl VerifyIo<'_> {
         let Some(held) = job.manifest.branches.get(self.branch) else {
             return GateTerms::default();
         };
+        let queued_since_ms = if self.kind == Kind::Test && !self.recheck {
+            let check = held.extra.get(CHECK_KEY).and_then(|value| {
+                Some(Stored {
+                    ticket: value.get("ticket")?.as_i64()?,
+                    head: value.get("head")?.as_str()?.to_owned(),
+                })
+            });
+            let oldest = match &check {
+                Some(check) => crate::verify::runs::ticket_queued_since(self.pool, check.ticket)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, job = self.job_id, branch = self.branch, "gate: cannot read the check ticket's queue time");
+                        None
+                    }),
+                None => None,
+            };
+            let inherited = held.extra.get(INHERITED_KEY).and_then(|v| v.as_str());
+            let since = inherit_since(check.as_ref(), inherited, self.head, oldest);
+            if since.is_some() {
+                self.mark_inherited().await;
+            }
+            since
+        } else {
+            None
+        };
         GateTerms {
+            queued_since_ms,
             fix: held.state == "fixing",
             unit_timeout_secs: branch_ceiling_secs(
                 &held.extra,
@@ -433,6 +512,7 @@ pub(super) async fn gate_branch(
         job_id,
         branch,
         worktree,
+        head: &head,
     };
     if recorded_failures(pool, job_id, branch, true)
         .await
@@ -514,6 +594,152 @@ pub(super) fn failed_tests_of(ticket: &Ticket) -> Vec<(String, Vec<String>)> {
         ids.dedup();
     }
     out
+}
+
+/// How much of a failing unit's `output_tail` the status view carries.
+const FAIL_TAIL_CHARS: usize = 400;
+
+/// The `Branch.extra` keys that hold a verify ticket a branch's gate waits on.
+pub(super) const TICKET_KEYS: [&str; 3] = [KEY, CHECK_KEY, RECHECK_KEY];
+
+/// One gate ticket as `tree_status` shows it: its id, whether it is done, each unit's status, how
+/// many units still queue (the queue position is not stored, this is the cheap stand-in) and the
+/// head of the last failing unit's output.
+pub(super) fn describe_ticket(key: &str, ticket: &Ticket) -> serde_json::Value {
+    let failing = ticket
+        .units
+        .iter()
+        .rev()
+        .find(|unit| matches!(unit.status.as_str(), "failed" | "errored"));
+    let tail = failing
+        .and_then(|unit| unit.output_tail.as_deref())
+        .map(|text| {
+            let text = text.trim();
+            let start = text
+                .char_indices()
+                .rev()
+                .nth(FAIL_TAIL_CHARS)
+                .map_or(0, |(at, _)| at);
+            text[start..].to_owned()
+        });
+    json!({
+        "key": key,
+        "ticket": ticket.ticket,
+        "done": ticket.done,
+        "verdict": ticket.verdict,
+        "units": ticket.units.iter().map(|unit| json!({
+            "group": unit.group,
+            "status": unit.status,
+            "exit_code": unit.exit_code,
+        })).collect::<Vec<_>>(),
+        "units_queued": ticket.progress.queued,
+        "units_running": ticket.progress.running,
+        "last_failing_output_tail": tail,
+        "waiting_on_verify": !ticket.done,
+    })
+}
+
+/// A string that changes exactly when a ticket moves: a unit starts, passes or fails, or it ends.
+pub(super) fn progress_signature(view: &serde_json::Value) -> String {
+    format!("{}:{}:{}", view["ticket"], view["done"], view["units"])
+}
+
+/// The gate tickets a branch in play holds, read-only (`classify: false`), as [`describe_ticket`].
+pub(super) async fn branch_progress(
+    pool: &sqlx::SqlitePool,
+    branch: &super::model::Branch,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut out = Vec::new();
+    for key in TICKET_KEYS {
+        let Some(id) = branch
+            .extra
+            .get(key)
+            .and_then(|held| held.get("ticket"))
+            .and_then(serde_json::Value::as_i64)
+        else {
+            continue;
+        };
+        let read = crate::verify::read_ticket_with(pool, None, id, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some((ticket, _)) = read {
+            out.push(describe_ticket(key, &ticket));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use crate::verify::plan::{Progress, UnitReport};
+
+    fn unit(status: &str, tail: Option<&str>) -> UnitReport {
+        UnitReport {
+            group: Some("fmt".into()),
+            argv: vec![],
+            why: String::new(),
+            status: status.into(),
+            duration_ms: None,
+            exit_code: None,
+            output_tail: tail.map(str::to_owned),
+            skipped_reason: None,
+            run_id: None,
+            cached_from: None,
+            already_failing: None,
+            failed_tests: None,
+            failed_files: vec![],
+            inherited: None,
+            pending: None,
+            not_inherited: None,
+        }
+    }
+
+    fn ticket(done: bool, units: Vec<UnitReport>) -> Ticket {
+        Ticket {
+            ticket: 9,
+            done,
+            verdict: None,
+            project_id: "p".into(),
+            worktree: "w".into(),
+            kind: "scope".into(),
+            scope: "s".into(),
+            base: None,
+            note: None,
+            unclaimed: vec![],
+            progress: Progress {
+                total: units.len(),
+                finished: 0,
+                queued: 1,
+                running: vec![],
+            },
+            units,
+            inherited_task_ids: vec![],
+        }
+    }
+
+    #[test]
+    fn a_failing_unit_shows_its_output_head_and_a_pending_ticket_waits_on_verify() {
+        let view = describe_ticket(
+            "gate_check_ticket",
+            &ticket(
+                false,
+                vec![unit("failed", Some("Diff in a.rs")), unit("queued", None)],
+            ),
+        );
+        assert_eq!(view["ticket"], 9);
+        assert_eq!(view["last_failing_output_tail"], "Diff in a.rs");
+        assert_eq!(view["units"][1]["status"], "queued");
+        assert_eq!(view["waiting_on_verify"], true);
+    }
+
+    #[test]
+    fn the_signature_changes_when_a_unit_changes_state() {
+        let a = describe_ticket("k", &ticket(false, vec![unit("queued", None)]));
+        let b = describe_ticket("k", &ticket(false, vec![unit("running", None)]));
+        assert_ne!(progress_signature(&a), progress_signature(&b));
+        assert_eq!(progress_signature(&a), progress_signature(&a));
+    }
 }
 
 #[cfg(test)]
