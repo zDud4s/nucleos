@@ -678,13 +678,12 @@ mod tests {
     async fn a_bundle_with_a_missing_prerequisite_object_is_refused() {
         let fx = Fixture::new();
         // A repo unrelated to the owner's: its second commit builds on one the owner never had.
+        // Its base must differ in content: `owner_repo` twice within one second yields the very
+        // same commit id, and then the "missing" prerequisite is one the owner already has.
         let third = fx.scratch.path().join("third");
-        // Built by hand, not with `owner_repo`: identical content, message and author would give
-        // the same commit id whenever both are made in the same second, and the owner would then
-        // hold the prerequisite after all.
         std::fs::create_dir_all(&third).unwrap();
         run(&third, &["init", "--quiet", "--initial-branch=main"]);
-        std::fs::write(third.join("a.txt"), "unrelated history").unwrap();
+        std::fs::write(third.join("a.txt"), "an unrelated base").unwrap();
         run(&third, &["add", "-A"]);
         run(&third, &["commit", "--quiet", "-m", "unrelated base"]);
         std::fs::write(third.join("c.txt"), "more").unwrap();
