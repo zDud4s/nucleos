@@ -352,7 +352,11 @@ async fn import_inner(
     /// `fatal:` prefix). A recent git, run with `--quiet`, drops the "Repository lacks these
     /// prerequisite commits" header and prints only the missing ids.
     fn only_object_ids(stderr: &str) -> bool {
-        let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
+        let mut lines = stderr
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .peekable();
         lines.peek().is_some()
             && lines.all(|l| {
                 let id = l
