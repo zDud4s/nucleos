@@ -459,6 +459,7 @@ pub(super) async fn prove(
             cover: false,
             task_id: None,
             groups: step.groups.clone(),
+            force: false,
         };
         match verify::submit(executor, Caller::Probe, &request).await {
             Ok(id) => ticket_ids.push(id),

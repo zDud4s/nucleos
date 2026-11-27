@@ -128,6 +128,10 @@ pub struct VerifyArgs {
     /// selecting them from a diff. Anyone else naming it is refused before a row exists.
     #[serde(default)]
     pub groups: Option<Vec<String>>,
+    /// Run every unit even when this worktree already ended it at the same fingerprint (a pass,
+    /// a failure or a timeout), and open a ticket even when an equal empty one was just answered.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// The body of `POST /verify/status`.
@@ -530,6 +534,24 @@ async fn submit_with(
     let kind = args.kind.as_str();
     let priority = terms.priority(caller);
     let label = caller.label();
+    // An empty "nothing changed" ticket this caller was just answered with, over the same base and
+    // tree, is answered again instead of opening one more row per poll.
+    let place = verify_store::Place {
+        project_id: &project_id,
+        worktree: &worktree,
+        kind,
+        scope,
+        label: &label,
+    };
+    if !args.force
+        && plan.units.is_empty()
+        && plan.note.as_deref() == Some(verify_plan::NOTHING_CHANGED_NOTE)
+        && let Some(existing) =
+            verify_store::recent_empty(pool, &place, base.as_deref(), submitted_tree.as_deref())
+                .await
+    {
+        return Ok((existing, map_trusted));
+    }
     let id = verify_store::insert_request(
         pool,
         &NewRequest {
@@ -658,6 +680,28 @@ async fn submit_with(
                 Err(error) => {
                     // A cache that cannot be read is a miss: the unit runs, which is never wrong.
                     tracing::warn!(%error, request = id, "verify: cannot read the cache");
+                }
+            }
+        }
+
+        // This worktree already ended this very unit at this very fingerprint: a pass is reused, a
+        // red or a timeout is not run again until an input changes or the request is forced. The
+        // post-gate, a probe and a recheck of failed tests exist to run again.
+        if !args.force
+            && caller != Caller::Probe
+            && priority != verify_runs::PRIORITY_POSTGATE
+            && terms.recheck.is_none()
+        {
+            match verify_store::skip_if_prior(pool, &place, id, &mut unit).await {
+                Ok(true) => {
+                    units.push(unit);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    failure = Some(internal(error));
+                    units.push(unit);
+                    break;
                 }
             }
         }
@@ -1406,6 +1450,7 @@ tests:
             cover: false,
             task_id: None,
             groups: None,
+            force: false,
         }
     }
 
