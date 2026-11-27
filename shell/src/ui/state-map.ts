@@ -264,6 +264,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     run_on_api_key: { tone: "paused", label: "runs billed to an API key" },
     run_on_subscription: { tone: "info", label: "runs back on the subscription" },
     run_rate_limited: { tone: "danger", label: "usage limit reached" },
+    run_auth_refused: { tone: "danger", label: "credentials refused" },
     // Accounts (`core/src/accounts/`). A login that expired waits on a hand, so it is a question
     // put to the reader. An account at its limit is held until its window resets while new work
     // goes to the others, so Ember and not red. A removed account's chats going back to Auto is a fact.
@@ -308,6 +309,8 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     vcs_request_settled: { tone: "info", label: "git request no longer needs you" },
     vcs_resolution_started: { tone: "info", label: "conflict resolution started" },
     vcs_resolution_cancelled: { tone: "off", label: "conflict resolution stopped" },
+    // The resolver set a head-of-line row aside for an hour (`resolver/skips.rs`): it cannot start it and needs a person.
+    vcs_resolution_skipped: { tone: "pending", label: "conflict resolution skipped" },
     // `Op::Discard` (`execution/git_exec/discard.rs`): a refusal touched nothing; a discard saved the work under
     // `refs/nucleos/discarded/` first, and says so when the branch was ahead of its base.
     vcs_discard_refused: { tone: "paused", label: "discard refused" },

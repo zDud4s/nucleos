@@ -128,6 +128,31 @@ fn node_refusal(error: NodeError) -> Refusal {
     refuse(error.status_code(), error.to_string())
 }
 
+/// Whether admission reasons are all transient: a slot or the disk frees up by itself, the cap on
+/// live branches lifts only when a branch ends (and is named `max_live_branches`).
+fn reasons_are_waitable(reasons: &[String]) -> bool {
+    !reasons.is_empty()
+        && !reasons
+            .iter()
+            .any(|reason| reason.starts_with("max_live_branches"))
+}
+
+/// A 409 from the open route that is an admission refusal (it carries `reasons`) and transient.
+/// `open.rs` re-checks admission when it opens the worktree, and its refusal has no `waitable`
+/// flag, so a slot taken between the branch's add and its open (a verify grant, say) came out as
+/// a hard 409 where the add step would have queued the start.
+fn open_refusal_is_waitable(status: StatusCode, refusal: &Value) -> bool {
+    status == StatusCode::CONFLICT
+        && refusal["waitable"] != json!(false)
+        && refusal["reasons"].as_array().is_some_and(|reasons| {
+            let reasons: Vec<String> = reasons
+                .iter()
+                .filter_map(|reason| reason.as_str().map(str::to_owned))
+                .collect();
+            reasons_are_waitable(&reasons)
+        })
+}
+
 /// The statuses of `open.rs`'s own routes; an admission refusal keeps its reasons.
 fn open_refusal(error: OpenError) -> Refusal {
     let status = match &error {
@@ -141,10 +166,9 @@ fn open_refusal(error: OpenError) -> Refusal {
         _ => StatusCode::CONFLICT,
     };
     if let OpenError::NotAdmitted(reasons) = &error {
-        return (
-            status,
-            Json(json!({ "error": error.to_string(), "reasons": reasons })),
-        );
+        let mut body = json!({ "error": error.to_string(), "reasons": reasons });
+        body["waitable"] = json!(reasons_are_waitable(reasons));
+        return (status, Json(body));
     }
     if status == StatusCode::INTERNAL_SERVER_ERROR {
         tracing::warn!(%error, "tree branch start failed");
@@ -992,13 +1016,49 @@ async fn start_branch(
         )));
     }
     let worktree = if branch.state == "queued" {
-        let opened = call(
+        let opened = match call(
             open::routes(),
             &state,
             format!("/trees/{id}/branches/{name}/open"),
             json!({}),
         )
-        .await?;
+        .await
+        {
+            Ok(opened) => opened,
+            // The slot went between the add and the open: the same wait as a refusal at the add.
+            // The branch stays `queued` and the replay finds it again.
+            Err((status, Json(refusal)))
+                if layer != "docs" && open_refusal_is_waitable(status, &refusal) =>
+            {
+                let pending = PendingStart {
+                    caller: &caller,
+                    goal: &goal,
+                    prompt: &prompt,
+                    paths: &paths,
+                    pointers: &pointers,
+                    layer: &layer,
+                    base: base.as_deref(),
+                    waits_for_base: None,
+                    congestion: true,
+                    kind: requested,
+                    estimate,
+                    parent: parent.as_deref(),
+                };
+                remember_pending_start(&state, &id, &name, &pending).await;
+                return Ok(Json(with_shape(
+                    json!({
+                        "branch": name,
+                        "queued": true,
+                        "pending": true,
+                        "state": "pending",
+                        "reason": refusal["error"],
+                        "replayed": false,
+                    }),
+                    &shape_json,
+                )));
+            }
+            Err(refusal) => return Err(refusal),
+        };
         replayed &= opened["replayed"].as_bool().unwrap_or(false);
         opened["worktree"].as_str().map(str::to_owned)
     } else {
@@ -1102,6 +1162,24 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn an_open_refusal_for_a_slot_is_waitable_and_one_for_the_cap_is_not() {
+        let slot = json!({"reasons": ["no free slot: all 12 admission units are held"]});
+        assert!(open_refusal_is_waitable(StatusCode::CONFLICT, &slot));
+        let capped = json!({"reasons": ["max_live_branches: 4 branches are live, the limit is 4"]});
+        assert!(!open_refusal_is_waitable(StatusCode::CONFLICT, &capped));
+        // Not an admission refusal (no reasons), or not a conflict: never queued.
+        assert!(!open_refusal_is_waitable(
+            StatusCode::CONFLICT,
+            &json!({"error": "x"})
+        ));
+        assert!(!open_refusal_is_waitable(StatusCode::NOT_FOUND, &slot));
+        assert!(!open_refusal_is_waitable(
+            StatusCode::CONFLICT,
+            &json!({"reasons": []})
+        ));
+    }
     use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
 
     const TREE: &str = "branch-start-tree";

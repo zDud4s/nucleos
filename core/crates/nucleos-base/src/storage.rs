@@ -154,6 +154,43 @@ async fn prewarm(pool: &SqlitePool) {
     tracing::debug!(connections = held.len(), "storage: pool pre-warmed");
 }
 
+/// How many times a connect that hit a lock race is retried, and the pause between tries.
+const BUSY_RETRIES: u32 = 40;
+const BUSY_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Runs `attempt` until it stops failing with a lock error (bounded by [`BUSY_RETRIES`]). The
+/// first `PRAGMA journal_mode = WAL` on a new database can answer SQLITE_BUSY at once, without
+/// consulting the busy_timeout, when another connection is doing the same.
+async fn retry_on_busy<T, F, Fut>(mut attempt: F) -> Result<T, sqlx::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+{
+    let mut tries = 0;
+    loop {
+        match attempt().await {
+            Err(error) if is_busy(&error) && tries < BUSY_RETRIES => {
+                tries += 1;
+                tokio::time::sleep(BUSY_RETRY_PAUSE).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Creates the database file and puts it in WAL on one connection, closed afterwards. WAL is
+/// persistent in the file, so the pool's own connections find it already set and their pragma
+/// no longer contends for the lock.
+async fn bootstrap_wal(db_path: &Path) -> Result<(), sqlx::Error> {
+    use sqlx::{ConnectOptions, Connection};
+    let conn = retry_on_busy(|| async {
+        let options = connect_options(db_path, BUSY_TIMEOUT);
+        options.connect().await
+    })
+    .await?;
+    conn.close().await
+}
+
 /// [`open`] with a chosen pool acquire timeout, so the pool settings live in one place. `keep_warm`
 /// asks sqlx to keep every connection open (`min_connections` = the maximum); tests leave it off.
 async fn open_with_acquire_timeout(
@@ -164,18 +201,22 @@ async fn open_with_acquire_timeout(
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).map_err(sqlx::Error::Io)?;
     }
-    let pool = SqlitePoolOptions::new()
-        .max_connections(POOL_MAX_CONNECTIONS)
-        .min_connections(if keep_warm { POOL_MAX_CONNECTIONS } else { 0 })
-        .acquire_timeout(acquire_timeout)
-        // Connections are kept for the daemon's life. sqlx's defaults retire an idle one after ten
-        // minutes and any one after thirty; the replacement pays `PRAGMA journal_mode = WAL` (a
-        // 17-20 s statement, 29 times in one stalled hour of the 2026-11-24 log, while it held a
-        // pool slot) and starts with a cold 16 MiB page cache on a 4.7 GB database.
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(connect_options(db_path, BUSY_TIMEOUT))
-        .await?;
+    // One connection creates the file and switches it to WAL before the pool's connections race.
+    bootstrap_wal(db_path).await?;
+    let pool = retry_on_busy(|| {
+        SqlitePoolOptions::new()
+            .max_connections(POOL_MAX_CONNECTIONS)
+            .min_connections(if keep_warm { POOL_MAX_CONNECTIONS } else { 0 })
+            .acquire_timeout(acquire_timeout)
+            // Connections are kept for the daemon's life. sqlx's defaults retire an idle one after
+            // ten minutes and any one after thirty; the replacement pays `PRAGMA journal_mode =
+            // WAL` (a 17-20 s statement, 29 times in one stalled hour of the 2026-11-24 log, while
+            // it held a pool slot) and starts with a cold 16 MiB page cache on a 4.7 GB database.
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(connect_options(db_path, BUSY_TIMEOUT))
+    })
+    .await?;
     crate::storage::MIGRATOR.run(&pool).await?;
     Ok(pool)
 }

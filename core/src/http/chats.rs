@@ -1233,6 +1233,14 @@ pub(super) async fn delete_chat(
     crate::chats::archive(&state.pool, &chat_id)
         .await
         .map_err(failed)?;
+    // The chat's agent tabs go with it (spec agente-de-browser-ligado §5, criterion 20).
+    let now = chrono::Utc::now().to_rfc3339();
+    if let Err(error) =
+        crate::browser::close_sessions_of_archived_chat(&state.pool, &state.browser, &chat_id, &now)
+            .await
+    {
+        tracing::warn!(chat = %chat_id, %error, "the archived chat's browser sessions were not closed");
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

@@ -776,7 +776,9 @@ impl NucleosTools {
         description = "Read a verification ticket once: per-unit status, durations and output \
                        tails. It returns within seconds, finished or not. It is for reading a \
                        ticket, not for waiting: do not call it in a loop. A ticket that is not \
-                       done carries a wait_with field saying how to wait for it without polling."
+                       done carries a wait_with field saying how to wait for it without polling. \
+                       A queue field gives the daemon-wide verify queue depth: queued by \
+                       priority, oldest queued age in seconds, and running count."
     )]
     pub(super) async fn verify_status(
         &self,

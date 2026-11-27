@@ -203,6 +203,17 @@ pub(super) fn gate_backing_off(extra: &BTreeMap<String, Value>) -> bool {
         .is_some_and(|until| until > Utc::now())
 }
 
+/// Whether the branch's gate is waiting out a backoff for load (a unit cut at its ceiling, a full
+/// broker...): no ticket of it is queued or running meanwhile, so it holds no verify capacity and
+/// no start slot. A plain gate failure's backoff (no `GATE_LOAD_WAITS`) does not count.
+pub(super) fn gate_waiting_on_load(extra: &BTreeMap<String, Value>) -> bool {
+    extra
+        .get(GATE_LOAD_WAITS)
+        .and_then(Value::as_i64)
+        .is_some_and(|waits| waits > 0)
+        && gate_backing_off(extra)
+}
+
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, false)
 }
@@ -933,6 +944,22 @@ mod tests {
         // Each further hit asks for more, up to the maximum.
         assert!(scoped_ceiling_secs(1800, 1, 2) > scoped_ceiling_secs(1800, 1, 1));
         assert_eq!(scoped_ceiling_secs(1800, 1, 9), 1800 * CEILING_MAX_FACTOR);
+    }
+
+    #[test]
+    fn only_a_load_backoff_that_is_still_running_releases_the_slot() {
+        let future = (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+        let past = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        let mut extra = BTreeMap::new();
+        assert!(!gate_waiting_on_load(&extra));
+        // A plain failure's backoff (no load waits) keeps the slot.
+        extra.insert(GATE_BACKOFF_UNTIL.to_owned(), json!(future));
+        assert!(!gate_waiting_on_load(&extra));
+        extra.insert(GATE_LOAD_WAITS.to_owned(), json!(1));
+        assert!(gate_waiting_on_load(&extra));
+        // Once the backoff is over the gate is about to run again and holds the slot.
+        extra.insert(GATE_BACKOFF_UNTIL.to_owned(), json!(past));
+        assert!(!gate_waiting_on_load(&extra));
     }
 
     #[test]
