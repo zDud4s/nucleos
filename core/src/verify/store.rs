@@ -571,8 +571,9 @@ pub async fn skip_if_prior(
     )
     .await;
     let prior = match found {
-        Ok(Some(prior)) => prior,
-        Ok(None) => return Ok(false),
+        // A group that opted out of the cache (`cache: false`) never reuses a pass.
+        Ok(Some(prior)) if unit.cacheable || prior.status != verify_runs::STATUS_PASSED => prior,
+        Ok(_) => return Ok(false),
         Err(error) => {
             tracing::warn!(%error, request = request_id, "verify: cannot read the prior runs");
             return Ok(false);
