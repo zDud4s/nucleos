@@ -359,6 +359,10 @@ Remove-Item Env:NUCLEOS_SIDECAR_DIR -ErrorAction SilentlyContinue
 # Started from a Claude Code session, the daemon would inherit its id and hand it to every gate it
 # runs, and heavy.py would file the daemon's gates under that session.
 Remove-Item Env:CLAUDE_CODE_SESSION_ID -ErrorAction SilentlyContinue
+# A slot count exported in the launching shell would outlive every restart and stay in the env of
+# every gate the daemon spawns (2026-11: pools 3-4 sat idle while exit-75 waits ran an hour).
+# heavy.py's default applies; set it per command instead.
+Remove-Item Env:NUCLEOS_HEAVY_TARGET_SLOTS -ErrorAction SilentlyContinue
 # Verification build output goes to the dev home, not ~/.nucleos: a profile path with a space in it
 # breaks the windows-gnu linker (warm::HOME_ENV). An explicit value is kept.
 if ([string]::IsNullOrEmpty($env:NUCLEOS_WARM_HOME)) {
