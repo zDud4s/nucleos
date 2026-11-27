@@ -428,7 +428,6 @@ the contract, not a snapshot.
 | `execution/job/tests_plan_landing.rs` | Database-level tests of plan landing and replan in the job engine. |
 | `execution/job/tests_start_snapshot.rs` | Database-level tests of the graph snapshot taken at job start. |
 | `execution/job/tests_store_migration.rs` | Database-level test of migration 0229, which turns `job_items` into `job_nodes`, on a database filled with old-shaped rows. |
-| `execution/job/tests_store_migration.rs` | Database-level test of migration 0229 (`job_items` becomes `job_nodes`) on a database built in its old shape. |
 | `execution/job/tests_ungated_checkpoint.rs` | Database-level tests that items passed without a gate are checkpointed, so a revert takes off only the failing item's changes and an item that changed nothing is not called passed. |
 | `execution/job/tests_walk_state_parity.rs` | Database-level tests of walk state parity with the legacy reading. |
 | `execution/job/views.rs` | The read side the routes serve: job summaries, the live list and one job's detail. |

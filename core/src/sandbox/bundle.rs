@@ -348,6 +348,26 @@ async fn import_inner(
     base_sha: &str,
     rules: &CommitRules,
 ) -> Result<String, BundleError> {
+    /// True when every line of git's stderr is just an object id (after an optional `error:` or
+    /// `fatal:` prefix). A recent git, run with `--quiet`, drops the "Repository lacks these
+    /// prerequisite commits" header and prints only the missing ids.
+    fn only_object_ids(stderr: &str) -> bool {
+        let mut lines = stderr
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .peekable();
+        lines.peek().is_some()
+            && lines.all(|l| {
+                let id = l
+                    .strip_prefix("error:")
+                    .or_else(|| l.strip_prefix("fatal:"))
+                    .unwrap_or(l)
+                    .trim();
+                matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    }
+
     let incoming = format!("refs/nucleos/incoming/run-{run_n}");
     let branch = format!("refs/heads/nucleos/run-{run_n}");
     let source = git_path(bundle_file);
@@ -369,7 +389,7 @@ async fn import_inner(
     .await?;
     if !fetched.status.success() {
         let stderr = String::from_utf8_lossy(&fetched.stderr).trim().to_owned();
-        let refusal = if stderr.contains("prerequisite") {
+        let refusal = if stderr.contains("prerequisite") || only_object_ids(&stderr) {
             Refusal::MissingPrerequisite(stderr)
         } else {
             Refusal::Fsck(stderr)
