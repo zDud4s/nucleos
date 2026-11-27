@@ -104,13 +104,16 @@ fn parse_range(log: &str) -> Option<(String, Vec<Entry>)> {
     Some((base?, entries))
 }
 
-/// Whether this merge is one the setting applies to: a leaf (`tree/<tree>/<leaf>`) into a tree branch.
+/// Whether this merge is one the setting applies to: a leaf (`tree/<tree>/<leaf>`) into the tree's
+/// integration branch, whatever its name (`tree/<tree>` or `feat/<x>`).
 ///
-/// A tree branch landing on the trunk (`tree/<tree>` into `master`) is left alone, so that
-/// `land`'s "already part of the target" check keeps reading the branch tip as an ancestor.
+/// A landing on the trunk (`master` or `main`) is left alone, so that `land`'s "already part of the
+/// target" check keeps reading the branch tip as an ancestor. A leaf into another leaf is not an
+/// integration either.
 pub(super) fn squash_applies(source: &str, target: &str) -> bool {
     is_leaf_branch(source)
-        && target.starts_with(TREE_BRANCH_PREFIX)
+        && !is_leaf_branch(target)
+        && !matches!(target, "master" | "main")
         && crate::settings::get::<crate::config::GitConfig>(&crate::settings::Scope::Machine)
             .squash_checkpoints
 }
@@ -359,11 +362,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_leaf_into_a_tree_branch_is_squashed() {
+    fn only_a_leaf_into_an_integration_branch_is_squashed() {
         let _setting = setting(true);
         assert!(squash_applies("tree/job/leaf", "tree/feat"));
+        assert!(squash_applies("tree/job/leaf", "feat/x"));
         assert!(!squash_applies("tree/feat", "master"), "the trunk landing");
         assert!(!squash_applies("tree/job/leaf", "master"));
+        assert!(!squash_applies("tree/job/leaf", "main"));
+        assert!(!squash_applies("tree/job/leaf", "tree/job/other"), "leaf into leaf");
         assert!(!squash_applies("feat/x", "tree/feat"));
     }
 
