@@ -6233,6 +6233,30 @@ integration_steps:
     }
 
     #[tokio::test]
+    async fn promote_never_moves_master_backwards_to_an_older_green_sha() {
+        let _lock = crate::execution::worktree::test_env_lock();
+        let roots = space_free_tempdir("nucleos-gitexec-wt-");
+        let _env = WorktreeRootEnv::set(roots.path());
+        let (_container, repo, pool) = promote_fixture().await;
+        // The green sha is the old tip both branches share; master has since moved ahead of it.
+        let green = sha_of(&repo, "refs/heads/integ");
+        crate::verify::postgate::mark_covered(&pool, "alpha", "integ", &green)
+            .await
+            .expect("integ is green");
+        commit_on(&repo, "master", &[("ahead.txt", "ahead\n")], "master ahead");
+        let master = sha_of(&repo, "refs/heads/master");
+        assert_ne!(master, green);
+
+        let outcome = execute_promote(&repo, &pool, "integ", "master").await;
+
+        assert!(
+            matches!(outcome, Outcome::Failed { .. }),
+            "master is never reset to an older sha, got {outcome:?}"
+        );
+        assert_eq!(sha_of(&repo, "refs/heads/master"), master, "master moved");
+    }
+
+    #[tokio::test]
     async fn promote_to_a_branch_other_than_the_release_branch_fails() {
         let _lock = crate::execution::worktree::test_env_lock();
         let roots = space_free_tempdir("nucleos-gitexec-wt-");

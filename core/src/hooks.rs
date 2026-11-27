@@ -1187,10 +1187,7 @@ mod tests {
         .unwrap();
         let app = test_router(state.clone());
 
-        assert_eq!(
-            decide(&app, &bash(run_id, PARKED)).await.decision,
-            "deny"
-        );
+        assert_eq!(decide(&app, &bash(run_id, PARKED)).await.decision, "deny");
 
         assert!(judge.asked_keys().is_empty(), "never asked (D2/S1)");
         settle().await;
