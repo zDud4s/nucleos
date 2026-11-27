@@ -62,6 +62,7 @@ pub(super) async fn finish_if_already_landed(
         .insert("landed_elsewhere".to_owned(), json!(true));
     persist(pool, job).await?;
     super::obsolete::close_tree_logged(pool, &job.id, &super::obsolete::tree_end_reason(job)).await;
+    super::ticket_end::on_tree_landed_elsewhere(pool, job).await;
     crate::spec_backlog::estado::record_landed(pool, &job.id, Some(&sha)).await;
     Ok(true)
 }

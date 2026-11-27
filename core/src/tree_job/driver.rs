@@ -257,6 +257,7 @@ async fn pass(
         return Ok(());
     }
 
+    super::park_heal::sweep(state, &mut job).await;
     let names: Vec<String> = job.manifest.branches.keys().cloned().collect();
     for name in &names {
         if let Err(error) = branch_step(state, &mut job, name, gate.as_ref(), parks).await {
@@ -453,8 +454,20 @@ async fn at_work(
     // The report is written by `node_close` while the run is still alive, so a run that is over
     // with no report died before closing (typically a daemon restart relaunched it and it died
     // within seconds). A node already closed `done` through another path is not that case.
+    // A run that wrote its `done` handoff file and exited without `node_close` (ticket #355) is
+    // recorded through the close path, so its gate starts; any other file falls through to the rescue.
+    let recovered = report.result.is_none()
+        && report.run_id.is_some()
+        && match super::handoff_recover::record_done_for_node(state, &node).await {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::warn!(job = %job.id, node = %node, %error, "could not read the node's handoff file");
+                false
+            }
+        };
     let outcome_of = match report.result.as_deref() {
         Some(result) => Some(result),
+        None if recovered => Some("done"),
         None if report.run_id.is_some() => {
             let closed_done = work_nodes::get(pool, &node)
                 .await
@@ -500,8 +513,14 @@ async fn at_work(
                         outcome
                     };
                     let suffix = rescue::stopped_suffix(ended, handoff.as_deref());
-                    if rescue::attempt(state, &node, run, &suffix).await? {
-                        return Ok(());
+                    // A rescue that cannot start is a rescue spent: an error here used to end the
+                    // pass for the branch every tick and never reach the owner question (#355).
+                    match rescue::attempt(state, &node, run, &suffix).await {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(job = %job.id, node = %node, %error, "tree driver could not rescue the node");
+                        }
                     }
                 }
                 let question = if no_report {
@@ -954,7 +973,7 @@ async fn root_is_done(pool: &SqlitePool, root_id: &str) -> Result<bool, String> 
 /// PURE: a tree with nothing to land. No branch was merged and every branch is `dropped` or a
 /// `done` docs branch, so nothing is in flight, parked or failed. `check_may_land` refuses such a
 /// tree on purpose; the driver finishes it held instead of leaving it open for ever.
-fn is_empty_tree(manifest: &Manifest) -> bool {
+pub(super) fn is_empty_tree(manifest: &Manifest) -> bool {
     !manifest.branches.is_empty()
         && manifest
             .branches
@@ -3184,7 +3203,9 @@ pub(super) mod tests {
         fx.add_node(JOB, "api-node", "orchestrator").await;
         fx.run_ended("api-node", Some("done")).await;
         let (gate, release) = FakeGate::held(GateVerdict::Green);
-        let short = Duration::from_secs(2);
+        // Hang guard only: the gate is held and never released, so a tick that waited for it would
+        // never return at any budget; a tight one only fails a loaded machine.
+        let short = Duration::from_secs(30);
 
         // The gate cannot finish, yet the tick returns.
         fx.tick_within(JOB, &gate, short).await;

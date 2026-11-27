@@ -13,7 +13,9 @@ pub struct Decision {
     pub reason: String,
 }
 
+mod approval;
 mod area;
+mod culprit;
 mod grammar;
 mod judge_guard;
 mod leaf_allows;
@@ -22,13 +24,18 @@ mod node_allows;
 mod paths;
 mod reads;
 mod shell_shape;
+mod verify_client;
 mod write_guards;
 
+use self::approval::*;
 pub use self::area::{Area, conversation_area, within};
+pub use self::culprit::Culprit;
+use self::culprit::{original_segment_text, parked_tool, target_of};
 pub use self::judge_guard::*;
 pub use self::leaf_self_check::{leaf_self_check_form, leaf_self_check_scripts_intact};
 pub use self::paths::*;
 pub use self::shell_shape::*;
+use self::verify_client::*;
 use self::write_guards::*;
 pub use self::write_guards::{heavy_wrapper_arguments, path_has_suffix, split_first_token};
 
@@ -530,13 +537,6 @@ const SAFE_EXACT_COMMANDS: &[&str] = &[
     "git version",
 ];
 
-/// The piece of a parked line that stopped it, and why, in words a person can act on.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
-pub struct Culprit {
-    pub segment: String,
-    pub reason: String,
-}
-
 pub struct Classification {
     pub decision: Decision,
     pub action_class: &'static str,
@@ -546,82 +546,6 @@ pub struct Classification {
     /// The shell line split into its segments, so a UI can show where the cut fell. Empty for a
     /// tool that is not a shell.
     pub segments: Vec<String>,
-}
-
-impl Classification {
-    /// Names the segment and the reason it parked.
-    fn with_culprit(mut self, segment: &str, reason: String) -> Self {
-        self.culprit = Some(Culprit {
-            segment: segment.to_owned(),
-            reason,
-        });
-        self
-    }
-}
-
-/// The text of `segment` as the owner wrote it in `command`. The parser stands a placeholder where
-/// each command substitution was; a culprit must show the original, so the pieces between
-/// placeholders are located in `command` and the balanced `$(…)` / backtick span skipped. A segment
-/// with no placeholder, or one that cannot be located, comes back unchanged.
-fn original_segment_text(command: &str, segment: &str) -> String {
-    let placeholder = crate::command_reader::SUBSTITUTION_PLACEHOLDER;
-    if !segment.contains(placeholder) {
-        return segment.to_owned();
-    }
-    let first = segment.split(placeholder).next().unwrap_or("");
-    let mut search_from = 0;
-    'start: while let Some(rel) = command[search_from..].find(first) {
-        let start = search_from + rel;
-        search_from = start + first.len().max(1);
-        let mut cur = start + first.len();
-        for piece in segment.split(placeholder).skip(1) {
-            let rest = &command[cur..];
-            let bytes = rest.as_bytes();
-            let end = if rest.starts_with("$(") {
-                let mut depth = 0usize;
-                let mut found = None;
-                for (i, b) in bytes.iter().enumerate() {
-                    match b {
-                        b'(' => depth += 1,
-                        b')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                found = Some(i + 1);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                found
-            } else if let Some(stripped) = rest.strip_prefix('`') {
-                stripped.find('`').map(|i| i + 2)
-            } else {
-                None
-            };
-            let Some(end) = end else { continue 'start };
-            cur += end;
-            if !command[cur..].starts_with(piece) {
-                continue 'start;
-            }
-            cur += piece.len();
-        }
-        return command[start..cur].to_owned();
-    }
-    segment.to_owned()
-}
-
-/// The path a write tool names, for a culprit's reason.
-fn target_of(tool_input: &Value) -> &str {
-    ["file_path", "notebook_path", "path"]
-        .iter()
-        .find_map(|key| tool_input.get(key).and_then(Value::as_str))
-        .unwrap_or("(no path)")
-}
-
-/// The non-shell parks have no segment to point at: the tool call itself is the culprit.
-fn parked_tool(class: &'static str, reason: &str, what: &str, why: String) -> Classification {
-    classification("pending_approval", class, reason).with_culprit(what, why)
 }
 
 /// Whether this tool can only READ this machine — it changes nothing, anywhere.
@@ -1416,62 +1340,6 @@ enum Segment {
     Unrecognized(String),
 }
 
-/// The segment of a line that matched an approval pattern, falling back to the whole text.
-fn approval_segment(
-    texts: &[&str],
-    shell: crate::command_reader::Shell,
-    cwd: Option<&Path>,
-) -> String {
-    for text in texts {
-        let hits = |piece: &str| {
-            let normalized = normalize_command(&strip_fd_duplications(piece));
-            (matches_any_phrase(&normalized, APPROVAL_COMMAND_PATTERNS)
-                || names_approval_command_word(&normalized))
-                && !(cwd.is_some() && leaf_allows::is_plain_git_merge(&normalized))
-        };
-        if let Some(piece) = crate::command_reader::segments(text, shell)
-            .iter()
-            .find(|piece| hits(piece))
-        {
-            return piece.trim().to_owned();
-        }
-    }
-    texts.first().map_or_else(String::new, |t| (*t).to_owned())
-}
-
-/// Whether one command text needs the push/merge/deploy approval. Whole-text pattern hits and
-/// approval command words count as before, with ONE exemption: when every piece that hits is a
-/// plain `git merge` and the run has a workspace, the merge lands in the run's own worktree and is
-/// not the approval's business (`git push`, `gh pr merge`, publishes and tags keep it). Without a
-/// workspace nothing is exempt.
-fn text_needs_approval(
-    text: &str,
-    shell: crate::command_reader::Shell,
-    cwd: Option<&Path>,
-) -> bool {
-    let hit = matches_any_phrase(&normalize_command(text), APPROVAL_COMMAND_PATTERNS)
-        || runs_an_approval_command_word(text, shell);
-    if !hit {
-        return false;
-    }
-    if cwd.is_none() {
-        return true;
-    }
-    let pieces = crate::command_reader::segments(text, shell);
-    let hitting: Vec<String> = pieces
-        .iter()
-        .map(|piece| normalize_command(&strip_fd_duplications(piece)))
-        .filter(|normalized| {
-            matches_any_phrase(normalized, APPROVAL_COMMAND_PATTERNS)
-                || names_approval_command_word(normalized)
-        })
-        .collect();
-    hitting.is_empty()
-        || !hitting
-            .iter()
-            .all(|normalized| leaf_allows::is_plain_git_merge(normalized))
-}
-
 /// Whether a segment is a directory change (`cd`, `pushd`, `Set-Location`, `sl`).
 fn is_directory_change(segment: &str) -> bool {
     segment.split_whitespace().next().is_some_and(|word| {
@@ -1561,136 +1429,6 @@ fn unreadable_line_reason(reason: &str) -> String {
 /// The refusal for a command no rule recognizes, with what to do instead.
 fn unrecognized_reason() -> String {
     "unrecognized shell commands and code execution require approval. Allowed instead: read with Read/Grep/Glob, change files with Edit/Write (not `sed -i`, `tee` or redirects), and leave builds and tests beyond the allowed list to the gate.".to_owned()
-}
-
-/// PURE: whether `text`, or any simple command inside it, has an approval command word (`deploy`,
-/// `git tag`) as its COMMAND WORD. See `names_approval_command_word`.
-fn runs_an_approval_command_word(text: &str, shell: crate::command_reader::Shell) -> bool {
-    names_approval_command_word(&normalize_command(&strip_fd_duplications(text)))
-        || crate::command_reader::segments(text, shell)
-            .iter()
-            .any(|piece| {
-                names_approval_command_word(&normalize_command(&strip_fd_duplications(piece)))
-            })
-}
-
-/// PURE: whether one normalized simple command runs `deploy` or `git tag`. The program is the first
-/// word after leading `NAME=value` assignments, so `grep deploy x`, `echo deploy` and `./deploy.sh`
-/// do not match, and `git -C dir tag v1` does.
-fn names_approval_command_word(normalized: &str) -> bool {
-    let mut words = normalized
-        .split(' ')
-        .skip_while(|w| w.contains('=') && !w.starts_with('-'));
-    let Some(first) = words.next() else {
-        return false;
-    };
-    match program_name(first) {
-        "deploy" => true,
-        "git" => {
-            while let Some(word) = words.next() {
-                if matches!(word, "-c" | "--git-dir" | "--work-tree" | "--namespace") {
-                    words.next();
-                } else if !word.starts_with('-') {
-                    return word == "tag";
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-/// Whether `command` is exactly `nucleos-core --verify-ticket <digits>` or `nucleos-core --verify`,
-/// each optionally followed by `--verify-wait <digits>` (and the `=` spellings of both flags).
-///
-/// Both ask the RUNNING daemon about a worktree or an existing ticket and print its verdict: they
-/// never start a daemon, never submit anything the daemon would not accept from the session's own
-/// worktree, and write nothing. Every other word after `nucleos-core` (`--land`, `--set-*`, a
-/// second flag, a path) is left to the rest of the classifier, which asks a person.
-///
-/// The program word is the bare `nucleos-core` or the full path of THIS daemon's own executable
-/// (`std::env::current_exe`), which is what the IDE box's `wait_with` names because the binary is
-/// not on PATH; a double-quoted path may hold spaces. Any other path, even to a file with the same
-/// name, is not the daemon and is left to the rest of the classifier.
-///
-/// `command` is the normalized (lower-cased) segment and `raw` the same segment as written: the
-/// flags are read from the first, but a path is compared as written, since only Windows folds case.
-fn is_verify_client_call(command: &str, raw: &str) -> bool {
-    fn digits(text: &str) -> bool {
-        !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
-    }
-    // The words below are decoded by `flag_words`, and the allow side never trusts a decoded
-    // `$'...'` or `$"..."` word: refused here too, not only by the caller's shape guard.
-    if has_ansi_c_or_locale_quote(command) || has_ansi_c_or_locale_quote(raw) {
-        return false;
-    }
-    // PowerShell runs a quoted path with its call operator: `& "C:/x/nucleos-core.exe" --verify`.
-    let command = command.trim_start().strip_prefix("& ").unwrap_or(command);
-    let raw = raw.trim_start().strip_prefix("& ").unwrap_or(raw);
-    let Some((program, arguments)) = split_program(command) else {
-        return false;
-    };
-    let named_as_written = split_program(raw).is_some_and(|(word, _)| {
-        is_daemon_exe(&word)
-            || word
-                .replace('\\', "/")
-                .eq_ignore_ascii_case("c:/nucleos-dev/run/nucleos-core.exe")
-    });
-    if program != "nucleos-core" && !named_as_written {
-        return false;
-    }
-    let words = flag_words(arguments);
-    let mut rest: &[String] = &words;
-    // The command proper: `--verify` (optionally `--full`), `--verify-ticket <n>` or
-    // `--verify-ticket=<n>`.
-    rest = match rest {
-        [flag, full, tail @ ..] if flag == "--verify" && full == "--full" => tail,
-        [flag, tail @ ..] if flag == "--verify" => tail,
-        [flag, id, tail @ ..] if flag == "--verify-ticket" && digits(id) => tail,
-        [flag, tail @ ..] if flag.strip_prefix("--verify-ticket=").is_some_and(digits) => tail,
-        _ => return false,
-    };
-    // An optional wait limit, then nothing.
-    match rest {
-        [] => true,
-        [flag, secs] => flag == "--verify-wait" && digits(secs),
-        [flag] => flag.strip_prefix("--verify-wait=").is_some_and(digits),
-        _ => false,
-    }
-}
-
-/// PURE: the program word of `command` and the text after it. A word opening with a quote ends at
-/// the next one of the same kind and must be followed by a space or the end; its backslashes are
-/// kept as written, which `flag_words` would have eaten as escapes.
-fn split_program(command: &str) -> Option<(String, &str)> {
-    let command = command.trim_start();
-    if let Some(quote @ ('"' | '\'')) = command.chars().next() {
-        let quoted = &command[1..];
-        let end = quoted.find(quote)?;
-        let rest = &quoted[end + 1..];
-        if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
-            return None;
-        }
-        return Some((quoted[..end].to_owned(), rest));
-    }
-    let end = command.find(char::is_whitespace).unwrap_or(command.len());
-    Some((command[..end].to_owned(), &command[end..]))
-}
-
-/// Whether `program`, as written in the command, names the running daemon's own executable.
-fn is_daemon_exe(program: &str) -> bool {
-    std::env::current_exe().is_ok_and(|exe| same_executable(program, &exe.to_string_lossy()))
-}
-
-/// PURE: `program` is the path `exe`. Windows compares without case and with `/` for `\`, as the
-/// file system does; elsewhere the paths must be identical, so a case-variant is not accepted.
-fn same_executable(program: &str, exe: &str) -> bool {
-    if cfg!(windows) {
-        let fold = |path: &str| path.replace('\\', "/").to_ascii_lowercase();
-        !program.is_empty() && fold(program) == fold(exe)
-    } else {
-        !program.is_empty() && program == exe
-    }
 }
 
 fn classify_segment(
