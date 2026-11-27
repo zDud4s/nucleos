@@ -8,8 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::NodeOverlay;
-use super::graph::{Graph, Node};
+use super::graph::{CommandSource, Graph, Node, command_source};
+use super::walk::Disabled;
+use super::{NodeOverlay, Pin};
+use crate::project::commands::{ProjectCommand, resolve as resolve_rows};
 
 /// The origin's graph with the project's overlay painted in, as a value that survives
 /// serialisation.
@@ -68,6 +70,121 @@ impl EffectiveGraph {
         self.disabled.contains(id)
     }
 }
+
+/* ------------------------------------------------- commands, causes, versions -- */
+
+/// What a command node's `command` turned into once the project's declarations were consulted
+/// (spec motor-de-workflows 3.1.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedCommand {
+    /// Run as written.
+    Literal(String),
+    /// The project's declaration of that name. A project row shadows a workflow row of the same name.
+    Project(Box<ProjectCommand>),
+    /// `project:<name>` with nothing declared under that name: the node cannot run.
+    Undeclared(String),
+}
+
+/// Resolve a node's `command` against the project's rows through `project::commands::resolve`, the
+/// same overlay the commands page reads, so the two cannot disagree about which `gate` is THE gate.
+pub fn resolve_command(command: &str, rows: Vec<ProjectCommand>) -> ResolvedCommand {
+    match command_source(command) {
+        CommandSource::Literal(text) => ResolvedCommand::Literal(text.to_string()),
+        CommandSource::Project(name) => resolve_rows(rows)
+            .into_iter()
+            .find(|row| row.name == name)
+            .map(|row| ResolvedCommand::Project(Box::new(row)))
+            .unwrap_or_else(|| ResolvedCommand::Undeclared(name.to_string())),
+    }
+}
+
+/// Every node that will be skipped, and WHY (spec 6 / 13). The mode's set and the project's overlay
+/// are followed identically but stay apart so the inspector can say which. A node in both reads as
+/// the project's: that choice outlives a change of mode.
+pub fn disabled_causes(
+    effective: &EffectiveGraph,
+    shadow: &BTreeSet<String>,
+) -> BTreeMap<String, Disabled> {
+    let mut out: BTreeMap<String, Disabled> = shadow
+        .iter()
+        .map(|id| (id.clone(), Disabled::Shadow))
+        .collect();
+    for id in &effective.disabled {
+        out.insert(id.clone(), Disabled::Project);
+    }
+    out
+}
+
+/// A graph frozen for a job: the overlay-painted graph and the bundle it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frozen {
+    pub effective: EffectiveGraph,
+    /// `<name>/<version>`.
+    pub bundle_ref: String,
+    /// The bundle's hash at the moment of freezing.
+    pub bundle_hash: String,
+}
+
+/// Paint the overlay in and record which bundle, at which hash, it was painted from.
+pub fn freeze(
+    graph: &Graph,
+    overlay: &BTreeMap<String, NodeOverlay>,
+    name: &str,
+    version: &str,
+    hash: &str,
+) -> Frozen {
+    Frozen {
+        effective: effective(graph, overlay),
+        bundle_ref: format!("{name}/{version}"),
+        bundle_hash: hash.to_string(),
+    }
+}
+
+/// How a running job's frozen bundle relates to what the project has pinned now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunningVersion {
+    Same,
+    /// The project pins a different version than the one this job froze.
+    VersionDiffers {
+        running: String,
+        installed: String,
+    },
+    /// The same version, whose hash moved (somebody edited the directory).
+    HashDiffers {
+        running_hash: String,
+        installed_hash: String,
+    },
+    /// Nothing is pinned under that name any more.
+    NotInstalled,
+}
+
+/// The "running version differs from installed" report. The job keeps running its snapshot either
+/// way; this only says so.
+pub fn running_vs_installed(frozen: &Frozen, pin: Option<&Pin>) -> RunningVersion {
+    let Some(pin) = pin else {
+        return RunningVersion::NotInstalled;
+    };
+    let installed = format!("{}/{}", pin.name, pin.version);
+    if installed != frozen.bundle_ref {
+        return RunningVersion::VersionDiffers {
+            running: frozen.bundle_ref.clone(),
+            installed,
+        };
+    }
+    if pin.hash != frozen.bundle_hash {
+        return RunningVersion::HashDiffers {
+            running_hash: frozen.bundle_hash.clone(),
+            installed_hash: pin.hash.clone(),
+        };
+    }
+    RunningVersion::Same
+}
+
+/// Tests of the bundle store's contract (spec motor-de-workflows 12.3 and 13). They live under
+/// `store_tests/`, which this file mounts because `workflows.rs` is not this node's.
+#[cfg(test)]
+#[path = "store_tests/mod.rs"]
+mod store_tests;
 
 #[cfg(test)]
 mod tests {
