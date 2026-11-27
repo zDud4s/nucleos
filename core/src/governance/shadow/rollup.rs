@@ -17,7 +17,7 @@
 //!
 //! **What is never pruned, whatever its age**, because a person is still going to look at it:
 //! - an unreviewed decision of a `shadow`-mode run — the review queue (`shadow::list_unreviewed`)
-//!   and the WIP brake (`wip::open_review_items`) count it, and its verdict is still to come;
+//!   serves it, and its verdict is still to come;
 //! - a decision an open item of the judge's review queue joins for its `tool_input`
 //!   (`judge::review::list_unreviewed`, an INNER join: pruning the row would drop the item);
 //! - a decision an open item of the resolver's queue joins (`judge::resolve_review`).
