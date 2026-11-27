@@ -597,23 +597,29 @@ impl Executor {
         }
     }
 
-    /// `NUCLEOS_GATE_BASE` for a unit the post-merge gate or the daemon's probe requested; empty
-    /// for any other unit.
+    /// `NUCLEOS_GATE_BASE` for a unit the post-merge gate, the daemon's probe or the flake recheck
+    /// requested; empty for any other unit.
     ///
     /// The gate runs in a worktree at the target's tip, where `gate-diff.sh` defaults its base to
     /// the merge base with `master` — `HEAD` itself — and so gates nothing. A probe runs at the
-    /// master head, the very same situation, so a `gate_command` proof would gate nothing too.
+    /// master head, the very same situation, so a `gate_command` proof would gate nothing too. The
+    /// flake recheck re-runs a failed unit at that same tip, so without a base it would gate
+    /// nothing and pass vacuously.
     /// Computed here, from the stored state, rather than when the unit is queued: crash recovery
     /// and bisect probes run units the tick that queued them never saw.
     async fn gate_env(&self, claimed: &Claimed) -> Vec<(String, String)> {
-        let (verify_runs::REQUESTED_BY_POSTGATE | verify_runs::REQUESTED_BY_PROBE, Some(project)) =
-            (claimed.requested_by.as_str(), claimed.project_id.as_deref())
+        let (
+            verify_runs::REQUESTED_BY_POSTGATE
+            | verify_runs::REQUESTED_BY_PROBE
+            | verify_runs::REQUESTED_BY_FLAKE_CHECK,
+            Some(project),
+        ) = (claimed.requested_by.as_str(), claimed.project_id.as_deref())
         else {
             return Vec::new();
         };
         let deadline = Instant::now() + GATE_BASE_TIMEOUT;
-        // Only the post-land gate runs the composed targets command; a probe runs the whole
-        // `gate_command`, so it never forces the root base on a new local target.
+        // Only the post-land gate runs the composed targets command; a probe or a recheck runs the
+        // whole `gate_command`, so neither forces the root base on a new local target.
         let rules = if claimed.requested_by == verify_runs::REQUESTED_BY_POSTGATE {
             crate::project::rules::autopilot(project).ok()
         } else {
@@ -1835,6 +1841,18 @@ mod tests {
         // A probe of `gate_command` runs at the master head, where gate-diff.sh would default its
         // base to HEAD itself and gate nothing.
         let claimed = claimed_in(repo.path(), verify_runs::REQUESTED_BY_PROBE);
+        let env = ex.gate_env(&claimed).await;
+        assert_eq!(gate_base(&env), Some(shas[1].as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_flake_check_unit_diffs_from_the_last_green_like_the_probe() {
+        let (repo, shas) = history();
+        let root = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        store_postgate(&ex.pool, Some(&shas[1]), None).await;
+        // The recheck re-runs a unit at the same tip; without a base gate-diff gates nothing.
+        let claimed = claimed_in(repo.path(), verify_runs::REQUESTED_BY_FLAKE_CHECK);
         let env = ex.gate_env(&claimed).await;
         assert_eq!(gate_base(&env), Some(shas[1].as_str()));
     }
