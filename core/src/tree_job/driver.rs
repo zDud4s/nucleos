@@ -257,6 +257,7 @@ async fn pass(
         return Ok(());
     }
 
+    super::park_heal::sweep(state, &mut job).await;
     let names: Vec<String> = job.manifest.branches.keys().cloned().collect();
     for name in &names {
         if let Err(error) = branch_step(state, &mut job, name, gate.as_ref(), parks).await {
