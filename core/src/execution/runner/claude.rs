@@ -319,7 +319,9 @@ impl ClaudeCliRunner {
         let claude_bin =
             std::env::var("NUCLEOS_CLAUDE_BIN").unwrap_or_else(|_| "claude".to_string());
         let mut cmd = Command::new(&claude_bin);
-        cmd.args(cli_args(&request, &self.model));
+        // Lean for every automated launch, not for owner-typed turns (same marker as the brake).
+        let lean = lean_for_launch(crate::accounts::settings::current().lean_claude_runs);
+        cmd.args(cli_args_with(&request, &self.model, lean));
         // Before `request.env` and not after, so an explicit entry still wins. That is what a test
         // needs to force a window the CLI would otherwise clamp away, and it costs nothing here:
         // no caller sets both.

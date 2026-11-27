@@ -3432,6 +3432,56 @@ mod tests {
         );
     }
 
+    /// The lean profile keeps the owner's USER-level settings (plugins, hooks, user MCP wiring) out of
+    /// an automated run, whose context otherwise carries ~35k tokens it never asked for. Project and
+    /// local sources stay, and `--settings <file>` (the daemon's hook wiring) is a separate source
+    /// the flag does not touch.
+    #[test]
+    fn lean_profile_limits_setting_sources_to_project_and_local() {
+        let args = cli_args_with(&baseline_run_request(), "sonnet", true);
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--setting-sources" && w[1] == "project,local"),
+            "a lean run reads only project and local settings: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--bare"),
+            "--bare skips the keychain and every OAuth run dies 'Not logged in': {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "--strict-mcp-config"),
+            "the project MCP server comes through --mcp-config, strictly: {args:?}"
+        );
+    }
+
+    #[test]
+    fn a_non_lean_run_has_no_setting_sources_flag() {
+        let off = cli_args_with(&baseline_run_request(), "sonnet", false);
+        assert!(!off.iter().any(|a| a == "--setting-sources"), "{off:?}");
+        let plain = cli_args(&baseline_run_request(), "sonnet");
+        assert_eq!(plain, off, "cli_args is the non-lean vector");
+    }
+
+    #[test]
+    fn lean_applies_to_automated_launches_only_and_only_when_the_setting_is_on() {
+        assert!(lean_wanted(true, false), "automated + setting on");
+        assert!(
+            !lean_wanted(true, true),
+            "an owner-typed turn keeps the full profile"
+        );
+        assert!(!lean_wanted(false, false), "setting off removes it");
+        assert!(!lean_wanted(false, true));
+    }
+
+    #[tokio::test]
+    async fn the_launch_reads_the_owner_turn_scope_like_the_limit_brake() {
+        assert!(lean_for_launch(true));
+        let inside =
+            crate::execution::runs::limit_brake::as_user_turn(async { lean_for_launch(true) })
+                .await;
+        assert!(!inside, "a user turn is never lean");
+    }
+
     /// The dynamic sections of the system prompt (the date among them) change between runs, and the
     /// prompt cache is prefix-matched: one moving token near the front misses the cache for every
     /// token behind it. Excluding them is worth nothing unless the flag itself sits at a STABLE
