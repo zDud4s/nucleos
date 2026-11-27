@@ -21,6 +21,10 @@ pub struct AccountPoolDoc {
     pub max_claude_runs_per_hour: u32,
     /// Ceiling on claude execs in any one day (`limit_brake` ledger); 0 = off.
     pub max_claude_runs_per_day: u32,
+    /// Automated claude launches read only project and local settings (`--setting-sources
+    /// project,local`), dropping the owner's user-level plugins and hooks (~35k tokens of context).
+    /// Owner-typed turns are never lean. Default on; false restores the full profile.
+    pub lean_claude_runs: bool,
 }
 
 impl Default for AccountPoolDoc {
@@ -31,6 +35,7 @@ impl Default for AccountPoolDoc {
             mid_switch: BTreeMap::new(),
             max_claude_runs_per_hour: 400,
             max_claude_runs_per_day: 2000,
+            lean_claude_runs: true,
         }
     }
 }
@@ -119,6 +124,15 @@ mod tests {
         let doc: AccountPoolDoc = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(doc, AccountPoolDoc::default());
         assert_eq!(doc.max_claude_runs_per_day, 2000);
+    }
+
+    #[test]
+    fn lean_claude_runs_defaults_on_and_can_be_switched_off() {
+        let doc: AccountPoolDoc = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(doc.lean_claude_runs);
+        let off: AccountPoolDoc =
+            serde_json::from_value(serde_json::json!({ "lean_claude_runs": false })).unwrap();
+        assert!(!off.lean_claude_runs);
     }
 
     #[test]
