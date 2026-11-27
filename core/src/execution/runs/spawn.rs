@@ -130,19 +130,20 @@ where
             nucleos_base::wake::bump(nucleos_base::wake::Topic::Runs);
             return;
         };
-        if error.is_cancelled() {
-            return;
+        // A cancel: `finalize_termination` wrote the status and signalled; the wake below is a
+        // spurious-safe extra (B.3.6 row 1: every outcome of the join wakes).
+        if !error.is_cancelled() {
+            tracing::error!(run_id = id, %error, "run task panicked; recording it as failed");
+            let failed = sqlx::query(
+                "UPDATE runs SET status = 'failed', completed_at = ? WHERE id = ? AND status = 'running'",
+            )
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(&pool)
+            .await;
+            warn_on_terminal_write_err(&failed, id, "failed");
+            super::lifecycle::release_claims_if_over(&pool, id).await;
         }
-        tracing::error!(run_id = id, %error, "run task panicked; recording it as failed");
-        let failed = sqlx::query(
-            "UPDATE runs SET status = 'failed', completed_at = ? WHERE id = ? AND status = 'running'",
-        )
-        .bind(chrono::Utc::now().to_rfc3339())
-        .bind(id)
-        .execute(&pool)
-        .await;
-        warn_on_terminal_write_err(&failed, id, "failed");
-        super::lifecycle::release_claims_if_over(&pool, id).await;
         // After the UPDATE, so a woken reader finds the run already `failed`.
         nucleos_base::wake::bump(nucleos_base::wake::Topic::Runs);
     });
