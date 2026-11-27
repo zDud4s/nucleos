@@ -183,12 +183,17 @@ pub fn load_calendar_config(path: &Path) -> CalendarConfig {
 /// Default queue aging period: a queued verify unit gains one priority level per 30 minutes.
 pub const DEFAULT_VERIFY_AGING_SECONDS: u64 = 1800;
 
+/// Default global cap on verify/gate units running at once.
+pub const DEFAULT_VERIFY_MAX_CONCURRENT_UNITS: u32 = 3;
+
 /// The verification executor's machine settings, `~/.nucleos/verify.yaml`.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct VerifyConfig {
     /// Weight units that may run at once across the whole machine.
     pub capacity: u32,
+    /// Verify/gate units that may run at once across all trees, whatever their weight; the rest stay queued (not failed). Orphans requeued by a restart wait their turn under it too.
+    pub max_concurrent_units: u32,
     /// A queued request moves up one priority level for every period this long it has waited.
     pub aging_seconds: u64,
     /// The wall clock one unit may take before it is killed.
@@ -242,6 +247,7 @@ impl Default for VerifyConfig {
     fn default() -> Self {
         Self {
             capacity: 4,
+            max_concurrent_units: DEFAULT_VERIFY_MAX_CONCURRENT_UNITS,
             aging_seconds: DEFAULT_VERIFY_AGING_SECONDS,
             unit_timeout_seconds: 1800,
             disk_cap_gb: 60,

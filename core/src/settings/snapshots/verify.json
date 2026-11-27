@@ -103,6 +103,13 @@
       "minimum": 0,
       "type": "integer"
     },
+    "max_concurrent_units": {
+      "default": 3,
+      "description": "Verify/gate units that may run at once across all trees, whatever their weight; the rest stay queued (not failed). Orphans requeued by a restart wait their turn under it too.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
     "unit_timeout_seconds": {
       "default": 1800,
       "description": "The wall clock one unit may take before it is killed.",
