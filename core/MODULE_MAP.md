@@ -243,6 +243,7 @@ the contract, not a snapshot.
 | `execution/job/tests_command_nodes.rs` | Database-level tests of command nodes in the job engine. |
 | `execution/job/tests_plan_landing.rs` | Database-level tests of plan landing and replan in the job engine. |
 | `execution/job/tests_start_snapshot.rs` | Database-level tests of the graph snapshot taken at job start. |
+| `execution/job/tests_store_migration.rs` | Database-level test of the `job_items` to `job_nodes` migration (0229). |
 | `execution/job/tests_walk_state_parity.rs` | Database-level tests of walk state parity with the legacy reading. |
 | `execution/job/tests_agent_nodes.rs` | Database-level tests of agent nodes: the launcher seam and its refusals, a real run's stage and link, landing, output validation and its single retry, parked approvals. |
 | `execution/job/tests_graph_walk.rs` | Database-level tests of the walker as the authority: how a job ends (completed, stuck, unreadable emission), the brakes, loops and pre-upgrade jobs. |
@@ -1028,6 +1029,7 @@ the contract, not a snapshot.
 | `execution/job/tests_job_support.rs` | Shared fixtures of the job-engine DB-level tests: graphs, seeded jobs, feed and row readers. |
 | `execution/job/tests_plan_landing.rs` | Database-level tests of plan landing and replan in the job engine. |
 | `execution/job/tests_start_snapshot.rs` | Database-level tests of the graph snapshot taken at job start. |
+| `execution/job/tests_store_migration.rs` | Database-level test of the `job_items` to `job_nodes` migration (0229). |
 | `execution/job/tests_ungated_checkpoint.rs` | Database-level tests that items passed without a gate are checkpointed, so a revert takes off only the failing item's changes and an item that changed nothing is not called passed. |
 | `execution/job/tests_walk_state_parity.rs` | Database-level tests of walk state parity with the legacy reading. |
 | `execution/job/views.rs` | The read side the routes serve: job summaries, the live list and one job's detail. |
