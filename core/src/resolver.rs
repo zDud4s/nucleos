@@ -27,6 +27,7 @@ use finished::{
 };
 use gate_retry::{GateRequest, GateRunner, Refusals, Retry};
 use moot::settle_moot;
+use std::ops::ControlFlow;
 
 /// The one-off startup pass of the tickets-despacho migration (S13), best-effort and idempotent: it
 /// settles the moot `vcs_requests` rows by the resolver's own rules, then closes with the note
@@ -715,12 +716,12 @@ async fn settle_conflict_gone(pool: &sqlx::SqlitePool, request_id: i64) {
 
 /// Starts at most one resolution, and returns the run it started.
 ///
-/// **One per tick, deliberately.** Each resolution occupies one of its project's concurrency slots,
-/// so a burst of escalations launched together would have the first take the slot and the rest come
-/// back `Busy` — and `Busy` is refused before the run row exists, so nothing is claimed and they
-/// would simply try again next tick. Which is correct, and is also an argument for not asking: a
-/// backlog drains one a minute, in id order, with each one's slot released before the next is asked
-/// for.
+/// **One per pass, deliberately.** Each resolution occupies one of its project's concurrency slots,
+/// so a backlog is drained in id order, one start at a time, rather than asked for all at once.
+///
+/// A `Busy` answer starts nothing, so the pass goes on to the oldest conflict of a project it has
+/// not asked yet: a full project must not hold back the others (ticket #392). That is remembered
+/// only within the pass, because a slot may be free by the next one.
 async fn launch_once(state: &AppState) -> Option<i64> {
     if let Some(hold) = launch_hold(state).await {
         note_hold(Some(&hold));
@@ -728,15 +729,29 @@ async fn launch_once(state: &AppState) -> Option<i64> {
     }
     note_hold(None);
 
-    let candidate = match next_conflict_except(&state.pool, &skips::active()).await {
-        Ok(candidate) => candidate?,
-        // Best-effort like every other polling loop here: a failed poll is the next tick's problem.
-        Err(error) => {
-            tracing::warn!(%error, "resolver: could not look for conflicts to resolve");
-            return None;
+    let mut skipped = skips::active();
+    loop {
+        let candidate = match next_conflict_except(&state.pool, &skipped).await {
+            Ok(candidate) => candidate?,
+            // Best-effort like every other polling loop here: a failed poll is the next tick's
+            // problem.
+            Err(error) => {
+                tracing::warn!(%error, "resolver: could not look for conflicts to resolve");
+                return None;
+            }
+        };
+        match launch_candidate(state, &candidate).await {
+            ControlFlow::Break(started) => return started,
+            ControlFlow::Continue(()) => {
+                skips::pass_over_project(&state.pool, &candidate.project_id, &mut skipped).await?
+            }
         }
-    };
+    }
+}
 
+/// Hands one candidate to an agent. `Break` ends the pass, with the run if one started; `Continue`
+/// says only this candidate's project cannot take one now.
+async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlow<Option<i64>> {
     // `escalated` is reached by more than a conflict — `verify_resolution` refuses onto it too — and
     // the ones it refuses are already resolutions. Those are excluded by `from_resolution = 0`
     // above; what is left here is a row whose operation will not parse, which the queue itself
@@ -746,11 +761,11 @@ async fn launch_once(state: &AppState) -> Option<i64> {
             Ok(crate::execution::vcs::Op::Merge { source, target }) => (source, target),
             Ok(other) => {
                 let why = format!("a row selected as a merge parsed as {}", other.kind());
-                return skips::refuse_row(&state.pool, &candidate, &why).await;
+                return ControlFlow::Break(skips::refuse_row(&state.pool, candidate, &why).await);
             }
             Err(error) => {
                 let why = format!("its stored operation could not be parsed: {error}");
-                return skips::refuse_row(&state.pool, &candidate, &why).await;
+                return ControlFlow::Break(skips::refuse_row(&state.pool, candidate, &why).await);
             }
         };
 
@@ -802,23 +817,23 @@ async fn launch_once(state: &AppState) -> Option<i64> {
                 Some(&crate::feed::Subject::Vcs(candidate.id)),
             )
             .await;
-            Some(run_id)
+            ControlFlow::Break(Some(run_id))
         }
-        // `Busy`, `NoRoomOnDisk` and `AccountLimit` are deliberately NOT skipped per row: they
-        // describe the project's slots, the disk or the plan, not the row, so the next row would meet
-        // the same refusal and skipping the head would only reorder the queue. Only a refusal about
-        // the row itself (the parse arms above) sets it aside.
+        // None of `Busy`, `NoRoomOnDisk` and `AccountLimit` is about the row, so none sets it
+        // aside in `skips`; only the parse arms above do. `Busy` is about the project taking a run
+        // now, so the pass goes on to other projects. The disk and the plan are everybody's, so
+        // those two end the pass.
         //
-        // Nothing was claimed: `Busy` is refused before the run row exists, so the conflict keeps its
-        // attempt and the next tick asks again. Not a warning — a busy project deferring its own
-        // resolution is the documented consequence of charging a resolution a slot.
+        // No attempt is spent: `Busy` is refused before the resolution is claimed, so the next
+        // pass asks again. Not a warning — a busy project deferring its own resolution is the
+        // documented consequence of charging a resolution a slot.
         Err(crate::execution::runs::CreateRunError::Busy) => {
             tracing::debug!(
                 vcs_request_id = candidate.id,
                 project_id = %candidate.project_id,
                 "resolver: the project is full; its conflict waits for a slot"
             );
-            None
+            ControlFlow::Continue(())
         }
         // Not spent either, for the same reason: the refusal comes before any claim is written. Said
         // as the disk rather than as a full project, because the two are cleared by different hands.
@@ -831,7 +846,7 @@ async fn launch_once(state: &AppState) -> Option<i64> {
                 %refusal,
                 "resolver: the disk is too full for a checkout; its conflict waits"
             );
-            None
+            ControlFlow::Break(None)
         }
         // The plan limit holds new claude runs: refused before any claim is written, so the attempt
         // is not spent and the conflict waits for the brake to lift.
@@ -842,7 +857,7 @@ async fn launch_once(state: &AppState) -> Option<i64> {
                 %message,
                 "resolver: the account limit holds new claude runs; its conflict waits"
             );
-            None
+            ControlFlow::Break(None)
         }
         // The merge came out clean when it was staged: the conflict is gone, which is neither a
         // failed resolution nor a question for a person. The claim counted an attempt and
@@ -852,7 +867,7 @@ async fn launch_once(state: &AppState) -> Option<i64> {
             if crate::execution::worktree::is_merged_cleanly(&error) =>
         {
             settle_conflict_gone(&state.pool, candidate.id).await;
-            None
+            ControlFlow::Break(None)
         }
         // Everything else HAS spent the attempt, because the claim is written before the conflict is
         // staged — see `create_run_with`. `fail_provisioning` has already put the reason in the feed;
@@ -869,7 +884,7 @@ async fn launch_once(state: &AppState) -> Option<i64> {
             // promises the cap, so it backstops it: if the row is still open and unclaimed, and
             // nobody counted, it counts here.
             ensure_attempt_spent(&state.pool, candidate.id, attempts_before).await;
-            None
+            ControlFlow::Break(None)
         }
     }
 }
@@ -3669,6 +3684,60 @@ mod tests {
             next_conflict(pool).await.unwrap().map(|c| c.id),
             None,
             "a settled row is not launched again"
+        );
+    }
+
+    /// Ticket #392: the oldest conflict is in a project with no free slot. It must not stand in
+    /// front of a conflict of another project, and waiting costs it nothing.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_full_project_does_not_starve_the_conflicts_of_another() {
+        let fixture = launch_fixture("nucleos-resolver-full-wt-").await;
+        let pool = &fixture.state.pool;
+        let (_container, repo) = moot_repo("nucleos-resolver-full-");
+        // Both rows are real conflicts: neither branch is contained in `master`.
+        assert!(git_at(&repo, &["checkout", "-q", "-b", "feat/y"]));
+        commit_file(&repo, "theirs\n", "theirs");
+        assert!(git_at(&repo, &["branch", "feat/x"]));
+        assert!(git_at(&repo, &["checkout", "-q", "master"]));
+        commit_file(&repo, "ours\n", "ours");
+
+        let older = escalated_merge_into(pool, "feat/x", "master", false).await;
+        let newer = escalated_merge_into(pool, "feat/y", "master", false).await;
+        rooted_at(pool, older, &repo).await;
+        rooted_at(pool, newer, &repo).await;
+        sqlx::query("UPDATE vcs_requests SET project_id = 'full' WHERE id = ?")
+            .bind(older)
+            .execute(pool)
+            .await
+            .expect("move the older row to the full project");
+        // `full` has one slot, held by a running run.
+        sqlx::query(
+            "INSERT INTO autopilot_state (project_id, mode, max_concurrent_slots)
+             VALUES ('full', 'off', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("limit the full project to one slot");
+        insert_run(pool, 1000, "running").await;
+        crate::execution::concurrency::claim(
+            pool,
+            "full",
+            crate::execution::worktree::Owner::Run(1000),
+        )
+        .await
+        .expect("take the only slot");
+
+        let started = launch_once(&fixture.state).await;
+
+        assert!(started.is_some(), "the project with room gets its agent");
+        assert_eq!(resolution_run_of(pool, newer).await, started);
+        assert_eq!(attempts_of(pool, newer).await, 1);
+        assert_eq!(resolution_run_of(pool, older).await, None);
+        assert_eq!(attempts_of(pool, older).await, 0, "waiting costs nothing");
+        assert!(
+            !skips::active().contains(&older),
+            "a full project is not remembered across passes"
         );
     }
 }
