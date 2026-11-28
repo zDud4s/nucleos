@@ -83,7 +83,7 @@ pub mod testkit {
             .expect("create space-free tempdir")
     }
 
-    fn space_free_tempdir_base() -> PathBuf {
+    pub fn space_free_tempdir_base() -> PathBuf {
         let current = || std::env::current_dir().expect("resolve current directory");
         if !cfg!(windows) {
             return current();
@@ -330,6 +330,28 @@ pub mod tests {
             !lock.exists(),
             "the timed-out git's index.lock was left behind"
         );
+    }
+
+    /// On Windows the gate (`scripts/gates.sh`) points TEMP/TMP/TMPDIR at `<dev home>\scratch\test-tmp`
+    /// (Defender-excluded), the same directory `space_free_tempdir` uses. Only checked when the run
+    /// came through the gate (it exports `NUCLEOS_TEST_TMP_SET=1`); a bare `cargo test` keeps %TEMP%.
+    #[cfg(windows)]
+    #[test]
+    fn windows_test_temp_dir_is_under_dev_home_scratch() {
+        if std::env::var_os("NUCLEOS_TEST_TMP_SET").is_none() {
+            return;
+        }
+        let expected = crate::tree_job::open::dev_home()
+            .join("scratch")
+            .join("test-tmp");
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .replace('/', "\\")
+                .to_lowercase()
+        };
+        assert_eq!(norm(&std::env::temp_dir()), norm(&expected));
+        assert_eq!(norm(&space_free_tempdir_base()), norm(&expected));
     }
 
     /// `NUCLEOS_WORKTREE_ROOT` makes every project share one parent, so two projects whose leaf
