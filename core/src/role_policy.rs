@@ -377,21 +377,27 @@ pub fn phase_allows_tool(phase: &str, tool: &str, input: &serde_json::Value) -> 
 }
 
 /// The refusal for a call of run `run_id` when the run plays a phase whose wall forbids it, else
-/// `None` (no such run, no phase, or the call is allowed). A phase that cannot be read is no wall:
-/// the column is a label written after the INSERT and fails open like the rest of the tag.
+/// `None` (no such run, no phase, or the call is allowed). The phase is born with the run row, so
+/// a read that fails is not "no phase": it fails closed and refuses until the phase can be read.
 pub async fn phase_wall(
     pool: &SqlitePool,
     run_id: i64,
     tool: &str,
     input: &serde_json::Value,
 ) -> Option<String> {
-    let phase: Option<String> = sqlx::query_scalar("SELECT phase FROM runs WHERE id = ?")
+    let phase: Option<String> = match sqlx::query_scalar("SELECT phase FROM runs WHERE id = ?")
         .bind(run_id)
         .fetch_optional(pool)
         .await
-        .ok()
-        .flatten()
-        .flatten();
+    {
+        Ok(row) => row.flatten(),
+        Err(error) => {
+            tracing::warn!(%error, run_id, "the run's phase could not be read; refusing the call");
+            return Some(
+                "the run's phase could not be read; refusing until it can".to_owned(),
+            );
+        }
+    };
     phase_allows_tool(phase.as_deref()?, tool, input).err()
 }
 
@@ -535,6 +541,17 @@ mod tests {
         // Codex spells them differently.
         assert!(phase_allows_tool("review", "shell", &input).is_ok());
         assert!(phase_allows_tool("rescue", "shell", &input).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_phase_wall_fails_closed_when_the_phase_cannot_be_read() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        pool.close().await;
+        let denied = phase_wall(&pool, 1, "Read", &serde_json::json!({})).await;
+        assert!(
+            denied.is_some_and(|reason| reason.contains("could not be read")),
+            "an unreadable phase must refuse the call"
+        );
     }
 
     fn caller(id: Option<&str>, kind: Option<&str>, subagent: bool) -> Caller {

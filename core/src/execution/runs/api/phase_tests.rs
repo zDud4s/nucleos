@@ -168,6 +168,23 @@ async fn a_phase_run_records_its_phase_and_parent() {
 }
 
 #[tokio::test]
+async fn a_phase_run_is_born_with_its_phase() {
+    // `create_run` alone, no route and no tag call: the phase wall reads the column on the run's
+    // first tool call, so the INSERT itself has to carry it.
+    let state = state().await;
+    let pool = state.pool.clone();
+    let req: CreateRunRequest =
+        serde_json::from_value(serde_json::json!({"prompt": "plan it", "phase": "plan"})).unwrap();
+    let created = create_run(State(state), Json(req)).await.unwrap();
+    let phase = sqlx::query_scalar::<_, Option<String>>("SELECT phase FROM runs WHERE id = ?")
+        .bind(created.0.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(phase.as_deref(), Some("plan"));
+}
+
+#[tokio::test]
 async fn a_phase_run_stores_the_role_block_and_a_plain_run_does_not() {
     let state = state().await;
     let pool = state.pool.clone();

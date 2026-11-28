@@ -667,9 +667,9 @@ pub async fn create_run_route(
     Json(req): Json<CreateRunRequest>,
 ) -> Result<Json<CreateRunResponse>, (StatusCode, String)> {
     let pool = state.pool.clone();
-    let (phase, parent_run_id) = (req.phase.clone(), req.parent_run_id);
+    let parent_run_id = req.parent_run_id;
     let created = create_run(State(state), Json(req)).await?;
-    tag_phase_and_parent(&pool, created.0.id, phase.as_deref(), parent_run_id, &headers).await;
+    tag_parent(&pool, created.0.id, parent_run_id, &headers).await;
     tag_launching_chat(&pool, created.0.id, &headers).await;
     tag_launching_session(&pool, created.0.id, &headers).await;
     tag_origin(&pool, created.0.id, &headers).await;
@@ -841,6 +841,7 @@ pub async fn create_run(
                 resume_session_id: None,
                 schema_diet: Vec::new(),
                 launch,
+                phase: req.phase.clone(),
             },
         )
         .await
@@ -895,15 +896,17 @@ pub(super) async fn tag_launching_chat(
     }
 }
 
-/// Records on run `id` its `phase` and its parent run.
+/// Records on run `id` its parent run.
+///
+/// The phase is NOT written here: it is born with the row (`NewRun::phase`), because the hook gate's
+/// phase wall reads it on the run's first tool call and a later UPDATE would leave a window.
 ///
 /// The parent is the request's `parent_run_id`, else the calling run `RUN_ID_HEADER` names. One that
 /// is not a run that exists tags no parent (with a warning for an explicit one). Best effort after
-/// the INSERT, like `tag_launching_chat`: labels that decide nothing.
-pub(super) async fn tag_phase_and_parent(
+/// the INSERT, like `tag_launching_chat`: a label that decides nothing.
+pub(super) async fn tag_parent(
     pool: &sqlx::SqlitePool,
     id: i64,
-    phase: Option<&str>,
     parent_run_id: Option<i64>,
     headers: &axum::http::HeaderMap,
 ) {
@@ -914,23 +917,21 @@ pub(super) async fn tag_phase_and_parent(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<i64>().ok())
     });
-    if phase.is_none() && parent.is_none() {
+    if parent.is_none() {
         return;
     }
     // `id != ?` keeps a run from being its own parent; a missing row yields NULL.
     let tagged = sqlx::query(
-        "UPDATE runs SET phase = ?,
-                parent_run_id = (SELECT id FROM runs WHERE id = ? AND id != ?)
+        "UPDATE runs SET parent_run_id = (SELECT id FROM runs WHERE id = ? AND id != ?)
           WHERE id = ?",
     )
-    .bind(phase)
     .bind(parent)
     .bind(id)
     .bind(id)
     .execute(pool)
     .await;
     if let Err(error) = tagged {
-        tracing::warn!(%error, id, "the run was created but not tagged with its phase and parent");
+        tracing::warn!(%error, id, "the run was created but not tagged with its parent");
         return;
     }
     if explicit {

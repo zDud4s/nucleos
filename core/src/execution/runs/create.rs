@@ -73,6 +73,7 @@ async fn create_run_inner_with_mcp_box(
             resume_session_id: None,
             schema_diet: Vec::new(),
             launch: None,
+            phase: None,
         },
         None,
         worktree_mcp_box,
@@ -413,6 +414,9 @@ pub(super) struct NewRun<'a> {
     /// The engine route a standalone run was asked for (`POST /runs` with a `phase` or `engine`).
     /// A provisioned run's own launch wins over it; `None` routes as before.
     pub(super) launch: Option<NodeLaunchRoute>,
+    /// The phase the run is born with (already validated by the caller). Written in the INSERT so
+    /// the hook gate's phase wall never sees the row without it.
+    pub(super) phase: Option<String>,
 }
 
 impl NewRun<'static> {
@@ -450,6 +454,7 @@ impl NewRun<'static> {
             resume_session_id: None,
             schema_diet: Vec::new(),
             launch: None,
+            phase: None,
         }
     }
 }
@@ -488,6 +493,7 @@ pub async fn create_no_tools_run(
             resume_session_id: None,
             schema_diet: Vec::new(),
             launch: None,
+            phase: None,
         },
         Some(crate::execution::runner::ToolPolicy::None),
         false,
@@ -526,6 +532,7 @@ async fn create_run_with_policy(
         resume_session_id,
         schema_diet,
         launch: requested_launch,
+        phase,
     } = run;
     // The route a provisioned run carries wins over the one a standalone request asked for.
     let launch = provisioning
@@ -622,8 +629,8 @@ async fn create_run_with_policy(
     // be a value that looks like a setting and means nothing.
     let inserted = sqlx::query(
         "INSERT INTO runs (project_id, cwd, prompt, status, mode, session_id, steerable,
-                           permission_mode, account_choice, judge, judge_resolve, created_at)
-         VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?,
+                           permission_mode, account_choice, phase, judge, judge_resolve, created_at)
+         VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?,
                  CASE WHEN ? IN ('shadow', 'worktree')
                       THEN COALESCE((SELECT judge FROM autopilot_state WHERE project_id = ?), 'off')
                       ELSE 'off' END,
@@ -640,6 +647,7 @@ async fn create_run_with_policy(
     .bind(i64::from(steerable))
     .bind(permission_mode.map(crate::chats::PermissionMode::as_str))
     .bind(account_choice.map(|choice| choice.to_string()))
+    .bind(&phase)
     .bind(mode)
     .bind(&project_id)
     .bind(mode)
