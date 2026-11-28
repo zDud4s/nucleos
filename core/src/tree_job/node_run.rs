@@ -23,7 +23,7 @@ const CLAIM_TICKET: &str = "When a ticket is offered to you and it is independen
 const CLAIM_TICKET_LEAF: &str = "When a ticket is offered to you and it is independent of your work, leave it: a leaf opens no branches, and the daemon launches a new tree for a ticket nobody claims.";
 
 /// What a leaf is told when its work is too large: it opens no branch.
-const LEAF_TOO_LARGE: &str = "You are a leaf and a leaf does not open branches. If the work is too large for this node, make the best leaf you can and say in your report summary that the work exceeded the leaf budget.";
+const LEAF_TOO_LARGE: &str = "You are a leaf and a leaf does not open branches. If the work is too large for this node, make the best leaf you can and say in your report summary that your context ran out and list the work left.";
 
 /// The first line of every node prompt, the root's included, and the marker that makes
 /// `node_prompt` a no-op on a stored prompt.
@@ -45,7 +45,7 @@ const RED_EXPECTED_RULE: &str = "If you write tests that the gate must see red (
 
 /// What every node, root included, is told about problems outside its owned paths (spec
 /// 2026-11-06, tickets globais). Appended once by `node_prompt` and by `root_prompt`.
-pub(super) const TICKET_RULES: &str = "Problems outside your owned paths are not yours to fix. Report them with mcp__nucleos__task_report (key, title, paths), do the part of your work that does not depend on the fix, and never wait: a headless run has nobody to wake it. If you cannot continue without the fix, close the node `blocked` and name the ticket key in `## Blocked reason`. If you truly need a path you do not own, ask your parent with node_update widen_paths; if a sibling owns it you are refused: report a ticket and it goes to that sibling. Shared files (core/AGENTS.md, ask_daemon.py, core/migrations/) you may edit. A repeated migration number or an unresolved conflict at land is a ticket, not yours to renumber or resolve twice. When a ticket is offered to you and it is independent of your work, claim it and start a branch (a leaf) for it with tree_branch_start, then carry on. The daemon launches a new tree for a ticket nobody claims; it never starts a leaf for one you hold.";
+pub(super) const TICKET_RULES: &str = "Problems outside your owned paths are not yours to fix. Report them with mcp__nucleos__task_report (key, title, paths), do the part of your work that does not depend on the fix, and do not wait in-run (a headless run has nobody to wake it). A prerequisite on an unlanded sibling uses the `waits-for:` first line of `## Blocked reason` (see Autonomy); otherwise, if you cannot continue without the fix, close the node `blocked` and name the ticket key on a later line of `## Blocked reason`. If you truly need a path you do not own, ask your parent with node_update widen_paths; if a sibling owns it you are refused: report a ticket and it goes to that sibling. Shared files (core/AGENTS.md, ask_daemon.py, core/migrations/) you may edit. A repeated migration number or an unresolved conflict at land is a ticket, not yours to renumber or resolve twice. When a ticket is offered to you and it is independent of your work, claim it and start a branch (a leaf) for it with tree_branch_start, then carry on. The daemon launches a new tree for a ticket nobody claims; it never starts a leaf for one you hold.";
 
 /// What every node is told about cargo and formatting: the one leaf cargo rule (contract E4),
 /// verbatim.
@@ -80,6 +80,19 @@ pub(super) fn node_prompt(
     task: &str,
     report_file: Option<&Path>,
 ) -> String {
+    node_prompt_with_spec(node_id, root_id, tree_job_id, kind, task, report_file, None)
+}
+
+/// `node_prompt` plus the tree's spec path, which the autonomy block points the node at.
+pub(super) fn node_prompt_with_spec(
+    node_id: &str,
+    root_id: &str,
+    tree_job_id: &str,
+    kind: &str,
+    task: &str,
+    report_file: Option<&Path>,
+    spec_path: Option<&str>,
+) -> String {
     if task.starts_with(NODE_PROMPT_HEADER) {
         return task.to_owned();
     }
@@ -108,6 +121,7 @@ pub(super) fn node_prompt(
     } else {
         (ORCHESTRATOR_READING_RULES, String::new())
     };
+    let autonomy = super::autonomy_rules::autonomy_block(spec_path);
     let report_where = match report_file {
         Some(path) => format!(
             "Write the handoff file at `{}` with the Write tool (the daemon allows exactly that path; it is outside your worktree, so nothing of it is committed) and pass the same absolute path as handoff_path.",
@@ -129,6 +143,8 @@ You are the agent for NucleOS tree node {node_id}.{job_line} {size_rule} Finish 
 {FORMAT_RULES}{red_rule}
 
 {reading_rules}
+
+{autonomy}
 
 {task}"
     )
@@ -512,13 +528,22 @@ pub async fn launch_resuming(
                 .zip(project_id.as_deref())
                 .and_then(|(root, project)| crate::project::state::dir(root, project))
                 .map(|dir| crate::conductor::context::handoff_path(&dir, root_id, node_id));
-            node_prompt(
+            let spec_path = match tree_job_id.as_deref() {
+                Some(id) if !id.is_empty() => store::load(pool, id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|job| super::autonomy_rules::spec_path_from_goal(&job.goal)),
+                _ => None,
+            };
+            node_prompt_with_spec(
                 node_id,
                 root_id,
                 tree_job_id.as_deref().unwrap_or(""),
                 &kind,
                 &prompt,
                 report_file.as_deref(),
+                spec_path.as_deref(),
             )
         }
         None => prompt,
@@ -1536,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn a_leaf_prompt_does_not_name_tree_branch_start_and_mentions_the_budget() {
+    fn a_leaf_prompt_does_not_name_tree_branch_start_and_says_context_ran_out() {
         let prompt = node_prompt(
             "node-abc-123",
             "root-9",
@@ -1547,11 +1572,37 @@ mod tests {
         );
 
         assert!(!prompt.contains("tree_branch_start"), "{prompt}");
-        assert!(prompt.contains("exceeded the leaf budget"), "{prompt}");
+        assert!(!prompt.contains("exceeded the leaf budget"), "{prompt}");
+        assert!(prompt.contains("your context ran out"), "{prompt}");
         assert!(prompt.contains("node_close"), "{prompt}");
         assert!(prompt.contains("Implement it."), "{prompt}");
         let relaunch = node_prompt("node-abc-123", "root-9", "job-1", "leaf", &prompt, None);
         assert_eq!(relaunch, prompt);
+    }
+
+    #[test]
+    fn every_node_prompt_carries_the_autonomy_block_and_the_spec_line() {
+        for kind in ["leaf", "orchestrator"] {
+            let with = node_prompt_with_spec(
+                "node-abc-123",
+                "root-9",
+                "job-1",
+                kind,
+                "Task.",
+                None,
+                Some("specs/x.md"),
+            );
+            assert!(
+                with.contains(super::super::autonomy_rules::AUTONOMY_RULES),
+                "{with}"
+            );
+            assert!(with.contains("Spec: specs/x.md"), "{with}");
+            assert!(with.contains("waits-for: <sibling-branch>"), "{with}");
+            assert!(!with.contains("exceeded the leaf budget"), "{with}");
+            let without = node_prompt("node-abc-123", "root-9", "job-1", kind, "Task.", None);
+            assert!(without.contains("Spec: none"), "{without}");
+            assert!(without.ends_with("Task."), "{without}");
+        }
     }
 
     #[test]
@@ -1580,7 +1631,12 @@ mod tests {
 
     #[test]
     fn the_ticket_rules_never_wait_and_close_blocked_naming_the_ticket() {
-        assert!(TICKET_RULES.contains("never wait"), "{TICKET_RULES}");
+        assert!(
+            TICKET_RULES.contains("do not wait in-run"),
+            "{TICKET_RULES}"
+        );
+        assert!(TICKET_RULES.contains("`waits-for:`"), "{TICKET_RULES}");
+        assert!(TICKET_RULES.contains("later line"), "{TICKET_RULES}");
         assert!(TICKET_RULES.contains("`blocked`"), "{TICKET_RULES}");
         assert!(TICKET_RULES.contains("ticket key"), "{TICKET_RULES}");
         assert!(!TICKET_RULES.contains("wait for the ticket-closed"));
