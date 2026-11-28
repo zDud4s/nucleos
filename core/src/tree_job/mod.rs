@@ -52,6 +52,7 @@ mod park_heal;
 pub mod partition;
 mod path_fence;
 mod pending_start;
+mod registry_wait;
 mod relaunch;
 pub mod report;
 mod rescue;
