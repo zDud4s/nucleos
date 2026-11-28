@@ -481,6 +481,7 @@ impl GateIo for VerifyIo<'_> {
             cover: false,
             task_id: None,
             groups: None,
+            force: false,
         };
         let caller = Caller::Job(scope_caller_id(self.job_id));
         let terms = self.terms().await;

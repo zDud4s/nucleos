@@ -687,6 +687,8 @@ async fn submit_full(
         cover: false,
         task_id: None,
         groups: None,
+        // The post-gate is the check that a reused result could be wrong: it never skips.
+        force: true,
     };
     verify::submit(executor, caller, &args)
         .await
