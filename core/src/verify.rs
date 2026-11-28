@@ -32,10 +32,14 @@ pub mod store;
 pub mod supersede;
 
 mod caller;
+mod evidence;
 mod finish_retry;
 mod live;
 mod resolve;
 mod scope_gate;
+
+use evidence::annotate_red_target;
+pub use evidence::{Evidence, covering_request};
 pub(crate) mod wake;
 
 use std::collections::{BTreeSet, HashMap};
@@ -1003,73 +1007,6 @@ pub async fn read_ticket_with(
         inherit::apply(pool, executor, &request, &mut ticket, chrono::Utc::now()).await;
     }
     Ok(Some((ticket, request.caller)))
-}
-
-/// The proof that a tree was verified: the `verify` ticket that passed, and the base it diffed from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Evidence {
-    pub ticket: i64,
-    pub base: String,
-}
-
-/// The newest `verify` request that covers `tree` from one of `bases`, if any (F3-12, decisions 4
-/// and 9).
-///
-/// Covers means: the daemon recorded `tree` as that request's `measured_tree` (so it was a `test`
-/// kind, `scope` scope, clean-worktree, trusted-map request — see `confirm_measured_tree`), its
-/// base is one of `bases`, and its ticket is done with the verdict `passed`. `passed` already
-/// means at least one unit passed or was reused from the cache and none failed or errored, so
-/// `nothing_ran`, `failed`, `errored` and an unfinished ticket cover nothing. A base outside
-/// `bases` covers nothing either: the diff it measured is not the one the caller can trust.
-pub async fn covering_request(
-    pool: &SqlitePool,
-    project_id: &str,
-    tree: &str,
-    bases: &[&str],
-) -> sqlx::Result<Option<Evidence>> {
-    for (id, base) in verify_store::requests_measuring(pool, project_id, tree).await? {
-        if !bases.contains(&base.as_str()) {
-            continue;
-        }
-        let Some((ticket, _)) = read_ticket_with(pool, None, id, false).await? else {
-            continue;
-        };
-        if ticket.done && ticket.verdict.as_deref() == Some("passed") {
-            return Ok(Some(Evidence { ticket: id, base }));
-        }
-    }
-    Ok(None)
-}
-
-/// Marks each failed unit whose group (or the gate command) is already red on the project's
-/// target branch. Only the unit's note changes: its status and the ticket's verdict stay as
-/// they are. A failed read of the post-merge state never fails the ticket.
-async fn annotate_red_target(pool: &SqlitePool, ticket: &mut Ticket) {
-    if !ticket
-        .units
-        .iter()
-        .any(|unit| unit.status == verify_runs::STATUS_FAILED)
-    {
-        return;
-    }
-    let state = match verify_postgate::load(pool, &ticket.project_id).await {
-        Ok(Some(state)) => state,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(%error, "verify: cannot read the post-merge state");
-            return;
-        }
-    };
-    for unit in &mut ticket.units {
-        if unit.status != verify_runs::STATUS_FAILED {
-            continue;
-        }
-        let key = unit
-            .group
-            .as_deref()
-            .unwrap_or(verify_postgate_worker::GATE_UNIT);
-        unit.already_failing = state.already_failing(key);
-    }
 }
 
 /// Re-reads the ticket until it is done or `deadline` has passed, whichever comes first.
