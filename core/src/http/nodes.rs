@@ -82,6 +82,18 @@ async fn limits_for(state: &AppState, project_id: Option<&str>) -> NodeLimits {
     }
 }
 
+/// The tree limits (`max_nodes`, `max_live`) of the project a node belongs to, from its speed.yaml;
+/// the defaults when there is no project or its root cannot be found.
+async fn tree_limits_for(state: &AppState, project_id: Option<&str>) -> TreeLimits {
+    let Some(project_id) = project_id else {
+        return TreeLimits::load(None);
+    };
+    match inspect::project_root(&state.pool, project_id).await {
+        Ok(Some(root)) => TreeLimits::load(Some(FsPath::new(&root))),
+        _ => TreeLimits::load(None),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct OpenBody {
     parent_id: Option<String>,
@@ -209,11 +221,8 @@ async fn post_node(
         },
         None => None,
     };
-    let limits = limits_for(
-        &state,
-        parent.as_ref().and_then(|node| node.project_id.as_deref()),
-    )
-    .await;
+    let parent_project_id = parent.as_ref().and_then(|node| node.project_id.clone());
+    let limits = limits_for(&state, parent_project_id.as_deref()).await;
     let (chain, root_id) = match parent {
         Some(parent) => {
             let root_id = parent.root_id.clone();
@@ -222,20 +231,32 @@ async fn post_node(
         }
         None => (Vec::new(), None),
     };
-    let tree_total = match root_id.as_deref() {
-        Some(root_id) => sqlx::query_scalar("SELECT COUNT(*) FROM work_nodes WHERE root_id = ?")
-            .bind(root_id)
-            .fetch_one(&state.pool)
-            .await
-            .map_err(|error| refused(NodeError::Db(error)))?,
-        None => 0,
+    // The ceiling counts OPEN nodes (G3); live admission counts the running ones.
+    let (tree_total, tree_live): (i64, i64) = match root_id.as_deref() {
+        Some(root_id) => sqlx::query_as(
+            "SELECT COALESCE(SUM(status IN ('planned', 'running')), 0), \
+                    COALESCE(SUM(status = 'running'), 0) \
+             FROM work_nodes WHERE root_id = ?",
+        )
+        .bind(root_id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|error| refused(NodeError::Db(error)))?,
+        None => (0, 0),
     };
+    let tree_limits = tree_limits_for(&state, parent_project_id.as_deref()).await;
     let guard_args = ChildArgs {
         owned_paths: args.owned_paths.clone(),
         goal: args.goal.clone(),
     };
-    depth::check_child(&chain, &guard_args, tree_total, &TreeLimits::default())
+    depth::check_child(&chain, &guard_args, tree_total, &tree_limits)
         .map_err(|refusal| refuse(StatusCode::CONFLICT, depth_refusal_message(refusal)))?;
+    if root_id.is_some() && depth::check_live(tree_live, &tree_limits).is_err() {
+        return Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many nodes are running in this tree; retry when one closes (R11-BUDGET)",
+        ));
+    }
     if let Some(root_id) = root_id.as_deref() {
         match budget::permits_next_node(&state.pool, root_id).await {
             Permit::Yes => {}
