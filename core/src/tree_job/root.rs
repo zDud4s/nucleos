@@ -85,12 +85,15 @@ new agent continues from your report. If you cannot proceed, report Status `bloc
 /// The prompt of the root run: the goal, then the protocol, then the ids the report header needs.
 fn root_prompt(job: &TreeJob) -> String {
     format!(
-        "{}\n\n{}\n\n{ROOT_PROTOCOL}\n\n{}\n\n{}\n\n{}\n\nYour Node ID and your Root ID are both {}. The tree job id is {}: pass it as `id` to `tree_branch_start` (not your Node ID), with your Node ID as `node_id`.",
+        "{}\n\n{}\n\n{ROOT_PROTOCOL}\n\n{}\n\n{}\n\n{}\n\n{}\n\nYour Node ID and your Root ID are both {}. The tree job id is {}: pass it as `id` to `tree_branch_start` (not your Node ID), with your Node ID as `node_id`.",
         super::node_run::HEADLESS_PREAMBLE,
         job.goal,
         super::node_run::TICKET_RULES,
         super::node_run::FORMAT_RULES,
         super::node_run::ORCHESTRATOR_READING_RULES,
+        super::autonomy_rules::autonomy_block(
+            super::autonomy_rules::spec_path_from_goal(&job.goal).as_deref()
+        ),
         job.root_node_id,
         job.id
     )
@@ -682,6 +685,38 @@ mod tests {
 
     /// The root agent must be told the tree job's id (not only its root node uuid), or it passes the
     /// node uuid as `id` to `tree_branch_start` and the door answers 403.
+    #[test]
+    fn the_root_prompt_carries_the_autonomy_block_and_the_spec_line() {
+        let goal = "Finish the spec at C:/state/specs/s.md (T). Do it.";
+        let job = super::TreeJob {
+            id: "job-a".to_owned(),
+            root_node_id: "root-a".to_owned(),
+            project_id: None,
+            feature_branch: Some("feat/tree".to_owned()),
+            goal: goal.to_owned(),
+            state: "open".to_owned(),
+            manifest: crate::tree_job::model::Manifest::new(
+                "job-a",
+                "feat/tree",
+                goal,
+                "C:/Projects/nucleos",
+                &[],
+            ),
+            contract: None,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+
+        let prompt = super::root_prompt(&job);
+
+        assert!(
+            prompt.contains(crate::tree_job::autonomy_rules::AUTONOMY_RULES),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Spec: C:/state/specs/s.md"), "{prompt}");
+        assert!(!prompt.contains("exceeded the leaf budget"), "{prompt}");
+    }
+
     #[test]
     fn the_root_prompt_names_its_tree_job_id() {
         let job = super::TreeJob {
