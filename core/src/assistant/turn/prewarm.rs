@@ -278,7 +278,7 @@ async fn warm_chat(state: &crate::state::AppState, chat_id: &str) {
     }
 
     let fingerprint = spawn_fingerprint(&answering, None, tool_policy);
-    let request = chat_run_request(
+    let mut request = chat_run_request(
         String::new(),
         Vec::new(),
         env,
@@ -293,6 +293,7 @@ async fn warm_chat(state: &crate::state::AppState, chat_id: &str) {
         cli,
         None,
     );
+    with_devtime_summary(pool, cli, &mut request).await;
     // Nobody is waiting for the session id: the process announces it with its first answer, and the
     // turn that speaks to it records it then.
     let (session_tx, _) = tokio::sync::mpsc::unbounded_channel::<String>();
