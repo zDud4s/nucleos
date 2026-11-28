@@ -3204,8 +3204,9 @@ pub(super) mod tests {
         fx.run_ended("api-node", Some("done")).await;
         let (gate, release) = FakeGate::held(GateVerdict::Green);
         // Hang guard only: the gate is held and never released, so a tick that waited for it would
-        // never return at any budget; a tight one only fails a loaded machine.
-        let short = Duration::from_secs(30);
+        // never return at any budget; a tight one only fails a loaded machine (git setup is slow
+        // under load).
+        let short = Duration::from_secs(60);
 
         // The gate cannot finish, yet the tick returns.
         fx.tick_within(JOB, &gate, short).await;
