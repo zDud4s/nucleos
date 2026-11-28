@@ -312,6 +312,86 @@ mod tests {
         assert!(rows[0].contains("a late commit"), "{rows:?}");
     }
 
+    /// B.6.1/B.10: a signal that precedes by 1 s the visibility of its row (a writer whose
+    /// transaction is still open) is caught by the second look. The test pool has one connection,
+    /// so the late commit is a task that writes after a pause instead of a held transaction.
+    #[tokio::test]
+    async fn run_routing_loop_second_look_catches_a_one_second_commit() {
+        let state = primed(true).await;
+        let (tx, bus) = private_bus();
+        let mut slow = cadence(60_000);
+        slow.second_look = Duration::from_millis(1_500);
+        let task = tokio::spawn(run_routing_loop(state.clone(), bus, slow));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        bump(&tx[0]);
+        let writer = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                line(&state, "a one second commit").await;
+            })
+        };
+        let rows = wait_for(&state, 1).await;
+        writer.await.unwrap();
+        task.abort();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("a one second commit"), "{rows:?}");
+    }
+
+    #[tokio::test]
+    async fn run_routing_loop_announces_kill_on_sweep_without_any_signal() {
+        let state = primed(true).await;
+        let (_tx, bus) = private_bus();
+        let task = tokio::spawn(run_routing_loop(state.clone(), bus, cadence(40)));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        crate::governance::autopilot::set_kill_switch(&state.pool, true)
+            .await
+            .unwrap();
+        let rows = wait_for(&state, 1).await;
+        task.abort();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+    }
+
+    /// B.6.3/B.10: a burst of `Runs` signals inside `budget_min_gap` is not evaluated (the
+    /// startup sweep was the last evaluation); a `Budget` (configuration) signal is, at once.
+    #[tokio::test]
+    async fn run_routing_loop_burst_of_run_signals_waits_for_the_budget_gap() {
+        use crate::governance::budget::{BudgetConfig, BudgetPeriod, set_budget_config};
+        let state = primed(true).await;
+        let (tx, bus) = private_bus();
+        let mut spaced = cadence(60_000);
+        spaced.budget_min_gap = Duration::from_secs(60);
+        let task = tokio::spawn(run_routing_loop(state.clone(), bus, spaced));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A limit the reserve alone overshoots: new runs are paused.
+        set_budget_config(
+            &state.pool,
+            &BudgetConfig {
+                limit_usd: Some(1.0),
+                period: BudgetPeriod::Monthly,
+                hourly_limit_usd: None,
+                per_run_reserve_usd: 5.0,
+                time_cost_per_hour_usd: 3.0,
+            },
+        )
+        .await
+        .unwrap();
+        for _ in 0..5 {
+            bump(&tx[4]);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            announced(&state).await.is_empty(),
+            "spend signals inside the gap are held"
+        );
+        bump(&tx[3]);
+        let rows = wait_for(&state, 1).await;
+        task.abort();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("New runs are paused"), "{rows:?}");
+    }
+
     #[tokio::test]
     async fn run_routing_loop_seed_announces_nothing_old() {
         let state = primed(false).await;

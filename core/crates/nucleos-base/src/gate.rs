@@ -94,7 +94,8 @@ fn tampered_gate_script(
             (Ok(_), Ok(_)) => {
                 return Some(format!(
                     "gate script `{relative}` differs from the project root's copy; the run modified \
-                     the command that measures it"
+                     the command that measures it (compared against {})",
+                    crate::gate_trunk::compared_references(project_root, worktree)
                 ));
             }
             (Err(error), _) => {
@@ -751,12 +752,14 @@ mod tests {
         let worktree = tempfile::tempdir().expect("create temporary worktree");
 
         let outcome = tokio::time::timeout(
-            Duration::from_secs(2),
+            // Generous harness bound: only a real hang may trip it, never scheduler load. The
+            // command blocks far beyond it, so finishing in time proves the deadline fired.
+            Duration::from_secs(60),
             run_gate(
                 worktree.path(),
                 worktree.path(),
-                r#"sh -c "sleep 5""#,
-                Duration::from_millis(100),
+                r#"sh -c "sleep 600""#,
+                Duration::from_millis(300),
             ),
         )
         .await

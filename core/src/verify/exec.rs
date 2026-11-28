@@ -151,6 +151,21 @@ fn seconds_to_ms(seconds: u64) -> i64 {
     i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX)
 }
 
+/// The floor of a `full`-scope unit's timeout. Under machine load every test takes ~15 s instead
+/// of 1-2 s and the core suite ran 3477 s (ticket #173), well past the 1800 s default.
+pub const FULL_SCOPE_MIN_TIMEOUT_SECS: u64 = 7200;
+
+/// The timeout, in seconds, a unit of `scope` gets when its request names none: the configured
+/// `unit_timeout_seconds`, raised to [`FULL_SCOPE_MIN_TIMEOUT_SECS`] for a full-scope unit. A
+/// timeout is an errored unit (`status_of`), never a failed one.
+fn default_timeout_secs(scope: &str, configured: u64) -> u64 {
+    if scope == verify_runs::SCOPE_FULL {
+        configured.max(FULL_SCOPE_MIN_TIMEOUT_SECS)
+    } else {
+        configured
+    }
+}
+
 #[derive(Default)]
 struct InFlight {
     /// Weight of every unit reserved or running.
@@ -367,7 +382,10 @@ impl Executor {
             weight_of(&request.argv, capacity)
         };
         if request.timeout_ms <= 0 {
-            request.timeout_ms = seconds_to_ms(self.limits.unit_timeout_seconds());
+            request.timeout_ms = seconds_to_ms(default_timeout_secs(
+                &request.scope,
+                self.limits.unit_timeout_seconds(),
+            ));
         }
         let now = now_ms();
         let enqueued = since_ms.map_or(now, |since| since.min(now));
@@ -397,6 +415,20 @@ impl Executor {
                 }
             }
             Err(error) => tracing::warn!(%error, "verify executor: cannot sweep orphaned units"),
+        }
+        // Units queued for a worktree that has been removed will never be wanted again.
+        match verify_runs::expire_vanished_worktrees(&self.writes()).await {
+            Ok(expired) => {
+                for unit in expired {
+                    tracing::warn!(
+                        unit,
+                        "verify executor: expired a queued unit whose worktree is gone"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "verify executor: cannot sweep vanished worktrees")
+            }
         }
         loop {
             let queued = match verify_runs::queued(&self.pool).await {
@@ -662,23 +694,29 @@ impl Executor {
         }
     }
 
-    /// `NUCLEOS_GATE_BASE` for a unit the post-merge gate or the daemon's probe requested; empty
-    /// for any other unit.
+    /// `NUCLEOS_GATE_BASE` for a unit the post-merge gate, the daemon's probe or the flake recheck
+    /// requested; empty for any other unit.
     ///
     /// The gate runs in a worktree at the target's tip, where `gate-diff.sh` defaults its base to
     /// the merge base with `master` — `HEAD` itself — and so gates nothing. A probe runs at the
-    /// master head, the very same situation, so a `gate_command` proof would gate nothing too.
+    /// master head, the very same situation, so a `gate_command` proof would gate nothing too. The
+    /// flake recheck re-runs a failed unit at that same tip, so without a base it would gate
+    /// nothing and pass vacuously.
     /// Computed here, from the stored state, rather than when the unit is queued: crash recovery
     /// and bisect probes run units the tick that queued them never saw.
     async fn gate_env(&self, claimed: &Claimed) -> Vec<(String, String)> {
-        let (verify_runs::REQUESTED_BY_POSTGATE | verify_runs::REQUESTED_BY_PROBE, Some(project)) =
-            (claimed.requested_by.as_str(), claimed.project_id.as_deref())
+        let (
+            verify_runs::REQUESTED_BY_POSTGATE
+            | verify_runs::REQUESTED_BY_PROBE
+            | verify_runs::REQUESTED_BY_FLAKE_CHECK,
+            Some(project),
+        ) = (claimed.requested_by.as_str(), claimed.project_id.as_deref())
         else {
             return Vec::new();
         };
         let deadline = Instant::now() + GATE_BASE_TIMEOUT;
-        // Only the post-land gate runs the composed targets command; a probe runs the whole
-        // `gate_command`, so it never forces the root base on a new local target.
+        // Only the post-land gate runs the composed targets command; a probe or a recheck runs the
+        // whole `gate_command`, so neither forces the root base on a new local target.
         let rules = if claimed.requested_by == verify_runs::REQUESTED_BY_POSTGATE {
             crate::project::rules::autopilot(project).ok()
         } else {
@@ -970,6 +1008,14 @@ mod tests {
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
+    }
+
+    #[test]
+    fn a_full_scope_unit_gets_a_larger_default_timeout() {
+        assert_eq!(default_timeout_secs("full", 1800), 7200);
+        assert_eq!(default_timeout_secs("full", 9000), 9000);
+        assert_eq!(default_timeout_secs("diff", 1800), 1800);
+        assert_eq!(default_timeout_secs("other", 90), 90);
     }
 
     /// A project's disk cap comes from its stored rules, not from a file under the machine root; an
@@ -1720,10 +1766,14 @@ mod tests {
         let setting: Setting = Arc::new(Mutex::new(None));
         let ex = live_executor(settings(4, 600), root.path(), &setting).await;
         let argv = ["git", "--version"];
-        let before = ex.submit(request(wt.path(), &argv, None, 0)).await.unwrap();
+        let diff_request = || Request {
+            scope: "diff".to_owned(),
+            ..request(wt.path(), &argv, None, 0)
+        };
+        let before = ex.submit(diff_request()).await.unwrap();
 
         *setting.lock().unwrap() = Some(settings(4, 30));
-        let after = ex.submit(request(wt.path(), &argv, None, 0)).await.unwrap();
+        let after = ex.submit(diff_request()).await.unwrap();
 
         assert_eq!(stored_timeout_ms(&ex, before.id).await, Some(600_000));
         assert_eq!(stored_timeout_ms(&ex, after.id).await, Some(30_000));
@@ -2068,6 +2118,18 @@ mod tests {
         // A probe of `gate_command` runs at the master head, where gate-diff.sh would default its
         // base to HEAD itself and gate nothing.
         let claimed = claimed_in(repo.path(), verify_runs::REQUESTED_BY_PROBE);
+        let env = ex.gate_env(&claimed).await;
+        assert_eq!(gate_base(&env), Some(shas[1].as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_flake_check_unit_diffs_from_the_last_green_like_the_probe() {
+        let (repo, shas) = history();
+        let root = tempfile::tempdir().unwrap();
+        let ex = executor(4, root.path()).await;
+        store_postgate(&ex.pool, Some(&shas[1]), None).await;
+        // The recheck re-runs a unit at the same tip; without a base gate-diff gates nothing.
+        let claimed = claimed_in(repo.path(), verify_runs::REQUESTED_BY_FLAKE_CHECK);
         let env = ex.gate_env(&claimed).await;
         assert_eq!(gate_base(&env), Some(shas[1].as_str()));
     }

@@ -72,6 +72,7 @@ mod tasks;
 mod tasks_session;
 mod team;
 mod themes;
+mod tuner_changes;
 mod workflow_params;
 mod workflows;
 
@@ -171,6 +172,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(engines::routes())
         .merge(settings::routes())
         .merge(workflow_params::routes())
+        .merge(tuner_changes::routes())
         .merge(crate::route_index::routes())
         .merge(team::routes())
         .merge(themes::routes())
@@ -5909,6 +5911,13 @@ mod tests {
         git_in_project(dir.path(), &["config", "user.email", "test@x"]);
         git_in_project(dir.path(), &["config", "user.name", "test"]);
         git_in_project(dir.path(), &["config", "core.autocrlf", "false"]);
+        // Hermetic against the developer's global config: no signing, no hooks, no filesystem
+        // monitor, no background maintenance spawned after a commit (ticket #176).
+        git_in_project(dir.path(), &["config", "commit.gpgsign", "false"]);
+        git_in_project(dir.path(), &["config", "core.hooksPath", "/dev/null"]);
+        git_in_project(dir.path(), &["config", "core.fsmonitor", "false"]);
+        git_in_project(dir.path(), &["config", "gc.auto", "0"]);
+        git_in_project(dir.path(), &["config", "maintenance.auto", "false"]);
         dir
     }
 

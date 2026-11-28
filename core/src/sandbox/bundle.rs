@@ -348,6 +348,26 @@ async fn import_inner(
     base_sha: &str,
     rules: &CommitRules,
 ) -> Result<String, BundleError> {
+    /// True when every line of git's stderr is just an object id (after an optional `error:` or
+    /// `fatal:` prefix). A recent git, run with `--quiet`, drops the "Repository lacks these
+    /// prerequisite commits" header and prints only the missing ids.
+    fn only_object_ids(stderr: &str) -> bool {
+        let mut lines = stderr
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .peekable();
+        lines.peek().is_some()
+            && lines.all(|l| {
+                let id = l
+                    .strip_prefix("error:")
+                    .or_else(|| l.strip_prefix("fatal:"))
+                    .unwrap_or(l)
+                    .trim();
+                matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    }
+
     let incoming = format!("refs/nucleos/incoming/run-{run_n}");
     let branch = format!("refs/heads/nucleos/run-{run_n}");
     let source = git_path(bundle_file);
@@ -369,7 +389,7 @@ async fn import_inner(
     .await?;
     if !fetched.status.success() {
         let stderr = String::from_utf8_lossy(&fetched.stderr).trim().to_owned();
-        let refusal = if stderr.contains("prerequisite") {
+        let refusal = if stderr.contains("prerequisite") || only_object_ids(&stderr) {
             Refusal::MissingPrerequisite(stderr)
         } else {
             Refusal::Fsck(stderr)
@@ -658,8 +678,14 @@ mod tests {
     async fn a_bundle_with_a_missing_prerequisite_object_is_refused() {
         let fx = Fixture::new();
         // A repo unrelated to the owner's: its second commit builds on one the owner never had.
+        // Its base must differ in content: `owner_repo` twice within one second yields the very
+        // same commit id, and then the "missing" prerequisite is one the owner already has.
         let third = fx.scratch.path().join("third");
-        owner_repo(&third);
+        std::fs::create_dir_all(&third).unwrap();
+        run(&third, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(third.join("a.txt"), "an unrelated base").unwrap();
+        run(&third, &["add", "-A"]);
+        run(&third, &["commit", "--quiet", "-m", "unrelated base"]);
         std::fs::write(third.join("c.txt"), "more").unwrap();
         run(&third, &["add", "-A"]);
         run(&third, &["commit", "--quiet", "-m", "second"]);

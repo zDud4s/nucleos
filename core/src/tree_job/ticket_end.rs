@@ -147,6 +147,17 @@ pub async fn on_tree_landed(pool: &SqlitePool, job: &TreeJob) {
     }
 }
 
+/// `finish_if_already_landed` hook: the tree's work was already on the integration branch, so its
+/// ticket is fixed and the claim closes. Fail-open.
+pub async fn on_tree_landed_elsewhere(pool: &SqlitePool, job: &TreeJob) {
+    let Some(ticket_id) = ticket_id_of(&job.id) else {
+        return;
+    };
+    if let Err(error) = close_on_landing(pool, ticket_id, &job.id, "", "", Utc::now()).await {
+        tracing::warn!(tree = %job.id, ticket_id, %error, "could not close the ticket a tree fixed");
+    }
+}
+
 /// `post_abandon` hook: the tree was abandoned. Fail-open.
 pub async fn on_tree_abandoned(pool: &SqlitePool, job: &TreeJob) {
     reopen_logged(pool, job, "its tree was abandoned").await;
