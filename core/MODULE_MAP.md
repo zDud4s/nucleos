@@ -533,6 +533,7 @@ the contract, not a snapshot.
 | `tree_job/mod.rs` | Tree jobs (migration 0262): the daemon-side driver of a tree of work nodes, from manifest to landing. Module root; declares the submodules and holds no logic. |
 | `tree_job/model.rs` | The durable tree manifest: the serde port of `tree_state.py`'s branch and manifest shapes. |
 | `tree_job/store.rs` | Durable storage of tree jobs: one `tree_jobs` row per job, with its manifest as JSON text. |
+| `tree_journal/mod.rs` | The tree journal store (migration 0353, spec diario-das-arvores): append-only `tree_journal` entries per tree/branch (`append` assigns `seq`; `Kind` is the closed vocabulary: agent kinds tentei/falhou/decidi/nota plus daemon kinds), `list_tree`, `list_branch`, `count_node_kind` / `count_node_agent_entries` (the per-node log cap), the single global last-visit row (`last_visit`, `set_last_visit`) and briefing snapshots (`save_snapshot`, `load_snapshot`, `list_snapshots`). Rows cascade-delete with their `tree_jobs` row. Owns that SQL only. |
 | `tree_job/report.rs` | A node's report: parse it, list what makes it unacceptable, and render it as a handoff. No database. |
 | `tree_job/commands.rs` | The closed list of heavy commands the daemon runs for a leaf, scoped to its branch; anything outside it parks the node. |
 | `tree_job/checklist.rs` | The node checklist close rule: a node closes only with all items `[x]` or one `[!]`. No database. |
