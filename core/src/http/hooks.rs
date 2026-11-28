@@ -41,6 +41,16 @@ pub(super) fn routes() -> Router<AppState> {
         // for the reason given above `agent-outcome`. It never blocks the spawn: every failure
         // answers `failopen` with a null model, and the hook then leaves the call as it is.
         .route("/hooks/agent-model", post(agent_model))
+        // What a starting session of an opted-in project is told about its rework, and the opt-in
+        // itself. In no scope's table either: a person's session asks, never a run.
+        .route(
+            "/hooks/devtime-session",
+            post(crate::hooks::devtime_session),
+        )
+        .route(
+            "/hooks/devtime-session/opt-in",
+            post(crate::hooks::devtime_session_opt_in),
+        )
 }
 
 /// `POST /hooks/agent-model`: decides and records the model for one subagent spawn. Always 200.
