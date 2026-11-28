@@ -3,7 +3,7 @@
 //!
 //! Reading and checking only. Nothing here runs a command — `gate.rs` does today and the
 //! executor will — and nothing writes the file: `detect::propose_tests_map` proposes one, and the
-//! owner commits it like any other change (spec `.ai/specs/2026-10-05-selecao-de-testes-design.md`
+//! owner commits it like any other change (spec `<state_dir>/specs/2026-10-05-selecao-de-testes-design.md`
 //! §3.1, §3.3).
 
 use std::collections::BTreeMap;

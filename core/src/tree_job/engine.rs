@@ -6,7 +6,7 @@ use crate::tree_job::docs_paths::is_docs_terminal_state;
 use crate::tree_job::model::{BRANCH_STATES, Branch, Manifest};
 use crate::work_nodes::sets_overlap;
 
-/// The layer whose branches write only gitignored docs (spec R6).
+/// The layer whose branches write only docs under `<state_dir>/{specs,spikes,plans,notes}/` (spec R6).
 const DOCS_LAYER: &str = "docs";
 
 /// States from which a branch may be dropped.
@@ -122,7 +122,7 @@ pub fn may_attach_child(branch: &Branch) -> bool {
     )
 }
 
-/// Only a code branch gets a worktree; a docs branch writes gitignored files in place.
+/// Only a code branch gets a worktree; a docs branch writes its files under `<state_dir>` in place.
 pub fn needs_worktree(branch: &Branch) -> bool {
     branch.layer != DOCS_LAYER
 }
