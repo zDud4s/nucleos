@@ -10,6 +10,7 @@ use super::driver::{Park, git, persist};
 use super::fence_scope::{self, is_shared_append_only};
 use super::model::Branch;
 use super::store::TreeJob;
+use super::tests_manifest_append;
 
 /// Feed kind of a widening the driver did itself.
 const FEED_KIND: &str = "work_tree_auto_resolve";
@@ -277,7 +278,14 @@ async fn widened_by_driver(
         &node_id,
         &files,
     );
-    if !fence_scope::auto_widen_ok(&files, &taken) || from_base(job, name).await {
+    // The tests manifest may only gain new groups; the verdict is read off the real diff.
+    let manifest_in = files
+        .iter()
+        .any(|file| file == tests_manifest_append::MANIFEST);
+    let manifest_appends = manifest_in && manifest_only_appends(job, name).await;
+    if !tests_manifest_append::widen_ok(&files, &taken, manifest_appends)
+        || from_base(job, name).await
+    {
         return Ok(false);
     }
     if let Some(held) = job.manifest.branches.get_mut(name) {
@@ -300,7 +308,50 @@ async fn widened_by_driver(
     {
         tracing::warn!(job = %job.id, %error, "could not write the fence widening feed line");
     }
+    if manifest_appends {
+        let line = tests_manifest_append::accepted_note(&job.goal, name);
+        if let Err(error) = crate::feed::append(
+            pool,
+            job.project_id.as_deref(),
+            FEED_KIND,
+            &line,
+            None,
+            None,
+        )
+        .await
+        {
+            tracing::warn!(job = %job.id, %error, "could not write the tests manifest feed line");
+        }
+    }
     Ok(true)
+}
+
+/// Whether the branch's `nucleos.tests.yaml` is the merge base's plus whole new groups. Any doubt
+/// (no git branch, no target, a git failure) answers `false`: the owner keeps the question.
+async fn manifest_only_appends(job: &TreeJob, name: &str) -> bool {
+    let Some(git_branch) = job
+        .manifest
+        .branches
+        .get(name)
+        .and_then(|held| held.git_branch.as_deref())
+    else {
+        return false;
+    };
+    let Ok(target) = super::nesting::merge_target(&job.manifest, name) else {
+        return false;
+    };
+    let root = &job.manifest.project_root;
+    let Ok(base) = git(root, &["merge-base", &target, git_branch]).await else {
+        return false;
+    };
+    let file = tests_manifest_append::MANIFEST;
+    let (Ok(before), Ok(after)) = (
+        git(root, &["show", &format!("{}:{file}", base.trim())]).await,
+        git(root, &["show", &format!("{git_branch}:{file}")]).await,
+    ) else {
+        return false;
+    };
+    tests_manifest_append::appends_only(&before, &after)
 }
 
 /// The branch's head, as git names it.

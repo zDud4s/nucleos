@@ -72,6 +72,7 @@ mod standing_answers;
 pub mod start_log;
 pub mod store;
 pub mod superseded;
+mod tests_manifest_append;
 mod ticket_end;
 mod waits_for;
 pub mod watchdog;

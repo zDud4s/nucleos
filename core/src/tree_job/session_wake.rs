@@ -229,12 +229,14 @@ async fn launching_session(pool: &SqlitePool, job: &TreeJob) -> Option<String> {
 }
 
 /// Whether only the owner can move the open decision: an owner-only kind, or a decision run that
-/// failed, said OWNER or was reserved and never stored. Anything else is in the tree's own hands.
+/// failed, said OWNER or was reserved and never stored, or no run at all once the decision is past
+/// the unanswered grace (`aged`: runs off, or one that never started). Else the tree's own hands.
 async fn owner_bound(
     pool: &SqlitePool,
     node_id: Option<&str>,
     decision_id: &str,
     question: &str,
+    aged: bool,
 ) -> bool {
     use super::auto_default::{RUN_FAILED, RUN_OWNER, run_recorded};
     if super::auto_resolve::is_owner_only(super::decision_kind::kind_of(question)) {
@@ -243,10 +245,11 @@ async fn owner_bound(
     let Some(node_id) = node_id else {
         return false;
     };
-    matches!(
-        run_recorded(pool, node_id, decision_id).await,
-        Ok(Some(run)) if run.is_empty() || run == RUN_FAILED || run == RUN_OWNER
-    )
+    match run_recorded(pool, node_id, decision_id).await {
+        Ok(Some(run)) => run.is_empty() || run == RUN_FAILED || run == RUN_OWNER,
+        Ok(None) => aged,
+        Err(_) => false,
+    }
 }
 
 /// PURE: the delay before the next delivery attempt, given the attempts made so far.
@@ -326,7 +329,8 @@ pub async fn scan(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<usize> 
             age >= Span::seconds(DECISION_SETTLE_SECS)
                 && age <= Span::seconds(DECISION_MAX_AGE_SECS)
         });
-        if !in_window || !owner_bound(pool, node_id.as_deref(), &decision, &question).await {
+        let aged = super::stale_rollup::past_grace(&at, now);
+        if !in_window || !owner_bound(pool, node_id.as_deref(), &decision, &question, aged).await {
             continue;
         }
         let Ok(Some(job)) = store::load(pool, &tree_id).await else {
@@ -731,6 +735,18 @@ mod tests {
 
         assert_eq!(scan(&pool, at() + Span::seconds(120)).await.unwrap(), 0);
         assert!(rows(&pool).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_decision_no_run_picked_up_wakes_after_the_grace_and_a_live_run_never_does() {
+        let pool = crate::testdb::fresh_pool().await;
+        seed(&pool, "t1", "open", &[], Some("sess-1")).await;
+        decision(&pool, "d-1", "land failed 5 times", AT).await;
+        decision(&pool, "d-2", "which way?", AT).await;
+        run_result(&pool, "d-2", "42").await;
+        assert_eq!(scan(&pool, at() + Span::seconds(120)).await.unwrap(), 0);
+        assert_eq!(scan(&pool, at() + Span::seconds(360)).await.unwrap(), 1);
+        assert_eq!(rows(&pool).await.len(), 1);
     }
 
     #[tokio::test]

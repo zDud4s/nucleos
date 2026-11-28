@@ -29,16 +29,28 @@ pub(super) enum Standing {
     Neutral,
 }
 
+/// How long an open decision may wait with no decision run recorded before nobody is assumed to be
+/// coming for it (runs disabled, or one that never started): then it is the owner's.
+pub(super) const UNANSWERED_GRACE_SECS: i64 = 300;
+
+/// PURE: whether a decision opened at `at` (RFC 3339) has gone `UNANSWERED_GRACE_SECS` by `now`.
+pub(super) fn past_grace(at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| {
+        now - at.with_timezone(&chrono::Utc) >= chrono::Duration::seconds(UNANSWERED_GRACE_SECS)
+    })
+}
+
 /// PURE: the standing of a branch whose decision is open. `run` is the recorded decision-run
 /// result (`None`: no run yet); `resolvable` whether the flag, the kind and the caps still allow
-/// one.
-pub(super) fn standing_of_open(run: Option<&str>, resolvable: bool) -> Standing {
+/// one; `aged` whether the decision is past `UNANSWERED_GRACE_SECS`.
+pub(super) fn standing_of_open(run: Option<&str>, resolvable: bool, aged: bool) -> Standing {
     match run {
         // Failed, said OWNER, or reserved and never stored: the owner keeps it.
         Some("") | Some(RUN_FAILED) | Some(RUN_OWNER) => Standing::OwnerBound,
         // A run id: in flight, its answer is about to land.
         Some(_) => Standing::Pending,
-        None if resolvable => Standing::Pending,
+        // No run yet: the tree's own only while one may still start and the grace has not run out.
+        None if resolvable && !aged => Standing::Pending,
         None => Standing::OwnerBound,
     }
 }
@@ -107,7 +119,8 @@ async fn standing_of(
     let kind = decision_kind::kind_of(&decision.question);
     let resolvable =
         auto_resolve::verdict(&config, kind, node_spent, job_spent) == Verdict::Resolve;
-    Ok(standing_of_open(run.as_deref(), resolvable))
+    let aged = past_grace(&decision.at, chrono::Utc::now());
+    Ok(standing_of_open(run.as_deref(), resolvable, aged))
 }
 
 /// Whether the stale-park rollup of `job` should reach the owner now.
@@ -143,16 +156,35 @@ mod tests {
 
     #[test]
     fn a_run_in_flight_is_pending_and_a_failed_or_owner_one_is_the_owners() {
-        assert_eq!(standing_of_open(None, true), Standing::Pending);
-        assert_eq!(standing_of_open(None, false), Standing::OwnerBound);
-        assert_eq!(standing_of_open(Some("42"), false), Standing::Pending);
+        assert_eq!(standing_of_open(None, true, false), Standing::Pending);
+        assert_eq!(standing_of_open(None, false, false), Standing::OwnerBound);
+        assert_eq!(
+            standing_of_open(Some("42"), false, false),
+            Standing::Pending
+        );
+        // A live run stays pending however old the decision is.
+        assert_eq!(standing_of_open(Some("42"), true, true), Standing::Pending);
         for result in ["", RUN_FAILED, RUN_OWNER] {
             assert_eq!(
-                standing_of_open(Some(result), true),
+                standing_of_open(Some(result), true, false),
                 Standing::OwnerBound,
                 "{result}"
             );
         }
+    }
+
+    #[test]
+    fn a_decision_no_run_has_picked_up_is_the_owners_after_the_grace() {
+        // Runs disabled (not resolvable) or enabled but never started: owner-bound once aged.
+        assert_eq!(standing_of_open(None, true, true), Standing::OwnerBound);
+        assert_eq!(standing_of_open(None, false, true), Standing::OwnerBound);
+        let at = "2026-11-28T10:00:00+00:00";
+        let t0 = chrono::DateTime::parse_from_rfc3339(at)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(!past_grace(at, t0 + chrono::Duration::seconds(120)));
+        assert!(past_grace(at, t0 + chrono::Duration::seconds(360)));
+        assert!(!past_grace("garbage", t0));
     }
 
     #[test]
@@ -190,11 +222,13 @@ mod tests {
         fx.seed_job(JOB, vec![branch], None).await;
         sqlx::query(
             "INSERT INTO decisions (id, tree_id, node_id, question, answer, origin, at, status)
-             VALUES ('d-1', ?, ?, ?, NULL, 'agent', '2026-11-24T10:00:00+00:00', 'open')",
+             VALUES ('d-1', ?, ?, ?, NULL, 'agent', ?, 'open')",
         )
         .bind(JOB)
         .bind(NODE)
         .bind(question)
+        // Fresh, so it is inside the unanswered grace whatever day the test runs.
+        .bind(chrono::Utc::now().to_rfc3339())
         .execute(&fx.state.pool)
         .await
         .unwrap();
