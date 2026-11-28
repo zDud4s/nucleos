@@ -546,6 +546,15 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   # filter names the module, so a new guard wired there is picked up with no edit here, and an
   # empty match makes nextest exit non-zero ("no tests to run"): the pre-step cannot pass vacuously.
   # Without nextest (CI, a fresh machine) the gate is what it was, plus the same pre-step.
+  #
+  # Windows: test processes use <dev home>\scratch\test-tmp (Defender-excluded), not %TEMP%. TMPDIR is
+  # for Git's MSYS tools. Same dir as `space_free_tempdir` (core/src/execution/git_exec.rs).
+  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*)
+    test_tmp="${NUCLEOS_DEV_HOME:-C:/nucleos-dev}/scratch/test-tmp"
+    if mkdir -p "$test_tmp" 2>/dev/null && test_tmp="$(cd "$test_tmp" && pwd -W 2>/dev/null)" && [ -n "$test_tmp" ]; then
+      export TEMP="$test_tmp" TMP="$test_tmp" TMPDIR="$test_tmp" NUCLEOS_TEST_TMP_SET=1
+    fi ;;
+  esac
   if cargo nextest --version >/dev/null 2>&1; then
     gate_threads nextest
     if [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" = 1 ]; then gate_ff=--no-fail-fast; else gate_ff=--max-fail=1; fi
