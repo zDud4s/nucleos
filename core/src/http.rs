@@ -26742,9 +26742,9 @@ mod tests {
         api_token_request(state.clone(), "POST", uri, "test-token", body).await
     }
 
-    /// `GET /analytics/devtime/actions`: one entry per configured pair (the defaults: inject D3 and
-    /// D6, propose F1 and F2), a pair with no row in shadow, a stored row's mode and owner shown, and
-    /// a zeroed report (never a 500) for a pair without decisions.
+    /// `GET /analytics/devtime/actions`: one entry per configured pair (here the default config's), a
+    /// pair with no row in shadow, a stored row's mode and owner shown, and a zeroed report (never a
+    /// 500) for a pair without decisions.
     #[tokio::test]
     async fn analytics_devtime_actions_lists_every_pair_with_its_state_and_report() {
         // The route reads the `devtime` document from the settings snapshot: own it, empty, so the
@@ -26769,16 +26769,21 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(
-            keys,
-            [
-                ("inject", "D3"),
-                ("inject", "D6"),
-                ("propose", "F1"),
-                ("propose", "F2")
-            ],
-            "{body}"
+        // No stored document, so the route reads the default config: map order (inject, then
+        // propose), rule ids in configured order.
+        let cfg = crate::config::DevtimeConfig::default();
+        let expected: Vec<_> = cfg
+            .actions
+            .pairs
+            .iter()
+            .flat_map(|(action, rules)| rules.iter().map(move |r| (action.as_str(), r.as_str())))
+            .collect();
+        // Non-empty, and the two pairs read by index below come first.
+        assert!(
+            expected.starts_with(&[("inject", "D3"), ("inject", "D6")]),
+            "{expected:?}"
         );
+        assert_eq!(keys, expected, "{body}");
         assert_eq!(pairs[0]["mode"], "live", "{body}");
         assert_eq!(pairs[0]["changed_by"], "owner", "{body}");
         assert_eq!(pairs[0]["since"], "2026-10-01T00:00:00.000Z", "{body}");
