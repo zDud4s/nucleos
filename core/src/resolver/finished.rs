@@ -3,6 +3,7 @@
 //! of a refusal. Each answers one question and writes nothing but the announcement.
 
 use super::Finished;
+use crate::execution::land::RESOLUTION_FAILED_KIND;
 
 /// The first 8 characters of a commit id, enough to tell one head from the next in a sentence.
 pub(super) fn short_head(head: &str) -> &str {
@@ -15,12 +16,11 @@ pub(super) fn short_head(head: &str) -> &str {
 /// so it survives a daemon restart, which empties the in-memory brake in `land_finished`. A failed
 /// lookup announces anyway: a repeated line costs less than a silent one.
 pub(super) async fn announce_once(pool: &sqlx::SqlitePool, summary: &str) {
-    let kind = crate::execution::land::RESOLUTION_FAILED_KIND;
     let already: Result<bool, sqlx::Error> = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM feed WHERE kind = ?1 AND summary = ?2)
              OR EXISTS (SELECT 1 FROM pending_notifications WHERE kind = ?1 AND summary = ?2)",
     )
-    .bind(kind)
+    .bind(RESOLUTION_FAILED_KIND)
     .bind(summary)
     .fetch_one(pool)
     .await;
@@ -31,7 +31,9 @@ pub(super) async fn announce_once(pool: &sqlx::SqlitePool, summary: &str) {
             tracing::warn!(%error, "resolver: could not check whether a resolution was announced");
         }
     }
-    if let Err(error) = crate::integrations::notify::deliver_or_defer(pool, kind, summary).await {
+    if let Err(error) =
+        crate::integrations::notify::deliver_or_defer(pool, RESOLUTION_FAILED_KIND, summary).await
+    {
         tracing::warn!(%error, "resolver: could not notify about a failed resolution");
     }
 }
