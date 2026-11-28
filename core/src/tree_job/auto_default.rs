@@ -364,42 +364,45 @@ async fn apply_one(state: &AppState, row: Expired) -> Result<(), String> {
 // how a stalled-tree question ends up with the owner after its decision run failed.
 
 const DECISION_RUN: &str = "decision_run";
-const RUN_FAILED: &str = "failed";
+pub(super) const RUN_FAILED: &str = "failed";
 /// An answer is appended to a prompt: keep it a directive, not an essay.
 const MAX_ANSWER_CHARS: usize = 4000;
 /// The standing mandate every decision run carries.
 const MANDATE: &str = "develop this spec until it is done";
 
-/// The kind of a question, read from its wording (`decisions` has no kind column). Anything not
-/// recognised as owner-only is `ordinary`.
+/// The kind of a question (`decisions` has no kind column): the tag its call site gave it, else
+/// the wording of its HEADER (never the appended handoff). Anything not recognised as owner-only is
+/// `ordinary`. See `decision_kind`.
 pub(super) fn classify(question: &str) -> &'static str {
-    let lower = question.to_lowercase();
-    if lower.contains("nucleos.tests.yaml") || lower.contains("scripts/gates.sh") {
-        "governance_file"
-    } else if lower.contains("widen") && lower.contains("path") {
-        "widen_paths"
-    } else if lower.contains("budget") {
-        "budget_raise"
-    } else if lower.contains("ticket #") || lower.contains("pick an owner") {
-        "ticket_ownership"
-    } else {
-        "ordinary"
-    }
+    super::decision_kind::kind_of(question)
 }
 
-/// The prompt of a decision run.
+/// The reply that sends a decision to the owner (see `decision_kind::wants_owner`).
+pub(super) const RUN_OWNER: &str = "owner";
+
+/// The prompt of a decision run. `spec_path` is the spec or plan the tree is finishing, when its
+/// goal names one.
 pub(super) fn decision_prompt(
     goal: &str,
     node_id: &str,
     branch_state: &str,
     question: &str,
+    spec_path: Option<&str>,
 ) -> String {
+    let spec = super::autonomy_rules::spec_line(spec_path);
+    let question = super::decision_kind::strip_tag(question);
     format!(
         "You are the orchestrator of a NucleOS tree, deciding for the owner. Standing mandate: \
-         {MANDATE}.\n\nTree goal: {goal}\nNode: {node_id}\nBranch state: {branch_state}\n\n\
+         {MANDATE}.\n\nTree goal: {goal}\n{spec}\nNode: {node_id}\nBranch state: {branch_state}\n\n\
          Question the tree is stuck on:\n{question}\n\n\
-         Decide it yourself from the goal and the state. Do not edit anything. Reply with the \
-         answer only: a short, concrete instruction for the node, no preamble."
+         Answer from the spec and repo state. Do not edit anything. Reply with the answer only: a \
+         short, concrete instruction for the node, no preamble. Only reply OWNER (the single word, \
+         then one line saying why) if the answer would change the spec's scope, needs an \
+         irreversible outward action, or edits a governance file (nucleos.tests.yaml, \
+         scripts/gates.sh, core/Cargo.toml, a bundle skill). A prerequisite that lives on a sibling \
+         branch that has not landed is not the owner's: tell the node to wait for that branch, not \
+         to reimplement it. Tests red outside the node's diff are pre-existing: tell it to \
+         continue."
     )
 }
 
@@ -454,7 +457,7 @@ pub(super) async fn decision_run_tick(state: &AppState) {
     }
 }
 
-async fn run_recorded(
+pub(super) async fn run_recorded(
     pool: &SqlitePool,
     node_id: &str,
     decision_id: &str,
@@ -492,7 +495,7 @@ async fn set_run_result(
 /// Self-answers so far for a node or a job: answered with origin `auto`/`driver`, plus every
 /// decision that ever got a decision-run row, whatever its result or status. A run that failed or
 /// whose decision went obsolete still cost plan, so it stays in the budget.
-async fn runs_spent(
+pub(super) async fn runs_spent(
     pool: &SqlitePool,
     column: &'static str,
     value: &str,
@@ -523,7 +526,7 @@ async fn decision_run_step(
         .map_err(|e| e.to_string())?;
     match recorded.as_deref() {
         // Failed, or reserved and never stored: the owner keeps it.
-        Some("") | Some(RUN_FAILED) => Ok(()),
+        Some("") | Some(RUN_FAILED) | Some(RUN_OWNER) => Ok(()),
         Some(run_id) => collect_decision_run(state, id, node_id, run_id).await,
         None => launch_decision_run(state, id, tree_id, node_id, question).await,
     }
@@ -587,7 +590,14 @@ async fn launch_decision_run(
             || "no branch".to_owned(),
             |branch| format!("{} is {}", branch.name, branch.state),
         );
-    let text = decision_prompt(&job.goal, node_id, &branch_state, question);
+    let spec_path = super::autonomy_rules::spec_path_from_goal(&job.goal);
+    let text = decision_prompt(
+        &job.goal,
+        node_id,
+        &branch_state,
+        question,
+        spec_path.as_deref(),
+    );
     // "shadow" is plan-only: no worktree, no edits.
     let started = crate::execution::runs::create_run_inner(
         state,
@@ -655,6 +665,18 @@ async fn collect_decision_run(
     else {
         return set_run_result(pool, node_id, id, RUN_FAILED).await;
     };
+    // The run said the answer is the owner's (scope change, irreversible outward action, governance
+    // file), or it would edit a governance file the question was about: the owner keeps it.
+    let question = decisions::get(pool, id)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|decision| decision.question)
+        .unwrap_or_default();
+    if super::decision_kind::wants_owner(&answer)
+        || super::decision_kind::governance_in_play(&question, &answer)
+    {
+        return set_run_result(pool, node_id, id, RUN_OWNER).await;
+    }
     // `resolve_decision` re-checks the flag and the caps against answered rows.
     match resolve::resolve_decision(state, id, "ordinary", &answer, resolve::Origin::Auto).await {
         Ok(resolve::Outcome::Resolved(_) | resolve::Outcome::AlreadyDecided) => Ok(()),
@@ -710,10 +732,42 @@ mod decision_run_tests {
 
     #[test]
     fn the_prompt_carries_mandate_question_and_state() {
-        let text = decision_prompt("Ship B", "n7", "b1 is parked", "which way?");
+        let text = decision_prompt("Ship B", "n7", "b1 is parked", "which way?", None);
         for part in [MANDATE, "Ship B", "n7", "b1 is parked", "which way?"] {
             assert!(text.contains(part), "{part}");
         }
+        assert!(text.contains("Spec: none"), "{text}");
+    }
+
+    #[test]
+    fn the_prompt_carries_the_spec_path_and_the_owner_escape() {
+        let goal = "Finish the spec at C:/state/specs/2026-x.md (Title). Make every one true.";
+        let spec = crate::tree_job::autonomy_rules::spec_path_from_goal(goal);
+        let text = decision_prompt(goal, "n7", "b1 is parked", "which way?", spec.as_deref());
+        assert!(text.contains("Spec: C:/state/specs/2026-x.md"), "{text}");
+        assert!(
+            text.contains("Answer from the spec and repo state"),
+            "{text}"
+        );
+        for part in [
+            "OWNER",
+            "change the spec's scope",
+            "irreversible outward action",
+            "governance file",
+        ] {
+            assert!(text.contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn a_handoff_that_mentions_a_budget_is_not_owner_only() {
+        let question = "node n1 of branch api reported blocked; how should it go on?\n\n\
+                        The node's own report:\nBlocked reason: out of budget, widen the path";
+        assert_eq!(classify(question), "ordinary");
+        assert_eq!(
+            auto_resolve::verdict(&auto_resolve::Config::default(), classify(question), 0, 0),
+            auto_resolve::Verdict::Resolve
+        );
     }
 
     #[test]

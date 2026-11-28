@@ -7,11 +7,13 @@ use sqlx::SqlitePool;
 
 use super::docs_paths::owns;
 use super::driver::{Park, git, persist};
+use super::fence_scope::{self, is_shared_append_only};
 use super::model::Branch;
 use super::store::TreeJob;
+use super::tests_manifest_append;
 
-/// The file every leaf may touch, whatever its `paths`.
-const MODULE_MAP: &str = "core/MODULE_MAP.md";
+/// Feed kind of a widening the driver did itself.
+const FEED_KIND: &str = "work_tree_auto_resolve";
 /// Migrations are numbered centrally: a leaf may add one anywhere in this directory.
 const MIGRATIONS_DIR: &str = "core/migrations/";
 
@@ -57,7 +59,7 @@ pub(super) fn check_leaf_diff(
             }
             continue;
         }
-        if paths.is_empty() || file == MODULE_MAP {
+        if paths.is_empty() || is_shared_append_only(file) {
             continue;
         }
         if !paths.iter().any(|glob| owns(glob, file)) {
@@ -99,6 +101,7 @@ pub(super) async fn check_branch(
     let root = &job.manifest.project_root;
     let range = format!("{target}...{git_branch}");
     let changed = lines(&git(root, &["diff", "--name-only", &range]).await?);
+    let changed = own_changes(root, target, git_branch, &branch.paths, changed).await;
     if changed.is_empty() {
         return Ok(None);
     }
@@ -117,6 +120,69 @@ pub(super) async fn check_branch(
                 branch.name
             )
         }))
+}
+
+/// The project's default branch, the reference a stale base or a merged `master` is measured
+/// against; `None` when neither `master` nor `main` exists.
+async fn default_branch(root: &str) -> Option<&'static str> {
+    for name in ["master", "main"] {
+        if git(root, &["rev-parse", "--verify", "--quiet", name])
+            .await
+            .is_ok()
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// `changed` reduced to what the branch itself did: files identical to the default branch (they
+/// arrived with a stale base or a merged `master`) and formatter-only rewrites of out-of-path
+/// source files (the daemon's autoformat commit) are removed. Every git failure keeps the file, so
+/// the fence only ever gets more lenient on evidence.
+async fn own_changes(
+    root: &str,
+    target: &str,
+    git_branch: &str,
+    paths: &[String],
+    changed: Vec<String>,
+) -> Vec<String> {
+    if paths.is_empty() {
+        return changed;
+    }
+    let mut changed = changed;
+    if let Some(default) = default_branch(root).await
+        && let Ok(listing) = git(root, &["diff", "--name-only", default, git_branch]).await
+    {
+        let differing = lines(&listing);
+        // A file master changed after the branch left it is also listed: kept, as before.
+        changed = fence_scope::not_from_integration(&changed, &differing);
+    }
+    let mut kept = Vec::with_capacity(changed.len());
+    for file in changed {
+        let candidate = !is_shared_append_only(&file)
+            && !is_migration(&file)
+            && !paths.iter().any(|glob| owns(glob, &file));
+        if candidate && formatting_only(root, target, git_branch, &file).await {
+            continue;
+        }
+        kept.push(file);
+    }
+    kept
+}
+
+/// Whether `file` differs between the merge base with `target` and the branch in layout only.
+async fn formatting_only(root: &str, target: &str, git_branch: &str, file: &str) -> bool {
+    let Ok(base) = git(root, &["merge-base", target, git_branch]).await else {
+        return false;
+    };
+    let (Ok(before), Ok(after)) = (
+        git(root, &["show", &format!("{base}:{file}")]).await,
+        git(root, &["show", &format!("{git_branch}:{file}")]).await,
+    ) else {
+        return false;
+    };
+    fence_scope::same_modulo_format(file, &before, &after)
 }
 
 /// The fence as the driver's merge step runs it: a leaf may only merge what its declared `paths`
@@ -160,6 +226,9 @@ pub(super) async fn parked_by_fence(
             return Ok(false);
         }
     };
+    if widened_by_driver(pool, job, name, &reason).await? {
+        return Ok(false);
+    }
     // Files that came in with the base are not the branch's own doing: the driver can settle that
     // itself (merge the base, retry). Widening the paths stays with the owner.
     if from_base(job, name).await {
@@ -183,6 +252,106 @@ pub(super) async fn parked_by_fence(
         parks.push((node, reason));
     }
     Ok(true)
+}
+
+/// A small refusal nobody else owns is settled here: the files are added to the branch's paths
+/// and a feed line says so, instead of a decision that always gets the same answer. `true` when
+/// it widened (the merge may go on).
+async fn widened_by_driver(
+    pool: &SqlitePool,
+    job: &mut TreeJob,
+    name: &str,
+    reason: &str,
+) -> Result<bool, String> {
+    if reason.contains("migration whose number")
+        || !super::auto_default::Config::load(&job.manifest.project_root).enabled
+    {
+        return Ok(false);
+    }
+    let files = files_named_in(reason);
+    let Some(held) = job.manifest.branches.get(name) else {
+        return Ok(false);
+    };
+    let node_id = held.node_id.clone().unwrap_or_default();
+    let taken = super::standing_answers::owned_by_working_sibling(
+        job.manifest.branches.values(),
+        &node_id,
+        &files,
+    );
+    // The tests manifest may only gain new groups; the verdict is read off the real diff.
+    let manifest_in = files
+        .iter()
+        .any(|file| file == tests_manifest_append::MANIFEST);
+    let manifest_appends = manifest_in && manifest_only_appends(job, name).await;
+    if !tests_manifest_append::widen_ok(&files, &taken, manifest_appends)
+        || from_base(job, name).await
+    {
+        return Ok(false);
+    }
+    if let Some(held) = job.manifest.branches.get_mut(name) {
+        held.paths = fence_scope::widened(&held.paths, &files);
+        for key in [REFUSAL, DECISION, HEAD] {
+            held.extra.remove(key);
+        }
+    }
+    persist(pool, job).await?;
+    let line = fence_scope::widen_note(&job.goal, name, &files);
+    if let Err(error) = crate::feed::append(
+        pool,
+        job.project_id.as_deref(),
+        FEED_KIND,
+        &line,
+        None,
+        None,
+    )
+    .await
+    {
+        tracing::warn!(job = %job.id, %error, "could not write the fence widening feed line");
+    }
+    if manifest_appends {
+        let line = tests_manifest_append::accepted_note(&job.goal, name);
+        if let Err(error) = crate::feed::append(
+            pool,
+            job.project_id.as_deref(),
+            FEED_KIND,
+            &line,
+            None,
+            None,
+        )
+        .await
+        {
+            tracing::warn!(job = %job.id, %error, "could not write the tests manifest feed line");
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the branch's `nucleos.tests.yaml` is the merge base's plus whole new groups. Any doubt
+/// (no git branch, no target, a git failure) answers `false`: the owner keeps the question.
+async fn manifest_only_appends(job: &TreeJob, name: &str) -> bool {
+    let Some(git_branch) = job
+        .manifest
+        .branches
+        .get(name)
+        .and_then(|held| held.git_branch.as_deref())
+    else {
+        return false;
+    };
+    let Ok(target) = super::nesting::merge_target(&job.manifest, name) else {
+        return false;
+    };
+    let root = &job.manifest.project_root;
+    let Ok(base) = git(root, &["merge-base", &target, git_branch]).await else {
+        return false;
+    };
+    let file = tests_manifest_append::MANIFEST;
+    let (Ok(before), Ok(after)) = (
+        git(root, &["show", &format!("{}:{file}", base.trim())]).await,
+        git(root, &["show", &format!("{git_branch}:{file}")]).await,
+    ) else {
+        return false;
+    };
+    tests_manifest_append::appends_only(&before, &after)
 }
 
 /// The branch's head, as git names it.
@@ -259,14 +428,14 @@ pub(super) async fn regate_if_moved(
 }
 
 /// The files of `changed` the fence would call out of path (migrations and the module map aside).
-fn outside_files(paths: &[String], changed: &[String]) -> Vec<String> {
+pub(super) fn outside_files(paths: &[String], changed: &[String]) -> Vec<String> {
     if paths.is_empty() {
         return Vec::new();
     }
     changed
         .iter()
         .filter(|file| {
-            file.as_str() != MODULE_MAP
+            !is_shared_append_only(file)
                 && !is_migration(file)
                 && !paths.iter().any(|glob| owns(glob, file))
         })
