@@ -4,6 +4,8 @@ use super::*;
 
 use super::transient::account_park::{self, relaunch_after_limit};
 
+mod route_report;
+
 /// Releases a run's abort handle when its task ends — by returning, by panicking, or by being
 /// aborted, including aborted before its first poll, when the task drops its captured state without
 /// running a line of the body.
@@ -498,10 +500,10 @@ pub(super) fn spawn_run(
     // ends. Read before `resolve` takes the query. A run neither judges — a plan, a review, an
     // ad-hoc run — reports on its own exit instead (`route_advice::outcome_at_run_end`).
     // (`judged_by_a_job_gate` also covers a node whose answer a validator will check: C2 `judged_later`.)
-    let judged_by_a_gate = !matches!(gate_config, GateConfig::NotConfigured)
-        || route
-            .as_ref()
-            .is_some_and(crate::models::route_advice::judged_by_a_job_gate);
+    let job_gate_will_judge = route
+        .as_ref()
+        .is_some_and(crate::models::route_advice::judged_by_a_job_gate);
+    let judged_by_a_gate = !matches!(gate_config, GateConfig::NotConfigured) || job_gate_will_judge;
 
     spawn_registered(state, id, async move {
         // The router is asked HERE, inside the run's own task and before its first attempt, so
@@ -926,20 +928,22 @@ pub(super) fn spawn_run(
                     // its own exit; otherwise what a failed CLI says about its infrastructure.
                     // `route_advice::outcome_at_run_end` holds the rule. Detached: the report
                     // never delays the handoff or the sweep below.
-                    if terminal_write_won
-                        && let Some((decision_id, router)) = &route_decision
-                        && let Some(outcome) = crate::models::route_advice::outcome_at_run_end(
-                            terminal_status,
-                            o.exit_code,
-                            &o.stdout,
-                            gate_outcome.as_ref(),
-                            judged_by_a_gate,
-                        )
-                    {
-                        crate::models::route_advice::report_detached(
-                            std::sync::Arc::clone(router),
-                            decision_id.clone(),
-                            outcome,
+                    // A run this says nothing about, and no job gate will, is left to what devtime's
+                    // marks verified; one or the other, never both.
+                    if terminal_write_won && let Some((decision_id, router)) = &route_decision {
+                        route_report::at_run_end(
+                            &pool,
+                            router,
+                            decision_id,
+                            crate::models::route_advice::outcome_at_run_end(
+                                terminal_status,
+                                o.exit_code,
+                                &o.stdout,
+                                gate_outcome.as_ref(),
+                                judged_by_a_gate,
+                            ),
+                            job_gate_will_judge,
+                            o.session_id.as_deref().unwrap_or(&session_id),
                         );
                     }
                     // Taken before `gate_outcome` is consumed by the feed `match` below.

@@ -834,6 +834,8 @@ async fn daemon_main() -> std::process::ExitCode {
     // Voice and the browser panel start turns through this hook; `nucleos-core` cannot name the
     // assistant. The slot is shared by every clone of the state, so installing it here covers them all.
     assistant::install_turns(&state);
+    // Likewise the run-end path's report of what devtime verified.
+    devtime::actions::run_end::install();
 
     let app = http::build_router(state.clone());
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", daemon_client::port())).await {
