@@ -1137,13 +1137,38 @@ pub async fn post_verify_status(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
     Json(args): Json<StatusArgs>,
-) -> Result<Json<Ticket>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let caller = Caller::from_scope(&scope).ok_or_else(|| {
         (
             StatusCode::FORBIDDEN,
             "this key cannot read verification".to_owned(),
         )
     })?;
+    let ticket = status_ticket(&state, caller, args).await?;
+    let mut body = serde_json::to_value(&ticket).map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not render the ticket: {error}"),
+        )
+    })?;
+    // Queue depth rides along so a reader can tell a slow queue from a stuck ticket. Best effort:
+    // a failed read leaves the ticket as it was.
+    match verify_runs::queue_depth(&state.pool, chrono::Utc::now().timestamp_millis()).await {
+        Ok(depth) => {
+            if let (Some(map), Ok(depth)) = (body.as_object_mut(), serde_json::to_value(depth)) {
+                map.insert("queue".to_owned(), depth);
+            }
+        }
+        Err(error) => tracing::warn!(%error, "could not read the verify queue depth"),
+    }
+    Ok(Json(body))
+}
+
+async fn status_ticket(
+    state: &AppState,
+    caller: Caller,
+    args: StatusArgs,
+) -> Result<Ticket, (StatusCode, String)> {
     // 404 rather than 403 for another run's ticket, so a run cannot learn which ids exist.
     let not_found = || (StatusCode::NOT_FOUND, format!("no ticket {}", args.ticket));
     // Access is checked before waiting, so a refused caller is not held for the whole wait first.
@@ -1162,7 +1187,7 @@ pub async fn post_verify_status(
     {
         Some((ticket, _)) => {
             mark_seen(&state.pool, caller, &ticket).await;
-            Ok(Json(ticket))
+            Ok(ticket)
         }
         None => Err(not_found()),
     }

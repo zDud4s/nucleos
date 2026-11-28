@@ -8269,8 +8269,11 @@ mod tests {
         let app = test_router(state.clone());
         let decision = run_git_decision(&app, run_id, "git -C . merge --no-ff feat/tree").await;
         assert_eq!(decision.decision, "deny", "{}", decision.reason);
+        // Refused earlier now, by the node checkout guard (ticket #44).
         assert!(
-            decision.reason.contains("autonomous tree job"),
+            decision
+                .reason
+                .contains("its HEAD is the integration branch"),
             "{}",
             decision.reason
         );

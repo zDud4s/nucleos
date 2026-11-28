@@ -174,7 +174,12 @@ pub fn branch_admission(
             (layer_cost_gb(manifest, &branch.layer) - size).max(0.0)
         })
         .sum();
-    let live = live_code_branches(manifest).count();
+    // A branch whose gate waits out a load backoff runs nothing for up to hours (the ticket is
+    // over, the next one not yet submitted): it still grows on disk (counted above) but does not
+    // hold a slot, or a gate re-measuring under load starves every other start.
+    let live = live_code_branches(manifest)
+        .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
+        .count();
     let mut reasons = Vec::new();
     let capped = live >= max_live_branches;
     if capped {
@@ -1589,6 +1594,22 @@ mod tests {
         let admission = admit(&manifest, PLENTY_GB, &[]);
 
         assert_refused_naming(&admission, "max_live_branches");
+    }
+
+    #[test]
+    fn a_branch_waiting_out_a_gate_load_backoff_holds_no_slot() {
+        let until = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+        let mut branches = live_branches(CAP, "gating", CORE);
+        branches[0]
+            .extra
+            .insert(super::super::retry::GATE_LOAD_WAITS.to_owned(), json!(1));
+        branches[0].extra.insert(
+            super::super::retry::GATE_BACKOFF_UNTIL.to_owned(),
+            json!(until),
+        );
+        let manifest = manifest_of("tree-1", branches, &[]);
+
+        assert_admitted(&admit(&manifest, PLENTY_GB, &[]));
     }
 
     #[test]

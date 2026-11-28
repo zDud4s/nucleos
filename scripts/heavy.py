@@ -1398,6 +1398,9 @@ def drop_token_weight(directory: Path, me_ctime) -> bool:
         return False
 
 
+_FMT_LIGHT_ENTRY = {"n": 0, "mem_mb": 300.0, "run_s": 10.0, "cores": 1.0, "light": True}
+
+
 def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: str,
                    warm: bool) -> bool:
     """Start a proven-small class without a token while the budget is full. On True the run
@@ -1406,17 +1409,22 @@ def try_light_lane(directory: Path, rec: dict, argv: list[str], verdict, kind: s
     which leaves the request in the ordinary queue. The light lane is not disk-gated: it only
     runs proven-small, non-build classes, which write little."""
     try:
-        if warm or kind == "cargo" or _is_cargo(argv):
+        # `cargo fmt` is the one cargo command admitted: it needs no target dir (it leases no
+        # slot) and runs a few seconds, but behind suites it timed out leaf agents on the token.
+        fmt = _cargo_subcommand(argv) == "fmt"
+        if warm or (not fmt and (kind == "cargo" or _is_cargo(argv))):
             return False
-        if verdict is not None and getattr(verdict, "kind", None) == "cargo":
+        if not fmt and verdict is not None and getattr(verdict, "kind", None) == "cargo":
             return False
         hc = _cost_mod()
         cls = rec.get("cls")
         if hc is None or not hc.light_enabled() or not isinstance(cls, str) or not cls:
             return False
-        if cls.split("|", 1)[0] == "cargo":
+        if not fmt and cls.split("|", 1)[0] == "cargo":
             return False
         entry = hc.light_entry(hc.load_light(directory), cls)
+        if entry is None and fmt:
+            entry = dict(_FMT_LIGHT_ENTRY)  # nothing learned yet: rustfmt is small by nature
         if entry is None:
             return False
         p = hc.probe()
@@ -2682,6 +2690,70 @@ def with_target_dir(argv: list[str], td: str) -> list[str] | None:
     return None
 
 
+def _own_profile(environ) -> str:
+    return (environ.get("USERPROFILE") or os.path.expanduser("~")).replace("\\", "/").rstrip("/")
+
+
+_PROFILE_PATH_RE = re.compile(
+    r"[A-Za-z]:[\\/]+Users[\\/]+(?P<user>[^\\/\s\"']+)(?P<rest>(?:[\\/][^\s\"']*)?)", re.I)
+
+
+def _rehome(value: str, own: str) -> tuple[str, bool]:
+    """Rewrite every `X:/Users/<other>/...` path in one string to the current profile."""
+    changed = False
+
+    def sub(m):
+        nonlocal changed
+        if m.group(0).replace("\\", "/").lower().startswith(own.lower() + "/"):
+            return m.group(0)
+        if m.group(0).replace("\\", "/").lower() == own.lower():
+            return m.group(0)
+        changed = True
+        return own + m.group("rest").replace("\\", "/")
+
+    return _PROFILE_PATH_RE.sub(sub, value), changed
+
+
+def foreign_profile_env(environ, config_path=None) -> dict:
+    """Env overrides for a user-level cargo config that names ANOTHER user's profile.
+
+    Measured 2026-11-16 (#112): `~/.cargo/config.toml` (copied between accounts) carried
+    `rustc-wrapper = C:/Users/Paulo/.../sccache.exe` and a `-B C:/Users/Paulo/.rustup/...` link
+    arg while cargo ran as Dudas; the gate died inside sccache before any crate compiled. Env
+    beats config, so the broker re-homes those paths to the current USERPROFILE: the wrapper (or
+    none, when the re-homed file is absent) and the target rustflags (CARGO_ENCODED_RUSTFLAGS).
+    Anything the caller set explicitly is left alone. Never raises: {} means "change nothing"."""
+    try:
+        import tomllib
+        own = _own_profile(environ)
+        path = Path(config_path) if config_path else (
+            Path(environ.get("CARGO_HOME") or (own + "/.cargo")) / "config.toml")
+        if not path.is_file():
+            return {}
+        cfg = tomllib.loads(path.read_text(encoding="utf-8"))
+        out: dict = {}
+        wrapper = (cfg.get("build") or {}).get("rustc-wrapper")
+        if (isinstance(wrapper, str) and "RUSTC_WRAPPER" not in environ
+                and "CARGO_BUILD_RUSTC_WRAPPER" not in environ):
+            new, changed = _rehome(wrapper, own)
+            if changed:
+                out["CARGO_BUILD_RUSTC_WRAPPER"] = new if Path(new).is_file() else ""
+        if not any(k in environ for k in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")):
+            for tbl in (cfg.get("target") or {}).values():
+                flags = tbl.get("rustflags") if isinstance(tbl, dict) else None
+                if isinstance(flags, str):
+                    flags = flags.split()
+                if not isinstance(flags, list):
+                    continue
+                fixed = [_rehome(str(f), own) for f in flags]
+                if any(c for _, c in fixed):
+                    out["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(f for f, _ in fixed)
+                    break
+        return out
+    except Exception:
+        return {}
+
+
 def env_target_dir_flag(argv, environ):
     """Turn an inherited target dir env var into a `--target-dir` flag on a direct cargo call.
 
@@ -2861,6 +2933,21 @@ def target_slots() -> int:
         return max(1, int(os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS") or 4))
     except ValueError:
         return 4
+
+
+def target_slots_source() -> str:
+    """Where `target_slots()` read its value: `default` or `env NUCLEOS_HEAVY_TARGET_SLOTS=<raw>`."""
+    raw = os.environ.get("NUCLEOS_HEAVY_TARGET_SLOTS")
+    return f"env NUCLEOS_HEAVY_TARGET_SLOTS={raw}" if raw else "default"
+
+
+def _wait_split(wait_token: float, wait_slot: float) -> dict:
+    """The wait fields of a row. `wait_token_s` stays the whole token+slot wait (readers such as
+    heavy_watch depend on it); the split names the part spent waiting for a target slot and the
+    part spent in the token queue."""
+    slot = max(0.0, min(float(wait_slot), float(wait_token)))
+    return {"wait_token_s": round(wait_token, 3), "wait_slot_s": round(slot, 3),
+            "wait_queue_s": round(max(0.0, wait_token - slot), 3)}
 
 
 def slot_dir(k: int) -> Path:
@@ -3322,6 +3409,7 @@ def append_log(row: dict, directory: Path) -> None:
     buffered text-mode writes (split at the buffer size) interleaved their rows."""
     if _SRC_STATE is not None:
         row.setdefault("src_state", _SRC_STATE)
+    row.setdefault("slots", target_slots())
     try:
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / "log.jsonl"
@@ -3639,7 +3727,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         agent = opts["agent"] or os.environ.get("NUCLEOS_HEAVY_AGENT")
         directory = state_dir()
         directory.mkdir(parents=True, exist_ok=True)
-        wait_token = wait_lock = 0.0
+        wait_token = wait_lock = wait_slot = 0.0
         cap = wait_max_s(opts["wait-max"], opts["agent"])
         if deadline is not None:
             cap = max(0.0, min(cap, deadline - time.time()))
@@ -3847,6 +3935,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                     break
                 release_token(directory)
                 holding = False
+                t_sw = time.time()
                 while not any_slot_free(directory, held_session()):
                     if time.time() - t_q >= cap:
                         sys.stderr.write(
@@ -3857,9 +3946,11 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                         lock_hash = None
                         _log_timeout(directory, agent, prio, kind, weight,
                                      wait_lock, argv, waited_on="slot",
-                                     wait_token=time.time() - t_q)
+                                     wait_token=time.time() - t_q,
+                                     wait_slot=wait_slot + time.time() - t_sw)
                         return EXIT_QUEUE_TIMEOUT
                     time.sleep(poll)
+                wait_slot += time.time() - t_sw
             wait_token = time.time() - t_q
             env = dict(os.environ)
             if light:
@@ -3877,12 +3968,14 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 lease = None
                 pool = False
                 sys.stderr.write(f"heavy: target slot lease failed: {exc}\n")
+            wait_slot += time.time() - t_s
             if pool and lease is None:
                 _release_all(directory, lock_hash, holding)
                 lock_hash = None
                 holding = False
                 _log_timeout(directory, agent, prio, kind, weight, wait_lock, argv,
-                             waited_on="slot", wait_token=time.time() - t_s)
+                             waited_on="slot", wait_token=time.time() - t_s,
+                             wait_slot=time.time() - t_s)
                 return EXIT_QUEUE_TIMEOUT
         if lease is not None:
             try:
@@ -3917,6 +4010,8 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 run_argv = moved[0]
                 for k in moved[1]:
                     stripped[k] = env.pop(k)
+        if env is not None and _is_cargo(argv):
+            env.update(foreign_profile_env(env))  # #112: another user's profile in the cargo config
         ff = _failfirst_plan(argv, run_argv, directory)
         run_argv = ff.run_argv
         facts = _test_facts(argv)
@@ -3933,7 +4028,7 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
             "v": LOG_VERSION, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "worktree": os.getcwd(), "agent": agent,
             "prio": prio, "eff_prio": prio, "kind": kind, "weight": weight,
-            "wait_lock_s": round(wait_lock, 3), "wait_token_s": round(wait_token, 3),
+            "wait_lock_s": round(wait_lock, 3), **_wait_split(wait_token, wait_slot),
             "token": bool(holding), "nested": nested, "in_held": in_held,
         }
         if rec.get("adm"):
@@ -4206,7 +4301,8 @@ def _record_fingerprint(directory: Path, fp, root: str, code: int, stats: dict) 
 
 
 def _log_timeout(directory, agent, prio, kind, weight, waited, argv, *,
-                 waited_on: str = "lock", wait_token: float = 0.0) -> None:
+                 waited_on: str = "lock", wait_token: float = 0.0,
+                 wait_slot: float = 0.0) -> None:
     """A run that gave up waiting still leaves a row, so `report` counts the exit 75.
 
     `waited` is the lock wait (`wait_lock_s`); `wait_token` is the token/slot wait
@@ -4215,7 +4311,7 @@ def _log_timeout(directory, agent, prio, kind, weight, waited, argv, *,
         "v": LOG_VERSION, "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "worktree": os.getcwd(), "agent": agent, "prio": prio, "eff_prio": prio,
         "kind": kind, "weight": weight, "wait_lock_s": round(waited, 3),
-        "wait_token_s": round(wait_token, 3),
+        **_wait_split(wait_token, wait_slot),
         "run_s": 0.0, "compiled": False, "fp_hit": False, "fp_miss": False,
         "exit": EXIT_QUEUE_TIMEOUT, "waited_on": waited_on, "argv0": argv[0], "argv": _log_argv(argv),
     }, directory)
@@ -4390,7 +4486,7 @@ def cmd_status() -> int:
         print(text)
     try:
         n = target_slots()
-        print(f"target slots: {n}  root: {_td_root()}")
+        print(f"target slots: {n} (source: {target_slots_source()})  root: {_td_root()}")
         for k in range(1, n + 1):
             rec = _read_slot(d, k)
             who = (f"pid={rec.get('pid')} worktree={rec.get('worktree')}" if _slot_busy(rec)

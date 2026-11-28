@@ -532,6 +532,23 @@ async fn release(pool: &SqlitePool, row: &QueueRow) {
     .await;
 }
 
+/// Longest stretch of an error's own text a `model` failure keeps.
+pub(crate) const MODEL_ERROR_MAX_CHARS: usize = 200;
+
+/// What a failed model call stores: the `io::ErrorKind`, then the first
+/// [`MODEL_ERROR_MAX_CHARS`] characters of the error's text (control characters become spaces).
+/// The text comes from the runner or the CLI (`exit code N: <stderr>`); no prompt or dossier text
+/// is ever interpolated here.
+pub(crate) fn model_error_message(error: &std::io::Error) -> String {
+    let text: String = error
+        .to_string()
+        .chars()
+        .take(MODEL_ERROR_MAX_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("{:?}: {text}", error.kind())
+}
+
 /// Record a failed attempt: back to `pending` with a backoff, or `failed` once the attempts are
 /// spent. `message` is a category word or an error kind, never dossier or answer text.
 async fn fail(
@@ -984,7 +1001,7 @@ pub async fn process_one_with(
                 release(pool, &row).await;
                 return;
             }
-            fail(pool, &row, "model", &format!("{:?}", error.kind()), now).await;
+            fail(pool, &row, "model", &model_error_message(&error), now).await;
             return;
         }
     };
@@ -1145,6 +1162,35 @@ mod tests {
         assert_eq!(raw_item_count("```json\n[1, 2]\n```"), 2);
         assert_eq!(raw_item_count("```\n[1]\n```"), 1);
         assert_eq!(raw_item_count("not an array"), 0);
+    }
+
+    #[test]
+    fn model_error_message_keeps_the_kind_and_a_bounded_clip_of_the_text() {
+        use super::{MODEL_ERROR_MAX_CHARS, model_error_message};
+        let long = format!("provider said no: {}", "x".repeat(5_000));
+        let error = std::io::Error::new(std::io::ErrorKind::TimedOut, long.clone());
+        let got = model_error_message(&error);
+        assert!(got.starts_with("TimedOut: provider said no: "), "{got}");
+        assert!(got.contains(&long[..MODEL_ERROR_MAX_CHARS]), "{got}");
+        assert!(!got.contains(&long[..MODEL_ERROR_MAX_CHARS + 1]), "{got}");
+        assert_eq!(
+            got.chars().count(),
+            "TimedOut: ".chars().count() + MODEL_ERROR_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn model_error_message_clips_on_a_char_boundary_and_drops_control_characters() {
+        use super::{MODEL_ERROR_MAX_CHARS, model_error_message};
+        let text = format!("line one\nline two {}", "é".repeat(MODEL_ERROR_MAX_CHARS));
+        let error = std::io::Error::other(text);
+        let got = model_error_message(&error);
+        assert!(!got.contains('\n'), "{got}");
+        assert!(got.starts_with("Other: line one line two "), "{got}");
+        assert_eq!(
+            got.chars().count(),
+            "Other: ".chars().count() + MODEL_ERROR_MAX_CHARS
+        );
     }
 
     /// One `distill_queue` row as the tests read it back:

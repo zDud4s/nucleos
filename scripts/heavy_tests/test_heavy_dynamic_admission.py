@@ -318,6 +318,10 @@ class Pure(unittest.TestCase):
         self.addCleanup(patcher.stop)
         for k in keys:
             os.environ.pop(k, None)
+        # An empty state dir: the host's real config.json (max_jobs) must not leak in.
+        empty = tempfile.mkdtemp(prefix="heavy-dyn-cfg-")
+        self.addCleanup(shutil.rmtree, empty, True)
+        os.environ["NUCLEOS_HEAVY_DIR"] = empty
         spec = importlib.util.spec_from_file_location("heavy_cost_dyn_under_test", COST)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)

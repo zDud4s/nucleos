@@ -98,7 +98,9 @@ const FORWARDED: Record<string, Record<string, string[]>> = {
   "feed.rs": { kind: [] },
   "execution/job/spawn.rs": { kind: [] },
   "integrations/notify.rs": { kind: [] },
-  "execution/runner/auth_watch.rs": { kind: ["run_on_api_key", "run_on_subscription", "run_rate_limited"] },
+  "execution/runner/auth_watch.rs": {
+    kind: ["run_on_api_key", "run_on_subscription", "run_rate_limited", "run_auth_refused"],
+  },
   // `fail_provisioning` also writes `feed_kind_for("worktree_provision_failed", ..)`, bound to a local `kind`.
   "execution/runs/spawn.rs": {
     kind: ["shadow_run_completed", "worktree_run_completed", "worktree_provision_failed"],

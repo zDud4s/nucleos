@@ -8,7 +8,8 @@
 //! the owner is asked, through an ownerless decision, to pick an owner or close it. The cap counts
 //! every row of the key, closed ones included, so a problem that keeps coming back is not relaunched
 //! forever. `master-red`, `migration:` and `direct-write:` tickets have their own owners and are never
-//! touched here.
+//! touched here. Nor is a ticket whose tree job `ticket-<id>-<k>` has not finished, whatever its claim
+//! says.
 //!
 //! A launch is a single flight on `launch_attempts`: the attempt is counted before the launcher runs,
 //! and a launch that fails still counts.
@@ -23,6 +24,7 @@ use sqlx::SqlitePool;
 
 use super::competence;
 use super::store;
+use super::store::assignment::reserved_tree;
 use super::{MASTER_RED_KEY, Status, TaskRow};
 use crate::execution::wave::stamp;
 use crate::state::AppState;
@@ -244,13 +246,36 @@ async fn step(
     if !auto_launchable(task.key.as_str()) {
         return Ok(());
     }
+    // A tree still working on the ticket outlives the claim of the node run that held it (the sweep
+    // reopens it): neither launch another one nor park.
+    let mut conn = pool.acquire().await?;
+    let reserved = reserved_tree(&mut conn, task.id).await?;
+    drop(conn);
+    if reserved.is_some() {
+        return Ok(());
+    }
     let history = key_history(pool, &task, now).await?;
     let declined = all_declined(pool, &task, now).await?;
     match due(&task, &history, declined, now) {
         Due::No => Ok(()),
+        // The claim lapses when its holder (a session lease, a run) ends, but the tree it was
+        // launched as may still be running (mid-merge, say): no second tree for the same ticket.
+        Due::Launch if ticket_tree_is_live(pool, task.id).await? => Ok(()),
         Due::Launch => launch(pool, launcher, &task, now).await,
         Due::Park => park(pool, &task, now).await,
     }
+}
+
+/// Whether a tree launched for ticket `id` (`ticket-<id>-<attempt>`) has not finished yet. Every end
+/// of a tree (landing, abandon, held) sets its state to `finished`.
+async fn ticket_tree_is_live(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
+    let found: i64 =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tree_jobs WHERE id GLOB ? AND state != ?)")
+            .bind(format!("ticket-{id}-[0-9]*"))
+            .bind(crate::tree_job::model::JOB_TERMINAL_STATE)
+            .fetch_one(pool)
+            .await?;
+    Ok(found != 0)
 }
 
 /// Counts the attempt first (compare-and-swap on the count read with the row: a second tick that read
@@ -793,6 +818,40 @@ mod tests {
         );
     }
 
+    async fn insert_tree(pool: &SqlitePool, id: &str, state: &str) {
+        sqlx::query(
+            "INSERT INTO tree_jobs (id, root_node_id, goal, state, manifest, created_at, updated_at)
+             VALUES (?, ?, 'g', ?, '{}', 't', 't')",
+        )
+        .bind(id)
+        .bind(format!("root-{id}"))
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_open_ticket_whose_tree_is_still_running_is_not_launched_again() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        insert_tree(&pool, &format!("ticket-{id}-1"), "running").await;
+        // A tree of another ticket whose id shares the prefix digits does not count.
+        insert_tree(&pool, &format!("ticket-{id}9-1"), "running").await;
+        let launcher = FakeLauncher::default();
+        tick(&pool, &launcher, t0()).await.unwrap();
+        assert!(launcher.calls().is_empty());
+        assert_eq!(task(&pool, id).await.launch_attempts, 0);
+        // Once the tree finished without landing, the ticket launches again.
+        sqlx::query("UPDATE tree_jobs SET state = 'finished' WHERE id = ?")
+            .bind(format!("ticket-{id}-1"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &launcher, t0() + mins(1)).await.unwrap();
+        assert_eq!(launcher.calls(), [(id, LaunchKind::Leaf, 1)]);
+    }
+
     #[tokio::test]
     async fn two_ticks_in_the_same_second_launch_once() {
         let pool = crate::testdb::fresh_pool().await;
@@ -969,6 +1028,48 @@ mod tests {
         assert_eq!(back_row.parked_at, Some(stamp(t0())));
         assert_eq!(back_row.launch_attempts, 0, "no third launch");
         assert_eq!(task(&pool, fresh).await.parked_at, None);
+    }
+
+    #[tokio::test]
+    async fn a_ticket_with_an_unfinished_tree_is_neither_launched_nor_parked() {
+        let pool = crate::testdb::fresh_pool().await;
+        let due = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        // The same, with the launch cap spent: the next decision would be parking.
+        let capped = open_ticket(&pool, "file:core/c.rs", t0() - mins(60)).await;
+        sqlx::query("UPDATE task_claims SET launch_attempts = 2, last_launch_at = ? WHERE id = ?")
+            .bind(stamp(t0() - mins(30)))
+            .bind(capped)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for id in [due, capped] {
+            sqlx::query(
+                "INSERT INTO tree_jobs
+                     (id, root_node_id, project_id, goal, state, manifest, created_at, updated_at)
+                 VALUES (?, ?, 'alpha', 'g', 'running', '{}', 't', 't')",
+            )
+            .bind(format!("ticket-{id}-1"))
+            .bind(format!("root-{id}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let launcher = FakeLauncher::default();
+        tick(&pool, &launcher, t0()).await.unwrap();
+        assert!(launcher.calls().is_empty());
+        assert_eq!(task(&pool, due).await.launch_attempts, 0);
+        assert_eq!(task(&pool, capped).await.parked_at, None);
+        assert!(events(&pool, due).await.is_empty());
+        assert!(events(&pool, capped).await.is_empty());
+
+        sqlx::query("UPDATE tree_jobs SET state = 'finished'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &launcher, t0()).await.unwrap();
+        assert_eq!(launcher.calls(), [(due, LaunchKind::Leaf, 1)]);
+        assert_eq!(task(&pool, capped).await.parked_at, Some(stamp(t0())));
     }
 
     #[tokio::test]
