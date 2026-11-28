@@ -3114,6 +3114,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_spared_branch_node_whose_run_already_completed_is_not_relaunched_at_boot() {
+        let state = live_agent_state().await;
+        let pool = &state.pool;
+        let branch = with_node(code(BRANCH, "building"), NODE);
+        seed_elsewhere(pool, vec![branch]).await;
+        seed_run(pool, DEAD_RUN, "completed").await;
+        seed_linked_node(pool, NODE, Some(DEAD_RUN)).await;
+        save_shadow_launch(pool, NODE, KEY).await;
+        let resumed = store::resume_all(pool).await.unwrap();
+
+        let relaunched = relaunch_resumed(&state, &resumed).await;
+
+        assert!(relaunched.started.is_empty(), "{relaunched:?}");
+        assert_eq!(node_run_id(pool, NODE).await, Some(DEAD_RUN.to_string()));
+    }
+
+    #[tokio::test]
     async fn a_spared_branch_node_whose_run_died_relaunches_from_its_latest_launch() {
         let state = live_agent_state().await;
         let pool = &state.pool;
