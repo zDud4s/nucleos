@@ -87,6 +87,28 @@ async fn clear(state: &AppState, job_id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Seconds a root start refused for admission waits before its next try. A full admission book
+/// does not free up in a few seconds, and hundreds of queued roots retrying every sweep flood it.
+pub const ADMISSION_BACKOFF_SECS: i64 = 120;
+
+/// Whether `job`'s last start was refused by admission (`not admitted`) less than
+/// [`ADMISSION_BACKOFF_SECS`] before `now`: the sweep then leaves it alone.
+pub fn admission_backoff_active(job: &TreeJob, now: chrono::DateTime<Utc>) -> bool {
+    let Some(marker) = job.manifest.extra.get(MARKER) else {
+        return false;
+    };
+    if !marker["reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("not admitted"))
+    {
+        return false;
+    }
+    marker["at"]
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .is_some_and(|at| (now - at.with_timezone(&Utc)).num_seconds() < ADMISSION_BACKOFF_SECS)
+}
+
 /// One driver retry of a pending root start. Quiet while it is still refused: the reason is
 /// already on the job, so nothing is announced on every sweep.
 pub async fn retry(state: &AppState, job_id: &str) -> Result<(), String> {
@@ -102,6 +124,9 @@ pub async fn retry(state: &AppState, job_id: &str) -> Result<(), String> {
     // Past the cap `root::retry_failed_starts` asks the owner (`park_or_ask`); retrying here every
     // sweep would never let it stop, and its answer is the fresh allowance.
     if super::root::start_exhausted(&job) {
+        return Ok(());
+    }
+    if admission_backoff_active(&job, Utc::now()) {
         return Ok(());
     }
     match start(state, &job).await {
@@ -125,4 +150,58 @@ pub async fn retry(state: &AppState, job_id: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree_job::model::Manifest;
+
+    fn job_marked(reason: &str, at: &str) -> TreeJob {
+        let mut manifest = Manifest::new("j", "feat/t", "goal", "C:/p", &[]);
+        manifest.extra.insert(
+            MARKER.to_owned(),
+            json!({ "reason": reason, "since": at, "at": at }),
+        );
+        TreeJob {
+            id: "j".to_owned(),
+            root_node_id: "r".to_owned(),
+            project_id: None,
+            feature_branch: None,
+            goal: "goal".to_owned(),
+            state: "open".to_owned(),
+            manifest,
+            contract: None,
+            created_at: at.to_owned(),
+            updated_at: at.to_owned(),
+        }
+    }
+
+    fn at_time(at: &str) -> chrono::DateTime<Utc> {
+        chrono::DateTime::parse_from_rfc3339(at)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn an_admission_refusal_backs_off_then_lets_the_retry_through() {
+        let at = "2026-11-22T10:00:00+00:00";
+        let job = job_marked("the branch is not admitted: units 8/8", at);
+        let t0 = at_time(at);
+        assert!(admission_backoff_active(
+            &job,
+            t0 + chrono::Duration::seconds(5)
+        ));
+        assert!(!admission_backoff_active(
+            &job,
+            t0 + chrono::Duration::seconds(ADMISSION_BACKOFF_SECS + 1)
+        ));
+    }
+
+    #[test]
+    fn another_refusal_is_not_backed_off() {
+        let at = "2026-11-22T10:00:00+00:00";
+        let job = job_marked("git failed", at);
+        assert!(!admission_backoff_active(&job, at_time(at)));
+    }
 }

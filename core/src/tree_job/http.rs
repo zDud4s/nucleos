@@ -2289,6 +2289,16 @@ mod tests {
 
         // The floor is lowered: the next retry starts the root exactly once.
         set_floor(&repo, 0);
+        // An admission refusal backs the retry off; age the marker past that window.
+        let mut pending = loaded(&state.pool, JOB).await;
+        if let Some(marker) = pending
+            .manifest
+            .extra
+            .get_mut(crate::tree_job::root_pending::MARKER)
+        {
+            marker["at"] = json!("2000-01-01T00:00:00+00:00");
+        }
+        store::update(&state.pool, &pending).await.expect("update");
         crate::tree_job::driver::advance_job(&state, JOB).await;
 
         assert_eq!(run_rows(&state.pool).await, 1);
