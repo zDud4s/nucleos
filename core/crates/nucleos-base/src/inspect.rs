@@ -518,7 +518,7 @@ pub struct Branches {
     ///
     /// **A heuristic for this panel, and no longer `land.rs`'s own answer.** Before
     /// `core/src/land.rs` existed this WAS where a landing's target came from, and the two were the
-    /// same read; the design at `.ai/specs/2026-08-27-dono-da-arvore-principal-design.md` killed
+    /// same read; the design at `<state_dir>/specs/2026-08-27-dono-da-arvore-principal-design.md` killed
     /// that read precisely because a checkout parked on the wrong branch silently redirected every
     /// landing. `land::integration_branch` now answers from `autopilot_state.integration_branch`,
     /// declared once per project rather than read off a worktree. This function is synchronous and
