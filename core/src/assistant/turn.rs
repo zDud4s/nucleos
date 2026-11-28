@@ -499,6 +499,22 @@ pub(super) fn system_prompt_with_knowledge(
     }
 }
 
+/// Appends the project's devtime summary to the instructions, for a CLI that takes them. Per spawn,
+/// like the briefing: a kept process ignores it, and nothing is added when there is nothing to say
+/// or devtime actions are off.
+pub(super) async fn with_devtime_summary(
+    pool: &sqlx::SqlitePool,
+    cli: &str,
+    request: &mut crate::execution::runner::RunRequest,
+) {
+    if !takes_system_prompt(cli) {
+        return;
+    }
+    let block = crate::devtime::actions::summary::for_chat(pool, request.cwd.as_deref()).await;
+    request.append_system_prompt =
+        system_prompt_with_knowledge(cli, request.append_system_prompt.take(), block.as_deref());
+}
+
 /// The request a conversation's CLI is launched with, built by the turn that asks for it and by the
 /// process warmed ahead of that turn, so the two cannot come to disagree about how a conversation is
 /// spawned (a kept process is compared against [`spawn_fingerprint`] of exactly these inputs).
@@ -1043,6 +1059,7 @@ pub(super) fn spawn_assistant_turn(state: &crate::state::AppState, launch: TurnL
             cli,
             knowledge.as_deref(),
         );
+        with_devtime_summary(&pool, cli, &mut request).await;
 
         // What this turn itself wrote into the model's prompt, priced off the request that is about
         // to become an argument vector, and priced HERE because `request` is moved into `serve_turn`
