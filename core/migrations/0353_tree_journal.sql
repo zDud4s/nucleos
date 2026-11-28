@@ -25,6 +25,13 @@ CREATE INDEX tree_journal_branch ON tree_journal (tree_job_id, branch, seq);
 CREATE INDEX tree_journal_node_kind ON tree_journal (node_id, kind) WHERE node_id IS NOT NULL;
 CREATE INDEX tree_journal_at ON tree_journal (at);
 
+-- Append-only: rows can never be updated. Deletion is left open on purpose: the only delete is the
+-- `ON DELETE CASCADE` from the tree job (no pruning of tree_jobs exists outside tests today).
+CREATE TRIGGER tree_journal_no_update BEFORE UPDATE ON tree_journal
+BEGIN
+    SELECT RAISE(ABORT, 'tree_journal is append-only');
+END;
+
 -- The owner's three plain-language sentences, written at node close (nullable: old rows have none).
 ALTER TABLE work_nodes ADD COLUMN para_que_serve TEXT;
 ALTER TABLE work_nodes ADD COLUMN o_que_fez TEXT;

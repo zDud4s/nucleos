@@ -445,6 +445,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rows_are_append_only() {
+        let pool = crate::testdb::fresh_pool().await;
+        job(&pool, "t1").await;
+        append(&pool, "t1", "b", None, Kind::Launch, "daemon", "x", None)
+            .await
+            .unwrap();
+        let upd = sqlx::query("UPDATE tree_journal SET text = 'changed'")
+            .execute(&pool)
+            .await;
+        assert!(upd.is_err());
+        assert_eq!(list_tree(&pool, "t1").await.unwrap()[0].text, "x");
+    }
+
+    #[tokio::test]
     async fn last_visit_is_one_global_row() {
         let pool = crate::testdb::fresh_pool().await;
         assert_eq!(last_visit(&pool).await.unwrap(), None);
