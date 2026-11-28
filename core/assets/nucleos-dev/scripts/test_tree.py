@@ -334,6 +334,9 @@ class Prompt(CliCase):
         self.assertIn(str(ts.contract_path("root-1")).replace("\\", "/"), text)
         self.assertIn(str(ts.handoff_file("root-1", "n-5")).replace("\\", "/"), text)
         self.assertIn("Write it to", text)
+        self.assertIn("Contract used: none", text)
+        self.assertNotIn("<your node id>", text)
+        self.assertNotIn("<the root id>", text)
         self.assertEqual(Path(out["prompt_file"]).read_text(encoding="utf-8"), text)
         self.assertEqual(Path(out["prompt_file"]).parent, ts.tree_dir("root-1") / "prompts")
 
