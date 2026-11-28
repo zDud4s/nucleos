@@ -252,6 +252,19 @@ def stop_decision(payload: dict) -> dict | None:
     return None
 
 
+def start_script(cwd: str | None) -> Path:
+    """The `spec_loop.py` the prompt hook tells a session to run. The conductor hook accepts only
+    the copy under the project's `bundle_dir` (C9), so name that one when it exists; this file's own
+    path (a symlink-resolved or stale copy) can differ from it and would be refused."""
+    try:
+        candidate = nucleos_paths.bundle_dir(nucleos_paths.project_root(cwd)) / "scripts" / "spec_loop.py"
+        if candidate.is_file():
+            return candidate
+    except Exception:
+        pass
+    return Path(__file__).resolve()
+
+
 def prompt_context(payload: dict) -> str | None:
     session = payload.get("session_id")
     loops = loops_dir(payload.get("cwd"))
@@ -265,7 +278,7 @@ def prompt_context(payload: dict) -> str | None:
                 "Stop hook holds the session until it is done or legitimately parked.")
     if _SPEC_PROMPT.search(payload.get("prompt") or ""):
         return ("If this prompt asks you to work on a spec or plan (not merely to discuss one), "
-                f"open a spec loop first: `python \"{Path(__file__).resolve().as_posix()}\" start "
+                f"open a spec loop first: `python \"{start_script(payload.get('cwd')).as_posix()}\" start "
                 "<spec-path> \"<deliverable>\" ...` -- one item per deliverable the spec asks for. The Stop "
                 "hook then holds the session until every item is `- [x]`, or one is `- [!]` with "
                 "`status: blocked`, or `status: handoff` at the context ceiling, and requires the "
