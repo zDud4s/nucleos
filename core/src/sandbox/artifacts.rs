@@ -70,7 +70,8 @@ pub fn tampered_scripts<'a>(
                     ) => {}
                 Ok(_) => {
                     return Some(format!(
-                        "gate script `{word}` differs from the project root's"
+                        "gate script `{word}` differs from the project root's (compared against {})",
+                        nucleos_base::gate_trunk::compared_references(project_root, worktree)
                     ));
                 }
                 Err(error) => {

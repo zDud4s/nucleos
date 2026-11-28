@@ -32,6 +32,8 @@ const POLL: Duration = Duration::from_millis(500);
 /// Fallback cadence when nothing is in flight. Every enqueue (`submit`) and every unit finish
 /// (`Reservation::drop`) wakes the worker, so this only covers a missed wake.
 const IDLE_POLL: Duration = Duration::from_secs(30);
+/// How often the orphan reaper runs on its own, whatever `start_ready` is doing.
+const REAP_EVERY: Duration = Duration::from_secs(60);
 const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
 /// How often a unit looks again at a warm dir the sweep is removing.
 const REMOVING_POLL: Duration = Duration::from_millis(100);
@@ -400,11 +402,7 @@ impl Executor {
     pub async fn start_ready(self: &Arc<Self>) -> usize {
         let aging_ms = seconds_to_ms(self.config.aging_seconds);
         let mut started = 0;
-        match self.reap_orphans().await {
-            Ok(0) => {}
-            Ok(count) => tracing::warn!(count, "verify executor: reaped orphaned running units"),
-            Err(error) => tracing::warn!(%error, "verify executor: cannot reap orphaned units"),
-        }
+        self.reap_and_log().await;
         // Units whose asking run ended or is gone fail fast, loudly, before they take a slot.
         match verify_runs::cancel_orphaned_queued(&self.writes()).await {
             Ok(orphans) => {
@@ -954,6 +952,15 @@ async fn sweep_once(executor: Arc<Executor>, _running: Sweeping) {
 }
 
 impl Executor {
+    /// One orphan-reaper pass, logging its outcome.
+    async fn reap_and_log(&self) {
+        match self.reap_orphans().await {
+            Ok(0) => {}
+            Ok(count) => tracing::warn!(count, "verify executor: reaped orphaned running units"),
+            Err(error) => tracing::warn!(%error, "verify executor: cannot reap orphaned units"),
+        }
+    }
+
     /// How long the worker may sleep before looking again: `POLL` while anything is in flight or
     /// being removed, `IDLE_POLL` otherwise.
     fn poll_interval(&self) -> Duration {
@@ -972,6 +979,8 @@ pub async fn run_executor(executor: Arc<Executor>) {
     let first_sweep = tokio::time::Instant::now() + SWEEP_EVERY;
     let mut sweep = tokio::time::interval_at(first_sweep, SWEEP_EVERY);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut reap = tokio::time::interval_at(tokio::time::Instant::now() + REAP_EVERY, REAP_EVERY);
+    reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Rows queued before this worker existed (e.g. requeued after a restart) start now, not
     // after the first idle poll.
     executor.start_ready().await;
@@ -980,6 +989,7 @@ pub async fn run_executor(executor: Arc<Executor>) {
         tokio::select! {
             _ = executor.wake.notified() => {}
             _ = tokio::time::sleep(interval) => {}
+            _ = reap.tick() => executor.reap_and_log().await,
             _ = sweep.tick() => {
                 // A sweep still walking from the last tick is left to finish.
                 if let Some(running) = Sweeping::start(&executor) {
