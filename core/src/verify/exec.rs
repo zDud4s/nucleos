@@ -63,6 +63,40 @@ fn final_argv(prefix: &[String], argv: &[String]) -> Vec<String> {
     prefix.iter().chain(argv.iter()).cloned().collect()
 }
 
+/// The broker a cargo unit runs behind when the machine configured no `broker_prefix`: the
+/// worktree's own `scripts/heavy.py`. WHY: a test unit reaches the broker through `gates.sh`, but a
+/// bare `cargo clippy`/`cargo check` unit has no such script, so with an empty prefix it ran outside
+/// the broker's admission (RAM, cores, target slots) and never showed in `heavy.py status`
+/// (seen live 2026-11-28). `None` when argv is not cargo or the worktree ships no broker (fail open).
+fn default_broker_prefix(argv: &[String], worktree: &Path, unit: i64) -> Option<Vec<String>> {
+    if weight_of(argv, i64::MAX) != 2 || !worktree.join("scripts").join("heavy.py").is_file() {
+        return None;
+    }
+    Some(
+        ["python", "scripts/heavy.py", "--agent"]
+            .iter()
+            .map(|word| (*word).to_owned())
+            .chain([format!("verify-unit-{unit}"), "--".to_owned()])
+            .collect(),
+    )
+}
+
+/// The argv that runs a unit and whether it runs behind a broker: the configured prefix, else the
+/// default one for a cargo unit ([`default_broker_prefix`]), so every cargo unit goes through it.
+fn unit_argv(
+    prefix: &[String],
+    argv: &[String],
+    worktree: &Path,
+    unit: i64,
+) -> (Vec<String>, bool) {
+    if prefix.is_empty()
+        && let Some(default) = default_broker_prefix(argv, worktree, unit)
+    {
+        return (final_argv(&default, argv), true);
+    }
+    (final_argv(prefix, argv), !prefix.is_empty())
+}
+
 /// The exit code `scripts/heavy.py` returns when it could not even start the wrapped program.
 /// Keep in step with `EXIT_SPAWN_FAILED` in `scripts/heavy.py`.
 pub const BROKER_SPAWN_FAILED_EXIT: i32 = 71;
@@ -754,7 +788,12 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     let mut env = executor.warm_env(&claimed).await;
     env.extend(executor.gate_env(&claimed).await);
     env.extend(crate::verify::skip_clippy::env(&executor.pool, claimed.id).await);
-    let argv = final_argv(&executor.config.broker_prefix, &claimed.argv);
+    let (argv, via_broker) = unit_argv(
+        &executor.config.broker_prefix,
+        &claimed.argv,
+        Path::new(&claimed.worktree),
+        claimed.id,
+    );
     let timeout_ms = if claimed.timeout_ms > 0 {
         u64::try_from(claimed.timeout_ms).unwrap_or(u64::MAX)
     } else {
@@ -834,7 +873,7 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             ),
         }
     }
-    let (status, exit_code) = status_of(&outcome, !executor.config.broker_prefix.is_empty());
+    let (status, exit_code) = status_of(&outcome, via_broker);
     let tail = tail_of(&outcome);
     tracing::info!(
         id = claimed.id,
@@ -2248,5 +2287,43 @@ mod tests {
             strings(&["python", "heavy.py", "--", "cargo", "test"])
         );
         assert_eq!(final_argv(&[], &strings(&["git"])), strings(&["git"]));
+    }
+
+    #[test]
+    fn a_clippy_or_check_unit_carries_the_broker_prefix() {
+        let wt = tempfile::tempdir().unwrap();
+        std::fs::create_dir(wt.path().join("scripts")).unwrap();
+        std::fs::write(wt.path().join("scripts/heavy.py"), "").unwrap();
+        for sub in ["clippy", "check", "test"] {
+            let unit = strings(&["cargo", sub, "-p", "nucleos-core", "--", "-D", "warnings"]);
+            // No configured prefix: the default broker still goes in front.
+            let (argv, via) = unit_argv(&[], &unit, wt.path(), 7);
+            assert!(via);
+            assert_eq!(
+                argv[..5],
+                strings(&[
+                    "python",
+                    "scripts/heavy.py",
+                    "--agent",
+                    "verify-unit-7",
+                    "--"
+                ])[..]
+            );
+            assert_eq!(argv[5..], unit[..]);
+            // A configured prefix wins.
+            let prefix = strings(&["python", "heavy.py", "--"]);
+            let (argv, via) = unit_argv(&prefix, &unit, wt.path(), 7);
+            assert!(via);
+            assert_eq!(argv[..3], prefix[..]);
+        }
+        // Not cargo, or no broker in the worktree: unchanged.
+        let other = strings(&["bash", "scripts/gates.sh", "core"]);
+        assert_eq!(unit_argv(&[], &other, wt.path(), 1), (other.clone(), false));
+        let bare = tempfile::tempdir().unwrap();
+        let cargo = strings(&["cargo", "clippy"]);
+        assert_eq!(
+            unit_argv(&[], &cargo, bare.path(), 1),
+            (cargo.clone(), false)
+        );
     }
 }
