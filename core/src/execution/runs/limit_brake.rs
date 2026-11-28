@@ -240,9 +240,12 @@ async fn check(
         return Ok(Ok(()));
     }
     let window_start = now - Duration::hours(1);
+    // `created_at` is stored as RFC3339 text (`Utc::now().to_rfc3339()`), so a direct text
+    // compare is equivalent and lets `runs_by_created (created_at, id)` (migration 0198) serve
+    // the range instead of scanning the table.
     let recent: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM runs
-          WHERE COALESCE(runner, 'claude') != 'codex' AND datetime(created_at) > datetime(?)",
+          WHERE COALESCE(runner, 'claude') != 'codex' AND created_at > ?",
     )
     .bind(window_start.to_rfc3339())
     .fetch_one(pool)
@@ -808,6 +811,53 @@ mod tests {
         assert_eq!(gate(&pool, now, "claude", 0).await, Ok(()));
         // The cap is a ceiling on the claude count alone: three claude runs, cap 4, passes.
         assert_eq!(gate(&pool, now, "claude", 4).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn hourly_count_uses_created_at_index() {
+        use sqlx::Row;
+        let pool = crate::testdb::fresh_pool().await;
+        let rows = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM runs
+              WHERE COALESCE(runner, 'claude') != 'codex' AND created_at > ?",
+        )
+        .bind(at(2026, 7, 1, 11, 0).to_rfc3339())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let plan: Vec<String> = rows.iter().map(|r| r.get::<String, _>("detail")).collect();
+        let joined = plan.join("\n");
+        assert!(
+            joined.contains("runs_by_created") || joined.contains("runs_search_cover"),
+            "hourly count must use a created_at index: {joined}"
+        );
+        assert!(
+            !plan.iter().any(|d| d.trim() == "SCAN runs"),
+            "hourly count must not scan the table: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hourly_cap_counts_fractional_second_stamps_by_text_order() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = at(2026, 7, 1, 12, 0);
+        let window_start = now - Duration::hours(1);
+        // Real stamps come from `to_rfc3339()` and may carry a fraction.
+        let inside = window_start + Duration::seconds(1) + Duration::milliseconds(500);
+        let outside = window_start - Duration::seconds(1) + Duration::milliseconds(500);
+        for moment in [inside, outside] {
+            sqlx::query(
+                "INSERT INTO runs (prompt, status, mode, runner, created_at)
+                 VALUES ('p', 'completed', 'real', 'claude', ?)",
+            )
+            .bind(moment.to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Only the inside row counts: cap 2 passes, cap 1 refuses.
+        assert_eq!(gate(&pool, now, "claude", 2).await, Ok(()));
+        assert!(gate(&pool, now, "claude", 1).await.is_err());
     }
 
     // --- the exec ledger (claude_launches: id, at, engine, user_turn, outcome NULL|'ok'|'error') ---
