@@ -695,6 +695,73 @@ mod tests {
         assert!(!owns("shell", "shell/../core/x.rs"));
     }
 
+    /// The forced split reads only the run's node and `runs.context_fill`, never the engine, so a
+    /// Codex run over its wrap limit is refused everything but the wind-down tools exactly like a
+    /// Claude run. The fill is the one the Codex rollout mirror writes while the run works.
+    #[tokio::test]
+    async fn wind_down_denies_tools_over_the_ceiling_for_a_codex_run() {
+        let state = nucleos_core::channels::testkit::state().await;
+        let run_id = sqlx::query(
+            "INSERT INTO runs (prompt, status, mode, project_id, cwd, created_at, context_fill, model)
+             VALUES ('x', 'running', 'worktree', 'p', 'C:\\work\\repo', '2026-10-30T00:00:00Z',
+                     125000, 'gpt-5.6-terra')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let task =
+            tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_secs(60)).await });
+        state
+            .run_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run_id, task.abort_handle());
+        sqlx::query(
+            "INSERT INTO work_nodes
+               (id, project_id, root_id, depth, kind, title, goal, status, run_id, created_at,
+                updated_at)
+             VALUES ('n-codex', 'p', 'r-codex', 1, 'leaf', 't', 'g', 'running', ?,
+                '2026-10-30T00:00:00Z', '2026-10-30T00:00:00Z')",
+        )
+        .bind(run_id.to_string())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let call = |tool: &str, input: Value| PreToolUsePayload {
+            run_id,
+            tool_name: tool.to_owned(),
+            tool_input: input,
+            agent_id: None,
+            agent_type: None,
+            subagent: false,
+        };
+        let Json(denied) = wind_down_decision(
+            &state,
+            &call(
+                "Edit",
+                serde_json::json!({
+                    "file_path": "C:\\work\\repo\\src\\lib.rs",
+                    "old_string": "a",
+                    "new_string": "b",
+                }),
+            ),
+            run_id,
+        )
+        .await
+        .expect("a wrapped node run is answered by the forced split");
+        assert_eq!(denied.decision, "deny", "{}", denied.reason);
+        assert!(denied.reason.contains("handoff"), "{}", denied.reason);
+        let Json(allowed) = wind_down_decision(
+            &state,
+            &call("mcp__nucleos__node_close", serde_json::json!({"outcome": "handoff"})),
+            run_id,
+        )
+        .await
+        .expect("closing the node is answered too");
+        assert_eq!(allowed.decision, "allow", "{}", allowed.reason);
+    }
+
     /// The hook looks a node up by run id on every tool call; that lookup must be an index search.
     #[tokio::test]
     async fn node_lookup_by_run_id_uses_an_index() {
