@@ -13,7 +13,7 @@ use crate::verify::plan::Ticket;
 
 /// Verdict wakes per lineage root: a task that keeps asking for verification after it ended is
 /// looping, and the owner is told when the fourth is refused.
-pub(super) const WAKES_PER_LINEAGE: i64 = 3;
+pub(crate) const WAKES_PER_LINEAGE: i64 = 3;
 
 /// Verdict wakes per project in a rolling day, beside `judge::resolve::CORRECTIONS_PER_PROJECT_PER_DAY`
 /// (a wake is a launch too, but one the owner did not have to ask for, so the ceiling is looser).
