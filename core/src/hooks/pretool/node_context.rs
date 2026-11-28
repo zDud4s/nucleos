@@ -365,6 +365,7 @@ fn docs_segment_changes_checkout(
 ) -> bool {
     let inner = docs_heavy_wrapper_inner(segment).unwrap_or(segment);
     docs_git_changes_index_or_history(inner)
+        || docs_program_writes_files(inner)
         || (!docs_workspace_navigation_or_creation(inner)
             && crate::governance::classifier::lands_inside_the_workspace(inner, cwd, shell)
             && !crate::governance::classifier::checks_formatting_without_writing(inner))
@@ -400,25 +401,78 @@ fn docs_heavy_wrapper_inner(segment: &str) -> Option<&str> {
 }
 
 fn docs_git_changes_index_or_history(segment: &str) -> bool {
-    let words = crate::governance::classifier::shell_words(segment);
-    if !words
-        .first()
-        .is_some_and(|word| word.eq_ignore_ascii_case("git"))
+    let mut words = crate::governance::classifier::shell_words(segment).into_iter();
+    // `env` and `command` run the next word; `git.exe` and `/usr/bin/git` are git.
+    let mut program = words.next();
+    while program
+        .as_deref()
+        .is_some_and(|word| ["env", "command"].contains(&word.to_ascii_lowercase().as_str()))
     {
+        program = words.next();
+    }
+    let is_git = program.as_deref().is_some_and(|word| {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        let name = name.to_ascii_lowercase();
+        name == "git" || name == "git.exe"
+    });
+    if !is_git {
         return false;
     }
-    let mut words = words.into_iter().skip(1);
     while let Some(word) = words.next() {
-        if ["-C", "-c", "--git-dir", "--work-tree", "--namespace"]
-            .iter()
-            .any(|option| word.eq_ignore_ascii_case(option))
+        if word.eq_ignore_ascii_case("-c") {
+            // An alias can spell any subcommand, so one given on the line is refused outright.
+            if words
+                .next()
+                .is_some_and(|value| value.to_ascii_lowercase().starts_with("alias."))
+            {
+                return true;
+            }
+        } else if [
+            "-C",
+            "--config-env",
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+        ]
+        .iter()
+        .any(|option| word.eq_ignore_ascii_case(option))
         {
             let _ = words.next();
         } else if !word.starts_with('-') {
-            return word.eq_ignore_ascii_case("add") || word.eq_ignore_ascii_case("commit");
+            return [
+                "add",
+                "commit",
+                "checkout",
+                "restore",
+                "switch",
+                "reset",
+                "rm",
+                "mv",
+                "clean",
+                "stash",
+                "merge",
+                "rebase",
+                "cherry-pick",
+                "apply",
+            ]
+            .iter()
+            .any(|name| word.eq_ignore_ascii_case(name));
         }
     }
     false
+}
+
+/// A plain file-writing program (`cp`, `touch`...): a docs run writes with Write/Edit, not these.
+fn docs_program_writes_files(segment: &str) -> bool {
+    let words = crate::governance::classifier::shell_words(segment);
+    words.first().is_some_and(|program| {
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let name = name.to_ascii_lowercase();
+        [
+            "cp", "mv", "touch", "rm", "install", "ln", "tee", "truncate",
+        ]
+        .contains(&name.as_str())
+    })
 }
 
 fn docs_write_deny(paths: &[String]) -> Json<Decision> {
