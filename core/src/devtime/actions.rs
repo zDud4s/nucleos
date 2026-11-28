@@ -407,6 +407,12 @@ async fn write_decision(
         ("inject", "D6") => "inject.d6.v1",
         ("propose", "F1") => "propose.f1.v1",
         ("propose", "F2") => "propose.f2.v1",
+        ("inject", "D4") => "inject.d4.v1",
+        ("inject", "D5") => "inject.d5.v1",
+        ("propose", "E2") => "propose.e2.v1",
+        ("propose", "B6") => "propose.b6.v1",
+        ("propose", "B2") => "propose.b2.v1",
+        ("propose", "B3") => "propose.b3.v1",
         // No template in the closed catalogue: nothing to record.
         _ => return Ok(false),
     };
