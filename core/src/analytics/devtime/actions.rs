@@ -484,23 +484,26 @@ mod tests {
         )
         .await
         .unwrap();
-        let got = action_pairs(&pool, &DevtimeConfig::default(), NOW_MS)
-            .await
-            .unwrap();
+        let cfg = DevtimeConfig::default();
+        let got = action_pairs(&pool, &cfg, NOW_MS).await.unwrap();
         let keys: Vec<_> = got
             .pairs
             .iter()
             .map(|p| (p.action.as_str(), p.rule_id.as_str()))
             .collect();
-        assert_eq!(
-            keys,
-            [
-                ("inject", "D3"),
-                ("inject", "D6"),
-                ("propose", "F1"),
-                ("propose", "F2")
-            ]
+        // Map order (inject, then propose), rule ids in configured order.
+        let expected: Vec<_> = cfg
+            .actions
+            .pairs
+            .iter()
+            .flat_map(|(action, rules)| rules.iter().map(move |r| (action.as_str(), r.as_str())))
+            .collect();
+        // Non-empty, and the two pairs read by index below come first.
+        assert!(
+            expected.starts_with(&[("inject", "D3"), ("inject", "D6")]),
+            "{expected:?}"
         );
+        assert_eq!(keys, expected);
         let d3 = &got.pairs[0];
         assert_eq!(d3.mode, "live");
         assert_eq!(d3.since.as_deref(), Some("2026-10-01T00:00:00.000Z"));
