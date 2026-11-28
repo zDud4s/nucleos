@@ -857,9 +857,9 @@ struct DecisionRow {
 }
 
 /// The owner's single list: every spec question not closed and, when the tree-job `decisions` table
-/// exists, every tree decision, oldest first. The migration's view covers the questions, closed
-/// ones included, so they are filtered here; the union is here because that view cannot reference
-/// a table that may not exist.
+/// exists, every tree decision, oldest first. The `owner_decisions` view (0321) is the same
+/// union for SQL readers; this reads the two tables so the Rust-only columns (obsolete reason) stay
+/// here and a pool without `decisions` still answers.
 pub async fn list_owner_decisions(pool: &SqlitePool) -> Result<Vec<OwnerDecision>, StoreError> {
     list_owner_decisions_by_status(pool, None).await
 }
@@ -870,22 +870,25 @@ pub async fn list_owner_decisions_by_status(
     pool: &SqlitePool,
     status: Option<&str>,
 ) -> Result<Vec<OwnerDecision>, StoreError> {
-    let questions: Vec<QuestionRow> =
-        match status {
-            Some(status) => sqlx::query_as(
-                "SELECT id, subject AS spec_id, question, answer, status, created_at, answered_at \
-                 FROM owner_decisions WHERE status = ?",
+    let questions: Vec<QuestionRow> = match status {
+        Some(status) => {
+            sqlx::query_as(
+                "SELECT id, spec_id, question, answer, status, created_at, answered_at \
+                 FROM spec_questions WHERE status = ?",
             )
             .bind(status)
             .fetch_all(pool)
-            .await?,
-            None => sqlx::query_as(
-                "SELECT id, subject AS spec_id, question, answer, status, created_at, answered_at \
-                 FROM owner_decisions WHERE status <> 'closed'",
+            .await?
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT id, spec_id, question, answer, status, created_at, answered_at \
+                 FROM spec_questions WHERE status <> 'closed'",
             )
             .fetch_all(pool)
-            .await?,
-        };
+            .await?
+        }
+    };
     let mut rows: Vec<OwnerDecision> = questions
         .into_iter()
         .map(|row| OwnerDecision {
