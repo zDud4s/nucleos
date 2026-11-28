@@ -45,6 +45,11 @@ impl Clock for SystemClock {
     }
 }
 
+/// Consecutive failed `discover()` passes for which a source's last good sightings are kept:
+/// long enough to ride out a database stall, short enough that a dead source's nodes still
+/// degrade to lost.
+const MAX_KEPT_MISSES: u32 = 3;
+
 #[derive(Clone, Debug)]
 pub struct HubConfig {
     pub client_channel: usize,
@@ -52,7 +57,8 @@ pub struct HubConfig {
     /// The first snapshot waits at most this long for the first discovery.
     pub warm_up_timeout: Duration,
     /// Every adapter call (discover, edges, read) is cut after this long; the failure is logged
-    /// once and the source counts as having missed the round.
+    /// once and the source counts as having missed the round. Its last good sightings are kept
+    /// for up to `MAX_KEPT_MISSES` consecutive missed rounds before its nodes degrade.
     pub source_timeout: Duration,
 }
 
@@ -84,6 +90,8 @@ struct State {
     /// The last sightings of each source, by registry index: a pass that refreshes only some
     /// sources still fuses all of them.
     sightings: Vec<Vec<Sighting>>,
+    /// Consecutive failed `discover()` passes per source; reset by the first success.
+    misses: Vec<u32>,
     edges: Vec<Vec<Edge>>,
     /// Failures already logged, so a source that fails every 5 s logs once.
     logged: HashSet<String>,
@@ -159,6 +167,7 @@ impl FleetHub {
             watched: BTreeSet::new(),
             dirty_tx: None,
             sightings: vec![Vec::new(); sources.len()],
+            misses: vec![0; sources.len()],
             edges: vec![Vec::new(); edge_sources.len()],
             logged: HashSet::new(),
         };
@@ -223,7 +232,7 @@ impl FleetHub {
             state.logged.clear();
         }
         if state.logged.insert(format!("{scope}: {cause}")) {
-            tracing::warn!(source = scope, error = %cause, "fleet source failed; its nodes degrade");
+            tracing::warn!(source = scope, error = %cause, "fleet source failed; its last sightings are kept for a few passes, then its nodes degrade");
         }
     }
 
@@ -302,7 +311,8 @@ impl FleetHub {
     // ---- passes -------------------------------------------------------------------------
 
     /// One adapter call under `source_timeout`. A failure or a timeout is logged once under
-    /// `scope` and yields `None`.
+    /// `scope` and yields `None`; for `discover` the caller keeps the last good sightings for up
+    /// to `MAX_KEPT_MISSES` consecutive failed passes.
     async fn bounded<T>(
         &self,
         scope: &str,
@@ -325,10 +335,13 @@ impl FleetHub {
         }
     }
 
-    async fn discover_one(&self, source: &dyn AgentSource, since: Timestamp) -> Vec<Sighting> {
-        self.bounded(source.name(), source.discover(since))
-            .await
-            .unwrap_or_default()
+    /// `None` when the source failed or timed out, so the caller can tell that from "no nodes".
+    async fn discover_one(
+        &self,
+        source: &dyn AgentSource,
+        since: Timestamp,
+    ) -> Option<Vec<Sighting>> {
+        self.bounded(source.name(), source.discover(since)).await
     }
 
     async fn edges_all(&self, since: Timestamp) -> Vec<Vec<Edge>> {
@@ -347,7 +360,7 @@ impl FleetHub {
     async fn refresh(&self, which: Which) {
         let now = self.clock.now();
         let since = now - retention();
-        let mut fresh: Vec<(usize, Vec<Sighting>)> = Vec::new();
+        let mut fresh: Vec<(usize, Option<Vec<Sighting>>)> = Vec::new();
         for (index, source) in self.sources.iter().enumerate() {
             let wanted = match which {
                 Which::All => true,
@@ -365,7 +378,20 @@ impl FleetHub {
             let mut guard = self.state();
             let state = &mut *guard;
             for (index, sightings) in fresh {
-                state.sightings[index] = sightings;
+                match sightings {
+                    Some(list) => {
+                        state.sightings[index] = list;
+                        state.misses[index] = 0;
+                    }
+                    // A failed pass keeps the last good sightings, so a database stall does not
+                    // blank the page; past the limit the source is treated as gone.
+                    None => {
+                        state.misses[index] = state.misses[index].saturating_add(1);
+                        if state.misses[index] > MAX_KEPT_MISSES {
+                            state.sightings[index] = Vec::new();
+                        }
+                    }
+                }
             }
             if let Some(edges) = edges {
                 state.edges = edges;
@@ -395,7 +421,12 @@ impl FleetHub {
         let since = self.clock.now() - retention();
         let mut sightings = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
-            sightings.push(self.discover_one(source.as_ref(), since).await);
+            // No cache here: a failed source contributes nothing to this one-off fusion.
+            sightings.push(
+                self.discover_one(source.as_ref(), since)
+                    .await
+                    .unwrap_or_default(),
+            );
         }
         let edges = self.edges_all(since).await;
         fuse_cached(&self.sources, &sightings, &edges)
@@ -1126,7 +1157,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_failing_source_degrades_its_nodes_to_lost_and_the_hub_keeps_running() {
+    async fn a_failing_source_keeps_its_last_good_sightings() {
         let h = harness();
         h.source.set(vec![root("a")]);
         let mut sub = h.hub.subscribe().await;
@@ -1135,6 +1166,38 @@ mod tests {
         h.source
             .fail_discover
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        for pass in 1..=MAX_KEPT_MISSES {
+            h.hub.safety_net().await;
+            assert!(
+                drain(&mut sub).await.is_empty(),
+                "failed pass {pass} must emit nothing"
+            );
+        }
+        assert!(h.hub.is_running());
+        let snapshot = h.hub.state().book.snapshot();
+        assert!(
+            serde_json::to_string(&snapshot)
+                .unwrap()
+                .contains("claude-code:a"),
+            "the node stays in the book"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_source_failing_past_the_limit_degrades_its_nodes_to_lost() {
+        let h = harness();
+        h.source.set(vec![root("a")]);
+        let mut sub = h.hub.subscribe().await;
+        drain(&mut sub).await;
+
+        h.source
+            .fail_discover
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..MAX_KEPT_MISSES {
+            h.hub.safety_net().await;
+        }
+        assert!(drain(&mut sub).await.is_empty(), "kept within the limit");
+        // The pass past the limit drops the sightings: the book's first miss, still no event.
         h.hub.safety_net().await;
         assert!(drain(&mut sub).await.is_empty(), "one miss is not enough");
         h.hub.safety_net().await;
