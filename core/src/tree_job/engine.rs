@@ -205,6 +205,10 @@ fn split(start: usize, len: usize, width: usize, levels: usize) -> Group {
 }
 
 #[cfg(test)]
+#[path = "lifecycle_acceptance_tests.rs"]
+mod lifecycle_acceptance_tests;
+
+#[cfg(test)]
 mod tests {
     use std::ops::Range;
 
