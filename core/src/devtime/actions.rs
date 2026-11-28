@@ -11,6 +11,9 @@ pub mod outcome;
 pub mod propose;
 pub mod report;
 pub mod rollback;
+pub mod router_outcome;
+pub mod run_end;
+pub mod summary;
 
 use crate::devtime::precision::{RulePrecision, action_eligible};
 

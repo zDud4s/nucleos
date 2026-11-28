@@ -8,6 +8,7 @@ use sqlx::SqlitePool;
 
 use crate::judge::JudgeMode;
 
+mod devtime_session;
 mod hook_timeout;
 mod refresh;
 mod roster;
@@ -736,6 +737,7 @@ fn wire_hook(dir: &Path, overwrite_script: bool) -> Result<(), String> {
     wire_event(hooks, SESSION_START_EVENT, session_start_entry())
         .map_err(|error| format!("{}: {error}", settings_path.display()))?;
     stop_timer::wire(hooks);
+    devtime_session::wire(hooks);
     set_auto_compact_window(
         object,
         &auto_compact_window(std::env::var("NUCLEOS_AUTO_COMPACT_WINDOW").ok().as_deref()),
@@ -757,6 +759,14 @@ fn wire_hook(dir: &Path, overwrite_script: bool) -> Result<(), String> {
         &config,
         &config.join("hooks").join("nucleos").join("stop_timer.py"),
         stop_timer::SOURCE.as_bytes(),
+    )?;
+    unit::write_in(
+        &config,
+        &config
+            .join("hooks")
+            .join("nucleos")
+            .join("devtime_session.py"),
+        devtime_session::SOURCE.as_bytes(),
     )?;
     let body = format!(
         "{body}
@@ -3287,7 +3297,8 @@ pub mod tests {
         wire_classifier_hook(root.path()).unwrap();
         let settings = wired_settings(&root);
         let entries = settings["hooks"]["SessionStart"].as_array().unwrap();
-        assert_eq!(entries.len(), 1, "{entries:?}");
+        // The second entry is the devtime delivery (`devtime_session`), on the other sources.
+        assert_eq!(entries.len(), 2, "{entries:?}");
         assert_eq!(entries[0]["matcher"], "compact");
         assert_eq!(
             entries[0]["hooks"][0]["command"],
