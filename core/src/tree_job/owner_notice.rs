@@ -21,6 +21,9 @@ pub(super) async fn announce_park(pool: &SqlitePool, tree_id: &str, question: &s
     {
         tracing::warn!(tree = tree_id, %error, "could not announce a tree waiting for the owner");
     }
+    // The session that launched the tree is told too; the scan picks the decision up once it has
+    // stayed open past the settle delay (an auto-answered one is not an owner matter).
+    super::session_wake::kick();
 }
 
 /// `tree <id> is waiting for you: <question>`, cut on a char boundary.

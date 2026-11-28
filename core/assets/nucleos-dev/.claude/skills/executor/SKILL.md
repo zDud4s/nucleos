@@ -29,7 +29,9 @@ they are not addressed to you — see "Leaf, never a controller" below.
    a **deviation**: make the smallest version of it, and record it under
    `Deviations from plan` with the reason. Never widen the boundary silently.
 3. **Follow `## Steps` in order.** They are atomic and there are at most seven. If a step is
-   impossible as written, do not improvise around it — escalate.
+   impossible as written, do not improvise around it — escalate. (A tree node, daemon-run or
+   `tree.py`, does not escalate an ambiguous packet: it takes the smallest reasonable reading and
+   records it under `## Decisions`; it escalates only for the four `blocked` reasons of its prompt.)
 4. **Add the tests in `## Tests / To add`.** A planned test that you skip needs a concrete
    reason in `Tests added`, not silence.
 5. **Run no tests, builds or checks beyond the leaf self-check.** A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`, failing open; never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`. This is Rule 3 in `.nucleos/workflow/workflow.md`, in short:
@@ -101,5 +103,5 @@ Partial work already written to the tree is not lost — say what you changed un
 | "the change is trivial, I can see it is fine, I will skip the evidence block" | Your `Validation evidence` is the only record anyone has of this phase. A missing block fails the Handoff check. |
 | "I will run the tests / a build to be safe" | Rule 3: subagents run none; the controller's verification runs them once, at the end. Read your diff instead. |
 | "I hit a blocker, I will dispatch rescue" | A dispatched phase is never a controller. Emit `## Escalation` and exit; the controller decides. |
-| "the packet is ambiguous, I will pick the reading that is easiest to build" | An ambiguous packet is exactly what escalation is for. A guess that compiles is still a guess, and review has no way to see you made one. |
+| "the packet is ambiguous, I will pick the reading that is easiest to build" | Outside a tree, an ambiguous packet is exactly what escalation is for: a guess that compiles is still a guess, and review has no way to see you made one. A tree node takes the smallest reasonable reading instead and records it under `## Decisions`, where review can see it. |
 | "the Handoff is boilerplate, the code speaks for itself" | The controller never sees your session. The Handoff **is** what it sees. An incomplete one costs a recovery resume, and a second incomplete one costs a rescue. |

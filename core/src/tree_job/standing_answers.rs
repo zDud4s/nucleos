@@ -16,8 +16,10 @@
 use sqlx::SqlitePool;
 
 use super::auto_default::Config;
+use super::decision_kind::is_governance_path;
 use super::decisions::{self, STATUS_OPEN};
 use super::docs_paths::owns;
+use super::fence_scope::AUTO_WIDEN_MAX;
 use super::model::Branch;
 use super::path_fence::files_named_in;
 use super::retry::FROM_BASE_MARK;
@@ -145,19 +147,15 @@ async fn settle(
                 return Ok(());
             }
             let taken = owned_by_working_sibling(job.manifest.branches.values(), &node_id, &files);
-            if !taken.is_empty() {
+            let Some(text) = fence_answer(&files, &taken) else {
                 tracing::info!(
                     decision = id,
                     ?taken,
-                    "fence left to the owner: a sibling owns them"
+                    count = files.len(),
+                    "fence left to the decision run: a sibling owns files or too many are outside"
                 );
                 return Ok(());
-            }
-            let text = format!(
-                "Widen this branch's paths to include the {} files it touched (standing answer, \
-                 auto_default: no working sibling owns them).",
-                files.len()
-            );
+            };
             answer(
                 super::relaunch::answer_and_relaunch(state, id, &text, ORIGIN)
                     .await
@@ -165,6 +163,23 @@ async fn settle(
             )
         }
     }
+}
+
+/// The standing widen answer for a fence refusal, or `None` when the question must go on to the
+/// normal decision run: a working sibling owns some of the files, or more than
+/// `AUTO_WIDEN_MAX` files are outside (a stale base or master merge, not a real widening).
+fn fence_answer(files: &[String], taken: &[String]) -> Option<String> {
+    if !taken.is_empty()
+        || files.len() > AUTO_WIDEN_MAX
+        || files.iter().any(|file| is_governance_path(file))
+    {
+        return None;
+    }
+    Some(format!(
+        "Widen this branch's paths to include the {} files it touched (standing answer, \
+         auto_default: no working sibling owns them).",
+        files.len()
+    ))
 }
 
 /// An answer that lost a race or found nothing to act on is not a failure.
@@ -235,6 +250,23 @@ mod tests {
             classify("gate failed after 4 automatic fixes and a rescue run"),
             None
         );
+    }
+
+    #[test]
+    fn the_fence_standing_answer_stops_above_the_auto_widen_limit() {
+        let files = |n: usize| -> Vec<String> { (0..n).map(|i| format!("core/f{i}.rs")).collect() };
+        assert!(fence_answer(&files(AUTO_WIDEN_MAX + 1), &[]).is_none());
+        let text = fence_answer(&files(2), &[]).expect("a small set is answered");
+        assert!(text.contains("Widen this branch's paths to include the 2 files"));
+        assert!(fence_answer(&files(2), &files(1)).is_none());
+    }
+
+    #[test]
+    fn a_governance_file_gets_no_standing_widen_answer() {
+        let mixed = vec!["core/src/a.rs".to_owned(), "nucleos.tests.yaml".to_owned()];
+        assert!(fence_answer(&mixed, &[]).is_none());
+        let cargo = vec!["core/src/a.rs".to_owned(), "core/Cargo.toml".to_owned()];
+        assert!(fence_answer(&cargo, &[]).is_none());
     }
 
     #[test]

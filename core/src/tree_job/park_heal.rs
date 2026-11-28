@@ -117,8 +117,8 @@ pub(super) async fn heal_orphans(pool: &SqlitePool, job: &mut TreeJob) -> Result
     Ok(healed)
 }
 
-/// Opens the one `stale-park-<job>` decision when the job only waits on parks. `true` when this
-/// call is the one that opened it.
+/// Opens the one `stale-park-<job>` decision when the job only waits on parks and the decisions
+/// under them are the owner's (`stale_rollup`). `true` when this call is the one that opened it.
 pub(super) async fn surface_stale(
     pool: &SqlitePool,
     job: &TreeJob,
@@ -147,6 +147,11 @@ pub(super) async fn surface_stale(
         .map_err(|e| e.to_string())?
         .is_some();
     if existed {
+        return Ok(false);
+    }
+    // The rollup is the owner's only when what is under it is: decisions the tree can still answer
+    // itself (a decision run to come or in flight) are given their turn first.
+    if !super::stale_rollup::owner_needed(pool, job).await? {
         return Ok(false);
     }
     decisions::ask_ownerless(pool, &id, &question)
