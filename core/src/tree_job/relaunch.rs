@@ -273,8 +273,16 @@ const CONTINUE_PROMPT: &str = "The daemon restarted while you were working, whic
     over, and check the worktree for what you already did.";
 
 /// The relaunches that continue the previous run's session when it fits (spec F3): fix, rescue and
-/// wrap. Died, watchdog, transient and quota relaunches follow a failed run and start cold.
+/// wrap. Died, watchdog, transient and quota relaunches follow a failed run and start cold, except
+/// a died relaunch of an interrupted run (see [`resumes_interrupted`]).
 const CONTINUING_PREFIXES: [&str; 3] = [FIX_PREFIX, RESCUE_PREFIX, WRAP_PREFIX];
+
+/// Whether a suffix-less relaunch under `key` continues an interrupted run: the boot's `resume-`
+/// key, and `died-` too, because the sweep's first tick runs alongside the boot relaunch and the one
+/// that wins names the key. [`resumable_session`] still starts a failed run cold.
+fn resumes_interrupted(key: &str) -> bool {
+    key.starts_with(RESUME_PREFIX) || key.starts_with(DIED_PREFIX)
+}
 
 /// What a continued fix, rescue or wrap session is told before the relaunch's own sentence.
 const SESSION_KEPT_PROMPT: &str = "Your session is continued as it was: the node packet and \
@@ -563,13 +571,13 @@ pub(super) async fn relaunch_node(
                 Some(suffix) => format!("{}{suffix}", launch.prompt),
                 None => launch.prompt.clone(),
             };
-            // The boot's relaunch of an interrupted node (`resume-<dead run>`, no suffix) continues
-            // its session, and so do the fix, rescue and wrap relaunches of a run that finished or
-            // was interrupted (spec F3): the session already holds the node packet, so it is given
-            // only the relaunch's own sentence. Both need the transcript below half the leaf
-            // budget, so a run that died at its context ceiling (or a failed one) starts cold.
+            // The relaunch of an interrupted node (`resume-` or `died-<dead run>`, no suffix)
+            // continues its session, and so do the fix, rescue and wrap relaunches of a run that
+            // finished or was interrupted (spec F3): the session already holds the node packet, so
+            // it is given only the relaunch's own sentence. Both need the transcript below half the
+            // leaf budget, so a run that died at its context ceiling (or a failed one) starts cold.
             let resume = match prompt_suffix {
-                None if key.starts_with(RESUME_PREFIX) => {
+                None if resumes_interrupted(key) => {
                     resumable_session(state, &launch, dead_run, &["interrupted"])
                         .await
                         .map(|session| (session, CONTINUE_PROMPT.to_owned()))
@@ -1307,6 +1315,22 @@ mod tests {
                 !CONTINUING_PREFIXES.iter().any(|p| key.starts_with(p)),
                 "{key}"
             );
+        }
+    }
+
+    /// The sweep may beat the boot to an interrupted node, so its key resumes too.
+    #[test]
+    fn a_died_relaunch_resumes_an_interrupted_run_like_the_boot_does() {
+        assert!(resumes_interrupted("resume-1"));
+        assert!(resumes_interrupted("died-1"));
+        for key in [
+            "watchdog-1",
+            "transient-1",
+            "quota-1",
+            "finalfix-1",
+            "initial",
+        ] {
+            assert!(!resumes_interrupted(key), "{key}");
         }
     }
 
