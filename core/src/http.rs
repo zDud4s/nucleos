@@ -24,7 +24,7 @@ use crate::governance::autopilot::{self, ActivationError, Mode, ProjectSummary, 
 use crate::governance::budget;
 use crate::governance::shadow::{self, ClassTally, ShadowDecision};
 use crate::health;
-use crate::hooks::{posttooluse_outcome, pretooluse_decision};
+use crate::hooks::posttooluse_outcome;
 use crate::inspect;
 use crate::notify_policy;
 use crate::presets;
@@ -21015,6 +21015,9 @@ mod tests {
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             },
         )
         .await

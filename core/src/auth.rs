@@ -185,6 +185,14 @@ const ASK_WAIT_ROUTE: &str = "/hooks/ask-wait";
 /// now completing the loop instead of opening it.
 const POSTTOOLUSE_ROUTE: &str = "/hooks/posttooluse";
 
+/// The engine-neutral twin of `HOOK_ROUTE`: an engine adapter asks the node gate about one tool
+/// call of its own run. Granted to a run key for exactly the reason `HOOK_ROUTE` is.
+const NODE_GATE_ROUTE: &str = "/hooks/node-gate";
+
+/// The engine-neutral twin of `POSTTOOLUSE_ROUTE`: the outcome of that same call, which also taints
+/// the run when the call read third-party text. Never a decision.
+const NODE_GATE_POST_ROUTE: &str = "/hooks/node-gate-post";
+
 /// The fourth door of the same tool call: it waits for machine capacity AFTER the gate allowed the
 /// call. It never decides anything, and the hook side fails open — a daemon that does not answer
 /// lets the command run.
@@ -605,6 +613,8 @@ fn grants(scope: &Scope, method: &Method, path: &str, target: Target) -> bool {
                 && (path == HOOK_ROUTE
                     || path == ASK_WAIT_ROUTE
                     || path == POSTTOOLUSE_ROUTE
+                    || path == NODE_GATE_ROUTE
+                    || path == NODE_GATE_POST_ROUTE
                     || path == ADMIT_ROUTE
                     || path == FINDING_ROUTE
                     || path == VERIFY_ROUTE
@@ -1675,6 +1685,8 @@ mod tests {
             .route(HOOK_ROUTE, post(|| async { "decided" }))
             .route(ASK_WAIT_ROUTE, post(|| async { "waited" }))
             .route(POSTTOOLUSE_ROUTE, post(|| async { "recorded" }))
+            .route(NODE_GATE_ROUTE, post(|| async { "gated" }))
+            .route(NODE_GATE_POST_ROUTE, post(|| async { "gated-post" }))
             .route(FINDING_ROUTE, post(|| async { "noted" }))
             .route("/proposals/{id}/approve", post(|| async {}))
             .route("/worktrees/{run_id}/release", post(|| async {}))
@@ -5256,6 +5268,30 @@ mod tests {
                     .any(|(_, mapped, path)| mapped == method && path == pattern),
                 "{method} {pattern} is reachable by a department and no tool it holds calls it — \
                  either the tool list is short or the route table is long"
+            );
+        }
+    }
+
+    /// The node gate pair is reachable with a run key, and with nothing narrower than the legacy
+    /// pair it mirrors: a run asks about, and reports on, its own tool calls.
+    #[tokio::test]
+    async fn a_run_key_reaches_the_node_gate_routes() {
+        let state = test_state("control-token").await;
+        let (_, run_token) = running_run_with_token(&state).await;
+        let app = protected_router(state);
+
+        for route in [NODE_GATE_ROUTE, NODE_GATE_POST_ROUTE] {
+            assert_eq!(
+                status_of(&app, "POST", route, &run_token).await,
+                StatusCode::OK,
+                "a run must reach {route} with its own key"
+            );
+            assert!(permits(&Scope::Run(1), &Method::POST, route));
+            assert!(!permits(&Scope::Run(1), &Method::GET, route));
+            assert_eq!(
+                status_of(&app, "POST", route, "not-a-key").await,
+                StatusCode::UNAUTHORIZED,
+                "{route} still needs a token"
             );
         }
     }

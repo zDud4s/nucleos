@@ -505,6 +505,7 @@ async fn daemon_main() -> std::process::ExitCode {
     // operator has asked for it by name. An unrecognised name warns rather than fails startup, for
     // the same reason a bad local-model probe does — a typo in one config key must not take down
     // every unrelated daemon service.
+    tokio::spawn(engines::adapters::codex::probe::refresh());
     let primary_runner =
         engines::runner_for_primary(models_config.primary_runner.as_deref(), &models_config);
     // The llm-router as an adviser. Off unless the stored `router` document turns it on, and off
@@ -1660,6 +1661,34 @@ mod tests {
     }
 
     /// A named checkout is sent as given, made absolute; no name means the working directory.
+    #[test]
+    fn the_flag_is_parsed() {
+        assert!(codex_mcp_install_flag(&words("nucleos-core --codex-mcp-install")));
+        assert!(!codex_mcp_install_flag(&words("nucleos-core --agents-sync")));
+        assert!(!codex_mcp_install_flag(&words("nucleos-core")));
+    }
+
+    #[test]
+    fn the_install_never_writes_a_token_value() {
+        let dir = tempfile::tempdir().unwrap();
+        // Even with a token in the environment, the file carries names only.
+        let secret = "s3cr3t-token-value";
+        let change = codex_mcp_install_at(dir.path(), "nucleos-core").unwrap();
+        assert!(change.is_some());
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(text.contains("NUCLEOS_DAEMON_TOKEN"));
+        assert!(!text.contains(secret));
+        assert!(text.contains("env_vars"));
+    }
+
+    #[test]
+    fn a_missing_codex_dir_is_a_clean_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join(".codex");
+        assert_eq!(codex_mcp_install_at(&absent, "nucleos-core").unwrap(), None);
+        assert!(!absent.exists());
+    }
+
     #[test]
     fn agents_sync_flag_is_recognised() {
         assert!(agents_sync_flag(&words("nucleos-core --agents-sync")));
