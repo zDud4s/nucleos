@@ -1187,6 +1187,7 @@ mod tests {
         .unwrap();
         let app = test_router(state.clone());
 
+        // The resolver is unattended: its park is refused outright, never asked and never held.
         assert_eq!(decide(&app, &bash(run_id, PARKED)).await.decision, "deny");
 
         assert!(judge.asked_keys().is_empty(), "never asked (D2/S1)");
