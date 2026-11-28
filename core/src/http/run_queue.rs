@@ -356,7 +356,10 @@ pub(super) async fn get_runs(
     )
     .await
     .map(Json)
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    .map_err(|error| {
+        tracing::warn!(?error, "GET /runs: search failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 /// What a caller may say when asking the VCS queue for something.
