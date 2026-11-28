@@ -38,6 +38,13 @@ OUTCOME_STATUS = {"done": "done", "split": "done", "contract_request": "blocked"
                   "blocked": "blocked", "failed": "failed"}
 
 
+# Spec 2026-10-29 D8: the header and section 6 disagreed on when tree.py goes; decision accepted.
+RETIREMENT_NOTE = (
+    "tree.py is deprecated: it is retired once R1-R5 (the daemon-owned tree launch path, "
+    "tree_launch) are in production. Until then it stays supported; new work should use tree_launch."
+)
+
+
 class TreeError(Exception):
     """A refusal the controller can act on; tree.py prints it as JSON and exits 2."""
 

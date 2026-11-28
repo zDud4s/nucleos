@@ -14,6 +14,9 @@
 No LLM, JSON on stdout, exit 0 on success and 2 on a refusal ({"verb": ..., "error": ...}), like
 wave_engine.py. It never calls the MCP: when a node must be opened, updated or closed it returns
 `{"mcp": [{"tool": ..., "args": {...}}]}` for the controller to make, in order.
+
+DEPRECATED: tree.py is retired once R1-R5 (the daemon-owned `tree_launch` path) are in production
+(spec 2026-10-29 D8, accepted). Until then it stays supported.
 """
 
 from __future__ import annotations
@@ -68,7 +71,7 @@ class Verbs(dict):
 
 
 def build_parser(verbs: Verbs) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=ts.RETIREMENT_NOTE)
     sub = parser.add_subparsers(dest="verb", required=True)
     for name, (configure, run) in sorted(verbs.items()):
         p = sub.add_parser(name)
