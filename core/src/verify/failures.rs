@@ -59,14 +59,20 @@ type Reader = fn(&str) -> Reading;
 
 /// Every runner found must be complete; the union of their ids, or `None`.
 pub fn extract(output: &str) -> Option<Failures> {
-    if output.trim_start().starts_with(TRUNCATION_MARK) {
-        return None;
-    }
+    // When the head was cut (output over the cap) only the runners that repeat every failure and
+    // their count in a closing recap are still complete in what is left: nextest and pytest. The
+    // others print a name where the test ends, possibly in the lost head, so they are never read.
+    let truncated = output.trim_start().starts_with(TRUNCATION_MARK);
     // The gate wraps each step's output in a left indent and the runner may colour it: both hid every
     // marker from the readers below, which anchor on the start of a line.
     let output = strip_ansi(output);
+    let readers: &[Reader] = if truncated {
+        &[nextest, pytest]
+    } else {
+        &[libtest, nextest, pytest, vitest, go]
+    };
     let mut found = Failures::default();
-    for reader in [libtest as Reader, nextest, pytest, vitest, go] {
+    for reader in readers.iter().copied() {
         match reader(&output) {
             Reading::Absent => {}
             Reading::Incomplete => return None,
@@ -473,7 +479,7 @@ mod tests {
             extract("FAIL src/a.test.js\nTests:       1 failed, 3 passed, 4 total\n"),
             None
         );
-        // A truncated tail may hide failures: never a partial list.
+        // A truncated libtest tail may hide failures: never a partial list.
         let truncated = format!(
             "{TRUNCATION_MARK}\ntest a ... FAILED\ntest result: FAILED. 0 passed; 1 failed;\n"
         );
@@ -546,6 +552,32 @@ mod tests {
         assert_eq!(
             ids(&failures),
             ["devtime::unexplained::tests::one", "hooks::tests::two"]
+        );
+    }
+
+    /// S6: a gate whose output passed the 1 MiB cap keeps its tail, and nextest's closing recap and
+    /// summary live there, so the ids are still read.
+    #[test]
+    fn nextest_and_pytest_recaps_survive_a_truncated_head() {
+        let nextest = format!(
+            "{TRUNCATION_MARK}\n  tail of a progress line\n\
+             \x20    Summary [  9.0s] 9 tests run: 7 passed, 2 failed, 0 skipped\n\
+             \x20       FAIL [   0.010s] nucleos-core verify::tests::boom\n\
+             \x20       FAIL [   0.011s] nucleos-app run::tests::bang\n"
+        );
+        assert_eq!(
+            ids(&extract(&nextest).expect("nextest ids")),
+            ["run::tests::bang", "verify::tests::boom"]
+        );
+        // A summary that disagrees with the recap is still refused.
+        assert_eq!(extract(&nextest.replace("2 failed", "3 failed")), None);
+
+        let pytest = format!(
+            "{TRUNCATION_MARK}\nFAILED tests/test_a.py::test_b - no\n=== 1 failed, 4 passed in 0.3s ===\n"
+        );
+        assert_eq!(
+            ids(&extract(&pytest).expect("pytest ids")),
+            ["tests/test_a.py::test_b"]
         );
     }
 

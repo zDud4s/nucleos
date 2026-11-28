@@ -32,7 +32,7 @@ Top-level sessions of a project are conductors by default: they launch agents; t
 
 A node forced to wrap closes as `handoff`. For runs the daemon owns, it opens a sibling with the same scope to continue, at most 3 in a chain.
 
-The owner can opt out of the routing for one prompt by starting it with `manual:` (`manual:on` to keep it until `manual:off`). Before a long wait, call `wait_advice` (if available). To resume a session, ask the daemon (`POST /conductor/resume`); never `claude --resume`.
+The owner can opt out of the routing for one prompt by starting it with `manual:` (`manual:on` to keep it until `manual:off`). Before a long wait, call `wait_advice` (if available). To resume a session, ask the daemon (`POST /conductor/resume`); never run the interactive `claude --resume` (it opens the trust dialog and blocks a headless session). The daemon itself continues an interrupted tree node's session headless with `-p --resume <session_id>` when the transcript fits under 50% of the leaf budget.
 
 Execution rules (a short copy for readers without hooks; `workflow.md` is the authority):
 1. Prefer the smallest correct change; touch only relevant files; do not broaden scope silently.
