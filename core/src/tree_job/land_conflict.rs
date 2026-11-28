@@ -25,6 +25,7 @@ use super::retry::{
 };
 use super::store::TreeJob;
 use super::ticket_end::landed_target;
+use crate::execution::concurrency;
 use crate::state::AppState;
 
 /// The key of `Manifest.extra` naming the landing request the grace stamp belongs to.
@@ -37,6 +38,20 @@ const LAND_RESOLVING: &str = "land_resolving";
 
 fn land_id(job: &TreeJob) -> Option<i64> {
     job.manifest.extra.get("land_id").and_then(Value::as_i64)
+}
+
+/// Why a resolver has no slot to run in for this tree's project, or `None` when it has room. A
+/// resolution is a run: with no slot the queue's resolver cannot take the landing's conflict, so
+/// the grace must not count that wait against it (ticket #247).
+pub(super) async fn no_room_reason(pool: &SqlitePool, job: &TreeJob) -> Option<String> {
+    let project = job.project_id.as_deref()?;
+    // As `create_run` does before it counts: a dead owner's slot is not a full project.
+    concurrency::reconcile_orphaned_slots(pool).await.ok()?;
+    concurrency::room_for(pool, project)
+        .await
+        .ok()
+        .flatten()
+        .map(|full| full.reason())
 }
 
 /// Forgets the wait for a resolver (the stamp and the request it was for).
@@ -283,6 +298,59 @@ mod tests {
             .extra
             .insert(LAND_ESCALATED_ID.to_owned(), json!(id));
         store::update(&fx.state.pool, &stored).await.unwrap();
+    }
+
+    /// Ticket #247: while the project has no slot, the resolver cannot be handed the landing, so
+    /// neither the grace nor the land ladder may count against it.
+    #[tokio::test]
+    async fn a_full_project_does_not_spend_the_escalated_grace() {
+        const JOB: &str = "lc-full";
+        let fx = Fixture::new().await;
+        let gate = FakeGate::answering(vec![]);
+        let root = root_node_of(JOB);
+        let id = escalated(&fx, JOB, &gate).await;
+        let project: String =
+            sqlx::query_scalar("SELECT project_id FROM vcs_requests WHERE id = ?")
+                .bind(id)
+                .fetch_one(&fx.state.pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE autopilot_state SET max_concurrent_slots = 1 WHERE project_id = ?")
+            .bind(&project)
+            .execute(&fx.state.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO runs (id, prompt, status, created_at)
+             VALUES (9001, 'other work', 'running', ?)",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .execute(&fx.state.pool)
+        .await
+        .unwrap();
+        crate::execution::concurrency::claim(
+            &fx.state.pool,
+            &project,
+            crate::execution::worktree::Owner::Run(9001),
+        )
+        .await
+        .unwrap();
+        age_the_grace(&fx, JOB, id).await;
+
+        for _ in 0..2 {
+            fx.tick(JOB, &gate).await;
+        }
+
+        let settled: Option<String> =
+            sqlx::query_scalar("SELECT settled_reason FROM vcs_requests WHERE id = ?")
+                .bind(id)
+                .fetch_one(&fx.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(settled, None, "the resolver may still claim the request");
+        assert_eq!(land_id(&fx.job(JOB).await), Some(id));
+        assert_eq!(land_attempts(&fx, JOB).await.unwrap_or(0), 0);
+        assert!(fx.open_questions(JOB, &root).await.is_empty());
     }
 
     #[tokio::test]
