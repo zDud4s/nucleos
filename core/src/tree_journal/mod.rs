@@ -178,13 +178,13 @@ pub async fn append(
     payload: Option<&Value>,
 ) -> sqlx::Result<Entry> {
     let payload = payload.map(Value::to_string);
-    let row: Row = sqlx::query_as(&format!(
+    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO tree_journal (tree_job_id, branch, node_id, seq, at, kind, author, text, payload) \
          VALUES (?1, ?2, ?3, \
            (SELECT COALESCE(MAX(seq), 0) + 1 FROM tree_journal WHERE tree_job_id = ?1), \
            ?4, ?5, ?6, ?7, ?8) \
          RETURNING {COLUMNS}"
-    ))
+    )))
     .bind(tree_job_id)
     .bind(branch)
     .bind(node_id)
@@ -200,9 +200,9 @@ pub async fn append(
 
 /// Every entry of a tree, in `seq` order.
 pub async fn list_tree(pool: &SqlitePool, tree_job_id: &str) -> sqlx::Result<Vec<Entry>> {
-    let rows: Vec<Row> = sqlx::query_as(&format!(
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM tree_journal WHERE tree_job_id = ?1 ORDER BY seq"
-    ))
+    )))
     .bind(tree_job_id)
     .fetch_all(pool)
     .await?;
@@ -215,9 +215,9 @@ pub async fn list_branch(
     tree_job_id: &str,
     branch: &str,
 ) -> sqlx::Result<Vec<Entry>> {
-    let rows: Vec<Row> = sqlx::query_as(&format!(
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM tree_journal WHERE tree_job_id = ?1 AND branch = ?2 ORDER BY seq"
-    ))
+    )))
     .bind(tree_job_id)
     .bind(branch)
     .fetch_all(pool)
@@ -311,9 +311,9 @@ pub async fn save_snapshot(
 
 /// One stored briefing by id.
 pub async fn load_snapshot(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Snapshot>> {
-    let row: Option<SnapRow> = sqlx::query_as(&format!(
+    let row: Option<SnapRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SNAP_COLUMNS} FROM journal_briefings WHERE id = ?1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await?;
@@ -322,9 +322,9 @@ pub async fn load_snapshot(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Sn
 
 /// The newest `limit` briefings, newest first.
 pub async fn list_snapshots(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<Snapshot>> {
-    let rows: Vec<SnapRow> = sqlx::query_as(&format!(
+    let rows: Vec<SnapRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SNAP_COLUMNS} FROM journal_briefings ORDER BY window_to DESC, id DESC LIMIT ?1"
-    ))
+    )))
     .bind(limit)
     .fetch_all(pool)
     .await?;
