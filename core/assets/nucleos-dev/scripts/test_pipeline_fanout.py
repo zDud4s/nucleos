@@ -30,14 +30,15 @@ def cli(stdin_text):
 
 class RunFanout(unittest.TestCase):
     def test_two_nodes_run_in_parallel_and_keep_order(self):
-        sleeper = "import time;time.sleep(1.5);print('x')"
+        sleeper = "import time;time.sleep(4);print('x')"
         spec = {"nodes": [{"id": "a", **py(sleeper)}, {"id": "b", **py(sleeper)}]}
         start = time.perf_counter()
         res = pipeline_fanout.run_fanout(spec)
         elapsed = time.perf_counter() - start
         self.assertEqual([r["id"] for r in res], ["a", "b"])
         self.assertTrue(all(r["status"] == "ok" for r in res))
-        self.assertLess(elapsed, 2.9)
+        # Serial would take 8s or more; the rest is slack for a loaded gate.
+        self.assertLess(elapsed, 7.5)
 
     def test_ok_error_timeout_statuses(self):
         spec = {"nodes": [
