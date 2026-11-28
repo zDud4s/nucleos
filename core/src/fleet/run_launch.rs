@@ -116,7 +116,7 @@ impl RunLaunchEdges {
         Ok(())
     }
 
-    /// A run asked for as a phase (or by another run) is a child of that run (migration 0353).
+    /// A run asked for as a phase (or by another run) is a child of that run (migration 0354).
     async fn parent_edges(
         &self,
         since: Timestamp,
