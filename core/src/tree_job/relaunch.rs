@@ -224,6 +224,18 @@ pub(super) async fn run_is_live(pool: &SqlitePool, run_id: &str) -> Result<bool,
     Ok(status.is_some_and(|status| LIVE_RUN_STATUSES.contains(&status.as_str())))
 }
 
+/// True when the run's row says it ended in a terminal state other than `interrupted`.
+async fn run_ended_for_good(pool: &SqlitePool, run_id: &str) -> Result<bool, sqlx::Error> {
+    let Ok(run_number) = run_id.parse::<i64>() else {
+        return Ok(false);
+    };
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?")
+        .bind(run_number)
+        .fetch_optional(pool)
+        .await?;
+    Ok(status.is_some_and(|status| status != "interrupted"))
+}
+
 async fn start_again(
     state: &AppState,
     launch: &StoredLaunch,
@@ -488,6 +500,11 @@ pub async fn relaunch_resumed(state: &AppState, resumed: &store::Resumed) -> Rel
                 continue;
             };
             if status != "running" || run_is_live(pool, &run_id).await.unwrap_or(true) {
+                continue;
+            }
+            // A run that ended on its own (completed, failed, cancelled) is not in flight: only
+            // one the restart cut short (`interrupted`) is started again.
+            if run_ended_for_good(pool, &run_id).await.unwrap_or(true) {
                 continue;
             }
             if let Some(reason) = budget_refusal(pool, &node).await {
