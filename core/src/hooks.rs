@@ -7870,7 +7870,7 @@ mod tests {
         let run_id = in_flight_run(&state, "a-mode-invented-later", None, None, None).await;
         let app = test_router(state);
 
-        for tool in ["create_run", "set_kill", "vcs_request"] {
+        for tool in ["create_run", "set_kill", "decision_answer"] {
             let decision =
                 orchestrator_tool(&app, run_id, tool, serde_json::json!({"id": 1})).await;
             assert_ne!(decision.decision, "allow", "{tool}");
