@@ -59,6 +59,18 @@ impl GapBucket {
         }
     }
 
+    /// The range as the report names it.
+    pub fn label(self) -> &'static str {
+        match self {
+            GapBucket::Under5 => "<5",
+            GapBucket::From5To10 => "5-10",
+            GapBucket::From10To30 => "10-30",
+            GapBucket::From30To55 => "30-55",
+            GapBucket::From55To65 => "55-65",
+            GapBucket::Over65 => ">65",
+        }
+    }
+
     fn from_gap_s(gap_s: i64) -> GapBucket {
         Self::ALL
             .into_iter()
