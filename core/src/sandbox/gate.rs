@@ -52,6 +52,17 @@ pub fn gate_profile(mode: RunMode, dir: &Path) -> Profile {
 fn start(command: Command, profile: &Profile) -> io::Result<Launched> {
     let contained = spawn_prepared(command, profile)?;
     let super::Contained { killer, child } = contained;
+    #[cfg(windows)]
+    let child = match child {
+        super::ContainedChild::Plain(child) => child,
+        // A sandboxed child's pipes are not tokio's own; the gate runner is wired in the arming step.
+        super::ContainedChild::Win(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the gate runner cannot drive a sandboxed Windows child yet",
+            ));
+        }
+    };
     Ok(Launched { killer, child })
 }
 
