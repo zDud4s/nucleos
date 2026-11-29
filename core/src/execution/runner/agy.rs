@@ -370,6 +370,7 @@ impl CommandRunner for AgyCliRunner {
         // Through the sandbox door, which sets kill-on-drop and the own process group.
         let crate::sandbox::Contained { killer, child } = super::request::start_cli(cmd, &request)?;
         let mut child = child;
+        use crate::sandbox::ChildStdio as _;
         // Declared after the child so it drops first; see `TreeKiller`.
         let mut tree_killer: Option<TreeKiller> = killer;
         let _cli_pid = super::cli_pids::register(&request.env, child.id());
@@ -378,8 +379,8 @@ impl CommandRunner for AgyCliRunner {
             KEPT_ALIVE.adopt(pid);
         }
 
-        let stdout = child.stdout.take().expect("stdout piped above");
-        let stderr = child.stderr.take().expect("stderr piped above");
+        let stdout = child.take_stdout().expect("stdout piped above");
+        let stderr = child.take_stderr().expect("stderr piped above");
         let stderr_task = tokio::spawn(async move {
             let mut buf = String::new();
             let mut reader = BufReader::new(stderr);

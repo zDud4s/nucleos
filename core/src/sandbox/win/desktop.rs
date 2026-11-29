@@ -6,12 +6,14 @@ use std::io;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows_sys::Win32::Foundation::{LocalFree, GENERIC_ALL, HANDLE};
+use windows_sys::Win32::Foundation::{GENERIC_ALL, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, NO_INHERITANCE,
-    NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_WINDOW_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+    EXPLICIT_ACCESS_W, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_WINDOW_OBJECT, SET_ACCESS,
+    SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
 };
-use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+};
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, CreateDesktopW, DESKTOP_CREATEMENU, DESKTOP_CREATEWINDOW, DESKTOP_ENUMERATE,
     DESKTOP_HOOKCONTROL, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_WRITEOBJECTS, HDESK,
@@ -87,53 +89,57 @@ impl Desktop {
     /// # Safety
     /// `sid` must point to a valid SID for the duration of the call.
     pub unsafe fn grant_access(&self, sid: PSID) -> io::Result<()> {
-        let mut old_acl = null_mut();
-        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-        let rc = GetSecurityInfo(
-            self.handle as HANDLE,
-            SE_WINDOW_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            &mut old_acl,
-            null_mut(),
-            &mut sd,
-        );
-        if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc as i32));
-        }
-        let mut entry: EXPLICIT_ACCESS_W = std::mem::zeroed();
-        entry.grfAccessPermissions = SANDBOX_ACCESS;
-        entry.grfAccessMode = SET_ACCESS;
-        entry.grfInheritance = NO_INHERITANCE;
-        entry.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
-        entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-        entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
-        entry.Trustee.ptstrName = sid as *mut u16;
-
-        let mut new_acl = null_mut();
-        let mut rc = SetEntriesInAclW(1, &entry, old_acl, &mut new_acl);
-        if rc == 0 {
-            rc = SetSecurityInfo(
+        // SAFETY: the desktop handle is live, `sid` is valid per this function's contract, and the
+        // ACL and descriptor allocated by the system are freed exactly once.
+        unsafe {
+            let mut old_acl = null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+            let rc = GetSecurityInfo(
                 self.handle as HANDLE,
                 SE_WINDOW_OBJECT,
                 DACL_SECURITY_INFORMATION,
                 null_mut(),
                 null_mut(),
-                new_acl,
+                &mut old_acl,
                 null_mut(),
+                &mut sd,
             );
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc as i32));
+            }
+            let mut entry: EXPLICIT_ACCESS_W = std::mem::zeroed();
+            entry.grfAccessPermissions = SANDBOX_ACCESS;
+            entry.grfAccessMode = SET_ACCESS;
+            entry.grfInheritance = NO_INHERITANCE;
+            entry.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
+            entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+            entry.Trustee.ptstrName = sid as *mut u16;
+
+            let mut new_acl = null_mut();
+            let mut rc = SetEntriesInAclW(1, &entry, old_acl, &mut new_acl);
+            if rc == 0 {
+                rc = SetSecurityInfo(
+                    self.handle as HANDLE,
+                    SE_WINDOW_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    new_acl,
+                    null_mut(),
+                );
+            }
+            if !new_acl.is_null() {
+                LocalFree(new_acl as _);
+            }
+            if !sd.is_null() {
+                LocalFree(sd as _);
+            }
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc as i32));
+            }
+            Ok(())
         }
-        if !new_acl.is_null() {
-            LocalFree(new_acl as _);
-        }
-        if !sd.is_null() {
-            LocalFree(sd as _);
-        }
-        if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc as i32));
-        }
-        Ok(())
     }
 }
 

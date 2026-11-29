@@ -32,13 +32,19 @@ pub mod gate;
 mod guard;
 pub mod real_run;
 pub mod repo;
+#[cfg(windows)]
+mod win;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use tokio::process::{Child, Command};
+#[cfg(windows)]
+use tokio::process::Child;
+use tokio::process::Command;
+#[cfg(not(windows))]
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
 use crate::process_tree::{TreeKiller, spawn_in_own_group};
 
@@ -331,13 +337,159 @@ pub fn status() -> SandboxStatus {
     status_with(switch_dir().as_deref())
 }
 
+/// The child a [`Contained`] holds. Off Windows it is the tokio child, unchanged.
+#[cfg(not(windows))]
+pub type ContainedChild = Child;
+
+/// Boxed stdio of a [`ContainedChild`] on Windows, where a child is either a plain tokio child or a
+/// sandboxed one whose pipes are named pipes.
+#[cfg(windows)]
+pub type BoxedWrite = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
+#[cfg(windows)]
+pub type BoxedRead = Box<dyn tokio::io::AsyncRead + Send + Unpin>;
+
+/// The child a [`Contained`] holds on Windows: a plain tokio child (no backend), or the sandboxed
+/// child of `win::launch`, which only its job can kill or enumerate.
+#[cfg(windows)]
+pub enum ContainedChild {
+    Plain(Child),
+    Win(win::launch::WinChild),
+}
+
+/// How a runner takes the stdio of a [`ContainedChild`], on both platforms.
+pub trait ChildStdio {
+    type Stdin;
+    type Stdout;
+    type Stderr;
+    fn take_stdin(&mut self) -> Option<Self::Stdin>;
+    fn take_stdout(&mut self) -> Option<Self::Stdout>;
+    fn take_stderr(&mut self) -> Option<Self::Stderr>;
+}
+
+#[cfg(not(windows))]
+impl ChildStdio for Child {
+    type Stdin = ChildStdin;
+    type Stdout = ChildStdout;
+    type Stderr = ChildStderr;
+    fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.stdin.take()
+    }
+    fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.stdout.take()
+    }
+    fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.stderr.take()
+    }
+}
+
+#[cfg(windows)]
+impl ChildStdio for ContainedChild {
+    type Stdin = BoxedWrite;
+    type Stdout = BoxedRead;
+    type Stderr = BoxedRead;
+    fn take_stdin(&mut self) -> Option<BoxedWrite> {
+        match self {
+            Self::Plain(c) => c.stdin.take().map(|s| Box::new(s) as BoxedWrite),
+            Self::Win(w) => w
+                .take_stdin()
+                .ok()
+                .flatten()
+                .map(|s| Box::new(s) as BoxedWrite),
+        }
+    }
+    fn take_stdout(&mut self) -> Option<BoxedRead> {
+        match self {
+            Self::Plain(c) => c.stdout.take().map(|s| Box::new(s) as BoxedRead),
+            Self::Win(w) => w
+                .take_stdout()
+                .ok()
+                .flatten()
+                .map(|s| Box::new(s) as BoxedRead),
+        }
+    }
+    fn take_stderr(&mut self) -> Option<BoxedRead> {
+        match self {
+            Self::Plain(c) => c.stderr.take().map(|s| Box::new(s) as BoxedRead),
+            Self::Win(w) => w
+                .take_stderr()
+                .ok()
+                .flatten()
+                .map(|s| Box::new(s) as BoxedRead),
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn drain_pipe(
+    pipe: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        match pipe.read_to_end(&mut buf).await {
+            Ok(_) => {}
+            // The client closing its end is the end of the stream.
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(buf)
+}
+
+#[cfg(windows)]
+impl ContainedChild {
+    pub fn id(&self) -> Option<u32> {
+        match self {
+            Self::Plain(c) => c.id(),
+            Self::Win(w) => Some(w.id()),
+        }
+    }
+
+    pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        use std::os::windows::process::ExitStatusExt;
+        match self {
+            Self::Plain(c) => c.wait().await,
+            Self::Win(w) => w.wait_async().await.map(std::process::ExitStatus::from_raw),
+        }
+    }
+
+    /// Starts killing the child; a sandboxed one dies with its whole job.
+    pub fn start_kill(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(c) => c.start_kill(),
+            Self::Win(w) => w.kill(),
+        }
+    }
+
+    pub async fn wait_with_output(self) -> io::Result<std::process::Output> {
+        use std::os::windows::process::ExitStatusExt;
+        match self {
+            Self::Plain(c) => c.wait_with_output().await,
+            Self::Win(mut w) => {
+                drop(w.take_stdin()?);
+                let (out, err) = (w.take_stdout()?, w.take_stderr()?);
+                let (stdout, stderr) = tokio::try_join!(drain_pipe(out), drain_pipe(err))?;
+                let code = w.wait_async().await?;
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(code),
+                    stdout,
+                    stderr,
+                })
+            }
+        }
+    }
+}
+
 /// A started child and the killer of its whole tree.
 ///
 /// **Field order is load-bearing**: fields drop in declaration order and the killer has to run
 /// before the child is dropped, so it stays first.
+///
+/// A sandboxed Windows child carries its job (inside the child, see [`Contained::job`]) and has no
+/// `killer`: its kill and its tree enumeration go through the job only, never a PID snapshot.
 pub struct Contained {
     pub killer: Option<TreeKiller>,
-    pub child: Child,
+    pub child: ContainedChild,
 }
 
 impl Contained {
@@ -345,10 +497,30 @@ impl Contained {
         self.child.id()
     }
 
+    /// The kill-on-close job of a sandboxed child; `None` for a plain one.
+    #[cfg(windows)]
+    pub fn job(&self) -> Option<&win::job::Job> {
+        match &self.child {
+            ContainedChild::Win(w) => Some(w.job()),
+            ContainedChild::Plain(_) => None,
+        }
+    }
+
+    /// Every process of a sandboxed child's tree, listed by the job. `None` for a plain child, whose
+    /// tree the [`TreeKiller`] owns.
+    #[cfg(windows)]
+    pub fn tree_pids(&self) -> Option<io::Result<Vec<u32>>> {
+        self.job().map(win::job::Job::process_ids)
+    }
+
     /// Kills the child and everything it started, now.
     pub fn kill_now(&mut self) {
         if let Some(killer) = self.killer.as_mut() {
             killer.kill_now();
+        }
+        #[cfg(windows)]
+        if let ContainedChild::Win(w) = &self.child {
+            let _ = w.kill();
         }
     }
 
@@ -366,6 +538,10 @@ impl Contained {
     pub fn reap(&mut self) {
         if let Some(killer) = self.killer.as_mut() {
             killer.reap();
+        }
+        #[cfg(windows)]
+        if let ContainedChild::Win(w) = &self.child {
+            let _ = w.kill();
         }
     }
 }
@@ -406,7 +582,25 @@ fn launch(mut command: Command, profile: &Profile) -> io::Result<Contained> {
     command.kill_on_drop(true);
     let child = command.spawn()?;
     let killer = child.id().map(TreeKiller::new);
+    #[cfg(windows)]
+    let child = ContainedChild::Plain(child);
     Ok(Contained { killer, child })
+}
+
+/// The Windows launch (D9): the child starts suspended in its kill-on-close job and is resumed
+/// there. Not reached from production: [`launch`] never calls it until the backend is armed.
+/// A failed logon is returned as it is and never retried.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn spawn_windows(spec: &win::launch::LaunchSpec) -> io::Result<Contained> {
+    let child = win::launch::launch(spec).map_err(|e| match e {
+        win::launch::LaunchError::Setup(e) => e,
+        other => io::Error::other(other.to_string()),
+    })?;
+    Ok(Contained {
+        killer: None,
+        child: ContainedChild::Win(child),
+    })
 }
 
 /// Starts `argv` in `cwd` with piped stdio, under `profile`.
