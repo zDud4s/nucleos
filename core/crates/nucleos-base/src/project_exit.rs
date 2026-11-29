@@ -126,6 +126,10 @@ const PROJECT_SCOPED: &[&str] = &[
     "run_presets",
     "runs",
     "scheduler_state",
+    // Wake-ups owed to the session that launched one of the project's trees (migration 0353): its
+    // working history, so a forgotten project must not wake a session later. Rows of a tree with no
+    // project carry `project_id` '' and never match a project id, so they stay.
+    "session_wakes",
     // The daily rollup of a project's shadow decisions and the actions its owner already reviewed
     // (migration 0291): the project's history once the raw rows are pruned, so it goes with it.
     "shadow_decision_days",
@@ -2138,6 +2142,35 @@ mod tests {
                 "{table}: alpha's rows must go and bravo's must stay"
             );
         }
+    }
+
+    /// Wake-ups owed to a project's launching sessions are its working history: forgetting the project
+    /// takes them, and leaves another project's and the project-less ones.
+    #[tokio::test]
+    async fn forgetting_a_project_takes_its_session_wakes() {
+        let pool = pool().await;
+        register(&pool, "alpha").await;
+        register(&pool, "bravo").await;
+        for (tree, project) in [("t-alpha", "alpha"), ("t-bravo", "bravo"), ("t-house", "")] {
+            sqlx::query(
+                "INSERT INTO session_wakes (tree_id, event, event_key, session_id, project_id, message, created_at, updated_at)
+                 VALUES (?1, 'landed', 'landed', 's', ?2, 'm', 'x', 'x')",
+            )
+            .bind(tree)
+            .bind(project)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        remove(&pool, "alpha", true).await.unwrap();
+
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT tree_id FROM session_wakes ORDER BY tree_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(left, ["t-bravo", "t-house"]);
     }
 
     /// None of these tables can name a project, so each is reached through a parent: a spec, a node,
