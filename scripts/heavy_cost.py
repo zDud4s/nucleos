@@ -766,7 +766,10 @@ def disk_probe(cache_dir=None, paths=(), now=None) -> dict | None:
 
 
 DEFAULT_DYNAMIC_MAX_JOBS = 12
-DEFAULT_MIN_AVAIL_MB = 10240.0
+DEFAULT_MIN_AVAIL_MB = 6144.0
+# Floor of the pressure guard (suspend below it, kill at half): never above the admission floor,
+# or the guard would suspend a job the broker just admitted and refuse admission while it is frozen.
+DEFAULT_GUARD_FLOOR_MB = 4096.0
 # RAM budgeted per job when a batch grant discounts the probe (cargo test peaks near 7 GB).
 JOB_BUDGET_MB = 8192
 # RAM per job when sizing the ceiling: smaller than JOB_BUDGET_MB because the live free-RAM
@@ -871,8 +874,8 @@ def dynamic_max_jobs(p=None) -> int:
 
 def min_avail_mb(p) -> float:
     """Free-RAM floor for dynamic admission. NUCLEOS_HEAVY_MIN_AVAIL_MB, when a positive number,
-    is used verbatim (owner override). Otherwise min(10 GB, a quarter of the machine's RAM);
-    10 GB when the probe does not carry a usable total."""
+    is used verbatim (owner override). Otherwise min(6 GB, a quarter of the machine's RAM);
+    6 GB when the probe does not carry a usable total."""
     try:
         v = float(os.environ.get("NUCLEOS_HEAVY_MIN_AVAIL_MB", ""))
         if v > 0:
@@ -883,6 +886,18 @@ def min_avail_mb(p) -> float:
     if _num(total) and total > 0:
         return min(DEFAULT_MIN_AVAIL_MB, float(total) / 4)
     return DEFAULT_MIN_AVAIL_MB
+
+
+def guard_floor_mb(p) -> float:
+    """Free-RAM floor of the pressure guard. NUCLEOS_HEAVY_GUARD_FLOOR_MB, when a positive number,
+    is used verbatim; otherwise min(4 GB, the admission floor). Never above the admission floor."""
+    try:
+        v = float(os.environ.get("NUCLEOS_HEAVY_GUARD_FLOOR_MB", ""))
+        if v > 0:
+            return v
+    except ValueError:
+        pass
+    return min(DEFAULT_GUARD_FLOOR_MB, min_avail_mb(p))
 
 
 def admission_mode() -> str:
@@ -1194,7 +1209,7 @@ def held_pred_cores(held_recs, now: float | None = None) -> float:
 def held_reserved_mb(held_recs, now: float | None = None) -> float:
     """RAM the held jobs are still to take: sum over them of max(0, pred_mem_mb -
     peak_mb_so_far), but ONLY while the record's weight is > 1 (the compile phase) and it was
-    admitted less than RESERVE_S ago (NUCLEOS_HEAVY_RESERVE_S, default 120; 0 disables the
+    admitted less than RESERVE_S ago (NUCLEOS_HEAVY_RESERVE_S, default 60; 0 disables the
     reservation). Past that, or at weight 1, it reserves 0. The admission time is `admitted_at`,
     else the lock file's mtime (tuples). `peak_mb_so_far` is what each running wrapper writes into
     its held record; a missing one counts as 0 observed. Items are rec dicts or (Path, rec)
@@ -1203,9 +1218,9 @@ def held_reserved_mb(held_recs, now: float | None = None) -> float:
         try:
             reserve_s = float(os.environ.get("NUCLEOS_HEAVY_RESERVE_S", ""))
             if reserve_s < 0:
-                reserve_s = 120.0
+                reserve_s = 60.0
         except ValueError:
-            reserve_s = 120.0
+            reserve_s = 60.0
         if reserve_s <= 0:
             return 0.0
         t = time.time() if now is None else now
