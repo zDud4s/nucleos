@@ -1,6 +1,8 @@
 //! Tree jobs: the daemon-side driver of a tree of work nodes, from manifest to landing.
 
 pub mod after;
+#[cfg(test)]
+mod agnostic_tree_tests;
 mod already_landed;
 mod auto_default;
 pub mod auto_resolve;

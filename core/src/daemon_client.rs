@@ -245,18 +245,24 @@ impl DaemonClient {
     }
 
     pub async fn create_run(&self, project_id: &str, prompt: &str) -> Result<i64, String> {
-        self.create_run_in_session(project_id, prompt, None).await
+        self.create_run_in_session(project_id, prompt, None, RunExtras::default())
+            .await
     }
 
-    /// `create_run` that also names the Claude Code session launching it, when there is one.
+    /// `create_run` that also names the Claude Code session launching it, when there is one, and
+    /// the phase, engine and parent run the caller asked for (`extras`).
     pub async fn create_run_in_session(
         &self,
         project_id: &str,
         prompt: &str,
         session_id: Option<&str>,
+        extras: RunExtras,
     ) -> Result<i64, String> {
         let projects = self.list_projects().await?;
-        let body = resolve_run_request(&projects, project_id, prompt)?;
+        let mut body = resolve_run_request(&projects, project_id, prompt)?;
+        body.phase = extras.phase;
+        body.engine = extras.engine;
+        body.parent_run_id = extras.parent_run_id;
         let mut request = self.request(reqwest::Method::POST, "/runs");
         if let Some(session) = session_id.filter(|s| valid_session_id(s)) {
             request = request.header(LAUNCH_SESSION_HEADER, session);
@@ -1230,6 +1236,21 @@ pub struct CreateRunBody {
     pub project_id: String,
     pub cwd: String,
     pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<crate::engines::choice::EngineSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<i64>,
+}
+
+/// What `POST /runs` takes beyond the project and the prompt: the phase the run plays, the engine it
+/// is pinned to and the run that asked for it. All absent is a plain run.
+#[derive(Debug, Clone, Default)]
+pub struct RunExtras {
+    pub phase: Option<String>,
+    pub engine: Option<crate::engines::choice::EngineSpec>,
+    pub parent_run_id: Option<i64>,
 }
 
 pub fn resolve_run_request(
@@ -1256,6 +1277,9 @@ pub fn resolve_run_request(
         project_id: project_id.into(),
         cwd,
         mode: mode.into(),
+        phase: None,
+        engine: None,
+        parent_run_id: None,
     })
 }
 

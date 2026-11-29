@@ -109,6 +109,7 @@ mod tests {
         round_trip::<Pins>();
         round_trip::<crate::automations::Automations>();
         round_trip::<crate::browser::local_origins::BrowserProject>();
+        round_trip::<crate::engines::choice::RoleMap>();
     }
 
     #[test]

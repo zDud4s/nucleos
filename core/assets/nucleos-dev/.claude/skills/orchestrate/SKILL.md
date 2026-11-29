@@ -12,7 +12,7 @@ You are the orchestrator. You run the full workflow pipeline end-to-end from one
 
 **The top-level session does not execute: it launches.** A top-level session reaching this skill dispatches phases (`Agent`) and never edits source itself; see the `conduct` skill for the size routing.
 
-**Read `.nucleos/workflow/workflow.md` and `.nucleos/workflow/dispatch.md` once before starting.** `workflow.md` holds the rules (Rule 3 verification, Rule 6 review) and introduces `<state_dir>` and `<bundle_dir>`, both read from `.nucleos/workflow/project.json`; this skill names those rules and never restates them. `dispatch.md` defines the dispatch contract, routing logic (`inline | agent | dispatcher`), prompt-passing convention (temp file -> stdin), resume rule, and dispatch-time error table. Everything below assumes those rules. Do not duplicate them.
+**Read `.nucleos/workflow/workflow.md` and `.nucleos/workflow/dispatch.md` once before starting.** `workflow.md` holds the rules (Rule 3 verification, Rule 6 review) and introduces `<state_dir>` and `<bundle_dir>`, both read from `.nucleos/workflow/project.json`; this skill names those rules and never restates them. `dispatch.md` defines the dispatch contract, the daemon-run dispatch (`create_run`), the walls, resume rule, and dispatch-time error table. Everything below assumes those rules. Do not duplicate them.
 
 **Packets are read-only templates.** `.nucleos/workflow/packets/*.md` is the schema layer: phases READ them and EMIT filled copies in their output. Filled execution packets flow through temp files to the executor and are deleted after dispatch. For medium/large tasks the planner MAY persist a filled plan at `<state_dir>/plans/<YYYY-MM-DD>-<slug>.md` (new file only). You must never call Edit/Write on `.nucleos/workflow/packets/`.
 
@@ -38,11 +38,11 @@ Returns a Markdown report containing:
 
 ## Pre-flight checks
 
-First, a project with no workflow state yet: when `<state_dir>/project.yaml` or `<state_dir>/models.yaml` is missing, or `project_name` is `unknown`, run bootstrap before anything else. Bootstrap is what writes both files, so there is no `bootstrap.tool` to read yet: dispatch it in `agent` mode through the `wf-bootstrap` cockpit on the session's own model, the one exception to dispatch.md's never-substitute rule, and record it in the Phase execution log as `source=session`. When `models.yaml` exists and names `bootstrap`, dispatch through it as usual. After bootstrap returns, re-read both files and continue.
+First, a project with no workflow state yet: when `<state_dir>/project.yaml` or `<state_dir>/models.yaml` is missing, or `project_name` is `unknown`, run bootstrap before anything else. Bootstrap is what writes both files, so there is no `bootstrap.tool` to read yet: dispatch it as a `bootstrap` daemon run with no `engine` pin (the daemon's router picks it), the one exception to dispatch.md's never-substitute rule, and record it in the Phase execution log as `source=session`. When `models.yaml` exists and names `bootstrap`, dispatch through it as usual. After bootstrap returns, re-read both files and continue.
 
-Then stop immediately if any fail: `<state_dir>/models.yaml` exists; `<state_dir>/project.yaml` `project_name` is not `unknown`; `.nucleos/workflow/dispatch.md` exists; the `executor` skill exists in your discovery path; the bridge skill named after `execute.tool` (`claude` or `codex`) exists in your discovery path; and, for any phase routing to `agent` mode, its cockpit file `.claude/agents/wf-<phase>.md` exists. If missing, use the dispatch error table wording.
+Then stop immediately if any fail: `<state_dir>/models.yaml` exists; `<state_dir>/project.yaml` `project_name` is not `unknown`; `.nucleos/workflow/dispatch.md` exists; the `executor` skill exists in your discovery path; and the `mcp__nucleos__create_run` tool is available. If missing, use the dispatch error table wording.
 
-Then resolve the **session identity** per dispatch.md's "Session identity" rule: use the model actually running this conversation (normalized — strip any `[...]` variant suffix), not the static `session.model`. If they differ, emit the drift warning and proceed with the running model for all routing and inline attribution.
+Dispatch needs no session identity: every phase is a daemon run, and an `engine` pin is passed only when the user or the planner's `## Selected models` block names one.
 
 ## Speed
 
@@ -163,15 +163,15 @@ You still own what no node may own: the intent, RED (orchestrate-tdd), the singl
 
 ## Phase 2 - Execute
 
-If `auto_overrides["execute"]` is set, use its `(tool, model, reasoning_effort)`. Otherwise read `execute.tool`, `execute.model`, and `execute.reasoning_effort` from `<state_dir>/models.yaml`. Dispatch the execution packet (or trivial instruction) through the resolved tool. The executor's instructions are the **`executor`** skill (discovery path) — that is the phase skill body you inline into the prompt. Tool-specific invocation details live in the bridge skill named after `<execute.tool>`; read that one **yourself** and never inline it, per dispatch.md's "The phase skill, and the skill that is not one". When dispatch routing resolves to `agent`, the controller delegates via the Claude Code Task tool (in-process subagent) instead of a subprocess; see dispatch.md.
+If `auto_overrides["execute"]` is set, use its `(tool, model, reasoning_effort)`. Otherwise read `execute.tool`, `execute.model`, and `execute.reasoning_effort` from `<state_dir>/models.yaml`. Dispatch the execution packet (or trivial instruction) as an `execute` daemon run, pinning `engine` to the resolved tool/model only when it came from `auto_overrides` or the user. The executor's instructions are the **`executor`** skill (discovery path) — that is the phase skill body you inline into the prompt. The `claude`/`codex` skills are not phase skills and never go into a prompt, per dispatch.md's "The phase skill, and the skill that is not one"; the mechanics are `create_run`, see dispatch.md.
 
 ### Hard rule: no in-context execution
 
-The orchestrator does not make code changes itself unless `execute` resolves to `inline` per dispatch routing. Never Edit/Write a patch produced by a dispatched executor, never extract a diff from its output and apply it, never offer "let me apply it myself" — if you catch yourself doing any of these, STOP.
+The orchestrator does not make code changes itself. Never Edit/Write a patch produced by a dispatched executor, never extract a diff from its output and apply it, never offer "let me apply it myself" — if you catch yourself doing any of these, STOP.
 
 ### Hard rule: synchronous dispatch only
 
-Every dispatched phase MUST be launched synchronously — the orchestrator blocks until the subprocess exits or its timeout fires. Never use background-launch flags (`run_in_background: true`, shell `&`, `nohup`, `Start-Process` without `-Wait`, etc.). Background mode returns immediately with metadata instead of the phase output, which breaks the Handoff check, dispatch tracker, and metric row. If a phase needs more than the default timeout, raise `<phase>.timeout_seconds` in `<state_dir>/models.yaml`. See dispatch.md "Synchronous-call invariant". The one exception is the branch orchestrators of a node tree in direct mode (see "Large tasks: run a node tree"): they are launched through `Agent` in one message and recorded afterwards by `tree.py record`.
+Every dispatched phase is waited for before the pipeline moves on: create the run, then poll `get_run` (or `wait_advice`) until it is terminal and read its `result`. Never move to the next phase, or accept a Handoff, while the run is still going; the Handoff check, dispatch tracker and metric row need the finished result. If a phase needs more than the default timeout, raise `<phase>.timeout_seconds` in `<state_dir>/models.yaml`. See dispatch.md "Timeout convention". The one exception is the branch orchestrators of a node tree in direct mode (see "Large tasks: run a node tree"): they are launched through `Agent` in one message and recorded afterwards by `tree.py record`.
 
 If the executor fails (timeout, non-zero exit, environment/permission block), only allowed responses: report the exact error; suggest `<state_dir>/models.yaml` or executor-environment fixes; dispatch rescue (`auto_overrides["rescue"]` if set, else `rescue.tool`/`rescue.model` from `<state_dir>/models.yaml`); STOP and wait for user direction.
 
@@ -210,8 +210,8 @@ If accepted without changes, surface unresolved findings under `Risks` with "Rev
 3. **Report to user:** Summary, Files changed, Validation, Risks, Memory updates applied, and Phase execution log. Per-phase log line columns: `tool`, `model`, `source=auto|config` (`auto` when the value came from the planner's `## Selected models` block, `config` when from `<state_dir>/models.yaml`), and when `source=auto`, the `reason` from the planner. `configured`, `resolved`, and `command` columns are unchanged.
 
 Examples:
-`plan tool=claude model=claude-opus-4-7 source=config configured=auto resolved=inline command=inline`
-`execute tool=codex model=gpt-5.6-sol source=auto reason="small/low/medium-budget" configured=auto resolved=dispatcher command=codex exec ...`
+`plan tool=claude model=claude-opus-4-7 source=config configured=auto resolved=daemon-run engine=router`
+`execute tool=codex model=gpt-5.6-sol source=auto reason="small/low/medium-budget" configured=auto resolved=daemon-run engine=codex/gpt-5.6-sol`
 
 ## Dispatched-phase prompt contents
 
@@ -231,7 +231,7 @@ The phase-to-skill map (`plan`→`planner`, `execute`→`executor`, `review`→`
 **Assemble with the script, dispatch what it wrote, record it with the writer.** For every dispatched phase:
 
 1. Run `python <bundle_dir>/scripts/assemble_prompt.py --phase <phase> --slug <task_slug> --n <n> --objective <file>` plus the sections this phase takes (`--packet`, `--memory-tags`, `--memory-full`, `--decisions`, `--prior-artifacts`). It archives the prompt with section markers and a manifest beside it, and refuses to write at all when the result would breach the contract — a forbidden section, a missing required one, a tag outside the closed vocabulary, a tag list that selects nothing, or forbidden material anywhere in the body.
-2. Dispatch the text it prints. In `agent` mode that is a pointer to the archive; in `dispatcher` mode (`--emit dispatcher`) the archive is the stdin file. Do not retype, re-abridge or "tighten" the prompt on the way out.
+2. Dispatch the text it prints. That is a pointer to the archive: the archive path is the prompt content you pass to `create_run`. Do not retype, re-abridge or "tighten" the prompt on the way out.
 3. When the phase returns, record it (see Metrics logging). The manifest values come from the file the assembler left beside the archive, never from your memory.
 
 **Do not hand-assemble.** A hand-made archive diverges from what was dispatched, and an unmeasurable dispatch cannot be trusted afterwards.
@@ -269,7 +269,7 @@ Payload fields (one record per dispatch):
 
 Field rules: `task_id` lowercased+hyphenated, same across phases; `tool`/`model`/`reasoning_effort` post-`auto_overrides`; `size`/`risk`/`budget` `null` for `plan`; for non-`plan` rows, `budget` records the `effective_budget` the selector decided on: configured `auto_select.token_budget` after the one-rung upgrade (`low`→`medium`→`high`, `high` stays) when Risk is elevated or Size is large; `exit_code` `0` on inline success; `duration_ms` wall-clock from dispatch start; `handoff_complete` only for `execute` (else `null`); `review_verdict` only for `review` (else `null`); `retries` = recovery resumes + review send-backs; `gate_status`/`gate_exit_code` record the final verification's result — `passed` on green, `failed` on red, `errored` when it could not run, and `null` only when no gate ran for this phase. Never derive them from `exit_code`: that field is a model's own word in `agent`/`inline` routing and answers a different question. `memory_lines` is the entry count the slice actually produced. `prompt_sections` holds the keys from `prompt-contract.yaml` for the sections you actually inlined, in order.
 
-Token capture: dispatcher + codex populates `tokens_out` from the printed "tokens used" total; the other token fields stay null. Dispatcher + claude populates all four from `--output-format json` `.usage` (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`). Agent (Task tool) + inline leave all token fields null.
+Token capture: tokens come from the run record (`get_run`); fill the token fields it reports and leave null any it does not.
 
 One record per dispatched phase; a re-dispatch is a new assembly (`--n`).
 

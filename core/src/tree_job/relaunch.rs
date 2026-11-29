@@ -344,12 +344,13 @@ async fn resumable_session(
 }
 
 /// Whether a session written by `runner` can be continued by the launch path that serves resumed
-/// tree runs: the engine must declare `resume`, and it must be the runner that path starts (the
-/// default one, which a run with no recorded runner also ran on). `codex` declares `resume` too, but
-/// `create_tree_node_run_resuming` starts the default runner, which cannot read its session ids.
+/// tree runs: the engine must declare `resume` and the launch path must be able to hold the run to
+/// that engine (`node_run::keep_engine`), since an id only the engine that wrote it can read. A run
+/// with no recorded runner ran on the default one.
 fn session_resumes_here(runner: Option<&str>) -> bool {
     let engine = runner.unwrap_or(crate::engines::CLAUDE);
-    engine == crate::engines::CLAUDE && crate::agents::capabilities::can_resume(engine)
+    crate::engines::adapters::engine_facts::node_resume_supported(engine)
+        && crate::agents::capabilities::can_resume(engine)
 }
 
 async fn cached_job<'a>(
@@ -1185,10 +1186,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_default_runners_sessions_resume_here() {
+    fn only_resumable_engines_sessions_resume_here() {
         assert!(session_resumes_here(None));
         assert!(session_resumes_here(Some("claude")));
-        assert!(!session_resumes_here(Some("codex")));
+        assert!(session_resumes_here(Some("codex")));
         assert!(!session_resumes_here(Some("agy")));
     }
 
@@ -1335,7 +1336,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_interrupted_run_of_another_runner_restarts_cold() {
+    async fn an_interrupted_codex_run_resumes_and_an_agy_run_restarts_cold() {
         let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
             Some(Duration::from_secs(60)),
             Duration::from_secs(600),
@@ -1352,8 +1353,10 @@ mod tests {
         }
 
         assert_eq!(
-            resumable_session(&state, &worktree_launch(), "87", &["interrupted"]).await,
-            None
+            resumable_session(&state, &worktree_launch(), "87", &["interrupted"])
+                .await
+                .as_deref(),
+            Some("sess-abc")
         );
         assert_eq!(
             resumable_session(&state, &worktree_launch(), "88", &["interrupted"]).await,
