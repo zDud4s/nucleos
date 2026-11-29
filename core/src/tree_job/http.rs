@@ -370,7 +370,10 @@ fn launch_fields(
     if problems.is_empty() {
         Ok((title, purpose))
     } else {
-        Err(refuse(StatusCode::UNPROCESSABLE_ENTITY, problems.join("; ")))
+        Err(refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            problems.join("; "),
+        ))
     }
 }
 
@@ -2068,7 +2071,10 @@ mod tests {
 
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         let error = answer["error"].as_str().unwrap();
-        assert!(error.contains("title") && !error.contains("purpose"), "{error}");
+        assert!(
+            error.contains("title") && !error.contains("purpose"),
+            "{error}"
+        );
         assert_eq!(job_rows(&state.pool).await, 0);
     }
 
@@ -2082,7 +2088,10 @@ mod tests {
 
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         let error = answer["error"].as_str().unwrap();
-        assert!(error.contains("purpose") && !error.contains("title"), "{error}");
+        assert!(
+            error.contains("purpose") && !error.contains("title"),
+            "{error}"
+        );
         assert_eq!(job_rows(&state.pool).await, 0);
     }
 
@@ -2097,7 +2106,10 @@ mod tests {
 
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         let error = answer["error"].as_str().unwrap();
-        assert!(error.contains("title") && error.contains("purpose"), "{error}");
+        assert!(
+            error.contains("title") && error.contains("purpose"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -2115,7 +2127,9 @@ mod tests {
             purpose.as_deref(),
             Some("Gets the thing shipped so people can use it.")
         );
-        let facts = crate::tree_journal::list_tree(&state.pool, JOB).await.unwrap();
+        let facts = crate::tree_journal::list_tree(&state.pool, JOB)
+            .await
+            .unwrap();
         assert_eq!(
             facts
                 .iter()
