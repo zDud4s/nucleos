@@ -1262,7 +1262,7 @@ mod tests {
         let caller = created["root_node_id"]
             .as_str()
             .expect("the tree route creates its root node")
-    .to_owned();
+            .to_owned();
         (state, app, caller, repo)
     }
 
@@ -1851,7 +1851,7 @@ mod tests {
         let caller = created["root_node_id"]
             .as_str()
             .expect("the tree route creates its root node")
-    .to_owned();
+            .to_owned();
         // The root run launched first; forget it, so that what is read next is the branch's.
         seen_launch(&runner)
             .await
