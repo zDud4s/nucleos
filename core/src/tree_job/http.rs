@@ -333,6 +333,27 @@ struct TreeBody {
     launching_session_id: Option<String>,
     /// A tree that must land before this one starts (blank counts as absent).
     after: Option<String>,
+    /// The engine the tree's nodes are pinned to: a runner name (every node) or a per-role map.
+    /// Stored in the manifest (`extra["engine"]`) so a relaunch resolves the same pins.
+    #[serde(default)]
+    engine: Option<crate::engines::choice::EngineArg>,
+}
+
+/// The manifest key the launch's engine map is stored under.
+pub(super) const ENGINE_KEY: &str = "engine";
+
+/// The role map a body's `engine` asks for, checked: an invalid one is the caller's to fix (400).
+/// `None` when the body names no engine or an empty map, which stores nothing.
+fn engine_of(
+    engine: Option<crate::engines::choice::EngineArg>,
+) -> Result<Option<crate::engines::choice::RoleMap>, Refusal> {
+    let Some(engine) = engine else {
+        return Ok(None);
+    };
+    let map = engine.into_role_map();
+    map.validate()
+        .map_err(|error| refuse(StatusCode::BAD_REQUEST, format!("engine: {error}")))?;
+    Ok((!map.empty()).then_some(map))
 }
 
 /// The values of `land`, the first one being the default (no tree moves master unless asked).
@@ -417,6 +438,8 @@ async fn post_tree(
             ));
         }
     };
+    // Refused before any node is opened, so a bad engine leaves nothing behind.
+    let engine = engine_of(body.engine)?;
 
     let lock = job_lock(&id);
     let guard = lock.lock().await;
@@ -449,6 +472,9 @@ async fn post_tree(
     let created = now();
     let mut manifest = Manifest::new(&id, &feature_branch, &goal, &project_root, &dirty);
     manifest.extra.insert("landing".to_owned(), json!(land));
+    if let Some(engine) = &engine {
+        manifest.extra.insert(ENGINE_KEY.to_owned(), json!(engine));
+    }
     if let Some((pred_id, reason)) = &waiting_reason {
         manifest.extra.insert(
             crate::tree_job::after::MARKER.to_owned(),
@@ -1924,6 +1950,47 @@ mod tests {
         assert_eq!(job.project_id.as_deref(), Some("project-1"));
         assert_eq!(job.contract.as_deref(), Some("the contract"));
         assert_eq!(job.manifest.dirty_owner_files, strings(&["notes.txt"]));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_engine_in_the_tree_body_is_a_400() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body["engine"] = json!("no-such-engine");
+
+        let response = post(&app(&state), "/trees", body).await;
+
+        assert_error_naming(&response, StatusCode::BAD_REQUEST, "engine");
+        let nodes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_nodes")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(nodes, 0, "a refused body opens no node");
+    }
+
+    #[tokio::test]
+    async fn the_engine_survives_a_relaunch() {
+        let state = test_state().await;
+        let app = app(&state);
+        let mut body = tree_body(JOB);
+        body["engine"] = json!({"leaf": "codex"});
+        assert_first_call(&post(&app, "/trees", body.clone()).await);
+
+        let stored = loaded(&state.pool, JOB).await.manifest.extra.get("engine").cloned();
+        let map: crate::engines::choice::RoleMap =
+            serde_json::from_value(stored.expect("the engine is stored")).unwrap();
+        assert!(!map.empty());
+        assert_eq!(map.leaf, Some(crate::engines::choice::EngineSpec::Short("codex".into())));
+        // A replay answers with the stored job and leaves the stored map as it was.
+        assert_replayed(&post(&app, "/trees", body).await);
+        let again = loaded(&state.pool, JOB).await.manifest.extra.get("engine").cloned();
+        assert_eq!(serde_json::from_value::<crate::engines::choice::RoleMap>(again.unwrap()).unwrap().leaf, map.leaf);
+
+        // An empty map stores nothing.
+        let mut empty = tree_body("tree-empty");
+        empty["engine"] = json!({});
+        assert_first_call(&post(&app, "/trees", empty).await);
+        assert!(!loaded(&state.pool, "tree-empty").await.manifest.extra.contains_key("engine"));
     }
 
     #[tokio::test]

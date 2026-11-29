@@ -1,5 +1,6 @@
 //! Creating a run row: the entry points for each kind of run, provisioning, and `create_run_with`.
 
+use super::resolution::settle_missing_target;
 use super::*;
 
 /// One node of a job: which job it belongs to, what part it plays, and the worktree it inherits.
@@ -21,35 +22,6 @@ pub struct JobNode {
     pub loadout: Option<crate::loadout::RunTools>,
     /// What the node's launcher asked of the router (M4 C2). `Default` is "route as before".
     pub launch: NodeLaunchRoute,
-}
-
-/// The engine-side half of a node launch, as `create_run_with` copies it into the router query:
-/// a restriction of the runners the router may choose from, a pin that bypasses it, and whether the
-/// run's answer will be validated later (which keeps the router's outcome report for after that).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct NodeLaunchRoute {
-    pub restrict_runners: Option<Vec<crate::models::route_advice::RunnerKind>>,
-    pub pin: Option<crate::models::route_advice::EnginePinRoute>,
-    pub judged_later: bool,
-    /// The node's own effort when it is not pinned; see `RouteQuery::effort`.
-    pub effort: Option<String>,
-    /// The agent's Codex settings, for a router that moves the unpinned node to Codex.
-    pub codex_profile: Option<crate::models::route_advice::CodexProfile>,
-}
-
-/// A conflict the daemon is about to hand an agent: which escalated request it came from, and the
-/// two branches that would not merge.
-///
-/// It travels as a struct rather than as a closure taking the fresh worktree, because the two things
-/// it changes about a run happen at two different moments — where the tree is BORN (on the target)
-/// and what is staged in it before the agent exists (the conflict) — and a hook at one of those
-/// moments cannot reach the other.
-pub struct Resolution {
-    /// The escalated `vcs_requests` row. Claimed by writing this run's id into its
-    /// `resolution_run_id`, which is what makes the attempt happen once and never again.
-    pub request_id: i64,
-    pub source: String,
-    pub target: String,
 }
 
 pub async fn create_run_inner(
@@ -100,6 +72,8 @@ async fn create_run_inner_with_mcp_box(
             account_choice: None,
             resume_session_id: None,
             schema_diet: Vec::new(),
+            launch: None,
+            phase: None,
         },
         None,
         worktree_mcp_box,
@@ -278,6 +252,9 @@ pub(super) enum Provisioning {
 pub struct TreeWorktree {
     pub worktree_path: String,
     pub branch: String,
+    /// What the node's launcher asked of the router, as for [`JobNode::launch`]. `Default` is
+    /// "route as before". A tree node carries no stage, so the router query names none.
+    pub launch: NodeLaunchRoute,
 }
 
 /// A correction run about to be given a tree of its own (F3-4, spec 2026-10-05 §6.2 D4).
@@ -336,6 +313,16 @@ impl Provisioning {
         match self {
             Self::Tree(tree) => Some(tree),
             Self::Node(_) | Self::Resolution(_) | Self::Item(_) | Self::Correction(_) => None,
+        }
+    }
+
+    /// What the launcher asked of the router: a job node's and a tree node's carry one, every
+    /// other provisioning routes as before.
+    pub(super) fn launch(&self) -> Option<&NodeLaunchRoute> {
+        match self {
+            Self::Node(node) => Some(&node.launch),
+            Self::Tree(tree) => Some(&tree.launch),
+            Self::Resolution(_) | Self::Item(_) | Self::Correction(_) => None,
         }
     }
 
@@ -424,6 +411,12 @@ pub(super) struct NewRun<'a> {
     /// permission (`RunRequest::schema_diet`). Empty for every run but a tree leaf, which drops the
     /// schemas it never calls.
     pub(super) schema_diet: Vec<String>,
+    /// The engine route a standalone run was asked for (`POST /runs` with a `phase` or `engine`).
+    /// A provisioned run's own launch wins over it; `None` routes as before.
+    pub(super) launch: Option<NodeLaunchRoute>,
+    /// The phase the run is born with (already validated by the caller). Written in the INSERT so
+    /// the hook gate's phase wall never sees the row without it.
+    pub(super) phase: Option<String>,
 }
 
 impl NewRun<'static> {
@@ -460,6 +453,8 @@ impl NewRun<'static> {
             account_choice: None,
             resume_session_id: None,
             schema_diet: Vec::new(),
+            launch: None,
+            phase: None,
         }
     }
 }
@@ -497,6 +492,8 @@ pub async fn create_no_tools_run(
             account_choice: None,
             resume_session_id: None,
             schema_diet: Vec::new(),
+            launch: None,
+            phase: None,
         },
         Some(crate::execution::runner::ToolPolicy::None),
         false,
@@ -534,14 +531,19 @@ async fn create_run_with_policy(
         account_choice,
         resume_session_id,
         schema_diet,
+        launch: requested_launch,
+        phase,
     } = run;
+    // The route a provisioned run carries wins over the one a standalone request asked for.
+    let launch = provisioning
+        .as_ref()
+        .and_then(Provisioning::launch)
+        .or(requested_launch.as_ref());
     // The daemon-wide brake on claude runs (plan-limit pause, hourly cap), asked before anything
     // is claimed or written so a refusal consumes no attempt. The engine is only known to be Codex
     // when the node pins it here; everything else is routed later and is counted as claude.
-    let engine = if provisioning
-        .as_ref()
-        .and_then(Provisioning::node)
-        .and_then(|node| node.launch.pin.as_ref())
+    let engine = if launch
+        .and_then(|launch| launch.pin.as_ref())
         .is_some_and(|pin| pin.runner == crate::models::route_advice::RunnerKind::Codex)
     {
         "codex"
@@ -627,8 +629,8 @@ async fn create_run_with_policy(
     // be a value that looks like a setting and means nothing.
     let inserted = sqlx::query(
         "INSERT INTO runs (project_id, cwd, prompt, status, mode, session_id, steerable,
-                           permission_mode, account_choice, judge, judge_resolve, created_at)
-         VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?,
+                           permission_mode, account_choice, phase, judge, judge_resolve, created_at)
+         VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?,
                  CASE WHEN ? IN ('shadow', 'worktree')
                       THEN COALESCE((SELECT judge FROM autopilot_state WHERE project_id = ?), 'off')
                       ELSE 'off' END,
@@ -645,6 +647,7 @@ async fn create_run_with_policy(
     .bind(i64::from(steerable))
     .bind(permission_mode.map(crate::chats::PermissionMode::as_str))
     .bind(account_choice.map(|choice| choice.to_string()))
+    .bind(&phase)
     .bind(mode)
     .bind(&project_id)
     .bind(mode)
@@ -1058,26 +1061,14 @@ async fn create_run_with_policy(
     // for a worktree run the CLI starts in the worktree provisioned above, and settings are read
     // from where the process starts — asking the project root would answer about a directory this
     // run never enters.
-    if let (Some(root), Some(tree)) = (cwd.as_deref(), spawn_cwd.as_deref()) {
-        let (root, tree) = (std::path::Path::new(root), tree);
-        if root != tree
-            && let Err(reason) = inherit_classifier_hook(root, tree)
-        {
-            // A node is unattended and would otherwise start under the CLI's `manual` barrier
-            // with nobody to answer it; stop it with the reason instead.
-            if node.is_some() {
-                fail_provisioning(state, id, project_id.as_deref(), &reason).await;
-                return Err(CreateRunError::Worktree(std::io::Error::other(reason)));
-            }
-        }
-    }
-    // A node pinned to Codex is shaped for Codex up front: `codex exec` has no `PreToolUse` hook and
-    // no permission modes, so the classifier does not govern it and `Bypass` would be refused. Its
-    // barrier is the sandbox the pin carries (derived from the agent's capabilities). Only when the
-    // daemon holds Codex, since otherwise the pin never reaches a Codex runner and the run keeps the
-    // shape it would have had.
-    let pinned_to_codex = node.is_some_and(|node| {
-        node.launch
+    //
+    // A node pinned to Codex is behind the gate like any run; the sandbox the pin carries (derived
+    // from the agent's capabilities) stays on top of it as defense in depth. Only when the daemon
+    // holds Codex, since otherwise the pin never reaches a Codex runner. This flag now only decides
+    // how a failed hook inheritance is handled below, because that runner does not read the Claude
+    // settings the hook lives in.
+    let pinned_to_codex = launch.is_some_and(|launch| {
+        launch
             .pin
             .as_ref()
             .is_some_and(|pin| pin.runner == crate::models::route_advice::RunnerKind::Codex)
@@ -1086,16 +1077,39 @@ async fn create_run_with_policy(
             .available(crate::models::route_advice::RunnerKind::Codex)
             .is_some()
     });
+    if let (Some(root), Some(tree)) = (cwd.as_deref(), spawn_cwd.as_deref()) {
+        let (root, tree) = (std::path::Path::new(root), tree);
+        if root != tree
+            && let Err(reason) = inherit_classifier_hook(root, tree)
+        {
+            // A node is unattended and would otherwise start under the CLI's `manual` barrier
+            // with nobody to answer it; stop it with the reason instead. Not for a Codex pin: that
+            // runner does not read the Claude settings this hook lives in, so the failure is only
+            // a warning there.
+            if node.is_some() && !pinned_to_codex {
+                fail_provisioning(state, id, project_id.as_deref(), &reason).await;
+                return Err(CreateRunError::Worktree(std::io::Error::other(reason)));
+            }
+            if pinned_to_codex {
+                tracing::warn!(
+                    run_id = id,
+                    %reason,
+                    "classifier hook not inherited by a Codex-pinned node"
+                );
+            }
+        }
+    }
+    // A Codex pin does not exempt the run: it is behind the gate like any other. The Codex runner
+    // wires the gate hook for a governed run itself, and refuses the launch with the probe's reason
+    // when the gate is not ready (`resolved.refused`), never falling back to another engine.
     let governed_by_classifier =
-        !pinned_to_codex && classifier_governs_tools(mode, tool_policy, spawn_cwd.as_deref());
+        classifier_governs_tools(mode, tool_policy, spawn_cwd.as_deref());
     // An unattended, unrestricted run the classifier does not govern runs with nothing watching it
     // and the CLI's barrier still up; say so on the feed instead of leaving it to be discovered.
-    // Not for a Codex pin, where the sandbox is the barrier by design.
     if runs_unattended(mode)
         && tool_policy == crate::execution::runner::ToolPolicy::Unrestricted
         && !plan_only
         && !governed_by_classifier
-        && !pinned_to_codex
     {
         let spawn_dir = spawn_cwd.as_deref().map_or_else(
             || "(no directory)".to_owned(),
@@ -1154,13 +1168,13 @@ async fn create_run_with_policy(
             restrict_runners: restrict_by_account(
                 &state.pool,
                 id,
-                node.and_then(|node| node.launch.restrict_runners.clone()),
+                launch.and_then(|launch| launch.restrict_runners.clone()),
             )
             .await,
-            pin: node.and_then(|node| node.launch.pin.clone()),
-            judged_later: node.is_some_and(|node| node.launch.judged_later),
-            effort: node.and_then(|node| node.launch.effort.clone()),
-            codex_profile: node.and_then(|node| node.launch.codex_profile.clone()),
+            pin: launch.and_then(|launch| launch.pin.clone()),
+            judged_later: launch.is_some_and(|launch| launch.judged_later),
+            effort: launch.and_then(|launch| launch.effort.clone()),
+            codex_profile: launch.and_then(|launch| launch.codex_profile.clone()),
         })
     };
     // Folded HERE, where both facts are in hand, rather than in `cli_args` where they used to be
@@ -1319,60 +1333,6 @@ fn worktree_completion_summary(branch: &str, resolution: bool) -> String {
     } else {
         format!("worktree run completed on {branch}")
     }
-}
-
-/// Settles a conflict whose resolution tree cannot be born because its TARGET branch does not exist.
-///
-/// Returns whether it did. Only a ref git positively says is absent counts (exit 1 of
-/// `rev-parse --verify`); a git that could not be asked leaves the failure transient, counted by
-/// the caller. The request and every open twin of it (same project, same stored operation) are
-/// settled with reason `target-gone` (the resolver's own word for it), so the merge asked again does not buy a fresh set of
-/// attempts, and `next_conflict` skips settled rows.
-async fn settle_missing_target(
-    state: &AppState,
-    project_id: Option<&str>,
-    project_root: &str,
-    resolution: &Resolution,
-) -> bool {
-    let missing = crate::execution::worktree::git()
-        .arg("-C")
-        .arg(project_root)
-        .args(["rev-parse", "--verify", "--quiet"])
-        .arg(format!("{}^{{commit}}", resolution.target))
-        .output()
-        .await
-        .is_ok_and(|output| output.status.code() == Some(1));
-    if !missing {
-        return false;
-    }
-    let twins: Vec<i64> = sqlx::query_scalar(
-        "SELECT twin.id FROM vcs_requests AS twin
-           JOIN vcs_requests AS asked ON asked.id = ?
-          WHERE twin.project_id = asked.project_id AND twin.args = asked.args
-            AND twin.status = 'escalated' AND twin.settled_at IS NULL",
-    )
-    .bind(resolution.request_id)
-    .fetch_all(&state.pool)
-    .await
-    .unwrap_or_default();
-    let mut ids = twins;
-    if !ids.contains(&resolution.request_id) {
-        ids.push(resolution.request_id);
-    }
-    let mut settled_any = false;
-    for id in ids {
-        settled_any |= crate::execution::vcs::settle(&state.pool, id, "target-gone")
-            .await
-            .unwrap_or(false);
-    }
-    if !settled_any {
-        tracing::warn!(
-            vcs_request_id = resolution.request_id,
-            project_id = project_id.unwrap_or(""),
-            "resolver: target branch is missing but no request could be settled"
-        );
-    }
-    settled_any
 }
 
 #[cfg(test)]
@@ -1602,5 +1562,78 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(claimed, Some(run));
+    }
+
+    fn tree_with(launch: NodeLaunchRoute) -> Provisioning {
+        Provisioning::Tree(TreeWorktree {
+            worktree_path: "wt".into(),
+            branch: "feat/x".into(),
+            launch,
+        })
+    }
+
+    fn codex_pin() -> crate::models::route_advice::EnginePinRoute {
+        crate::models::route_advice::EnginePinRoute {
+            runner: crate::models::route_advice::RunnerKind::Codex,
+            model: None,
+            effort: Some("high".into()),
+            sandbox: Some("workspace-write"),
+            web_search: None,
+        }
+    }
+
+    /// The router query's launch half is read from the tree node's own launch, as from a job
+    /// node's: restriction, pin and effort all travel.
+    #[test]
+    fn a_tree_node_run_builds_its_route_query_from_its_launch() {
+        let launch = NodeLaunchRoute {
+            restrict_runners: Some(vec![crate::models::route_advice::RunnerKind::Codex]),
+            pin: Some(codex_pin()),
+            judged_later: true,
+            effort: Some("low".into()),
+            codex_profile: None,
+        };
+        let provisioning = tree_with(launch.clone());
+
+        assert_eq!(provisioning.launch(), Some(&launch));
+        assert!(provisioning.node().is_none(), "a tree node is not a job node");
+    }
+
+    /// Governance no longer depends on the pin: `classifier_governs_tools` is the only question, and
+    /// it answers the same for a Codex-pinned job node as for any unattended, unrestricted run.
+    #[test]
+    fn a_codex_pinned_job_node_is_governed_by_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::governance::autopilot::wire_classifier_hook(dir.path()).unwrap();
+        let unrestricted = crate::execution::runner::ToolPolicy::Unrestricted;
+        // A job node runs in the unattended `worktree` mode with a wired hook: governed.
+        assert!(classifier_governs_tools("worktree", unrestricted, Some(dir.path())));
+        // Still needs the hook verified present and an unrestricted tool policy.
+        let bare = tempfile::tempdir().unwrap();
+        assert!(!classifier_governs_tools("worktree", unrestricted, Some(bare.path())));
+        assert!(!classifier_governs_tools(
+            "worktree",
+            crate::execution::runner::ToolPolicy::McpOnly,
+            Some(dir.path())
+        ));
+    }
+
+    /// The pin's own sandbox rides along on the pin, whatever the governance says.
+    #[test]
+    fn the_pins_sandbox_still_reaches_codex_on_a_pinned_launch() {
+        let launch = NodeLaunchRoute {
+            pin: Some(codex_pin()),
+            ..NodeLaunchRoute::default()
+        };
+        let provisioning = tree_with(launch);
+        let pin = provisioning.launch().and_then(|l| l.pin.as_ref()).unwrap();
+        assert_eq!(pin.sandbox, Some("workspace-write"));
+    }
+
+    /// With no pin, nothing about a tree node's launch changes.
+    #[test]
+    fn a_tree_node_with_no_pin_still_routes_as_before() {
+        let provisioning = tree_with(NodeLaunchRoute::default());
+        assert_eq!(provisioning.launch(), Some(&NodeLaunchRoute::default()));
     }
 }
