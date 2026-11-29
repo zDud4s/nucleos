@@ -321,6 +321,17 @@ class Prompt(CliCase):
         with mock.patch.dict(ts.OUTCOME_STATUS, {"split": "blocked"}):
             self.assertIn("done -> done; split and contract_request and blocked -> blocked", self.prompt()["prompt"])
 
+    def test_the_prompt_carries_the_fill_in_report_template_with_placeholders_filled(self):
+        # F1-TEMPLATE: the packet's `### template` block is copied under `## Report`.
+        text = self.prompt("n-tpl", "leaf")["prompt"]
+        report = text[text.index("## Report"):]
+        self.assertIn("Model report (fill every field):", report)
+        self.assertIn("Node ID: <your node id>", report)
+        self.assertIn("Role: leaf", report)
+        self.assertNotIn("{role}", report)
+        self.assertNotIn("{handoff}", report)
+        self.assertNotIn("<!--", report)
+
     def test_pointers_reach_the_node_record_as_a_node_update_payload(self):
         out = self.ok("prompt", "n-7", "--branch", "core", "--kind", "leaf", "--goal", "Add the wheel",
                       "--paths", "core/src/wheel.rs", "--pointers", "core/src/wheel.rs:222-275 - the loop",
