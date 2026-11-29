@@ -669,6 +669,7 @@ pub async fn update(
     };
     let mut owned = node.owned_paths.clone();
     let mut decisions = node.decisions.clone();
+    let granted = added.clone();
     if !added.is_empty() {
         decisions.push(widen_decision(&added));
         owned.extend(added);
@@ -696,6 +697,7 @@ pub async fn update(
     .bind(id)
     .execute(pool)
     .await?;
+    crate::tree_journal::facts_runs::widen_paths(pool, id, &granted, "daemon").await;
     if let (Some(kind), Some(log)) = (log_kind, &args.log) {
         append_log(pool, &node, kind, log.text.trim()).await?;
     }
