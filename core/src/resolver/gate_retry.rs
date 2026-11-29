@@ -104,6 +104,8 @@ enum Slot {
 pub(super) struct Refusals {
     refused: HashSet<(i64, String)>,
     retries: HashMap<(i64, String), Slot>,
+    /// The gate-only retries of resolutions whose gate hit an infrastructure error.
+    pub(super) infra: super::gate_infra::InfraRetries,
 }
 
 impl Refusals {

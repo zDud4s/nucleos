@@ -13,6 +13,7 @@
 
 mod discards;
 mod finished;
+mod gate_infra;
 mod gate_retry;
 mod inherited;
 mod moot;
@@ -214,8 +215,8 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
     // an attempt), up to `MAX_ERRORED_RELEASES` per request; past that they are left for
     // `land_finished`, which re-runs the gate and then refuses.
     let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
-    let errored: Vec<i64> = sqlx::query_scalar(
-        "SELECT c.id FROM vcs_requests AS c
+    let errored_rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT c.id, r.gate_output FROM vcs_requests AS c
            JOIN runs AS r ON r.id = c.resolution_run_id
           WHERE r.status = 'completed' AND r.gate_status = 'errored'
             AND c.id IN (SELECT value FROM json_each(?))",
@@ -224,6 +225,17 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
     .fetch_all(pool)
     .await
     .unwrap_or_default();
+    // An infrastructure error (the machine was busy, not the merge wrong) is never released: the
+    // resolution stays attached and `land_finished` re-runs only its gate (`gate_infra`), so no new
+    // agent is launched and no attempt is spent or given back.
+    let infra: Vec<i64> = errored_rows
+        .iter()
+        .filter(|(_, output)| gate_infra::is_infra_reason(output.as_deref()))
+        .map(|(id, _)| *id)
+        .collect();
+    let errored: Vec<i64> = (errored_rows.into_iter().map(|(id, _)| id))
+        .filter(|id| !infra.contains(id))
+        .collect();
     let mut spent = Vec::new();
     for id in &errored {
         if gate_retry::errored_releases(pool, *id).await >= MAX_ERRORED_RELEASES {
@@ -234,7 +246,10 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
         .into_iter()
         .filter(|id| !spent.contains(id))
         .collect();
-    let ids: Vec<i64> = ids.into_iter().filter(|id| !spent.contains(id)).collect();
+    let ids: Vec<i64> = ids
+        .into_iter()
+        .filter(|id| !spent.contains(id) && !infra.contains(id))
+        .collect();
     if ids.is_empty() {
         return 0;
     }
@@ -1229,7 +1244,8 @@ async fn land_finished(pool: &sqlx::SqlitePool, refused: &mut Refusals) {
 /// A resolution whose run's gate `failed` or `errored` gets the gate re-run once at its head (`gate_retry`): the
 /// re-run is spawned, so this tick does not wait for it, and the next one reads its outcome. Green
 /// on the retry goes on to the queue like a `passed` run; red again, or a retry that could not run,
-/// is announced with what failed.
+/// is announced with what failed. An `errored` gate that names infrastructure (`gate_infra`) is
+/// re-run on its own with backoff, up to `MAX_GATE_INFRA_RETRIES`, and then escalated by reason.
 async fn land_finished_with(
     pool: &sqlx::SqlitePool,
     refused: &mut Refusals,
@@ -1344,6 +1360,32 @@ async fn land_finished_with(
         // builds nothing, so a resolution that broke the tests would be published unseen.
         match row.gate_status.as_deref() {
             None | Some("passed") => {}
+            // An infrastructure error (`gate_infra`) is not the one retry below: only the gate is
+            // re-run, with backoff and a bound, and no attempt is spent.
+            Some(gate) if gate_infra::is_infra_gate(gate, row.gate_output.as_deref()) => {
+                let request = GateRequest {
+                    pool: pool.clone(),
+                    project_id: row.project_id.clone(),
+                    run_id: row.run_id,
+                    worktree: std::path::PathBuf::from(&row.worktree_path),
+                };
+                let key = (row.id, head.clone());
+                let reason = row.gate_output.as_deref().unwrap_or_default();
+                let named = (&row.project_id[..], &row.branch[..], short_head(&head));
+                match refused
+                    .infra
+                    .next(key, request, gate_runner, reason, named)
+                    .await
+                {
+                    gate_infra::Next::Wait => continue,
+                    gate_infra::Next::Land => {}
+                    gate_infra::Next::Refuse(summary) => {
+                        refused.insert(pool, (row.id, head)).await;
+                        announce_once(pool, &summary).await;
+                        continue;
+                    }
+                }
+            }
             Some(gate) => {
                 // A red gate and an `errored` one are both re-run once at this head. `errored` is
                 // infrastructure (a pool timeout under load) and says nothing about the merge;
@@ -2994,6 +3036,123 @@ mod tests {
         assert_eq!(summaries.len(), 1, "{summaries:?}");
         assert!(summaries[0].contains("errored"), "{}", summaries[0]);
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Marks run 7's gate as errored on infrastructure, the way the scope gate words it.
+    async fn infra_errored_gate(pool: &sqlx::SqlitePool) {
+        sqlx::query("UPDATE runs SET gate_status = 'errored', gate_output = ? WHERE id = 7")
+            .bind("scope verification did not finish in time (3 of 9 units still queued)")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Lets every gate-only retry backoff lapse, so the next tick may re-run the gate.
+    async fn lapse_infra_backoff(pool: &sqlx::SqlitePool) {
+        sqlx::query(
+            "UPDATE backoff_state SET next_allowed_at = '2000-01-01T00:00:00+00:00' \
+             WHERE key LIKE 'gate-infra/%'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// An infrastructure error on a resolution run never releases it: no new agent, no attempt
+    /// spent, and no errored release noted.
+    #[tokio::test]
+    async fn an_infra_errored_run_is_not_released() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-infra-keep-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        infra_errored_gate(&pool).await;
+        sqlx::query(
+            "UPDATE vcs_requests SET resolution_run_id = 7, resolution_attempts = ? WHERE id = ?",
+        )
+        .bind(MAX_RESOLUTION_ATTEMPTS - 1)
+        .bind(scenario.request)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(release_unfinished(&pool).await, 0);
+        assert_eq!(
+            attempts_of(&pool, scenario.request).await,
+            MAX_RESOLUTION_ATTEMPTS - 1
+        );
+        assert_eq!(
+            gate_retry::errored_releases(&pool, scenario.request).await,
+            0
+        );
+    }
+
+    /// Only the gate is re-run, and a green re-run hands the resolution to the queue.
+    #[tokio::test]
+    async fn an_infra_errored_gate_is_rerun_alone_and_lands_when_green() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-infra-green-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        infra_errored_gate(&pool).await;
+        let spent = attempts_of(&pool, scenario.request).await;
+        let (runner, runs) = fake_gate(vec![true]);
+
+        let mut refused = Default::default();
+        for _ in 0..3 {
+            tick(&pool, &mut refused, &runner).await;
+        }
+
+        assert_eq!(admitted_resolutions(&pool, &scenario).await.len(), 1);
+        assert!(resolution_failed_summaries(&pool).await.is_empty());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(attempts_of(&pool, scenario.request).await, spent);
+    }
+
+    /// Gate-only retries are bounded: past `MAX_GATE_INFRA_RETRIES` the request is escalated once,
+    /// with the infrastructure reason, and the gate is not run again.
+    #[tokio::test]
+    async fn infra_gate_retries_are_bounded_and_escalate_with_the_reason() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-infra-cap-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        infra_errored_gate(&pool).await;
+        let spent = attempts_of(&pool, scenario.request).await;
+        let (runner, runs) = errored_gate();
+
+        let mut refused = Default::default();
+        for _ in 0..(gate_infra::MAX_GATE_INFRA_RETRIES * 3 + 4) {
+            lapse_infra_backoff(&pool).await;
+            tick(&pool, &mut refused, &runner).await;
+        }
+
+        assert!(admitted_resolutions(&pool, &scenario).await.is_empty());
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            gate_infra::MAX_GATE_INFRA_RETRIES as usize
+        );
+        let summaries = resolution_failed_summaries(&pool).await;
+        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert!(summaries[0].contains("infrastructure"), "{}", summaries[0]);
+        assert!(
+            summaries[0].contains("did not finish in time"),
+            "{}",
+            summaries[0]
+        );
+        assert_eq!(attempts_of(&pool, scenario.request).await, spent);
     }
 
     /// A resolution run that ended without a merge the queue could land used to vanish: not handed
