@@ -66,7 +66,10 @@ Routing and the "One controller per node" rules live in `dispatch.md`; read it o
 
 Everything in this section, and every `node_open`/`tree.py` mention above, applies only to trees
 driven by `tree.py`. In a daemon-run tree (`tree_launch`, `spec_finish`) the node prompt, the node
-packet and `packets/handoff.md` are the whole protocol; skip this section.
+packet and `packets/handoff.md` are the whole protocol; skip this section, except that the
+decide-yourself rule applies there too: the node prompt carries it (an `Autonomy.` block). Inside
+your goal and paths take the smallest reasonable reading, record it under `## Decisions`, and close
+`blocked` only for one of the four reasons it names.
 
 When your prompt came from `tree.py prompt`, its rules block and these rules both bind you. The
 prompt block is the single source; if they differ, the prompt wins.

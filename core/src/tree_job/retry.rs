@@ -573,7 +573,10 @@ pub(super) async fn after_settle(
             // Asked only once the grace has run out, so a free resolver costs nothing extra.
             let held = match &since {
                 Some(since) if overdue(since, RESOLVER_GRACE) => {
-                    crate::resolver::held_reason(state).await
+                    match crate::resolver::held_reason(state).await {
+                        Some(held) => Some(held),
+                        None => land_conflict::no_room_reason(pool, job).await,
+                    }
                 }
                 _ => None,
             };
@@ -582,8 +585,8 @@ pub(super) async fn after_settle(
                     land_conflict::start_grace(job);
                     persist(pool, job).await
                 }
-                // The resolver is deliberately held (kill switch, budget, account limit): it did
-                // not decline this conflict, it was not allowed to look at it. The grace starts
+                // The resolver is held (kill switch, budget, account limit) or has no slot to run
+                // in: it did not decline this conflict, it could not take it. The grace starts
                 // again instead of asking the owner about something nobody could have picked up.
                 Some(_) if held.is_some() => {
                     tracing::info!(

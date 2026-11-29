@@ -32,11 +32,17 @@ pub mod store;
 pub mod supersede;
 
 mod caller;
+mod ended_run;
+mod evidence;
 mod finish_retry;
+mod handlers;
 mod live;
 mod read_access;
 mod resolve;
 mod scope_gate;
+
+use evidence::annotate_red_target;
+pub use evidence::{Evidence, covering_request};
 pub(crate) mod wake;
 
 use std::collections::{BTreeSet, HashMap};
@@ -45,18 +51,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use axum::Json;
-use axum::extract::{Extension, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
-use crate::auth::Scope;
 use crate::config;
 use crate::execution::git_exec::{self, CommandResult, OPERATION_TIMEOUT};
 use crate::execution::land;
 use crate::inspect;
-use crate::state::AppState;
 use crate::test_select;
 use crate::tests_map::{self, Group, MapState};
 use crate::verify::exec::Executor;
@@ -69,9 +71,8 @@ use crate::verify::store::{self as verify_store, CacheKey, NewRequest, PlannedUn
 use crate::verify::supersede as verify_supersede;
 use crate::workflow_records;
 
-use self::read_access::{mark_seen, run_reads_tree_gate};
-
 pub use self::caller::*;
+pub use self::handlers::{post_verify, post_verify_status};
 pub use self::resolve::*;
 pub use self::scope_gate::*;
 
@@ -92,9 +93,6 @@ const WAIT_POLL: Duration = Duration::from_millis(250);
 /// caller no longer needs a long hold to avoid polling. `vcs::DEFAULT_WAIT` keeps bounding vcs
 /// ticket waits only.
 pub const HOLD: Duration = Duration::from_secs(5);
-
-/// The longest a `wait_secs` request on `POST /verify/status` is held.
-const MAX_STATUS_WAIT: Duration = Duration::from_secs(60);
 
 fn yes() -> bool {
     true
@@ -1008,73 +1006,6 @@ pub async fn read_ticket_with(
     Ok(Some((ticket, request.caller)))
 }
 
-/// The proof that a tree was verified: the `verify` ticket that passed, and the base it diffed from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Evidence {
-    pub ticket: i64,
-    pub base: String,
-}
-
-/// The newest `verify` request that covers `tree` from one of `bases`, if any (F3-12, decisions 4
-/// and 9).
-///
-/// Covers means: the daemon recorded `tree` as that request's `measured_tree` (so it was a `test`
-/// kind, `scope` scope, clean-worktree, trusted-map request — see `confirm_measured_tree`), its
-/// base is one of `bases`, and its ticket is done with the verdict `passed`. `passed` already
-/// means at least one unit passed or was reused from the cache and none failed or errored, so
-/// `nothing_ran`, `failed`, `errored` and an unfinished ticket cover nothing. A base outside
-/// `bases` covers nothing either: the diff it measured is not the one the caller can trust.
-pub async fn covering_request(
-    pool: &SqlitePool,
-    project_id: &str,
-    tree: &str,
-    bases: &[&str],
-) -> sqlx::Result<Option<Evidence>> {
-    for (id, base) in verify_store::requests_measuring(pool, project_id, tree).await? {
-        if !bases.contains(&base.as_str()) {
-            continue;
-        }
-        let Some((ticket, _)) = read_ticket_with(pool, None, id, false).await? else {
-            continue;
-        };
-        if ticket.done && ticket.verdict.as_deref() == Some("passed") {
-            return Ok(Some(Evidence { ticket: id, base }));
-        }
-    }
-    Ok(None)
-}
-
-/// Marks each failed unit whose group (or the gate command) is already red on the project's
-/// target branch. Only the unit's note changes: its status and the ticket's verdict stay as
-/// they are. A failed read of the post-merge state never fails the ticket.
-async fn annotate_red_target(pool: &SqlitePool, ticket: &mut Ticket) {
-    if !ticket
-        .units
-        .iter()
-        .any(|unit| unit.status == verify_runs::STATUS_FAILED)
-    {
-        return;
-    }
-    let state = match verify_postgate::load(pool, &ticket.project_id).await {
-        Ok(Some(state)) => state,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(%error, "verify: cannot read the post-merge state");
-            return;
-        }
-    };
-    for unit in &mut ticket.units {
-        if unit.status != verify_runs::STATUS_FAILED {
-            continue;
-        }
-        let key = unit
-            .group
-            .as_deref()
-            .unwrap_or(verify_postgate_worker::GATE_UNIT);
-        unit.already_failing = state.already_failing(key);
-    }
-}
-
 /// Re-reads the ticket until it is done or `deadline` has passed, whichever comes first.
 pub async fn wait_ticket(
     pool: &SqlitePool,
@@ -1104,142 +1035,6 @@ pub async fn wait_ticket_with(
     }
 }
 
-fn refused(error: &VerifyError) -> (StatusCode, String) {
-    (error.status(), error.message().to_owned())
-}
-
-fn database_error(error: sqlx::Error) -> (StatusCode, String) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!("could not read the ticket: {error}"),
-    )
-}
-
-/// How long a `wait` request is held for the status the caller asked for: `wait_secs` capped at
-/// `MAX_STATUS_WAIT` when given, `HOLD` otherwise, nothing when `wait` is false.
-fn status_hold(wait: bool, wait_secs: Option<u64>) -> Duration {
-    if !wait {
-        return Duration::ZERO;
-    }
-    wait_secs.map_or(HOLD, |secs| Duration::from_secs(secs).min(MAX_STATUS_WAIT))
-}
-
-/// The run to push `ticket`'s verdict to once it is done, if any: only a run that asked for it and
-/// was not handed the verdict by the hold. The owner and the daemon's own callers read theirs.
-fn watcher_for(caller: Caller, ticket: &Ticket) -> Option<i64> {
-    match caller {
-        Caller::Run(run_id) if !ticket.done => Some(run_id),
-        _ => None,
-    }
-}
-
-/// `POST /verify`: plans and queues, then waits up to `HOLD` for the verdict.
-pub async fn post_verify(
-    State(state): State<AppState>,
-    Extension(scope): Extension<Scope>,
-    Json(args): Json<VerifyArgs>,
-) -> Result<Json<Ticket>, (StatusCode, String)> {
-    let caller = Caller::from_scope(&scope).ok_or_else(|| {
-        refused(&VerifyError::Forbidden(
-            "this key cannot ask for verification".to_owned(),
-        ))
-    })?;
-    let executor = installed().ok_or_else(|| {
-        refused(&VerifyError::Unavailable(
-            "the verify executor is not running".to_owned(),
-        ))
-    })?;
-    let wait = if args.wait { HOLD } else { Duration::ZERO };
-    // Its own task: a dropped connection cancels this handler's future, and a request cut off
-    // between queuing units and recording its plan would leave work nobody can see.
-    let id = tokio::spawn(async move { submit(&executor, caller, &args).await })
-        .await
-        .map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("the verify request did not finish: {error}"),
-            )
-        })?
-        .map_err(|error| refused(&error))?;
-    match wait_ticket(&state.pool, id, wait).await {
-        Ok(Some((ticket, _))) => {
-            mark_seen(&state.pool, caller, &ticket).await;
-            // The verdict of a ticket the hold left unfinished is pushed once it is done, not
-            // polled for. One that finished within the hold is in this response already.
-            if let Some(run_id) = watcher_for(caller, &ticket) {
-                wake::spawn_watch(state.clone(), id, run_id);
-            }
-            Ok(Json(ticket))
-        }
-        Ok(None) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("ticket {id} vanished after it was created"),
-        )),
-        Err(error) => Err(database_error(error)),
-    }
-}
-
-/// `POST /verify/status`: one ticket, waited on like `post_verify` unless `wait` is false.
-pub async fn post_verify_status(
-    State(state): State<AppState>,
-    Extension(scope): Extension<Scope>,
-    Json(args): Json<StatusArgs>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let caller = Caller::from_scope(&scope).ok_or_else(|| {
-        (
-            StatusCode::FORBIDDEN,
-            "this key cannot read verification".to_owned(),
-        )
-    })?;
-    let ticket = status_ticket(&state, caller, args).await?;
-    let mut body = serde_json::to_value(&ticket).map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("could not render the ticket: {error}"),
-        )
-    })?;
-    // Queue depth rides along so a reader can tell a slow queue from a stuck ticket. Best effort:
-    // a failed read leaves the ticket as it was.
-    match verify_runs::queue_depth(&state.pool, chrono::Utc::now().timestamp_millis()).await {
-        Ok(depth) => {
-            if let (Some(map), Ok(depth)) = (body.as_object_mut(), serde_json::to_value(depth)) {
-                map.insert("queue".to_owned(), depth);
-            }
-        }
-        Err(error) => tracing::warn!(%error, "could not read the verify queue depth"),
-    }
-    Ok(Json(body))
-}
-
-async fn status_ticket(
-    state: &AppState,
-    caller: Caller,
-    args: StatusArgs,
-) -> Result<Ticket, (StatusCode, String)> {
-    // 404 rather than 403 for another run's ticket, so a run cannot learn which ids exist.
-    let not_found = || (StatusCode::NOT_FOUND, format!("no ticket {}", args.ticket));
-    // Access is checked before waiting, so a refused caller is not held for the whole wait first.
-    match read_ticket_with(&state.pool, None, args.ticket, false)
-        .await
-        .map_err(database_error)?
-    {
-        Some((_, owner)) if may_read(caller, &owner) => {}
-        Some((_, owner)) if run_reads_tree_gate(&state.pool, caller, &owner).await => {}
-        _ => return Err(not_found()),
-    }
-    let wait = status_hold(args.wait, args.wait_secs);
-    match wait_ticket(&state.pool, args.ticket, wait)
-        .await
-        .map_err(database_error)?
-    {
-        Some((ticket, _)) => {
-            mark_seen(&state.pool, caller, &ticket).await;
-            Ok(ticket)
-        }
-        None => Err(not_found()),
-    }
-}
-
 /// Starts this pool's `task_claims` ids at a block no other fixture in the process uses. The
 /// in-process proof single flight (`probe::ACTIVE`) is process-wide and keyed by task id alone,
 /// which is right for the one database a daemon has; parallel tests each have a fresh database, and
@@ -1263,13 +1058,17 @@ pub(crate) async fn unique_task_ids(pool: &SqlitePool) {
 
 #[cfg(test)]
 mod tests {
+    use super::handlers::{MAX_STATUS_WAIT, status_hold, watcher_for};
     use super::*;
-    use crate::auth::ApiTokenLevel;
+    use crate::auth::{ApiTokenLevel, Scope};
     use crate::config::VerifyConfig;
     use crate::execution::vcs;
+    use crate::state::AppState;
     use crate::verify::exec as verify_exec;
     use crate::verify::plan::NO_MAP_OWN_NOTE;
     use crate::verify::runs::{PRIORITY_AUTONOMOUS, PRIORITY_FIX_REGATE, PRIORITY_INTERACTIVE};
+    use axum::Json;
+    use axum::extract::{Extension, State};
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     /// Long enough for a `git --version` unit, or a master proof (a fresh probe worktree plus its

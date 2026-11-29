@@ -417,6 +417,18 @@ class SpecLoop(unittest.TestCase):
         script = Path(sl.__file__).resolve().as_posix()
         self.assertIn(f'`python "{script}" start ', nudge)
 
+    def test_the_suggested_start_command_names_the_project_bundle_copy(self):
+        # C9: the conductor hook accepts `start` only from the project's `bundle_dir`, so the
+        # prompt hook must name that copy, not whichever file happens to be running.
+        bundle = self.root / "other-bundle"
+        (bundle / "scripts").mkdir(parents=True)
+        (bundle / "scripts" / "spec_loop.py").write_text("", encoding="utf-8")
+        (self.root / ".nucleos" / "workflow" / "project.json").write_text(
+            json.dumps({"id": "t", "state_dir": str(self.state), "bundle_dir": str(bundle)}),
+            encoding="utf-8")
+        nudge = sl.prompt_context({"session_id": "s1", "cwd": str(self.root), "prompt": "a spec"})
+        self.assertIn(f'`python "{(bundle / "scripts" / "spec_loop.py").as_posix()}" start ', nudge)
+
     def test_no_project_json_fails_open(self):
         (self.root / ".nucleos" / "workflow" / "project.json").unlink()
         self.write("- [ ] a\n")

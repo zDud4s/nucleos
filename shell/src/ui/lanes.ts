@@ -96,6 +96,7 @@ const LANE_OF: Record<string, FeedLane> = {
   work_tree_waiting_after: "jobs",
   work_tree_after_released: "jobs",
   work_tree_relaunch_skipped: "jobs",
+  session_wake_failed: "jobs",
   work_tree_descent: "jobs",
   work_tree_auto_default: "jobs",
   work_tree_auto_resolve: "jobs",

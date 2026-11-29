@@ -234,6 +234,7 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     work_tree_waiting_after: { tone: "info", label: "tree waiting" },
     work_tree_after_released: { tone: "info", label: "tree released" },
     work_tree_relaunch_skipped: { tone: "info", label: "node relaunch skipped" },
+    session_wake_failed: { tone: "danger", label: "session could not be woken" },
     // A branch started as a new orchestrator, or was degraded to a leaf (`tree_job/start_log.rs`): a fact, said once.
     work_tree_descent: { tone: "info", label: "node tree descended" },
     // An expired default answer was applied to an owner question (`tree_job/auto_default.rs`): a fact, said once.
