@@ -66,7 +66,6 @@ const Council = lazyPage("/council", () => import("./pages/Council").then((m) =>
 const Files = lazyPage("/files", () => import("./pages/Files").then((m) => ({ default: m.Files })));
 const Fleet = lazyPage("/fleet", () => import("./pages/Fleet").then((m) => ({ default: m.Fleet })));
 const System = lazyPage("/system", () => import("./pages/System").then((m) => ({ default: m.System })));
-const Trees = lazyPage("/trees", () => import("./trees/Trees").then((m) => ({ default: m.Trees })));
 const Teams = lazyPage("/teams", () => import("./pages/Teams").then((m) => ({ default: m.Teams })));
 
 /**
@@ -97,7 +96,6 @@ export const PAGES: Record<string, () => ReactNode> = {
   "/autopilot": Autopilot,
   "/trees": Trees,
   "/waiting": Waiting,
-  "/trees": Trees,
   "/runs": Runs,
   "/analytics": Analytics,
   "/feed": Feed,
