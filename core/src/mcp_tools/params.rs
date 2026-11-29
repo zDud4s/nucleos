@@ -754,6 +754,18 @@ pub(super) struct NodeUpdateParams {
     pub(super) widen_paths: Option<Vec<String>>,
     /// Files this node should start from (paths); replaces the stored list.
     pub(super) pointers: Option<Vec<String>>,
+    /// One journal entry for this node: what you tried, what failed, what you decided, or a note.
+    /// At most 50 entries per node.
+    pub(super) log: Option<NodeLogParams>,
+}
+
+/// One journal entry written through `node_update`.
+#[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
+pub(super) struct NodeLogParams {
+    /// One of `tried`, `failed`, `decided`, `note`.
+    pub(super) kind: String,
+    /// The entry, at most 300 characters. Longer text is refused, not cut.
+    pub(super) text: String,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -766,6 +778,14 @@ pub(super) struct NodeCloseParams {
     pub(super) summary: String,
     /// A path to the handoff file. It must exist.
     pub(super) handoff_path: String,
+    /// What this node is for, in one plain sentence, at most 300 characters. Required for a node of
+    /// a tree job, in every close state (done, failed, blocked, handoff).
+    pub(super) purpose: Option<String>,
+    /// What the node did, at most 300 characters. Required for a node of a tree job.
+    pub(super) what_it_did: Option<String>,
+    /// What changes for the owner because of it, at most 300 characters. Required for a node of a
+    /// tree job.
+    pub(super) what_changes_for_you: Option<String>,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]

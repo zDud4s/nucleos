@@ -312,10 +312,27 @@ struct CloseBody {
     report: Option<String>,
     /// A tree node's checklist, validated with the report.
     checklist: Option<String>,
+    /// What the node is for, in plain words; at most 300 characters.
+    purpose: Option<String>,
+    /// What the node did; at most 300 characters.
+    what_it_did: Option<String>,
+    /// What changes for the owner; at most 300 characters.
+    what_changes_for_you: Option<String>,
 }
 
-/// `POST /nodes/{id}/close`: `{status, summary, handoff_path}`; 422 when the summary is too long
-/// or the handoff file does not exist.
+impl CloseBody {
+    fn owner(&self) -> work_nodes::OwnerFields {
+        work_nodes::OwnerFields {
+            purpose: self.purpose.clone(),
+            what_it_did: self.what_it_did.clone(),
+            what_changes_for_you: self.what_changes_for_you.clone(),
+        }
+    }
+}
+
+/// `POST /nodes/{id}/close`: `{status, summary, handoff_path, purpose, what_it_did,
+/// what_changes_for_you}`; 422 when the summary is too long, the handoff file does not exist, or a
+/// tree node leaves out an owner field or sends one over 300 characters.
 ///
 /// A node of a tree job closes through `tree_job::close::close_node` instead, from `{report,
 /// checklist}` (the report falls back to the file at `handoff_path`); a 422 there carries every
@@ -371,6 +388,7 @@ async fn close_tree_node(
     id: &str,
     body: CloseBody,
 ) -> Result<work_nodes::Node, Refusal> {
+    let owner = body.owner();
     let report = match (body.report, body.handoff_path) {
         (Some(report), _) => report,
         (None, Some(path)) => tokio::fs::read_to_string(&path).await.map_err(|error| {
@@ -402,6 +420,7 @@ async fn close_tree_node(
         &limits,
         &report,
         body.checklist.as_deref(),
+        Some(&owner),
     )
     .await
     .map_err(|error| {
