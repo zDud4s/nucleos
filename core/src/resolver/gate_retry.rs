@@ -168,6 +168,42 @@ impl Refusals {
     }
 }
 
+/// How many times one conflict's resolution may be redone because its gate `errored`, on top of
+/// `MAX_RESOLUTION_ATTEMPTS`. An errored gate is infrastructure, so such a release gives its attempt
+/// back; this bounds that, so a gate that errors for ever cannot redo the agent's work for ever.
+pub(super) const MAX_ERRORED_RELEASES: u32 = 3;
+
+fn errored_key(request_id: i64) -> String {
+    format!("errored-release/{request_id}")
+}
+
+/// How many errored-gate releases the request has had. A store error reads as "none yet".
+pub(super) async fn errored_releases(pool: &sqlx::SqlitePool, request_id: i64) -> u32 {
+    match backoff_store::get(pool, KIND_RESOLVER, &errored_key(request_id)).await {
+        Ok(state) => state.map_or(0, |state| state.attempts),
+        Err(error) => {
+            tracing::warn!(%error, request_id, "could not read an errored-release count");
+            0
+        }
+    }
+}
+
+/// Counts one more errored-gate release for the request, durably.
+pub(super) async fn note_errored_release(pool: &sqlx::SqlitePool, request_id: i64) {
+    let next = errored_releases(pool, request_id).await.saturating_add(1);
+    if let Err(error) = backoff_store::record_failure(
+        pool,
+        KIND_RESOLVER,
+        &errored_key(request_id),
+        next,
+        chrono::Utc::now(),
+    )
+    .await
+    {
+        tracing::warn!(%error, request_id, "could not record an errored-release count");
+    }
+}
+
 /// The backoff-store key of one (request, head): `<request_id>/<head>` (kind `resolver`).
 fn retry_key(key: &(i64, String)) -> String {
     format!("{}/{}", key.0, key.1)
@@ -236,7 +272,7 @@ pub(super) fn excerpt(output: &str) -> String {
 
 /// The announcement for a resolution whose gate was not green. `first_output` is the output the
 /// run stored for its own gate; `retry` is what the re-run said, `None` when none was made (a gate
-/// that `errored` is not retried here, and a retry never ran for it).
+/// that was neither red nor errored has no retry).
 pub(super) fn refusal(
     project: &str,
     branch: &str,
@@ -254,7 +290,7 @@ pub(super) fn refusal(
         ),
         Some(Retry::Unrun(why)) => format!(
             "{project}'s conflict resolution on {branch} at {head} was resolved and committed by \
-             the resolver, but its gate failed ({first}) and the retry could not run ({why}); it \
+             the resolver, but its gate {gate} ({first}) and the retry could not run ({why}); it \
              was not handed to the queue and needs a person"
         ),
         _ => format!(

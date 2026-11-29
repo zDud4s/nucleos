@@ -696,8 +696,15 @@ async fn submit_vcs_request_inner(
 pub(super) async fn get_vcs_request(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-) -> Result<Json<vcs::Ticket>, StatusCode> {
-    vcs_ticket(&state, id, std::time::Duration::ZERO).await
+) -> Result<Json<vcs::TicketDetail>, StatusCode> {
+    let Json(ticket) = vcs_ticket(&state, id, std::time::Duration::ZERO).await?;
+    vcs::ticket_detail(&state.pool, id, ticket)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, id, "reading a vcs request's resolution failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 #[derive(Deserialize)]
