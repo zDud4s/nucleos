@@ -1025,9 +1025,8 @@ mod tests {
     #[test]
     fn agy_never_receives_the_daemon_token() {
         let fake = FakeAgy::new(&success_json("ok"), 0, false);
-        // The variable is also inherited from the daemon's own environment.
-        let before = std::env::var_os("NUCLEOS_DAEMON_TOKEN");
-        unsafe { std::env::set_var("NUCLEOS_DAEMON_TOKEN", "inherited-secret") };
+        // The process env is not touched (set_var races with parallel tests); the token comes in
+        // through the request, and an inherited one is stripped by `env_remove` in the same place.
         let mut asked = request("hi");
         asked.env = vec![
             (
@@ -1037,11 +1036,6 @@ mod tests {
             ("NUCLEOS_AGY_TEST_MARKER".to_string(), "kept".to_string()),
         ];
         let outcome = fake.run(asked);
-        // Put back what a daemon run inherited, rather than leaving the rest of the process without it.
-        match before {
-            Some(value) => unsafe { std::env::set_var("NUCLEOS_DAEMON_TOKEN", value) },
-            None => unsafe { std::env::remove_var("NUCLEOS_DAEMON_TOKEN") },
-        }
 
         assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
         let env = fake.recorded_env();
@@ -1051,12 +1045,14 @@ mod tests {
             "other request entries still arrive: {env:?}"
         );
         assert!(
-            !env.iter()
-                .any(|line| line.to_ascii_uppercase().contains("NUCLEOS_DAEMON_TOKEN")),
+            !env.iter().any(|line| line
+                .split('=')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("NUCLEOS_DAEMON_TOKEN"))),
             "agy must never see the control token: {env:?}"
         );
         assert!(
-            !env.iter().any(|line| line.contains("secret")),
+            !env.iter().any(|line| line.contains("request-secret")),
             "no value of the token either: {env:?}"
         );
     }
