@@ -16,6 +16,7 @@
 //! All SQL here is literal text: no `format!`-built statements.
 
 pub mod briefing;
+pub mod facts_runs;
 pub mod http;
 
 use chrono::{DateTime, SecondsFormat, Utc};
