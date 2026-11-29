@@ -27,7 +27,9 @@ use crate::state::AppState;
 use crate::tree_job::budget::{Admission, check_admission, layer_cost_gb};
 use crate::tree_job::docs_paths::is_allowed_docs_path;
 use crate::tree_job::engine::{apply_transition, overlapping_branch};
-use crate::tree_job::model::{BRANCH_STATES, Branch, JOB_TERMINAL_STATE, Manifest};
+use crate::tree_job::model::{
+    BRANCH_STATES, Branch, JOB_TERMINAL_STATE, Manifest, TERMINAL_STATES,
+};
 use crate::tree_job::node_run::{self, NodeRunError};
 use crate::tree_job::root::ROOT_BRANCH;
 use crate::tree_job::store::{self, StoreError, TreeJob, launch_recovering};
@@ -47,9 +49,14 @@ const LIVE_STATES: [&str; 7] = [
     "reviewing",
     "fixing",
 ];
+/// The states in which a leaf really consumes build/test capacity. `green`, `red`, `reviewing` and
+/// `open` wait on a reviewer or an owner and hold no CPU, so they take no global slot.
+const ACTIVE_STATES: [&str; 3] = ["building", "gating", "fixing"];
 /// The defaults of `tree:` in `speed.yaml`, used when a project has no config.
 const DEFAULT_FLOOR_GB: f64 = 15.0;
 const DEFAULT_MAX_LIVE_BRANCHES: usize = 4;
+/// The heavy broker's target slots: the project-wide default for live leaves over all trees.
+const DEFAULT_MAX_LIVE_BRANCHES_GLOBAL: usize = 4;
 const BYTES_PER_GB: f64 = 1_073_741_824.0;
 
 pub fn routes() -> Router<AppState> {
@@ -259,6 +266,104 @@ pub(super) fn tree_limits(project_root: &str) -> (f64, usize) {
         .and_then(|cap| usize::try_from(cap).ok())
         .unwrap_or(DEFAULT_MAX_LIVE_BRANCHES);
     (floor, cap)
+}
+
+/// `tree.max_live_branches_global` of a `speed.yaml` text, else the default.
+pub(super) fn global_cap_from_yaml(text: &str) -> usize {
+    serde_yaml::from_str::<serde_yaml::Value>(text)
+        .ok()
+        .as_ref()
+        .and_then(|doc| doc.get("tree"))
+        .and_then(|tree| tree.get("max_live_branches_global"))
+        .and_then(serde_yaml::Value::as_u64)
+        .and_then(|cap| usize::try_from(cap).ok())
+        .unwrap_or(DEFAULT_MAX_LIVE_BRANCHES_GLOBAL)
+}
+
+/// The project-wide cap on live leaves across all its trees (`tree.max_live_branches_global`).
+pub(crate) fn global_cap(project_root: &str) -> usize {
+    std::fs::read_to_string(FsPath::new(project_root).join(".nucleos/workflow/speed.yaml"))
+        .map(|text| global_cap_from_yaml(&text))
+        .unwrap_or(DEFAULT_MAX_LIVE_BRANCHES_GLOBAL)
+}
+
+/// Live leaves of `manifest` that hold a slot: the root only plans and delegates, so it is not a
+/// leaf, an orchestrator that only waits for its live children builds nothing (counting it would
+/// deadlock a nested tree), and a gate waiting out a load backoff runs nothing.
+pub(crate) fn slot_holding_branches(manifest: &Manifest) -> usize {
+    // A parent of any non-terminal branch (queued children included) is an orchestrator, whatever
+    // its own state.
+    let parents: BTreeSet<&str> = manifest
+        .branches
+        .values()
+        .filter(|branch| !TERMINAL_STATES.contains(&branch.state.as_str()))
+        .filter_map(|branch| branch.parent.as_deref())
+        .collect();
+    live_code_branches(manifest)
+        .filter(|branch| ACTIVE_STATES.contains(&branch.state.as_str()))
+        .filter(|branch| branch.name != ROOT_BRANCH)
+        .filter(|branch| !parents.contains(branch.name.as_str()))
+        .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
+        .count()
+}
+
+/// A project root for comparison: forward slashes, no trailing slash, ASCII-lowercase on Windows.
+pub(crate) fn normalize_root(root: &str) -> String {
+    let text = root.replace('\\', "/");
+    let text = text.trim_end_matches('/');
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Slot-holding live branches over every unfinished tree of `project_root`. A job that cannot be
+/// listed counts as 0: the global cap is a throttle, it must not turn a storage error into a
+/// refusal.
+pub(crate) async fn project_live_branches(pool: &sqlx::SqlitePool, project_root: &str) -> usize {
+    // A manifest keeps its root with forward slashes (`Manifest::new`); a caller may hold a native
+    // Windows path.
+    let project_root = normalize_root(project_root);
+    store::list_non_terminal(pool)
+        .await
+        .map(|jobs| {
+            jobs.iter()
+                .filter(|job| normalize_root(&job.manifest.project_root) == project_root)
+                .map(|job| slot_holding_branches(&job.manifest))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Whether the project already runs `cap` or more leaves.
+pub(crate) fn global_cap_reached(project_live: usize, cap: usize) -> bool {
+    project_live >= cap
+}
+
+/// Adds the project-wide cap to an admission: at the cap a code branch is refused with a reason
+/// that starts with `max_live_branches`, so it is held back exactly like the per-tree cap (never
+/// failed). A docs branch takes no slot and is untouched.
+// Soft cap: two simultaneous starts can both read the same count and overshoot by one.
+pub fn apply_global_cap(
+    mut admission: Admission,
+    layer: &str,
+    project_live: usize,
+    cap: usize,
+) -> Admission {
+    if layer == DOCS_LAYER || !global_cap_reached(project_live, cap) {
+        return admission;
+    }
+    admission.admit = false;
+    admission.waitable = false; // like the per-tree cap, it lifts only when a branch ends
+    admission.disk_only = false;
+    admission.reasons.insert(
+        0,
+        format!(
+            "max_live_branches_global: {project_live} leaves are live in the project, the limit is {cap}"
+        ),
+    );
+    admission
 }
 
 fn dir_size_bytes(root: &FsPath) -> u64 {
@@ -779,6 +884,13 @@ async fn post_branch(
         max_live,
         &sizes,
     );
+    let project_live = project_live_branches(&state.pool, &job.manifest.project_root).await;
+    let admission = apply_global_cap(
+        admission,
+        &layer,
+        project_live,
+        global_cap(&job.manifest.project_root),
+    );
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
         let waitable = admission.waitable;
@@ -1057,13 +1169,17 @@ mod tests {
     use tokio::task::JoinHandle;
     use tower::ServiceExt;
 
-    use super::{branch_admission, overlap_outside_base_chain, routes};
+    use super::{
+        apply_global_cap, branch_admission, global_cap, global_cap_from_yaml,
+        overlap_outside_base_chain, project_live_branches, routes, slot_holding_branches,
+    };
     use crate::execution::admission::AdmissionBook;
     use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
     use crate::state::AppState;
     use crate::tree_job::budget::{Admission, check_admission};
     use crate::tree_job::model::{Branch, Manifest};
     use crate::tree_job::node_run::NodeRunError;
+    use crate::tree_job::root::ROOT_BRANCH;
     use crate::tree_job::store::{self, TreeJob, launch_recovering};
 
     const CREATED: &str = "2026-10-30T10:00:00+00:00";
@@ -1617,6 +1733,106 @@ mod tests {
         let manifest = manifest_of("tree-1", live_branches(CAP - 1, "building", CORE), &[]);
 
         assert_admitted(&admit(&manifest, PLENTY_GB, &[]));
+    }
+
+    #[test]
+    fn a_global_count_over_two_trees_blocks_a_third_trees_branch() {
+        let one = manifest_of("tree-1", live_branches(2, "building", CORE), &[]);
+        let two = manifest_of("tree-2", live_branches(2, "gating", CORE), &[]);
+        let live = slot_holding_branches(&one) + slot_holding_branches(&two);
+        let third = manifest_of("tree-3", Vec::new(), &[]);
+
+        // Alone, the third tree is far below its own per-tree cap.
+        assert_admitted(&admit(&third, PLENTY_GB, &[]));
+        let admission = apply_global_cap(admit(&third, PLENTY_GB, &[]), CORE, live, 4);
+
+        assert_eq!(live, 4);
+        assert_refused_naming(&admission, "max_live_branches_global");
+        // Held back like the per-tree cap: its reason starts with `max_live_branches`.
+        assert!(!admission.waitable);
+        assert!(admission.reasons[0].starts_with("max_live_branches"));
+    }
+
+    #[test]
+    fn the_global_cap_admits_below_it_and_never_touches_docs() {
+        let third = manifest_of("tree-3", Vec::new(), &[]);
+
+        assert_admitted(&apply_global_cap(admit(&third, PLENTY_GB, &[]), CORE, 3, 4));
+        let docs = branch_admission(&book(8), &third, DOCS, 0.0, FLOOR_GB, CAP, &BTreeMap::new());
+        assert!(apply_global_cap(docs, DOCS, 9, 4).admit);
+    }
+
+    #[test]
+    fn the_global_count_skips_the_root_and_queued_branches() {
+        let mut branches = live_branches(2, "building", CORE);
+        branches.push(branch(ROOT_BRANCH, "building", CORE, &[], None));
+        branches.push(branch("waiting", "queued", CORE, &[], None));
+        let manifest = manifest_of("tree-1", branches, &[]);
+
+        assert_eq!(slot_holding_branches(&manifest), 2);
+    }
+
+    #[test]
+    fn a_parent_with_only_queued_children_holds_no_slot() {
+        let mut child = branch("kid", "queued", CORE, &[], None);
+        child.parent = Some("orch".to_owned());
+        let manifest = manifest_of(
+            "tree-1",
+            vec![branch("orch", "building", CORE, &[], None), child],
+            &[],
+        );
+
+        assert_eq!(slot_holding_branches(&manifest), 0);
+    }
+
+    #[test]
+    fn parked_red_and_waiting_leaves_hold_no_slot() {
+        let mut branches = live_branches(1, "building", CORE);
+        for (name, state) in [
+            ("p", "parked"),
+            ("r", "red"),
+            ("g", "green"),
+            ("v", "reviewing"),
+        ] {
+            branches.push(branch(name, state, CORE, &[], None));
+        }
+        let manifest = manifest_of("tree-1", branches, &[]);
+
+        assert_eq!(slot_holding_branches(&manifest), 1);
+    }
+
+    #[tokio::test]
+    async fn the_project_root_compares_after_normalising() {
+        let state = test_state().await;
+        seed_job(
+            &state.pool,
+            JOB,
+            "open",
+            live_branches(2, "building", CORE),
+            &[],
+        )
+        .await;
+        // Native separators, a trailing slash and (on Windows) another case of the same root.
+        let mut spelled = project_root().replace('/', "\\").to_ascii_uppercase();
+        spelled.push('\\');
+        if !cfg!(windows) {
+            spelled = project_root() + "/";
+        }
+
+        let live = project_live_branches(&state.pool, &spelled).await;
+
+        assert_eq!(live, 2);
+    }
+
+    #[test]
+    fn the_global_cap_knob_defaults_to_four_and_parses() {
+        assert_eq!(global_cap_from_yaml(""), 4);
+        assert_eq!(global_cap_from_yaml("tree:\n  max_live_branches: 9\n"), 4);
+        assert_eq!(
+            global_cap_from_yaml("tree:\n  max_live_branches_global: 7\n"),
+            7
+        );
+        assert_eq!(global_cap("Z:/no/such/project"), 4);
     }
 
     #[test]

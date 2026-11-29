@@ -2031,6 +2031,98 @@ pub(super) mod tests {
         );
     }
 
+    const BROKER_GAVE_UP: &str = "infrastructure failure: the heavy broker did not measure py (queue timeout or stall); nothing was measured";
+
+    #[test]
+    fn a_broker_unmeasured_gate_is_retry_later_and_a_real_red_is_still_a_red() {
+        use super::super::retry::{is_broker_unmeasured, is_load_reason};
+        match verdict_of(ScopeVerdict::Measured(GateOutcome::Errored {
+            reason: BROKER_GAVE_UP.to_owned(),
+        })) {
+            Err(NotMeasured::Failed(reason)) => {
+                assert!(is_broker_unmeasured(&reason), "{reason}");
+                assert!(is_load_reason(&reason), "{reason}");
+            }
+            other => panic!("expected an unmeasured gate, got {other:?}"),
+        }
+        // Anti-goal: exit 101 with failing tests is a red, and so is a plain exit 1.
+        for (exit_code, output) in [
+            (
+                101,
+                "test a::boom ... FAILED\nthread panicked at src/a.rs:3",
+            ),
+            (1, "== py (its files changed)\nAssertionError"),
+        ] {
+            let verdict = verdict_of(ScopeVerdict::Measured(GateOutcome::Failed {
+                exit_code,
+                output: output.to_owned(),
+            }));
+            assert!(
+                matches!(verdict, Ok(GateVerdict::Red { .. })),
+                "exit {exit_code}: {verdict:?}"
+            );
+        }
+        // A generic load reason is not the broker's: it keeps its own (time-capped) track.
+        assert!(!is_broker_unmeasured("database is locked"));
+        assert!(!is_broker_unmeasured(SCCACHE_CRASH));
+    }
+
+    #[tokio::test]
+    async fn a_gate_the_broker_never_measured_retries_a_few_times_then_parks_as_infrastructure() {
+        use crate::tree_job::retry::{GATE_INFRA_RETRIES, INFRA_RETRY_DELAYS_SECS};
+        const JOB: &str = "drv-broker-infra";
+        const NODE: &str = "api-node";
+        let fx = Fixture::new().await;
+        gated_job(&fx, JOB, NODE).await;
+        let retries = INFRA_RETRY_DELAYS_SECS.len();
+        let gate = FakeGate::scripted(
+            (0..=retries)
+                .map(|_| Err(NotMeasured::Failed(BROKER_GAVE_UP.to_owned())))
+                .collect(),
+        );
+
+        for attempt in 1..=retries {
+            fx.tick(JOB, &gate).await;
+            wait_calls(&gate, attempt).await;
+            let mut held = fx.branch(JOB, "api").await;
+            for _ in 0..300 {
+                held = fx.branch(JOB, "api").await;
+                if held.extra.get(GATE_INFRA_RETRIES) == Some(&json!(attempt)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(held.extra[GATE_INFRA_RETRIES], json!(attempt));
+            assert_eq!(held.state, "building", "no fix, no rescue, no park yet");
+            assert!(
+                !held.extra.contains_key(GATE_FAILURES),
+                "an unmeasured gate spends no attempt"
+            );
+            assert!(gate_backing_off(&held.extra), "attempt {attempt}");
+            assert!(fx.open_questions(JOB, NODE).await.is_empty());
+            skip_gate_backoff(&fx, JOB, "api").await;
+        }
+        fx.tick(JOB, &gate).await;
+        wait_calls(&gate, retries + 1).await;
+        fx.wait_branch_state(JOB, "api", "parked").await;
+
+        let questions = fx.open_questions(JOB, NODE).await;
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(
+            questions[0].contains("infrastructure"),
+            "{:?}",
+            questions[0]
+        );
+        assert!(
+            !questions[0].contains("automatic fixes"),
+            "{:?}",
+            questions[0]
+        );
+        let parked = fx.branch(JOB, "api").await;
+        assert!(!parked.extra.contains_key(GATE_INFRA_RETRIES));
+        assert!(!parked.extra.contains_key(GATE_FAILURES));
+    }
+
     #[test]
     fn load_reasons_are_told_from_genuine_failures() {
         use super::super::retry::is_load_reason;

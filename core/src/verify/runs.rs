@@ -34,6 +34,13 @@ pub const REQUESTED_BY_PROBE: &str = "probe";
 pub const STATUS_PASSED: &str = "passed";
 pub const STATUS_FAILED: &str = "failed";
 pub const STATUS_ERRORED: &str = "errored";
+/// A unit the heavy broker never measured (exit 75 queue timeout or 76 stall, once the requeues ran
+/// out): the machine failed, not the code. Terminal, never `failed`, never reused by the replay
+/// cache (`store::prior_run`), so the next gate runs the unit again. The ticket reads `errored`.
+pub const STATUS_INFRA: &str = "infra";
+/// The words an infra unit's tail and the gate's reason start with; `tree_job::retry::is_load_reason`
+/// reads them as load, so the driver waits and re-submits instead of spending a fix.
+pub const INFRA_MARKER: &str = "infrastructure failure";
 /// A unit that did not run because a green with the same fingerprint is still fresh (spec section 5.3).
 pub const STATUS_SKIPPED_CACHED: &str = "skipped_cached";
 /// A queued unit that never ran because the same caller asked for the same group at a newer HEAD
