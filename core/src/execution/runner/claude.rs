@@ -402,6 +402,7 @@ impl ClaudeCliRunner {
         // Re-bound child first, killer second: locals drop in reverse declaration order, and the
         // pattern above declares them the other way round.
         let mut child = child;
+        use crate::sandbox::ChildStdio as _;
         let mut tree_killer: Option<TreeKiller> = killer;
 
         // Dropped BEFORE `child` (reverse declaration order), which is what keeps this sound: tokio
@@ -445,15 +446,14 @@ impl ClaudeCliRunner {
         if !request.steerable {
             // Plain-text prompt, then EOF. In its own task so a prompt larger than the pipe buffer
             // cannot block the stdout loop; dropping the writer at the end of the task is the EOF.
-            let mut stdin = child.stdin.take().expect("stdin piped above");
+            let mut stdin = child.take_stdin().expect("stdin piped above");
             let prompt = request.prompt.clone();
             steering_task = Some(tokio::spawn(async move {
                 let _ = stdin.write_all(prompt.as_bytes()).await;
             }));
         } else {
             let mut stdin = child
-                .stdin
-                .take()
+                .take_stdin()
                 .expect("stdin piped above when steerable");
             let opening = user_message_line(&request.prompt, &request.images);
             // A process started ahead of its first message (a conversation opened in the window):
@@ -492,8 +492,8 @@ impl ClaudeCliRunner {
             }));
         }
 
-        let stdout = child.stdout.take().expect("stdout piped above");
-        let stderr = child.stderr.take().expect("stderr piped above");
+        let stdout = child.take_stdout().expect("stdout piped above");
+        let stderr = child.take_stderr().expect("stderr piped above");
 
         // Drain stderr in a *concurrent* task — reading only stdout while the child writes stderr would
         // deadlock the moment the OS stderr pipe buffer fills (spec §3.3's explicit trap).

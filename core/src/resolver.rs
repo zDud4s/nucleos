@@ -25,7 +25,7 @@ use discards::record_discards;
 use finished::{
     announce_once, branch_already_queued, finished_merge_head, request_is_moot, short_head,
 };
-use gate_retry::{GateRequest, GateRunner, Refusals, Retry};
+use gate_retry::{GateRequest, GateRunner, MAX_ERRORED_RELEASES, Refusals, Retry};
 use moot::settle_moot;
 use std::ops::ControlFlow;
 
@@ -166,7 +166,8 @@ const GATE_TAIL_CHARS: i64 = 4000;
 /// **Only `cancelled` and `interrupted`, plus a `completed` run whose gate `errored`.** The first two
 /// were stopped — a restart, a cancel — before the agent said anything; an errored gate is
 /// infrastructure (a pool timeout) rather than a verdict on the resolution, so the work is redone
-/// instead of refused for good by `land_finished`. A `completed` run whose gate `failed` is freed
+/// instead of refused for good by `land_finished`. An errored release gives its attempt back (bounded by `MAX_ERRORED_RELEASES` per request, then `land_finished`
+/// re-runs the gate). A `completed` run whose gate `failed` is freed
 /// too, under the cap, with the gate's output tail appended to the request's `output_tail` so the
 /// next prompt shows the agent what broke. A run that failed or gave up had its attempt, and that
 /// stays a person's. A run with a `successor_run_id` is never freed. A row somebody settled (`settled_at`), one a later success already
@@ -209,6 +210,31 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
             return 0;
         }
     };
+    // Which of them ended on an errored gate: those give their attempt back (infrastructure is not
+    // an attempt), up to `MAX_ERRORED_RELEASES` per request; past that they are left for
+    // `land_finished`, which re-runs the gate and then refuses.
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
+    let errored: Vec<i64> = sqlx::query_scalar(
+        "SELECT c.id FROM vcs_requests AS c
+           JOIN runs AS r ON r.id = c.resolution_run_id
+          WHERE r.status = 'completed' AND r.gate_status = 'errored'
+            AND c.id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&ids_json)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut spent = Vec::new();
+    for id in &errored {
+        if gate_retry::errored_releases(pool, *id).await >= MAX_ERRORED_RELEASES {
+            spent.push(*id);
+        }
+    }
+    let errored: Vec<i64> = errored
+        .into_iter()
+        .filter(|id| !spent.contains(id))
+        .collect();
+    let ids: Vec<i64> = ids.into_iter().filter(|id| !spent.contains(id)).collect();
     if ids.is_empty() {
         return 0;
     }
@@ -272,6 +298,7 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
     match released {
         Ok(done) => {
             if done.rows_affected() > 0 {
+                give_back_errored_attempts(pool, &errored).await;
                 tracing::info!(
                     released = done.rows_affected(),
                     "resolver: releasing conflicts whose resolution ended without a verdict for a fresh attempt"
@@ -282,6 +309,31 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
         Err(error) => {
             tracing::warn!(%error, "resolver: could not release unfinished resolutions");
             0
+        }
+    }
+}
+
+/// Gives back the attempt of each request just released off an errored gate, and counts the release
+/// against `MAX_ERRORED_RELEASES`. Only a row that really was released (`resolution_run_id` now
+/// NULL) is touched.
+async fn give_back_errored_attempts(pool: &sqlx::SqlitePool, errored: &[i64]) {
+    for id in errored {
+        let given = sqlx::query(
+            "UPDATE vcs_requests
+                SET resolution_attempts = MAX(resolution_attempts - 1, 0)
+              WHERE id = ? AND resolution_run_id IS NULL AND status = 'escalated'",
+        )
+        .bind(id)
+        .execute(pool)
+        .await;
+        match given {
+            Ok(done) if done.rows_affected() > 0 => {
+                gate_retry::note_errored_release(pool, *id).await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(request_id = id, %error, "resolver: could not give back an errored attempt");
+            }
         }
     }
 }
@@ -1174,7 +1226,7 @@ async fn land_finished(pool: &sqlx::SqlitePool, refused: &mut Refusals) {
 
 /// `land_finished` with the gate re-run behind `gate_runner`, which tests replace.
 ///
-/// A resolution whose run's gate `failed` gets the gate re-run once at its head (`gate_retry`): the
+/// A resolution whose run's gate `failed` or `errored` gets the gate re-run once at its head (`gate_retry`): the
 /// re-run is spawned, so this tick does not wait for it, and the next one reads its outcome. Green
 /// on the retry goes on to the queue like a `passed` run; red again, or a retry that could not run,
 /// is announced with what failed.
@@ -1293,9 +1345,12 @@ async fn land_finished_with(
         match row.gate_status.as_deref() {
             None | Some("passed") => {}
             Some(gate) => {
-                // Only a red gate is retried: an `errored` one is infrastructure and has its own
-                // path (`release_unfinished`).
-                let retry = if gate == "failed" {
+                // A red gate and an `errored` one are both re-run once at this head. `errored` is
+                // infrastructure (a pool timeout under load) and says nothing about the merge;
+                // `release_unfinished` redoes the agent's work for it only while its errored
+                // releases last (`MAX_ERRORED_RELEASES`), so a run that still has an errored gate
+                // by now must get its gate measured again rather than be refused unmeasured.
+                let retry = if matches!(gate, "failed" | "errored") {
                     let request = GateRequest {
                         pool: pool.clone(),
                         project_id: row.project_id.clone(),
@@ -2833,10 +2888,91 @@ mod tests {
         assert_eq!(next.id, scenario.request);
     }
 
-    /// Retrying is bounded: once the attempts are spent an errored gate is refused and announced
-    /// like any other, so nothing ends silently.
+    /// A gate that always `errored`, and how many times it ran.
+    fn errored_gate() -> (GateRunner, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = runs.clone();
+        let runner: GateRunner = std::sync::Arc::new(move |_request| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                crate::gate::GateOutcome::Errored {
+                    reason: "scope verification did not finish in time".to_owned(),
+                }
+            })
+        });
+        (runner, runs)
+    }
+
+    /// Releasing a run whose gate errored gives its attempt back, so infrastructure never spends
+    /// `MAX_RESOLUTION_ATTEMPTS`; the releases are themselves bounded by `MAX_ERRORED_RELEASES`.
     #[tokio::test]
-    async fn an_errored_gate_past_the_attempt_cap_reports_failure() {
+    async fn an_errored_release_keeps_the_attempt_and_is_bounded() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-errored-keep-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        gate(&pool, "errored").await;
+        for round in 0..MAX_ERRORED_RELEASES {
+            sqlx::query(
+                "UPDATE vcs_requests SET resolution_run_id = 7, resolution_attempts = ? WHERE id = ?",
+            )
+            .bind(MAX_RESOLUTION_ATTEMPTS - 1)
+            .bind(scenario.request)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(release_unfinished(&pool).await, 1, "round {round}");
+            assert_eq!(
+                attempts_of(&pool, scenario.request).await,
+                MAX_RESOLUTION_ATTEMPTS - 2,
+                "round {round}: the attempt is given back"
+            );
+        }
+        sqlx::query("UPDATE vcs_requests SET resolution_run_id = 7 WHERE id = ?")
+            .bind(scenario.request)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            release_unfinished(&pool).await,
+            0,
+            "past MAX_ERRORED_RELEASES the run is left for land_finished"
+        );
+    }
+
+    /// An errored gate on a run that is not released (its errored releases are spent) is measured
+    /// again, not refused unmeasured: green on the re-run hands the resolution to the queue.
+    #[tokio::test]
+    async fn an_errored_gate_is_rerun_and_lands_when_green() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-errored-rerun-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        gate(&pool, "errored").await;
+        let (runner, runs) = fake_gate(vec![true]);
+
+        let mut refused = Default::default();
+        for _ in 0..3 {
+            tick(&pool, &mut refused, &runner).await;
+        }
+
+        assert_eq!(admitted_resolutions(&pool, &scenario).await.len(), 1);
+        assert!(resolution_failed_summaries(&pool).await.is_empty());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The re-run is bounded: a gate that errors again is refused and announced once, and not
+    /// re-run on later ticks.
+    #[tokio::test]
+    async fn an_errored_gate_that_errors_again_reports_failure() {
         let pool = test_pool().await;
         let scenario = resolution_scenario(
             &pool,
@@ -2846,20 +2982,18 @@ mod tests {
         )
         .await;
         gate(&pool, "errored").await;
-        sqlx::query("UPDATE vcs_requests SET resolution_attempts = ? WHERE id = ?")
-            .bind(MAX_RESOLUTION_ATTEMPTS)
-            .bind(scenario.request)
-            .execute(&pool)
-            .await
-            .unwrap();
+        let (runner, runs) = errored_gate();
 
-        assert_eq!(release_unfinished(&pool).await, 0);
-        land_finished(&pool, &mut Default::default()).await;
+        let mut refused = Default::default();
+        for _ in 0..5 {
+            tick(&pool, &mut refused, &runner).await;
+        }
 
         assert!(admitted_resolutions(&pool, &scenario).await.is_empty());
         let summaries = resolution_failed_summaries(&pool).await;
         assert_eq!(summaries.len(), 1, "{summaries:?}");
         assert!(summaries[0].contains("errored"), "{}", summaries[0]);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A resolution run that ended without a merge the queue could land used to vanish: not handed
