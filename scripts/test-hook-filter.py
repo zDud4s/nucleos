@@ -2198,7 +2198,7 @@ def agent_identity_cases():
                             pass
         first = seen[0] if seen else {}
         good = (first.get("agent_id"), first.get("agent_type")) == (extra.get("agent_id"), extra.get("agent_type"))
-        good = good and (bool(extra) or set(first) == {"run_id", "engine", "tool_name", "tool_input"})
+        good = good and (bool(extra) or set(first) == {"run_id", "engine", "tool_name", "tool_input", "cwd", "session_id"})
         cases.append((f"agent ids, run_decision_{label}_ids", "" if good else repr(seen)))
 
     # D12: markers of a subagent without a usable agent_id are never read as the root.
