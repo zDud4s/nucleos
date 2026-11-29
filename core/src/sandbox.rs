@@ -595,12 +595,24 @@ fn launch(mut command: Command, profile: &Profile) -> io::Result<Contained> {
 pub(crate) fn spawn_windows(spec: &win::launch::LaunchSpec) -> io::Result<Contained> {
     let child = win::launch::launch(spec).map_err(|e| match e {
         win::launch::LaunchError::Setup(e) => e,
-        other => io::Error::other(other.to_string()),
+        // The typed error stays the `io::Error`'s source: a pool downcasts it to
+        // `win::launch::LaunchError` and reads `class` (quarantine / wait) without parsing text.
+        other => io::Error::other(other),
     })?;
     Ok(Contained {
         killer: None,
         child: ContainedChild::Win(child),
     })
+}
+
+/// The class of a failed logon behind an error from [`spawn_windows`], if it was one.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn logon_class_of(e: &io::Error) -> Option<win::launch::LogonClass> {
+    match e.get_ref()?.downcast_ref::<win::launch::LaunchError>()? {
+        win::launch::LaunchError::Logon { class, .. } => Some(*class),
+        win::launch::LaunchError::Setup(_) => None,
+    }
 }
 
 /// Starts `argv` in `cwd` with piped stdio, under `profile`.
