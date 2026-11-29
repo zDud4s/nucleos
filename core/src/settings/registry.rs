@@ -1,5 +1,5 @@
 //! The document kinds the settings store knows: a trait that ties a Rust type to a name and a scope kind,
-//! and the table of the documents: the 22 fixed ones plus one `channels/<id>` row per channel manifest.
+//! and the table of the documents: the 23 fixed ones plus one `channels/<id>` row per channel manifest.
 
 use std::sync::LazyLock;
 
@@ -18,6 +18,7 @@ use crate::config::{
     ModelsConfig, VerifyConfig, VoiceConfig, WebConfig, validate_devtime, validate_rules,
 };
 use crate::engines::agy::AgyDoc;
+use crate::engines::choice::RoleMap;
 use crate::machine_config as files;
 use crate::models::route_doc::RouterDoc;
 use crate::workflows::Pins;
@@ -198,6 +199,8 @@ static DOCUMENTS: LazyLock<Vec<DocType>> = LazyLock::new(|| {
             crate::project::state::BROWSER_PROJECT_FILE,
             "at the next browser session an agent opens for that project",
         ),
+        // New in the settings store: no legacy file ever held it (the name only satisfies the table).
+        of::<RoleMap>("engine_choice.yaml", "on the next node launch"),
     ];
     // One machine document per channel manifest, listed after the fixed machine documents.
     let machine_end = docs
@@ -384,6 +387,15 @@ impl Document for BrowserProject {
     }
 }
 
+impl Document for RoleMap {
+    const NAME: &'static str = "engine_choice";
+    const KIND: Kind = Kind::Project;
+    fn finish(self) -> Result<Self, String> {
+        self.validate().map_err(|error| error.to_string())?;
+        Ok(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -399,13 +411,13 @@ mod tests {
     }
 
     #[test]
-    fn there_are_twenty_two_documents_with_unique_names() {
-        // 22 fixed documents plus one `channels/<id>` per manifest.
+    fn there_are_twenty_three_documents_with_unique_names() {
+        // 23 fixed documents plus one `channels/<id>` per manifest.
         let channels = crate::channels::registry::MANIFESTS.len();
         let docs = documents();
-        assert_eq!(docs.len(), 22 + channels);
+        assert_eq!(docs.len(), 23 + channels);
         let names: BTreeSet<_> = docs.iter().map(|doc| doc.name).collect();
-        assert_eq!(names.len(), 22 + channels);
+        assert_eq!(names.len(), 23 + channels);
         assert_eq!(
             docs.iter().filter(|doc| doc.kind == Kind::Machine).count(),
             18 + channels
@@ -421,9 +433,33 @@ mod tests {
                 "autopilot",
                 "workflow_pins",
                 "automations",
-                "browser_project"
+                "browser_project",
+                "engine_choice"
             ]
         );
+    }
+
+    #[test]
+    fn the_engine_choice_document_is_declared_and_validated() {
+        let doc = doc_type("engine_choice").expect("engine_choice is registered");
+        assert_eq!(doc.kind, Kind::Project);
+        assert_eq!(doc.takes_effect, "on the next node launch");
+        let runner = crate::engines::TABLE
+            .iter()
+            .find(|row| row.transport == crate::engines::Transport::Cli)
+            .map(|row| row.id)
+            .expect("the table has a CLI row");
+        let good = json!({"leaf": runner, "phases": {"review": runner}});
+        assert!(prepared_text("engine_choice", &good).is_ok());
+        assert!(prepared_text("engine_choice", &json!({})).is_ok());
+    }
+
+    #[test]
+    fn an_invalid_engine_value_is_rejected_by_the_registry() {
+        let why = prepared_text("engine_choice", &json!({"leaf": "nope"})).unwrap_err();
+        assert!(why.contains("nope"), "{why}");
+        assert!(prepared_text("engine_choice", &json!({"phases": {"dance": "nope"}})).is_err());
+        assert!(prepared_text("engine_choice", &json!({"surprise": 1})).is_err());
     }
 
     #[test]

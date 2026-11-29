@@ -1,7 +1,7 @@
 # CI reruns the `scripts/gates.sh` targets on Windows, Linux and macOS for each push and pull request.
 #
 # All three, because the núcleo, the sidecars and the shell are built for all three
-# (.ai/specs/2026-09-11-portabilidade-macos-e-linux-design.md). Windows is still where the owner
+# (<state_dir>/specs/2026-09-11-portabilidade-macos-e-linux-design.md). Windows is still where the owner
 # works, so its leg keeps the GNU host the owner's machine uses; see rust-toolchain.toml.
 #
 # Each job calls `scripts/gates.sh <target>` rather than repeating its commands: one definition of

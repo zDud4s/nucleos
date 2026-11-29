@@ -3,6 +3,8 @@
 
 pub mod account;
 pub mod engine;
+pub mod gate_wrapper;
+pub mod probe;
 pub mod runner;
 
 mod parse;
