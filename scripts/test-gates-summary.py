@@ -221,6 +221,23 @@ def test_old_logs_are_pruned_to_forty() -> None:
         assert len(list(logs.glob("*.log"))) == 40
 
 
+def test_a_broker_queue_timeout_exits_75_unless_a_step_really_failed() -> None:
+    steps = 'unadmitted() { return 75; }\npassing() { echo hi; }\n'
+    # Only a 75: the gate stops launching steps and exits 75 so the unit is requeued.
+    with tempfile.TemporaryDirectory() as tmp:
+        status, output = drive(steps + 'run "fake: queued" . unadmitted\nrun "fake: after" . passing\n', Path(tmp))
+    assert status == 75, (status, output[-2000:])
+    assert "\nskip fake: after\n" in output and "FAIL fake: queued" not in output, output[-2000:]
+    assert "\n  fake: queued\n" in output and "gates FAILED" not in output, output[-2000:]
+    # A real red beats a "not run": exit 1, the 75 step listed as not run rather than failed.
+    with tempfile.TemporaryDirectory() as tmp:
+        status, output = drive(steps + 'run "fake: red" . false\nrun "fake: queued" . unadmitted\n', Path(tmp))
+    assert status == 1, (status, output[-2000:])
+    assert "not run (broker queue timeout):\n  fake: queued\n" in output, output[-2000:]
+    assert "FAIL fake: queued" not in output, output[-2000:]
+
+
+test_a_broker_queue_timeout_exits_75_unless_a_step_really_failed()
 test_a_red_step_keeps_its_full_log()
 test_old_logs_are_pruned_to_forty()
 test_a_red_steps_own_lines_follow_its_name()
