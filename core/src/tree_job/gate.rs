@@ -357,6 +357,47 @@ impl VerifyIo<'_> {
     }
 }
 
+impl VerifyIo<'_> {
+    /// The commit where this branch left its parent (the tree's feature branch): the base its gate
+    /// diffs from, so the gate is proportional to the leaf's own change (spec G4). `None` when git
+    /// cannot say, which falls back to the verify queue's own base, as before.
+    async fn parent_base(&self) -> Option<String> {
+        let job = store::load(self.pool, self.job_id).await.ok()??;
+        let sha = super::driver::git(
+            self.worktree,
+            &["merge-base", &job.manifest.feature_branch, "HEAD"],
+        )
+        .await
+        .ok()?;
+        well_formed_base(&sha)
+    }
+}
+
+/// `sha` trimmed, when it is a commit id the verify queue accepts as an explicit base.
+fn well_formed_base(sha: &str) -> Option<String> {
+    let sha = sha.trim();
+    ((7..=40).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| sha.to_owned())
+}
+
+/// The request of a leaf's gate: a scope run against `base` (its parent), narrowed by the groups'
+/// `filters` through `submit_narrowed_with`. Only the leaf gate is built here; the root's final
+/// gate and the land to the master keep measuring every group whole.
+fn leaf_gate_args(kind: Kind, worktree: &str, base: Option<String>) -> VerifyArgs {
+    VerifyArgs {
+        kind,
+        scope: ScopeArg::Scope,
+        worktree: Some(worktree.to_owned()),
+        files: None,
+        base,
+        wait: false,
+        cover: false,
+        task_id: None,
+        groups: None,
+        force: false,
+    }
+}
+
 impl GateIo for VerifyIo<'_> {
     async fn record_failures(&self, ticket: &Ticket, red: bool) {
         if self.kind != Kind::Test {
@@ -471,18 +512,7 @@ impl GateIo for VerifyIo<'_> {
     }
 
     async fn submit(&self) -> Result<i64, String> {
-        let args = VerifyArgs {
-            kind: self.kind,
-            scope: ScopeArg::Scope,
-            worktree: Some(self.worktree.to_owned()),
-            files: None,
-            base: None,
-            wait: false,
-            cover: false,
-            task_id: None,
-            groups: None,
-            force: false,
-        };
+        let args = leaf_gate_args(self.kind, self.worktree, self.parent_base().await);
         let caller = Caller::Job(scope_caller_id(self.job_id));
         let terms = self.terms().await;
         crate::verify::submit_narrowed_with(self.executor, caller, &args, terms)
@@ -831,6 +861,108 @@ mod progress_tests {
         let b = describe_ticket("k", &ticket(false, vec![unit("running", None)]));
         assert_ne!(progress_signature(&a), progress_signature(&b));
         assert_eq!(progress_signature(&a), progress_signature(&a));
+    }
+}
+
+#[cfg(test)]
+mod proportional_tests {
+    use super::*;
+    use crate::tests_map::MapState;
+    use crate::verify::plan::{PlanError, plan};
+    use std::collections::BTreeSet;
+
+    const MAP: &str = "version: 1
+tests:
+  full_sweep: [scripts/gates.sh]
+  groups:
+    core:
+      paths: [core/]
+      command: cargo nextest run
+      select: cargo nextest run -E {filter}
+      filters:
+        - paths: [core/a.rs]
+          expr: 'test(/^a::/)'
+    py:
+      paths: ['**/*.py']
+      command: pytest
+";
+
+    fn map() -> MapState {
+        MapState::Valid(crate::tests_map::parse(MAP).unwrap())
+    }
+
+    /// What the leaf gate plans for `changed`: filters on, as `submit_narrowed_with` asks.
+    fn leaf_plan(changed: &[&str]) -> Result<crate::verify::plan::Plan, PlanError> {
+        let changed: Vec<String> = changed.iter().map(|p| (*p).to_owned()).collect();
+        let fillable: BTreeSet<String> = changed.iter().cloned().collect();
+        plan(
+            &map(),
+            Kind::Test,
+            ScopeArg::Scope,
+            &changed,
+            &fillable,
+            Some("cargo nextest run"),
+            true,
+            true,
+        )
+    }
+
+    #[test]
+    fn a_leaf_gate_passes_its_parent_as_the_base_and_keeps_the_scope_shape() {
+        let args = leaf_gate_args(Kind::Test, "w", Some("abc1234".to_owned()));
+        assert_eq!(args.base.as_deref(), Some("abc1234"));
+        assert_eq!(args.scope, ScopeArg::Scope);
+        assert!(args.files.is_none() && !args.cover && !args.force && args.groups.is_none());
+        assert_eq!(leaf_gate_args(Kind::Check, "w", None).base, None);
+    }
+
+    #[test]
+    fn only_a_commit_id_is_taken_as_the_base() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(well_formed_base(&format!("{sha}\n")).as_deref(), Some(sha));
+        assert_eq!(well_formed_base("--output=x"), None);
+        assert_eq!(well_formed_base("abc"), None);
+        assert_eq!(well_formed_base(""), None);
+    }
+
+    #[test]
+    fn a_leaf_gate_with_filters_on_runs_only_the_filtered_tests() {
+        let plan = leaf_plan(&["core/a.rs"]).unwrap();
+        assert_eq!(plan.units.len(), 1, "{:?}", plan.units);
+        assert_eq!(
+            plan.units[0].argv,
+            ["cargo", "nextest", "run", "-E", "test(/^a::/)"]
+        );
+    }
+
+    #[test]
+    fn a_full_sweep_or_unclaimed_path_widens_the_leaf_gate_to_every_group() {
+        for path in ["scripts/gates.sh", "README.md"] {
+            let plan = leaf_plan(&["core/a.rs", path]).unwrap();
+            let groups: Vec<_> = plan.units.iter().filter_map(|u| u.group.clone()).collect();
+            assert_eq!(groups, ["core", "py"], "{path}: {:?}", plan.units);
+            assert_eq!(plan.units[0].argv, ["cargo", "nextest", "run"], "{path}");
+        }
+    }
+
+    #[test]
+    fn the_roots_final_gate_stays_the_whole_gate_command() {
+        // The root's final gate and the land are `scope full`: one unit, the project's gate command,
+        // whatever the filters say.
+        let plan = plan(
+            &map(),
+            Kind::Test,
+            ScopeArg::Full,
+            &[],
+            &BTreeSet::new(),
+            Some("cargo nextest run"),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.units.len(), 1);
+        assert_eq!(plan.units[0].group, None);
+        assert_eq!(plan.units[0].argv, ["cargo", "nextest", "run"]);
     }
 }
 
