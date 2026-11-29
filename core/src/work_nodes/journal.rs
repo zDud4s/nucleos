@@ -239,13 +239,12 @@ pub async fn write_log(
 /// the close is already committed, so a failure is logged and never undoes it.
 pub async fn write_close_entry(pool: &SqlitePool, node: &Node) {
     type OwnerFields = (Option<String>, Option<String>, Option<String>);
-    let row: Result<Option<OwnerFields>, sqlx::Error> =
-        sqlx::query_as(
-            "SELECT purpose, what_it_did, what_changes_for_you FROM work_nodes WHERE id = ?",
-        )
-        .bind(&node.id)
-        .fetch_optional(pool)
-        .await;
+    let row: Result<Option<OwnerFields>, sqlx::Error> = sqlx::query_as(
+        "SELECT purpose, what_it_did, what_changes_for_you FROM work_nodes WHERE id = ?",
+    )
+    .bind(&node.id)
+    .fetch_optional(pool)
+    .await;
     let (purpose, did, changes) = match row {
         Ok(Some((Some(purpose), Some(did), Some(changes)))) => (purpose, did, changes),
         Ok(_) => return,
