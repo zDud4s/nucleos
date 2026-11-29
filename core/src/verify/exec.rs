@@ -1672,6 +1672,18 @@ mod tests {
     }
 
     #[test]
+    fn exit_75_without_a_broker_stays_failed() {
+        // Through a broker 75 is `infra` (see the test below); without one it is the program's own.
+        assert_eq!(
+            status_of(
+                &outcome(Some(BROKER_QUEUE_TIMEOUT_EXIT), false, None),
+                false
+            ),
+            (verify_runs::STATUS_FAILED, Some(75))
+        );
+    }
+
+    #[test]
     fn exit_127_through_the_broker_stays_failed() {
         // A wrapped program that is not found is the unit's own failure, not the broker's.
         assert_eq!(
