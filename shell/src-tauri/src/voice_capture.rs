@@ -77,7 +77,7 @@ pub fn check_fits(pcm_len: usize, limits: Limits) -> Result<(), String> {
     if pcm_len == 0 {
         return Err("nothing was recorded".to_string());
     }
-    if pcm_len % 2 != 0 {
+    if !pcm_len.is_multiple_of(2) {
         return Err("the recording is not 16-bit audio".to_string());
     }
     let seconds = duration_ms(pcm_len) / 1000;
