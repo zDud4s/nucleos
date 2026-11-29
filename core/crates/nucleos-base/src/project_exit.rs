@@ -213,7 +213,7 @@ const VIA_PARENT: &[(&str, &str, &str)] = &[
     ("task_claim_events", "task_id", "task_claims"),
     // The reports filed on a task (migration 0286): same ownership as its event log.
     ("task_claim_reports", "task_id", "task_claims"),
-    // The append-only facts journal of a tree job (migration 0355): owned by the project through its
+    // The append-only facts journal of a tree job (migration 0356): owned by the project through its
     // tree job only, like the claim logs above.
     ("tree_journal", "tree_job_id", "tree_jobs"),
 ];
