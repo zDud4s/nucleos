@@ -76,4 +76,7 @@ async fn record_verdict(
             tracing::warn!(job = job_id, branch, %error, "could not record the gate verdict")
         }
     }
+    // The verdict is what the branch's next step waits for: wake the driver instead of leaving the
+    // step to the next sweep tick (up to a minute away).
+    crate::conductor::sweep::wake();
 }

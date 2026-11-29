@@ -1,12 +1,15 @@
 //! Tree jobs: the daemon-side driver of a tree of work nodes, from manifest to landing.
 
 pub mod after;
+#[cfg(test)]
+mod agnostic_tree_tests;
 mod already_landed;
 mod auto_default;
 pub mod auto_resolve;
 mod autofmt;
 #[cfg(test)]
 mod autofmt_driver_tests;
+mod autonomy_rules;
 pub mod boot_counter;
 pub mod branch_start;
 pub mod budget;
@@ -14,12 +17,14 @@ pub mod checklist;
 mod checkpoint_ctx;
 pub mod close;
 pub mod commands;
+mod decision_kind;
 pub mod decision_tools;
 pub mod decisions;
 mod decisions_view;
 pub mod docs_paths;
 pub mod driver;
 pub mod engine;
+mod fence_scope;
 mod final_verify;
 mod fix_prompt;
 mod gate;
@@ -52,6 +57,7 @@ mod park_heal;
 pub mod partition;
 mod path_fence;
 mod pending_start;
+mod registry_wait;
 mod relaunch;
 pub mod report;
 mod rescue;
@@ -61,12 +67,16 @@ mod root_disk;
 mod root_orphan;
 pub mod root_pending;
 pub mod run_end;
+pub mod session_wake;
+mod stale_rollup;
 mod stalled;
 mod standing_answers;
 pub mod start_log;
 pub mod store;
 pub mod superseded;
+mod tests_manifest_append;
 mod ticket_end;
+mod waits_for;
 pub mod watchdog;
 mod worktree_heal;
 pub mod wrap;

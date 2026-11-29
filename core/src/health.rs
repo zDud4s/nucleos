@@ -269,6 +269,7 @@ async fn collect_readout(state: AppState) -> HealthReadout {
         devtime,
         distiller,
         embeddings,
+        session_hook,
     ) = tokio::join!(
         run_subsystem("sqlite_pool", pool_probe(state.pool.clone())),
         run_subsystem("cli_binary", cli_probe()),
@@ -316,13 +317,29 @@ async fn collect_readout(state: AppState) -> HealthReadout {
         run_subsystem("devtime_ingest", devtime_probe(state.pool.clone())),
         run_subsystem("distiller", distiller_probe(state.pool.clone())),
         run_subsystem("embeddings", embeddings_probe()),
+        run_subsystem(
+            "devtime_session_hook",
+            devtime_session_hook_probe(state.pool.clone()),
+        ),
     );
     // The channel rows sit where the old hand-written telegram row sat: after `echo_sidecar`.
     let mut subsystems = vec![pool, cli, credentials, disk, echo];
     subsystems.extend(channels);
     subsystems.extend([
-        email, web, browser, quota, voice, speaker, github, hook, router, settings, devtime,
-        distiller, embeddings,
+        email,
+        web,
+        browser,
+        quota,
+        voice,
+        speaker,
+        github,
+        hook,
+        router,
+        settings,
+        devtime,
+        distiller,
+        embeddings,
+        session_hook,
     ]);
 
     HealthReadout {
@@ -666,6 +683,44 @@ async fn hook_interpreter_probe(pool: SqlitePool) -> SubsystemReadout {
     };
     let wired_anywhere = resolved.is_none() && hook_wired_in_any_project(&pool).await;
     hook_interpreter_row(resolved, wired_anywhere)
+}
+
+/// PURE: the devtime `SessionStart` delivery. `disabled` while no project opted in; opted in, it
+/// needs the same interpreter as every hook.
+fn devtime_session_hook_row(resolved: Option<PathBuf>, opted_in: bool) -> SubsystemReadout {
+    const NAME: &str = "devtime_session_hook";
+    match (opted_in, resolved) {
+        (false, _) => SubsystemReadout::disabled(NAME, FailureCategory::NotConfigured),
+        (true, Some(_)) => SubsystemReadout::ok(NAME),
+        (true, None) => SubsystemReadout::down(NAME, FailureCategory::Missing),
+    }
+}
+
+async fn devtime_session_hook_probe(pool: SqlitePool) -> SubsystemReadout {
+    let unknown = || SubsystemReadout::down("devtime_session_hook", FailureCategory::Unknown);
+    let Ok(opted_in) = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM autopilot_state WHERE devtime_session_hook = 1)",
+    )
+    .fetch_one(&pool)
+    .await
+    else {
+        return unknown();
+    };
+    if !opted_in {
+        return devtime_session_hook_row(None, false);
+    }
+    match tokio::task::spawn_blocking(|| {
+        cached_lookup(&HOOK_INTERPRETER_LOOKUP, LOOKUP_CACHE_TTL, || {
+            resolve_program(std::ffi::OsStr::new(
+                crate::governance::autopilot::HOOK_INTERPRETER,
+            ))
+        })
+    })
+    .await
+    {
+        Ok(resolved) => devtime_session_hook_row(resolved, true),
+        Err(_) => unknown(),
+    }
 }
 
 /// Whether any `autopilot_state` row with a root has THIS daemon's classifier hook wired, asked of
@@ -2136,6 +2191,29 @@ url: http://127.0.0.1:{port}
         assert_eq!(
             (down.status, down.reason),
             (HealthState::Degraded, Some(FailureCategory::Unreachable))
+        );
+    }
+
+    #[test]
+    fn the_devtime_session_hook_row_is_off_until_a_project_opts_in() {
+        let python = Some(PathBuf::from("python"));
+        let off = devtime_session_hook_row(python.clone(), false);
+        assert_eq!(
+            (off.name, off.status, off.reason),
+            (
+                "devtime_session_hook",
+                HealthState::Disabled,
+                Some(FailureCategory::NotConfigured)
+            )
+        );
+        assert_eq!(
+            devtime_session_hook_row(python, true).status,
+            HealthState::Ok
+        );
+        let gone = devtime_session_hook_row(None, true);
+        assert_eq!(
+            (gone.status, gone.reason),
+            (HealthState::Down, Some(FailureCategory::Missing))
         );
     }
 

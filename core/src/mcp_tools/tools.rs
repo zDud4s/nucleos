@@ -222,18 +222,31 @@ impl NucleosTools {
         json_result(self.client.get_council(&council_id).await)
     }
 
-    #[tool(description = "Create a NucleOS run for a project")]
+    #[tool(
+        description = "Create a NucleOS run for a project. Optional: phase (plan, execute, \
+                       review, ...) picks the engine the project chose for it, engine pins the \
+                       run to one engine with no fallback, and parent_run_id (default: the \
+                       calling run) makes it a child of that run in the Fleet."
+    )]
     pub(super) async fn create_run(
         &self,
         Parameters(RunParams {
             project_id,
             prompt,
+            phase,
+            engine,
+            parent_run_id,
             session_id,
         }): Parameters<RunParams>,
     ) -> String {
+        let extras = crate::daemon_client::RunExtras {
+            phase,
+            engine,
+            parent_run_id,
+        };
         match self
             .client
-            .create_run_in_session(&project_id, &prompt, session_id.as_deref())
+            .create_run_in_session(&project_id, &prompt, session_id.as_deref(), extras)
             .await
         {
             Ok(id) => serde_json::json!({"run_id": id}).to_string(),
@@ -756,7 +769,11 @@ impl NucleosTools {
                        or `hold` (the work stays on `feature_branch` for the owner to land). \
                        `contract` and `dirty_owner_files` are optional. `after` is optional: \
                        the id of a tree that must land before this one starts; until then the \
-                       job waits in state `waiting_after` and no root run opens. Returns {id, \
+                       job waits in state `waiting_after` and no root run opens. `engine` is \
+                       optional: a runner name pins every node of the tree to that engine, an \
+                       object pins per role (`root`, `orchestrator`, `leaf`, `all`); a pin has no \
+                       fallback, so a node whose engine cannot take its run fails with the \
+                       reason. Returns {id, \
                        root_node_id, state, replayed} plus `reason` when `state` is \
                        \"root_pending\": the root run did NOT start (the reason says why, e.g. \
                        the disk floor) and the daemon retries it on its own each sweep; \

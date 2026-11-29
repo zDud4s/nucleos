@@ -12,6 +12,7 @@
 //! in which an agent can publish a resolution nothing verified.
 
 mod discards;
+mod finished;
 mod gate_retry;
 mod inherited;
 mod moot;
@@ -21,8 +22,12 @@ mod skips;
 use crate::state::AppState;
 pub use discards::DISCARDED_UNKNOWN;
 use discards::record_discards;
-use gate_retry::{GateRequest, GateRunner, Refusals, Retry};
+use finished::{
+    announce_once, branch_already_queued, finished_merge_head, request_is_moot, short_head,
+};
+use gate_retry::{GateRequest, GateRunner, MAX_ERRORED_RELEASES, Refusals, Retry};
 use moot::settle_moot;
+use std::ops::ControlFlow;
 
 /// The one-off startup pass of the tickets-despacho migration (S13), best-effort and idempotent: it
 /// settles the moot `vcs_requests` rows by the resolver's own rules, then closes with the note
@@ -161,7 +166,8 @@ const GATE_TAIL_CHARS: i64 = 4000;
 /// **Only `cancelled` and `interrupted`, plus a `completed` run whose gate `errored`.** The first two
 /// were stopped — a restart, a cancel — before the agent said anything; an errored gate is
 /// infrastructure (a pool timeout) rather than a verdict on the resolution, so the work is redone
-/// instead of refused for good by `land_finished`. A `completed` run whose gate `failed` is freed
+/// instead of refused for good by `land_finished`. An errored release gives its attempt back (bounded by `MAX_ERRORED_RELEASES` per request, then `land_finished`
+/// re-runs the gate). A `completed` run whose gate `failed` is freed
 /// too, under the cap, with the gate's output tail appended to the request's `output_tail` so the
 /// next prompt shows the agent what broke. A run that failed or gave up had its attempt, and that
 /// stays a person's. A run with a `successor_run_id` is never freed. A row somebody settled (`settled_at`), one a later success already
@@ -204,6 +210,31 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
             return 0;
         }
     };
+    // Which of them ended on an errored gate: those give their attempt back (infrastructure is not
+    // an attempt), up to `MAX_ERRORED_RELEASES` per request; past that they are left for
+    // `land_finished`, which re-runs the gate and then refuses.
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
+    let errored: Vec<i64> = sqlx::query_scalar(
+        "SELECT c.id FROM vcs_requests AS c
+           JOIN runs AS r ON r.id = c.resolution_run_id
+          WHERE r.status = 'completed' AND r.gate_status = 'errored'
+            AND c.id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&ids_json)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut spent = Vec::new();
+    for id in &errored {
+        if gate_retry::errored_releases(pool, *id).await >= MAX_ERRORED_RELEASES {
+            spent.push(*id);
+        }
+    }
+    let errored: Vec<i64> = errored
+        .into_iter()
+        .filter(|id| !spent.contains(id))
+        .collect();
+    let ids: Vec<i64> = ids.into_iter().filter(|id| !spent.contains(id)).collect();
     if ids.is_empty() {
         return 0;
     }
@@ -267,6 +298,7 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
     match released {
         Ok(done) => {
             if done.rows_affected() > 0 {
+                give_back_errored_attempts(pool, &errored).await;
                 tracing::info!(
                     released = done.rows_affected(),
                     "resolver: releasing conflicts whose resolution ended without a verdict for a fresh attempt"
@@ -277,6 +309,31 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
         Err(error) => {
             tracing::warn!(%error, "resolver: could not release unfinished resolutions");
             0
+        }
+    }
+}
+
+/// Gives back the attempt of each request just released off an errored gate, and counts the release
+/// against `MAX_ERRORED_RELEASES`. Only a row that really was released (`resolution_run_id` now
+/// NULL) is touched.
+async fn give_back_errored_attempts(pool: &sqlx::SqlitePool, errored: &[i64]) {
+    for id in errored {
+        let given = sqlx::query(
+            "UPDATE vcs_requests
+                SET resolution_attempts = MAX(resolution_attempts - 1, 0)
+              WHERE id = ? AND resolution_run_id IS NULL AND status = 'escalated'",
+        )
+        .bind(id)
+        .execute(pool)
+        .await;
+        match given {
+            Ok(done) if done.rows_affected() > 0 => {
+                gate_retry::note_errored_release(pool, *id).await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(request_id = id, %error, "resolver: could not give back an errored attempt");
+            }
         }
     }
 }
@@ -711,12 +768,12 @@ async fn settle_conflict_gone(pool: &sqlx::SqlitePool, request_id: i64) {
 
 /// Starts at most one resolution, and returns the run it started.
 ///
-/// **One per tick, deliberately.** Each resolution occupies one of its project's concurrency slots,
-/// so a burst of escalations launched together would have the first take the slot and the rest come
-/// back `Busy` — and `Busy` is refused before the run row exists, so nothing is claimed and they
-/// would simply try again next tick. Which is correct, and is also an argument for not asking: a
-/// backlog drains one a minute, in id order, with each one's slot released before the next is asked
-/// for.
+/// **One per pass, deliberately.** Each resolution occupies one of its project's concurrency slots,
+/// so a backlog is drained in id order, one start at a time, rather than asked for all at once.
+///
+/// A `Busy` answer starts nothing, so the pass goes on to the oldest conflict of a project it has
+/// not asked yet: a full project must not hold back the others (ticket #392). That is remembered
+/// only within the pass, because a slot may be free by the next one.
 async fn launch_once(state: &AppState) -> Option<i64> {
     if let Some(hold) = launch_hold(state).await {
         note_hold(Some(&hold));
@@ -724,15 +781,29 @@ async fn launch_once(state: &AppState) -> Option<i64> {
     }
     note_hold(None);
 
-    let candidate = match next_conflict_except(&state.pool, &skips::active()).await {
-        Ok(candidate) => candidate?,
-        // Best-effort like every other polling loop here: a failed poll is the next tick's problem.
-        Err(error) => {
-            tracing::warn!(%error, "resolver: could not look for conflicts to resolve");
-            return None;
+    let mut skipped = skips::active();
+    loop {
+        let candidate = match next_conflict_except(&state.pool, &skipped).await {
+            Ok(candidate) => candidate?,
+            // Best-effort like every other polling loop here: a failed poll is the next tick's
+            // problem.
+            Err(error) => {
+                tracing::warn!(%error, "resolver: could not look for conflicts to resolve");
+                return None;
+            }
+        };
+        match launch_candidate(state, &candidate).await {
+            ControlFlow::Break(started) => return started,
+            ControlFlow::Continue(()) => {
+                skips::pass_over_project(&state.pool, &candidate.project_id, &mut skipped).await?
+            }
         }
-    };
+    }
+}
 
+/// Hands one candidate to an agent. `Break` ends the pass, with the run if one started; `Continue`
+/// says only this candidate's project cannot take one now.
+async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlow<Option<i64>> {
     // `escalated` is reached by more than a conflict — `verify_resolution` refuses onto it too — and
     // the ones it refuses are already resolutions. Those are excluded by `from_resolution = 0`
     // above; what is left here is a row whose operation will not parse, which the queue itself
@@ -742,11 +813,11 @@ async fn launch_once(state: &AppState) -> Option<i64> {
             Ok(crate::execution::vcs::Op::Merge { source, target }) => (source, target),
             Ok(other) => {
                 let why = format!("a row selected as a merge parsed as {}", other.kind());
-                return skips::refuse_row(&state.pool, &candidate, &why).await;
+                return ControlFlow::Break(skips::refuse_row(&state.pool, candidate, &why).await);
             }
             Err(error) => {
                 let why = format!("its stored operation could not be parsed: {error}");
-                return skips::refuse_row(&state.pool, &candidate, &why).await;
+                return ControlFlow::Break(skips::refuse_row(&state.pool, candidate, &why).await);
             }
         };
 
@@ -798,23 +869,23 @@ async fn launch_once(state: &AppState) -> Option<i64> {
                 Some(&crate::feed::Subject::Vcs(candidate.id)),
             )
             .await;
-            Some(run_id)
+            ControlFlow::Break(Some(run_id))
         }
-        // `Busy`, `NoRoomOnDisk` and `AccountLimit` are deliberately NOT skipped per row: they
-        // describe the project's slots, the disk or the plan, not the row, so the next row would meet
-        // the same refusal and skipping the head would only reorder the queue. Only a refusal about
-        // the row itself (the parse arms above) sets it aside.
+        // None of `Busy`, `NoRoomOnDisk` and `AccountLimit` is about the row, so none sets it
+        // aside in `skips`; only the parse arms above do. `Busy` is about the project taking a run
+        // now, so the pass goes on to other projects. The disk and the plan are everybody's, so
+        // those two end the pass.
         //
-        // Nothing was claimed: `Busy` is refused before the run row exists, so the conflict keeps its
-        // attempt and the next tick asks again. Not a warning — a busy project deferring its own
-        // resolution is the documented consequence of charging a resolution a slot.
+        // No attempt is spent: `Busy` is refused before the resolution is claimed, so the next
+        // pass asks again. Not a warning — a busy project deferring its own resolution is the
+        // documented consequence of charging a resolution a slot.
         Err(crate::execution::runs::CreateRunError::Busy) => {
             tracing::debug!(
                 vcs_request_id = candidate.id,
                 project_id = %candidate.project_id,
                 "resolver: the project is full; its conflict waits for a slot"
             );
-            None
+            ControlFlow::Continue(())
         }
         // Not spent either, for the same reason: the refusal comes before any claim is written. Said
         // as the disk rather than as a full project, because the two are cleared by different hands.
@@ -827,7 +898,7 @@ async fn launch_once(state: &AppState) -> Option<i64> {
                 %refusal,
                 "resolver: the disk is too full for a checkout; its conflict waits"
             );
-            None
+            ControlFlow::Break(None)
         }
         // The plan limit holds new claude runs: refused before any claim is written, so the attempt
         // is not spent and the conflict waits for the brake to lift.
@@ -838,7 +909,7 @@ async fn launch_once(state: &AppState) -> Option<i64> {
                 %message,
                 "resolver: the account limit holds new claude runs; its conflict waits"
             );
-            None
+            ControlFlow::Break(None)
         }
         // The merge came out clean when it was staged: the conflict is gone, which is neither a
         // failed resolution nor a question for a person. The claim counted an attempt and
@@ -848,7 +919,7 @@ async fn launch_once(state: &AppState) -> Option<i64> {
             if crate::execution::worktree::is_merged_cleanly(&error) =>
         {
             settle_conflict_gone(&state.pool, candidate.id).await;
-            None
+            ControlFlow::Break(None)
         }
         // Everything else HAS spent the attempt, because the claim is written before the conflict is
         // staged — see `create_run_with`. `fail_provisioning` has already put the reason in the feed;
@@ -865,7 +936,7 @@ async fn launch_once(state: &AppState) -> Option<i64> {
             // promises the cap, so it backstops it: if the row is still open and unclaimed, and
             // nobody counted, it counts here.
             ensure_attempt_spent(&state.pool, candidate.id, attempts_before).await;
-            None
+            ControlFlow::Break(None)
         }
     }
 }
@@ -1155,7 +1226,7 @@ async fn land_finished(pool: &sqlx::SqlitePool, refused: &mut Refusals) {
 
 /// `land_finished` with the gate re-run behind `gate_runner`, which tests replace.
 ///
-/// A resolution whose run's gate `failed` gets the gate re-run once at its head (`gate_retry`): the
+/// A resolution whose run's gate `failed` or `errored` gets the gate re-run once at its head (`gate_retry`): the
 /// re-run is spawned, so this tick does not wait for it, and the next one reads its outcome. Green
 /// on the retry goes on to the queue like a `passed` run; red again, or a retry that could not run,
 /// is announced with what failed.
@@ -1274,9 +1345,12 @@ async fn land_finished_with(
         match row.gate_status.as_deref() {
             None | Some("passed") => {}
             Some(gate) => {
-                // Only a red gate is retried: an `errored` one is infrastructure and has its own
-                // path (`release_unfinished`).
-                let retry = if gate == "failed" {
+                // A red gate and an `errored` one are both re-run once at this head. `errored` is
+                // infrastructure (a pool timeout under load) and says nothing about the merge;
+                // `release_unfinished` redoes the agent's work for it only while its errored
+                // releases last (`MAX_ERRORED_RELEASES`), so a run that still has an errored gate
+                // by now must get its gate measured again rather than be refused unmeasured.
+                let retry = if matches!(gate, "failed" | "errored") {
                     let request = GateRequest {
                         pool: pool.clone(),
                         project_id: row.project_id.clone(),
@@ -1360,121 +1434,6 @@ async fn land_finished_with(
             }
         }
     }
-}
-
-/// The first 8 characters of a commit id, enough to tell one head from the next in a sentence.
-fn short_head(head: &str) -> &str {
-    head.get(..8).unwrap_or(head)
-}
-
-/// Announces `summary` as a failed resolution unless the very same line was announced before.
-///
-/// "Before" is read from the `feed` (never pruned) and `pending_notifications` (delivered or not),
-/// so it survives a daemon restart, which empties the in-memory brake in `land_finished`. A failed
-/// lookup announces anyway: a repeated line costs less than a silent one.
-async fn announce_once(pool: &sqlx::SqlitePool, summary: &str) {
-    let kind = crate::execution::land::RESOLUTION_FAILED_KIND;
-    let already: Result<bool, sqlx::Error> = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM feed WHERE kind = ?1 AND summary = ?2)
-             OR EXISTS (SELECT 1 FROM pending_notifications WHERE kind = ?1 AND summary = ?2)",
-    )
-    .bind(kind)
-    .bind(summary)
-    .fetch_one(pool)
-    .await;
-    match already {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(%error, "resolver: could not check whether a resolution was announced");
-        }
-    }
-    if let Err(error) = crate::integrations::notify::deliver_or_defer(pool, kind, summary).await {
-        tracing::warn!(%error, "resolver: could not notify about a failed resolution");
-    }
-}
-
-/// Whether an escalated merge has nothing left to resolve: its source branch no longer exists, or is
-/// already an ancestor of its target. Any doubt answers `false`, so the request is announced.
-async fn request_is_moot(pool: &sqlx::SqlitePool, row: &Finished) -> bool {
-    let Ok(crate::execution::vcs::Op::Merge { source, target }) =
-        crate::execution::vcs::Op::from_stored(&row.op, &row.args)
-    else {
-        return false;
-    };
-    let Ok(repo) = crate::execution::vcs::resolve_repo(pool, &row.project_id).await else {
-        return false;
-    };
-    let root = std::path::PathBuf::from(repo.root());
-    // `branch_exists` answers `false` for a directory git cannot read, and "gone" must mean the
-    // branch is gone, not that the repository moved.
-    if !root.join(".git").exists() {
-        return false;
-    }
-    let deadline = std::time::Instant::now() + crate::execution::git_exec::OPERATION_TIMEOUT;
-    match crate::execution::git_exec::branch_exists(&root, source.as_str(), deadline).await {
-        Ok(false) => return true,
-        Ok(true) => {}
-        Err(_) => return false,
-    }
-    match crate::execution::git_exec::branch_exists(&root, target.as_str(), deadline).await {
-        Ok(true) => {}
-        _ => return false,
-    }
-    crate::execution::git_exec::is_ancestor(&root, source.as_str(), target.as_str(), deadline)
-        .await
-        .unwrap_or(false)
-}
-
-/// Whether the project's queue already holds a merge whose source is `branch`, in any status.
-///
-/// `args` is JSON, so the substring filter only narrows the rows; the parse decides.
-async fn branch_already_queued(
-    pool: &sqlx::SqlitePool,
-    project_id: &str,
-    branch: &str,
-) -> sqlx::Result<bool> {
-    let stored: Vec<String> = sqlx::query_scalar(
-        "SELECT args FROM vcs_requests
-          WHERE project_id = ? AND op = 'merge' AND instr(args, ?) > 0",
-    )
-    .bind(project_id)
-    .bind(branch)
-    .fetch_all(pool)
-    .await?;
-    Ok(stored.iter().any(|args| {
-        matches!(
-            crate::execution::vcs::Op::from_stored("merge", args),
-            Ok(crate::execution::vcs::Op::Merge { source, .. }) if source.as_str() == branch
-        )
-    }))
-}
-
-/// The HEAD of a worktree that holds a finished merge: no `MERGE_HEAD`, a second parent, and not
-/// the base the tree was opened on. `None` for anything else, including a git that would not run.
-async fn finished_merge_head(path: &std::path::Path, base_sha: Option<&str>) -> Option<String> {
-    async fn rev_parse(path: &std::path::Path, revision: &str) -> Option<String> {
-        let output = crate::execution::worktree::git()
-            .arg("-C")
-            .arg(path)
-            .args(["rev-parse", "-q", "--verify", revision])
-            .output()
-            .await
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    }
-    if rev_parse(path, "MERGE_HEAD").await.is_some() {
-        return None;
-    }
-    rev_parse(path, "HEAD^2").await?;
-    let head = rev_parse(path, "HEAD").await?;
-    if base_sha == Some(head.as_str()) {
-        return None;
-    }
-    Some(head)
 }
 
 #[cfg(test)]
@@ -2929,10 +2888,91 @@ mod tests {
         assert_eq!(next.id, scenario.request);
     }
 
-    /// Retrying is bounded: once the attempts are spent an errored gate is refused and announced
-    /// like any other, so nothing ends silently.
+    /// A gate that always `errored`, and how many times it ran.
+    fn errored_gate() -> (GateRunner, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = runs.clone();
+        let runner: GateRunner = std::sync::Arc::new(move |_request| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                crate::gate::GateOutcome::Errored {
+                    reason: "scope verification did not finish in time".to_owned(),
+                }
+            })
+        });
+        (runner, runs)
+    }
+
+    /// Releasing a run whose gate errored gives its attempt back, so infrastructure never spends
+    /// `MAX_RESOLUTION_ATTEMPTS`; the releases are themselves bounded by `MAX_ERRORED_RELEASES`.
     #[tokio::test]
-    async fn an_errored_gate_past_the_attempt_cap_reports_failure() {
+    async fn an_errored_release_keeps_the_attempt_and_is_bounded() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-errored-keep-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        gate(&pool, "errored").await;
+        for round in 0..MAX_ERRORED_RELEASES {
+            sqlx::query(
+                "UPDATE vcs_requests SET resolution_run_id = 7, resolution_attempts = ? WHERE id = ?",
+            )
+            .bind(MAX_RESOLUTION_ATTEMPTS - 1)
+            .bind(scenario.request)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(release_unfinished(&pool).await, 1, "round {round}");
+            assert_eq!(
+                attempts_of(&pool, scenario.request).await,
+                MAX_RESOLUTION_ATTEMPTS - 2,
+                "round {round}: the attempt is given back"
+            );
+        }
+        sqlx::query("UPDATE vcs_requests SET resolution_run_id = 7 WHERE id = ?")
+            .bind(scenario.request)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            release_unfinished(&pool).await,
+            0,
+            "past MAX_ERRORED_RELEASES the run is left for land_finished"
+        );
+    }
+
+    /// An errored gate on a run that is not released (its errored releases are spent) is measured
+    /// again, not refused unmeasured: green on the re-run hands the resolution to the queue.
+    #[tokio::test]
+    async fn an_errored_gate_is_rerun_and_lands_when_green() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-errored-rerun-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        gate(&pool, "errored").await;
+        let (runner, runs) = fake_gate(vec![true]);
+
+        let mut refused = Default::default();
+        for _ in 0..3 {
+            tick(&pool, &mut refused, &runner).await;
+        }
+
+        assert_eq!(admitted_resolutions(&pool, &scenario).await.len(), 1);
+        assert!(resolution_failed_summaries(&pool).await.is_empty());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The re-run is bounded: a gate that errors again is refused and announced once, and not
+    /// re-run on later ticks.
+    #[tokio::test]
+    async fn an_errored_gate_that_errors_again_reports_failure() {
         let pool = test_pool().await;
         let scenario = resolution_scenario(
             &pool,
@@ -2942,20 +2982,18 @@ mod tests {
         )
         .await;
         gate(&pool, "errored").await;
-        sqlx::query("UPDATE vcs_requests SET resolution_attempts = ? WHERE id = ?")
-            .bind(MAX_RESOLUTION_ATTEMPTS)
-            .bind(scenario.request)
-            .execute(&pool)
-            .await
-            .unwrap();
+        let (runner, runs) = errored_gate();
 
-        assert_eq!(release_unfinished(&pool).await, 0);
-        land_finished(&pool, &mut Default::default()).await;
+        let mut refused = Default::default();
+        for _ in 0..5 {
+            tick(&pool, &mut refused, &runner).await;
+        }
 
         assert!(admitted_resolutions(&pool, &scenario).await.is_empty());
         let summaries = resolution_failed_summaries(&pool).await;
         assert_eq!(summaries.len(), 1, "{summaries:?}");
         assert!(summaries[0].contains("errored"), "{}", summaries[0]);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A resolution run that ended without a merge the queue could land used to vanish: not handed
@@ -3780,6 +3818,60 @@ mod tests {
             next_conflict(pool).await.unwrap().map(|c| c.id),
             None,
             "a settled row is not launched again"
+        );
+    }
+
+    /// Ticket #392: the oldest conflict is in a project with no free slot. It must not stand in
+    /// front of a conflict of another project, and waiting costs it nothing.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_full_project_does_not_starve_the_conflicts_of_another() {
+        let fixture = launch_fixture("nucleos-resolver-full-wt-").await;
+        let pool = &fixture.state.pool;
+        let (_container, repo) = moot_repo("nucleos-resolver-full-");
+        // Both rows are real conflicts: neither branch is contained in `master`.
+        assert!(git_at(&repo, &["checkout", "-q", "-b", "feat/y"]));
+        commit_file(&repo, "theirs\n", "theirs");
+        assert!(git_at(&repo, &["branch", "feat/x"]));
+        assert!(git_at(&repo, &["checkout", "-q", "master"]));
+        commit_file(&repo, "ours\n", "ours");
+
+        let older = escalated_merge_into(pool, "feat/x", "master", false).await;
+        let newer = escalated_merge_into(pool, "feat/y", "master", false).await;
+        rooted_at(pool, older, &repo).await;
+        rooted_at(pool, newer, &repo).await;
+        sqlx::query("UPDATE vcs_requests SET project_id = 'full' WHERE id = ?")
+            .bind(older)
+            .execute(pool)
+            .await
+            .expect("move the older row to the full project");
+        // `full` has one slot, held by a running run.
+        sqlx::query(
+            "INSERT INTO autopilot_state (project_id, mode, max_concurrent_slots)
+             VALUES ('full', 'off', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("limit the full project to one slot");
+        insert_run(pool, 1000, "running").await;
+        crate::execution::concurrency::claim(
+            pool,
+            "full",
+            crate::execution::worktree::Owner::Run(1000),
+        )
+        .await
+        .expect("take the only slot");
+
+        let started = launch_once(&fixture.state).await;
+
+        assert!(started.is_some(), "the project with room gets its agent");
+        assert_eq!(resolution_run_of(pool, newer).await, started);
+        assert_eq!(attempts_of(pool, newer).await, 1);
+        assert_eq!(resolution_run_of(pool, older).await, None);
+        assert_eq!(attempts_of(pool, older).await, 0, "waiting costs nothing");
+        assert!(
+            !skips::active().contains(&older),
+            "a full project is not remembered across passes"
         );
     }
 }

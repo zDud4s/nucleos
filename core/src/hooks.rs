@@ -15,6 +15,8 @@ use crate::state::AppState;
 mod asks;
 mod contexts;
 mod denials;
+mod devtime;
+mod gate;
 mod judge;
 mod posttool;
 mod pretool;
@@ -28,6 +30,8 @@ mod verification;
 pub use self::asks::*;
 use self::contexts::*;
 pub use self::denials::*;
+pub use self::devtime::*;
+pub use self::gate::*;
 pub use self::judge::*;
 pub use self::posttool::*;
 pub use self::pretool::*;
@@ -1187,6 +1191,7 @@ mod tests {
         .unwrap();
         let app = test_router(state.clone());
 
+        // The resolver is unattended: its park is refused outright, never asked and never held.
         assert_eq!(decide(&app, &bash(run_id, PARKED)).await.decision, "deny");
 
         assert!(judge.asked_keys().is_empty(), "never asked (D2/S1)");
@@ -7869,7 +7874,7 @@ mod tests {
         let run_id = in_flight_run(&state, "a-mode-invented-later", None, None, None).await;
         let app = test_router(state);
 
-        for tool in ["create_run", "set_kill", "vcs_request"] {
+        for tool in ["create_run", "set_kill", "decision_answer"] {
             let decision =
                 orchestrator_tool(&app, run_id, tool, serde_json::json!({"id": 1})).await;
             assert_ne!(decision.decision, "allow", "{tool}");
