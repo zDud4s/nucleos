@@ -72,11 +72,19 @@ fn default_broker_prefix(argv: &[String], worktree: &Path, unit: i64) -> Option<
     if weight_of(argv, i64::MAX) != 2 || !worktree.join("scripts").join("heavy.py").is_file() {
         return None;
     }
+    // WHY `--wait-max`: `--agent` caps the queue wait at 540 s (`AGENT_WAIT_MAX_S`), sized for an
+    // agent tool call limited to 600 s. A daemon unit has no such limit; seen 2026-11-29: 15 clippy
+    // units timed out in a burst without ever running. `--agent` stays, it labels the job.
     Some(
         ["python", "scripts/heavy.py", "--agent"]
             .iter()
             .map(|word| (*word).to_owned())
-            .chain([format!("verify-unit-{unit}"), "--".to_owned()])
+            .chain([
+                format!("verify-unit-{unit}"),
+                "--wait-max".to_owned(),
+                "3600".to_owned(),
+                "--".to_owned(),
+            ])
             .collect(),
     )
 }
@@ -304,9 +312,24 @@ fn broker_ceiling_for(cores: usize) -> usize {
 /// it admits the child (only a "waited ... for a free cargo target slot" note on one path), so the
 /// clock cannot start at admission. Instead the broker's own maximum queue wait is added on top of
 /// the timeout, so time spent queued never kills a unit. `heavy.py` waits `AGENT_WAIT_MAX_S`
-/// (540) with `--agent` and `CALLER_WAIT_MAX_S` (3600) without; an explicit `--wait-max` or
-/// `NUCLEOS_HEAVY_WAIT_MAX` is unknowable here, so a prefix without `--agent` gets the larger one.
+/// (540) with `--agent` and `CALLER_WAIT_MAX_S` (3600) without; an explicit positive `--wait-max N`
+/// or `--wait-max=N` in the prefix wins over both. `NUCLEOS_HEAVY_WAIT_MAX` is unknowable here, so a
+/// prefix without `--agent` gets the larger one.
 fn broker_queue_wait_secs(prefix: &[String]) -> u64 {
+    let explicit = prefix.iter().enumerate().find_map(|(i, word)| {
+        let value = match word.strip_prefix("--wait-max=") {
+            Some(value) => value,
+            None if word == "--wait-max" => prefix.get(i + 1)?,
+            None => return None,
+        };
+        value
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n > 0.0)
+    });
+    if let Some(secs) = explicit {
+        return secs.ceil() as u64;
+    }
     if prefix.iter().any(|word| word == "--agent") {
         540
     } else {
@@ -1875,6 +1898,19 @@ mod tests {
         assert_eq!(broker_queue_wait_secs(&agent), 540);
         let caller = strings(&["python", "heavy.py", "--"]);
         assert_eq!(broker_queue_wait_secs(&caller), 3600);
+        let with = |tail: &[&str]| {
+            let mut words = vec!["python", "heavy.py", "--agent", "x"];
+            words.extend_from_slice(tail);
+            strings(&words)
+        };
+        let capped = with(&["--wait-max", "3600", "--"]);
+        assert_eq!(broker_queue_wait_secs(&capped), 3600);
+        let inline = with(&["--wait-max=1200", "--"]);
+        assert_eq!(broker_queue_wait_secs(&inline), 1200);
+        let garbage = with(&["--wait-max", "soon", "--"]);
+        assert_eq!(broker_queue_wait_secs(&garbage), 540);
+        let zero = strings(&["python", "heavy.py", "--wait-max=0", "--"]);
+        assert_eq!(broker_queue_wait_secs(&zero), 3600);
         assert!(is_broker_queue_timeout(&outcome(Some(75), false, None)));
         assert!(!is_broker_queue_timeout(&outcome(Some(76), false, None)));
         assert!(!is_broker_queue_timeout(&outcome(Some(75), true, None)));
@@ -1914,7 +1950,7 @@ mod tests {
         // The worktree ships the broker: a cargo unit gets the default prefix (with `--agent`).
         std::fs::create_dir_all(wt.path().join("scripts")).unwrap();
         std::fs::write(wt.path().join("scripts").join("heavy.py"), "").unwrap();
-        assert_eq!(unit_broker_wait(&none, &cargo, wt.path(), 1), Some(540));
+        assert_eq!(unit_broker_wait(&none, &cargo, wt.path(), 1), Some(3600));
         assert_eq!(
             unit_broker_wait(&none, &git, wt.path(), 1),
             None,
@@ -2831,16 +2867,18 @@ mod tests {
             let (argv, via) = unit_argv(&[], &unit, wt.path(), 7);
             assert!(via);
             assert_eq!(
-                argv[..5],
+                argv[..7],
                 strings(&[
                     "python",
                     "scripts/heavy.py",
                     "--agent",
                     "verify-unit-7",
+                    "--wait-max",
+                    "3600",
                     "--"
                 ])[..]
             );
-            assert_eq!(argv[5..], unit[..]);
+            assert_eq!(argv[7..], unit[..]);
             // A configured prefix wins.
             let prefix = strings(&["python", "heavy.py", "--"]);
             let (argv, via) = unit_argv(&prefix, &unit, wt.path(), 7);
