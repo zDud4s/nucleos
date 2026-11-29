@@ -390,6 +390,71 @@ pub async fn launch_recovering_resuming(
     outcome
 }
 
+/// One finding a reviewer node returned, stored as data (R12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeFinding {
+    pub node_id: String,
+    pub run_id: String,
+    pub idx: i64,
+    pub text: String,
+}
+
+/// Records a node's findings under its run, replacing any it recorded earlier for that run: the
+/// same report twice leaves the same rows, and a corrected report leaves only its own. An empty
+/// list clears them. Returns how many rows the node now has for the run.
+pub async fn record_findings(
+    pool: &SqlitePool,
+    job_id: &str,
+    node_id: &str,
+    run_id: &str,
+    findings: &[String],
+) -> Result<usize, StoreError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM tree_node_findings WHERE node_id = ? AND run_id = ?")
+        .bind(node_id)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+    for (idx, text) in findings.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO tree_node_findings (node_id, run_id, idx, job_id, text)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(node_id)
+        .bind(run_id)
+        .bind(idx as i64)
+        .bind(job_id)
+        .bind(text)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(findings.len())
+}
+
+/// Every finding recorded for a tree job, by node and then in report order.
+pub async fn findings_of_job(
+    pool: &SqlitePool,
+    job_id: &str,
+) -> Result<Vec<NodeFinding>, StoreError> {
+    let rows: Vec<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT node_id, run_id, idx, text FROM tree_node_findings
+         WHERE job_id = ? ORDER BY node_id, run_id, idx",
+    )
+    .bind(job_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(node_id, run_id, idx, text)| NodeFinding {
+            node_id,
+            run_id,
+            idx,
+            text,
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
