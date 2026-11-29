@@ -1136,7 +1136,9 @@ mod tests {
     use tokio::task::JoinHandle;
     use tower::ServiceExt;
 
-    use super::{branch_admission, overlap_outside_base_chain, routes};
+    use super::{
+        LAUNCH_PURPOSE_MAX, LAUNCH_TITLE_MAX, branch_admission, overlap_outside_base_chain, routes,
+    };
     use crate::execution::admission::AdmissionBook;
     use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
     use crate::state::AppState;
