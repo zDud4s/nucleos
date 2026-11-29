@@ -67,13 +67,16 @@ function WaitingBlock({ wait }: { wait: TreeWaiting }) {
       <div className="trees-actions">
         {wait.is_widen_request ? (
           <Tip tip="Adds the refused files to this branch's paths and lets it carry on.">
-            <Button
-              variant="primary"
-              disabled={authorize.isPending || authorize.isSuccess}
-              onClick={() => authorize.mutate(wait.decision_id)}
-            >
-              Authorize
-            </Button>
+            {({ tipId }) => (
+              <Button
+                variant="primary"
+                aria-describedby={tipId}
+                disabled={authorize.isPending || authorize.isSuccess}
+                onClick={() => authorize.mutate(wait.decision_id)}
+              >
+                Authorize
+              </Button>
+            )}
           </Tip>
         ) : null}
         <DiffPanel wait={wait} />
