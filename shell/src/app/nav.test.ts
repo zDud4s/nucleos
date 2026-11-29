@@ -51,8 +51,6 @@ describe("the nav table", () => {
       "Autopilot",
       "Trees",
       "Waiting",
-      // The journal of the trees, in the owner's words.
-      "Trees",
       "Runs",
       // Trends over the runs above it (spec analytics-fundacao §9.9), after the list it summarises.
       "Analytics",

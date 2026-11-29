@@ -39,7 +39,6 @@ import {
   Rss,
   Scale,
   Settings,
-  Sprout,
   Users,
   type LucideIcon,
 } from "lucide-react";
@@ -123,8 +122,6 @@ export const NAV: NavGroup[] = [
       { id: "autopilot", label: "Autopilot", path: "/autopilot", icon: Gauge },
       { id: "trees", label: "Trees", path: "/trees", icon: GitBranch },
       { id: "waiting", label: "Waiting", path: "/waiting", icon: Hourglass, badge: "proposals" },
-      /** The journal of the trees: what each branch did, in the owner's words, and the briefing. */
-      { id: "trees", label: "Trees", path: "/trees", icon: Sprout },
       { id: "runs", label: "Runs", path: "/runs", icon: Activity },
       /** Trends over the runs above: cost, tokens, gate, deliveries, quota — by UTC day (spec analytics-fundacao). */
       { id: "analytics", label: "Analytics", path: "/analytics", icon: ChartColumnStacked },
