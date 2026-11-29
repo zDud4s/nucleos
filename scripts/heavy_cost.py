@@ -502,6 +502,16 @@ def _env_pos(name: str, default: float) -> float:
         return default
 
 
+def settle_s() -> float:
+    """The settle window in seconds: NUCLEOS_HEAVY_SETTLE_S, default 20. Unlike _env_pos, 0 is a
+    value (it turns the window off); a negative or unparsable one falls back to the default."""
+    try:
+        v = float(os.environ.get("NUCLEOS_HEAVY_SETTLE_S", ""))
+        return v if v >= 0 else 20.0
+    except ValueError:
+        return 20.0
+
+
 # ----------------------------------------------------------------------------- disk pressure
 
 
@@ -764,7 +774,7 @@ JOB_BUDGET_MB = 8192
 # Recalibrated 2026-11-15 for a 64 GB / 32-thread / NVMe machine (was 8 GB per job, cap 8).
 CEILING_JOB_BUDGET_MB = 6144
 MIN_DYNAMIC_MAX_JOBS = 4
-# From this many held jobs on, the settle window is never waived (a burst has not ramped up).
+# Kept for importers: the settle window is now never waived (see settle_needed).
 SETTLE_ALWAYS_HELD = 8
 
 
@@ -1038,7 +1048,10 @@ def held_suites(held_recs) -> int:
 def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
                 static_fit: bool, disk: dict | None = None,
                 held_pred_cores: float = 0.0, head_cls: str | None = None,
-                suites_held: int = 0) -> tuple[bool, dict]:
+                suites_held: int = 0, reserved_mb: float = 0.0,
+                head_pred_mem_mb: float | None = None,
+                head_pred_cores: float | None = None,
+                suspended: bool = False) -> tuple[bool, dict]:
     """Dynamic admission decision for the head of the queue. Returns (ok, adm); `adm` is the
     record kept with the admission (it is meaningful on a denial too, the caller ignores it).
 
@@ -1047,10 +1060,16 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     before the probe check, so a disk hold beats the static fallback. Unreadable probe: the static weight-sum decision stands
     ("static_fallback"). Otherwise the held COUNT must be under `ceiling` (the caller passes
     dynamic_max_jobs()) and the probe must show room: free RAM, idle cores (skipped when busy_cores is unknown) and, only when that room is
-    close to the floors (or from SETTLE_ALWAYS_HELD held jobs on, whatever the room), a settle
-    window since the last admission (see settle_needed). `adm` also carries `busy_cores`,
-    `held_pred` and `why`: the list of failing conditions ("ram", "idle", "settle", "ceiling",
-    "disk"), all evaluated, empty when admitted, alone or on the static fallback."""
+    close to the floors, a settle window since the last admission, always (see settle_needed).
+    What admitted jobs will still consume is reserved: RAM must satisfy
+    `avail - reserved_mb - head_pred_mem_mb >= floor` (`reserved_mb` is held_reserved_mb) and the
+    idle cores, net of `held_pred_cores` (the pending cores, see held_pred_cores), must reach
+    max(MIN_IDLE_CORES, 0.5 * head_pred_cores). `adm` also carries `busy_cores`, `held_pred`,
+    `held_pending`, `reserved_mb`, `idle_eff` and `why`: the list of failing conditions ("ram",
+    "idle", "settle", "ceiling", "disk"), all evaluated, empty when admitted, alone or on the
+    static fallback. While any held job is suspended by the pressure guard (`suspended`, the
+    caller reads it off the held records) nothing is admitted, a bypass included: rule and
+    reason "suspended"."""
     avail = None
     idle = None
     usable = isinstance(p, dict)
@@ -1064,8 +1083,8 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
         lg = p.get("logical")
         if usable and _num(b) and _num(lg):
             # Held jobs still compiling have not ramped up: the probe shows their room as idle.
-            # Subtract the not-yet-used share of their predicted cores (prediction minus what the
-            # machine already shows busy), so idle = logical - max(busy, held prediction).
+            # Subtract their pending predicted cores on top of what the machine shows busy:
+            # idle = logical - busy - held_pending.
             idle = effective_idle(lg, b, float(held_pred_cores or 0.0))
 
     why: list[str] = []
@@ -1079,11 +1098,17 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
             "held_n": n_held,
             "busy_cores": pb,
             "held_pred": round(float(held_pred_cores or 0.0), 1),
+            "held_pending": round(float(held_pred_cores or 0.0), 1),
+            "reserved_mb": round(float(reserved_mb or 0.0)),
+            "idle_eff": round(idle, 1) if idle is not None else None,
             "why": list(why),
         }
 
     if n_held <= 0:
         return True, adm("alone")
+    if suspended:
+        why.append("suspended")
+        return False, adm("suspended")
     busy = disk_saturated(disk)
     if busy is not None:
         why.append("disk")
@@ -1101,25 +1126,42 @@ def dynamic_fit(n_held: int, p: dict | None, since_admit_s: float, ceiling: int,
     if not usable:
         return bool(static_fit), adm("static_fallback")
     # Evaluate every condition (no early return) so a denial lists all of its reasons.
-    if avail < min_avail_mb(p):
+    head_mem = float(head_pred_mem_mb) if _num(head_pred_mem_mb) else 0.0
+    if avail - float(reserved_mb or 0.0) - head_mem < min_avail_mb(p):
         why.append("ram")
-    if idle is not None and idle < _env_pos("NUCLEOS_HEAVY_MIN_IDLE_CORES", 1.0):
+    need_idle = _env_pos("NUCLEOS_HEAVY_MIN_IDLE_CORES", 1.0)
+    if _num(head_pred_cores):
+        need_idle = max(need_idle, 0.5 * float(head_pred_cores))
+    if idle is not None and idle < need_idle:
         why.append("idle")
-    if ((settle_needed(avail, idle, p) or n_held >= SETTLE_ALWAYS_HELD)
-            and since_admit_s < _env_pos("NUCLEOS_HEAVY_SETTLE_S", 20.0)):
+    if settle_needed(avail, idle, p) and since_admit_s < settle_s():
         why.append("settle")
     if n_held >= ceiling:
         why.append("ceiling")
     return not why, adm("room")
 
 
-def held_pred_cores(held_recs, now: float | None = None) -> float:
-    """Predicted cores of the held multi-weight jobs that have not ramped up yet. Items are rec
-    dicts or (Path, rec) tuples. Each rec with weight > 1 and a numeric `pred_cores` counts
-    FACTOR * pred_cores, fading linearly to 0 over RAMP_S seconds since `admitted_at` (for a
-    tuple without it, the lock file's mtime). Weight-1 jobs count 0. Never raises."""
+def any_suspended(held_recs) -> bool:
+    """Whether some held record (rec dicts or (Path, rec) tuples) carries a `suspended` epoch:
+    the pressure guard froze that job. Never raises."""
     try:
-        factor = _env_pos("NUCLEOS_HEAVY_PRED_CORES_FACTOR", 0.3)
+        for item in held_recs or []:
+            rec = item[1] if isinstance(item, tuple) else item
+            if isinstance(rec, dict) and rec.get("suspended"):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def held_pred_cores(held_recs, now: float | None = None) -> float:
+    """Pending cores of the held jobs: what they are predicted to use and have not shown yet.
+    Items are rec dicts or (Path, rec) tuples. Every rec with a numeric `pred_cores` counts
+    FACTOR * pred_cores (FACTOR defaults to 1.0, whatever the weight), fading linearly to 0
+    over RAMP_S seconds since `admitted_at` (for a tuple without it, the lock file's mtime).
+    The probe's busy cores are added to this, not max()-ed with it. Never raises."""
+    try:
+        factor = _env_pos("NUCLEOS_HEAVY_PRED_CORES_FACTOR", 1.0)
         ramp = _env_pos("NUCLEOS_HEAVY_RAMP_S", 120.0)
         t = time.time() if now is None else now
         total = 0.0
@@ -1130,12 +1172,8 @@ def held_pred_cores(held_recs, now: float | None = None) -> float:
                 path, rec = item[0], item[1]
             if not isinstance(rec, dict):
                 continue
-            try:
-                weight = int(rec.get("weight") or 1)
-            except (TypeError, ValueError):
-                weight = 1
             pred = rec.get("pred_cores")
-            if weight <= 1 or not _num(pred):
+            if not _num(pred):
                 continue
             at = rec.get("admitted_at")
             if _num(at):
@@ -1153,26 +1191,40 @@ def held_pred_cores(held_recs, now: float | None = None) -> float:
         return 0.0
 
 
+def held_reserved_mb(held_recs) -> float:
+    """RAM the held jobs are still to take: sum over them of max(0, pred_mem_mb -
+    peak_mb_so_far). `peak_mb_so_far` is what each running wrapper writes into its held record
+    (the job object's peak); a missing one counts as 0 observed, so the whole prediction is
+    reserved. Items are rec dicts or (Path, rec) tuples. Never raises."""
+    try:
+        total = 0.0
+        for item in held_recs or []:
+            rec = item[1] if isinstance(item, tuple) else item
+            if not isinstance(rec, dict) or not _num(rec.get("pred_mem_mb")):
+                continue
+            seen = rec.get("peak_mb_so_far")
+            seen = float(seen) if _num(seen) else 0.0
+            total += max(0.0, float(rec["pred_mem_mb"]) - seen)
+        return total
+    except Exception:
+        return 0.0
+
+
 def effective_idle(logical, busy, held_pred) -> float | None:
-    """Idle cores net of the not-yet-used predicted share of held jobs:
-    logical - max(busy, held_pred). None when busy or logical is not numeric. Not clamped."""
+    """Idle cores net of the held jobs' pending predicted cores:
+    logical - busy - held_pred. None when busy or logical is not numeric. Not clamped."""
     if not _num(busy) or not _num(logical):
         return None
-    return float(logical) - max(float(busy), float(held_pred or 0.0))
+    return float(logical) - float(busy) - float(held_pred or 0.0)
 
 
 def settle_needed(avail_mb: float, idle_cores: float | None, p: dict | None) -> bool:
-    """Whether the settle window applies. It exists because a job admitted a moment ago has not
-    ramped up yet, so the probe still shows the room it is about to take; that only matters
-    when the room is close to the floors. With plenty free -- at least NUCLEOS_HEAVY_SETTLE_FREE_PCT
-    (default 25) percent of both the machine's RAM and its logical cores -- the window is
-    waived; an unknown total, core count or idle count keeps it."""
-    p = p if isinstance(p, dict) else {}
-    total, logical = p.get("total_mb"), p.get("logical")
-    if idle_cores is None or not _num(total) or not _num(logical) or total <= 0 or logical <= 0:
-        return True
-    frac = _env_pos("NUCLEOS_HEAVY_SETTLE_FREE_PCT", 25.0) / 100.0
-    return avail_mb < frac * float(total) or idle_cores < frac * float(logical)
+    """Whether the settle window applies: always. A job admitted a moment ago has not ramped up,
+    so the probe still shows the room it is about to take, however much is free (2026-11-29: 8
+    jobs admitted in 22 s emptied a 64 GB machine); the old waiver at 25 % free is gone. The
+    window itself is NUCLEOS_HEAVY_SETTLE_S, and 0 turns it off. The arguments are kept for
+    callers that still pass them."""
+    return True
 
 
 def budget(p: dict) -> tuple[float, float, float]:
