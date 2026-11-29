@@ -497,8 +497,14 @@ mod tests {
             [
                 ("inject", "D3"),
                 ("inject", "D6"),
+                ("inject", "D4"),
+                ("inject", "D5"),
                 ("propose", "F1"),
-                ("propose", "F2")
+                ("propose", "F2"),
+                ("propose", "E2"),
+                ("propose", "B6"),
+                ("propose", "B2"),
+                ("propose", "B3")
             ]
         );
         let d3 = &got.pairs[0];
