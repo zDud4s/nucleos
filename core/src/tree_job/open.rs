@@ -607,6 +607,9 @@ pub async fn open_branch(
         config.max_live_branches,
         &sizes,
     );
+    let admission =
+        super::budget::global_leaf_gate(pool, &job.manifest, branch_name, &branch.layer, admission)
+            .await;
     if !admission.admit {
         return Err(OpenError::NotAdmitted(admission.reasons));
     }

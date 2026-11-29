@@ -132,9 +132,10 @@ fn node_refusal(error: NodeError) -> Refusal {
 /// live branches lifts only when a branch ends (and is named `max_live_branches`).
 fn reasons_are_waitable(reasons: &[String]) -> bool {
     !reasons.is_empty()
-        && !reasons
-            .iter()
-            .any(|reason| reason.starts_with("max_live_branches"))
+        && !reasons.iter().any(|reason| {
+            reason.starts_with("max_live_branches")
+                || reason.starts_with(super::budget::LEAF_LIMIT_REASON)
+        })
 }
 
 /// A 409 from the open route that is an admission refusal (it carries `reasons`) and transient.

@@ -615,6 +615,10 @@ pub async fn finish(state: &AppState, scope: FinishScope) -> Result<FinishReport
         project_id.ok_or_else(|| FinishError::Config("a project is required".to_owned()))?;
     let paths = resolve_project(state, &project_id).await?;
     let (tree_cap, min_free_disk_bytes) = tree_speed(&paths.project_root);
+    let min_free_disk_bytes = defer_when_leaves_full(
+        min_free_disk_bytes,
+        crate::tree_job::budget::global_leaves_full(&state.pool, &paths.project_root).await,
+    );
     let config = FinishConfig {
         max_parallel: tree_cap,
         max_rounds: 2,
@@ -640,6 +644,17 @@ pub async fn finish(state: &AppState, scope: FinishScope) -> Result<FinishReport
         scope,
     )
     .await
+}
+
+/// The free-disk floor a finish pass runs with. While the project holds its global limit of live
+/// leaves, an unreachable floor makes the pass defer every new tree (it reports them in `deferred`
+/// and the sweeper retries), the same way a full disk does. Trees already running are not touched.
+fn defer_when_leaves_full(min_free_disk_bytes: u64, leaves_full: bool) -> u64 {
+    if leaves_full {
+        u64::MAX
+    } else {
+        min_free_disk_bytes
+    }
 }
 
 /// `tree.max_live_branches` and `tree.floor_gb` (as bytes) of the project's `speed.yaml`: the
@@ -1737,6 +1752,18 @@ mod tests {
         assert_eq!(
             intent_projects(&state).await,
             vec!["proj-boot-intent".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_full_global_leaf_limit_makes_the_finish_pass_defer_new_trees() {
+        assert_eq!(defer_when_leaves_full(1_000, true), u64::MAX);
+        assert_eq!(defer_when_leaves_full(1_000, false), 1_000);
+        let source = include_str!("daemon.rs");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            production.contains("global_leaves_full(&state.pool, &paths.project_root)"),
+            "the finish adapter asks the global leaf limit before it launches"
         );
     }
 
