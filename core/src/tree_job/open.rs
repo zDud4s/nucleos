@@ -3498,6 +3498,8 @@ mod tests {
         json!({
             "id": TREE,
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": FEATURE,
             "project_root": NOWHERE,
         })

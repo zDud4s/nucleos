@@ -333,6 +333,10 @@ struct TreeBody {
     launching_session_id: Option<String>,
     /// A tree that must land before this one starts (blank counts as absent).
     after: Option<String>,
+    /// Plain-language name of the tree, written by the conductor (required for a new job).
+    title: Option<String>,
+    /// One plain-language sentence on what the tree is for (required for a new job).
+    purpose: Option<String>,
     /// The engine the tree's nodes are pinned to: a runner name (every node) or a per-role map.
     /// Stored in the manifest (`extra["engine"]`) so a relaunch resolves the same pins.
     #[serde(default)]
@@ -354,6 +358,44 @@ fn engine_of(
     map.validate()
         .map_err(|error| refuse(StatusCode::BAD_REQUEST, format!("engine: {error}")))?;
     Ok((!map.empty()).then_some(map))
+}
+
+/// Longest `title` of a launch, in characters.
+pub const LAUNCH_TITLE_MAX: usize = 120;
+/// Longest `purpose` of a launch, in characters.
+pub const LAUNCH_PURPOSE_MAX: usize = 300;
+
+/// The trimmed `title` and `purpose` of a new launch. Either one missing, blank or too long is
+/// refused with 422, and the message names every field that is wrong.
+fn launch_fields(
+    title: Option<String>,
+    purpose: Option<String>,
+) -> Result<(String, String), Refusal> {
+    let mut problems = Vec::new();
+    let mut check = |field: &str, value: Option<String>, max: usize| -> String {
+        let text = value.map(|text| text.trim().to_owned()).unwrap_or_default();
+        if text.is_empty() {
+            problems.push(format!(
+                "{field} is required: write it in plain language for the owner"
+            ));
+        } else if text.chars().count() > max {
+            problems.push(format!(
+                "{field} is {} characters; the limit is {max}. Shorten it and send it again",
+                text.chars().count()
+            ));
+        }
+        text
+    };
+    let title = check("title", title, LAUNCH_TITLE_MAX);
+    let purpose = check("purpose", purpose, LAUNCH_PURPOSE_MAX);
+    if problems.is_empty() {
+        Ok((title, purpose))
+    } else {
+        Err(refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            problems.join("; "),
+        ))
+    }
 }
 
 /// The values of `land`, the first one being the default (no tree moves master unless asked).
@@ -444,8 +486,11 @@ async fn post_tree(
     let lock = job_lock(&id);
     let guard = lock.lock().await;
     if let Some(job) = store::load(&state.pool, &id).await.map_err(store_refusal)? {
+        // A replay never refuses: a job launched before `title` and `purpose` existed has NULL
+        // columns and is answered as it is.
         return Ok(Json(summary(&job, true)));
     }
+    let (launch_title, launch_purpose) = launch_fields(body.title.clone(), body.purpose.clone())?;
     let waiting_reason = crate::tree_job::after::at_launch(
         &state,
         &id,
@@ -496,6 +541,30 @@ async fn post_tree(
     store::save(&state.pool, &job)
         .await
         .map_err(store_refusal)?;
+    sqlx::query("UPDATE tree_jobs SET title = ?, purpose = ? WHERE id = ?")
+        .bind(&launch_title)
+        .bind(&launch_purpose)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(db_refusal)?;
+    // The journal's first fact; a failed write is logged and never fails the launch.
+    if let Err(error) = crate::tree_journal::append(
+        &state.pool,
+        crate::tree_journal::Fact {
+            tree_job_id: &id,
+            branch: &feature_branch,
+            node_id: Some(&opened.id),
+            kind: crate::tree_journal::Kind::Launched,
+            author: "daemon",
+            text: &format!("Tree launched: {launch_title}"),
+            payload: None,
+        },
+    )
+    .await
+    {
+        tracing::warn!(%error, job = %id, "the launched journal fact was not written");
+    }
     // The Claude Code session that launched the tree, stamped by its hook into the MCP call; a value
     // that is not a plain session id is dropped, and the root is a root all the same.
     let launching_session =
@@ -556,11 +625,21 @@ async fn get_tree(
         .get(crate::tree_job::start_log::REFUSALS_KEY)
         .cloned()
         .unwrap_or_else(|| json!([]));
+    // NULL for a job launched before the fields existed.
+    let (title, purpose): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT title, purpose FROM tree_jobs WHERE id = ?")
+            .bind(&job.id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_refusal)?
+            .unwrap_or((None, None));
     Ok(Json(json!({
         "id": job.id,
         "root_node_id": job.root_node_id,
         "project_id": job.project_id,
         "feature_branch": job.feature_branch,
+        "title": title,
+        "purpose": purpose,
         "goal": job.goal,
         "state": job.state,
         "root_start_failure": crate::tree_job::root_pending::reason_of(&job),
@@ -1083,7 +1162,9 @@ mod tests {
     use tokio::task::JoinHandle;
     use tower::ServiceExt;
 
-    use super::{branch_admission, overlap_outside_base_chain, routes};
+    use super::{
+        LAUNCH_PURPOSE_MAX, LAUNCH_TITLE_MAX, branch_admission, overlap_outside_base_chain, routes,
+    };
     use crate::execution::admission::AdmissionBook;
     use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
     use crate::state::AppState;
@@ -1324,6 +1405,8 @@ mod tests {
             "feature_branch": "feat/tree",
             "project_root": project_root(),
             "project_id": "project-0",
+            "title": "Ship the thing",
+            "purpose": "Gets the thing shipped so people can use it.",
         })
     }
 
@@ -2061,6 +2144,131 @@ mod tests {
                 .branches
                 .contains_key("notes")
         );
+    }
+
+    async fn stored_launch_fields(pool: &SqlitePool, id: &str) -> (Option<String>, Option<String>) {
+        sqlx::query_as("SELECT title, purpose FROM tree_jobs WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn post_trees_without_a_title_is_refused_with_422_naming_the_field() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body.as_object_mut().unwrap().remove("title");
+
+        let (status, answer) = post(&app(&state), "/trees", body).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.contains("title") && !error.contains("purpose"),
+            "{error}"
+        );
+        assert_eq!(job_rows(&state.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn post_trees_without_a_purpose_is_refused_with_422_naming_the_field() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body["purpose"] = json!("   ");
+
+        let (status, answer) = post(&app(&state), "/trees", body).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.contains("purpose") && !error.contains("title"),
+            "{error}"
+        );
+        assert_eq!(job_rows(&state.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn post_trees_refuses_a_title_or_purpose_over_its_limit() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body["title"] = json!("t".repeat(LAUNCH_TITLE_MAX + 1));
+        body["purpose"] = json!("p".repeat(LAUNCH_PURPOSE_MAX + 1));
+
+        let (status, answer) = post(&app(&state), "/trees", body).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.contains("title") && error.contains("purpose"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_trees_stores_trimmed_title_and_purpose_and_a_launched_fact() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body["title"] = json!("  Ship it  ");
+
+        let response = post(&app(&state), "/trees", body).await;
+
+        assert_first_call(&response);
+        let (title, purpose) = stored_launch_fields(&state.pool, JOB).await;
+        assert_eq!(title.as_deref(), Some("Ship it"));
+        assert_eq!(
+            purpose.as_deref(),
+            Some("Gets the thing shipped so people can use it.")
+        );
+        let facts = crate::tree_journal::list_tree(&state.pool, JOB)
+            .await
+            .unwrap();
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|fact| fact.kind == crate::tree_journal::Kind::Launched)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn post_trees_replay_of_a_job_launched_without_the_fields_is_not_refused() {
+        let state = test_state().await;
+        let app = app(&state);
+        assert_first_call(&post(&app, "/trees", tree_body(JOB)).await);
+        // As a job launched before the columns were filled.
+        sqlx::query("UPDATE tree_jobs SET title = NULL, purpose = NULL WHERE id = ?")
+            .bind(JOB)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let mut old = tree_body(JOB);
+        old.as_object_mut().unwrap().remove("title");
+        old.as_object_mut().unwrap().remove("purpose");
+
+        let replay = post(&app, "/trees", old).await;
+
+        assert_replayed(&replay);
+        assert_eq!(stored_launch_fields(&state.pool, JOB).await, (None, None));
+        // The status route tolerates the NULL columns.
+        let status = get(&app, &format!("/trees/{JOB}")).await;
+        assert_eq!(status.0, StatusCode::OK);
+        assert!(status.1["title"].is_null() && status.1["purpose"].is_null());
+    }
+
+    #[tokio::test]
+    async fn post_trees_replay_keeps_the_stored_fields_whatever_the_body_says() {
+        let state = test_state().await;
+        let app = app(&state);
+        assert_first_call(&post(&app, "/trees", tree_body(JOB)).await);
+        let mut again = tree_body(JOB);
+        again["title"] = json!("Another title");
+
+        assert_replayed(&post(&app, "/trees", again).await);
+
+        let (title, _) = stored_launch_fields(&state.pool, JOB).await;
+        assert_eq!(title.as_deref(), Some("Ship the thing"));
     }
 
     #[tokio::test]
@@ -2823,6 +3031,24 @@ mod tests {
         let replay = post(&app, "/trees", after_body(JOB, "pred")).await;
 
         assert_replayed(&replay);
+    }
+
+    #[tokio::test]
+    async fn the_internal_relaunch_of_a_waiting_job_reuses_its_stored_fields() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        assert_first_call(&post(&app, "/trees", after_body(JOB, "pred")).await);
+        let before = stored_launch_fields(&state.pool, JOB).await;
+        assert_eq!(before.0.as_deref(), Some("Ship the thing"));
+        end_job(&state.pool, "pred", &landed_extra()).await;
+
+        // The driver releases the job with no title or purpose from anybody.
+        for _ in 0..2 {
+            crate::tree_job::driver::advance_job(&state, JOB).await;
+        }
+
+        assert_eq!(stored_launch_fields(&state.pool, JOB).await, before);
     }
 
     #[tokio::test]
