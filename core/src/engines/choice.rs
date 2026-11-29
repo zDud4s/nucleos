@@ -180,7 +180,7 @@ impl RoleMap {
 #[serde(untagged)]
 pub enum EngineArg {
     All(String),
-    Roles(RoleMap),
+    Roles(Box<RoleMap>),
 }
 
 impl EngineArg {
@@ -190,7 +190,7 @@ impl EngineArg {
                 all: Some(EngineSpec::Short(text)),
                 ..RoleMap::default()
             },
-            EngineArg::Roles(map) => map,
+            EngineArg::Roles(map) => *map,
         }
     }
 }
