@@ -458,10 +458,10 @@ class Pure(unittest.TestCase):
     def test_reservation_only_in_compile_phase_and_window(self) -> None:
         c = self.load()
         now = 1_000_000.0
-        rec = {"weight": 2, "pred_mem_mb": 1000, "admitted_at": now - 60}
+        rec = {"weight": 2, "pred_mem_mb": 1000, "admitted_at": now - 30}
         self.assertEqual(c.held_reserved_mb([rec], now=now), 1000.0)
-        # Past RESERVE_S (default 120) it reserves nothing.
-        rec["admitted_at"] = now - 130
+        # Past RESERVE_S (default 60) it reserves nothing.
+        rec["admitted_at"] = now - 70
         self.assertEqual(c.held_reserved_mb([rec], now=now), 0.0)
         # Weight 1 (test phase) reserves nothing.
         self.assertEqual(c.held_reserved_mb([{"weight": 1, "pred_mem_mb": 1000,
@@ -472,6 +472,20 @@ class Pure(unittest.TestCase):
         rec["admitted_at"] = now
         with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_RESERVE_S": "0"}):
             self.assertEqual(c.held_reserved_mb([rec], now=now), 0.0)
+
+    def test_new_defaults_and_guard_floor_not_above_admission_floor(self) -> None:
+        c = self.load()
+        big = {"total_mb": 65536}
+        self.assertEqual(c.min_avail_mb(big), 6144.0)
+        self.assertEqual(c.guard_floor_mb(big), 4096.0)
+        for total in (4096, 16384, 65536):
+            p = {"total_mb": total}
+            self.assertLessEqual(c.guard_floor_mb(p), c.min_avail_mb(p))
+        self.assertEqual(c.guard_floor_mb(None), 4096.0)
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_GUARD_FLOOR_MB": "3000"}):
+            self.assertEqual(c.guard_floor_mb(big), 3000.0)
+        rec = {"weight": 2, "pred_mem_mb": 1000, "admitted_at": 1_000_000.0 - 90}
+        self.assertEqual(c.held_reserved_mb([rec], now=1_000_000.0), 0.0)
 
     def test_second_admission_within_settle_window_is_refused(self) -> None:
         c = self.load()
@@ -746,12 +760,12 @@ class Pure(unittest.TestCase):
         def probe(total, avail):
             return {"logical": 12, "total_mb": total, "avail_mb": avail, "busy_cores": 2}
 
-        # 64 GB box: the floor is 10 GB (10240 MB).
-        ok, _ = c.dynamic_fit(1, probe(65536, 9000), 100.0, 8, True)
+        # 64 GB box: the floor is 6 GB (6144 MB).
+        ok, _ = c.dynamic_fit(1, probe(65536, 5000), 100.0, 8, True)
         self.assertFalse(ok)
-        ok, _ = c.dynamic_fit(1, probe(65536, 11000), 100.0, 8, True)
+        ok, _ = c.dynamic_fit(1, probe(65536, 7000), 100.0, 8, True)
         self.assertTrue(ok)
-        # 16 GB box: a quarter of the total (4096 MB) is lower than 10 GB.
+        # 16 GB box: a quarter of the total (4096 MB) is lower than 6 GB.
         ok, _ = c.dynamic_fit(1, probe(16384, 5000), 100.0, 8, True)
         self.assertTrue(ok)
         ok, _ = c.dynamic_fit(1, probe(16384, 3000), 100.0, 8, True)
