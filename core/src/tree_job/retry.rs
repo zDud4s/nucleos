@@ -162,7 +162,30 @@ pub(super) fn infrastructure_failure(output: &str) -> Option<String> {
     )
 }
 
+/// The key of `Branch.extra` counting the gates in a row whose units the heavy broker never measured
+/// (exit 75 queue timeout or 76 stall, after the executor's own requeues).
+pub(super) const GATE_INFRA_RETRIES: &str = "gate_infra_retries";
+/// How long a gate waits before it is re-submitted after the 1st, 2nd and 3rd such answer; the 4th
+/// parks. Short and growing: the broker's own queue wait (up to an hour) has already been spent.
+pub(super) const INFRA_RETRY_DELAYS_SECS: [u64; 3] = [60, 180, 540];
+
+/// The wait before the next gate after `retries` earlier broker-unmeasured answers; `None` once the
+/// allowance is spent and the answer is a park.
+pub(super) fn infra_delay(retries: i64) -> Option<Duration> {
+    usize::try_from(retries)
+        .ok()
+        .and_then(|at| INFRA_RETRY_DELAYS_SECS.get(at))
+        .map(|secs| Duration::from_secs(*secs))
+}
+
+/// Whether a reason for an unmeasured gate is the heavy broker giving up on a unit
+/// (`verify::scope_gate::scope_outcome` on an `infra` unit), as opposed to load in general.
+pub(super) fn is_broker_unmeasured(reason: &str) -> bool {
+    reason.starts_with(crate::verify::runs::INFRA_MARKER) && reason.contains("heavy broker")
+}
+
 fn clear_load_wait(extra: &mut BTreeMap<String, Value>) {
+    extra.remove(GATE_INFRA_RETRIES);
     extra.remove(GATE_LOAD_WAITS);
     extra.remove(GATE_BACKOFF_UNTIL);
     extra.remove(GATE_LOAD_REASON);
@@ -264,6 +287,56 @@ pub(super) async fn apply_gate_answer(
     }
     let mut park = None;
     match answer {
+        // The heavy broker never measured a unit (exit 75/76, requeues spent): wait with a growing
+        // backoff and gate again, spending no fix, no rescue and no attempt, but only a few times;
+        // then park with an explicit infrastructure reason, not "failed after N automatic fixes".
+        Err(NotMeasured::Failed(reason)) if is_broker_unmeasured(&reason) => {
+            let retries = held
+                .extra
+                .get(GATE_INFRA_RETRIES)
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            match infra_delay(retries) {
+                Some(delay) => {
+                    let until = Utc::now()
+                        + chrono::Duration::from_std(delay)
+                            .unwrap_or_else(|_| chrono::Duration::minutes(10));
+                    held.extra
+                        .insert(GATE_INFRA_RETRIES.to_owned(), json!(retries + 1));
+                    // Reads as "waiting on load" for the capacity accounting: no ticket of this
+                    // gate is queued or running while it backs off.
+                    let load_waits = held
+                        .extra
+                        .get(GATE_LOAD_WAITS)
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(1);
+                    held.extra
+                        .insert(GATE_LOAD_WAITS.to_owned(), json!(load_waits));
+                    held.extra.insert(
+                        GATE_BACKOFF_UNTIL.to_owned(),
+                        json!(until.to_rfc3339_opts(SecondsFormat::Secs, false)),
+                    );
+                    held.extra
+                        .insert(GATE_LOAD_REASON.to_owned(), json!(reason));
+                }
+                None => {
+                    // The owner's answer is a fresh allowance, so the count starts again.
+                    clear_load_wait(&mut held.extra);
+                    if let Some(node) = held.node_id.clone() {
+                        park = Some((
+                            node,
+                            format!(
+                                "The gate of branch {branch} could not be measured: the heavy broker gave up \
+                                 (queue timeout or stall) {} times in a row. This is infrastructure, not a \
+                                 failure of the branch, and no fix was spent; last reason: {reason}",
+                                retries + 1
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         // The machine was too busy to measure: wait with backoff, spend nothing, ask nobody.
         Err(NotMeasured::Failed(reason)) if is_load_reason(&reason) => {
             let waits = held
