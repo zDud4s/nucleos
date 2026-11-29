@@ -638,6 +638,7 @@ impl CommandRunner for CodexCliRunner {
         // Through the sandbox door, which sets kill-on-drop and the own process group.
         let crate::sandbox::Contained { killer, child } = start_cli(cmd, &request)?;
         let mut child = child;
+        use crate::sandbox::ChildStdio as _;
 
         // Declared after the child so it drops FIRST, which is what keeps the pid it names ours —
         // see `TreeKiller`. `codex` supervises its own tools, so terminating just the parent orphans
@@ -651,15 +652,15 @@ impl CommandRunner for CodexCliRunner {
 
         // The prompt, then EOF, from its own task so a large one cannot block the stdout loop. The
         // writer drops at the end of the task, which is the EOF `codex exec` waits for.
-        if let Some(mut stdin) = child.stdin.take() {
+        if let Some(mut stdin) = child.take_stdin() {
             let prompt = prompt_with_filter_rule(&request);
             tokio::spawn(async move {
                 let _ = stdin.write_all(prompt.as_bytes()).await;
             });
         }
 
-        let stdout = child.stdout.take().expect("stdout piped above");
-        let stderr = child.stderr.take().expect("stderr piped above");
+        let stdout = child.take_stdout().expect("stdout piped above");
+        let stderr = child.take_stderr().expect("stderr piped above");
 
         // A schema diet is a hint this runner cannot apply: say so on the run instead of refusing
         // it (the way `denied_tools` is) or dropping it without a word.

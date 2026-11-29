@@ -23,21 +23,21 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use windows_sys::Win32::Foundation::{
-    LocalFree, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
 };
 use windows_sys::Win32::Security::{
-    CreateRestrictedToken, GetTokenInformation, TokenLogonSid, TokenUser, PSECURITY_DESCRIPTOR,
-    PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-    TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER,
+    CreateRestrictedToken, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_QUERY,
+    TOKEN_USER, TokenLogonSid, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -47,9 +47,10 @@ use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessWithLogonW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, ResumeThread,
-    TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE,
-    PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOW,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessWithLogonW, GetCurrentProcess,
+    GetExitCodeProcess, INFINITE, OpenProcessToken, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
 };
 
 use super::desktop::Desktop;
@@ -94,19 +95,19 @@ pub fn quote_arg(arg: &str) -> String {
             '\\' => backslashes += 1,
             '"' => {
                 // Backslashes before a quote are doubled, and the quote itself is escaped.
-                out.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
                 out.push('"');
                 backslashes = 0;
             }
             _ => {
-                out.extend(std::iter::repeat('\\').take(backslashes));
+                out.extend(std::iter::repeat_n('\\', backslashes));
                 out.push(c);
                 backslashes = 0;
             }
         }
     }
     // Trailing backslashes precede the closing quote, so they are doubled too.
-    out.extend(std::iter::repeat('\\').take(backslashes * 2));
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
     out.push('"');
     out
 }
@@ -363,7 +364,8 @@ impl WinChild {
         if rc != WAIT_OBJECT_0 {
             return Err(io::Error::last_os_error());
         }
-        self.try_wait()?.ok_or_else(|| io::Error::other("child still active after wait"))
+        self.try_wait()?
+            .ok_or_else(|| io::Error::other("child still active after wait"))
     }
 
     /// Waits for the child without blocking a runtime thread.
@@ -468,11 +470,18 @@ pub fn launch_suspended(spec: &LaunchSpec) -> Result<SuspendedChild, LaunchError
             &mut info,
         )
     };
-    let logon_error = if ok == 0 { io::Error::last_os_error().raw_os_error() } else { None };
+    let logon_error = if ok == 0 {
+        io::Error::last_os_error().raw_os_error()
+    } else {
+        None
+    };
     password_w.fill(0);
     if ok == 0 {
         let code = logon_error.unwrap_or(0) as u32;
-        return Err(LaunchError::Logon { code, class: LogonClass::from_code(code) });
+        return Err(LaunchError::Logon {
+            code,
+            class: LogonClass::from_code(code),
+        });
     }
     // SAFETY: the call succeeded, so both handles are ours and owned from here.
     let (process, thread) = unsafe {
@@ -481,7 +490,11 @@ pub fn launch_suspended(spec: &LaunchSpec) -> Result<SuspendedChild, LaunchError
             OwnedHandle::from_raw_handle(info.hThread as _),
         )
     };
-    let StdioPipes { stdin, stdout, stderr } = pipes;
+    let StdioPipes {
+        stdin,
+        stdout,
+        stderr,
+    } = pipes;
     // The child holds its own copies; ours must go or the server ends never see EOF.
     drop((stdin.client, stdout.client, stderr.client));
     drop(guard);
@@ -543,7 +556,12 @@ impl SecurityDescriptor {
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
         // SAFETY: `sddl` is NUL-terminated; revision 1 is SDDL_REVISION_1; the result is freed on drop.
         let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, null_mut())
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut sd,
+                null_mut(),
+            )
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -600,7 +618,11 @@ fn create_pipe(sd: &SecurityDescriptor, stream: &str, daemon_writes: bool) -> io
     ));
     let server_sa = sd.attributes(false);
     let client_sa = sd.attributes(true);
-    let direction = if daemon_writes { PIPE_ACCESS_OUTBOUND } else { PIPE_ACCESS_INBOUND };
+    let direction = if daemon_writes {
+        PIPE_ACCESS_OUTBOUND
+    } else {
+        PIPE_ACCESS_INBOUND
+    };
     // SAFETY: `name` is NUL-terminated and `server_sa` is valid for the call.
     let server = unsafe {
         CreateNamedPipeW(
@@ -619,10 +641,22 @@ fn create_pipe(sd: &SecurityDescriptor, stream: &str, daemon_writes: bool) -> io
     }
     // SAFETY: a valid handle we own.
     let server = unsafe { OwnedHandle::from_raw_handle(server as _) };
-    let access = if daemon_writes { GENERIC_READ } else { GENERIC_WRITE };
+    let access = if daemon_writes {
+        GENERIC_READ
+    } else {
+        GENERIC_WRITE
+    };
     // SAFETY: `name` is NUL-terminated and `client_sa` is valid for the call.
     let client = unsafe {
-        CreateFileW(name.as_ptr(), access, 0, &client_sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null_mut())
+        CreateFileW(
+            name.as_ptr(),
+            access,
+            0,
+            &client_sa,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
     };
     if client == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -646,7 +680,16 @@ fn token_information(token: HANDLE, class: i32) -> io::Result<Vec<u64>> {
     // u64 words keep the buffer aligned for the SID_AND_ATTRIBUTES structs.
     let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
     // SAFETY: `buf` holds at least `needed` bytes.
-    if unsafe { GetTokenInformation(token, class, buf.as_mut_ptr() as *mut _, needed, &mut needed) } == 0 {
+    if unsafe {
+        GetTokenInformation(
+            token,
+            class,
+            buf.as_mut_ptr() as *mut _,
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(buf)
@@ -660,7 +703,11 @@ pub fn restricted_write_token(unit_sid: &str) -> io::Result<OwnedHandle> {
     let mut raw: HANDLE = null_mut();
     // SAFETY: the pseudo handle is always valid; the result is checked.
     if unsafe {
-        OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &mut raw)
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+            &mut raw,
+        )
     } == 0
     {
         return Err(io::Error::last_os_error());
@@ -674,10 +721,17 @@ pub fn restricted_write_token(unit_sid: &str) -> io::Result<OwnedHandle> {
     let user_buf = token_information(current_raw, TokenUser)?;
     let logon_buf = token_information(current_raw, TokenLogonSid).ok();
 
-    let sa = |sid: PSID| SID_AND_ATTRIBUTES { Sid: sid, Attributes: 0 };
+    let sa = |sid: PSID| SID_AND_ATTRIBUTES {
+        Sid: sid,
+        Attributes: 0,
+    };
     // SAFETY: the buffers were filled by GetTokenInformation for these classes and outlive the call.
     let mut restricting = unsafe {
-        vec![sa(unit.0), sa((*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid), sa(everyone.0)]
+        vec![
+            sa(unit.0),
+            sa((*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid),
+            sa(everyone.0),
+        ]
     };
     if let Some(buf) = &logon_buf {
         // SAFETY: as above; the logon-SID class returns a TOKEN_GROUPS.
@@ -730,7 +784,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::DataExchange::{GlobalAddAtomW, OpenClipboard};
-    use windows_sys::Win32::System::StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW};
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        GetThreadDesktop, GetUserObjectInformationW,
+    };
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
@@ -775,7 +831,7 @@ mod tests {
                     i += 1;
                 }
                 if i < c.len() && c[i] == '"' {
-                    arg.extend(std::iter::repeat('\\').take(slashes / 2));
+                    arg.extend(std::iter::repeat_n('\\', slashes / 2));
                     if slashes % 2 == 1 {
                         arg.push('"');
                     } else {
@@ -783,7 +839,7 @@ mod tests {
                     }
                     i += 1;
                 } else {
-                    arg.extend(std::iter::repeat('\\').take(slashes));
+                    arg.extend(std::iter::repeat_n('\\', slashes));
                     if i >= c.len() || (!quoted && c[i].is_whitespace()) {
                         break;
                     }
@@ -831,34 +887,50 @@ mod tests {
             writable: vec![],
             readable: vec![],
             egress: crate::sandbox::Egress::Closed,
-            env: [("Path", "C:\\bin"), ("HOME", "C:\\unit"), ("alpha", "1"), ("ünï", "x")]
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
+            env: [
+                ("Path", "C:\\bin"),
+                ("HOME", "C:\\unit"),
+                ("alpha", "1"),
+                ("ünï", "x"),
+            ]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
             env_applied: true,
         };
         let block = environment_block_for(&profile).unwrap();
         assert_eq!(&block[block.len() - 2..], &[0, 0], "double NUL at the end");
-        let entries: Vec<String> = block[..block.len() - 1]
+        // Drop both terminating NULs so the split does not yield a trailing empty entry.
+        let entries: Vec<String> = block[..block.len() - 2]
             .split(|u| *u == 0)
             .map(|e| String::from_utf16(e).unwrap())
             .collect();
         // Sorted case-insensitively: alpha, HOME, Path, then the non-ASCII one.
-        assert_eq!(entries, ["alpha=1", "HOME=C:\\unit", "Path=C:\\bin", "ünï=x"]);
+        assert_eq!(
+            entries,
+            ["alpha=1", "HOME=C:\\unit", "Path=C:\\bin", "ünï=x"]
+        );
 
         assert_eq!(environment_block(&BTreeMap::new()).unwrap(), vec![0, 0]);
         let bad: BTreeMap<String, String> = [("A=B".to_string(), "x".to_string())].into();
         assert!(environment_block(&bad).is_err());
-        let collide: BTreeMap<String, String> =
-            [("Path", "1"), ("PATH", "2")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let collide: BTreeMap<String, String> = [("Path", "1"), ("PATH", "2")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         let block = environment_block(&collide).unwrap();
-        assert_eq!(block.iter().filter(|u| **u == b'=' as u16).count(), 1, "one spelling survives");
+        assert_eq!(
+            block.iter().filter(|u| **u == b'=' as u16).count(),
+            1,
+            "one spelling survives"
+        );
     }
 
     // ---- account-dependent tests (gate group `sandbox`) ----
     //
-    // They need the installed sandbox account, handed over by the environment. Without it they FAIL
-    // with "not installed": a missing account is a visible red, never a silent skip and never a pass.
+    // They need the installed sandbox account, handed over by the environment, so they are `#[ignore]`
+    // in the default gate and run with `--include-ignored` in the `sandbox` group. Once run without
+    // the account they FAIL with "not installed": never a silent skip and never a pass.
 
     fn sandbox_account() -> Logon {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
@@ -867,9 +939,12 @@ mod tests {
             var("NUCLEOS_SANDBOX_TEST_PASSWORD"),
             var("NUCLEOS_SANDBOX_TEST_SID"),
         ) {
-            (Some(user), Some(password), Some(sid)) => {
-                Logon { user, domain: var("NUCLEOS_SANDBOX_TEST_DOMAIN"), password, sid }
-            }
+            (Some(user), Some(password), Some(sid)) => Logon {
+                user,
+                domain: var("NUCLEOS_SANDBOX_TEST_DOMAIN"),
+                password,
+                sid,
+            },
             _ => panic!(
                 "sandbox account not installed: set NUCLEOS_SANDBOX_TEST_USER, \
                  NUCLEOS_SANDBOX_TEST_PASSWORD and NUCLEOS_SANDBOX_TEST_SID \
@@ -890,8 +965,11 @@ mod tests {
             program,
             args: args.iter().map(|a| a.to_string()).collect(),
             cwd: Some(PathBuf::from(format!("{root}\\System32"))),
-            env: [("SystemRoot".to_string(), root.clone()), ("PATH".to_string(), format!("{root}\\System32"))]
-                .into(),
+            env: [
+                ("SystemRoot".to_string(), root.clone()),
+                ("PATH".to_string(), format!("{root}\\System32")),
+            ]
+            .into(),
             executor: None,
         }
     }
@@ -905,7 +983,9 @@ mod tests {
             .args(["/FI", &format!("PID eq {pid}"), "/NH"])
             .output()
             .expect("tasklist");
-        String::from_utf8_lossy(&out.stdout).split_whitespace().any(|t| t == pid.to_string())
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .any(|t| t == pid.to_string())
     }
 
     async fn read_to_end(mut pipe: NamedPipeServer) -> String {
@@ -920,7 +1000,9 @@ mod tests {
     /// normal run no probe is requested and it does nothing: it is a helper, not a check.
     #[test]
     fn launch_probe_child() {
-        let Ok(kind) = std::env::var("NUCLEOS_LAUNCH_PROBE") else { return };
+        let Ok(kind) = std::env::var("NUCLEOS_LAUNCH_PROBE") else {
+            return;
+        };
         match kind.as_str() {
             "desktop" => {
                 let mut buf = [0u16; 256];
@@ -942,7 +1024,8 @@ mod tests {
             "ui" => {
                 let name = wide("nucleos-launch-probe");
                 // SAFETY: plain calls; both are expected to be refused by the job's UI limits.
-                let (clipboard, atom) = unsafe { (OpenClipboard(null_mut()), GlobalAddAtomW(name.as_ptr())) };
+                let (clipboard, atom) =
+                    unsafe { (OpenClipboard(null_mut()), GlobalAddAtomW(name.as_ptr())) };
                 println!("PROBE:clipboard={}", clipboard != 0);
                 println!("PROBE:atom={}", atom != 0);
             }
@@ -958,7 +1041,10 @@ mod tests {
             let rest = path.split_once("::").map_or(path, |(_, r)| r);
             format!("{rest}::launch_probe_child")
         };
-        let mut s = spec(me.to_string_lossy().into_owned(), &["--exact", &test_name, "--nocapture"]);
+        let mut s = spec(
+            me.to_string_lossy().into_owned(),
+            &["--exact", &test_name, "--nocapture"],
+        );
         s.env.insert("NUCLEOS_LAUNCH_PROBE".into(), kind.into());
         let mut child = launch(&s).expect("launch the probe");
         let out = read_to_end(child.take_stdout().unwrap().unwrap()).await;
@@ -973,6 +1059,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "needs the installed sandbox account (gate group sandbox)"]
     async fn a_child_is_suspended_assigned_to_the_job_then_resumed() {
         let mut suspended =
             launch_suspended(&cmd(&["/c", "echo", "resumed"])).expect("launch suspended");
@@ -994,8 +1081,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "needs the installed sandbox account (gate group sandbox)"]
     async fn closing_the_job_kills_the_grandchild() {
-        let child = launch(&cmd(&["/c", "ping", "-n", "120", "127.0.0.1", ">", "nul"])).expect("launch");
+        let child =
+            launch(&cmd(&["/c", "ping", "-n", "120", "127.0.0.1", ">", "nul"])).expect("launch");
         let deadline = Instant::now() + Duration::from_secs(15);
         let ids = loop {
             let ids = child.process_ids().unwrap();
@@ -1016,25 +1105,47 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "needs the installed sandbox account (gate group sandbox)"]
     async fn the_child_runs_on_a_private_desktop_not_the_owners() {
         let (name, child) = probe("desktop", "desktop").await;
-        assert_eq!(name, child.desktop_name(), "the child is not on the launch's private desktop");
+        assert_eq!(
+            name,
+            child.desktop_name(),
+            "the child is not on the launch's private desktop"
+        );
         assert!(name.starts_with("nucleos-sbx-"));
         assert!(!name.eq_ignore_ascii_case("default"));
     }
 
     #[tokio::test]
+    #[ignore = "needs the installed sandbox account (gate group sandbox)"]
     async fn the_job_denies_clipboard_and_global_atoms() {
         let (clipboard, _child) = probe("ui", "clipboard").await;
-        assert_eq!(clipboard, "false", "the sandbox opened the owner's clipboard");
+        assert_eq!(
+            clipboard, "false",
+            "the sandbox opened the owner's clipboard"
+        );
         let (atom, _child) = probe("ui", "atom").await;
         assert_eq!(atom, "false", "the sandbox added a global atom");
     }
 
     #[tokio::test]
+    #[ignore = "needs the installed sandbox account (gate group sandbox)"]
     async fn pipes_deliver_stdout_in_real_time() {
         let mut child = launch(&cmd(&[
-            "/c", "echo", "first", "&&", "ping", "-n", "5", "127.0.0.1", ">", "nul", "&&", "echo", "last",
+            "/c",
+            "echo",
+            "first",
+            "&&",
+            "ping",
+            "-n",
+            "5",
+            "127.0.0.1",
+            ">",
+            "nul",
+            "&&",
+            "echo",
+            "last",
         ]))
         .expect("launch");
         let mut stdout = child.take_stdout().unwrap().unwrap();
@@ -1045,7 +1156,11 @@ mod tests {
             .expect("no output")
             .expect("read");
         assert!(String::from_utf8_lossy(&buf[..n]).contains("first"));
-        assert_eq!(child.try_wait().unwrap(), None, "the output only arrived at exit, not live");
+        assert_eq!(
+            child.try_wait().unwrap(),
+            None,
+            "the output only arrived at exit, not live"
+        );
         assert!(started.elapsed() < Duration::from_secs(3));
         let rest = read_to_end(stdout).await;
         assert!(rest.contains("last"), "got {rest:?}");
@@ -1055,17 +1170,26 @@ mod tests {
         let mut stdin = echo.take_stdin().unwrap().unwrap();
         stdin.write_all(b"xyz\r\n").await.unwrap();
         drop(stdin);
-        assert!(read_to_end(echo.take_stdout().unwrap().unwrap()).await.contains("xyz"));
+        assert!(
+            read_to_end(echo.take_stdout().unwrap().unwrap())
+                .await
+                .contains("xyz")
+        );
     }
 
     #[tokio::test]
+    #[ignore = "needs the installed sandbox account (gate group sandbox)"]
     async fn the_owner_cannot_open_the_child_process_only_the_job_controls_it() {
-        let child = launch(&cmd(&["/c", "ping", "-n", "120", "127.0.0.1", ">", "nul"])).expect("launch");
+        let child =
+            launch(&cmd(&["/c", "ping", "-n", "120", "127.0.0.1", ">", "nul"])).expect("launch");
         let pid = child.id();
         for (label, access) in [
             ("query", PROCESS_QUERY_LIMITED_INFORMATION),
             ("terminate", PROCESS_TERMINATE),
-            ("both", PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE),
+            (
+                "both",
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+            ),
         ] {
             // SAFETY: a plain open by pid; a returned handle is closed below.
             let handle = unsafe { OpenProcess(access, 0, pid) };
@@ -1075,7 +1199,11 @@ mod tests {
                 panic!("the owner opened the child with {label} access");
             }
             // SAFETY: reads the thread's last error.
-            assert_eq!(unsafe { GetLastError() }, 5, "{label}: expected access denied");
+            assert_eq!(
+                unsafe { GetLastError() },
+                5,
+                "{label}: expected access denied"
+            );
         }
         assert!(child.process_ids().unwrap().contains(&pid));
         child.kill().expect("kill through the job");
