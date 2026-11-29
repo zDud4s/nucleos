@@ -1083,19 +1083,12 @@ async fn create_run_with_policy(
             && let Err(reason) = inherit_classifier_hook(root, tree)
         {
             // A node is unattended and would otherwise start under the CLI's `manual` barrier
-            // with nobody to answer it; stop it with the reason instead. Not for a Codex pin: that
-            // runner does not read the Claude settings this hook lives in, so the failure is only
-            // a warning there.
-            if node.is_some() && !pinned_to_codex {
+            // with nobody to answer it; stop it with the reason instead. A Codex pin fails closed
+            // too: `classifier_governs_tools` below reads the same settings, so without the hook
+            // the run would start with no gate and no governance at all.
+            if inheritance_failure_refuses(node.is_some(), pinned_to_codex) {
                 fail_provisioning(state, id, project_id.as_deref(), &reason).await;
                 return Err(CreateRunError::Worktree(std::io::Error::other(reason)));
-            }
-            if pinned_to_codex {
-                tracing::warn!(
-                    run_id = id,
-                    %reason,
-                    "classifier hook not inherited by a Codex-pinned node"
-                );
             }
         }
     }
@@ -1334,10 +1327,27 @@ fn worktree_completion_summary(branch: &str, resolution: bool) -> String {
     }
 }
 
+/// Whether a failed classifier-hook inheritance must refuse the run. A job node is unattended, and
+/// a Codex-pinned run would be left with no gate and no governance, so both fail closed.
+fn inheritance_failure_refuses(is_node: bool, pinned_to_codex: bool) -> bool {
+    is_node || pinned_to_codex
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// A Codex-pinned run whose classifier inheritance fails is refused, not created ungoverned.
+    #[test]
+    fn a_codex_pinned_run_whose_hook_inheritance_fails_is_refused() {
+        // Pinned to Codex, standalone or a node: refused.
+        assert!(inheritance_failure_refuses(false, true));
+        assert!(inheritance_failure_refuses(true, true));
+        // A job node on Claude is still refused; an attended Claude run is unchanged.
+        assert!(inheritance_failure_refuses(true, false));
+        assert!(!inheritance_failure_refuses(false, false));
+    }
 
     #[test]
     fn a_resolution_run_does_not_announce_itself_as_a_plain_completed_worktree_run() {
