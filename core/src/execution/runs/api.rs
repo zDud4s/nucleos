@@ -46,6 +46,68 @@ pub struct CreateRunRequest {
     /// not parse fails the request.
     #[serde(default)]
     pub account_choice: Option<String>,
+    /// The phase this run plays (`engines::choice::PHASES`). Resolves the engine through the
+    /// project's `engine_choice` and, for a read-only phase, pins a Codex run read-only. A name
+    /// outside the known phases fails the request.
+    #[serde(default)]
+    pub phase: Option<String>,
+    /// The engine to run on: `"<runner>"`, `"<runner>/<model>"` or `{runner, model, effort}`. A hard
+    /// pin: only that runner may run it, and it wins over the project's choice.
+    #[serde(default)]
+    pub engine: Option<crate::engines::choice::EngineSpec>,
+    /// The run that asked for this one. Absent, the calling run named by `RUN_ID_HEADER` (if any).
+    #[serde(default)]
+    pub parent_run_id: Option<i64>,
+}
+
+/// The phases that must not change the project: `plan`, `review` and `rescue`.
+const READ_ONLY_PHASES: [&str; 3] = ["plan", "review", "rescue"];
+
+/// The launch route a `POST /runs` with a `phase` and/or an `engine` asks for; `None` when it asks for
+/// neither (the run routes as before).
+///
+/// The request's `engine` is the launch override (`all`), so it beats the project's choice; the
+/// project's own pick for `phase` applies otherwise. A pin is hard (`NodeLaunchRoute::from_choice`).
+/// A read-only phase pinned to Codex also pins its sandbox `read-only`; there is no read-only
+/// `ToolPolicy` to apply to the other runners.
+pub(super) fn phase_launch(
+    phase: Option<&str>,
+    engine: Option<&crate::engines::choice::EngineSpec>,
+    project: &crate::engines::choice::RoleMap,
+) -> Result<Option<NodeLaunchRoute>, (StatusCode, String)> {
+    if let Some(phase) = phase
+        && !crate::engines::choice::PHASES.contains(&phase)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "`{phase}` is not a known phase; the known phases are: {}",
+                crate::engines::choice::PHASES.join(", ")
+            ),
+        ));
+    }
+    if phase.is_none() && engine.is_none() {
+        return Ok(None);
+    }
+    let launch_override = engine.map(|spec| crate::engines::choice::RoleMap {
+        all: Some(spec.clone()),
+        ..Default::default()
+    });
+    let choice = crate::engines::choice::resolve_choice(
+        launch_override.as_ref(),
+        project,
+        phase.unwrap_or_default(),
+    )
+    .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    let mut route = NodeLaunchRoute::from_choice(choice);
+    if phase.is_some_and(|phase| READ_ONLY_PHASES.contains(&phase))
+        && let Some(pin) = route.pin.as_mut()
+        && let Some(sandbox) =
+            crate::engines::adapters::engine_facts::read_only_sandbox(pin.runner.as_str())
+    {
+        pin.sandbox = Some(sandbox);
+    }
+    Ok(Some(route))
 }
 
 pub(super) fn default_run_mode() -> String {
@@ -605,7 +667,9 @@ pub async fn create_run_route(
     Json(req): Json<CreateRunRequest>,
 ) -> Result<Json<CreateRunResponse>, (StatusCode, String)> {
     let pool = state.pool.clone();
+    let parent_run_id = req.parent_run_id;
     let created = create_run(State(state), Json(req)).await?;
+    tag_parent(&pool, created.0.id, parent_run_id, &headers).await;
     tag_launching_chat(&pool, created.0.id, &headers).await;
     tag_launching_session(&pool, created.0.id, &headers).await;
     tag_origin(&pool, created.0.id, &headers).await;
@@ -728,8 +792,28 @@ pub async fn create_run(
         }
     }
 
+    // A phase or an engine asked for: resolved once here into a hard pin, and refused before the row
+    // exists when it names something unknown.
+    let launch = if req.phase.is_some() || req.engine.is_some() {
+        let project_map = match req.project_id.as_deref() {
+            Some(project) => crate::project::rules::engine_choice(project)
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?,
+            None => crate::engines::choice::RoleMap::default(),
+        };
+        phase_launch(req.phase.as_deref(), req.engine.as_ref(), &project_map)?
+    } else {
+        None
+    };
+
     // Computed before the request is moved into the run below.
     let warnings = create_run_warnings(&req.prompt, &req.mode);
+
+    // A phase run carries the phase's role block ahead of the task, identical for every engine
+    // (`phase_prompt` is a no-op on a prompt that already starts with it).
+    let prompt = match req.phase.as_deref() {
+        Some(phase) => crate::phase_prompt::phase_prompt(phase, &req.prompt).unwrap_or(req.prompt),
+        None => req.prompt,
+    };
 
     // Uncancellable: the run row is INSERTed `running` before the worktree is provisioned, so
     // `git worktree add` holds that window open for as long as git takes. A request dropped inside
@@ -744,7 +828,7 @@ pub async fn create_run(
         create_run_with(
             &state,
             NewRun {
-                prompt: req.prompt,
+                prompt,
                 project_id: req.project_id,
                 cwd: req.cwd,
                 mode: &req.mode,
@@ -754,6 +838,8 @@ pub async fn create_run(
                 account_choice,
                 resume_session_id: None,
                 schema_diet: Vec::new(),
+                launch,
+                phase: req.phase.clone(),
             },
         )
         .await
@@ -805,6 +891,60 @@ pub(super) async fn tag_launching_chat(
     .await;
     if let Err(error) = tagged {
         tracing::warn!(%error, id, speaking, "the run was created but not tagged with the chat that asked for it");
+    }
+}
+
+/// Records on run `id` its parent run.
+///
+/// The phase is NOT written here: it is born with the row (`NewRun::phase`), because the hook gate's
+/// phase wall reads it on the run's first tool call and a later UPDATE would leave a window.
+///
+/// The parent is the request's `parent_run_id`, else the calling run `RUN_ID_HEADER` names. One that
+/// is not a run that exists tags no parent (with a warning for an explicit one). Best effort after
+/// the INSERT, like `tag_launching_chat`: a label that decides nothing.
+pub(super) async fn tag_parent(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+    parent_run_id: Option<i64>,
+    headers: &axum::http::HeaderMap,
+) {
+    let explicit = parent_run_id.is_some();
+    let parent = parent_run_id.or_else(|| {
+        headers
+            .get(crate::daemon_client::RUN_ID_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<i64>().ok())
+    });
+    if parent.is_none() {
+        return;
+    }
+    // `id != ?` keeps a run from being its own parent; a missing row yields NULL.
+    let tagged = sqlx::query(
+        "UPDATE runs SET parent_run_id = (SELECT id FROM runs WHERE id = ? AND id != ?)
+          WHERE id = ?",
+    )
+    .bind(parent)
+    .bind(id)
+    .bind(id)
+    .execute(pool)
+    .await;
+    if let Err(error) = tagged {
+        tracing::warn!(%error, id, "the run was created but not tagged with its parent");
+        return;
+    }
+    if explicit {
+        let linked =
+            sqlx::query_scalar::<_, Option<i64>>("SELECT parent_run_id FROM runs WHERE id = ?")
+                .bind(id)
+                .fetch_optional(pool)
+                .await;
+        if matches!(linked, Ok(Some(None))) {
+            tracing::warn!(
+                id,
+                parent_run_id,
+                "the run's parent_run_id names no other run; none recorded"
+            );
+        }
     }
 }
 
@@ -948,6 +1088,12 @@ pub(crate) async fn tag_origin(pool: &sqlx::SqlitePool, id: i64, headers: &axum:
 
 #[cfg(test)]
 mod origin_tests;
+
+#[cfg(test)]
+mod agnostic_matrix_tests;
+
+#[cfg(test)]
+mod phase_tests;
 
 #[cfg(test)]
 mod account_search_tests {
