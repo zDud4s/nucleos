@@ -361,6 +361,7 @@ pub async fn reconcile_running(pool: &SqlitePool) -> Result<Vec<String>, NodeRun
         .await?
         .rows_affected();
         if changed == 1 {
+            crate::work_nodes::journal_daemon_close(pool, &id).await;
             marked.push(id);
         }
     }
