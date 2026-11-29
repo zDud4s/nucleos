@@ -986,6 +986,7 @@ impl Default for ModelsConfig {
             assistant_choices: default_assistant_choices(),
             prices_as_of: None,
             auto_refresh_prices: default_auto_refresh_prices(),
+            // OWNER DECISION: seed gpt-5.6-* prices (input/cached/output USD per 1M) here.
             model_prices: PriceTable::default(),
         }
     }

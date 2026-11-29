@@ -50,6 +50,13 @@ pub fn browser_project(
     read_from(&crate::settings::global().snapshot(), project_id)
 }
 
+/// The project's engine choice per role. Absent is empty: every role is left to the router.
+pub fn engine_choice(
+    project_id: &str,
+) -> Result<crate::engines::choice::RoleMap, DocumentUnreadable> {
+    read_from(&crate::settings::global().snapshot(), project_id)
+}
+
 /// The project's pins plus the stored version they were read at, from ONE snapshot.
 ///
 /// An absent document is `(Pins::default(), 0)`: `expected: Some(0)` on a `put` means "must not exist yet".

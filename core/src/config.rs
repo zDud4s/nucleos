@@ -8,6 +8,7 @@ mod devtime;
 mod machine;
 mod models;
 mod pillars;
+mod run_cost;
 mod voice;
 
 pub use self::central::*;
@@ -16,6 +17,7 @@ pub use self::devtime::*;
 pub use self::machine::*;
 pub use self::models::*;
 pub use self::pillars::*;
+pub use self::run_cost::*;
 #[cfg(test)]
 use self::voice::DEFAULT_HOTKEYS;
 pub use self::voice::*;

@@ -10,12 +10,15 @@ pub mod api;
 mod context_given;
 mod create;
 mod handoff;
+mod launch_route;
 mod lifecycle;
 pub mod limit_brake;
 mod lineage;
 mod policy;
 mod replica_search;
+mod resolution;
 mod resume;
+mod run_stream;
 mod spawn;
 pub mod transient;
 pub(crate) mod verify_wake;
@@ -23,10 +26,13 @@ pub(crate) mod verify_wake;
 pub use self::api::*;
 pub use self::create::*;
 pub use self::handoff::*;
+pub use self::launch_route::*;
 pub use self::lifecycle::*;
 pub use self::policy::*;
 pub use self::replica_search::{replica_search, search_for_machine};
+pub use self::resolution::Resolution;
 pub use self::resume::*;
+pub use self::run_stream::*;
 pub use self::spawn::*;
 
 #[cfg(test)]
@@ -4551,6 +4557,9 @@ pub mod tests {
             steerable: false,
             permission_mode: None,
             account_choice: choice.map(str::to_owned),
+            phase: None,
+            engine: None,
+            parent_run_id: None,
         })
     }
 
@@ -9042,6 +9051,9 @@ tests:
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             }),
         )
         .await;
@@ -9071,6 +9083,9 @@ tests:
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             }),
         )
         .await;
@@ -9102,6 +9117,9 @@ tests:
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             }),
         )
         .await;
@@ -9149,6 +9167,9 @@ tests:
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             }),
         )
         .await;
@@ -9193,6 +9214,9 @@ tests:
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             }),
         )
         .await;
@@ -9257,6 +9281,9 @@ tests:
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             }),
         ));
 

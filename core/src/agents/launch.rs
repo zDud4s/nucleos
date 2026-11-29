@@ -282,6 +282,7 @@ pub async fn resolve_agent_launch_with(
             classifier_governs_tools: false,
             tool_policy,
             resume: false,
+            gate_ready: crate::models::route_advice::codex_gate_ready(),
         })
     });
     // Asked only when there is a router and no pin: a pinned launch is not narrowed.

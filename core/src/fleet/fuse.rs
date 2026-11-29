@@ -227,6 +227,8 @@ fn build(
             done_omitted: 0,
             project: m.project.clone(),
             run_id: m.run_id,
+            // A run with no engine session is keyed under the `daemon` harness by its run id.
+            engine_session_id: (m.key.harness != "daemon").then(|| m.key.native_id.clone()),
             // Rule 4.
             capabilities: Capabilities {
                 stop: m.can_stop && is_live(state),
@@ -774,5 +776,38 @@ mod tests {
         assert_eq!(node(&fused, "claude-code:s").last_activity_at, at(30));
         let ids: Vec<_> = fused.nodes.iter().map(|n| n.node.id.as_str()).collect();
         assert_eq!(ids, ["claude-code:a", "claude-code:s"]);
+    }
+
+    #[test]
+    fn engine_and_thread_are_reported() {
+        let codex = sighting("codex-cli", "thread-1");
+        let mut run_row = sighting("codex-cli", "thread-1");
+        run_row.run_id = Some(4);
+        let orphan = sighting("daemon", "run-5");
+        let fused = run(
+            vec![
+                ("codex_cli", vec![codex]),
+                (DAEMON_RUNS_SOURCE, vec![run_row, orphan]),
+            ],
+            vec![],
+        );
+        let n = node(&fused, "codex-cli:thread-1");
+        assert_eq!(n.node.harness, "codex-cli");
+        assert_eq!(n.node.engine_session_id.as_deref(), Some("thread-1"));
+        assert_eq!(node(&fused, "daemon:run-5").node.engine_session_id, None);
+    }
+
+    #[test]
+    fn a_codex_tree_node_appears_under_its_parent_in_fleet() {
+        let root = sighting("claude-code", "root");
+        let child = sighting("codex-cli", "t1");
+        let fused = run(
+            vec![("claude_code", vec![root, child])],
+            vec![vec![edge(("codex-cli", "t1"), ("claude-code", "root"))]],
+        );
+        let n = node(&fused, "codex-cli:t1");
+        assert_eq!(n.node.parent_id.as_deref(), Some("claude-code:root"));
+        assert_eq!(n.node.root_id, "claude-code:root");
+        assert_eq!(n.node.depth, 1);
     }
 }
