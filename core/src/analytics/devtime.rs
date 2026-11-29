@@ -33,6 +33,8 @@ pub use agent_effectiveness::{AgentOutcomes, AgentTypeRow, AgentVerification, Ag
 mod actions;
 #[path = "devtime_findings_machine.rs"]
 mod devtime_findings_machine;
+pub mod metrics;
+pub mod tasks;
 pub use actions::{
     ActionError, ActionPair, ActionPairs, ShadowCursor, ShadowItem, ShadowPage, ShadowQuery,
     action_pairs, decode_shadow_cursor, encode_shadow_cursor, mark_shadow, promote_pair,
