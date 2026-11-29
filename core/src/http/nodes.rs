@@ -273,8 +273,9 @@ async fn post_node(
     Ok(Json(opened))
 }
 
-/// `PATCH /nodes/{id}`: `{status?, decision?, context_peak?, widen_paths?, pointers?}`; only what is sent
-/// changes. A widen refused for a running sibling's path is a 409 naming that sibling.
+/// `PATCH /nodes/{id}`: `{status?, decision?, context_peak?, widen_paths?, pointers?, log?}`; only
+/// what is sent changes. `log` is `{kind: tentei|falhou|decidi|nota, text}` and is a 422 when the
+/// kind is unknown, the text is over 300 characters or the node already wrote 50. A widen refused for a running sibling's path is a 409 naming that sibling.
 async fn patch_node(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -312,10 +313,15 @@ struct CloseBody {
     report: Option<String>,
     /// A tree node's checklist, validated with the report.
     checklist: Option<String>,
+    /// `para_que_serve`, `o_que_fez` and `o_que_muda_para_ti`: required on every close.
+    #[serde(flatten)]
+    owner: work_nodes::OwnerFields,
 }
 
-/// `POST /nodes/{id}/close`: `{status, summary, handoff_path}`; 422 when the summary is too long
-/// or the handoff file does not exist.
+/// `POST /nodes/{id}/close`: `{status, summary, handoff_path, para_que_serve, o_que_fez,
+/// o_que_muda_para_ti}`; 422 when the summary is too long, the handoff file does not exist, or an
+/// owner sentence is missing or over 300 characters (the refusal names each one). The sentences are
+/// required in every status and are checked before anything is written.
 ///
 /// A node of a tree job closes through `tree_job::close::close_node` instead, from `{report,
 /// checklist}` (the report falls back to the file at `handoff_path`); a 422 there carries every
@@ -326,9 +332,17 @@ async fn post_close(
     body: Result<Json<CloseBody>, JsonRejection>,
 ) -> Result<Json<Value>, Refusal> {
     let Json(body) = body.map_err(bad_body)?;
+    let node = work_nodes::get(&state.pool, &id).await.map_err(refused)?;
+    let limits = limits_for(&state, node.project_id.as_deref()).await;
+    let owner = body.owner.check(&limits).map_err(refused)?;
     let tree_job = crate::tree_job::close::tree_job_of(&state.pool, &id)
         .await
         .map_err(|error| refuse(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    // Stored first so every close path keeps the sentences: a report that only records, and the
+    // driver's later close, both read them from the columns. A retry overwrites them.
+    work_nodes::store_owner(&state.pool, &id, &owner)
+        .await
+        .map_err(refused)?;
     if tree_job.is_some() {
         let closed = close_tree_node(&state, &id, body).await?;
         // A report on a node that may not close yet is recorded and the node stays running: it is
@@ -350,8 +364,6 @@ async fn post_close(
         summary: required("summary", body.summary)?,
         handoff_path: required("handoff_path", body.handoff_path)?,
     };
-    let node = work_nodes::get(&state.pool, &id).await.map_err(refused)?;
-    let limits = limits_for(&state, node.project_id.as_deref()).await;
     let closed = work_nodes::close(&state.pool, &id, &limits, &args)
         .await
         .map_err(refused)?;
@@ -650,9 +662,19 @@ mod tests {
             app,
             "POST",
             &format!("/nodes/{id}/close"),
-            Some(json!({ "status": status, "summary": summary, "handoff_path": handoff_file() })),
+            Some(close_body(status, summary)),
         )
         .await
+    }
+
+    /// A close body with a valid handoff file and the three owner sentences.
+    fn close_body(status: &str, summary: &str) -> Value {
+        json!({
+            "status": status, "summary": summary, "handoff_path": handoff_file(),
+            "para_que_serve": "Lets the owner read the tree.",
+            "o_que_fez": "Wrote the module.",
+            "o_que_muda_para_ti": "Nothing to do.",
+        })
     }
 
     async fn call(
@@ -968,7 +990,7 @@ mod tests {
             &app,
             "POST",
             &format!("/nodes/{leaf_id}/close"),
-            Some(json!({ "status": "done", "summary": "Done.", "handoff_path": handoff_file() })),
+            Some(close_body("done", "Done.")),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{closed}");
@@ -1113,13 +1135,90 @@ mod tests {
             &app,
             "POST",
             &format!("/nodes/{root}/close"),
-            Some(json!({
-                "status": "done", "summary": "x".repeat(1501), "handoff_path": handoff_file(),
-            })),
+            Some(close_body("done", &"x".repeat(1501))),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert!(body["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_close_without_the_owner_sentences_is_unprocessable_in_every_status() {
+        let app = app().await;
+        for status_word in ["done", "failed", "blocked", "handoff"] {
+            let root = open_root(&app, &format!("s-owner-{status_word}")).await;
+            let (status, body) = call(
+                &app,
+                "POST",
+                &format!("/nodes/{root}/close"),
+                Some(json!({
+                    "status": status_word, "summary": "x", "handoff_path": handoff_file(),
+                    "o_que_fez": "   ",
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            let error = body["error"].as_str().unwrap();
+            for name in ["para_que_serve", "o_que_fez", "o_que_muda_para_ti"] {
+                assert!(error.contains(name), "{error}");
+            }
+            let (_, node) = call(&app, "GET", &format!("/nodes/tree/{root}?view=brief"), None).await;
+            assert_eq!(node["nodes"][0]["status"], "running", "{node}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_owner_sentence_over_300_characters_is_refused_and_named() {
+        let app = app().await;
+        let root = open_root(&app, "s-owner-long").await;
+        let mut body = close_body("done", "x");
+        body["o_que_muda_para_ti"] = json!("y".repeat(301));
+        let (status, refused) =
+            call(&app, "POST", &format!("/nodes/{root}/close"), Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains("o_que_muda_para_ti is 301 characters"), "{error}");
+        assert!(error.contains("300"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_close_with_the_owner_sentences_stores_them_on_the_node() {
+        let (app, pool) = app_and_pool().await;
+        let root = open_root(&app, "s-owner-ok").await;
+        let (status, body) = close_node(&app, &root, "done", "Finished.").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let row: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT purpose, what_it_did, what_changes_for_you FROM work_nodes WHERE id = ?",
+        )
+        .bind(&root)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0.as_deref(), Some("Lets the owner read the tree."));
+        assert_eq!(row.1.as_deref(), Some("Wrote the module."));
+        assert_eq!(row.2.as_deref(), Some("Nothing to do."));
+    }
+
+    #[tokio::test]
+    async fn a_patch_with_a_bad_log_is_unprocessable_and_changes_nothing() {
+        let app = app().await;
+        let root = open_root(&app, "s-bad-log").await;
+        for log in [
+            json!({ "kind": "grito", "text": "x" }),
+            json!({ "kind": "nota", "text": "z".repeat(301) }),
+        ] {
+            let (status, body) = call(
+                &app,
+                "PATCH",
+                &format!("/nodes/{root}"),
+                Some(json!({ "decision": "must not land", "log": log })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert!(body["error"].is_string());
+        }
+        let (_, tree) = call(&app, "GET", &format!("/nodes/tree/{root}?view=brief"), None).await;
+        assert!(!tree.to_string().contains("must not land"), "{tree}");
     }
 
     #[tokio::test]
