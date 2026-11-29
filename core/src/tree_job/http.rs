@@ -2933,6 +2933,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_internal_relaunch_of_a_waiting_job_reuses_its_stored_fields() {
+        let state = test_state().await;
+        let app = app(&state);
+        seed_predecessor(&state.pool, "pred", "feat/pred").await;
+        assert_first_call(&post(&app, "/trees", after_body(JOB, "pred")).await);
+        let before = stored_launch_fields(&state.pool, JOB).await;
+        assert_eq!(before.0.as_deref(), Some("Ship the thing"));
+        end_job(&state.pool, "pred", &landed_extra()).await;
+
+        // The driver releases the job with no title or purpose from anybody.
+        for _ in 0..2 {
+            crate::tree_job::driver::advance_job(&state, JOB).await;
+        }
+
+        assert_eq!(stored_launch_fields(&state.pool, JOB).await, before);
+    }
+
+    #[tokio::test]
     async fn abandon_of_a_waiting_job_finishes_it_and_asks_about_its_successor() {
         let state = test_state().await;
         let app = app(&state);
