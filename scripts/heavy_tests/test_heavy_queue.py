@@ -275,6 +275,7 @@ class QueueTests(unittest.TestCase):
         rc, out, err = self.finish(p)
         self.assertEqual(rc, 75, err)
         self.assertIn("in queue for", err)
+        self.assertIn("QUEUE TIMEOUT (exit 75", err, "a distinct retryable infra marker, not a red finding")
         self.assertIn("nothing was compiled", err)
         self.assertIn("try again", err)
         self.assertIn("600000", err, "the message must say how to re-run with a longer Bash timeout")
