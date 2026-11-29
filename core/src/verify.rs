@@ -34,6 +34,7 @@ pub mod supersede;
 mod caller;
 mod finish_retry;
 mod live;
+mod read_access;
 mod resolve;
 mod scope_gate;
 pub(crate) mod wake;
@@ -67,6 +68,8 @@ use crate::verify::runs::{self as verify_runs, ORIGIN_VERIFY};
 use crate::verify::store::{self as verify_store, CacheKey, NewRequest, PlannedUnit};
 use crate::verify::supersede as verify_supersede;
 use crate::workflow_records;
+
+use self::read_access::{mark_seen, run_reads_tree_gate};
 
 pub use self::caller::*;
 pub use self::resolve::*;
@@ -1234,52 +1237,6 @@ async fn status_ticket(
             Ok(ticket)
         }
         None => Err(not_found()),
-    }
-}
-
-/// The tree gate files its tickets as `job:<scope_caller_id(tree_job_id)>`, not as the run that
-/// launched it, so `may_read` alone would hide a tree's own gate verdict from the node's run. A run
-/// reads such a row when a tree its work nodes belong to is the one the label names; another
-/// tree's gate, or any other `job:` row, stays unreadable.
-async fn run_reads_tree_gate(pool: &SqlitePool, caller: Caller, row_caller: &str) -> bool {
-    let Caller::Run(run_id) = caller else {
-        return false;
-    };
-    if !row_caller.starts_with("job:") {
-        return false;
-    }
-    let trees: Vec<Option<String>> = match sqlx::query_scalar(
-        "SELECT tree_job_id FROM work_nodes WHERE run_id = CAST(? AS TEXT)",
-    )
-    .bind(run_id)
-    .fetch_all(pool)
-    .await
-    {
-        Ok(trees) => trees,
-        Err(error) => {
-            tracing::warn!(%error, run_id, "could not look up the tree of a run");
-            return false;
-        }
-    };
-    trees.into_iter().flatten().any(|tree| {
-        Caller::Job(crate::tree_job::landing::scope_caller_id(&tree)).label() == row_caller
-    })
-}
-
-/// A finished ticket handed back to the run that asked for it is a verdict that run has seen, so
-/// the daemon does not wake it for that ticket (`seen_at`, read by `verify_wake::deliver`).
-async fn mark_seen(pool: &SqlitePool, caller: Caller, ticket: &Ticket) {
-    if !ticket.done || !matches!(caller, Caller::Run(_)) {
-        return;
-    }
-    if let Err(error) =
-        sqlx::query("UPDATE verify_requests SET seen_at = ? WHERE id = ? AND seen_at IS NULL")
-            .bind(chrono::Utc::now().to_rfc3339())
-            .bind(ticket.ticket)
-            .execute(pool)
-            .await
-    {
-        tracing::warn!(%error, ticket = ticket.ticket, "could not record that a verdict was read");
     }
 }
 
