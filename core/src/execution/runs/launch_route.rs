@@ -21,17 +21,51 @@ impl NodeLaunchRoute {
     pub fn from_choice(choice: crate::engines::choice::EngineChoice) -> Self {
         match choice {
             crate::engines::choice::EngineChoice::Auto => Self::default(),
-            crate::engines::choice::EngineChoice::Pin(pin) => Self {
+            crate::engines::choice::EngineChoice::Pin(pin) => {
+                // A pin that is not a read-only phase may change files, so its sandbox is named
+                // rather than left to the user's own Codex config (`phase_launch` overrides it for
+                // the read-only phases).
+                let sandbox = crate::engines::adapters::engine_facts::write_sandbox(pin.runner.as_str());
+                Self {
                 restrict_runners: Some(vec![pin.runner]),
                 pin: Some(crate::models::route_advice::EnginePinRoute {
                     runner: pin.runner,
                     model: pin.model,
                     effort: pin.effort,
-                    sandbox: None,
+                    sandbox,
                     web_search: None,
                 }),
                 ..Self::default()
-            },
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engines::choice::{EngineChoice, EnginePin};
+    use crate::models::route_advice::RunnerKind;
+
+    fn pin(runner: RunnerKind) -> EngineChoice {
+        EngineChoice::Pin(EnginePin {
+            runner,
+            model: None,
+            effort: None,
+        })
+    }
+
+    #[test]
+    fn a_codex_pin_names_the_workspace_write_sandbox() {
+        let route = NodeLaunchRoute::from_choice(pin(RunnerKind::Codex));
+        assert_eq!(route.pin.unwrap().sandbox, Some("workspace-write"));
+    }
+
+    #[test]
+    fn a_claude_pin_and_auto_name_no_sandbox() {
+        let route = NodeLaunchRoute::from_choice(pin(RunnerKind::Claude));
+        assert_eq!(route.pin.unwrap().sandbox, None);
+        assert!(NodeLaunchRoute::from_choice(EngineChoice::Auto).pin.is_none());
     }
 }

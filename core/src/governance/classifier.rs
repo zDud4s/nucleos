@@ -2439,6 +2439,17 @@ mod tests {
         }
     }
 
+    /// Codex sends a Windows shell call as `Bash`; the node gate re-tags it `PowerShell`, and that
+    /// is what lets the PowerShell read allow-list judge the line. Read as POSIX it was
+    /// unrecognized, and a tree run refused it.
+    #[test]
+    fn a_codex_powershell_read_is_a_local_read_once_tagged_powershell() {
+        let input = json!({"command": "Get-Content -Raw '.agents/skills/executor/SKILL.md'"});
+        let tool = crate::engines::adapters::engine_facts::classified_tool_name("codex", "Bash", true);
+        assert_eq!(tool, "PowerShell");
+        assert_classification(classify(tool, &input, None), "allow", "read-local");
+    }
+
     #[test]
     fn allows_precise_safe_read_commands() {
         for command in [
