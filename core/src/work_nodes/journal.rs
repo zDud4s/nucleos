@@ -238,7 +238,8 @@ pub async fn write_log(
 /// Appends the "fecho" entry of a node that closed with its three sentences stored. Best effort:
 /// the close is already committed, so a failure is logged and never undoes it.
 pub async fn write_close_entry(pool: &SqlitePool, node: &Node) {
-    let row: Result<Option<(Option<String>, Option<String>, Option<String>)>, sqlx::Error> =
+    type OwnerFields = (Option<String>, Option<String>, Option<String>);
+    let row: Result<Option<OwnerFields>, sqlx::Error> =
         sqlx::query_as(
             "SELECT purpose, what_it_did, what_changes_for_you FROM work_nodes WHERE id = ?",
         )
