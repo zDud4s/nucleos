@@ -104,6 +104,18 @@ pub const BROKER_SPAWN_FAILED_EXIT: i32 = 71;
 /// `SPAWN_FAILED_MARKER` in `scripts/heavy.py`.
 const BROKER_SPAWN_FAILED_MARKER: &str = "heavy: spawn failed: ";
 
+/// The exit code `scripts/heavy.py` returns when its queue wait ran out before it admitted the
+/// command. Keep in step with `EXIT_QUEUE_TIMEOUT` in `scripts/heavy.py`.
+pub const BROKER_QUEUE_TIMEOUT_EXIT: i32 = 75;
+
+/// True when `outcome` is the broker giving up its queue wait (exit 75). No marker is required:
+/// `heavy.py` reaches exit 75 on several paths, each with its own stderr text.
+fn is_broker_queue_timeout(outcome: &ArgvOutcome) -> bool {
+    !outcome.timed_out
+        && outcome.error.is_none()
+        && outcome.exit_code == Some(BROKER_QUEUE_TIMEOUT_EXIT)
+}
+
 /// How a finished process maps onto a row's status and exit code. `via_broker` says the argv
 /// ran behind the heavy-command broker prefix.
 fn status_of(outcome: &ArgvOutcome, via_broker: bool) -> (&'static str, Option<i64>) {
@@ -125,6 +137,13 @@ fn status_of(outcome: &ArgvOutcome, via_broker: bool) -> (&'static str, Option<i
         {
             (verify_runs::STATUS_ERRORED, Some(i64::from(code)))
         }
+        // Ticket #416: the broker giving up its queue wait ran nothing, so the unit is errored.
+        // `failed` would be cached by `prior_run`, and every later run at the same fingerprint
+        // would answer "already ended failed" without compiling anything.
+        Some(BROKER_QUEUE_TIMEOUT_EXIT) if via_broker => (
+            verify_runs::STATUS_ERRORED,
+            Some(i64::from(BROKER_QUEUE_TIMEOUT_EXIT)),
+        ),
         Some(code) => (verify_runs::STATUS_FAILED, Some(i64::from(code))),
         None => (verify_runs::STATUS_ERRORED, None),
     }
@@ -217,6 +236,12 @@ struct InFlight {
     /// Ids of the rows this executor claimed and whose unit has not ended: a `running` row outside
     /// this set has no task behind it (a panic, a lost task) and is reaped by `reap_orphans`.
     live: HashSet<i64>,
+    /// How many brokered units are reserved or running: held under `broker_ceiling`, not under
+    /// `units` (which counts only the units this executor limits itself).
+    brokered_units: usize,
+    /// Consecutive broker queue-timeout requeues per row, bounded by `MAX_QUEUE_TIMEOUT_REQUEUES`.
+    /// Kept in memory: a restart forgets it, and restarts are bounded by `MAX_INTERRUPTIONS`.
+    queue_timeouts: HashMap<i64, u32>,
 }
 
 pub struct Executor {
@@ -235,7 +260,57 @@ pub struct Executor {
     sweeping: AtomicBool,
     /// The runs' heavy-command budget, shared once at startup ([`Self::share_budget`]).
     admission: OnceLock<Arc<AdmissionBook>>,
+    /// The most brokered units (see [`unit_broker_wait`]) in flight at once, see
+    /// [`broker_ceiling_for`]. Units that are not brokered keep the configured cap.
+    broker_ceiling: usize,
 }
+
+/// The safety ceiling on units handed to the broker at once: twice the logical cores, so a flood
+/// of queued units cannot spawn an unbounded number of processes waiting in the broker's queue.
+fn broker_ceiling_for(cores: usize) -> usize {
+    cores.saturating_mul(2).max(1)
+}
+
+/// How long a broker may keep a unit queued before it admits it, in seconds. The unit timeout is
+/// wall clock around the whole broker process and `scripts/heavy.py` prints no reliable line when
+/// it admits the child (only a "waited ... for a free cargo target slot" note on one path), so the
+/// clock cannot start at admission. Instead the broker's own maximum queue wait is added on top of
+/// the timeout, so time spent queued never kills a unit. `heavy.py` waits `AGENT_WAIT_MAX_S`
+/// (540) with `--agent` and `CALLER_WAIT_MAX_S` (3600) without; an explicit `--wait-max` or
+/// `NUCLEOS_HEAVY_WAIT_MAX` is unknowable here, so a prefix without `--agent` gets the larger one.
+fn broker_queue_wait_secs(prefix: &[String]) -> u64 {
+    if prefix.iter().any(|word| word == "--agent") {
+        540
+    } else {
+        3600
+    }
+}
+
+/// True when `argv` runs the repository's gate script. `scripts/gates.sh` hands every cargo, go and
+/// npm step to `scripts/heavy.py` itself (`heavy_run`, `hold-worktree`), so such a unit is behind the
+/// broker without any prefix.
+fn runs_gates_script(argv: &[String]) -> bool {
+    argv.iter()
+        .any(|word| word.replace('\\', "/").ends_with("scripts/gates.sh"))
+}
+
+/// How long a broker may keep this unit queued, in seconds; `None` when the unit does not run
+/// behind a broker. Decided from the same facts [`unit_argv`] uses, per unit: the configured prefix,
+/// else the default one for a cargo unit, else the gate script (which calls `heavy.py` without
+/// `--agent`, hence the long wait).
+fn unit_broker_wait(prefix: &[String], argv: &[String], worktree: &Path, unit: i64) -> Option<u64> {
+    if !prefix.is_empty() {
+        return Some(broker_queue_wait_secs(prefix));
+    }
+    if let Some(default) = default_broker_prefix(argv, worktree, unit) {
+        return Some(broker_queue_wait_secs(&default));
+    }
+    runs_gates_script(argv).then(|| broker_queue_wait_secs(&[]))
+}
+
+/// How many times in a row a unit whose broker gave up its queue wait (exit 75) goes back to the
+/// queue before it is failed as before, so a program that itself exits 75 cannot loop forever.
+pub const MAX_QUEUE_TIMEOUT_REQUEUES: u32 = 5;
 
 /// Holds a unit's weight and warm dirs; gives them back on drop, whatever path ended the unit.
 struct Reservation {
@@ -245,6 +320,8 @@ struct Reservation {
     /// Signalled by `POST /verify/cancel`; `run_unit` stops the runner when it fires.
     cancel: Arc<Notify>,
     weight: i64,
+    /// The unit runs behind a broker: it holds a `brokered_units` slot and no weight or cap slot.
+    brokered: bool,
     dirs: Vec<PathBuf>,
     /// The unit's share of the runs' budget; returned when the reservation drops.
     _admission: Option<VerifyGrant>,
@@ -271,8 +348,12 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         {
             let mut state = self.executor.lock();
-            state.used -= self.weight;
-            state.units = state.units.saturating_sub(1);
+            if self.brokered {
+                state.brokered_units = state.brokered_units.saturating_sub(1);
+            } else {
+                state.used -= self.weight;
+                state.units = state.units.saturating_sub(1);
+            }
             state.live.remove(&self.id);
             self.executor.cancels.remove(self.id);
             for dir in self.dirs.drain(..) {
@@ -346,6 +427,9 @@ impl Executor {
             cancels: crate::verify::cancel::Handles::default(),
             sweeping: AtomicBool::new(false),
             admission: OnceLock::new(),
+            broker_ceiling: broker_ceiling_for(
+                std::thread::available_parallelism().map_or(16, std::num::NonZeroUsize::get),
+            ),
         })
     }
 
@@ -464,7 +548,7 @@ impl Executor {
                 tracing::warn!(%error, "verify executor: cannot sweep vanished worktrees")
             }
         }
-        loop {
+        'queue: loop {
             let queued = match verify_runs::queued(&self.pool).await {
                 Ok(queued) => queued,
                 Err(error) => {
@@ -472,19 +556,67 @@ impl Executor {
                     break;
                 }
             };
+            // Which queued units run behind a broker, decided per unit from the facts `unit_argv`
+            // uses. The broker, not this executor, admits those: they skip the concurrent-unit
+            // cap, the executor's weight capacity and the shared book, and only `broker_ceiling`
+            // bounds how many wait inside the broker at once.
+            let brokered_ids: HashSet<i64> = queued
+                .iter()
+                .filter(|q| {
+                    unit_broker_wait(
+                        &self.config.broker_prefix,
+                        &q.argv,
+                        Path::new(&q.worktree),
+                        q.id,
+                    )
+                    .is_some()
+                })
+                .map(|q| q.id)
+                .collect();
             // Pick and reserve under one short lock, so two passes never overcommit.
-            let picked = {
+            let picked = 'pick: {
                 let mut state = self.lock();
                 // The global cap on concurrent units: the rest stay queued, never failed.
                 let max_units = self.limits.max_concurrent_units();
-                if state.units >= max_units {
+                let normal_open = state.units < max_units;
+                let broker_open = state.brokered_units < self.broker_ceiling;
+                if broker_open && !brokered_ids.is_empty() {
+                    // Everything fits behind the broker: `pick` only decides the order (priority,
+                    // aging, per-project fairness). A brokered unit starts before a local one.
+                    let candidates: Vec<Candidate> = queued
+                        .iter()
+                        .filter(|q| brokered_ids.contains(&q.id))
+                        .map(|q| Candidate {
+                            id: q.id,
+                            project: q.project_id.as_deref(),
+                            priority: q.priority,
+                            weight: 1,
+                            enqueued_ms: q.enqueued_ms,
+                        })
+                        .collect();
+                    if let Some(id) = verify_sched::pick(
+                        &candidates,
+                        i64::MAX,
+                        &state.last_start,
+                        now_ms(),
+                        aging_ms,
+                    ) {
+                        state.brokered_units += 1;
+                        let project = queued
+                            .iter()
+                            .find(|q| q.id == id)
+                            .and_then(|q| q.project_id.clone());
+                        break 'pick Some((id, 0, project, None, true));
+                    }
+                }
+                if !normal_open {
                     tracing::debug!(
                         running = state.units,
                         max_units,
                         queued = queued.len(),
                         "verify executor: at the concurrent-unit cap; units stay queued"
                     );
-                    break;
+                    break 'queue;
                 }
                 let capacity = self.capacity();
                 let book = self.admission.get();
@@ -499,6 +631,7 @@ impl Executor {
                 let charge = |weight: i64| weight.clamp(1, ceiling);
                 let candidates: Vec<Candidate> = queued
                     .iter()
+                    .filter(|q| !brokered_ids.contains(&q.id))
                     .map(|q| Candidate {
                         id: q.id,
                         project: q.project_id.as_deref(),
@@ -528,7 +661,7 @@ impl Executor {
                                 if grant.is_none() {
                                     // Lost the room to a run between the read and the take.
                                     book.set_verify_demand(true);
-                                    break;
+                                    break 'queue;
                                 }
                                 grant
                             }
@@ -536,7 +669,7 @@ impl Executor {
                         };
                         state.used += weight;
                         state.units += 1;
-                        Some((chosen.id, weight, chosen.project_id.clone(), grant))
+                        Some((chosen.id, weight, chosen.project_id.clone(), grant, false))
                     }
                     (None, Some(book)) => {
                         // Held back by the shared budget alone: hold the runs back in turn.
@@ -544,14 +677,14 @@ impl Executor {
                             free < own_free && pick(own_free, &state.last_start).is_some();
                         book.set_verify_demand(blocked);
                         if blocked {
-                            break;
+                            break 'queue;
                         }
                         None
                     }
                     (None, None) => None,
                 }
             };
-            let Some((id, weight, project, grant)) = picked else {
+            let Some((id, weight, project, grant, brokered)) = picked else {
                 break;
             };
             // Live BEFORE the claim makes the row `running`, so the reaper never sees it orphaned.
@@ -562,6 +695,7 @@ impl Executor {
                 cancel,
                 id,
                 weight,
+                brokered,
                 dirs: Vec::new(),
                 _admission: grant,
             };
@@ -794,11 +928,21 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
         Path::new(&claimed.worktree),
         claimed.id,
     );
-    let timeout_ms = if claimed.timeout_ms > 0 {
+    let mut timeout_ms = if claimed.timeout_ms > 0 {
         u64::try_from(claimed.timeout_ms).unwrap_or(u64::MAX)
     } else {
         executor.limits.unit_timeout_seconds().saturating_mul(1000)
     };
+    let broker_wait = unit_broker_wait(
+        &executor.config.broker_prefix,
+        &claimed.argv,
+        Path::new(&claimed.worktree),
+        claimed.id,
+    );
+    if let Some(wait) = broker_wait {
+        // Queue time inside the broker is not the unit's own run time (`broker_queue_wait_secs`).
+        timeout_ms = timeout_ms.saturating_add(wait.saturating_mul(1000));
+    }
     // Post-merge and idle-probe units run in the owner's integration checkout (queue gate); every
     // other unit measures a run's own worktree.
     let mode = match claimed.requested_by.as_str() {
@@ -847,6 +991,44 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             secs = outcome.duration.as_secs(),
             "verify executor: unit timed out"
         );
+    }
+    let timeouts = {
+        let mut state = executor.lock();
+        if broker_wait.is_some() && is_broker_queue_timeout(&outcome) {
+            let count = state.queue_timeouts.entry(claimed.id).or_insert(0);
+            *count += 1;
+            *count
+        } else {
+            state.queue_timeouts.remove(&claimed.id);
+            0
+        }
+    };
+    if timeouts > MAX_QUEUE_TIMEOUT_REQUEUES {
+        executor.lock().queue_timeouts.remove(&claimed.id);
+        tracing::warn!(
+            id = claimed.id,
+            "verify executor: broker queue timeouts exhausted; surfacing the exit code"
+        );
+    } else if timeouts > 0 {
+        // The broker's queue wait ran out before it admitted the unit: nothing was measured, and
+        // the unit was never at fault. Back to the queue (keeping its place and its retry budget)
+        // rather than an errored row, up to `MAX_QUEUE_TIMEOUT_REQUEUES` times in a row.
+        match verify_runs::requeue_queue_timeout(&executor.writes(), claimed.id).await {
+            Ok(true) => {
+                tracing::warn!(
+                    id = claimed.id,
+                    "verify executor: broker queue timeout; unit requeued"
+                );
+                drop(reservation);
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                %error,
+                id = claimed.id,
+                "verify executor: cannot requeue a broker queue timeout"
+            ),
+        }
     }
     if let Some(reason) = infra_reason(&outcome) {
         // An infrastructure failure measured nothing about the code: not red, no fix round. It goes
@@ -1456,6 +1638,22 @@ mod tests {
     }
 
     #[test]
+    fn exit_75_is_errored_through_a_broker_and_failed_without_one() {
+        // Ticket #416: a queue timeout measured nothing, so it must not be cached as failed.
+        assert_eq!(
+            status_of(&outcome(Some(BROKER_QUEUE_TIMEOUT_EXIT), false, None), true),
+            (verify_runs::STATUS_ERRORED, Some(75))
+        );
+        assert_eq!(
+            status_of(
+                &outcome(Some(BROKER_QUEUE_TIMEOUT_EXIT), false, None),
+                false
+            ),
+            (verify_runs::STATUS_FAILED, Some(75))
+        );
+    }
+
+    #[test]
     fn exit_127_through_the_broker_stays_failed() {
         // A wrapped program that is not found is the unit's own failure, not the broker's.
         assert_eq!(
@@ -1490,6 +1688,249 @@ mod tests {
 
         assert_eq!(state.status, verify_runs::STATUS_ERRORED);
         assert_eq!(state.exit_code, Some(i64::from(BROKER_SPAWN_FAILED_EXIT)));
+    }
+
+    /// An executor behind a stand-in broker that runs `script` (whatever argv follows is ignored).
+    async fn brokered_executor(
+        script: &str,
+        root: &Path,
+        book: Option<&Arc<AdmissionBook>>,
+    ) -> Arc<Executor> {
+        let config = VerifyConfig {
+            capacity: 1,
+            max_concurrent_units: 1,
+            broker_prefix: strings(&["sh", "-c", script, "broker"]),
+            ..VerifyConfig::default()
+        };
+        let mut ex = Executor::new(test_pool().await, config, Some(root.to_path_buf()));
+        if let Some(book) = book {
+            ex.share_budget(Arc::clone(book));
+        }
+        // Sole owner here, so the ceiling can be lowered for the test.
+        Arc::get_mut(&mut ex).expect("sole owner").broker_ceiling = 8;
+        ex
+    }
+
+    #[tokio::test]
+    async fn behind_a_broker_units_ignore_the_cap_the_weight_and_the_shared_book() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        // The runs hold the whole shared budget: without a broker no unit could start.
+        let book = private_book(1);
+        assert!(matches!(book.request(1, "a", 1), Poll::Granted { .. }));
+        let ex = brokered_executor("sleep 1", root.path(), Some(&book)).await;
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(
+                ex.submit(request(wt.path(), &["git", "--version"], None, 1))
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        // max_concurrent_units is 1 and capacity is 1, yet all three are handed to the broker.
+        assert_eq!(ex.start_ready().await, 3);
+        assert_eq!(book.free(), 0, "the shared book was not drawn");
+        assert!(!book.snapshot().verify_demand, "no demand is raised either");
+        for id in ids {
+            assert_eq!(
+                wait_terminal(&ex, id).await.status,
+                verify_runs::STATUS_PASSED
+            );
+        }
+        assert_eq!(ex.used_weight(), 0, "every reservation balanced");
+        assert_eq!(ex.lock().units, 0);
+    }
+
+    #[tokio::test]
+    async fn behind_a_broker_the_safety_ceiling_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let mut ex = brokered_executor("sleep 1", root.path(), None).await;
+        Arc::get_mut(&mut ex).expect("sole owner").broker_ceiling = 2;
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(
+                ex.submit(request(wt.path(), &["git", "--version"], None, 0))
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        assert_eq!(ex.start_ready().await, 2);
+        let third = ex.get(ids[2]).await.unwrap().unwrap();
+        assert_eq!(third.status, verify_runs::STATUS_QUEUED);
+        wait_terminal(&ex, ids[0]).await;
+        wait_terminal(&ex, ids[1]).await;
+        assert_eq!(ex.start_ready().await, 1, "a freed slot admits the next");
+        wait_terminal(&ex, ids[2]).await;
+    }
+
+    #[tokio::test]
+    async fn a_broker_queue_timeout_requeues_the_unit() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = brokered_executor("exit 75", root.path(), None).await;
+        let id = ex
+            .submit(request(wt.path(), &["git", "--version"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(ex.start_ready().await, 1);
+        let state = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let state = ex.get(id).await.unwrap().unwrap();
+                if state.status != verify_runs::STATUS_RUNNING {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the unit did not leave running");
+        assert_eq!(state.status, verify_runs::STATUS_QUEUED);
+        assert_eq!(state.exit_code, None);
+        assert_eq!(state.interruptions, 0, "a queue timeout spends no retry");
+    }
+
+    #[test]
+    fn the_broker_ceiling_and_queue_wait() {
+        assert_eq!(broker_ceiling_for(8), 16);
+        assert_eq!(broker_ceiling_for(0), 1);
+        let agent = strings(&["python", "heavy.py", "--agent", "x", "--"]);
+        assert_eq!(broker_queue_wait_secs(&agent), 540);
+        let caller = strings(&["python", "heavy.py", "--"]);
+        assert_eq!(broker_queue_wait_secs(&caller), 3600);
+        assert!(is_broker_queue_timeout(&outcome(Some(75), false, None)));
+        assert!(!is_broker_queue_timeout(&outcome(Some(76), false, None)));
+        assert!(!is_broker_queue_timeout(&outcome(Some(75), true, None)));
+    }
+
+    /// Waits until the row leaves `running` (it may come back `queued`).
+    async fn leave_running(ex: &Arc<Executor>, id: i64) -> State {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let state = ex.get(id).await.unwrap().unwrap();
+                if state.status != verify_runs::STATUS_RUNNING {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the unit did not leave running")
+    }
+
+    #[test]
+    fn a_unit_is_brokered_by_the_prefix_the_default_broker_or_the_gate_script() {
+        let wt = tempfile::tempdir().unwrap();
+        let cargo = strings(&["cargo", "clippy"]);
+        let gates = strings(&["bash", "scripts/gates.sh", "core"]);
+        let git = strings(&["git", "--version"]);
+        let none: Vec<String> = Vec::new();
+        // No broker script in the worktree: only the gate script reaches a broker.
+        assert_eq!(unit_broker_wait(&none, &cargo, wt.path(), 1), None);
+        assert_eq!(unit_broker_wait(&none, &git, wt.path(), 1), None);
+        assert_eq!(unit_broker_wait(&none, &gates, wt.path(), 1), Some(3600));
+        let windows_gates = strings(&["bash", "C:\\work\\scripts\\gates.sh", "core"]);
+        assert_eq!(
+            unit_broker_wait(&none, &windows_gates, wt.path(), 1),
+            Some(3600)
+        );
+        // The worktree ships the broker: a cargo unit gets the default prefix (with `--agent`).
+        std::fs::create_dir_all(wt.path().join("scripts")).unwrap();
+        std::fs::write(wt.path().join("scripts").join("heavy.py"), "").unwrap();
+        assert_eq!(unit_broker_wait(&none, &cargo, wt.path(), 1), Some(540));
+        assert_eq!(
+            unit_broker_wait(&none, &git, wt.path(), 1),
+            None,
+            "not a cargo unit"
+        );
+        // A configured prefix covers every unit.
+        let prefix = strings(&["python", "heavy.py", "--"]);
+        assert_eq!(unit_broker_wait(&prefix, &git, wt.path(), 1), Some(3600));
+    }
+
+    #[tokio::test]
+    async fn a_brokered_unit_skips_the_cap_while_a_local_one_in_the_same_executor_keeps_it() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(wt.path().join("scripts")).unwrap();
+        // A stand-in gate script: `sh scripts/gates.sh <area>` is brokered without any prefix.
+        std::fs::write(wt.path().join("scripts").join("gates.sh"), "sleep 1\n").unwrap();
+        let config = VerifyConfig {
+            capacity: 1,
+            max_concurrent_units: 1,
+            ..VerifyConfig::default()
+        };
+        let ex = Executor::new(test_pool().await, config, Some(root.path().to_path_buf()));
+        // The executor's own cap is full, so a local unit cannot start.
+        ex.lock().units = 1;
+        let local = ex
+            .submit(request(wt.path(), &["git", "--version"], None, 1))
+            .await
+            .unwrap()
+            .id;
+        let mut gated = Vec::new();
+        for area in ["core", "shell"] {
+            gated.push(
+                ex.submit(request(
+                    wt.path(),
+                    &["sh", "scripts/gates.sh", area],
+                    None,
+                    1,
+                ))
+                .await
+                .unwrap()
+                .id,
+            );
+        }
+        assert_eq!(
+            ex.start_ready().await,
+            2,
+            "both gate units pass the full cap"
+        );
+        assert_eq!(ex.lock().brokered_units, 2);
+        assert_eq!(ex.used_weight(), 0, "a brokered unit holds no weight");
+        assert_eq!(status_of_unit(&ex, local).await, verify_runs::STATUS_QUEUED);
+        for id in gated {
+            wait_terminal(&ex, id).await;
+        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while ex.lock().brokered_units != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the brokered slots were not given back");
+        assert_eq!(ex.lock().units, 1, "the local cap slot is untouched");
+        // Once the cap frees up, the local unit starts as before.
+        ex.lock().units = 0;
+        assert_eq!(ex.start_ready().await, 1);
+        wait_terminal(&ex, local).await;
+    }
+
+    #[tokio::test]
+    async fn broker_queue_timeout_requeues_are_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let ex = brokered_executor("exit 75", root.path(), None).await;
+        let id = ex
+            .submit(request(wt.path(), &["git", "--version"], None, 0))
+            .await
+            .unwrap()
+            .id;
+        for round in 1..=MAX_QUEUE_TIMEOUT_REQUEUES {
+            assert_eq!(ex.start_ready().await, 1, "round {round}");
+            let state = leave_running(&ex, id).await;
+            assert_eq!(state.status, verify_runs::STATUS_QUEUED, "round {round}");
+        }
+        // The next exit 75 is past the bound: the unit ends instead of looping for ever.
+        assert_eq!(ex.start_ready().await, 1);
+        let state = leave_running(&ex, id).await;
+        assert_ne!(state.status, verify_runs::STATUS_QUEUED);
+        assert_ne!(state.status, verify_runs::STATUS_PASSED);
+        assert_eq!(state.interruptions, 0);
     }
 
     #[tokio::test]

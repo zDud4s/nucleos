@@ -956,6 +956,12 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
     the waiter, with its own pid and creation time, BEFORE its queue entry is removed; if the
     queue entry cannot be removed the held record is taken back, so the two never coexist. The
     waiter sees both on its next lock-free poll. Returns how many were granted."""
+    if dyn and hc.any_suspended(held_ents):
+        return 0  # the pressure guard froze a held job: nothing more is admitted
+    if dyn and hc.settle_s() > 0:
+        # Dynamic mode settles between every pair of admissions, and a follower is one: the head
+        # alone is granted here (2026-11-29). With the window off (SETTLE_S=0) a batch still runs.
+        return 0
     hw = _wait_mod()
     held_dir = directory / "held"
     limit = int(_env_float("NUCLEOS_HEAVY_BATCH_MAX", float(BATCH_MAX)))
@@ -987,7 +993,10 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
                 ok, adm = hc.dynamic_fit(n, p, 0.0, hc.dynamic_max_jobs(p), True, disk=dk,
                                          held_pred_cores=hc.held_pred_cores(reserve),
                                          head_cls=r.get("cls"),
-                                         suites_held=hc.held_suites(reserve))
+                                         suites_held=hc.held_suites(reserve),
+                                         reserved_mb=hc.held_reserved_mb(reserve),
+                                         head_pred_mem_mb=r.get("pred_mem_mb"),
+                                         head_pred_cores=r.get("pred_cores"))
             except Exception:
                 break
             if not ok:
@@ -1042,6 +1051,88 @@ def _grant_followers(hc, directory: Path, order: list, held_n: int, held_w: int,
     return granted
 
 
+# Why the queue head was refused, when a later waiter may still go ahead of it: it waits on a
+# count (the full-suite cap) or on the disk, neither of which a job of another kind makes worse.
+BYPASS_HEAD_WHY = frozenset({"suite_cap", "disk"})
+
+
+def _bypass_candidate(hc, order: list, name: str) -> bool:
+    """Whether the queue entry `name` is the first entry of `order` that is not a full suite and
+    is not the head: the only waiter that may go ahead of a head held by the suite cap. A pure
+    look at the queue listing, cheap enough for the lock-free poll. Never raises."""
+    try:
+        if not order or not hc.is_suite_class(order[0][1].get("cls")):
+            return False  # a non-suite head is simply the head: nobody goes ahead of it
+        for i, (f, r) in enumerate(order):
+            if hc.is_suite_class(r.get("cls")):
+                continue
+            return i > 0 and f.name == name
+    except Exception:
+        pass
+    return False
+
+
+def _bypass_head(hc, order: list, held_ents: list, pr: dict | None, dk: dict | None,
+                 since: float) -> tuple[int | None, list[str]]:
+    """Recompute the head's own decision and say whether a waiter may go ahead of it:
+    (head pid, []) when the head is refused ONLY for a reason in BYPASS_HEAD_WHY and would fit
+    with those lifted, else (None, why-list) with the head's reasons. dynamic_fit returns at the
+    suite cap or disk rule before it looks at RAM, cores or the settle window, so the head is
+    asked again with the cap and disk lifted: a head that then still fails (ram, idle, settle,
+    ceiling, suspended) keeps the strict order. Never raises."""
+    try:
+        head = order[0][1]
+        recs = [r for _, r in held_ents]
+        held_w = sum(int(r.get("weight") or 1) for r in recs)
+        static_fit = held_w + int(head.get("weight") or 1) <= capacity()
+        common = dict(
+            held_pred_cores=hc.held_pred_cores(held_ents), head_cls=head.get("cls"),
+            reserved_mb=hc.held_reserved_mb(held_ents),
+            head_pred_mem_mb=head.get("pred_mem_mb"), head_pred_cores=head.get("pred_cores"),
+            suspended=hc.any_suspended(held_ents))
+        ceiling = hc.dynamic_max_jobs(pr)
+        ok, adm = hc.dynamic_fit(len(recs), pr, since, ceiling, static_fit, disk=dk,
+                                 suites_held=hc.held_suites(held_ents), **common)
+        if ok:
+            return None, ["head_fits"]
+        why = [str(w) for w in adm.get("why") or []]
+        if not why or not set(why) <= BYPASS_HEAD_WHY:
+            return None, why
+        ok, adm = hc.dynamic_fit(len(recs), pr, since, ceiling, static_fit, disk=None,
+                                 suites_held=0, **common)
+        if not ok:
+            return None, [str(w) for w in adm.get("why") or []]
+        return int(head["pid"]), []
+    except Exception:
+        return None, ["head_unknown"]
+
+
+def _note_wait_why(directory: Path, qfile: Path, rec: dict, why: list) -> bool:
+    """Write the refusal reasons into this waiter's own queue entry (`wait_why`), so status can
+    say why it waits. Call under the Mutex, which every grant also holds: the entry cannot be
+    taken and resurrected between the stat and the replace. The replacement keeps the entry's
+    name and mtime (status reads the waiting age from it). The tmp lives outside queue/, where
+    it would read as an entry, under a `.held-<pid>[.tag].tmp` name the stale-tmp sweep knows. False
+    when nothing was written (a reader holding the file open on Windows: the next poll
+    retries). Never raises."""
+    tmp = Path(directory) / f".held-{os.getpid()}.why.tmp"
+    created = False
+    try:
+        st = qfile.stat()
+        created = True
+        tmp.write_text(json.dumps(dict(rec, wait_why=list(why))), encoding="utf-8")
+        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        os.replace(tmp, qfile)
+        return True
+    except OSError:
+        if created:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        return False
+
+
 def acquire_token(directory: Path, rec: dict, wait_cap: float,
                   arrival_ns: int | None = None, light=None) -> tuple[bool, float]:
     """Queue, wait for the head position and room, then hold. Returns (admitted, waited_s).
@@ -1081,6 +1172,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
     bo = hw.Backoff(poll * 0.4, poll * 2.0) if hw is not None else None
     g = None
     own_torn = 0  # consecutive lock-free polls on which my own queue file did not parse
+    last_why = None  # the refusal reasons last written into my queue entry
     try:
         with Mutex(directory):
             queue_dir.mkdir(parents=True, exist_ok=True)
@@ -1091,6 +1183,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
         last_pos = 1
         while True:
             position = 0
+            cand = False  # first non-suite waiter behind a head the suite cap holds back
             if shadow is not None:
                 shadow.tick()
             # Lock-free look first: a waiter that is not the head, or a head that does not
@@ -1127,7 +1220,11 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                             own_torn += 1
                             need = own_torn > 3
                     elif lpos > 1:
-                        need = False
+                        # Only the bypass candidate looks further: it may be admitted ahead of
+                        # a head held by the suite cap, so it decides on every poll.
+                        cand = bool(dyn and hc is not None
+                                    and _bypass_candidate(hc, lorder, qfile.name))
+                        need = cand
                     elif shadow is None and not dyn:
                         lheld = sum(int(r.get("weight") or 1) for _, r in
                                     _entries(held_dir, reap=False, alive=_alive_c))
@@ -1142,7 +1239,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
             # sleep to prime its CPU sample). A fresh shared sample (probe.json) is reused by
             # anyone, so a new head decides on this very poll; only a waiter that was the head
             # on the previous poll takes a new one, and only when it may need it.
-            pr, probed = (_poll_probe(hc, directory, last_pos <= 1) if dyn and need
+            pr, probed = (_poll_probe(hc, directory, last_pos <= 1 or cand) if dyn and need
                           else (None, False))
             dk = (_disk_sample(hc, directory, force=lqueued > 1) if probed else None)
             with (Mutex(directory) if need else _NoMutex()) as mx:
@@ -1160,6 +1257,9 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                     # Only the head is held by the disk rule; a head that dropped off position 1
                     # must not keep showing the disk reason on the wait line.
                     hold = None
+                # Re-checked on the order read under the Mutex (the lock-free one may be stale).
+                bypass_pos = bool(cand and dyn and position > 1
+                                  and _bypass_candidate(hc, order, qfile.name))
                 if position == 0 and (g := _granted(held_dir, me, rec, qfile.name)) is not None:
                     # Admitted on my behalf (batch grant) and the lock-free look could not read
                     # my held record: re-queueing would double the claim.
@@ -1173,11 +1273,12 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                     qfile.parent.mkdir(parents=True, exist_ok=True)
                     held_dir.mkdir(parents=True, exist_ok=True)
                     qfile.write_text(json.dumps(rec), encoding="utf-8")
-                elif position == 1:
+                elif position == 1 or bypass_pos:
                     static_fit = held + rec["weight"] <= capacity()
                     if shadow is not None:
                         shadow.observe(held_recs, static_fit)
                     fit = static_fit
+                    bp, blocked, why_now = None, False, None
                     if dyn and not probed:
                         # Just reached the head: no fresh probe yet, decide on the next poll.
                         fit = False
@@ -1190,25 +1291,47 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                 since = float("inf")
                             # Held records at weight 1 are past their compile (test phase):
                             # their predicted share is no longer pending.
-                            # The class prediction is a p90 of per-run p90s (25 cores for a
-                            # core test, whose median run averages ~1): taken at face value it
-                            # empties a 32-thread machine with two jobs. Measured 2026-11-15
-                            # (log.jsonl): nextest runs ~20% slower with 4 held than alone, so
-                            # NUCLEOS_HEAVY_PRED_CORES_FACTOR (default 0.3) discounts it.
-                            held_pred = hc.held_pred_cores(held_ents)
-                            fit, adm = hc.dynamic_fit(len(held_recs), pr, since,
-                                                      hc.dynamic_max_jobs(pr), static_fit,
-                                                      disk=dk, held_pred_cores=held_pred,
-                                                      head_cls=rec.get("cls"),
-                                                      suites_held=hc.held_suites(held_ents))
+                            # Pending cores and RAM of what is already held are reserved in full
+                            # (factor 1.0, summed with the probe's busy; fading over RAMP_S):
+                            # 8 jobs once got in within 22 s on a probe that still showed their
+                            # room as free (2026-11-29). NUCLEOS_HEAVY_PRED_CORES_FACTOR tunes it.
+                            if bypass_pos:
+                                # Ahead of the head only when the head waits on the suite cap
+                                # or the disk alone (its own refusal is recomputed here).
+                                bp, bp_why = _bypass_head(hc, order, held_ents, pr, dk, since)
+                                blocked = bp is None
+                                if blocked:
+                                    why_now = ["behind_head"] + bp_why
+                            if blocked:
+                                fit, adm = False, None
+                            else:
+                                held_pred = hc.held_pred_cores(held_ents)
+                                fit, adm = hc.dynamic_fit(
+                                    len(held_recs), pr, since, hc.dynamic_max_jobs(pr),
+                                    static_fit, disk=dk, held_pred_cores=held_pred,
+                                    head_cls=rec.get("cls"),
+                                    suites_held=hc.held_suites(held_ents),
+                                    reserved_mb=hc.held_reserved_mb(held_ents),
+                                    head_pred_mem_mb=rec.get("pred_mem_mb"),
+                                    head_pred_cores=rec.get("pred_cores"),
+                                    suspended=hc.any_suspended(held_ents))
+                                if bp is not None and isinstance(adm, dict):
+                                    adm["bypass_of"] = bp  # the head this admission went ahead of
                         except Exception:
-                            fit, adm = static_fit, None
+                            fit, adm = (False, None) if bypass_pos else (static_fit, None)
                         # Why the head is waiting, for the 30 s stderr line below.
                         hold = None
                         if not fit and adm and adm.get("rule") == "disk":
                             hold = adm.get("disk_busy_pct")
                         elif not fit and adm and adm.get("rule") == "suite_cap":
                             hold = f"suite cap {adm.get('suites_held')}/{adm.get('suite_cap')}"
+                        elif not fit and adm and adm.get("rule") == "suspended":
+                            hold = "a held job is suspended (memory pressure)"
+                        if not fit and why_now is None and adm:
+                            why_now = [str(w) for w in adm.get("why") or []]
+                        if why_now is not None and why_now != last_why:
+                            if _note_wait_why(directory, qfile, rec, why_now):
+                                last_why = why_now
                         if fit and adm:
                             rec["adm"] = adm
                         if not fit and adm:
@@ -1238,10 +1361,11 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                             queued = False
                             admitted = True
                             try:
-                                _grant_followers(
-                                    hc, directory, order, len(held_recs) + 1,
-                                    held + int(rec["weight"]), dyn and probed, pr, dk,
-                                    list(held_ents) + [(held_dir / str(me), rec)])
+                                if not bypass_pos:  # order[1:] is not behind a bypassing waiter
+                                    _grant_followers(
+                                        hc, directory, order, len(held_recs) + 1,
+                                        held + int(rec["weight"]), dyn and probed, pr, dk,
+                                        list(held_ents) + [(held_dir / str(me), rec)])
                             except Exception:
                                 pass  # the head is admitted either way
                             mx.mark("batch")
@@ -1301,13 +1425,14 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                     admitted = True
                     return True, time.time() - t0
                 sys.stderr.write(
-                    f"heavy: in queue for {int(now - t0)}s (position {position}); nothing was "
+                    f"heavy: QUEUE TIMEOUT (exit {EXIT_QUEUE_TIMEOUT}, infra, retryable, not a build or "
+                    f"test failure): in queue for {int(now - t0)}s (position {position}); nothing was "
                     "compiled - try again, re-run with the Bash tool timeout set to 600000\n")
                 return False, now - t0
             if now - last_report >= 30:
                 last_report = now
                 sys.stderr.write(_wait_line(now - t0, position, hold))
-            time.sleep(bo.next(head=position <= 1) if bo is not None else poll)
+            time.sleep(bo.next(head=position <= 1 or cand) if bo is not None else poll)
     finally:
         if queued:
             try:
@@ -1333,7 +1458,8 @@ def _sweep_held_tmp(directory: Path) -> None:
     try:
         for p in Path(directory).glob(".held-*.tmp"):
             try:
-                pid = int(p.name[len(".held-"):-len(".tmp")])
+                # `.held-<pid>.tmp` (drop) or `.held-<pid>.<tag>.tmp` (own-record updates).
+                pid = int(p.name[len(".held-"):-len(".tmp")].split(".")[0])
             except ValueError:
                 continue
             try:
@@ -2349,6 +2475,10 @@ def _watch_stall(proc, job, in_job: bool, stats: dict, limit: float, stop,
         now = time.monotonic()
         slept = now - tick > interval + 60
         tick = now
+        if stats.get("suspended"):
+            # Frozen by the pressure guard: no CPU is expected, and the clock restarts at thaw.
+            last_cpu, since = cpu, now
+            continue
         if (cpu is None or cpu != last_cpu or slept
                 or _cargo_still_building(stats.get("progress") or {})):
             last_cpu, since = cpu, now
@@ -2362,6 +2492,326 @@ def _watch_stall(proc, job, in_job: bool, stats: dict, limit: float, stop,
         if proc.poll() is None:
             terminate_tree(job if in_job else None, proc, group=group)
         return
+
+
+def _update_own_held(directory: Path, me_ctime, fields: dict) -> bool:
+    """Merge `fields` into this process's own `held/<pid>` record, atomically and under the Mutex
+    (drop_token_weight rewrites the same file). Never creates a record: it needs the one this
+    very process wrote (same pid and creation time). The replacement keeps the original's
+    mtime/atime, because the settle window and status read the admission time from it. Never
+    raises; False when nothing was written."""
+    # Its own tmp name (not drop_token_weight's `.held-<pid>.tmp`), and only a tmp this call
+    # wrote is ever unlinked: a Mutex timeout must not delete the other writer's file.
+    tmp = Path(directory) / f".held-{os.getpid()}.upd.tmp"
+    created = False
+    try:
+        with Mutex(directory, 1.0):
+            path = Path(directory) / "held" / str(os.getpid())
+            rec = json.loads(path.read_text(encoding="utf-8"))
+            if rec.get("pid") != os.getpid() or rec.get("ctime") != me_ctime:
+                return False
+            rec.update(fields)
+            created = True
+            tmp.write_text(json.dumps(rec), encoding="utf-8")
+            st = path.stat()
+            os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+            os.replace(tmp, path)
+            return True
+    except BaseException as exc:
+        if created:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        if not isinstance(exc, Exception):
+            raise
+        return False
+
+
+HELD_PEAK_S = 2.0
+
+# ---------------------------------------------------------------- runtime pressure guard
+# Windows only. Each wrapper watches the machine's free RAM from the 2 s held-record thread.
+# Below the admission floor the NEWEST running held job is frozen (NtSuspendProcess on every
+# process of its job object); the OLDEST frozen one thaws once free RAM has stayed above
+# floor + 4 GB for 2 ticks; below floor/2 for 10 s on end the newest held job is killed
+# (exit 75, "retry"). The decision is a pure function of the held records, so every wrapper
+# reaches the same verdict and only the wrapper it names acts. NUCLEOS_HEAVY_GUARD=0 turns the
+# guard and the below-normal start priority off.
+
+PRESSURE_RESUME_MARGIN_MB = 4096.0
+PRESSURE_RESUME_TICKS = 2
+PRESSURE_CRITICAL_S = 10.0
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+
+
+def pressure_guard_enabled() -> bool:
+    """The guard (and the below-normal priority of brokered children) runs on Windows unless
+    NUCLEOS_HEAVY_GUARD is 0."""
+    return os.name == "nt" and os.environ.get("NUCLEOS_HEAVY_GUARD", "1").strip() != "0"
+
+
+def _held_order(rec: dict) -> tuple[float, int]:
+    at = rec.get("admitted_at")
+    try:
+        pid = int(rec.get("pid"))
+    except (TypeError, ValueError):
+        pid = 0
+    return (float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0, pid)
+
+
+def _max_frozen_s() -> float:
+    """How long a job may stay frozen (NUCLEOS_HEAVY_MAX_FROZEN_S, default 180)."""
+    try:
+        return float(os.environ.get("NUCLEOS_HEAVY_MAX_FROZEN_S", "180"))
+    except ValueError:
+        return 180.0
+
+
+def pressure_decide(me: int, held: list, avail_mb: float, floor_mb: float, state: dict,
+                    now: float, tick_s: float = 2.0) -> str:
+    """What the wrapper of pid `me` must do on this tick: "suspend", "resume", "kill" or "".
+    `held` are the held records (admission time in `admitted_at`, `suspended` epoch while
+    frozen); `state` is this wrapper's own memory (resume ticks, critical timer), updated here,
+    so call it once per tick whatever the answer.
+
+    - kill: free RAM below floor/2 for PRESSURE_CRITICAL_S continuously (the timer restarts when
+      the newest held job changes, so one kill never cascades into the next at once); the newest
+      held job, frozen or not, is the one.
+    - suspend: free RAM below the floor; the newest NON-suspended job, only while another job
+      still runs (the oldest is never frozen, or an outside memory hog could freeze everything
+      for good), and no freeze is already less than one tick old machine-wide.
+    - resume: free RAM above floor + PRESSURE_RESUME_MARGIN_MB for PRESSURE_RESUME_TICKS ticks;
+      the oldest frozen job (by admission). Since only that wrapper acts, one thaw per tick.
+    - resume regardless of RAM: the oldest frozen job when no running job is left to free
+      memory, or once it has been frozen NUCLEOS_HEAVY_MAX_FROZEN_S; past that time it is
+      killed instead when free RAM is still under the floor.
+    Only guarded records (`"guarded": true`, written by a wrapper that runs a PressureGuard)
+    take part: an unguarded wrapper could never act on a verdict naming it."""
+    recs = sorted((r for r in held if isinstance(r, dict) and r.get("pid") is not None
+                   and r.get("guarded")), key=_held_order)
+    if not recs:
+        return ""
+    newest = int(recs[-1]["pid"])
+    if avail_mb < floor_mb / 2:
+        if state.get("crit_for") != newest or state.get("crit_since") is None:
+            state["crit_for"], state["crit_since"] = newest, now
+    else:
+        state["crit_for"], state["crit_since"] = None, None
+    crit = state.get("crit_since") is not None and now - state["crit_since"] >= PRESSURE_CRITICAL_S
+    if avail_mb > floor_mb + PRESSURE_RESUME_MARGIN_MB:
+        state["ok_ticks"] = state.get("ok_ticks", 0) + 1
+    else:
+        state["ok_ticks"] = 0
+    if crit:
+        return "kill" if newest == me else ""
+    active = [r for r in recs if not r.get("suspended")]
+    frozen = [r for r in recs if r.get("suspended")]
+    if frozen and int(frozen[0]["pid"]) == me:
+        if not active:
+            return "resume"  # nothing runs: waiting for RAM would freeze it for good
+        at = frozen[0]["suspended"]
+        if (isinstance(at, (int, float)) and not isinstance(at, bool)
+                and now - float(at) >= _max_frozen_s()):
+            return "resume" if avail_mb >= floor_mb else "kill"
+    if avail_mb < floor_mb:
+        stamps = [float(r["suspended"]) for r in recs
+                  if isinstance(r.get("suspended"), (int, float))
+                  and not isinstance(r.get("suspended"), bool)]
+        fresh = bool(stamps) and now - max(stamps) < tick_s
+        if len(active) >= 2 and int(active[-1]["pid"]) == me and not fresh:
+            return "suspend"
+        return ""
+    if state["ok_ticks"] >= PRESSURE_RESUME_TICKS:
+        if frozen and int(frozen[0]["pid"]) == me:
+            return "resume"
+    return ""
+
+
+class _WinProcOps:
+    """The Windows calls of the guard: the pids of a job object and NtSuspendProcess /
+    NtResumeProcess on one pid. Each returns a falsy value on failure and never raises."""
+
+    PROCESS_SUSPEND_RESUME = 0x0800
+    MAX_PIDS = 4096
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self._ct = ctypes
+        self._wt = wintypes
+        self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._nt = ctypes.WinDLL("ntdll")
+        self._k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self._k32.OpenProcess.restype = wintypes.HANDLE
+        self._k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._k32.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p]
+        self._k32.QueryInformationJobObject.restype = wintypes.BOOL
+        for name in ("NtSuspendProcess", "NtResumeProcess"):
+            fn = getattr(self._nt, name)
+            fn.argtypes = [wintypes.HANDLE]
+            fn.restype = ctypes.c_long
+
+    def job_pids(self, job) -> list[int]:
+        ct, wt = self._ct, self._wt
+
+        class PIDLIST(ct.Structure):  # JOBOBJECT_BASIC_PROCESS_ID_LIST
+            _fields_ = [("NumberOfAssignedProcesses", wt.DWORD),
+                        ("NumberOfProcessIdsInList", wt.DWORD),
+                        ("ProcessIdList", ct.c_size_t * self.MAX_PIDS)]
+
+        try:
+            info = PIDLIST()
+            # JobObjectBasicProcessIdList = 3. ERROR_MORE_DATA still fills the list.
+            self._k32.QueryInformationJobObject(job, 3, ct.byref(info), ct.sizeof(info), None)
+            n = min(int(info.NumberOfProcessIdsInList), self.MAX_PIDS)
+            return [int(info.ProcessIdList[i]) for i in range(n)]
+        except Exception:
+            return []
+
+    def _apply(self, fn_name: str, pid: int) -> bool:
+        try:
+            h = self._k32.OpenProcess(self.PROCESS_SUSPEND_RESUME, False, int(pid))
+            if not h:
+                return False
+            try:
+                return getattr(self._nt, fn_name)(h) >= 0
+            finally:
+                self._k32.CloseHandle(h)
+        except Exception:
+            return False
+
+    def suspend(self, pid: int) -> bool:
+        return self._apply("NtSuspendProcess", pid)
+
+    def resume(self, pid: int) -> bool:
+        return self._apply("NtResumeProcess", pid)
+
+
+class PressureGuard:
+    """The per-wrapper side of the guard: one `tick()` per held-record refresh. Everything that
+    touches the machine is injected (`ops`: job_pids/suspend/resume, `read_mem`: probe dict,
+    `read_held`: held records, `update_held`: merge fields into the own record, `terminate`,
+    `clock`), so the decisions are testable without processes. Never raises out of tick()."""
+
+    def __init__(self, directory: Path, job, proc, stats: dict, me_ctime=None, *, ops=None,
+                 read_mem=None, read_held=None, update_held=None, terminate=None,
+                 clock=time.time, floor=None, me: int | None = None) -> None:
+        self.directory = Path(directory)
+        self.job, self.proc, self.stats = job, proc, stats
+        self.me = os.getpid() if me is None else me
+        self.ops = ops if ops is not None else _WinProcOps()
+        self.read_mem = read_mem or (lambda: _cost_mod().probe())
+        self.read_held = read_held or (lambda: [
+            r for _, r in _entries(self.directory / "held", reap=False, alive=_alive_c)])
+        self.update_held = update_held or (
+            lambda fields: _update_own_held(self.directory, me_ctime, fields))
+        self.terminate = terminate or (lambda: terminate_tree(job, proc))
+        self.clock = clock
+        self.floor = floor or (lambda p: _cost_mod().min_avail_mb(p))
+        self.state: dict = {}
+        self.frozen: set[int] = set()
+        self.suspended = False
+        self.recorded = True  # whether the own held record shows the current suspended state
+        self.since = 0.0
+        self.killed = False
+
+    def _record(self, value) -> None:
+        self.recorded = bool(self.update_held({"suspended": value}))
+
+    def _freeze_new(self) -> int:
+        n = 0
+        for pid in self.ops.job_pids(self.job):
+            if pid not in self.frozen and self.ops.suspend(pid):
+                self.frozen.add(pid)
+                n += 1
+        return n
+
+    def tick(self) -> str:
+        try:
+            return self._tick()
+        except Exception:
+            return ""
+
+    def _tick(self) -> str:
+        if self.killed:
+            return ""  # one kill, one PRESSURE line: the tree is already being terminated
+        p = self.read_mem()
+        avail = float(p["avail_mb"])
+        floor = float(self.floor(p))
+        now = self.clock()
+        act = pressure_decide(self.me, self.read_held(), avail, floor, self.state, now)
+        if act == "kill":
+            self.killed = True
+            self.stats["pressure"] = True
+            self.stats["suspended"] = False
+            try:
+                sys.stderr.write(
+                    f"heavy: PRESSURE: free RAM {avail:.0f} MB, floor {floor:.0f} MB (critical for "
+                    f"{PRESSURE_CRITICAL_S:g}s, or frozen too long); killing this job, exit "
+                    f"{EXIT_QUEUE_TIMEOUT}: run it again later\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+            self.terminate()
+            return act
+        if act == "suspend" and not self.suspended:
+            if self._freeze_new():
+                self.suspended, self.since = True, now
+                self.stats["suspended"] = True
+                self._record(now)
+                return act
+            return ""
+        if act == "resume" and self.suspended:
+            for pid in sorted(self.frozen):
+                self.ops.resume(pid)
+            self.frozen.clear()
+            self.suspended = False
+            self.stats["suspended"] = False
+            self.stats["suspended_s"] = round(
+                self.stats.get("suspended_s", 0.0) + now - self.since, 1)
+            self._record(None)
+            return act
+        if self.suspended:
+            self._freeze_new()  # a process that appeared after the freeze joins it
+            self.stats["suspended"] = True
+        if not self.recorded:
+            self._record(self.since if self.suspended else None)
+        return ""
+
+
+def _watch_held_peak(directory: Path, job, stop: threading.Event, extra: dict | None = None,
+                     interval: float = HELD_PEAK_S, guard=None) -> None:
+    """While the child runs, refresh `peak_mb_so_far` (the job object's peak memory) in this
+    process's held record about every `interval` seconds, so admission can reserve only what
+    the job has yet to take. `extra` (e.g. cargo_jobs) goes in with the first write. Writes only
+    when something changed; never raises. With a `guard` (PressureGuard) it also takes one
+    pressure tick per round."""
+    _, me_ctime = proc_identity(os.getpid())
+    pending = dict(extra or {})
+    last = None
+    try:
+        hc = _cost_mod()
+    except Exception:
+        hc = None
+    while True:
+        try:
+            fields = dict(pending)
+            peak = hc.job_peak_mem_mb(job) if (hc is not None and job is not None) else None
+            if peak is not None and peak != last:
+                fields["peak_mb_so_far"] = peak
+            if fields and _update_own_held(directory, me_ctime, fields):
+                pending = {}
+                if "peak_mb_so_far" in fields:
+                    last = fields["peak_mb_so_far"]
+        except Exception:
+            pass
+        if guard is not None:
+            guard.tick()  # never raises
+        if stop.wait(interval):
+            return
 
 
 def _watch_phase(stats: dict, cb, stop: threading.Event) -> None:
@@ -2384,7 +2834,8 @@ def _watch_phase(stats: dict, cb, stop: threading.Event) -> None:
 
 def run_child(argv: list[str], env: dict | None, job, low: bool = False,
               progress: Path | None = None, yield_check=None,
-              on_test_phase=None, tap=None, facts=None) -> tuple[int, dict]:
+              on_test_phase=None, tap=None, facts=None, held_dir: Path | None = None,
+              held_extra: dict | None = None) -> tuple[int, dict]:
     """Run argv, streaming stdout/stderr through; return (exit, stats). `low` runs it at
     below-normal CPU priority (Windows) with no console window of its own. With `progress`,
     that file holds, while it runs, the CPU its tree has used and what the output says about
@@ -2418,6 +2869,8 @@ def run_child(argv: list[str], env: dict | None, job, low: bool = False,
     flags = 0
     if low and os.name == "nt":
         flags = 0x00004000 | 0x08000000  # BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
+    elif job is not None and pressure_guard_enabled():
+        flags = BELOW_NORMAL_PRIORITY_CLASS  # a brokered child never outranks the desktop
     # A child that may be killed (preempted or stuck) gets its own process group on POSIX, so
     # killing it takes its compiler children too and not the broker (which already runs in its
     # own session).
@@ -2455,6 +2908,20 @@ def run_child(argv: list[str], env: dict | None, job, low: bool = False,
         writer = threading.Thread(target=_write_progress, args=(progress, stats, stop, cpu),
                                   daemon=True)
         writer.start()
+    peak_watch = None
+    if held_dir is not None:
+        guard = None
+        if in_job and pressure_guard_enabled():
+            try:
+                guard = PressureGuard(held_dir, job, proc, stats,
+                                      proc_identity(os.getpid())[1])
+                held_extra = dict(held_extra or {}, guarded=True)
+            except Exception:
+                guard = None
+        peak_watch = threading.Thread(target=_watch_held_peak,
+                                      args=(held_dir, job if in_job else None, stop, held_extra),
+                                      kwargs={"guard": guard}, daemon=True)
+        peak_watch.start()
     phase = None
     if on_test_phase is not None:
         phase = threading.Thread(target=_watch_phase, args=(stats, on_test_phase, stop),
@@ -2477,11 +2944,18 @@ def run_child(argv: list[str], env: dict | None, job, low: bool = False,
     stop.set()
     if stall_watch is not None:
         stall_watch.join(timeout=5)
+    if peak_watch is not None:
+        peak_watch.join(timeout=5)  # a refresh must not land after the token is released
     if stats.get("stalled"):
         if code == 0:
             stats.pop("stalled", None)  # as with `preempted`: it finished before the kill
         else:
             code = EXIT_STALLED
+    elif stats.get("pressure"):
+        if code == 0:
+            stats.pop("pressure", None)  # it finished before the kill
+        else:
+            code = EXIT_QUEUE_TIMEOUT  # retry: the machine, not the command, ran out of room
     if writer is not None:
         writer.join(timeout=5)
     if phase is not None:
@@ -2537,6 +3011,44 @@ def _strip_stale_b(flags: list[str]) -> tuple[list[str], bool]:
         out.append(f)
         i += 1
     return out, changed
+
+
+def _argv_sets_jobs(argv: list[str]) -> bool:
+    """Whether the cargo argv itself sets its parallelism: -j N, -jN, --jobs N, --jobs=N before
+    any `--` (what follows goes to the test binary)."""
+    for a in argv[1:]:
+        if a == "--":
+            return False
+        if a in ("-j", "--jobs") or a.startswith("--jobs=") or (
+                a.startswith("-j") and a[2:].isdigit()):
+            return True
+    return False
+
+
+def apply_cargo_jobs(env: dict | None, argv: list[str], pred_cores,
+                     logical: int | None = None) -> int | None:
+    """Cap a cargo child's parallelism: set CARGO_BUILD_JOBS in `env` to
+    clamp(ceil(pred_cores), 4, logical cores), unless the caller's env already has it or argv
+    has -j/--jobs. NUCLEOS_HEAVY_CARGO_JOBS: unset = that rule, an integer = a fixed value,
+    0 = off. Returns the value set, or None when nothing was. Never raises."""
+    try:
+        if (env is None or not _is_cargo(argv) or env.get("CARGO_BUILD_JOBS")
+                or _argv_sets_jobs(argv)):
+            return None
+        raw = os.environ.get("NUCLEOS_HEAVY_CARGO_JOBS")
+        lg = max(1, int(logical or os.cpu_count() or 1))
+        if raw is not None and raw.strip() != "":
+            n = int(raw)
+            if n <= 0:
+                return None
+        else:
+            if not isinstance(pred_cores, (int, float)) or isinstance(pred_cores, bool):
+                pred_cores = 0
+            n = min(max(4, -int(-float(pred_cores) // 1)), lg)
+        env["CARGO_BUILD_JOBS"] = str(n)
+        return n
+    except Exception:
+        return None
 
 
 def sanitize_cargo_env(env: dict, home: str | None = None) -> dict:
@@ -4094,10 +4606,19 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
                 # The compile is over: the held weight falls to 1 while the tests run.
                 if drop_token_weight(directory, ctime):
                     drop_at.append(time.time() - t_run)
+        own_held = holding and not (nested or held or light)
+        held_extra = None
+        if own_held:
+            cj = apply_cargo_jobs(env, run_argv, rec.get("pred_cores"))
+            if cj is not None:
+                held_extra = {"cargo_jobs": cj}
+                row["cargo_jobs"] = cj
         code, stats = run_child(run_argv, env, job, low=warm,
                                 progress=directory / "progress" / str(os.getpid()),
                                 yield_check=yield_check, on_test_phase=on_test_phase,
-                                tap=row_tap, facts=facts)
+                                tap=row_tap, facts=facts,
+                                held_dir=directory if own_held else None,
+                                held_extra=held_extra)
     except OSError as exc:
         code, stats = _spawn_failed(argv, exc), _new_stats()
         row["broker_error"] = f"spawn: {exc}"
@@ -4105,7 +4626,12 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         _release_all(directory, lock_hash, holding, lease)
         raise
     stalled = bool(stats.get("stalled"))
+    pressure = bool(stats.get("pressure")) and not stalled
     preempted = bool(stats.get("preempted")) and not stalled
+    if pressure:
+        code = EXIT_QUEUE_TIMEOUT
+        row["reason"] = "pressure"
+        preempted = False
     if preempted:
         code = EXIT_QUEUE_TIMEOUT  # a stopped warm: its exit is ours, not the killed tree's
     row.update({
@@ -4116,16 +4642,18 @@ def _broker_attempt(args: list[str], held: bool = False, deadline: float | None 
         "end": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     })
     ff.finish(code, bool(stats.get("compile_error")),
-              stalled or preempted or code == EXIT_SPAWN_FAILED)
+              stalled or preempted or pressure or code == EXIT_SPAWN_FAILED)
     cplan.finish(code, narrowed=bool(getattr(ff, "narrowed", False)),
-                 interrupted=stalled or preempted or code == EXIT_SPAWN_FAILED,
+                 interrupted=stalled or preempted or pressure or code == EXIT_SPAWN_FAILED,
                  run_s=row["run_s"])
     row.update(cplan.log_fields())
-    _log_test_facts(row, facts, stalled or preempted)
+    _log_test_facts(row, facts, stalled or preempted or pressure)
     if drop_at:
         row["weight_drop_s"] = round(drop_at[0], 3)
     if preempted:
         row["preempted"] = True
+    if stats.get("suspended_s"):
+        row["suspended_s"] = stats["suspended_s"]
     try:
         hc = _cost_mod()
         row.update(hc.measure_fields(stats, row["run_s"], job))
