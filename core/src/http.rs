@@ -72,6 +72,7 @@ mod tasks;
 mod tasks_session;
 mod team;
 mod themes;
+mod tree_diff;
 mod tuner_changes;
 mod workflow_params;
 mod workflows;
@@ -146,6 +147,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(chats::routes())
         .merge(commands::routes())
         .merge(context_fit::routes())
+        .merge(tree_diff::routes())
         .merge(email::routes())
         .merge(files::routes())
         .merge(fleet::routes())
