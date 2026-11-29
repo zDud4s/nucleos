@@ -267,6 +267,9 @@ pub struct Queued {
     pub priority: i64,
     pub weight: i64,
     pub enqueued_ms: i64,
+    /// Read so the executor can tell, before it picks, whether the unit runs behind a broker.
+    pub worktree: String,
+    pub argv: Vec<String>,
 }
 
 /// A row the executor claimed and must now run.
@@ -399,21 +402,25 @@ pub async fn queued(pool: &SqlitePool) -> sqlx::Result<Vec<Queued>> {
     // The tuple is the `SELECT`'s own shape and lives only until the `map` below builds `Queued`;
     // a named struct would repeat the column order in two places.
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(i64, Option<String>, i64, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT id, project_id, priority, weight, enqueued_ms FROM verify_runs \
+    let rows: Vec<(i64, Option<String>, i64, i64, Option<i64>, String, String)> = sqlx::query_as(
+        "SELECT id, project_id, priority, weight, enqueued_ms, worktree, argv FROM verify_runs \
          WHERE status = 'queued' ORDER BY enqueued_ms, id",
     )
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, project_id, priority, weight, enqueued_ms)| Queued {
-            id,
-            project_id,
-            priority,
-            weight,
-            enqueued_ms: enqueued_ms.unwrap_or(0),
-        })
+        .map(
+            |(id, project_id, priority, weight, enqueued_ms, worktree, argv)| Queued {
+                id,
+                project_id,
+                priority,
+                weight,
+                enqueued_ms: enqueued_ms.unwrap_or(0),
+                worktree,
+                argv: serde_json::from_str(&argv).unwrap_or_default(),
+            },
+        )
         .collect())
 }
 
@@ -773,6 +780,23 @@ pub async fn requeue_infra(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
     )
     .bind(id)
     .bind(MAX_INFRA_RETRIES)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(done > 0)
+}
+
+/// Puts a `running` row whose broker gave up its queue wait (exit 75) back in the queue. Unlike
+/// [`requeue_infra`] it spends no interruption: the unit never started, and its `enqueued_ms` is
+/// kept so it holds its place. It is not bounded here: the executor counts the consecutive
+/// requeues of a row and stops calling this after `MAX_QUEUE_TIMEOUT_REQUEUES`. `true` when it
+/// was requeued.
+pub async fn requeue_queue_timeout(pool: &SqlitePool, id: i64) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE verify_runs SET status = 'queued', started_at = NULL \
+         WHERE id = ? AND status = 'running'",
+    )
+    .bind(id)
     .execute(pool)
     .await?
     .rows_affected();
