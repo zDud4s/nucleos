@@ -254,6 +254,11 @@ pub fn codex_cli_args(
             ),
         ]);
     }
+    // On native Windows, Codex writes nothing under `workspace-write` unless `windows.sandbox` names
+    // a Windows sandbox; with it unset the turn ran read-only and every apply_patch was rejected.
+    fn windows_sandbox_override(mode: &str, windows_host: bool) -> Option<String> {
+        (windows_host && mode == "workspace-write").then(|| "windows.sandbox=\"unelevated\"".to_string())
+    }
     // Use `-c`, not `-s`, because `codex exec resume` has no `-s` flag.
     // It beats `sandbox_mode` in the user's `~/.codex/config.toml`, which exec's default does not.
     // An `McpOnly` turn pins read-only itself when the runner pins nothing, so a no-project chat
@@ -269,6 +274,9 @@ pub fn codex_cli_args(
                 serde_json::to_string(mode).expect("serializing a string cannot fail")
             ),
         ]);
+        if let Some(value) = windows_sandbox_override(mode, cfg!(windows)) {
+            args.extend(["-c".to_string(), value]);
+        }
     }
     if let Some(effort) = &request.effort {
         args.extend([
