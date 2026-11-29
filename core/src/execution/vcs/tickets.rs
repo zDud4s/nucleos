@@ -20,6 +20,36 @@ pub struct Ticket {
     pub result_sha: Option<String>,
     pub failure_reason: Option<String>,
 }
+/// A ticket plus the resolver's bookkeeping of the request, as `GET /vcs/requests/{id}` answers.
+/// The ticket's own fields stay at the top level, so a reader of `Ticket` reads this unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketDetail {
+    #[serde(flatten)]
+    pub ticket: Ticket,
+    pub resolution_run_id: Option<i64>,
+    pub resolution_attempts: i64,
+}
+
+/// `ticket` with the resolution run and attempt count of request `id`. A request that vanished
+/// reads as no run and no attempts.
+pub async fn ticket_detail(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+    ticket: Ticket,
+) -> sqlx::Result<TicketDetail> {
+    let row: Option<(Option<i64>, i64)> = sqlx::query_as(
+        "SELECT resolution_run_id, resolution_attempts FROM vcs_requests WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    let (resolution_run_id, resolution_attempts) = row.unwrap_or((None, 0));
+    Ok(TicketDetail {
+        ticket,
+        resolution_run_id,
+        resolution_attempts,
+    })
+}
 /// One row as a queue listing shows it: what was asked, for which repository, by whom, and where it
 /// got to.
 ///
@@ -69,6 +99,10 @@ pub struct RequestSummary {
     /// The run minted to resolve this conflict, and where that run got to.
     #[sqlx(default)]
     pub resolution_run_id: Option<i64>,
+    /// How many resolution runs this conflict has been given (`MAX_RESOLUTION_ATTEMPTS` caps it).
+    #[sqlx(default)]
+    #[serde(default)]
+    pub resolution_attempts: i64,
     #[sqlx(default)]
     pub resolution_status: Option<String>,
     /// The resolution run's gate. `completed` says the agent stopped, not that the gate passed, and
@@ -121,7 +155,8 @@ pub async fn list(
     project_id: Option<&str>,
 ) -> sqlx::Result<Vec<RequestSummary>> {
     sqlx::query_as(
-        "SELECT id, op, project_id, repo_key, origin, status, created_at
+        "SELECT id, op, project_id, repo_key, origin, status, created_at,
+                resolution_run_id, resolution_attempts
            FROM vcs_requests
           WHERE ?1 IS NULL
              OR repo_key = (
@@ -159,7 +194,7 @@ pub async fn waiting_on_a_person(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec<Re
         "SELECT id, op, project_id, repo_key, origin, status, created_at,
                 json_extract(args, '$.source') AS source,
                 json_extract(args, '$.target') AS target,
-                output_tail, failure_reason, resolution_run_id, from_resolution,
+                output_tail, failure_reason, resolution_run_id, resolution_attempts, from_resolution,
                 (SELECT r.status FROM runs AS r WHERE r.id = vcs_requests.resolution_run_id)
                     AS resolution_status,
                 (SELECT r.gate_status FROM runs AS r WHERE r.id = vcs_requests.resolution_run_id)
