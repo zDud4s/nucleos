@@ -361,6 +361,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_cost",
     },
     RouteEntry {
+        method: "GET",
+        path: "/trees/{id}/diff",
+        purpose: "Get tree diff.",
+        body: Body::None,
+        handler: "get_tree_diff",
+    },
+    RouteEntry {
         method: "POST",
         path: "/trees/{id}/nodes/{node}/transition",
         purpose: "Post transition.",
