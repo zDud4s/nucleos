@@ -9,7 +9,9 @@
 //! are asserted per engine instead.
 
 use super::*;
-use crate::engines::adapters::engine_facts::{gate_enforces_roles, read_only_sandbox, write_sandbox};
+use crate::engines::adapters::engine_facts::{
+    gate_enforces_roles, read_only_sandbox, write_sandbox,
+};
 use crate::engines::choice::{EngineChoice, EngineSpec, RoleMap, resolve_choice};
 use crate::models::route_advice::RunnerKind;
 use crate::role_policy::{Role, phase_allows_tool, role_allows_tool};
