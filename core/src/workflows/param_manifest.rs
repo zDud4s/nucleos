@@ -415,6 +415,7 @@ mod tests {
         let names: Vec<&str> = decls.iter().map(|d| d.name.as_str()).collect();
         for expected in [
             "tree.max_live_branches",
+            "tree.max_live_branches_global",
             "tree.floor_gb",
             "parallel_execute.max_workers",
             "parallel_execute.max_units",
@@ -422,7 +423,7 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing {expected}");
         }
-        assert_eq!(decls.len(), 5);
+        assert_eq!(decls.len(), 6);
         for d in &decls {
             assert!(d.file == "project.yaml" || d.file == "models.yaml");
             if let Some(default) = &d.default {

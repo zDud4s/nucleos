@@ -3720,6 +3720,32 @@ tests:
     }
 
     #[tokio::test]
+    async fn a_narrowed_green_is_not_replayed_for_the_whole_group() {
+        let f = fixture(Some(&filtered_core_map()), None, true).await;
+        let request = args(
+            Kind::Test,
+            ScopeArg::Scope,
+            f.repo.path(),
+            None,
+            Some(&f.c1),
+        );
+        let narrow = submit_narrowed(&f.ex, Caller::Job(1), &request)
+            .await
+            .unwrap();
+        let (narrow, _) = finished(&f.pool, narrow).await;
+        assert_eq!(narrow.verdict.as_deref(), Some("passed"), "{narrow:?}");
+
+        // The final gate over the same tree and fingerprint: the narrow green is another argv, so
+        // the whole group runs on its own and is neither cached nor skipped as already ended.
+        let whole = submit(&f.ex, Caller::Job(1), &request).await.unwrap();
+        let (whole, _) = finished(&f.pool, whole).await;
+        assert_eq!(whole.units[0].argv, ["git", "--version"]);
+        assert_eq!(whole.units[0].cached_from, None, "{whole:?}");
+        assert_eq!(whole.units[0].status, "passed", "{whole:?}");
+        assert_eq!(whole.units[0].skipped_reason, None, "{whole:?}");
+    }
+
+    #[tokio::test]
     async fn only_a_job_s_scope_test_may_be_narrowed() {
         let f = fixture(Some(&filtered_core_map()), None, false).await;
         let scope = args(
@@ -3760,6 +3786,47 @@ tests:
             }
             other => panic!("expected Errored, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn scope_outcome_reads_an_infra_unit_as_unmeasured_with_the_infrastructure_reason() {
+        use crate::gate::GateOutcome;
+        let infra = ticket(
+            true,
+            Some("errored"),
+            vec![
+                unit(Some("core"), "passed", Some(0), None),
+                unit(
+                    Some("py"),
+                    verify_runs::STATUS_INFRA,
+                    Some(75),
+                    Some("infrastructure failure: the heavy broker ended the unit with exit 75"),
+                ),
+            ],
+        );
+        match scope_outcome(&infra) {
+            ScopeVerdict::Measured(GateOutcome::Errored { reason }) => {
+                assert!(
+                    reason.starts_with(verify_runs::INFRA_MARKER),
+                    "the driver reads this as load: {reason}"
+                );
+                assert!(reason.contains("py"), "{reason}");
+            }
+            other => panic!("expected Errored, got {other:?}"),
+        }
+        // Anti-goal: a real red beside an infra unit stays a red.
+        let mixed = ticket(
+            true,
+            Some("failed"),
+            vec![
+                unit(Some("core"), "failed", Some(101), Some("test x FAILED")),
+                unit(Some("py"), verify_runs::STATUS_INFRA, Some(75), None),
+            ],
+        );
+        assert!(matches!(
+            scope_outcome(&mixed),
+            ScopeVerdict::Measured(GateOutcome::Failed { exit_code: 101, .. })
+        ));
     }
 
     // ---- task claims: case 2, suspect groups and the single proof (chunk 4 Task 5) -----------------
