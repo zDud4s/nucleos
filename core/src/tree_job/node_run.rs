@@ -144,7 +144,7 @@ pub(super) fn node_prompt_with_spec(
     format!(
         "{HEADLESS_PREAMBLE}
 
-You are the agent for NucleOS tree node {node_id}.{job_line} {size_rule} Finish by writing a handoff file and calling node_close. {report_where}
+You are the agent for NucleOS tree node {node_id}.{job_line} {size_rule} Finish by writing a handoff file and calling `node_close({{id: \"{node_id}\", status, summary, handoff_path: \"<the report file you wrote>\"}})`. {report_where}
 
 {DONE_RULES}
 
