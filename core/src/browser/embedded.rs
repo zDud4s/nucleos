@@ -218,7 +218,9 @@ impl Registry {
 
     /// How long an ack waits for the attach: strictly more than the attach bound itself.
     fn ack_result_wait(&self) -> Duration {
-        self.shared.open_wait + self.shared.open_wait / 2
+        // Half an `open_wait` plus a fixed second: the margin must outlast a coarse timer tick or a
+        // loaded runner at any `open_wait`, so the attach-side timeout always fires first.
+        self.shared.open_wait + self.shared.open_wait / 2 + Duration::from_secs(1)
     }
 
     pub(super) fn now(&self) -> Instant {
