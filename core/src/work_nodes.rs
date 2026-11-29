@@ -2001,6 +2001,7 @@ mod tests {
             context_peak: Some(peak),
             widen_paths: None,
             pointers: None,
+            log: None,
         };
         update(&pool, &root.id, &limits, &up(500, "first"))
             .await
