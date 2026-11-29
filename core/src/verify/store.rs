@@ -375,7 +375,9 @@ pub struct PriorRun {
 
 /// The unit's newest conclusive finished row at this worktree and fingerprint: a pass, a real red
 /// (`failed`), or a timeout. An `errored` row of any other cause (cancelled, orphaned, a spawn
-/// failure) says nothing about the code, so it is never found: that unit runs again.
+/// failure) says nothing about the code, so it is never found: that unit runs again. The same goes
+/// for an `infra` row (the broker's queue timeout or stall) and, for rows written before that status
+/// existed, a `failed` row with the broker's exit 75/76 and its `heavy:` line: unmeasured, not red.
 pub async fn prior_run(
     pool: &SqlitePool,
     worktree: &str,
@@ -389,6 +391,8 @@ pub async fn prior_run(
          WHERE worktree = ? AND fingerprint = ? AND argv = ? AND group_name IS ? AND kind IS ? \
            AND (status IN (?, ?) \
                 OR (status = ? AND instr(COALESCE(output_tail, ''), '[timed out after') > 0)) \
+           AND NOT (status = 'failed' AND exit_code IN (75, 76) \
+                    AND instr(COALESCE(output_tail, ''), 'heavy:') > 0) \
          ORDER BY id DESC LIMIT 1",
     )
     .bind(worktree)
@@ -1060,6 +1064,69 @@ mod tests {
 
         let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some("x")).await;
         assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, red);
+    }
+
+    #[tokio::test]
+    async fn an_infra_unit_is_never_a_prior_result_so_the_next_gate_reruns_it() {
+        let pool = test_pool().await;
+        finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_INFRA,
+            Some("infrastructure failure: broker exit 75"),
+        )
+        .await;
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+        // A real red under it is still found, and a newer infra row does not hide it.
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some("x")).await;
+        finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_INFRA,
+            Some("again"),
+        )
+        .await;
+        assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, red);
+    }
+
+    #[tokio::test]
+    async fn a_legacy_failed_row_the_broker_gave_up_on_is_not_replayed() {
+        // Rows written before `infra` existed: a queue timeout recorded as `failed`, exit 75.
+        let pool = test_pool().await;
+        for code in [75_i64, 76] {
+            let id = finished(
+                &pool,
+                "/w/a",
+                None,
+                verify_runs::STATUS_FAILED,
+                Some("heavy: QUEUE TIMEOUT (exit 75, infra, retryable)"),
+            )
+            .await;
+            sqlx::query("UPDATE verify_runs SET exit_code = ? WHERE id = ?")
+                .bind(code)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(prior(&pool, "/w/a", None).await, None, "exit {code}");
+        }
+        // A program's own exit 75 with no broker line is a red like any other.
+        let own = finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_FAILED,
+            Some("boom"),
+        )
+        .await;
+        sqlx::query("UPDATE verify_runs SET exit_code = 75 WHERE id = ?")
+            .bind(own)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, own);
     }
 
     #[tokio::test]

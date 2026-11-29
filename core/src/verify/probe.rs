@@ -506,7 +506,7 @@ pub(super) async fn prove(
                         .files
                         .extend(unit.failed_files.iter().cloned());
                 }
-                verify_runs::STATUS_ERRORED | "unknown" => {
+                verify_runs::STATUS_ERRORED | verify_runs::STATUS_INFRA | "unknown" => {
                     return Err(format!("a proof unit ended {}", unit.status));
                 }
                 _ => {}

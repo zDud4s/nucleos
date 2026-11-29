@@ -45,6 +45,8 @@ nodes:
 tree:
   floor_gb: 15
   max_live_branches: 4
+  # Live leaves across all trees of the project (the heavy broker's target slots).
+  max_live_branches_global: 4
   seed_gb_per_layer: 8
   lock_wait_minutes: 10
   stale_minutes: 30

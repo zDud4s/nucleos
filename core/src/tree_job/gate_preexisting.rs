@@ -28,10 +28,12 @@ fn touches_diff(unit: &UnitReport, diff: &BTreeSet<String>) -> bool {
 pub(super) fn preexisting_note(ticket: &Ticket, diff: &BTreeSet<String>) -> Option<String> {
     if !ticket.done
         || ticket.verdict.as_deref() != Some("failed")
-        || ticket
-            .units
-            .iter()
-            .any(|unit| matches!(unit.status.as_str(), "errored" | "unknown" | "superseded"))
+        || ticket.units.iter().any(|unit| {
+            matches!(
+                unit.status.as_str(),
+                "errored" | "infra" | "unknown" | "superseded"
+            )
+        })
     {
         return None;
     }

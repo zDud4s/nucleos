@@ -98,6 +98,12 @@ pub trait TreeLauncher: Send + Sync {
         u64::MAX
     }
 
+    /// True when the project already runs its global cap of live leaves (`max_live_branches_global`):
+    /// no new tree starts, the specs are deferred with the intent kept.
+    fn at_global_cap(&self) -> bool {
+        false
+    }
+
     /// True when the tree waits on somebody (an open decision, a land at its cap).
     async fn tree_stuck(&self, _tree_id: &str) -> bool {
         false
@@ -146,6 +152,8 @@ pub struct FinishReport {
     /// Still queued because the disk was below the floor; the finish intent stays, and the sweeper
     /// runs another pass later.
     pub deferred: Vec<String>,
+    /// Why `deferred` holds what it holds, when it is not the disk floor (the global live-branch cap).
+    pub deferred_reason: Option<String>,
     /// Not launched because the owner cancelled their finish (`POST /backlog/finish/cancel`).
     pub cancelled: Vec<String>,
     /// Held for a later pass, intent kept: a launch the daemon refused, a tree still live at the
@@ -313,6 +321,13 @@ fn compatible(owned: &[String], running: &[(String, Vec<String>)]) -> bool {
         || running
             .iter()
             .all(|(_, other)| other.is_empty() || sets_overlap(owned, other).is_none())
+}
+
+/// Whether an error text says the database pool timed out (`sqlx::Error::PoolTimedOut`): the daemon
+/// was busy, nothing is wrong with the spec, and the same call succeeds a pass later.
+fn is_transient_db_error(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("pool timed out") || reason.contains("pooltimedout")
 }
 
 /// The tree an `in_progress` spec already has, which a restart adopts instead of replacing. One with
@@ -520,6 +535,16 @@ async fn drive_spec(
                     relaunch = Some(tree_id);
                     None
                 }
+                // A busy database says nothing about the tree: the spec stays `in_progress` with
+                // its tree id, and the next pass adopts the tree again.
+                Err(reason) if is_transient_db_error(&reason) => {
+                    tracing::warn!(spec = %spec.id, %tree_id, %reason, "the tree could not be read; retried on the next pass");
+                    return Ok(SpecRun {
+                        trees,
+                        finished: false,
+                        postponed: true,
+                    });
+                }
                 Err(reason) => {
                     mark_needs_owner(
                         pool,
@@ -614,6 +639,16 @@ async fn drive_spec(
                     "round {round}: the audit says {:?}",
                     report.verdict
                 ))
+            }
+            // The audit could not read the database: not a verdict on the work, so no round and no
+            // `needs_owner`; the spec keeps its tree and the next pass audits it again.
+            Err(reason) if is_transient_db_error(&reason) => {
+                tracing::warn!(spec = %spec.id, %reason, "the audit hit a busy database; retried on the next pass");
+                return Ok(SpecRun {
+                    trees,
+                    finished: false,
+                    postponed: true,
+                });
             }
             Err(reason) => last = Some(format!("round {round}: the audit failed: {reason}")),
         }
@@ -821,8 +856,10 @@ pub async fn finish_with<'a>(
     let mut running: Running<'a> = Vec::new();
     let mut running_paths: Vec<(String, Vec<String>)> = Vec::new();
     let mut disk_short: bool;
+    let mut cap_held: bool;
     loop {
         disk_short = false;
+        cap_held = false;
         // What waits on something that will not finish is blocked, and so is what waits on that.
         while let Some(index) = queue
             .iter()
@@ -852,6 +889,12 @@ pub async fn finish_with<'a>(
                 .iter()
                 .all(|dep| done_ids.contains(dep));
             if ready && compatible(&queue[index].owned, &running_paths) {
+                // At the project-wide cap of live leaves no new tree starts; an adopted one is live already.
+                if adoptable_tree(&queue[index].spec).is_none() && deps.launcher.at_global_cap() {
+                    cap_held = true;
+                    index += 1;
+                    continue;
+                }
                 // A new tree needs room on the disk; one a restart adopted already has its own.
                 if adoptable_tree(&queue[index].spec).is_none()
                     && config.min_free_disk_bytes > 0
@@ -915,8 +958,14 @@ pub async fn finish_with<'a>(
     }
     // Nothing runs. With the disk short, what is left waits for room (or for what waits for it):
     // still queued, not failed, and handed back for the caller to retry.
-    if disk_short {
+    if disk_short || cap_held {
         report.deferred = queue.drain(..).map(|left| left.spec.id).collect();
+        if cap_held && !disk_short {
+            report.deferred_reason = Some(
+                "the project is at max_live_branches_global; no new tree starts until a branch lands"
+                    .to_owned(),
+            );
+        }
     }
     // What waits on a spec held for a later pass waits with it: still queued, not blocked.
     // Only a spec that depends, directly or through another queued spec, on one held back goes
@@ -1192,6 +1241,7 @@ mod tests {
         waited_tree_ids: Mutex<Vec<String>>,
         wait_outcomes: Mutex<BTreeMap<String, Result<TreeOutcome, String>>>,
         free_disk_bytes: AtomicUsize,
+        at_cap: std::sync::atomic::AtomicBool,
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
         delay: Duration,
@@ -1209,6 +1259,7 @@ mod tests {
                 waited_tree_ids: Mutex::new(Vec::new()),
                 wait_outcomes: Mutex::new(BTreeMap::new()),
                 free_disk_bytes: AtomicUsize::new(usize::MAX),
+                at_cap: std::sync::atomic::AtomicBool::new(false),
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
                 delay: Duration::from_millis(40),
@@ -1290,6 +1341,10 @@ mod tests {
 
         fn free_disk_bytes(&self) -> u64 {
             self.free_disk_bytes.load(Ordering::SeqCst) as u64
+        }
+
+        fn at_global_cap(&self) -> bool {
+            self.at_cap.load(Ordering::SeqCst)
         }
     }
 
@@ -2883,6 +2938,53 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_pool_timeout_waiting_for_the_adopted_tree_leaves_the_spec_retryable() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "adopt-pool-timeout", SpecStatus::Extracted).await;
+        let adopted = "tree-adopt-pool-timeout";
+        store::set_status(&pool, &id, SpecStatus::InProgress, None)
+            .await
+            .unwrap();
+        store::set_tree_id(&pool, &id, adopted).await.unwrap();
+        store::set_tree_launched(&pool, &id).await.unwrap();
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        launcher.wait_result(
+            adopted,
+            Err("pool timed out while waiting for an open connection".to_owned()),
+        );
+        let prep = FakePreparer::new(&pool, &log, &[]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &cfg(),
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert!(report.needs_owner.is_empty(), "{:?}", report.needs_owner);
+        assert_eq!(report.retry, vec![id.clone()], "held for the next pass");
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(spec.status, SpecStatus::InProgress, "not needs_owner");
+        assert_eq!(spec.tree_id.as_deref(), Some(adopted), "the tree is kept");
+        assert_eq!(launcher.requests().len(), 0, "no replacement tree");
+    }
+
+    #[test]
+    fn only_a_pool_timeout_reads_as_transient() {
+        assert!(is_transient_db_error(
+            "pool timed out while waiting for an open connection"
+        ));
+        assert!(is_transient_db_error("error: PoolTimedOut"));
+        assert!(!is_transient_db_error("tree does not exist"));
+    }
+
     // ---- Fix I: "launched" is durable ---------------------------------------------------------------
     //
     // Assumed seams: `store::set_tree_launched(pool, spec_id)` sets the new `tree_launched` column to
@@ -3247,6 +3349,42 @@ mod tests {
             0,
             "low disk does not fail the queued spec"
         );
+        assert_eq!(status_of(&pool, &id).await, SpecStatus::Extracted);
+    }
+
+    #[tokio::test]
+    async fn the_global_cap_defers_new_trees_with_its_own_reason() {
+        let pool = crate::testdb::fresh_pool().await;
+        let id = add_spec(&pool, "cap-deferred", SpecStatus::Extracted).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        launcher.at_cap.store(true, Ordering::SeqCst);
+        let prep = FakePreparer::new(&pool, &log, &[&id]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &cfg(),
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(launcher.requests().len(), 0, "no new tree at the cap");
+        assert_eq!(report.deferred, vec![id.clone()]);
+        assert!(
+            report
+                .deferred_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("max_live_branches_global")),
+            "the reason names the cap: {:?}",
+            report.deferred_reason
+        );
+        assert_eq!(report.needs_owner.len(), 0);
+        assert_eq!(report.blocked.len(), 0);
         assert_eq!(status_of(&pool, &id).await, SpecStatus::Extracted);
     }
 
