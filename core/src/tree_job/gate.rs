@@ -696,6 +696,71 @@ pub(super) async fn branch_progress(
     Ok(out)
 }
 
+/// The ticket keys of `branch` whose ticket the verify queue no longer knows (`no ticket N`). Such a
+/// ticket can never finish, so the branch waits on nothing; [`forget_tickets`] frees its gate.
+pub(super) async fn orphaned_keys(
+    pool: &sqlx::SqlitePool,
+    branch: &super::model::Branch,
+) -> Result<Vec<&'static str>, String> {
+    let mut out = Vec::new();
+    for key in TICKET_KEYS {
+        let Some(id) = branch
+            .extra
+            .get(key)
+            .and_then(|held| held.get("ticket"))
+            .and_then(serde_json::Value::as_i64)
+        else {
+            continue;
+        };
+        let read = crate::verify::read_ticket_with(pool, None, id, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        if read.is_none() {
+            out.push(key);
+        }
+    }
+    Ok(out)
+}
+
+/// Forgets the remembered tickets under `keys` (and the stale progress view), so the branch's next
+/// gate submits afresh. Answers whether anything was removed.
+pub(super) fn forget_tickets(branch: &mut super::model::Branch, keys: &[&str]) -> bool {
+    let mut removed = false;
+    for key in keys {
+        removed |= branch.extra.remove(*key).is_some();
+    }
+    if removed {
+        branch.extra.remove(super::stalled::GATE_VIEW_KEY);
+    }
+    removed
+}
+
+#[cfg(test)]
+mod orphan_tests {
+    use super::*;
+    use crate::tree_job::model::Branch;
+
+    #[test]
+    fn forgetting_an_orphaned_ticket_clears_it_and_its_waiting_view() {
+        let mut branch = Branch::new("b", &[], "l", None);
+        branch
+            .extra
+            .insert(CHECK_KEY.to_owned(), json!({ "ticket": 683, "head": "h1" }));
+        branch.extra.insert(
+            super::super::stalled::GATE_VIEW_KEY.to_owned(),
+            json!([{ "waiting_on_verify": true }]),
+        );
+        assert!(forget_tickets(&mut branch, &[CHECK_KEY]));
+        assert!(!branch.extra.contains_key(CHECK_KEY));
+        assert!(
+            !branch
+                .extra
+                .contains_key(super::super::stalled::GATE_VIEW_KEY)
+        );
+        assert!(!forget_tickets(&mut branch, &[CHECK_KEY]));
+    }
+}
+
 #[cfg(test)]
 mod progress_tests {
     use super::*;

@@ -147,6 +147,25 @@ pub(super) async fn gate_progress(
     Ok(out)
 }
 
+/// Drops the gate tickets of branches in play that the verify queue no longer knows, so the branch's
+/// next gate submits a fresh one at once instead of waiting on a ticket that can never finish.
+async fn forget_orphaned_tickets(state: &AppState, job: &mut TreeJob) -> Result<(), String> {
+    let mut changed = false;
+    for branch in job.manifest.branches.values_mut() {
+        if TERMINAL_STATES.contains(&branch.state.as_str()) {
+            continue;
+        }
+        let keys = super::gate::orphaned_keys(&state.pool, branch).await?;
+        changed |= super::gate::forget_tickets(branch, &keys);
+    }
+    if changed {
+        store::update(&state.pool, job)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Whether any of those tickets is still queued or running. That wait is the verify queue's, not a
 /// stall: nothing is nudged, parked or diagnosed until the ticket ends. `tree_status` names it
 /// `waiting_on_verify` so it is told apart from a stuck branch.
@@ -234,6 +253,9 @@ pub(super) async fn check(
         let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
             return Ok(());
         };
+        if job.state != JOB_TERMINAL_STATE {
+            forget_orphaned_tickets(state, &mut job).await?;
+        }
         let progress = if job.state == JOB_TERMINAL_STATE {
             Vec::new()
         } else {
