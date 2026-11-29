@@ -3326,6 +3326,8 @@ mod tests {
         let mut args = serde_json::json!({
             "id": "tree-3",
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Ship the feature to the owner",
             "feature_branch": "feat/tree",
             "project_root": "C:/repo",
             "engine": "codex",
