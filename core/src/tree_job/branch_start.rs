@@ -2244,7 +2244,7 @@ mod tests {
         // limit of four; this test is about who may start, not about that limit.
         std::fs::write(
             repo.path.join(".nucleos/workflow/speed.yaml"),
-            "tree:\n  floor_gb: 0\n  max_live_branches: 12\n",
+            "tree:\n  floor_gb: 0\n  max_live_branches: 12\n  max_live_leaves: 12\n",
         )
         .unwrap();
         let api_node = stem_orchestrator(&app, &caller).await;
