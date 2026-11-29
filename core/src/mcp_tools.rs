@@ -3290,6 +3290,32 @@ mod tests {
         assert!(body["project_id"].is_null(), "{body}");
     }
 
+    /// `title` and `para_que_serve` reach the daemon body as given; left out they are null, and the
+    /// daemon's 422 (not a client-side parse error) names them.
+    #[test]
+    fn tree_launch_forwards_the_owner_title_and_purpose() {
+        let params: TreeLaunchParams = serde_json::from_value(serde_json::json!({
+            "id": "tree-4",
+            "goal": "Ship it",
+            "feature_branch": "feat/tree",
+            "project_root": "C:/repo",
+            "title": "Ship the thing",
+            "para_que_serve": "So the owner can see it done",
+        }))
+        .expect("the arguments deserialise");
+        let body = params.into_body();
+        assert_eq!(body["title"], serde_json::json!("Ship the thing"));
+        assert_eq!(
+            body["para_que_serve"],
+            serde_json::json!("So the owner can see it done")
+        );
+        let bare = tree_launch_args(None).into_body();
+        assert!(
+            bare["title"].is_null() && bare["para_que_serve"].is_null(),
+            "{bare}"
+        );
+    }
+
     /// `after` is forwarded as the JSON key `after` when given, and is null when left out.
     #[test]
     fn tree_launch_sends_after() {

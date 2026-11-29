@@ -1157,6 +1157,8 @@ mod tests {
                     "feature_branch": "feat/wrap",
                     "project_root": repo.to_string_lossy().replace('\\', "/"),
                     "project_id": "project-0",
+                    "title": "Wrap the root",
+                    "para_que_serve": "Test launch",
                 })
                 .to_string(),
             ))

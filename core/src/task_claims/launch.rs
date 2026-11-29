@@ -406,6 +406,9 @@ fn tree_body(task: &TaskRow, id: &str, goal: String, root: &str) -> Value {
         "project_root": root,
         "project_id": task.project_id,
         "land": "integration",
+        // The daemon launches ticket trees itself, so it names them for the owner's overview.
+        "title": format!("Ticket #{}: {}", task.id, task.title.chars().take(200).collect::<String>()),
+        "para_que_serve": format!("Fix ticket #{} and land the fix", task.id),
     })
 }
 

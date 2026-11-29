@@ -674,6 +674,8 @@ mod tests {
             "feature_branch": "feat/pending-refused",
             "project_root": path.to_string_lossy().replace('\\', "/"),
             "project_id": "project-0",
+            "title": "Pending refused",
+            "para_que_serve": "Test launch",
         });
         let request = Request::builder()
             .method("POST")

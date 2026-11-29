@@ -1254,13 +1254,15 @@ mod tests {
                 "feature_branch": "feat/branch-start",
                 "project_root": repo.path.to_string_lossy().replace('\\', "/"),
                 "project_id": "project-0",
+                "title": "Branch start",
+                "para_que_serve": "Exercise branch_start",
             }),
         )
         .await;
         let caller = created["root_node_id"]
             .as_str()
             .expect("the tree route creates its root node")
-            .to_owned();
+    .to_owned();
         (state, app, caller, repo)
     }
 
@@ -1841,13 +1843,15 @@ mod tests {
                 "feature_branch": "feat/branch-start",
                 "project_root": repo.path.to_string_lossy().replace('\\', "/"),
                 "project_id": "project-0",
+                "title": "Branch start",
+                "para_que_serve": "Exercise branch_start",
             }),
         )
         .await;
         let caller = created["root_node_id"]
             .as_str()
             .expect("the tree route creates its root node")
-            .to_owned();
+    .to_owned();
         // The root run launched first; forget it, so that what is read next is the branch's.
         seen_launch(&runner)
             .await

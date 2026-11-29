@@ -452,6 +452,8 @@ mod tests {
             "feature_branch": "feat/tree",
             "project_root": repo.to_string_lossy().replace('\\', "/"),
             "project_id": "project-0",
+            "title": "Root test",
+            "para_que_serve": "Test launch",
         });
         let request = Request::builder()
             .method("POST")
@@ -776,6 +778,8 @@ mod tests {
             "feature_branch": "feat/tree",
             "project_root": repo.to_string_lossy().replace('\\', "/"),
             "project_id": "project-0",
+            "title": "Root test",
+            "para_que_serve": "Test launch",
         });
         let request = Request::builder()
             .method("POST")

@@ -20,6 +20,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::SqlitePool;
 
 use crate::execution::admission::{AdmissionBook, default_capacity, installed};
 use crate::execution::runs::CreateRunError;
@@ -337,6 +338,86 @@ struct TreeBody {
     /// Stored in the manifest (`extra["engine"]`) so a relaunch resolves the same pins.
     #[serde(default)]
     engine: Option<crate::engines::choice::EngineArg>,
+    /// What the owner calls the tree (required on a first launch, at most `OWNER_FIELD_MAX` chars).
+    title: Option<String>,
+    /// What the tree is for (required on a first launch, at most `OWNER_FIELD_MAX` chars).
+    para_que_serve: Option<String>,
+}
+
+/// The longest `title` / `para_que_serve` a launch accepts, in characters.
+pub(crate) const OWNER_FIELD_MAX: usize = 300;
+
+/// Checks the two owner fields of a first launch together, so one 422 names every bad field.
+/// A field is bad when it is absent, blank or longer than [`OWNER_FIELD_MAX`] characters.
+fn owner_fields(
+    title: Option<&str>,
+    para_que_serve: Option<&str>,
+) -> Result<(String, String), Refusal> {
+    let mut problems = Vec::new();
+    let mut check = |field: &str, value: Option<&str>| -> String {
+        let text = value.map(str::trim).unwrap_or_default();
+        if text.is_empty() {
+            problems.push(format!("{field} is required and must not be blank"));
+        } else if text.chars().count() > OWNER_FIELD_MAX {
+            problems.push(format!(
+                "{field} is too long: {} characters, at most {OWNER_FIELD_MAX}",
+                text.chars().count()
+            ));
+        }
+        text.to_owned()
+    };
+    let title = check("title", title);
+    let purpose = check("para_que_serve", para_que_serve);
+    if problems.is_empty() {
+        Ok((title, purpose))
+    } else {
+        Err(refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "a tree needs an owner title and purpose: {}",
+                problems.join("; ")
+            ),
+        ))
+    }
+}
+
+/// Stores the owner fields of a launch and journals `tree launched`. Best effort: the tree is
+/// already saved, so a failure here is logged, never a refusal.
+async fn record_launch(
+    pool: &SqlitePool,
+    tree_id: &str,
+    branch: &str,
+    root_node_id: &str,
+    title: &str,
+    purpose: &str,
+) {
+    if let Err(error) = sqlx::query("UPDATE tree_jobs SET title = ?, purpose = ? WHERE id = ?")
+        .bind(title)
+        .bind(purpose)
+        .bind(tree_id)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(%error, tree = tree_id, "could not store the tree title and purpose");
+    }
+    let payload = json!({ "title": title, "para_que_serve": purpose });
+    let text = format!("tree launched: {title}");
+    if let Err(error) = crate::tree_journal::append(
+        pool,
+        crate::tree_journal::Fact {
+            tree_job_id: tree_id,
+            branch,
+            node_id: Some(root_node_id),
+            kind: crate::tree_journal::Kind::Launched,
+            author: "daemon",
+            text: &text,
+            payload: Some(&payload),
+        },
+    )
+    .await
+    {
+        tracing::warn!(%error, tree = tree_id, "could not journal the tree launch");
+    }
 }
 
 /// The manifest key the launch's engine map is stored under.
@@ -446,6 +527,9 @@ async fn post_tree(
     if let Some(job) = store::load(&state.pool, &id).await.map_err(store_refusal)? {
         return Ok(Json(summary(&job, true)));
     }
+    // Only a first launch needs the owner fields: a replay (above) answers with the stored job,
+    // including one launched before the fields existed.
+    let (title, purpose) = owner_fields(body.title.as_deref(), body.para_que_serve.as_deref())?;
     let waiting_reason = crate::tree_job::after::at_launch(
         &state,
         &id,
@@ -496,6 +580,15 @@ async fn post_tree(
     store::save(&state.pool, &job)
         .await
         .map_err(store_refusal)?;
+    record_launch(
+        &state.pool,
+        &id,
+        &feature_branch,
+        &opened.id,
+        &title,
+        &purpose,
+    )
+    .await;
     // The Claude Code session that launched the tree, stamped by its hook into the MCP call; a value
     // that is not a plain session id is dropped, and the root is a root all the same.
     let launching_session =
@@ -556,12 +649,22 @@ async fn get_tree(
         .get(crate::tree_job::start_log::REFUSALS_KEY)
         .cloned()
         .unwrap_or_else(|| json!([]));
+    // Trees launched before the owner fields existed answer null for both.
+    let (title, purpose): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT title, purpose FROM tree_jobs WHERE id = ?")
+            .bind(&job.id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_refusal)?
+            .unwrap_or((None, None));
     Ok(Json(json!({
         "id": job.id,
         "root_node_id": job.root_node_id,
         "project_id": job.project_id,
         "feature_branch": job.feature_branch,
         "goal": job.goal,
+        "title": title,
+        "purpose": purpose,
         "state": job.state,
         "root_start_failure": crate::tree_job::root_pending::reason_of(&job),
         "waiting_after": crate::tree_job::after::view(&job),
@@ -1324,6 +1427,8 @@ mod tests {
             "feature_branch": "feat/tree",
             "project_root": project_root(),
             "project_id": "project-0",
+            "title": "Ship the thing",
+            "para_que_serve": "So the owner can see it done",
         })
     }
 
@@ -2082,6 +2187,130 @@ mod tests {
         }
         assert_eq!(job_rows(&state.pool).await, 0);
         assert_eq!(node_rows(&state.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn post_trees_refuses_a_missing_or_blank_owner_field_with_422_naming_it() {
+        let state = test_state().await;
+        let app = app(&state);
+
+        for field in ["title", "para_que_serve"] {
+            let mut absent = tree_body(JOB);
+            absent.as_object_mut().unwrap().remove(field);
+            let mut null = tree_body(JOB);
+            null[field] = Value::Null;
+            let mut blank = tree_body(JOB);
+            blank[field] = json!("   ");
+            let mut long = tree_body(JOB);
+            long[field] = json!("x".repeat(OWNER_FIELD_MAX + 1));
+
+            for body in [absent, null, blank, long] {
+                let response = post(&app, "/trees", body).await;
+
+                assert_error_naming(&response, StatusCode::UNPROCESSABLE_ENTITY, field);
+            }
+        }
+        assert_eq!(job_rows(&state.pool).await, 0);
+        assert_eq!(node_rows(&state.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn post_trees_names_both_owner_fields_when_both_are_bad() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        let object = body.as_object_mut().unwrap();
+        object.remove("title");
+        object.remove("para_que_serve");
+
+        let response = post(&app(&state), "/trees", body).await;
+
+        assert_error_naming(&response, StatusCode::UNPROCESSABLE_ENTITY, "title");
+        assert_error_naming(
+            &response,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "para_que_serve",
+        );
+        assert_eq!(job_rows(&state.pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn post_trees_accepts_owner_fields_of_exactly_the_maximum_length() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body["title"] = json!("t".repeat(OWNER_FIELD_MAX));
+        body["para_que_serve"] = json!("p".repeat(OWNER_FIELD_MAX));
+
+        let response = post(&app(&state), "/trees", body).await;
+
+        assert_first_call(&response);
+    }
+
+    #[tokio::test]
+    async fn post_trees_persists_the_owner_fields_exposes_them_and_journals_the_launch() {
+        let state = test_state().await;
+        let app = app(&state);
+        let first = post(&app, "/trees", tree_body(JOB)).await;
+        assert_first_call(&first);
+
+        let stored: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT title, purpose FROM tree_jobs WHERE id = ?")
+                .bind(JOB)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored.0.as_deref(), Some("Ship the thing"));
+        assert_eq!(stored.1.as_deref(), Some("So the owner can see it done"));
+
+        let (status, body) = get(&app, &format!("/trees/{JOB}")).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["title"], json!("Ship the thing"));
+        assert_eq!(body["purpose"], json!("So the owner can see it done"));
+
+        let launched: Vec<_> = crate::tree_journal::list_tree(&state.pool, JOB)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.kind == crate::tree_journal::Kind::Launched)
+            .collect();
+        assert_eq!(launched.len(), 1);
+        assert!(launched[0].text.contains("Ship the thing"));
+    }
+
+    #[tokio::test]
+    async fn post_trees_replay_of_a_job_launched_before_owner_fields_returns_it_unrefused() {
+        let state = test_state().await;
+        let app = app(&state);
+        let first = post(&app, "/trees", tree_body(JOB)).await;
+        assert_first_call(&first);
+        // Simulate a tree launched before this change: both columns NULL.
+        sqlx::query("UPDATE tree_jobs SET title = NULL, purpose = NULL WHERE id = ?")
+            .bind(JOB)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let mut old_style = tree_body(JOB);
+        let object = old_style.as_object_mut().unwrap();
+        object.remove("title");
+        object.remove("para_que_serve");
+
+        let replay = post(&app, "/trees", old_style).await;
+
+        assert_replayed(&replay);
+        assert_eq!(replay.1["root_node_id"], first.1["root_node_id"]);
+        let (status, body) = get(&app, &format!("/trees/{JOB}")).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["title"], Value::Null);
+        assert_eq!(body["purpose"], Value::Null);
+        assert_eq!(job_rows(&state.pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn post_trees_malformed_json_is_still_a_400() {
+        let state = test_state().await;
+
+        let response = post_raw(&app(&state), "/trees", "{not json").await;
+
+        assert_error(&response, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

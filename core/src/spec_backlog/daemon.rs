@@ -429,6 +429,13 @@ fn spec_tree_body(request: &TreeRequest) -> Result<serde_json::Value, String> {
         "project_root": request.project_root,
         "project_id": project_id,
         "land": SPEC_TREE_LANDING,
+        // The daemon launches spec trees itself, so it names them: the owner reads these in the
+        // overview and the briefing.
+        "title": format!("Spec {} (round {})", request.spec_id, request.round),
+        "para_que_serve": format!(
+            "Deliver everything spec {} asks for, until it is done and audited",
+            request.spec_id
+        ),
     }))
 }
 

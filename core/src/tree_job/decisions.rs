@@ -1937,6 +1937,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn park_then_answer_leaves_the_question_and_the_answer_in_the_tree_journal() {
+        use crate::tree_journal::{Kind, list_tree};
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        answer(&pool, &parked.id, ANSWER, CHANNEL).await.unwrap();
+
+        let entries = list_tree(&pool, TREE).await.unwrap();
+        let asked = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::DecisionAsked)
+            .expect("the park is journaled");
+        assert!(asked.text.contains(QUESTION), "{:?}", asked.text);
+        let answered = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::DecisionAnswered)
+            .expect("the answer is journaled");
+        assert!(answered.text.contains(ANSWER), "{:?}", answered.text);
+        assert!(asked.seq < answered.seq);
+    }
+
+    #[tokio::test]
     async fn answer_resumes_the_branch_to_its_prev_state_and_clears_the_park() {
         for state in ["building", "red"] {
             let pool = crate::testdb::fresh_pool().await;

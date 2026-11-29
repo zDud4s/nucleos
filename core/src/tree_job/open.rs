@@ -3500,6 +3500,8 @@ mod tests {
             "goal": "Ship it",
             "feature_branch": FEATURE,
             "project_root": NOWHERE,
+            "title": "Ship it",
+            "para_que_serve": "Test launch",
         })
     }
 
