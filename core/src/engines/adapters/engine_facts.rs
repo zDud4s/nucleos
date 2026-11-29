@@ -38,6 +38,41 @@ pub fn read_only_sandbox(engine: &str) -> Option<&'static str> {
     (engine == CODEX).then_some("read-only")
 }
 
+/// The sandbox mode a tree node runs in when it may change files, or `None` when the engine has no
+/// such mode of its own. Named explicitly so the run does not depend on the user's own Codex config.
+pub fn write_sandbox(engine: &str) -> Option<&'static str> {
+    (engine == CODEX).then_some("workspace-write")
+}
+
+/// The tool name the gate classifies a call of `engine` under. Codex sends every shell call as
+/// `Bash`, but on a Windows host the line is PowerShell, so it is read as such; a POSIX host keeps
+/// `Bash`. Claude's tool names are already exact and pass through unchanged.
+pub fn classified_tool_name<'a>(engine: &str, tool_name: &'a str, windows_host: bool) -> &'a str {
+    if engine == CODEX && windows_host && matches!(tool_name, "Bash" | "shell") {
+        "PowerShell"
+    } else {
+        tool_name
+    }
+}
+
+/// Rewrites the Claude tool names in a refusal into the forms `engine`'s gate admits; any other
+/// engine's reason is returned as it is.
+pub fn engine_reason(engine: &str, reason: &str) -> String {
+    if engine != CODEX {
+        return reason.to_owned();
+    }
+    reason
+        .replace(
+            "read with Read/Grep/Glob",
+            "read with `Get-Content`/`Select-String`",
+        )
+        .replace("change files with Edit/Write", "change files with `apply_patch`")
+        .replace(
+            "edit files with the Edit or Write tool",
+            "edit files with `apply_patch`",
+        )
+}
+
 /// The refusal for `tool_name` when a run is limited to the daemon's own MCP tools, or `None` when
 /// the tool is one of them. Applied by the node gate to a call that claims `mcp_only`.
 pub fn mcp_only_refusal(tool_name: &str) -> Option<&'static str> {
