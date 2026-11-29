@@ -39,6 +39,14 @@ impl LateSlot {
     }
 }
 
+/// `(pool, router, session_id, decision_id)`: report to the router what devtime's attempt marks
+/// verified for a run that ended. Returns at once.
+pub type DevtimeRunEnd = fn(SqlitePool, Arc<crate::models::route_advice::Router>, String, String);
+
+/// The run-end path's way into devtime, which lives in `nucleos-app`. The daemon registers it at
+/// startup; empty (as in every library test) means nothing is reported.
+pub static DEVTIME_RUN_END: std::sync::OnceLock<DevtimeRunEnd> = std::sync::OnceLock::new();
+
 /// Production default for how long a single run may take before it's marked `"timed_out"` and its
 /// process killed. Tests override `AppState.run_timeout` to something much shorter.
 ///

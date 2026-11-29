@@ -188,6 +188,14 @@ impl Drop for RunTokenFile {
     }
 }
 
+/// The session id a run starts with: the caller's, else the resumed one.
+fn initial_session_id(request: &RunRequest) -> Option<String> {
+    request
+        .session_id
+        .clone()
+        .or_else(|| request.resume_session_id.clone())
+}
+
 #[async_trait]
 impl CommandRunner for ClaudeCliRunner {
     /// Only `plan` and `review` are routable: both are read-mostly turns with short output.
@@ -394,6 +402,7 @@ impl ClaudeCliRunner {
         // Re-bound child first, killer second: locals drop in reverse declaration order, and the
         // pattern above declares them the other way round.
         let mut child = child;
+        use crate::sandbox::ChildStdio as _;
         let mut tree_killer: Option<TreeKiller> = killer;
 
         // Dropped BEFORE `child` (reverse declaration order), which is what keeps this sound: tokio
@@ -437,15 +446,14 @@ impl ClaudeCliRunner {
         if !request.steerable {
             // Plain-text prompt, then EOF. In its own task so a prompt larger than the pipe buffer
             // cannot block the stdout loop; dropping the writer at the end of the task is the EOF.
-            let mut stdin = child.stdin.take().expect("stdin piped above");
+            let mut stdin = child.take_stdin().expect("stdin piped above");
             let prompt = request.prompt.clone();
             steering_task = Some(tokio::spawn(async move {
                 let _ = stdin.write_all(prompt.as_bytes()).await;
             }));
         } else {
             let mut stdin = child
-                .stdin
-                .take()
+                .take_stdin()
                 .expect("stdin piped above when steerable");
             let opening = user_message_line(&request.prompt, &request.images);
             // A process started ahead of its first message (a conversation opened in the window):
@@ -484,8 +492,8 @@ impl ClaudeCliRunner {
             }));
         }
 
-        let stdout = child.stdout.take().expect("stdout piped above");
-        let stderr = child.stderr.take().expect("stderr piped above");
+        let stdout = child.take_stdout().expect("stdout piped above");
+        let stderr = child.take_stderr().expect("stderr piped above");
 
         // Drain stderr in a *concurrent* task — reading only stdout while the child writes stderr would
         // deadlock the moment the OS stderr pipe buffer fills (spec §3.3's explicit trap).
@@ -514,10 +522,7 @@ impl ClaudeCliRunner {
 
         let mut lines = BufReader::new(stdout).lines();
         let mut stdout_acc = String::new();
-        let mut session_id = request
-            .session_id
-            .clone()
-            .or_else(|| request.resume_session_id.clone());
+        let mut session_id = initial_session_id(&request);
         let mut cli_session_seen = false;
         let mut cost_usd: Option<f64> = None;
         // Where one answer ends and the next begins. Held across the whole stream because that is
@@ -995,6 +1000,21 @@ mod stdio_grace_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Claude takes its session id from the caller (the pre-generated uuid of the run row) before
+    /// any stream line arrives; only without one does it fall back to the resumed id.
+    #[test]
+    fn claude_keeps_its_pregenerated_id() {
+        let mut request = crate::execution::runner::request::neutral_request("hi");
+        request.session_id = Some("pregenerated-uuid".to_string());
+        request.resume_session_id = Some("resumed".to_string());
+        assert_eq!(
+            initial_session_id(&request).as_deref(),
+            Some("pregenerated-uuid")
+        );
+        request.session_id = None;
+        assert_eq!(initial_session_id(&request).as_deref(), Some("resumed"));
+    }
 
     /// A workflow node id the runner has no role for (finding 8: "the default of each") routes
     /// nowhere, even when every configured role is set.

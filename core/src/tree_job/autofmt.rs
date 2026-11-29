@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use super::driver::git;
 use super::model::Branch;
+use super::path_fence::outside_files;
 use crate::execution::worktree::CheckpointContext;
 
 /// Daemon-side formatter runs allowed per branch; past it the leaf is asked, as before.
@@ -232,19 +234,158 @@ async fn dirty(worktree: &Path) -> Result<bool, String> {
     Ok(!output.stdout.is_empty())
 }
 
-/// Formats the worktree with `steps` and commits what changed. Answers whether anything changed.
-/// Work the node left uncommitted is checkpointed first, so the formatter's diff is its own commit.
+/// PURE: the formatter-touched files the branch never changed itself. A whole-tree formatter also
+/// rewraps files with pre-existing drift, and the merge path-fence then refuses the branch for
+/// touching files outside its declared paths. A file is reverted only when it is not in the
+/// branch's committed diff (`own`) and was clean before the formatter ran (`dirty_before`): a file
+/// the node left dirty or untracked is the node's work, and reverting it would destroy it. Paths
+/// are compared with `/` separators. Of those, only the files the path fence would refuse (outside
+/// the branch's declared `paths`) are listed: drift inside the owned paths is committed, because the
+/// gate's whole-workspace fmt check stays red on it and the leaf could not fix a file it does not
+/// own. Empty `paths` restrict nothing, so nothing is listed.
+fn files_to_revert(
+    fmt_touched: &[String],
+    own: &[String],
+    dirty_before: &[String],
+    paths: &[String],
+) -> Vec<String> {
+    let norm = |path: &str| path.trim().replace('\\', "/");
+    let keep: std::collections::HashSet<String> = own
+        .iter()
+        .chain(dirty_before)
+        .map(|path| norm(path))
+        .collect();
+    let candidates: Vec<String> = fmt_touched
+        .iter()
+        .map(|path| norm(path))
+        .filter(|path| !path.is_empty() && !keep.contains(path))
+        .collect();
+    outside_files(paths, &candidates)
+}
+
+fn name_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Every file that is modified (staged or not) or untracked right now: the node's own work, which
+/// the formatter revert must never touch. `None` when git cannot answer.
+async fn dirty_snapshot(worktree: &Path) -> Option<Vec<String>> {
+    let root = worktree.to_string_lossy().into_owned();
+    let tracked = git(
+        &root,
+        &["-c", "core.quotepath=off", "diff", "--name-only", "HEAD"],
+    )
+    .await
+    .ok()?;
+    let untracked = git(
+        &root,
+        &[
+            "-c",
+            "core.quotepath=off",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+        ],
+    )
+    .await
+    .ok()?;
+    let mut files = name_lines(&tracked);
+    files.extend(name_lines(&untracked));
+    Some(files)
+}
+
+/// Restores every file the formatter rewrote that was clean before it ran and that the branch's
+/// own diff (against its merge base with the default branch) does not contain. When HEAD is the
+/// merge base there is no branch work to tell the formatter's drift from, so nothing is reverted.
+/// Any git failure keeps the old behaviour (the whole formatter diff is committed) and is logged.
+async fn revert_foreign_rewrites(
+    worktree: &Path,
+    dirty_before: Option<&[String]>,
+    paths: &[String],
+) {
+    let Some(dirty_before) = dirty_before else {
+        return;
+    };
+    if paths.is_empty() {
+        return;
+    }
+    let root = worktree.to_string_lossy().into_owned();
+    let result: Result<(), String> = async {
+        let mut base = None;
+        for name in ["master", "main"] {
+            if let Ok(found) = git(&root, &["merge-base", "HEAD", name]).await
+                && !found.is_empty()
+            {
+                base = Some(found);
+                break;
+            }
+        }
+        let base = base.ok_or_else(|| "no merge base with master or main".to_owned())?;
+        if git(&root, &["rev-parse", "HEAD"]).await? == base {
+            return Ok(());
+        }
+        let own = git(
+            &root,
+            &[
+                "-c",
+                "core.quotepath=off",
+                "diff",
+                "--name-only",
+                &format!("{base}...HEAD"),
+            ],
+        )
+        .await?;
+        let touched = git(&root, &["-c", "core.quotepath=off", "diff", "--name-only"]).await?;
+        let foreign = files_to_revert(
+            &name_lines(&touched),
+            &name_lines(&own),
+            dirty_before,
+            paths,
+        );
+        for file in &foreign {
+            git(&root, &["checkout", "--", file]).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, worktree = %worktree.display(), "autofmt: could not restrict the formatter to the branch's own files");
+    }
+}
+
+/// `format_scoped` with no declared paths: nothing is reverted. Test-only entry point.
+#[cfg(test)]
 pub(super) async fn format_worktree(
     worktree: &Path,
     steps: &[Step],
     ctx: &CheckpointContext,
 ) -> Result<bool, String> {
+    format_scoped(worktree, steps, ctx, &[]).await
+}
+
+/// Formats the worktree with `steps` and commits what changed. Answers whether anything changed.
+/// Work the node left uncommitted is checkpointed first, so the formatter's diff is its own commit.
+/// `paths` are the branch's declared paths: formatter rewrites outside them are reverted (see
+/// `files_to_revert`); empty `paths` revert nothing.
+pub(super) async fn format_scoped(
+    worktree: &Path,
+    steps: &[Step],
+    ctx: &CheckpointContext,
+    paths: &[String],
+) -> Result<bool, String> {
+    // Taken before the checkpoint and the formatter: whatever is dirty now is the node's own work.
+    let dirty_before = dirty_snapshot(worktree).await;
     crate::execution::worktree::checkpoint_for(worktree, ctx)
         .await
         .map_err(|error| error.to_string())?;
     for step in steps {
         run_step(worktree, step).await?;
     }
+    revert_foreign_rewrites(worktree, dirty_before.as_deref(), paths).await;
     if !dirty(worktree).await? {
         return Ok(false);
     }
@@ -274,7 +415,7 @@ pub(super) async fn heal_red(branch: &Branch, findings: &str, ctx: &CheckpointCo
         return false;
     };
     let steps = steps_from_findings(findings, dir_probe(worktree));
-    match format_worktree(worktree, &steps, ctx).await {
+    match format_scoped(worktree, &steps, ctx, &branch.paths).await {
         Ok(changed) => changed,
         Err(error) => {
             tracing::warn!(%error, worktree = %worktree.display(), "heal_red: formatter failed");
@@ -297,7 +438,7 @@ pub(super) async fn format_owned(branch: &Branch, ctx: &CheckpointContext) -> Re
     if steps.is_empty() {
         return Ok(false);
     }
-    let result = format_worktree(worktree, &steps, ctx).await;
+    let result = format_scoped(worktree, &steps, ctx, &branch.paths).await;
     if let Err(error) = &result {
         tracing::warn!(%error, worktree = %worktree.display(), "format_owned: formatter failed");
     }
@@ -309,6 +450,97 @@ mod tests {
     use super::*;
 
     const FMT_RED: &str = "gates FAILED:\n  core: fmt\n      Diff in x.rs:1";
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    fn core_paths() -> Vec<String> {
+        v(&["core/src/a.rs", "core/src/b.rs"])
+    }
+
+    #[test]
+    fn revert_keeps_a_file_the_branch_changed() {
+        assert!(
+            files_to_revert(
+                &v(&["core/src/a.rs"]),
+                &v(&["core/src/a.rs"]),
+                &[],
+                &core_paths()
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn revert_never_lists_a_file_that_was_dirty_before_the_formatter() {
+        assert_eq!(
+            files_to_revert(
+                &v(&["core/src/a.rs", "other/b.rs"]),
+                &[],
+                &v(&[r"core\src\a.rs"]),
+                &core_paths()
+            ),
+            v(&["other/b.rs"])
+        );
+        assert!(
+            files_to_revert(&v(&["other/b.rs"]), &[], &v(&["other/b.rs"]), &core_paths())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn revert_lists_a_clean_file_outside_the_paths_the_branch_never_touched() {
+        assert_eq!(
+            files_to_revert(
+                &v(&["core/src/a.rs", "core/src/hooks.rs"]),
+                &v(&["core/src/a.rs"]),
+                &[],
+                &core_paths()
+            ),
+            v(&["core/src/hooks.rs"])
+        );
+    }
+
+    #[test]
+    fn revert_keeps_a_clean_file_inside_the_paths_the_branch_never_touched() {
+        assert!(
+            files_to_revert(
+                &v(&["core/src/b.rs"]),
+                &v(&["core/src/a.rs"]),
+                &[],
+                &core_paths()
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn revert_with_unknown_paths_lists_nothing() {
+        assert!(files_to_revert(&v(&["a.rs", "b.rs"]), &[], &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn revert_compares_paths_with_forward_slashes() {
+        assert!(
+            files_to_revert(
+                &v(&[r"core\src\a.rs"]),
+                &v(&["core/src/a.rs"]),
+                &[],
+                &core_paths()
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            files_to_revert(
+                &v(&[r"other\src\b.rs"]),
+                &v(&["core/src/a.rs"]),
+                &[],
+                &core_paths()
+            ),
+            v(&["other/src/b.rs"])
+        );
+    }
 
     #[test]
     fn a_rustfmt_only_red_is_fmt_only() {

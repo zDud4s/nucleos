@@ -233,6 +233,11 @@ async fn advance(state: &AppState, job_id: &str, gate: Option<GateFn>) {
     if let Err(error) = super::after::release(state, job_id).await {
         tracing::warn!(job = job_id, %error, "tree driver could not release the waiting job");
     }
+    // A branch waiting for a sibling that has landed goes back to work and its node starts again.
+    // Outside the lock: it takes it.
+    if let Err(error) = super::waits_for::release(state, job_id).await {
+        tracing::warn!(job = job_id, %error, "tree driver could not release a waiting branch");
+    }
     // A root run the disk or git refused at launch: marked on the job, retried here every sweep.
     if let Err(error) = super::root_pending::retry(state, job_id).await {
         tracing::warn!(job = job_id, %error, "tree driver could not retry the root start");
@@ -503,6 +508,14 @@ async fn at_work(
                 }
                 // A formatter that errored falls through to the rescue/park branch below.
                 formatted = result.is_ok();
+            }
+            // A leaf that waits for a sibling that has not landed (`waits-for: <branch>`) is neither
+            // rescued nor asked about: the branch waits and starts again when the sibling lands.
+            if !formatted
+                && outcome == "blocked"
+                && super::waits_for::try_wait(state, job, name, handoff.as_deref()).await?
+            {
+                return Ok(());
             }
             if !formatted {
                 // One rescue run with the failure in its prompt, then the owner is asked.
