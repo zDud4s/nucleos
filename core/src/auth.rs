@@ -758,6 +758,7 @@ const REMOTE_DENIED_SEGMENTS: &[&str] = &[
     "daemon",
     "fs",
     "hooks",
+    "journal",
     "machine",
     "models",
     "nodes",
@@ -798,6 +799,7 @@ const REMOTE_OWNER_SEGMENTS: &[&str] = &[
     "remote",
     "channels",
     "browser",
+    "journal",
 ];
 
 /// First path segments no device reaches at any level, owner included, each with the reason. An
@@ -1953,6 +1955,8 @@ mod tests {
         ("GET", "/fs/dirs"),
         ("POST", "/channels/{channel}/pairing"),
         ("GET", "/browser/sessions/{id}/live"),
+        ("GET", "/journal/briefing"),
+        ("POST", "/journal/seen"),
         ("POST", "/remote/pairing-codes"),
         ("GET", "/remote/devices"),
         ("DELETE", "/remote/devices/{id}"),
