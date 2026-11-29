@@ -446,6 +446,8 @@ mod tests {
         let body = json!({
             "id": TREE,
             "goal": GOAL,
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": "feat/tree",
             "project_root": repo.to_string_lossy().replace('\\', "/"),
             "project_id": "project-0",
@@ -738,6 +740,8 @@ mod tests {
         let body = json!({
             "id": "job-1",
             "goal": GOAL,
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": "feat/tree",
             "project_root": repo.to_string_lossy().replace('\\', "/"),
             "project_id": "project-0",

@@ -16,6 +16,10 @@ pub(super) struct TreeLaunchParams {
     /// Your own id for the job; launching it again replays the stored one.
     pub(super) id: String,
     pub(super) goal: String,
+    /// Required. A short name for the tree, in plain language for the owner (max 120 characters).
+    pub(super) title: String,
+    /// Required. What the tree is for, in plain language for the owner (max 300 characters).
+    pub(super) purpose: String,
     pub(super) feature_branch: String,
     pub(super) project_root: String,
     /// Optional: the daemon finds the project registered with `project_root` when it is omitted.
@@ -46,6 +50,8 @@ impl TreeLaunchParams {
         serde_json::json!({
             "id": self.id,
             "goal": self.goal,
+            "title": self.title,
+            "purpose": self.purpose,
             "feature_branch": self.feature_branch,
             "project_root": self.project_root,
             "project_id": self.project_id,
