@@ -261,7 +261,7 @@ fn backoff_secs(attempts: i64) -> i64 {
 fn finished_event(job: &TreeJob) -> Option<(Event, String)> {
     let extra = &job.manifest.extra;
     if let Some(finish) = extra.get("finish")
-        && finish["status"] == Value::from("abandoned")
+        && finish["status"] == "abandoned"
     {
         let reason = finish["reason"].as_str().unwrap_or("no reason given");
         return Some((Event::Abandoned, clip(reason, 200)));
