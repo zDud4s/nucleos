@@ -37,6 +37,7 @@ mod evidence;
 mod finish_retry;
 mod handlers;
 mod live;
+mod read_access;
 mod resolve;
 mod scope_gate;
 
@@ -69,6 +70,8 @@ use crate::verify::runs::{self as verify_runs, ORIGIN_VERIFY};
 use crate::verify::store::{self as verify_store, CacheKey, NewRequest, PlannedUnit};
 use crate::verify::supersede as verify_supersede;
 use crate::workflow_records;
+
+use self::read_access::{mark_seen, run_reads_tree_gate};
 
 pub use self::caller::*;
 pub use self::handlers::{post_verify, post_verify_status};
