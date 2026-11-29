@@ -96,6 +96,9 @@ const WRITERS: { name: string; position: number }[] = [
 
 const FORWARDED: Record<string, Record<string, string[]>> = {
   "feed.rs": { kind: [] },
+  // `append` here writes a tree-journal row (its own table and kinds), not a feed line; a call that
+  // has fewer than four arguments reads as an empty one.
+  "tree_journal/mod.rs": { "": [] },
   "execution/job/spawn.rs": { kind: [] },
   "integrations/notify.rs": { kind: [] },
   "execution/runner/auth_watch.rs": {
