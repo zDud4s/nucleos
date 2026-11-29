@@ -4,7 +4,10 @@ use super::*;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/hooks/pretooluse-decision", post(pretooluse_decision))
+        .route(
+            "/hooks/pretooluse-decision",
+            post(crate::hooks::pretooluse_with_phase_wall),
+        )
         // The blocking half of the same conversation. Beside the gate because it carries the same
         // key and answers the same question, a moment later.
         .route("/hooks/ask-wait", post(post_ask_wait))
@@ -14,6 +17,10 @@ pub(super) fn routes() -> Router<AppState> {
         // gives `Scope::Run` this route beside the two above for the same reason it gives it those:
         // one run, asking about one tool call of its own.
         .route("/hooks/posttooluse", post(posttooluse_outcome))
+        // The engine-neutral pair: same key, same questions, answered per engine. The legacy pair
+        // above stays as it is. `auth::grants` gives `Scope::Run` both, as it does the pair above.
+        .route("/hooks/node-gate", post(crate::hooks::node_gate))
+        .route("/hooks/node-gate-post", post(crate::hooks::node_gate_post))
         // The fourth leg: after the gate allowed a heavy command, the hook asks here for a place on
         // the machine. It never decides and every failure answers `none` — the hook fails open.
         .route("/hooks/admit", post(post_admit))
@@ -41,6 +48,16 @@ pub(super) fn routes() -> Router<AppState> {
         // for the reason given above `agent-outcome`. It never blocks the spawn: every failure
         // answers `failopen` with a null model, and the hook then leaves the call as it is.
         .route("/hooks/agent-model", post(agent_model))
+        // What a starting session of an opted-in project is told about its rework, and the opt-in
+        // itself. In no scope's table either: a person's session asks, never a run.
+        .route(
+            "/hooks/devtime-session",
+            post(crate::hooks::devtime_session),
+        )
+        .route(
+            "/hooks/devtime-session/opt-in",
+            post(crate::hooks::devtime_session_opt_in),
+        )
 }
 
 /// `POST /hooks/agent-model`: decides and records the model for one subagent spawn. Always 200.

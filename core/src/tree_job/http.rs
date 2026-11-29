@@ -337,6 +337,27 @@ struct TreeBody {
     title: Option<String>,
     /// One plain-language sentence on what the tree is for (required for a new job).
     purpose: Option<String>,
+    /// The engine the tree's nodes are pinned to: a runner name (every node) or a per-role map.
+    /// Stored in the manifest (`extra["engine"]`) so a relaunch resolves the same pins.
+    #[serde(default)]
+    engine: Option<crate::engines::choice::EngineArg>,
+}
+
+/// The manifest key the launch's engine map is stored under.
+pub(super) const ENGINE_KEY: &str = "engine";
+
+/// The role map a body's `engine` asks for, checked: an invalid one is the caller's to fix (400).
+/// `None` when the body names no engine or an empty map, which stores nothing.
+fn engine_of(
+    engine: Option<crate::engines::choice::EngineArg>,
+) -> Result<Option<crate::engines::choice::RoleMap>, Refusal> {
+    let Some(engine) = engine else {
+        return Ok(None);
+    };
+    let map = engine.into_role_map();
+    map.validate()
+        .map_err(|error| refuse(StatusCode::BAD_REQUEST, format!("engine: {error}")))?;
+    Ok((!map.empty()).then_some(map))
 }
 
 /// Longest `title` of a launch, in characters.
@@ -459,6 +480,8 @@ async fn post_tree(
             ));
         }
     };
+    // Refused before any node is opened, so a bad engine leaves nothing behind.
+    let engine = engine_of(body.engine)?;
 
     let lock = job_lock(&id);
     let guard = lock.lock().await;
@@ -494,6 +517,9 @@ async fn post_tree(
     let created = now();
     let mut manifest = Manifest::new(&id, &feature_branch, &goal, &project_root, &dirty);
     manifest.extra.insert("landing".to_owned(), json!(land));
+    if let Some(engine) = &engine {
+        manifest.extra.insert(ENGINE_KEY.to_owned(), json!(engine));
+    }
     if let Some((pred_id, reason)) = &waiting_reason {
         manifest.extra.insert(
             crate::tree_job::after::MARKER.to_owned(),
@@ -2010,6 +2036,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_invalid_engine_in_the_tree_body_is_a_400() {
+        let state = test_state().await;
+        let mut body = tree_body(JOB);
+        body["engine"] = json!("no-such-engine");
+
+        let response = post(&app(&state), "/trees", body).await;
+
+        assert_error_naming(&response, StatusCode::BAD_REQUEST, "engine");
+        let nodes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_nodes")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(nodes, 0, "a refused body opens no node");
+    }
+
+    #[tokio::test]
+    async fn the_engine_survives_a_relaunch() {
+        let state = test_state().await;
+        let app = app(&state);
+        let mut body = tree_body(JOB);
+        body["engine"] = json!({"leaf": "codex"});
+        assert_first_call(&post(&app, "/trees", body.clone()).await);
+
+        let stored = loaded(&state.pool, JOB)
+            .await
+            .manifest
+            .extra
+            .get("engine")
+            .cloned();
+        let map: crate::engines::choice::RoleMap =
+            serde_json::from_value(stored.expect("the engine is stored")).unwrap();
+        assert!(!map.empty());
+        assert_eq!(
+            map.leaf,
+            Some(crate::engines::choice::EngineSpec::Short("codex".into()))
+        );
+        // A replay answers with the stored job and leaves the stored map as it was.
+        assert_replayed(&post(&app, "/trees", body).await);
+        let again = loaded(&state.pool, JOB)
+            .await
+            .manifest
+            .extra
+            .get("engine")
+            .cloned();
+        assert_eq!(
+            serde_json::from_value::<crate::engines::choice::RoleMap>(again.unwrap())
+                .unwrap()
+                .leaf,
+            map.leaf
+        );
+
+        // An empty map stores nothing.
+        let mut empty = tree_body("tree-empty");
+        empty["engine"] = json!({});
+        assert_first_call(&post(&app, "/trees", empty).await);
+        assert!(
+            !loaded(&state.pool, "tree-empty")
+                .await
+                .manifest
+                .extra
+                .contains_key("engine")
+        );
+    }
+
+    #[tokio::test]
     async fn post_trees_reads_null_optional_fields_as_absent() {
         let state = test_state().await;
         let mut body = tree_body(JOB);
@@ -2497,6 +2588,16 @@ mod tests {
 
         // The floor is lowered: the next retry starts the root exactly once.
         set_floor(&repo, 0);
+        // An admission refusal backs the retry off; age the marker past that window.
+        let mut pending = loaded(&state.pool, JOB).await;
+        if let Some(marker) = pending
+            .manifest
+            .extra
+            .get_mut(crate::tree_job::root_pending::MARKER)
+        {
+            marker["at"] = json!("2000-01-01T00:00:00+00:00");
+        }
+        store::update(&state.pool, &pending).await.expect("update");
         crate::tree_job::driver::advance_job(&state, JOB).await;
 
         assert_eq!(run_rows(&state.pool).await, 1);
