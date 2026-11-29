@@ -1301,7 +1301,8 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                     admitted = True
                     return True, time.time() - t0
                 sys.stderr.write(
-                    f"heavy: in queue for {int(now - t0)}s (position {position}); nothing was "
+                    f"heavy: QUEUE TIMEOUT (exit {EXIT_QUEUE_TIMEOUT}, infra, retryable, not a build or "
+                    f"test failure): in queue for {int(now - t0)}s (position {position}); nothing was "
                     "compiled - try again, re-run with the Bash tool timeout set to 600000\n")
                 return False, now - t0
             if now - last_report >= 30:
