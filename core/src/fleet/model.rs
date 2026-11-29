@@ -62,6 +62,10 @@ pub struct FleetNode {
     pub done_omitted: u32,
     pub project: Option<String>,
     pub run_id: Option<i64>,
+    /// The engine's own session/thread id (the node key's native id), `None` for a run the
+    /// daemon never saw an engine session for. `harness` already names the engine.
+    #[serde(default)]
+    pub engine_session_id: Option<String>,
     pub capabilities: Capabilities,
 }
 

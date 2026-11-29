@@ -3161,7 +3161,8 @@ mod tests {
         // the socket with unread bytes, Windows turns that into an RST, and the hook can see
         // WinError 10053 instead of the `allow` -- which it reports as unreachable, failing closed.
         let stub = axum::Router::new().route(
-            "/hooks/pretooluse-decision",
+            // The hook posts to the single node gate (`ask_daemon.py`).
+            "/hooks/node-gate",
             axum::routing::post(|_body: axum::body::Bytes| async {
                 axum::Json(serde_json::json!({"decision": "allow", "reason": "sure"}))
             }),

@@ -6,6 +6,19 @@ use super::*;
 pub(super) struct RunParams {
     pub(super) project_id: String,
     pub(super) prompt: String,
+    /// The phase this run plays: plan, execute, review, rescue, maintenance, bootstrap, red, green
+    /// or refactor. Resolves the engine through the project's engine choice; plan, review and
+    /// rescue run read-only where the engine can enforce it.
+    #[serde(default)]
+    pub(super) phase: Option<String>,
+    /// The engine to run on: `"<runner>"`, `"<runner>/<model>"` or `{runner, model, effort}`. A pin
+    /// has no fallback: only that engine may run it.
+    #[serde(default)]
+    pub(super) engine: Option<crate::engines::choice::EngineSpec>,
+    /// The run that asked for this one. Defaults to the calling run, so the Fleet shows this run
+    /// as its child.
+    #[serde(default)]
+    pub(super) parent_run_id: Option<i64>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
 }
@@ -27,6 +40,11 @@ pub(super) struct TreeLaunchParams {
     pub(super) land: Option<String>,
     /// id of the tree that must land before this one starts
     pub(super) after: Option<String>,
+    /// The engine every node runs on. A runner name pins every node of the tree to it; an object
+    /// pins per role (`root`, `orchestrator`, `leaf`, or `all`). A pin has no fallback: a node whose
+    /// engine cannot take its run fails with the reason.
+    #[serde(default)]
+    pub(super) engine: Option<crate::engines::choice::EngineArg>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
 }
@@ -53,6 +71,7 @@ impl TreeLaunchParams {
             "dirty_owner_files": self.dirty_owner_files,
             "land": land,
             "after": self.after,
+            "engine": self.engine,
             "launching_session_id": self.session_id,
         })
     }

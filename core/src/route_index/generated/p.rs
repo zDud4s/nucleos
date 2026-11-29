@@ -96,6 +96,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/projects/{id}/analytics/devtime/summary",
+        purpose: "Get project devtime summary.",
+        body: Body::None,
+        handler: "get_project_devtime_summary",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/projects/{id}/analytics/pipeline",
         purpose: "Get project pipeline.",
         body: Body::None,
@@ -506,6 +513,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Get project tests map.",
         body: Body::None,
         handler: "get_project_tests_map",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/projects/{id}/tuner-changes",
+        purpose: "List.",
+        body: Body::None,
+        handler: "list",
     },
     RouteEntry {
         method: "POST",

@@ -362,6 +362,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/hooks/node-gate",
+        purpose: "The engine-neutral pair: same key, same questions, answered per engine.",
+        body: Body::Shapeless("NodeGateRequest"),
+        handler: "node_gate",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/hooks/node-gate-post",
+        purpose: "Node gate post.",
+        body: Body::Shapeless("NodeGatePostRequest"),
+        handler: "node_gate_post",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/hooks/posttooluse",
         purpose: "The third leg: what the tool call actually did, reported back after the fact.",
         body: Body::Shapeless("PostToolUsePayload"),

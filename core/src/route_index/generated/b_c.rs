@@ -432,6 +432,27 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/central/handoff/demote",
+        purpose: "Post demote.",
+        body: Body::None,
+        handler: "post_demote",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/central/handoff/export",
+        purpose: "Get export.",
+        body: Body::None,
+        handler: "get_export",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/central/handoff/import",
+        purpose: "Post import.",
+        body: Body::Shapeless("ImportBody"),
+        handler: "post_import",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/central/hello",
         purpose: "Post hello.",
         body: Body::Shapeless("HelloBody"),
@@ -856,6 +877,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Wait advice handler.",
         body: Body::None,
         handler: "wait_advice_handler",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/cost/wait-advice/{id}/outcome",
+        purpose: "Wait outcome handler.",
+        body: Body::Shapeless("WaitOutcome"),
+        handler: "wait_outcome_handler",
     },
     RouteEntry {
         method: "GET",

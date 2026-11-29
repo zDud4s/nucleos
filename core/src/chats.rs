@@ -1,4 +1,5 @@
 pub mod auto_resume;
+pub mod codex_mcp_install;
 pub mod compactions;
 pub mod groups;
 pub mod links;
