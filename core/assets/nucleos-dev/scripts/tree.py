@@ -379,8 +379,9 @@ def report_block(sections, kind: str, max_lines: int, handoff: str) -> list[str]
     where = "message" if kind == "review" else "file"
     subs = subsections(sections, "Report format", ("all", where))
     values = {"{max_lines}": str(max_lines), "{role}": kind, "{status_map}": status_map(), "{handoff}": handoff}
+    template = subsections(sections, "Report format", ()).get("template", [])  # optional fill-in model report
     out = []
-    for line in subs["all"] + subs[where]:
+    for line in subs["all"] + subs[where] + (["", "Model report (fill every field):", *template] if template else []):
         for key, value in values.items():
             line = line.replace(key, value)
         out.append(line)
