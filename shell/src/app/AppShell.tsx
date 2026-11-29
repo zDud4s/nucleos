@@ -9,6 +9,7 @@ import { useWaitingCount } from "../data/waiting";
 import { useHistoryNavigation } from "../lib/useHistoryNavigation";
 import { unreadTotal } from "../lib/turns";
 import { PageTransition, PaletteProvider, usePaletteGroup, type PaletteGroup } from "../ui";
+import { BriefingPanel } from "../trees/BriefingPanel";
 import { AttentionHeartbeat } from "./AttentionHeartbeat";
 import { BrowserBridge } from "./BrowserBridge";
 import { ConnectionGate } from "./ConnectionGate";
@@ -116,6 +117,7 @@ function Frame() {
       <DictationProvider>
       <div className="app-shell">
         <AttentionHeartbeat />
+        <BriefingPanel />
         <DesktopNotifier />
         <BrowserBridge />
         <ConversationChord />

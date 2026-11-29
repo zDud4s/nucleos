@@ -49,6 +49,7 @@ describe("the nav table", () => {
       // came back here as one row when the switcher took over the project list.
       "Projects",
       "Autopilot",
+      "Trees",
       "Waiting",
       "Runs",
       // Trends over the runs above it (spec analytics-fundacao §9.9), after the list it summarises.
