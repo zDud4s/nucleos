@@ -37,21 +37,21 @@ fn speed(max_depth: i64) -> String {
 }
 
 /// A gate that answers green for as long as a test needs.
-fn green_gate() -> FakeGate {
+pub(super) fn green_gate() -> FakeGate {
     FakeGate::answering((0..40).map(|_| GateVerdict::Green).collect())
 }
 
 /// One tree job over a real repository, and the means to start its branches the way the
 /// `tree_branch_start` tool does.
-struct Tree {
-    fx: Fixture,
+pub(super) struct Tree {
+    pub(super) fx: Fixture,
     job: &'static str,
     app: Router,
-    root: String,
+    pub(super) root: String,
 }
 
 impl Tree {
-    async fn new(job: &'static str, max_depth: i64) -> Tree {
+    pub(super) async fn new(job: &'static str, max_depth: i64) -> Tree {
         let fx = Fixture::new().await;
         let workflow = fx.repo.join(".nucleos/workflow");
         std::fs::create_dir_all(&workflow).unwrap();
@@ -120,7 +120,7 @@ impl Tree {
     }
 
     /// A start that has to succeed; the answer.
-    async fn started(
+    pub(super) async fn started(
         &self,
         caller: &str,
         name: &str,
@@ -134,7 +134,7 @@ impl Tree {
     }
 
     /// `GET /trees/{id}`.
-    async fn status(&self) -> Value {
+    pub(super) async fn status(&self) -> Value {
         let request = Request::builder()
             .method("GET")
             .uri(format!("/trees/{}", self.job))
@@ -164,13 +164,13 @@ impl Tree {
     }
 
     /// The branch's node ends its run with `result`.
-    async fn reports(&self, started: &Value, result: &str) {
+    pub(super) async fn reports(&self, started: &Value, result: &str) {
         let node = started["node_id"].as_str().expect("a node");
         self.fx.run_ended(node, Some(result)).await;
     }
 
     /// A leaf that commits `file` and reports done.
-    async fn leaf_works(&self, started: &Value, file: &str) {
+    pub(super) async fn leaf_works(&self, started: &Value, file: &str) {
         Self::commits(started, file);
         self.reports(started, "done").await;
     }
@@ -197,7 +197,7 @@ impl Tree {
     }
 
     /// Rounds until the job is finished (landable and held), or fails with where it stuck.
-    async fn drive(&self, gate: &FakeGate) {
+    pub(super) async fn drive(&self, gate: &FakeGate) {
         for _ in 0..80 {
             self.round(gate).await;
             if self.fx.job(self.job).await.state == JOB_TERMINAL_STATE {
@@ -213,7 +213,7 @@ impl Tree {
         gate.calls().into_iter().map(|(_, branch)| branch).collect()
     }
 
-    fn feature_has(&self, file: &str) -> bool {
+    pub(super) fn feature_has(&self, file: &str) -> bool {
         git_in(
             &self.fx.repo,
             &["cat-file", "-e", &format!("feat/tree:{file}")],

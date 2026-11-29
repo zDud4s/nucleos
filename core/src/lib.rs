@@ -83,6 +83,7 @@ pub use nucleos_base::notify_policy;
 pub mod onboarding;
 pub mod owner_notes;
 pub mod ownership;
+pub mod phase_prompt;
 pub use nucleos_base::pressure;
 pub use nucleos_base::process_tree;
 pub mod project;
