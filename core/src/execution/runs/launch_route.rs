@@ -25,17 +25,18 @@ impl NodeLaunchRoute {
                 // A pin that is not a read-only phase may change files, so its sandbox is named
                 // rather than left to the user's own Codex config (`phase_launch` overrides it for
                 // the read-only phases).
-                let sandbox = crate::engines::adapters::engine_facts::write_sandbox(pin.runner.as_str());
+                let sandbox =
+                    crate::engines::adapters::engine_facts::write_sandbox(pin.runner.as_str());
                 Self {
-                restrict_runners: Some(vec![pin.runner]),
-                pin: Some(crate::models::route_advice::EnginePinRoute {
-                    runner: pin.runner,
-                    model: pin.model,
-                    effort: pin.effort,
-                    sandbox,
-                    web_search: None,
-                }),
-                ..Self::default()
+                    restrict_runners: Some(vec![pin.runner]),
+                    pin: Some(crate::models::route_advice::EnginePinRoute {
+                        runner: pin.runner,
+                        model: pin.model,
+                        effort: pin.effort,
+                        sandbox,
+                        web_search: None,
+                    }),
+                    ..Self::default()
                 }
             }
         }
@@ -66,6 +67,10 @@ mod tests {
     fn a_claude_pin_and_auto_name_no_sandbox() {
         let route = NodeLaunchRoute::from_choice(pin(RunnerKind::Claude));
         assert_eq!(route.pin.unwrap().sandbox, None);
-        assert!(NodeLaunchRoute::from_choice(EngineChoice::Auto).pin.is_none());
+        assert!(
+            NodeLaunchRoute::from_choice(EngineChoice::Auto)
+                .pin
+                .is_none()
+        );
     }
 }
