@@ -392,6 +392,8 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     backup_taken: { tone: "info", label: "automatic backup taken" },
     backup_failed: { tone: "danger", label: "automatic backup failed" },
     "web.read": { tone: "info", label: "web page read" },
+    // `execution/runs/limit_brake.rs` (raw SQL): claude launches are held while the plan limit or the failure breaker pauses them; the journal's briefing counts these lines.
+    claude_run_limit: { tone: "paused", label: "claude launches held by a limit" },
   },
   /** Rule settings are shell derivations: armed is stated, capped is a ceiling, and never-fires is a fault. */
   rule: { armed: { tone: "info", label: "armed" }, "never-fires": { tone: "danger", label: "never fires" }, capped: { tone: "paused", label: "capped today" }, unseen: { tone: "info", label: "no commit seen yet" } },
