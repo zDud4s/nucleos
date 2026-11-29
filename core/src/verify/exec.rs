@@ -322,7 +322,10 @@ fn broker_queue_wait_secs(prefix: &[String]) -> u64 {
             None if word == "--wait-max" => prefix.get(i + 1)?,
             None => return None,
         };
-        value.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0)
+        value
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n > 0.0)
     });
     if let Some(secs) = explicit {
         return secs.ceil() as u64;
@@ -1895,11 +1898,16 @@ mod tests {
         assert_eq!(broker_queue_wait_secs(&agent), 540);
         let caller = strings(&["python", "heavy.py", "--"]);
         assert_eq!(broker_queue_wait_secs(&caller), 3600);
-        let capped = strings(&["python", "heavy.py", "--agent", "x", "--wait-max", "3600", "--"]);
+        let with = |tail: &[&str]| {
+            let mut words = vec!["python", "heavy.py", "--agent", "x"];
+            words.extend_from_slice(tail);
+            strings(&words)
+        };
+        let capped = with(&["--wait-max", "3600", "--"]);
         assert_eq!(broker_queue_wait_secs(&capped), 3600);
-        let inline = strings(&["python", "heavy.py", "--agent", "x", "--wait-max=1200", "--"]);
+        let inline = with(&["--wait-max=1200", "--"]);
         assert_eq!(broker_queue_wait_secs(&inline), 1200);
-        let garbage = strings(&["python", "heavy.py", "--agent", "x", "--wait-max", "soon", "--"]);
+        let garbage = with(&["--wait-max", "soon", "--"]);
         assert_eq!(broker_queue_wait_secs(&garbage), 540);
         let zero = strings(&["python", "heavy.py", "--wait-max=0", "--"]);
         assert_eq!(broker_queue_wait_secs(&zero), 3600);
