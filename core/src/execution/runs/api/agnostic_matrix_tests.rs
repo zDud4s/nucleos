@@ -9,7 +9,7 @@
 //! are asserted per engine instead.
 
 use super::*;
-use crate::engines::adapters::engine_facts::{gate_enforces_roles, read_only_sandbox};
+use crate::engines::adapters::engine_facts::{gate_enforces_roles, read_only_sandbox, write_sandbox};
 use crate::engines::choice::{EngineChoice, EngineSpec, RoleMap, resolve_choice};
 use crate::models::route_advice::RunnerKind;
 use crate::role_policy::{Role, phase_allows_tool, role_allows_tool};
@@ -115,9 +115,13 @@ fn each_phase_resolves_to_the_expected_runner_and_sandbox() {
             // Read-only where the engine has such a mode, and only for a read-only phase; an engine with
             // none (and an unpinned phase) relies on the gate's phase wall alone.
             let read_only_phase = matches!(*phase, "plan" | "review" | "rescue");
-            let expected_sandbox = expected
-                .filter(|_| read_only_phase)
-                .and_then(|runner| read_only_sandbox(runner.as_str()));
+            let expected_sandbox = expected.and_then(|runner| {
+                if read_only_phase {
+                    read_only_sandbox(runner.as_str())
+                } else {
+                    write_sandbox(runner.as_str())
+                }
+            });
             let sandbox = route.pin.as_ref().and_then(|pin| pin.sandbox);
             assert_eq!(sandbox, expected_sandbox, "{} / {phase}", config.name);
         }
