@@ -109,6 +109,8 @@ windows-sys = { version = "0.61.2", features = [
     # `sandbox::win` (phase 3a): the private desktop's DACL and the unit's security descriptors.
     "Win32_Security",
     "Win32_Security_Authorization",
+    # `sandbox::win::launch` tests only: `OpenClipboard` and `GlobalAddAtomW` probe the job's UI limits.
+    "Win32_System_DataExchange",
     "Win32_System_JobObjects",
     "Win32_System_StationsAndDesktops",
     # `capabilities::total_memory_bytes` only, for `GlobalMemoryStatusEx` — one call, so the model
