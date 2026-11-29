@@ -187,20 +187,58 @@ pub async fn node_gate(
             None => {}
         }
     }
-    // The key decides the run inside `pretooluse_decision`; the body's claim is dropped there.
-    let Json(answer) = pretooluse_decision(
-        State(state),
-        Extension(scope),
-        Json(PreToolUsePayload {
-            run_id: request.run_id,
-            tool_name: request.tool_name,
-            tool_input: request.tool_input,
-            agent_id: request.agent_id,
-            agent_type: request.agent_type,
-            subagent: request.subagent,
-        }),
+    // Codex sends every shell call as `Bash`; on a Windows host the line is PowerShell.
+    let tool_name = crate::engines::adapters::engine_facts::classified_tool_name(
+        &engine,
+        &request.tool_name,
+        cfg!(windows),
     )
-    .await;
+    .to_owned();
+    // Codex's `apply_patch` is a write of the files its headers name: each one is judged as the
+    // `Write` or `Edit` it amounts to, so the owned-file guards apply to it as they do to Claude's
+    // tools. The first answer that is not `allow` wins.
+    let patch = (tool_name == "apply_patch")
+        .then(|| crate::role_policy::patch_files(&request.tool_input))
+        .filter(|files| !files.is_empty());
+    let calls: Vec<(String, Value)> = match patch {
+        Some(files) => files
+            .into_iter()
+            .map(|(path, adds)| {
+                let tool = if adds { "Write" } else { "Edit" };
+                (tool.to_owned(), serde_json::json!({"file_path": path}))
+            })
+            .collect(),
+        None => vec![(tool_name, request.tool_input.clone())],
+    };
+    // The key decides the run inside `pretooluse_decision`; the body's claim is dropped there.
+    let mut answer = None;
+    for (tool_name, tool_input) in calls {
+        let Json(next) = pretooluse_decision(
+            State(state.clone()),
+            Extension(scope.clone()),
+            Json(PreToolUsePayload {
+                run_id: request.run_id,
+                tool_name,
+                tool_input,
+                agent_id: request.agent_id.clone(),
+                agent_type: request.agent_type.clone(),
+                subagent: request.subagent,
+            }),
+        )
+        .await;
+        let allowed = next.decision.decision == "allow";
+        answer = Some(next);
+        if !allowed {
+            break;
+        }
+    }
+    let mut answer = answer.expect("a gate call always judges at least one tool call");
+    if answer.decision.decision == "deny" {
+        answer.decision.reason = crate::engines::adapters::engine_facts::engine_reason(
+            &engine,
+            &answer.decision.reason,
+        );
+    }
     Json(engine_answer(&engine, answer))
 }
 
@@ -498,6 +536,61 @@ mod tests {
             };
             assert_eq!(codex, expected, "plain run, tool {tool}: base was {base}");
         }
+    }
+
+    async fn gate_answer_with_input(
+        state: &AppState,
+        run_id: i64,
+        tool: &str,
+        input: Value,
+    ) -> PreToolUseAnswer {
+        let mut req = request(run_id, "codex", tool);
+        req.tool_input = input;
+        let Json(answer) = node_gate(
+            State(state.clone()),
+            Extension(Scope::Run(run_id)),
+            Json(req),
+        )
+        .await;
+        answer
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_codex_powershell_read_is_allowed_on_a_windows_host() {
+        let state = test_state().await;
+        let leaf = in_flight_run(&state).await;
+        node_for_run(&state, leaf, "leaf", r#"["a/**"]"#).await;
+        let answer = gate_answer_with_input(
+            &state,
+            leaf,
+            "Bash",
+            json!({"command": "Get-Content -Raw '.agents/skills/executor/SKILL.md'"}),
+        )
+        .await;
+        assert_eq!(answer.decision.decision, "allow", "{}", answer.decision.reason);
+    }
+
+    #[tokio::test]
+    async fn a_codex_apply_patch_is_judged_as_a_write_not_as_an_unrecognized_tool() {
+        let state = test_state().await;
+        let leaf = in_flight_run(&state).await;
+        node_for_run(&state, leaf, "leaf", r#"["a/**"]"#).await;
+        let answer = gate_answer_with_input(
+            &state,
+            leaf,
+            "apply_patch",
+            json!({"command": "*** Begin Patch
+*** Add File: .nucleos-root-report.md
++done
+*** End Patch"}),
+        )
+        .await;
+        assert!(
+            !answer.decision.reason.contains("unrecognized"),
+            "{}",
+            answer.decision.reason
+        );
     }
 
     async fn set_phase(state: &AppState, run_id: i64, phase: &str) {

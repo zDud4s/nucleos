@@ -285,6 +285,33 @@ fn patch_needs(input: &serde_json::Value) -> Vec<Need> {
     needs
 }
 
+/// The files a Codex `apply_patch` touches, as `(path, adds_the_file)`, read off its file headers
+/// (`*** Add File`, `*** Update File`, `*** Delete File` and `*** Move to`). The node gate judges
+/// each one as the `Write` or `Edit` it amounts to.
+pub fn patch_files(input: &serde_json::Value) -> Vec<(String, bool)> {
+    let mut text = String::new();
+    collect_text(input, &mut text);
+    let mut files = Vec::new();
+    for line in text.lines().map(str::trim_start) {
+        let (rest, adds) = if let Some(rest) = line.strip_prefix("*** Add File:") {
+            (rest, true)
+        } else if let Some(rest) = line.strip_prefix("*** Update File:") {
+            (rest, false)
+        } else if let Some(rest) = line.strip_prefix("*** Delete File:") {
+            (rest, false)
+        } else if let Some(rest) = line.strip_prefix("*** Move to:") {
+            (rest, true)
+        } else {
+            continue;
+        };
+        let path = rest.trim();
+        if !path.is_empty() {
+            files.push((path.to_owned(), adds));
+        }
+    }
+    files
+}
+
 fn needs_of(tool: &str, input: &serde_json::Value) -> Option<Vec<Need>> {
     if let Some(bare) = tool.strip_prefix("mcp__nucleos__") {
         let need = match bare {
@@ -892,6 +919,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn patch_files_reads_every_header() {
+        let patch = serde_json::json!({"command": "*** Begin Patch
+*** Add File: a.md
++x
+*** Update File: b.rs
+*** Move to: c.rs
+*** Delete File: d
+*** End Patch"});
+        assert_eq!(
+            patch_files(&patch),
+            vec![
+                ("a.md".to_owned(), true),
+                ("b.rs".to_owned(), false),
+                ("c.rs".to_owned(), true),
+                ("d".to_owned(), false),
+            ]
+        );
     }
 
     #[test]
