@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Badge, Button, Disclosure, PageHeader, QueryState, Tip } from "../ui";
+import { Button, StateBadge, Disclosure, PageHeader, QueryState, Tip } from "../ui";
 import { clock, costText, gatesText, plural, timelineRow, waitingLine } from "./compose";
 import { useAuthorize, useBranchJournal, useTreesOverview } from "./data";
 import type { BranchOverview, JournalEntry, TreeOverview, TreeWaiting } from "./types";
@@ -36,7 +36,7 @@ export function TreeCard({ tree }: { tree: TreeOverview }) {
     <article className="trees-card" aria-label={tree.title}>
       <header className="trees-card-head">
         <h2 className={tree.title_is_fallback ? "trees-title trees-title-fallback" : "trees-title"}>{tree.title}</h2>
-        <Badge tone={tree.waiting_on_owner ? "pending" : "info"}>{tree.state}</Badge>
+        <StateBadge domain="job" state={tree.state} />
         <Tip tip={`${plural(tree.cost.runs, "run")}${tree.cost.unmeasured_runs > 0 ? `, ${tree.cost.unmeasured_runs} without a price` : ""}`}>
           <span className="trees-cost">{costText(tree.cost)}</span>
         </Tip>
@@ -108,10 +108,10 @@ export function BranchCard({ tree, branch }: { tree: string; branch: BranchOverv
     <div className="trees-branch" role="group" aria-label={branch.name}>
       <header className="trees-branch-head">
         <h3>{branch.name}</h3>
-        {branch.state !== null ? <Badge tone="info">{branch.state}</Badge> : null}
+        {branch.state !== null ? <span className="trees-chip">{branch.state}</span> : null}
         {gates !== null ? (
           <Tip tip={branch.gates.last_failure ?? `Last gate: ${branch.gates.last_status ?? "none"}`}>
-            <Badge tone={branch.gates.green === branch.gates.total ? "active" : "danger"}>{gates}</Badge>
+            <span className="trees-chip" data-green={branch.gates.green === branch.gates.total}>{gates}</span>
           </Tip>
         ) : null}
       </header>
@@ -153,7 +153,7 @@ export function Timeline({ entries }: { entries: JournalEntry[] }) {
         const row = timelineRow(e);
         return (
           <li key={row.key}>
-            <time dateTime={e.at}>{clock(e.at)}</time> <Badge tone="shadow">{row.kind}</Badge> {row.text}
+            <time dateTime={e.at}>{clock(e.at)}</time> <span className="trees-chip">{row.kind}</span> {row.text}
           </li>
         );
       })}

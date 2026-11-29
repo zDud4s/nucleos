@@ -60,23 +60,23 @@ export function timelineRow(entry: JournalEntry): { key: number; when: string; k
   return { key: entry.id, when: clock(entry.at), kind: kindLabel(entry.kind), text: entry.text };
 }
 
-export type BriefingTone = "ok" | "wait" | "bad" | "info";
+export type BriefingKind = "ok" | "wait" | "bad" | "info";
 
 /** The briefing as short lines. Empty sections are left out; the spend line is always there. */
-export function briefingLines(b: Briefing): { tone: BriefingTone; text: string }[] {
-  const lines: { tone: BriefingTone; text: string }[] = [];
+export function briefingLines(b: Briefing): { kind: BriefingKind; text: string }[] {
+  const lines: { kind: BriefingKind; text: string }[] = [];
   if (b.merge_ready.length > 0) {
-    lines.push({ tone: "ok", text: `${plural(b.merge_ready.length, "tree")} ready to merge: ${b.merge_ready.map((t) => t.title).join(", ")}` });
+    lines.push({ kind: "ok", text: `${plural(b.merge_ready.length, "tree")} ready to merge: ${b.merge_ready.map((t) => t.title).join(", ")}` });
   }
   const done = b.finished.filter((f) => !b.merge_ready.some((m) => m.tree_id === f.tree_id));
   if (done.length > 0) {
-    lines.push({ tone: "ok", text: `${plural(done.length, "tree")} finished: ${done.map((t) => t.title).join(", ")}` });
+    lines.push({ kind: "ok", text: `${plural(done.length, "tree")} finished: ${done.map((t) => t.title).join(", ")}` });
   }
   for (const w of b.waiting) {
-    lines.push({ tone: "wait", text: `${w.title} is waiting on you for ${waitText(w.wait_secs)}` });
+    lines.push({ kind: "wait", text: `${w.title} is waiting on you for ${waitText(w.wait_secs)}` });
   }
   for (const f of b.failed) {
-    lines.push({ tone: "bad", text: `${f.title} ${f.status}` });
+    lines.push({ kind: "bad", text: `${f.title} ${f.status}` });
   }
   if (b.brakes.total > 0) {
     const parts: [number, string][] = [
@@ -87,11 +87,11 @@ export function briefingLines(b: Briefing): { tone: BriefingTone; text: string }
       [b.brakes.other, "other"],
     ];
     const text = parts.filter(([n]) => n > 0).map(([n, name]) => `${name} ${n}×`).join(", ");
-    lines.push({ tone: "bad", text: `Brakes: ${text}` });
+    lines.push({ kind: "bad", text: `Brakes: ${text}` });
   }
   const origins = b.spend.by_origin.map((o) => `${o.origin} ${o.runs}`).join(", ");
   lines.push({
-    tone: "info",
+    kind: "info",
     text: `Spent ${costText(b.spend)} · ${plural(b.spend.runs, "run")}${origins ? ` (${origins})` : ""}`,
   });
   return lines;

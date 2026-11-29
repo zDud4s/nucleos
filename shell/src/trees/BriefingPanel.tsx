@@ -45,7 +45,7 @@ export function BriefingPanel() {
     >
       <ul className="trees-briefing">
         {lines.map((line, i) => (
-          <li key={i} data-tone={line.tone}>
+          <li key={i} data-kind={line.kind}>
             {line.text}
           </li>
         ))}
