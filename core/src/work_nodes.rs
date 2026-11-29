@@ -766,8 +766,7 @@ pub async fn close(
     let now = chrono::Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE work_nodes SET status = ?, summary = ?, handoff_path = ?, closed_at = ?, \
-         updated_at = ?, purpose = COALESCE(?, purpose), what_it_did = COALESCE(?, what_it_did), \
-         what_changes_for_you = COALESCE(?, what_changes_for_you) WHERE id = ?",
+         updated_at = ? WHERE id = ?",
     )
     .bind(status)
     .bind(summary)
