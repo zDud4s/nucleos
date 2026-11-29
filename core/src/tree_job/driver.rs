@@ -531,6 +531,12 @@ async fn at_work(
                     match rescue::attempt(state, &node, run, &suffix).await {
                         Ok(true) => return Ok(()),
                         Ok(false) => {}
+                        // The exec cap refused the run: nothing started and no rescue was spent
+                        // (the launch key is given back), so the node waits for a later sweep.
+                        Err(error) if rescue::is_exec_refusal(&error) => {
+                            tracing::info!(job = %job.id, node = %node, %error, "exec cap refused the rescue run: retried on a later sweep");
+                            return Ok(());
+                        }
                         Err(error) => {
                             tracing::warn!(job = %job.id, node = %node, %error, "tree driver could not rescue the node");
                         }
