@@ -137,6 +137,13 @@ fn status_of(outcome: &ArgvOutcome, via_broker: bool) -> (&'static str, Option<i
         {
             (verify_runs::STATUS_ERRORED, Some(i64::from(code)))
         }
+        // Ticket #416: the broker giving up its queue wait ran nothing, so the unit is errored.
+        // `failed` would be cached by `prior_run`, and every later run at the same fingerprint
+        // would answer "already ended failed" without compiling anything.
+        Some(BROKER_QUEUE_TIMEOUT_EXIT) if via_broker => (
+            verify_runs::STATUS_ERRORED,
+            Some(i64::from(BROKER_QUEUE_TIMEOUT_EXIT)),
+        ),
         Some(code) => (verify_runs::STATUS_FAILED, Some(i64::from(code))),
         None => (verify_runs::STATUS_ERRORED, None),
     }
@@ -1627,6 +1634,22 @@ mod tests {
         assert_eq!(
             status_of(&spawn_failed_outcome(Some(BROKER_SPAWN_FAILED_EXIT)), false),
             (verify_runs::STATUS_FAILED, Some(71))
+        );
+    }
+
+    #[test]
+    fn exit_75_is_errored_through_a_broker_and_failed_without_one() {
+        // Ticket #416: a queue timeout measured nothing, so it must not be cached as failed.
+        assert_eq!(
+            status_of(&outcome(Some(BROKER_QUEUE_TIMEOUT_EXIT), false, None), true),
+            (verify_runs::STATUS_ERRORED, Some(75))
+        );
+        assert_eq!(
+            status_of(
+                &outcome(Some(BROKER_QUEUE_TIMEOUT_EXIT), false, None),
+                false
+            ),
+            (verify_runs::STATUS_FAILED, Some(75))
         );
     }
 
