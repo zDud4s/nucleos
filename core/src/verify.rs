@@ -71,8 +71,6 @@ use crate::verify::store::{self as verify_store, CacheKey, NewRequest, PlannedUn
 use crate::verify::supersede as verify_supersede;
 use crate::workflow_records;
 
-use self::read_access::{mark_seen, run_reads_tree_gate};
-
 pub use self::caller::*;
 pub use self::handlers::{post_verify, post_verify_status};
 pub use self::resolve::*;
