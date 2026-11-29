@@ -118,11 +118,12 @@ pub struct Target {
 /// The journal a node writes to, or `None` for a node outside any tree job. The branch is the one
 /// whose top node is the node or its nearest ancestor; `root` when no ancestor leads a branch.
 pub async fn target_of(pool: &SqlitePool, node: &Node) -> Result<Option<Target>, NodeError> {
-    let job_id: Option<String> = sqlx::query_scalar("SELECT tree_job_id FROM work_nodes WHERE id = ?")
-        .bind(&node.id)
-        .fetch_optional(pool)
-        .await?
-        .flatten();
+    let job_id: Option<String> =
+        sqlx::query_scalar("SELECT tree_job_id FROM work_nodes WHERE id = ?")
+            .bind(&node.id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
     let Some(tree_job_id) = job_id else {
         return Ok(None);
     };
@@ -183,7 +184,9 @@ pub async fn check_log(
     })?;
     let text = log.text.trim();
     if text.is_empty() {
-        return Err(NodeError::Unprocessable("log text must not be blank".to_owned()));
+        return Err(NodeError::Unprocessable(
+            "log text must not be blank".to_owned(),
+        ));
     }
     let len = text.chars().count();
     if len > limits.log_text_max {

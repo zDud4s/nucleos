@@ -1162,7 +1162,8 @@ mod tests {
             for name in ["para_que_serve", "o_que_fez", "o_que_muda_para_ti"] {
                 assert!(error.contains(name), "{error}");
             }
-            let (_, node) = call(&app, "GET", &format!("/nodes/tree/{root}?view=brief"), None).await;
+            let (_, node) =
+                call(&app, "GET", &format!("/nodes/tree/{root}?view=brief"), None).await;
             assert_eq!(node["nodes"][0]["status"], "running", "{node}");
         }
     }
@@ -1177,7 +1178,10 @@ mod tests {
             call(&app, "POST", &format!("/nodes/{root}/close"), Some(body)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         let error = refused["error"].as_str().unwrap();
-        assert!(error.contains("o_que_muda_para_ti is 301 characters"), "{error}");
+        assert!(
+            error.contains("o_que_muda_para_ti is 301 characters"),
+            "{error}"
+        );
         assert!(error.contains("300"), "{error}");
     }
 

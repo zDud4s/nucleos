@@ -1796,9 +1796,14 @@ mod tests {
         let pool = test_pool().await;
         let limits = NodeLimits::default();
         let root = open(&pool, None, &limits, &root_args()).await.unwrap();
-        let leaf = open(&pool, None, &limits, &child_args(&root.id, "leaf", "A", &[]))
-            .await
-            .unwrap();
+        let leaf = open(
+            &pool,
+            None,
+            &limits,
+            &child_args(&root.id, "leaf", "A", &[]),
+        )
+        .await
+        .unwrap();
         journal_job(&pool, "job-log", &leaf.id).await;
         let cases = [
             ("tentei", crate::tree_journal::Kind::Tried),
@@ -1807,9 +1812,14 @@ mod tests {
             ("nota", crate::tree_journal::Kind::Note),
         ];
         for (wire, _) in cases {
-            update(&pool, &leaf.id, &limits, &log_update(wire, &format!("line {wire}")))
-                .await
-                .unwrap();
+            update(
+                &pool,
+                &leaf.id,
+                &limits,
+                &log_update(wire, &format!("line {wire}")),
+            )
+            .await
+            .unwrap();
         }
         let entries = crate::tree_journal::list_branch(&pool, "job-log", "alpha")
             .await
@@ -1828,9 +1838,14 @@ mod tests {
         let pool = test_pool().await;
         let limits = NodeLimits::default();
         let root = open(&pool, None, &limits, &root_args()).await.unwrap();
-        let leaf = open(&pool, None, &limits, &child_args(&root.id, "leaf", "A", &[]))
-            .await
-            .unwrap();
+        let leaf = open(
+            &pool,
+            None,
+            &limits,
+            &child_args(&root.id, "leaf", "A", &[]),
+        )
+        .await
+        .unwrap();
         journal_job(&pool, "job-refuse", &leaf.id).await;
 
         for (kind, text, needle) in [
@@ -1862,21 +1877,33 @@ mod tests {
             ..NodeLimits::default()
         };
         let root = open(&pool, None, &limits, &root_args()).await.unwrap();
-        let leaf = open(&pool, None, &limits, &child_args(&root.id, "leaf", "A", &[]))
-            .await
-            .unwrap();
+        let leaf = open(
+            &pool,
+            None,
+            &limits,
+            &child_args(&root.id, "leaf", "A", &[]),
+        )
+        .await
+        .unwrap();
         journal_job(&pool, "job-cap", &leaf.id).await;
         for n in 0..2 {
-            update(&pool, &leaf.id, &limits, &log_update("nota", &format!("n{n}")))
-                .await
-                .unwrap();
+            update(
+                &pool,
+                &leaf.id,
+                &limits,
+                &log_update("nota", &format!("n{n}")),
+            )
+            .await
+            .unwrap();
         }
         let refused = update(&pool, &leaf.id, &limits, &log_update("nota", "third")).await;
         let Err(NodeError::Unprocessable(message)) = refused else {
             panic!("not refused: {refused:?}");
         };
         assert!(message.contains("limit per node"), "{message}");
-        let entries = crate::tree_journal::list_tree(&pool, "job-cap").await.unwrap();
+        let entries = crate::tree_journal::list_tree(&pool, "job-cap")
+            .await
+            .unwrap();
         assert_eq!(entries.len(), 2);
     }
 
@@ -1886,7 +1913,10 @@ mod tests {
         let limits = NodeLimits::default();
         let root = open(&pool, None, &limits, &root_args()).await.unwrap();
         let refused = update(&pool, &root.id, &limits, &log_update("nota", "hi")).await;
-        assert!(matches!(refused, Err(NodeError::Conflict(_))), "{refused:?}");
+        assert!(
+            matches!(refused, Err(NodeError::Conflict(_))),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]
@@ -1894,9 +1924,14 @@ mod tests {
         let pool = test_pool().await;
         let limits = NodeLimits::default();
         let root = open(&pool, None, &limits, &root_args()).await.unwrap();
-        let leaf = open(&pool, None, &limits, &child_args(&root.id, "leaf", "A", &[]))
-            .await
-            .unwrap();
+        let leaf = open(
+            &pool,
+            None,
+            &limits,
+            &child_args(&root.id, "leaf", "A", &[]),
+        )
+        .await
+        .unwrap();
         journal_job(&pool, "job-close", &leaf.id).await;
         let checked = owner_fields().check(&limits).unwrap();
         store_owner(&pool, &leaf.id, &checked).await.unwrap();
