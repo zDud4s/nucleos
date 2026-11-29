@@ -21,6 +21,7 @@ import { DictationProvider, PageDictationShortcuts } from "./Dictation";
 import { KillSwitchControl } from "./KillSwitchControl";
 import { NotificationsDrawer } from "./NotificationsDrawer";
 import { OwnerDecisionsInbox } from "./OwnerDecisionsInbox";
+import { ShellBriefing } from "./BriefingPanel";
 import { QuotaNotch } from "./QuotaNotch";
 import { useNotchMode, useSetNotchMode } from "./notch-mode";
 import { useScreenLine } from "./screen-line";
@@ -141,6 +142,7 @@ function Frame() {
             <>
               <NotificationsDrawer />
               <OwnerDecisionsInbox />
+              <ShellBriefing />
             </>
           }
         >

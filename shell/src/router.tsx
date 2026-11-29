@@ -36,6 +36,7 @@ import { Bench } from "./team/Bench";
 import { Voice, validateVoiceSearch } from "./pages/Voice";
 import { validateBrainSearch } from "./brain/search";
 import { Waiting, validateWaitingSearch } from "./pages/Waiting";
+import { Trees } from "./pages/Trees";
 import { BrowserRedirect, WebTabs } from "./pages/WebTabs";
 import { validateSystemSearch } from "./pages/systemSearch";
 
@@ -96,6 +97,7 @@ export const PAGES: Record<string, () => ReactNode> = {
   "/autopilot": Autopilot,
   "/trees": Trees,
   "/waiting": Waiting,
+  "/trees": Trees,
   "/runs": Runs,
   "/analytics": Analytics,
   "/feed": Feed,
