@@ -11,7 +11,7 @@ scheme and appends one telemetry line per run.
 Admission is a machine token queue: every request has a weight (heavy_classify) and a
 priority; the head of the queue (priority, then arrival) is admitted by the admission mode
 (`NUCLEOS_HEAVY_ADMISSION`): `dynamic` (default) while fewer than NUCLEOS_HEAVY_DYNAMIC_MAX_JOBS (default 12; ceiling also limited by RAM: total/6 GB, floor 4) jobs are held
-and the live probe shows room (free RAM, default min(10 GB, a quarter of total), idle cores, and
+and the live probe shows room (free RAM, default min(6 GB, a quarter of total), idle cores, and
 a settle window since the last admission when that room is close to the floors),
 or nothing is held; and at most NUCLEOS_HEAVY_SUITE_CAP (default 3, 0 = off, never above the
 held-jobs ceiling) full test suites (unfiltered `cargo nextest`/`cargo test` over several crates
@@ -1057,16 +1057,42 @@ BYPASS_HEAD_WHY = frozenset({"suite_cap", "disk"})
 
 
 def _bypass_candidate(hc, order: list, name: str) -> bool:
-    """Whether the queue entry `name` is the first entry of `order` that is not a full suite and
-    is not the head: the only waiter that may go ahead of a head held by the suite cap. A pure
+    """Whether the queue entry `name` is a non-suite entry of `order` behind a full-suite head: any
+    such waiter may go ahead of a head held by the suite cap or the disk (each still passes its
+    own dynamic_fit, and an earlier one that fits goes first, see _earlier_bypass_fits). A pure
     look at the queue listing, cheap enough for the lock-free poll. Never raises."""
     try:
         if not order or not hc.is_suite_class(order[0][1].get("cls")):
             return False  # a non-suite head is simply the head: nobody goes ahead of it
         for i, (f, r) in enumerate(order):
+            if i > 0 and f.name == name:
+                return not hc.is_suite_class(r.get("cls"))
+    except Exception:
+        pass
+    return False
+
+
+def _earlier_bypass_fits(hc, order: list, name: str, held_ents: list, pr, dk, since: float,
+                         static_fit: bool) -> bool:
+    """Whether a non-suite waiter queued before `name` (and behind the head) would itself be
+    admitted now: it keeps priority, so `name` waits for its turn. Never raises; False on error."""
+    try:
+        recs = [r for _, r in held_ents]
+        ceiling = hc.dynamic_max_jobs(pr)
+        for f, r in order[1:]:
+            if f.name == name:
+                return False
             if hc.is_suite_class(r.get("cls")):
                 continue
-            return i > 0 and f.name == name
+            ok, _adm = hc.dynamic_fit(
+                len(recs), pr, since, ceiling, static_fit, disk=dk,
+                held_pred_cores=hc.held_pred_cores(held_ents), head_cls=r.get("cls"),
+                suites_held=hc.held_suites(held_ents),
+                reserved_mb=hc.held_reserved_mb(held_ents),
+                head_pred_mem_mb=r.get("pred_mem_mb"), head_pred_cores=r.get("pred_cores"),
+                suspended=hc.any_suspended(held_ents))
+            if ok:
+                return True
     except Exception:
         pass
     return False
@@ -1302,6 +1328,11 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                 blocked = bp is None
                                 if blocked:
                                     why_now = ["behind_head"] + bp_why
+                                elif _earlier_bypass_fits(hc, order, qfile.name, held_ents, pr,
+                                                          dk, since, static_fit):
+                                    # An earlier non-suite waiter fits: it goes first.
+                                    bp, blocked = None, True
+                                    why_now = ["behind_earlier_bypass"]
                             if blocked:
                                 fit, adm = False, None
                             else:
@@ -2710,7 +2741,7 @@ class PressureGuard:
             lambda fields: _update_own_held(self.directory, me_ctime, fields))
         self.terminate = terminate or (lambda: terminate_tree(job, proc))
         self.clock = clock
-        self.floor = floor or (lambda p: _cost_mod().min_avail_mb(p))
+        self.floor = floor or (lambda p: _cost_mod().guard_floor_mb(p))
         self.state: dict = {}
         self.frozen: set[int] = set()
         self.suspended = False
