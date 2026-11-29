@@ -261,9 +261,30 @@ async fn step(
         // The claim lapses when its holder (a session lease, a run) ends, but the tree it was
         // launched as may still be running (mid-merge, say): no second tree for the same ticket.
         Due::Launch if ticket_tree_is_live(pool, task.id).await? => Ok(()),
+        // At the project-wide cap of live leaves the pass is skipped before the attempt is counted:
+        // the ticket keeps its launches and is looked at again on the next tick.
+        Due::Launch if project_at_global_cap(pool, &task.project_id).await => Ok(()),
         Due::Launch => launch(pool, launcher, &task, now).await,
         Due::Park => park(pool, &task, now).await,
     }
+}
+
+/// Whether the project of `project_id` already runs its global cap of live leaves. A project with
+/// no recorded root, or a read that fails, is never at the cap: the throttle must not stop a launch
+/// it cannot measure.
+async fn project_at_global_cap(pool: &SqlitePool, project_id: &str) -> bool {
+    let root: Option<String> =
+        sqlx::query_scalar("SELECT project_root FROM autopilot_state WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some(root) = root.filter(|root| !root.trim().is_empty()) else {
+        return false;
+    };
+    let live = crate::tree_job::http::project_live_branches(pool, &root).await;
+    crate::tree_job::http::global_cap_reached(live, crate::tree_job::http::global_cap(&root))
 }
 
 /// Whether a tree launched for ticket `id` (`ticket-<id>-<attempt>`) has not finished yet. Every end
@@ -816,6 +837,76 @@ mod tests {
             events(&pool, id).await,
             [("launched".to_owned(), None, format!("fake-{id}-1"))]
         );
+    }
+
+    /// A project `alpha` rooted in a temp dir whose `speed.yaml` caps live leaves at `cap`, with one
+    /// live leaf in each of two trees. Returns the dir to keep it alive.
+    async fn busy_project(pool: &SqlitePool, cap: usize) -> tempfile::TempDir {
+        use crate::tree_job::model::{Branch, Manifest};
+        use crate::tree_job::store::{TreeJob, save};
+        let dir = tempfile::tempdir().unwrap();
+        let workflow = dir.path().join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            format!("tree:\n  max_live_branches_global: {cap}\n"),
+        )
+        .unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        sqlx::query("INSERT INTO autopilot_state (project_id, mode, project_root) VALUES ('alpha', 'active', ?)")
+            .bind(&root)
+            .execute(pool)
+            .await
+            .unwrap();
+        for id in ["busy-1", "busy-2"] {
+            let mut manifest = Manifest::new(id, "feat/x", "g", &root, &[]);
+            let mut leaf = Branch::new("leaf", &["core/x.rs".to_owned()], "core", None);
+            leaf.state = "building".to_owned();
+            manifest.branches.insert(leaf.name.clone(), leaf);
+            let job = TreeJob {
+                id: id.to_owned(),
+                root_node_id: format!("{id}-root"),
+                project_id: Some("alpha".to_owned()),
+                feature_branch: Some("feat/x".to_owned()),
+                goal: "g".to_owned(),
+                state: "open".to_owned(),
+                manifest,
+                contract: None,
+                created_at: "t".to_owned(),
+                updated_at: "t".to_owned(),
+            };
+            save(pool, &job).await.unwrap();
+        }
+        dir
+    }
+
+    #[tokio::test]
+    async fn at_the_global_cap_a_due_ticket_defers_and_keeps_its_attempts() {
+        let pool = crate::testdb::fresh_pool().await;
+        let _dir = busy_project(&pool, 2).await;
+        let id = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        let launcher = FakeLauncher::default();
+
+        tick(&pool, &launcher, t0()).await.unwrap();
+        tick(&pool, &launcher, t0() + mins(1)).await.unwrap();
+
+        assert!(launcher.calls().is_empty());
+        let row = task(&pool, id).await;
+        assert_eq!(row.launch_attempts, 0, "a deferral costs no attempt");
+        assert_eq!(row.last_launch_at, None);
+        assert!(events(&pool, id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn below_the_global_cap_a_due_ticket_launches() {
+        let pool = crate::testdb::fresh_pool().await;
+        let _dir = busy_project(&pool, 3).await;
+        let id = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        let launcher = FakeLauncher::default();
+
+        tick(&pool, &launcher, t0()).await.unwrap();
+
+        assert_eq!(launcher.calls(), [(id, LaunchKind::Leaf, 1)]);
     }
 
     async fn insert_tree(pool: &SqlitePool, id: &str, state: &str) {

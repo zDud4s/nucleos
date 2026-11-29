@@ -368,6 +368,17 @@ struct DaemonLauncher<'a> {
     state: &'a AppState,
     /// The checkout the trees are built beside; its volume is the one the disk floor is read on.
     project_root: PathBuf,
+    /// The project already runs its global cap of live leaves (read once at the pass start): a new
+    /// tree is deferred, not failed (`TreeLauncher::at_global_cap`).
+    at_global_cap: bool,
+}
+
+/// What a pass may launch given the project's live leaves: the per-tree cap, shrunk to the room
+/// the project-wide cap leaves (never below 1; `finish_with` floors it there anyway), and whether
+/// the project is already at the global cap.
+fn pass_budget(tree_cap: usize, global_cap: usize, project_live: usize) -> (usize, bool) {
+    let room = global_cap.saturating_sub(project_live);
+    (tree_cap.min(room.max(1)), room == 0)
 }
 
 impl DaemonLauncher<'_> {
@@ -485,6 +496,10 @@ impl TreeLauncher for DaemonLauncher<'_> {
     fn free_disk_bytes(&self) -> u64 {
         // A volume that cannot be read counts as full: the spec waits, it is not failed.
         crate::health::available_space(&self.project_root).unwrap_or(0)
+    }
+
+    fn at_global_cap(&self) -> bool {
+        self.at_global_cap
     }
 
     async fn tree_stuck(&self, tree_id: &str) -> bool {
@@ -615,8 +630,20 @@ pub async fn finish(state: &AppState, scope: FinishScope) -> Result<FinishReport
         project_id.ok_or_else(|| FinishError::Config("a project is required".to_owned()))?;
     let paths = resolve_project(state, &project_id).await?;
     let (tree_cap, min_free_disk_bytes) = tree_speed(&paths.project_root);
+    // The owner's single-spec finish is explicit: it counts toward the global cap, never waits on it.
+    let (max_parallel, at_global_cap) = if matches!(scope, FinishScope::All { .. }) {
+        let live =
+            crate::tree_job::http::project_live_branches(&state.pool, &paths.project_root).await;
+        pass_budget(
+            tree_cap,
+            crate::tree_job::http::global_cap(&paths.project_root),
+            live,
+        )
+    } else {
+        (tree_cap, false)
+    };
     let config = FinishConfig {
-        max_parallel: tree_cap,
+        max_parallel,
         max_rounds: 2,
         integration_branch: paths.integration_branch.clone(),
         owned_paths: owned_paths_by_spec(&state.pool, &project_id).await,
@@ -628,6 +655,7 @@ pub async fn finish(state: &AppState, scope: FinishScope) -> Result<FinishReport
     let launcher = DaemonLauncher {
         state,
         project_root: PathBuf::from(&paths.project_root),
+        at_global_cap,
     };
     let preparer = daemon_preparer(state, &paths);
     finish_with(
@@ -762,7 +790,11 @@ pub async fn settle_intent(
             false
         }
         Ok(report) => {
-            if intent_is_past_ceiling(created_at) {
+            if report.deferred_reason.is_some() {
+                // Held at the global branch cap: it clears by itself as branches land, so the
+                // intent keeps waiting and no disk line is written.
+                false
+            } else if intent_is_past_ceiling(created_at) {
                 // A line in the feed, never a decision: answering cannot make the disk bigger.
                 super::finish::announce_failure(
                     pool,
@@ -871,6 +903,17 @@ pub async fn run_sweep_loop(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pass_launches_nothing_new_at_the_global_cap_and_only_the_room_below_it() {
+        // At or over the cap: deferred (the flag), budget floored at 1 for `finish_with`.
+        assert_eq!(pass_budget(4, 4, 4), (1, true));
+        assert_eq!(pass_budget(4, 4, 9), (1, true));
+        // Below it: the room left, never more than the per-tree cap.
+        assert_eq!(pass_budget(4, 4, 3), (1, false));
+        assert_eq!(pass_budget(4, 4, 1), (3, false));
+        assert_eq!(pass_budget(2, 8, 0), (2, false));
+    }
 
     #[test]
     fn boot_resumes_each_project_with_in_progress_specs_once() {

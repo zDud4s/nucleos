@@ -50,6 +50,7 @@ fn is_probe(row: &Row) -> bool {
 
 /// Cached, queued and running rows are outside the denominator.
 fn is_terminal(row: &Row) -> bool {
+    // An `infra` row (the broker never measured it) is outside the denominator: it says nothing.
     [STATUS_PASSED, STATUS_FAILED, STATUS_ERRORED].contains(&row.status.as_str())
 }
 
