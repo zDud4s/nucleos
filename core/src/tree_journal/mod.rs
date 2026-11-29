@@ -1,5 +1,5 @@
 //! The tree journal: an append-only, timestamped log per tree and branch, plus the owner's
-//! briefing built from it (migration 0355).
+//! briefing built from it (migration 0356).
 //!
 //! This module owns the SQL of `tree_journal`, `journal_last_visit` and `briefing_snapshots`.
 //! Callers decide what to record and when. Rows are only inserted, never updated, and die with
