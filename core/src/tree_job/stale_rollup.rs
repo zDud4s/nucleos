@@ -12,6 +12,11 @@
 //! - **Neutral**: it waits for a sibling (`waits_for`); the sibling carries its own standing.
 //!
 //! The rollup goes to the owner only when some branch is owner-bound and none is still pending.
+//!
+//! An ordinary open decision with no decision run recorded is not pending for ever: once it is older
+//! than `UNANSWERED_GRACE_SECS` (5 minutes) it becomes owner-bound, so the launching session is
+//! woken even when decision runs are off (`past_grace` is the age test). A decision whose run is
+//! still live stays pending regardless of its age.
 
 use sqlx::SqlitePool;
 
