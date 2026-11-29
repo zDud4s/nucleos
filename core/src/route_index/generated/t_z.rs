@@ -333,6 +333,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "post_bind",
     },
     RouteEntry {
+        method: "GET",
+        path: "/trees/{id}/branches/{name}/diff",
+        purpose: "Get branch diff.",
+        body: Body::None,
+        handler: "get_branch_diff",
+    },
+    RouteEntry {
         method: "POST",
         path: "/trees/{id}/branches/{name}/open",
         purpose: "Post open.",
