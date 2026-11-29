@@ -200,7 +200,7 @@ def dynamic_state(held: list, cap: int | None = None) -> dict | None:
         since = float("inf")
     min_avail = hc.min_avail_mb(p)
     min_idle = hc._env_pos("NUCLEOS_HEAVY_MIN_IDLE_CORES", 1.0)
-    settle = hc._env_pos("NUCLEOS_HEAVY_SETTLE_S", 20.0)
+    settle = hc.settle_s()
     if cap is None:
         cap = hc.dynamic_max_jobs(p)
     settle_on = hc.settle_needed(avail, idle, p) or len(held) >= hc.SETTLE_ALWAYS_HELD
@@ -800,6 +800,8 @@ def frame(primed: dict) -> str:
     lines.append(f"{BOLD}QUEUED ({len(queue)}){RESET}")
     for i, (f, r) in enumerate(queue, 1):
         reason = queue_reason(i, r, used, dcap, dyn)
+        if r.get("wait_why"):
+            reason += f" [{', '.join(str(w) for w in r['wait_why'])}]"
         n_retry = retries(r, rows, now)
         prio = heavy._int_prio(r.get("prio"))
         if len(queue) > 3:
