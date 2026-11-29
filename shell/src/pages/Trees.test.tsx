@@ -16,6 +16,15 @@ import { renderWithRouter } from "../test/harness";
 const FENCE =
   "Branch api changed files outside its declared paths [src/a.rs]: src/b.rs, src/c.rs. Move that change to the branch that owns those paths";
 
+// Tip wraps its child in a span with role="button", so match the real <button>.
+function realButton(root: Pick<typeof screen, "getAllByRole">, name: string): HTMLElement {
+  const found = root
+    .getAllByRole("button", { name })
+    .find((el) => el.tagName === "BUTTON");
+  if (!found) throw new Error(`no <button> named ${name}`);
+  return found;
+}
+
 function tree(overrides: Partial<Tree> = {}): Tree {
   return {
     id: "t1",
@@ -132,7 +141,7 @@ describe("the Trees page", () => {
     expect(within(card).getByText("Waiting for you")).toBeTruthy();
     expect(within(card).getByText("Fix login has been waiting for you for 17h")).toBeTruthy();
 
-    fireEvent.click(within(card).getByRole("button", { name: "Authorize" }));
+    fireEvent.click(realButton(within(card), "Authorize"));
     await waitFor(() =>
       expect(daemon.apiFetch).toHaveBeenCalledWith("/decisions/d1", {
         method: "POST",
@@ -163,7 +172,7 @@ describe("the Trees page", () => {
     expect(within(wait).getByText("Fix login has been waiting for you for 17h")).toBeTruthy();
     expect(screen.getByText("2 trees finished")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "Seen" }));
+    fireEvent.click(realButton(screen, "Seen"));
     await waitFor(() =>
       expect(daemon.apiFetch).toHaveBeenCalledWith("/journal/seen", {
         method: "POST",
