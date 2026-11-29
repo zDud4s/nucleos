@@ -210,7 +210,10 @@ async fn a_phase_run_stores_the_role_block_and_a_plain_run_does_not() {
         phase_prompt.starts_with(crate::phase_prompt::PHASE_MARKER),
         "{phase_prompt}"
     );
-    assert!(phase_prompt.contains("Role: review phase"), "{phase_prompt}");
+    assert!(
+        phase_prompt.contains("Role: review phase"),
+        "{phase_prompt}"
+    );
     assert!(phase_prompt.ends_with("Judge this diff."), "{phase_prompt}");
     assert_eq!(prompt_of(plain_run).await, "Judge this diff.");
 }

@@ -85,8 +85,7 @@ async fn insert_run_event(
 /// number is only ever read by a human or by the handoff check, neither of which needs line
 /// resolution. A period plus a change check bounds this to at most one small UPDATE per run per
 /// period, and to zero for a run that is thinking rather than emitting.
-const CONTEXT_FILL_PERSIST_INTERVAL: std::time::Duration =
-    std::time::Duration::from_millis(500);
+const CONTEXT_FILL_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Aborts the task it names when whatever owns it is dropped.
 ///

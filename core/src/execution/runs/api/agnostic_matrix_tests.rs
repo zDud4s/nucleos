@@ -84,10 +84,20 @@ fn tree_roles_resolve_to_the_expected_runner_pin() {
             match expected {
                 // A pin is hard: the only runner allowed, so nothing widens it.
                 Some(runner) => {
-                    assert_eq!(route.restrict_runners, Some(vec![runner]), "{} / {role}", config.name);
+                    assert_eq!(
+                        route.restrict_runners,
+                        Some(vec![runner]),
+                        "{} / {role}",
+                        config.name
+                    );
                     assert!(matches!(choice, EngineChoice::Pin(_)));
                 }
-                None => assert_eq!(route, NodeLaunchRoute::default(), "{} / {role}", config.name),
+                None => assert_eq!(
+                    route,
+                    NodeLaunchRoute::default(),
+                    "{} / {role}",
+                    config.name
+                ),
             }
         }
     }
@@ -134,13 +144,22 @@ fn the_same_tool_calls_get_the_same_phase_walls_on_both_engines() {
     // phase, not what the phase may do.
     let input = serde_json::json!({});
     for phase in ["plan", "review", "rescue"] {
-        assert!(phase_allows_tool(phase, "Edit", &input).is_err(), "{phase}: Edit");
-        assert!(phase_allows_tool(phase, "Read", &input).is_ok(), "{phase}: Read");
+        assert!(
+            phase_allows_tool(phase, "Edit", &input).is_err(),
+            "{phase}: Edit"
+        );
+        assert!(
+            phase_allows_tool(phase, "Read", &input).is_ok(),
+            "{phase}: Read"
+        );
     }
     // Codex's spelling of an edit is walled like Claude's.
     let patch = serde_json::json!("*** Begin Patch\n*** Update File: a.rs\n*** End Patch");
     for phase in ["plan", "review", "rescue"] {
-        assert!(phase_allows_tool(phase, "apply_patch", &patch).is_err(), "{phase}: apply_patch");
+        assert!(
+            phase_allows_tool(phase, "apply_patch", &patch).is_err(),
+            "{phase}: apply_patch"
+        );
     }
     assert!(phase_allows_tool("execute", "Edit", &input).is_ok());
 }
@@ -154,9 +173,21 @@ fn only_a_non_claude_leaf_is_held_to_the_role_table() {
         assert_eq!(enforced, leaf == RunnerKind::Codex, "{}", config.name);
         if enforced {
             // The gate applies the role table: a leaf opens no children, but reads and edits.
-            assert!(role_allows_tool(Role::Leaf, "Agent", &input).is_err(), "{}", config.name);
-            assert!(role_allows_tool(Role::Leaf, "Read", &input).is_ok(), "{}", config.name);
-            assert!(role_allows_tool(Role::Leaf, "Edit", &input).is_ok(), "{}", config.name);
+            assert!(
+                role_allows_tool(Role::Leaf, "Agent", &input).is_err(),
+                "{}",
+                config.name
+            );
+            assert!(
+                role_allows_tool(Role::Leaf, "Read", &input).is_ok(),
+                "{}",
+                config.name
+            );
+            assert!(
+                role_allows_tool(Role::Leaf, "Edit", &input).is_ok(),
+                "{}",
+                config.name
+            );
         }
         // A Claude node keeps its cockpit tool walls: the gate does not apply the table to it.
         assert!(!gate_enforces_roles("claude"));

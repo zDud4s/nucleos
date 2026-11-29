@@ -811,9 +811,7 @@ pub async fn create_run(
     // A phase run carries the phase's role block ahead of the task, identical for every engine
     // (`phase_prompt` is a no-op on a prompt that already starts with it).
     let prompt = match req.phase.as_deref() {
-        Some(phase) => {
-            crate::phase_prompt::phase_prompt(phase, &req.prompt).unwrap_or(req.prompt)
-        }
+        Some(phase) => crate::phase_prompt::phase_prompt(phase, &req.prompt).unwrap_or(req.prompt),
         None => req.prompt,
     };
 
@@ -935,12 +933,17 @@ pub(super) async fn tag_parent(
         return;
     }
     if explicit {
-        let linked = sqlx::query_scalar::<_, Option<i64>>("SELECT parent_run_id FROM runs WHERE id = ?")
-            .bind(id)
-            .fetch_optional(pool)
-            .await;
+        let linked =
+            sqlx::query_scalar::<_, Option<i64>>("SELECT parent_run_id FROM runs WHERE id = ?")
+                .bind(id)
+                .fetch_optional(pool)
+                .await;
         if matches!(linked, Ok(Some(None))) {
-            tracing::warn!(id, parent_run_id, "the run's parent_run_id names no other run; none recorded");
+            tracing::warn!(
+                id,
+                parent_run_id,
+                "the run's parent_run_id names no other run; none recorded"
+            );
         }
     }
 }

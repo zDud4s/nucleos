@@ -628,8 +628,7 @@ pub fn codex_refusal(shape: RunShape) -> Option<String> {
         );
     }
     // `Bypass` is honoured only for a governed run, which the Codex PreToolUse gate keeps in check.
-    let governed_bypass =
-        shape.permission == Permission::Bypass && shape.classifier_governs_tools;
+    let governed_bypass = shape.permission == Permission::Bypass && shape.classifier_governs_tools;
     if shape.permission != Permission::Default && !governed_bypass {
         return Some(format!(
             "codex exec cannot honour Permission::{:?}",
@@ -2720,7 +2719,10 @@ mod tests {
         )
         .await;
         let why = resolved.refused.expect("the launch is refused");
-        assert!(why.contains("codex") && why.contains("gate is not ready"), "{why}");
+        assert!(
+            why.contains("codex") && why.contains("gate is not ready"),
+            "{why}"
+        );
         // Never another engine: the run keeps its own runner, nothing was swapped in.
         assert!(Arc::ptr_eq(&resolved.runner, &runner));
     }

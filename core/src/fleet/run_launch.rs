@@ -579,6 +579,9 @@ mod tests {
             .edges(since_10_min())
             .await
             .unwrap());
-        assert!(got.contains(&(format!("daemon:run-{phase}"), format!("daemon:run-{caller}"))));
+        assert!(got.contains(&(
+            format!("daemon:run-{phase}"),
+            format!("daemon:run-{caller}")
+        )));
     }
 }

@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::config::{ModelPrice, ModelsConfig, stored_cost};
 use crate::conductor::context::{Fill, allowed_for_node, verdict_for_run};
+use crate::config::{ModelPrice, ModelsConfig, stored_cost};
 use crate::engines::choice::{EngineSpec, RoleMap, resolve_choice};
 use crate::execution::runner::{Permission, RunUsage, ToolPolicy};
 use crate::models::route_advice::{RunShape, RunnerKind, codex_refusal};
@@ -125,25 +125,39 @@ async fn context_ceiling_wrap_fires_on_both() {
             // Over the wrap limit of the kind (leaf 120k, orchestrator and root 150k), under the block.
             let fill = if role == "leaf" { 125_000 } else { 155_000 };
             let node = format!("{config}-{role}");
-            let run_id = seed_node_run(&pool, &node, &format!("root-{config}"), role, runner, fill)
-                .await;
+            let run_id =
+                seed_node_run(&pool, &node, &format!("root-{config}"), role, runner, fill).await;
 
             let verdict = verdict_for_run(&pool, run_id, None, None)
                 .await
                 .unwrap()
                 .unwrap_or_else(|| panic!("{config} / {role}: the run has a node"));
-            assert_eq!(verdict.fill, Fill::Wrap, "{config} / {role} on {}", runner.as_str());
+            assert_eq!(
+                verdict.fill,
+                Fill::Wrap,
+                "{config} / {role} on {}",
+                runner.as_str()
+            );
 
             let edit = json!({"file_path": "/work/src/lib.rs"});
-            assert!(!allowed_for_node("Edit", &edit, role, Some(handoff)), "{config} / {role}");
-            assert!(!allowed_for_node("Bash", &json!({}), role, Some(handoff)), "{config} / {role}");
+            assert!(
+                !allowed_for_node("Edit", &edit, role, Some(handoff)),
+                "{config} / {role}"
+            );
+            assert!(
+                !allowed_for_node("Bash", &json!({}), role, Some(handoff)),
+                "{config} / {role}"
+            );
             let close = json!({"outcome": "handoff"});
             assert!(
                 allowed_for_node("mcp__nucleos__node_close", &close, role, Some(handoff)),
                 "{config} / {role}"
             );
             let own = json!({"file_path": handoff.to_string_lossy()});
-            assert!(allowed_for_node("Write", &own, role, Some(handoff)), "{config} / {role}");
+            assert!(
+                allowed_for_node("Write", &own, role, Some(handoff)),
+                "{config} / {role}"
+            );
             // Opening a child is an orchestrator's wind-down, never a leaf's.
             assert_eq!(
                 allowed_for_node("mcp__nucleos__node_open", &json!({}), role, Some(handoff)),
@@ -174,7 +188,10 @@ fn a_pin_to_an_unready_engine_is_refused_with_its_reason() {
             }
             let why = codex_refusal(governed(false))
                 .unwrap_or_else(|| panic!("{config} / {role}: an unready gate must refuse"));
-            assert!(why.contains("Codex") && why.contains("gate is not ready"), "{config} / {role}: {why}");
+            assert!(
+                why.contains("Codex") && why.contains("gate is not ready"),
+                "{config} / {role}: {why}"
+            );
             assert_eq!(codex_refusal(governed(true)), None, "{config} / {role}");
         }
     }
@@ -249,8 +266,14 @@ async fn cost_is_reported_in_all_three_configs() {
         assert_eq!(total.runs, 3, "{config}");
         // Every run, Codex included, has a figure: nothing is left to the time estimate.
         assert_eq!(total.unmeasured_runs, 0, "{config}");
-        assert!((total.measured_usd - expected).abs() < 1e-9, "{config}: {total:?}");
-        assert!((total.total_usd - expected).abs() < 1e-9, "{config}: {total:?}");
+        assert!(
+            (total.measured_usd - expected).abs() < 1e-9,
+            "{config}: {total:?}"
+        );
+        assert!(
+            (total.total_usd - expected).abs() < 1e-9,
+            "{config}: {total:?}"
+        );
         assert!(total.total_usd > 0.0, "{config}");
     }
 }
@@ -287,10 +310,12 @@ fn text_files(dir: &Path, out: &mut Vec<PathBuf>) {
                 continue;
             }
             text_files(&path, out);
-        } else if path
-            .extension()
-            .is_some_and(|ext| matches!(ext.to_str(), Some("md" | "py" | "yaml" | "yml" | "sh" | "json" | "toml")))
-        {
+        } else if path.extension().is_some_and(|ext| {
+            matches!(
+                ext.to_str(),
+                Some("md" | "py" | "yaml" | "yml" | "sh" | "json" | "toml")
+            )
+        }) {
             out.push(path);
         }
     }
@@ -307,7 +332,11 @@ fn nothing_launches_an_engine_through_another() {
     let bundle = manifest.join("assets/nucleos-dev");
     let mut files = Vec::new();
     text_files(&bundle, &mut files);
-    assert!(files.len() > 10, "the bundle was not found at {}", bundle.display());
+    assert!(
+        files.len() > 10,
+        "the bundle was not found at {}",
+        bundle.display()
+    );
     let mut offenders = Vec::new();
     for file in &files {
         let relative = file
@@ -325,7 +354,10 @@ fn nothing_launches_an_engine_through_another() {
             }
         }
     }
-    assert!(offenders.is_empty(), "a bundle file tells a run to spawn an engine: {offenders:#?}");
+    assert!(
+        offenders.is_empty(),
+        "a bundle file tells a run to spawn an engine: {offenders:#?}"
+    );
 
     // 2. Core code: no engine CLI is spawned by name outside the adapters (a test module of a file is
     //    exempt, and so are the `*_tests.rs` files).
@@ -350,7 +382,10 @@ fn nothing_launches_an_engine_through_another() {
             }
         }
     }
-    assert!(spawners.is_empty(), "an engine is spawned outside its adapter: {spawners:#?}");
+    assert!(
+        spawners.is_empty(),
+        "an engine is spawned outside its adapter: {spawners:#?}"
+    );
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -413,11 +448,21 @@ async fn the_tree_completes_on_config(nth: usize) {
             let route =
                 super::node_run::launch_route(Some(&from_manifest), &RoleMap::default(), role)
                     .unwrap();
-            assert_eq!(route.pin.map(|pin| pin.runner), Some(expected), "{config} / {role}");
+            assert_eq!(
+                route.pin.map(|pin| pin.runner),
+                Some(expected),
+                "{config} / {role}"
+            );
         }
 
         let b = tree
-            .started(&tree.root, "b", &["b/**"], Some("orchestrator"), Some(300_000))
+            .started(
+                &tree.root,
+                "b",
+                &["b/**"],
+                Some("orchestrator"),
+                Some(300_000),
+            )
             .await;
         let b_node = b["node_id"].as_str().unwrap().to_owned();
         let c = tree
@@ -427,7 +472,10 @@ async fn the_tree_completes_on_config(nth: usize) {
             .started(&tree.root, "d", &["d/**"], Some("leaf"), Some(50_000))
             .await;
         for started in [&b, &c, &d] {
-            assert!(started["run_id"].as_i64().is_some(), "{config}: {started:?}");
+            assert!(
+                started["run_id"].as_i64().is_some(),
+                "{config}: {started:?}"
+            );
         }
         tree.leaf_works(&c, "b/c/x.txt").await;
         tree.leaf_works(&d, "d/x.txt").await;

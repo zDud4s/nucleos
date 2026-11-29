@@ -107,7 +107,12 @@ mod tests {
     fn a_gpt_run_is_priced_from_tokens() {
         let models = priced("gpt-5.6-terra", gpt_price());
         // 1M in at $2 + 100k out at $10 per million, no cache.
-        let cost = price_outcome(&models, Some("gpt-5.6-terra"), true, &usage(1_000_000, 0, 100_000));
+        let cost = price_outcome(
+            &models,
+            Some("gpt-5.6-terra"),
+            true,
+            &usage(1_000_000, 0, 100_000),
+        );
         assert!(near(cost.unwrap(), 3.0), "{cost:?}");
     }
 
@@ -136,7 +141,10 @@ mod tests {
             ..gpt_price()
         };
         assert_eq!(cost_from_usage(&no_output, &tokens, true), None);
-        assert_eq!(cost_from_usage(&gpt_price(), &RunUsage::default(), true), None);
+        assert_eq!(
+            cost_from_usage(&gpt_price(), &RunUsage::default(), true),
+            None
+        );
     }
 
     #[test]
@@ -150,7 +158,10 @@ mod tests {
         let filled = stored_cost(&models, Some("claude-x"), true, &tokens, None);
         assert!(near(filled.unwrap(), 2.0), "{filled:?}");
         // Neither a figure nor a price: unknown.
-        assert_eq!(stored_cost(&models, Some("other"), false, &tokens, None), None);
+        assert_eq!(
+            stored_cost(&models, Some("other"), false, &tokens, None),
+            None
+        );
         assert_eq!(stored_cost(&models, None, false, &tokens, None), None);
     }
 }

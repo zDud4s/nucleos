@@ -54,11 +54,7 @@ fn windows_script(post: bool, mcp_only: bool) -> String {
 /// its opening brace (Codex's payload already carries `tool_name`, `tool_input`, `cwd` and
 /// `session_id`), so no JSON tool is needed. The `exit 2` comes from the shell, never from curl.
 fn unix_script(post: bool, mcp_only: bool) -> String {
-    let mcp = if mcp_only {
-        r#""mcp_only":true,"#
-    } else {
-        ""
-    };
+    let mcp = if mcp_only { r#""mcp_only":true,"# } else { "" };
     let endpoint = if post {
         "/hooks/node-gate-post"
     } else {
@@ -178,7 +174,10 @@ mod tests {
             let doc = parsed(post);
             let key = if post { "PostToolUse" } else { "PreToolUse" };
             assert_eq!(doc["hooks"][key][0]["matcher"].as_str(), Some(".*"));
-            assert_eq!(doc["hooks"][key][0]["hooks"][0]["type"].as_str(), Some("command"));
+            assert_eq!(
+                doc["hooks"][key][0]["hooks"][0]["type"].as_str(),
+                Some("command")
+            );
             let endpoint = if post { "node-gate-post" } else { "node-gate'" };
             assert!(win.contains(endpoint), "{win}");
         }
@@ -204,7 +203,10 @@ mod tests {
             let sh = hook["command"].as_str().unwrap().to_owned();
             let win = hook["commandWindows"].as_str().unwrap().to_owned();
             // The sh body sits inside a double-quoted shell string, so its quotes are escaped.
-            (sh.contains(r#"\"mcp_only\":true,"#), win.contains("mcp_only=$true;"))
+            (
+                sh.contains(r#"\"mcp_only\":true,"#),
+                win.contains("mcp_only=$true;"),
+            )
         };
         assert_eq!(carries(true), (true, true));
         assert_eq!(carries(false), (false, false));
@@ -313,13 +315,11 @@ mod tests {
             if !curl_present() {
                 return;
             }
-            let (port, server) =
-                serve_once(r#"{"decision":{"decision":"allow","reason":""}}"#);
+            let (port, server) = serve_once(r#"{"decision":{"decision":"allow","reason":""}}"#);
             assert_eq!(run(port), 0);
             server.join().unwrap();
 
-            let (port, server) =
-                serve_once(r#"{"decision":{"decision": "deny","reason":"no"}}"#);
+            let (port, server) = serve_once(r#"{"decision":{"decision": "deny","reason":"no"}}"#);
             assert_eq!(run(port), 2);
             server.join().unwrap();
 

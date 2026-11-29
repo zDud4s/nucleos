@@ -4,7 +4,10 @@ use super::*;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/hooks/pretooluse-decision", post(crate::hooks::pretooluse_with_phase_wall))
+        .route(
+            "/hooks/pretooluse-decision",
+            post(crate::hooks::pretooluse_with_phase_wall),
+        )
         // The blocking half of the same conversation. Beside the gate because it carries the same
         // key and answers the same question, a moment later.
         .route("/hooks/ask-wait", post(post_ask_wait))

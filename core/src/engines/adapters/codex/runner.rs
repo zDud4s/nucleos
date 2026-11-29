@@ -451,11 +451,7 @@ pub fn codex_extract_usage(stdout: &str) -> RunUsage {
 
 /// A Codex run's cost: its tokens priced against the model's table entry. Codex's `input_tokens`
 /// includes the cached ones, which `price_outcome` is told. Unknown model: `None`, never free.
-fn codex_cost(
-    models: &crate::config::ModelsConfig,
-    model: &str,
-    usage: &RunUsage,
-) -> Option<f64> {
+fn codex_cost(models: &crate::config::ModelsConfig, model: &str, usage: &RunUsage) -> Option<f64> {
     crate::config::price_outcome(models, Some(model), true, usage)
 }
 
@@ -1200,7 +1196,11 @@ mod tests {
         request.resume_session_id = Some("T1".to_string());
         let args = codex_cli_args(&request, "gpt-5.6-terra", &CodexStaged::default()).unwrap();
         let exec = args.iter().position(|a| a == "exec").expect("exec");
-        assert_eq!(args.get(exec + 1).map(String::as_str), Some("resume"), "{args:?}");
+        assert_eq!(
+            args.get(exec + 1).map(String::as_str),
+            Some("resume"),
+            "{args:?}"
+        );
         assert!(args.iter().any(|a| a == "T1"), "{args:?}");
     }
 
@@ -1281,7 +1281,11 @@ mod tests {
             request.tool_policy = ToolPolicy::McpOnly;
             request.classifier_governs_tools = governed_run;
             let args = launch(&request, &Ok(())).unwrap();
-            assert_eq!(gate_overrides(&args), 1, "governed={governed_run}: {args:?}");
+            assert_eq!(
+                gate_overrides(&args),
+                1,
+                "governed={governed_run}: {args:?}"
+            );
             let hook = args
                 .iter()
                 .find(|a| a.starts_with("hooks.PreToolUse="))
@@ -1317,7 +1321,10 @@ mod tests {
                 let Ok(args) = launch(&request, &Ok(())) else {
                     continue;
                 };
-                assert!(gate_overrides(&args) <= 1, "{policy:?}/{governed_run}: {args:?}");
+                assert!(
+                    gate_overrides(&args) <= 1,
+                    "{policy:?}/{governed_run}: {args:?}"
+                );
                 let trust = args
                     .iter()
                     .filter(|a| *a == "--dangerously-bypass-hook-trust")
@@ -1338,7 +1345,11 @@ mod tests {
             "-c".to_string(),
             hook("hooks.PreToolUse"),
         ];
-        assert!(assert_single_hook_key(&two).unwrap_err().contains("hooks.PreToolUse"));
+        assert!(
+            assert_single_hook_key(&two)
+                .unwrap_err()
+                .contains("hooks.PreToolUse")
+        );
         let post_two = vec![hook("hooks.PostToolUse"), hook("hooks.PostToolUse")];
         assert!(assert_single_hook_key(&post_two).is_err());
         let mixed = vec![hook("hooks.PreToolUse"), hook("hooks.PostToolUse")];

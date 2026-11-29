@@ -110,7 +110,10 @@ mod tests {
             assert!(!text.contains("subagent_type"), "{name}: {text}");
         }
         assert_eq!(role_instructions("red"), role_instructions("execute"));
-        assert_eq!(role_instructions("root"), role_instructions("tree_orchestrator"));
+        assert_eq!(
+            role_instructions("root"),
+            role_instructions("tree_orchestrator")
+        );
     }
 
     #[test]
@@ -152,8 +155,13 @@ mod tests {
     fn every_file_in_bundle_yaml_exists() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/nucleos-dev");
         let yaml = include_str!("../assets/nucleos-dev/bundle.yaml");
-        let owns = yaml.split("
-owns:").nth(1).expect("bundle.yaml has owns:");
+        let owns = yaml
+            .split(
+                "
+owns:",
+            )
+            .nth(1)
+            .expect("bundle.yaml has owns:");
         for line in owns.lines() {
             // `owns:` ends at the next top-level key (`hooks:`, `params:`, ...).
             if line.starts_with(|c: char| !c.is_whitespace() && c != '#') {

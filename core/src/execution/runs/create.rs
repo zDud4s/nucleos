@@ -1102,8 +1102,7 @@ async fn create_run_with_policy(
     // A Codex pin does not exempt the run: it is behind the gate like any other. The Codex runner
     // wires the gate hook for a governed run itself, and refuses the launch with the probe's reason
     // when the gate is not ready (`resolved.refused`), never falling back to another engine.
-    let governed_by_classifier =
-        classifier_governs_tools(mode, tool_policy, spawn_cwd.as_deref());
+    let governed_by_classifier = classifier_governs_tools(mode, tool_policy, spawn_cwd.as_deref());
     // An unattended, unrestricted run the classifier does not govern runs with nothing watching it
     // and the CLI's barrier still up; say so on the feed instead of leaving it to be discovered.
     if runs_unattended(mode)
@@ -1596,7 +1595,10 @@ mod tests {
         let provisioning = tree_with(launch.clone());
 
         assert_eq!(provisioning.launch(), Some(&launch));
-        assert!(provisioning.node().is_none(), "a tree node is not a job node");
+        assert!(
+            provisioning.node().is_none(),
+            "a tree node is not a job node"
+        );
     }
 
     /// Governance no longer depends on the pin: `classifier_governs_tools` is the only question, and
@@ -1607,10 +1609,18 @@ mod tests {
         crate::governance::autopilot::wire_classifier_hook(dir.path()).unwrap();
         let unrestricted = crate::execution::runner::ToolPolicy::Unrestricted;
         // A job node runs in the unattended `worktree` mode with a wired hook: governed.
-        assert!(classifier_governs_tools("worktree", unrestricted, Some(dir.path())));
+        assert!(classifier_governs_tools(
+            "worktree",
+            unrestricted,
+            Some(dir.path())
+        ));
         // Still needs the hook verified present and an unrestricted tool policy.
         let bare = tempfile::tempdir().unwrap();
-        assert!(!classifier_governs_tools("worktree", unrestricted, Some(bare.path())));
+        assert!(!classifier_governs_tools(
+            "worktree",
+            unrestricted,
+            Some(bare.path())
+        ));
         assert!(!classifier_governs_tools(
             "worktree",
             crate::execution::runner::ToolPolicy::McpOnly,

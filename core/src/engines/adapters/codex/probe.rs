@@ -100,7 +100,10 @@ pub async fn probe_codex() -> Probe {
                 PROBE_TIMEOUT.as_secs()
             )),
         ),
-        Ok(Err(spawn)) => (None, Some(format!("`codex --version` did not run: {spawn}"))),
+        Ok(Err(spawn)) => (
+            None,
+            Some(format!("`codex --version` did not run: {spawn}")),
+        ),
         Ok(Ok(output)) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             match parse_codex_version(&stdout) {
@@ -139,9 +142,7 @@ pub async fn refresh() {
 /// Re-probes when nothing is cached or the binary's mtime changed since the cached probe.
 pub async fn refresh_if_stale() {
     let stale = match cache().read() {
-        Ok(slot) => {
-            !slot.probed || codex_program().and_then(|p| binary_mtime(&p)) != slot.mtime
-        }
+        Ok(slot) => !slot.probed || codex_program().and_then(|p| binary_mtime(&p)) != slot.mtime,
         Err(_) => true,
     };
     if stale {
@@ -163,7 +164,10 @@ mod tests {
 
     #[test]
     fn parses_a_plain_version() {
-        assert_eq!(parse_codex_version("codex-cli 0.166.0\n"), Some((0, 166, 0)));
+        assert_eq!(
+            parse_codex_version("codex-cli 0.166.0\n"),
+            Some((0, 166, 0))
+        );
         assert_eq!(parse_codex_version("0.166.0"), Some((0, 166, 0)));
     }
 

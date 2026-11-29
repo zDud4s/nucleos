@@ -808,7 +808,10 @@ mod tests {
         assert!(denied.reason.contains("handoff"), "{}", denied.reason);
         let Json(allowed) = wind_down_decision(
             &state,
-            &call("mcp__nucleos__node_close", serde_json::json!({"outcome": "handoff"})),
+            &call(
+                "mcp__nucleos__node_close",
+                serde_json::json!({"outcome": "handoff"}),
+            ),
             run_id,
         )
         .await

@@ -1667,8 +1667,12 @@ mod tests {
     /// A named checkout is sent as given, made absolute; no name means the working directory.
     #[test]
     fn the_flag_is_parsed() {
-        assert!(codex_mcp_install_flag(&words("nucleos-core --codex-mcp-install")));
-        assert!(!codex_mcp_install_flag(&words("nucleos-core --agents-sync")));
+        assert!(codex_mcp_install_flag(&words(
+            "nucleos-core --codex-mcp-install"
+        )));
+        assert!(!codex_mcp_install_flag(&words(
+            "nucleos-core --agents-sync"
+        )));
         assert!(!codex_mcp_install_flag(&words("nucleos-core")));
     }
 

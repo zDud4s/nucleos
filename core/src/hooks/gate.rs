@@ -133,7 +133,8 @@ pub async fn node_gate(
     // Codex keeps one hook per launch, so an `McpOnly` run's restriction rides in the gate's own
     // body. The claim can only add restriction, so trusting it is sound.
     if request.mcp_only
-        && let Some(reason) = crate::engines::adapters::engine_facts::mcp_only_refusal(&request.tool_name)
+        && let Some(reason) =
+            crate::engines::adapters::engine_facts::mcp_only_refusal(&request.tool_name)
     {
         return deny(reason);
     }
@@ -221,7 +222,8 @@ pub async fn node_gate_post(
         && crate::mcp_tools::effect_of_call(&state.pool, bare, &request.tool_input).await
             == crate::mcp_tools::ToolEffect::ReadsUntrusted
     {
-        if let Err(error) = crate::execution::runs::mark_untrusted_context(&state.pool, run_id).await
+        if let Err(error) =
+            crate::execution::runs::mark_untrusted_context(&state.pool, run_id).await
         {
             tracing::warn!(run_id, tool = bare, %error, "node-gate-post: could not record untrusted context");
             return StatusCode::INTERNAL_SERVER_ERROR;
@@ -535,7 +537,11 @@ mod tests {
             Json(request(plain, "claude", "Edit")),
         )
         .await;
-        assert!(!answer.decision.reason.contains("phase"), "{}", answer.decision.reason);
+        assert!(
+            !answer.decision.reason.contains("phase"),
+            "{}",
+            answer.decision.reason
+        );
 
         // The reason names the phase and the tool.
         let Json(answer) = node_gate(
@@ -544,8 +550,16 @@ mod tests {
             Json(request(plan, "claude", "Edit")),
         )
         .await;
-        assert!(answer.decision.reason.contains("plan"), "{}", answer.decision.reason);
-        assert!(answer.decision.reason.contains("Edit"), "{}", answer.decision.reason);
+        assert!(
+            answer.decision.reason.contains("plan"),
+            "{}",
+            answer.decision.reason
+        );
+        assert!(
+            answer.decision.reason.contains("Edit"),
+            "{}",
+            answer.decision.reason
+        );
 
         // Claude's own hook route walls a phase run too.
         let Json(answer) = pretooluse_with_phase_wall(
@@ -583,7 +597,10 @@ mod tests {
         for tool in ["Read", "Bash", "mcp__other__x"] {
             let answer = mcp_only_decision(&state, run_id, tool).await;
             assert_eq!(answer.decision.decision, "deny", "{tool}");
-            assert!(answer.decision.reason.contains("nucleos MCP tools"), "{tool}");
+            assert!(
+                answer.decision.reason.contains("nucleos MCP tools"),
+                "{tool}"
+            );
         }
         assert_eq!(rows_for(&state, run_id).await, 0, "the rules never ran");
     }
@@ -593,7 +610,11 @@ mod tests {
         let state = test_state().await;
         let run_id = in_flight_run(&state).await;
         let answer = mcp_only_decision(&state, run_id, "mcp__nucleos__tree_status").await;
-        assert_ne!(answer.decision.decision, "deny", "{}", answer.decision.reason);
+        assert_ne!(
+            answer.decision.decision, "deny",
+            "{}",
+            answer.decision.reason
+        );
     }
 
     #[tokio::test]

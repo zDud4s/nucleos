@@ -1976,21 +1976,45 @@ mod tests {
         body["engine"] = json!({"leaf": "codex"});
         assert_first_call(&post(&app, "/trees", body.clone()).await);
 
-        let stored = loaded(&state.pool, JOB).await.manifest.extra.get("engine").cloned();
+        let stored = loaded(&state.pool, JOB)
+            .await
+            .manifest
+            .extra
+            .get("engine")
+            .cloned();
         let map: crate::engines::choice::RoleMap =
             serde_json::from_value(stored.expect("the engine is stored")).unwrap();
         assert!(!map.empty());
-        assert_eq!(map.leaf, Some(crate::engines::choice::EngineSpec::Short("codex".into())));
+        assert_eq!(
+            map.leaf,
+            Some(crate::engines::choice::EngineSpec::Short("codex".into()))
+        );
         // A replay answers with the stored job and leaves the stored map as it was.
         assert_replayed(&post(&app, "/trees", body).await);
-        let again = loaded(&state.pool, JOB).await.manifest.extra.get("engine").cloned();
-        assert_eq!(serde_json::from_value::<crate::engines::choice::RoleMap>(again.unwrap()).unwrap().leaf, map.leaf);
+        let again = loaded(&state.pool, JOB)
+            .await
+            .manifest
+            .extra
+            .get("engine")
+            .cloned();
+        assert_eq!(
+            serde_json::from_value::<crate::engines::choice::RoleMap>(again.unwrap())
+                .unwrap()
+                .leaf,
+            map.leaf
+        );
 
         // An empty map stores nothing.
         let mut empty = tree_body("tree-empty");
         empty["engine"] = json!({});
         assert_first_call(&post(&app, "/trees", empty).await);
-        assert!(!loaded(&state.pool, "tree-empty").await.manifest.extra.contains_key("engine"));
+        assert!(
+            !loaded(&state.pool, "tree-empty")
+                .await
+                .manifest
+                .extra
+                .contains_key("engine")
+        );
     }
 
     #[tokio::test]

@@ -324,7 +324,9 @@ mod tests {
 
     #[test]
     fn a_model_suffix_is_split_off() {
-        let pin = EngineSpec::Short("codex/some-model/x".into()).pin().unwrap();
+        let pin = EngineSpec::Short("codex/some-model/x".into())
+            .pin()
+            .unwrap();
         assert_eq!(pin.runner, RunnerKind::Codex);
         assert_eq!(pin.model.as_deref(), Some("some-model/x"));
         assert_eq!(pin.effort, None);

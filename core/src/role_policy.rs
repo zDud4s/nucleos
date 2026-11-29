@@ -393,9 +393,7 @@ pub async fn phase_wall(
         Ok(row) => row.flatten(),
         Err(error) => {
             tracing::warn!(%error, run_id, "the run's phase could not be read; refusing the call");
-            return Some(
-                "the run's phase could not be read; refusing until it can".to_owned(),
-            );
+            return Some("the run's phase could not be read; refusing until it can".to_owned());
         }
     };
     phase_allows_tool(phase.as_deref()?, tool, input).err()
@@ -522,18 +520,34 @@ mod tests {
         for phase in ["plan", "review", "rescue"] {
             assert!(phase_allows_tool(phase, "Read", &input).is_ok(), "{phase}");
             let denied = phase_allows_tool(phase, "Edit", &input).unwrap_err();
-            assert!(denied.contains(phase) && denied.contains("Edit"), "{denied}");
+            assert!(
+                denied.contains(phase) && denied.contains("Edit"),
+                "{denied}"
+            );
         }
         assert!(phase_allows_tool("plan", "Write", &input).is_ok());
         assert!(phase_allows_tool("plan", "Bash", &input).is_err());
         assert!(phase_allows_tool("review", "Bash", &input).is_ok());
         assert!(phase_allows_tool("review", "Write", &input).is_err());
         assert!(phase_allows_tool("rescue", "Bash", &input).is_err());
-        for phase in ["execute", "red", "green", "refactor", "maintenance", "bootstrap"] {
+        for phase in [
+            "execute",
+            "red",
+            "green",
+            "refactor",
+            "maintenance",
+            "bootstrap",
+        ] {
             for tool in ["Read", "Edit", "Write", "Bash"] {
-                assert!(phase_allows_tool(phase, tool, &input).is_ok(), "{phase} {tool}");
+                assert!(
+                    phase_allows_tool(phase, tool, &input).is_ok(),
+                    "{phase} {tool}"
+                );
             }
-            assert!(phase_allows_tool(phase, "Agent", &input).is_err(), "{phase}");
+            assert!(
+                phase_allows_tool(phase, "Agent", &input).is_err(),
+                "{phase}"
+            );
         }
         // Not a phase: no wall. The daemon's own MCP tools pass in every phase.
         assert!(phase_allows_tool("janitor", "Edit", &input).is_ok());

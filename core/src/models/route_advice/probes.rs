@@ -15,8 +15,7 @@ pub(super) fn shape_refusal(id: &str, shape: RunShape) -> Option<String> {
     let capabilities = capabilities_of(id)?;
     // A governed `Bypass` run is safe on an engine whose `PreToolUse` hook is wired: the gate, not
     // the permission rung, keeps it in check (the governed check below then decides on the hook).
-    let governed_bypass =
-        shape.permission == Permission::Bypass && shape.classifier_governs_tools;
+    let governed_bypass = shape.permission == Permission::Bypass && shape.classifier_governs_tools;
     if !capabilities.permission_modes.contains(&shape.permission) && !governed_bypass {
         if shape.permission == Permission::Plan {
             return Some(format!(

@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use toml_edit::{value, Array, DocumentMut, Item, Table};
+use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 /// What `ensure_nucleos_mcp` did to the config file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +70,10 @@ pub fn ensure_nucleos_mcp(
     };
     let mut doc: DocumentMut = original.parse().map_err(|e: toml_edit::TomlError| {
         // `message()` alone: the error's Display quotes the offending line, which can be a value.
-        format!("invalid TOML in the Codex config: {}", e.message().replace('\n', "; "))
+        format!(
+            "invalid TOML in the Codex config: {}",
+            e.message().replace('\n', "; ")
+        )
     })?;
 
     let root = doc.as_table_mut();
@@ -116,8 +119,7 @@ pub fn ensure_nucleos_mcp(
         }
     }
     let tmp = sibling(config_path, ".tmp")?;
-    std::fs::write(&tmp, &updated)
-        .map_err(|e| format!("cannot write the Codex config: {e}"))?;
+    std::fs::write(&tmp, &updated).map_err(|e| format!("cannot write the Codex config: {e}"))?;
     if let Err(e) = std::fs::rename(&tmp, config_path) {
         // Best effort: do not leave the temporary file behind.
         let _ = std::fs::remove_file(&tmp);
@@ -152,7 +154,10 @@ mod tests {
         let entry = &doc["mcp_servers"]["nucleos"];
         assert_eq!(entry["command"].as_str(), Some("nucleos-mcp"));
         assert_eq!(string_array(entry.get("args")), Some(args()));
-        assert_eq!(entry["default_tools_approval_mode"].as_str(), Some("approve"));
+        assert_eq!(
+            entry["default_tools_approval_mode"].as_str(),
+            Some("approve")
+        );
         assert!(entry.get("env_vars").is_none());
     }
 
@@ -173,7 +178,10 @@ mod tests {
             doc["mcp_servers"]["other"]["command"].as_str(),
             Some("other-bin")
         );
-        assert_eq!(doc["mcp_servers"]["nucleos"]["command"].as_str(), Some("nucleos-mcp"));
+        assert_eq!(
+            doc["mcp_servers"]["nucleos"]["command"].as_str(),
+            Some("nucleos-mcp")
+        );
         let backup = dir.path().join("config.toml.bak");
         assert_eq!(std::fs::read_to_string(backup).unwrap(), original);
     }
@@ -211,7 +219,10 @@ mod tests {
         let entry = &doc["mcp_servers"]["nucleos"];
         assert_eq!(entry["command"].as_str(), Some("nucleos-mcp"));
         assert_eq!(entry["startup_timeout_sec"].as_integer(), Some(30));
-        assert_eq!(entry["default_tools_approval_mode"].as_str(), Some("approve"));
+        assert_eq!(
+            entry["default_tools_approval_mode"].as_str(),
+            Some("approve")
+        );
     }
 
     #[test]
@@ -221,7 +232,10 @@ mod tests {
         let bad = "api_key = sk-SECRETVALUE123 oops\n";
         std::fs::write(&path, bad).unwrap();
         let err = ensure_nucleos_mcp(&path, "nucleos-mcp", &args(), &[]).unwrap_err();
-        assert!(!err.contains("SECRETVALUE123"), "error leaked the file: {err}");
+        assert!(
+            !err.contains("SECRETVALUE123"),
+            "error leaked the file: {err}"
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         assert!(!dir.path().join("config.toml.bak").exists());
         assert!(!dir.path().join("config.toml.tmp").exists());
@@ -237,7 +251,10 @@ mod tests {
         // The target holds the complete new document, never a partial one.
         let doc = parse(&path);
         assert_eq!(doc["model"]["name"].as_str(), Some("gpt"));
-        assert_eq!(doc["mcp_servers"]["nucleos"]["command"].as_str(), Some("nucleos-mcp"));
+        assert_eq!(
+            doc["mcp_servers"]["nucleos"]["command"].as_str(),
+            Some("nucleos-mcp")
+        );
     }
 
     #[test]
