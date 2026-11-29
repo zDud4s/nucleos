@@ -361,8 +361,16 @@ mod tests {
         let (tx, bus) = private_bus();
         let mut spaced = cadence(60_000);
         spaced.budget_min_gap = Duration::from_secs(60);
+        // A feed line that only the startup sweep (the loop's first and, with no signal sent yet,
+        // only wake-up) can announce: seeing it in the outbox is a deterministic sign that the
+        // sweep ran, instead of a fixed sleep that loses the race under load.
+        line(&state, "startup marker").await;
         let task = tokio::spawn(run_routing_loop(state.clone(), bus, spaced));
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let startup = wait_for(&state, 1).await;
+        assert!(startup[0].contains("startup marker"), "{startup:?}");
+        // The sweep's budget step follows its feed step inside the same pass; let it finish
+        // (a few queries) before the configuration exists.
+        tokio::time::sleep(Duration::from_millis(100)).await;
         // A limit the reserve alone overshoots: new runs are paused.
         set_budget_config(
             &state.pool,
@@ -381,15 +389,16 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         tokio::time::sleep(Duration::from_millis(400)).await;
-        assert!(
-            announced(&state).await.is_empty(),
+        assert_eq!(
+            announced(&state).await,
+            startup,
             "spend signals inside the gap are held"
         );
         bump(&tx[3]);
-        let rows = wait_for(&state, 1).await;
+        let rows = wait_for(&state, 2).await;
         task.abort();
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(rows[0].contains("New runs are paused"), "{rows:?}");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[1].contains("New runs are paused"), "{rows:?}");
     }
 
     #[tokio::test]
