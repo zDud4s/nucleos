@@ -398,6 +398,13 @@ export const keys = {
     scope: (kind: string, id: string) => ["knowledge", "scope", kind, id] as const,
   },
 
+  /** Per-area principles — `GET /areas` and `GET /areas/{slug}`. */
+  areas: {
+    all: ["areas"] as const,
+    list: ["areas", "list"] as const,
+    one: (slug: string) => ["areas", "one", slug] as const,
+  },
+
   /**
    * The tools an agent or team has been equipped with, and the ones asked for
    * — `GET /loadout/tools`. One root, so a decision refetches the section on an
