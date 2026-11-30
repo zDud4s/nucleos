@@ -21,7 +21,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
-use axum::routing::post;
+use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -607,6 +607,13 @@ pub async fn open_branch(
         config.max_live_branches,
         &sizes,
     );
+    let project_live = super::http::project_live_branches(pool, &job.manifest.project_root).await;
+    let admission = super::http::apply_global_cap(
+        admission,
+        &branch.layer,
+        project_live,
+        super::http::global_cap(&job.manifest.project_root),
+    );
     if !admission.admit {
         return Err(OpenError::NotAdmitted(admission.reasons));
     }
@@ -882,6 +889,55 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/trees/{id}/branches/{name}/open", post(post_open))
         .route("/trees/{id}/branches/{name}/bind", post(post_bind))
+        .route("/trees/{id}/branches/{name}/diff", get(get_branch_diff))
+}
+
+/// `git diff <feature>...<branch>` of a tree branch, as plain text: what the branch adds on top of
+/// its feature branch. 404 for an unknown tree or branch.
+async fn get_branch_diff(
+    State(state): State<AppState>,
+    UrlPath((id, name)): UrlPath<(String, String)>,
+) -> Result<([(axum::http::HeaderName, &'static str); 1], String), Refusal> {
+    check_name(&id, "tree id").map_err(refusal)?;
+    check_name(&name, "branch name").map_err(refusal)?;
+    let job = store::load(&state.pool, &id)
+        .await
+        .map_err(|error| refusal(error.into()))?
+        .ok_or_else(|| refusal(OpenError::JobNotFound(id.clone())))?;
+    let branch = job
+        .manifest
+        .branches
+        .get(&name)
+        .ok_or_else(|| refusal(OpenError::BranchNotFound(name.clone())))?;
+    let feature = job
+        .feature_branch
+        .clone()
+        .unwrap_or_else(|| job.manifest.feature_branch.clone());
+    let git_branch = branch
+        .git_branch
+        .clone()
+        .unwrap_or_else(|| git_branch_name(&id, &name));
+    // Refs go to git as positionals: one that reads as an option never gets there.
+    if feature.starts_with('-') || git_branch.starts_with('-') {
+        return Err(refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "branch ref reads as a git option".to_owned(),
+        ));
+    }
+    let range = format!("{feature}...{git_branch}");
+    let mut diff = git(&job.manifest.project_root, &["diff", &range, "--"])
+        .await
+        .map_err(|error| refusal(OpenError::Git(error)))?;
+    if !diff.is_empty() {
+        diff.push('\n');
+    }
+    Ok((
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        diff,
+    ))
 }
 
 fn refusal(error: OpenError) -> Refusal {
@@ -2148,7 +2204,14 @@ mod tests {
         checkout.assert_nothing_made();
         assert_still_queued(&pool, BRANCH).await;
 
-        // The cap alone was what refused it.
+        // The cap alone was what refused it: widen the per-tree cap and the project-wide one.
+        let workflow = checkout.repo.join(".nucleos/workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "tree:\n  max_live_branches_global: 5\n",
+        )
+        .unwrap();
         let wider = OpenConfig {
             max_live_branches: 5,
             ..checkout.config()
@@ -2618,6 +2681,32 @@ mod tests {
 
         assert_error(&unknown_job, StatusCode::NOT_FOUND);
         assert_error(&unknown_branch, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn get_branch_diff_of_unknown_job_or_branch_is_404() {
+        let state = live_agent_state().await;
+        let app = app(&state);
+        let checkout = Checkout::with_floor("0");
+        seed_for_route(&state.pool, &checkout, vec![code(BRANCH, "queued")]).await;
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header("Authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap();
+                app.oneshot(request).await.unwrap().status()
+            }
+        };
+
+        let unknown_job = get(format!("/trees/no-such-job/branches/{BRANCH}/diff")).await;
+        let unknown_branch = get(format!("/trees/{TREE}/branches/no-such-branch/diff")).await;
+
+        assert_eq!(unknown_job, StatusCode::NOT_FOUND);
+        assert_eq!(unknown_branch, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

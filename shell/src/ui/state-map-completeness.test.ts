@@ -141,6 +141,9 @@ const FORWARDED: Record<string, Record<string, string[]>> = {
 const EMAIL_CLASS_KINDS = ["email_urgent"];
 // Written by core's `tree_job/after.rs` (sibling node); drop once that lands on master.
 const PENDING_CORE_KINDS = ["work_tree_waiting_after", "work_tree_after_released"];
+// Written by raw `INSERT INTO feed` SQL, which the scan of the feed-writer calls cannot see
+// (`execution/runs/limit_brake.rs`, `FEED_KIND`); mapped by name, so a line is read, not left bare.
+const RAW_SQL_KINDS = ["claude_run_limit"];
 
 function stringConstants(body: string): Map<string, string> {
   return new Map([...body.matchAll(/const (\w+): &str = "([^"]+)";/g)].map(([, key, value]) => [key, value]));
@@ -210,6 +213,8 @@ function writtenFeedKinds(): { kinds: Set<string>; files: number; unresolved: st
         if (/fn\s+$/.test(body.slice(Math.max(0, match.index! - 8), match.index!))) continue;
         // `entries::append` writes a central context entry (memory/decision), not a feed line.
         if (body.slice(Math.max(0, match.index! - 9), match.index!) === "entries::") continue;
+        // `crate::tree_journal::append` (work_nodes.rs) journals tree events, not feed lines.
+        if (body.slice(Math.max(0, match.index! - 14), match.index!) === "tree_journal::") continue;
         const argument = argumentAt(body, open, writer.position);
         if (argument === null) continue;
         if (argument.startsWith('"')) {
@@ -395,7 +400,7 @@ describe("state-map completeness", () => {
     expect(kinds.size).toBeGreaterThanOrEqual(60);
     const mapped = new Set(statesOf("feed"));
     expect([...kinds].filter((kind) => !mapped.has(kind)).sort()).toEqual([]);
-    expect([...mapped].filter((kind) => !kinds.has(kind) && !EMAIL_CLASS_KINDS.includes(kind) && !PENDING_CORE_KINDS.includes(kind)).sort()).toEqual([]);
+    expect([...mapped].filter((kind) => !kinds.has(kind) && !EMAIL_CLASS_KINDS.includes(kind) && !PENDING_CORE_KINDS.includes(kind) && !RAW_SQL_KINDS.includes(kind)).sort()).toEqual([]);
   });
 
   it("a feed kind the scan cannot read is named, not dropped", () => {

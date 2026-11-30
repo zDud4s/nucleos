@@ -10,12 +10,15 @@ pub mod api;
 mod context_given;
 mod create;
 mod handoff;
+mod launch_route;
 mod lifecycle;
 pub mod limit_brake;
 mod lineage;
 mod policy;
 mod replica_search;
+mod resolution;
 mod resume;
+mod run_stream;
 mod spawn;
 pub mod transient;
 pub(crate) mod verify_wake;
@@ -23,10 +26,13 @@ pub(crate) mod verify_wake;
 pub use self::api::*;
 pub use self::create::*;
 pub use self::handoff::*;
+pub use self::launch_route::*;
 pub use self::lifecycle::*;
 pub use self::policy::*;
 pub use self::replica_search::{replica_search, search_for_machine};
+pub use self::resolution::Resolution;
 pub use self::resume::*;
+pub use self::run_stream::*;
 pub use self::spawn::*;
 
 #[cfg(test)]
@@ -1701,6 +1707,59 @@ pub mod tests {
             .position(|arg| arg == "--only")
             .expect("a plain run's box carries --only");
         assert_eq!(args[only_at + 1], "record,verify,verify_status");
+    }
+
+    /// A tree node run may write its handoff under `<state_dir>/nodes/<root_id>`, outside its
+    /// worktree, so that directory reaches the launch as an added directory.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tree_node_run_gets_its_handoff_dir_as_an_add_dir() {
+        let _env_lock = crate::execution::worktree::test_env_lock();
+        let wt_root = space_free_tempdir("nucleos-runs-handoff-wt-");
+        let _env = WorktreeRootEnv::set(wt_root.path());
+        let (repo_container, repo) = init_contained_repo("nucleos-runs-handoff-");
+        let home = repo_container.path().join("nucleos-home");
+        let tree_dir = space_free_tempdir("nucleos-runs-handoff-tree-");
+        let (mut state, runner) =
+            test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
+        state.machine_config_root = Some(home.clone());
+        // The node row is seeded BEFORE the run, bound to the id the run will get: production binds
+        // it right after `create_tree_node_run` returns, which a spawn-time lookup would race.
+        advance_run_ids_past(&state.pool, 30_000).await;
+        sqlx::query(
+            "INSERT INTO work_nodes
+               (id, project_id, root_id, depth, kind, title, goal, status, run_id, tree_job_id,
+                created_at, updated_at)
+             VALUES ('leaf-1', 'proj', 'root-1', 1, 'leaf', 't', 'g', 'running', '30001', 'job-1',
+                '2026-11-30T00:00:00Z', '2026-11-30T00:00:00Z')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let run_id = create_tree_node_run(
+            &state,
+            "do the leaf".into(),
+            "proj".into(),
+            repo.to_string_lossy().into_owned(),
+            TreeWorktree {
+                worktree_path: tree_dir.path().to_string_lossy().into_owned(),
+                branch: "tree/leaf-1".into(),
+                launch: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(run_id, 30_001);
+
+        let _ = wait_for_job_mcp(&runner).await;
+        let state_dir = crate::project::state::dir(&home, "proj").expect("a valid project id");
+        assert_eq!(
+            *runner.last_add_dirs.lock().unwrap(),
+            Some(vec![crate::conductor::context::handoff_dir(
+                &state_dir, "root-1"
+            )]),
+            "a tree node's handoff directory must reach the launch"
+        );
     }
 
     #[test]
@@ -4551,6 +4610,9 @@ pub mod tests {
             steerable: false,
             permission_mode: None,
             account_choice: choice.map(str::to_owned),
+            phase: None,
+            engine: None,
+            parent_run_id: None,
         })
     }
 
@@ -9042,6 +9104,9 @@ tests:
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             }),
         )
         .await;
@@ -9071,6 +9136,9 @@ tests:
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             }),
         )
         .await;
@@ -9102,6 +9170,9 @@ tests:
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             }),
         )
         .await;
@@ -9149,6 +9220,9 @@ tests:
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             }),
         )
         .await;
@@ -9193,6 +9267,9 @@ tests:
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             }),
         )
         .await;
@@ -9257,6 +9334,9 @@ tests:
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             }),
         ));
 

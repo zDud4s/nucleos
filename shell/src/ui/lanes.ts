@@ -96,6 +96,7 @@ const LANE_OF: Record<string, FeedLane> = {
   work_tree_waiting_after: "jobs",
   work_tree_after_released: "jobs",
   work_tree_relaunch_skipped: "jobs",
+  session_wake_failed: "jobs",
   work_tree_descent: "jobs",
   work_tree_auto_default: "jobs",
   work_tree_auto_resolve: "jobs",
@@ -198,6 +199,7 @@ const LANE_OF: Record<string, FeedLane> = {
   secret_forgotten: "machine",
   backup_taken: "machine",
   backup_failed: "machine",
+  claude_run_limit: "machine",
 };
 
 /** The kinds this module places by name. For the completeness test. */

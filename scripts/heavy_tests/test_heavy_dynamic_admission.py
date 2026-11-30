@@ -357,9 +357,9 @@ class Pure(unittest.TestCase):
         c = self.load()
         now = 1_000_000.0
         self.assertEqual(c.held_pred_cores([{"weight": 2, "pred_cores": 10, "admitted_at": now}],
-                                           now=now), 10.0)
+                                           now=now), 5.0)
         self.assertEqual(c.held_pred_cores([{"weight": 2, "pred_cores": 10,
-                                             "admitted_at": now - 60}], now=now), 5.0)
+                                             "admitted_at": now - 60}], now=now), 2.5)
         for age in (120, 500):
             self.assertEqual(c.held_pred_cores([{"weight": 2, "pred_cores": 10,
                                                  "admitted_at": now - age}], now=now), 0)
@@ -370,22 +370,22 @@ class Pure(unittest.TestCase):
         f.write_text("x")
         os.utime(f, (now - 60, now - 60))
         rec = {"weight": 2, "pred_cores": 10}
-        self.assertEqual(c.held_pred_cores([(f, rec)], now=now), 5.0)
+        self.assertEqual(c.held_pred_cores([(f, rec)], now=now), 2.5)
 
     def test_held_pred_future_admitted_at_is_clamped(self) -> None:
         c = self.load()
         now = 1_000_000.0
         # A clock stepped back: admitted_at in the future never reserves more than FACTOR*pred.
         self.assertEqual(c.held_pred_cores([{"weight": 2, "pred_cores": 10,
-                                             "admitted_at": now + 60}], now=now), 10.0)
+                                             "admitted_at": now + 60}], now=now), 5.0)
 
     def test_held_pred_counts_every_weight(self) -> None:
         c = self.load()
         now = 1_000_000.0
         w1 = {"weight": 1, "pred_cores": 10, "admitted_at": now}
         w2 = {"weight": 2, "pred_cores": 10, "admitted_at": now}
-        self.assertEqual(c.held_pred_cores([w1], now=now), 10.0)
-        self.assertEqual(c.held_pred_cores([w1, w2, w2], now=now), 30.0)
+        self.assertEqual(c.held_pred_cores([w1], now=now), 5.0)
+        self.assertEqual(c.held_pred_cores([w1, w2, w2], now=now), 15.0)
 
     def test_effective_idle_matches_watch_view(self) -> None:
         c = self.load()
@@ -429,9 +429,9 @@ class Pure(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("ram", adm["why"])
         self.assertEqual(adm["reserved_mb"], 63000)
-        self.assertEqual(adm["held_pending"], 21.0)
-        self.assertEqual(adm["idle_eff"], 9.0)
-        # Cores alone also refuse: 32 - 2 - 21 = 9 idle is fine for 8*0.5, so only RAM blocks.
+        self.assertEqual(adm["held_pending"], 10.5)  # factor 0.5 * 7 * 3.0
+        self.assertEqual(adm["idle_eff"], 19.5)
+        # Cores are fine (19.5 idle), so only RAM blocks.
         self.assertNotIn("idle", adm["why"])
         # A job past its peak releases its reservation.
         for r in held:
@@ -444,25 +444,58 @@ class Pure(unittest.TestCase):
         # A peak above the prediction never reserves a negative amount.
         self.assertEqual(c.held_reserved_mb([{"pred_mem_mb": 100, "peak_mb_so_far": 500}]), 0.0)
         # A missing field counts as 0 observed.
-        self.assertEqual(c.held_reserved_mb([{"pred_mem_mb": 100}]), 100.0)
+        self.assertEqual(c.held_reserved_mb([{"weight": 2, "pred_mem_mb": 100}]), 100.0)
 
-    def test_head_cores_need_half_its_prediction(self) -> None:
+    def test_head_cores_need_only_min_idle(self) -> None:
         c = self.load()
-        ok, adm = c.dynamic_fit(1, self.probe(6), 100.0, 8, True, head_pred_cores=16.0)
-        self.assertFalse(ok)  # 6 idle < 8
+        # head_pred_cores is accepted but no longer raises the idle requirement (MIN_IDLE = 1).
+        ok, _ = c.dynamic_fit(1, self.probe(10), 100.0, 8, True, head_pred_cores=16.0)
+        self.assertTrue(ok)  # 2 idle >= 1
+        ok, adm = c.dynamic_fit(1, self.probe(12), 100.0, 8, True, head_pred_cores=16.0)
+        self.assertFalse(ok)  # 0 idle < 1
         self.assertEqual(adm["why"], ["idle"])
-        ok, _ = c.dynamic_fit(1, self.probe(4), 100.0, 8, True, head_pred_cores=16.0)
-        self.assertTrue(ok)  # 8 idle >= 8
+
+    def test_reservation_only_in_compile_phase_and_window(self) -> None:
+        c = self.load()
+        now = 1_000_000.0
+        rec = {"weight": 2, "pred_mem_mb": 1000, "admitted_at": now - 30}
+        self.assertEqual(c.held_reserved_mb([rec], now=now), 1000.0)
+        # Past RESERVE_S (default 60) it reserves nothing.
+        rec["admitted_at"] = now - 70
+        self.assertEqual(c.held_reserved_mb([rec], now=now), 0.0)
+        # Weight 1 (test phase) reserves nothing.
+        self.assertEqual(c.held_reserved_mb([{"weight": 1, "pred_mem_mb": 1000,
+                                              "admitted_at": now}], now=now), 0.0)
+        # The window comes from the env; 0 disables the reservation.
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_RESERVE_S": "200"}):
+            self.assertEqual(c.held_reserved_mb([rec], now=now), 1000.0)
+        rec["admitted_at"] = now
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_RESERVE_S": "0"}):
+            self.assertEqual(c.held_reserved_mb([rec], now=now), 0.0)
+
+    def test_new_defaults_and_guard_floor_not_above_admission_floor(self) -> None:
+        c = self.load()
+        big = {"total_mb": 65536}
+        self.assertEqual(c.min_avail_mb(big), 6144.0)
+        self.assertEqual(c.guard_floor_mb(big), 4096.0)
+        for total in (4096, 16384, 65536):
+            p = {"total_mb": total}
+            self.assertLessEqual(c.guard_floor_mb(p), c.min_avail_mb(p))
+        self.assertEqual(c.guard_floor_mb(None), 4096.0)
+        with mock.patch.dict(os.environ, {"NUCLEOS_HEAVY_GUARD_FLOOR_MB": "3000"}):
+            self.assertEqual(c.guard_floor_mb(big), 3000.0)
+        rec = {"weight": 2, "pred_mem_mb": 1000, "admitted_at": 1_000_000.0 - 90}
+        self.assertEqual(c.held_reserved_mb([rec], now=1_000_000.0), 0.0)
 
     def test_second_admission_within_settle_window_is_refused(self) -> None:
         c = self.load()
-        os.environ["NUCLEOS_HEAVY_SETTLE_S"] = "20"
+        os.environ["NUCLEOS_HEAVY_SETTLE_S"] = "8"
         plenty = {"logical": 32, "total_mb": 65000, "avail_mb": 60000, "busy_cores": 0}
         ok, adm = c.dynamic_fit(1, plenty, 5.0, 12, True, head_pred_mem_mb=1000,
                                 head_pred_cores=1.0)
         self.assertFalse(ok)
         self.assertEqual(adm["why"], ["settle"])
-        ok, _ = c.dynamic_fit(1, plenty, 21.0, 12, True)
+        ok, _ = c.dynamic_fit(1, plenty, 9.0, 12, True)
         self.assertTrue(ok)
         os.environ["NUCLEOS_HEAVY_SETTLE_S"] = "0"
         ok, _ = c.dynamic_fit(1, plenty, 0.0, 12, True)
@@ -727,12 +760,12 @@ class Pure(unittest.TestCase):
         def probe(total, avail):
             return {"logical": 12, "total_mb": total, "avail_mb": avail, "busy_cores": 2}
 
-        # 64 GB box: the floor is 10 GB (10240 MB).
-        ok, _ = c.dynamic_fit(1, probe(65536, 9000), 100.0, 8, True)
+        # 64 GB box: the floor is 6 GB (6144 MB).
+        ok, _ = c.dynamic_fit(1, probe(65536, 5000), 100.0, 8, True)
         self.assertFalse(ok)
-        ok, _ = c.dynamic_fit(1, probe(65536, 11000), 100.0, 8, True)
+        ok, _ = c.dynamic_fit(1, probe(65536, 7000), 100.0, 8, True)
         self.assertTrue(ok)
-        # 16 GB box: a quarter of the total (4096 MB) is lower than 10 GB.
+        # 16 GB box: a quarter of the total (4096 MB) is lower than 6 GB.
         ok, _ = c.dynamic_fit(1, probe(16384, 5000), 100.0, 8, True)
         self.assertTrue(ok)
         ok, _ = c.dynamic_fit(1, probe(16384, 3000), 100.0, 8, True)

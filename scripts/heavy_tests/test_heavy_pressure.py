@@ -65,7 +65,7 @@ class Bypass(unittest.TestCase):
         (self.state / "held").mkdir(parents=True)
         (self.state / "queue").mkdir(parents=True)
 
-    def hold(self, n=3, cls=SUITE, **extra):
+    def hold(self, n=4, cls=SUITE, **extra):
         for i in range(n):
             f = self.state / "held" / f"h{i}"
             f.write_text(json.dumps({"pid": self.holder.pid, "weight": 1, "cls": cls,
@@ -98,7 +98,7 @@ class Bypass(unittest.TestCase):
     def test_head_refused_for_ram_means_no_bypass(self) -> None:
         os.environ["NUCLEOS_HEAVY_FAKE_PROBE"] = json.dumps(probe())
         self.hold()
-        head = self.queue_head(pred_mem_mb=35000)  # 40000 free - 35000 < the 10000 floor
+        head = self.queue_head(pred_mem_mb=35000)  # 40000 free - 35000 < the 6144 floor
         ok, _ = self.waiter(pred_mem_mb=100)
         self.assertFalse(ok)
         self.assertTrue(head.exists())
@@ -111,25 +111,43 @@ class Bypass(unittest.TestCase):
         ok, _ = self.waiter(cls=SUITE)
         self.assertFalse(ok)
 
-    def test_only_the_first_non_suite_entry_is_a_candidate(self) -> None:
+    def test_every_non_suite_entry_behind_a_suite_head_is_a_candidate(self) -> None:
         hc = self.heavy._cost_mod()
         order = [(Path(f"1-{i}-{i}"), {"cls": c}) for i, c in enumerate(
             [SUITE, SUITE, SMALL, SMALL], 1)]
         self.assertFalse(self.heavy._bypass_candidate(hc, order, "1-1-1"))
         self.assertFalse(self.heavy._bypass_candidate(hc, order, "1-2-2"))
         self.assertTrue(self.heavy._bypass_candidate(hc, order, "1-3-3"))
-        self.assertFalse(self.heavy._bypass_candidate(hc, order, "1-4-4"))
+        self.assertTrue(self.heavy._bypass_candidate(hc, order, "1-4-4"))
         # A non-suite head is simply the head, not a bypass.
         self.assertFalse(self.heavy._bypass_candidate(hc, order[2:], "1-3-3"))
-        # A non-suite head with a suite behind it: the second small one is no candidate.
+        # A non-suite head is simply the head: nobody goes ahead of it.
         mixed = [(Path("1-1-1"), {"cls": SMALL}), (Path("1-2-2"), {"cls": SUITE}),
                  (Path("1-3-3"), {"cls": SMALL})]
         self.assertFalse(self.heavy._bypass_candidate(hc, mixed, "1-3-3"))
         self.assertFalse(self.heavy._bypass_candidate(hc, [], "1-3-3"))
 
+    def test_earlier_bypass_waiter_keeps_priority(self) -> None:
+        hc = self.heavy._cost_mod()
+        held = [(Path(f"h{i}"), {"pid": 1, "weight": 1, "cls": SUITE}) for i in range(4)]
+        for _, r in held:
+            r["admitted_at"] = 1.0
+
+        def order(first_mem):
+            return [(Path("1-1-1"), {"cls": SUITE, "pid": 1}),
+                    (Path("1-2-2"), {"cls": SMALL, "pred_mem_mb": first_mem}),
+                    (Path("1-3-3"), {"cls": SMALL, "pred_mem_mb": 100})]
+        args = (held, probe(), None, 999.0, True)
+        # The first small waiter is refused on ram: the second is not held back by it.
+        self.assertFalse(self.heavy._earlier_bypass_fits(hc, order(35000), "1-3-3", *args))
+        # Both fit: the first goes first, the second waits.
+        self.assertTrue(self.heavy._earlier_bypass_fits(hc, order(100), "1-3-3", *args))
+        # The first waiter has nobody before it.
+        self.assertFalse(self.heavy._earlier_bypass_fits(hc, order(100), "1-2-2", *args))
+
     def test_bypass_head_reasons(self) -> None:
         hc = self.heavy._cost_mod()
-        held = [(Path(f"h{i}"), {"pid": 1, "weight": 1, "cls": SUITE}) for i in range(3)]
+        held = [(Path(f"h{i}"), {"pid": 1, "weight": 1, "cls": SUITE}) for i in range(4)]
         head = [(Path("1-1-77"), {"pid": 77, "weight": 1, "cls": SUITE})]
         pid, why = self.heavy._bypass_head(hc, head, held, probe(), None, 999.0)
         self.assertEqual((pid, why), (77, []))

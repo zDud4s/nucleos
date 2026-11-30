@@ -6,6 +6,7 @@ use std::path::Path;
 
 use sqlx::SqlitePool;
 
+use crate::engines::choice::{RoleMap, resolve_choice};
 use crate::execution::concurrency::LIVE_RUN_STATUSES;
 use crate::execution::runs::CreateRunError;
 use crate::state::AppState;
@@ -122,6 +123,17 @@ pub(super) fn node_prompt_with_spec(
         (ORCHESTRATOR_READING_RULES, String::new())
     };
     let autonomy = super::autonomy_rules::autonomy_block(spec_path);
+    // The engine-neutral role block, in the stable part before the task.
+    let role = if leaf {
+        "leaf"
+    } else if kind == crate::work_nodes::KIND_ORCHESTRATOR {
+        "orchestrator"
+    } else {
+        "root"
+    };
+    let role_block = crate::phase_prompt::role_instructions(role)
+        .map(|text| format!("\n\n{text}"))
+        .unwrap_or_default();
     let report_where = match report_file {
         Some(path) => format!(
             "Write the handoff file at `{}` with the Write tool (the daemon allows exactly that path; it is outside your worktree, so nothing of it is committed) and pass the same absolute path as handoff_path.",
@@ -132,7 +144,7 @@ pub(super) fn node_prompt_with_spec(
     format!(
         "{HEADLESS_PREAMBLE}
 
-You are the agent for NucleOS tree node {node_id}.{job_line} {size_rule} Finish by writing a handoff file and calling node_close. {report_where}
+You are the agent for NucleOS tree node {node_id}.{job_line} {size_rule} Finish by writing a handoff file and calling `node_close({{id: \"{node_id}\", status, summary, handoff_path: \"<the report file you wrote>\"}})`. {report_where}
 
 {DONE_RULES}
 
@@ -142,7 +154,7 @@ You are the agent for NucleOS tree node {node_id}.{job_line} {size_rule} Finish 
 
 {FORMAT_RULES}{red_rule}
 
-{reading_rules}
+{reading_rules}{role_block}
 
 {autonomy}
 
@@ -204,6 +216,9 @@ pub enum NodeRunError {
     },
     /// The node's worktree is gone and could not be made again.
     Worktree(String),
+    /// The node's engine could not be decided: an unreadable project setting, an invalid choice, or
+    /// a pin that changed on a resume. Never answered by falling back to another engine.
+    Engine(String),
 }
 
 impl fmt::Display for NodeRunError {
@@ -213,7 +228,7 @@ impl fmt::Display for NodeRunError {
             NodeRunError::Store(error) => write!(f, "{error}"),
             NodeRunError::Create(error) => write!(f, "could not create the run: {error}"),
             NodeRunError::NodeNotFound(id) => write!(f, "work node {id} not found"),
-            NodeRunError::Worktree(reason) => write!(f, "{reason}"),
+            NodeRunError::Worktree(reason) | NodeRunError::Engine(reason) => write!(f, "{reason}"),
             NodeRunError::Unresolved { node_id, key } => write!(
                 f,
                 "launch key {key} of node {node_id} is reserved but holds no run"
@@ -383,12 +398,98 @@ pub async fn reconcile_running(pool: &SqlitePool) -> Result<Vec<String>, NodeRun
     Ok(marked)
 }
 
+/// The router half of a node's launch from its engine choice: the launch's own map first, then the
+/// project's, for the node's `kind`. A pin carries the runner both as `pin` (the router is bypassed)
+/// and as the only runner allowed, so nothing widens it; `Auto` leaves the router free (it may fall
+/// back). A choice that cannot be resolved fails the launch, it never degrades to `Auto`.
+pub(super) fn launch_route(
+    launch_override: Option<&RoleMap>,
+    project: &RoleMap,
+    kind: &str,
+) -> Result<crate::execution::runs::NodeLaunchRoute, NodeRunError> {
+    let choice = resolve_choice(launch_override, project, kind)
+        .map_err(|error| NodeRunError::Engine(error.to_string()))?;
+    let mut route = crate::execution::runs::NodeLaunchRoute::from_choice(choice);
+    // A node writes its handoff and its files, so a pin must say `workspace-write`. Left at
+    // `None`, an engine whose sandbox is the barrier runs in the user's `sandbox_mode` or its own
+    // read-only default and the leaf has no way to edit anything (ticket #431). The field is Codex
+    // only on the wire; the other engines ignore it, so no engine is named here.
+    if let Some(pin) = route.pin.as_mut()
+        && pin.sandbox.is_none()
+    {
+        pin.sandbox = Some("workspace-write");
+    }
+    if kind == "root" {
+        make_root_writable(&mut route);
+    }
+    Ok(route)
+}
+
+/// A tree root must write `.nucleos-root-report.md` in its worktree before `node_close`, so an
+/// unpinned root the router moves to Codex resolves to `workspace-write` too (ticket #432: a root
+/// left on Codex's own default ran read-only and could not). A pinned root already got its sandbox
+/// from `launch_route`; only the unpinned case needs the profile.
+fn make_root_writable(route: &mut crate::execution::runs::NodeLaunchRoute) {
+    if route.pin.is_none() {
+        route.codex_profile = Some(crate::models::route_advice::CodexProfile {
+            sandbox: "workspace-write",
+            web_search: None,
+        });
+    }
+}
+
+/// The runner of the node's latest run that recorded one (`runs.runner`); a run refused before it
+/// started has none, and a node with no run yet has nothing to compare.
+async fn previous_runner(pool: &SqlitePool, node_id: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT r.runner FROM work_node_runs h JOIN runs r ON r.id = h.run_id
+         WHERE h.node_id = ? AND r.runner IS NOT NULL ORDER BY h.run_id DESC LIMIT 1",
+    )
+    .bind(node_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// A resumed node keeps its engine (D12): the session belongs to the engine that ran it, so a pin
+/// that now names another runner than the previous run's is refused. `Auto` never refuses.
+pub(super) fn refuse_engine_change(
+    previous_runner: Option<&str>,
+    launch: &crate::execution::runs::NodeLaunchRoute,
+) -> Result<(), NodeRunError> {
+    match (previous_runner, launch.pin.as_ref()) {
+        (Some(previous), Some(pin)) if previous != pin.runner.as_str() => {
+            Err(NodeRunError::Engine(format!(
+                "the node's previous run used the engine {previous} and its engine is now {}: \
+                 a resumed node keeps its engine",
+                pin.runner.as_str()
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Holds a resumed node to the engine of its previous run: an `Auto` route could otherwise land the
+/// continuation on an engine that cannot read the stored session id. A pin is left alone (it was
+/// already checked by [`refuse_engine_change`]); an unknown or unrecorded runner restricts nothing.
+pub(super) fn keep_engine(
+    previous_runner: Option<&str>,
+    launch: &mut crate::execution::runs::NodeLaunchRoute,
+) {
+    if launch.pin.is_some() {
+        return;
+    }
+    if let Some(kind) = previous_runner.and_then(crate::models::route_advice::RunnerKind::parse) {
+        launch.restrict_runners = Some(vec![kind]);
+    }
+}
+
 /// What `create_tree_node_run` needs for a node that belongs to a tree job: the project id, the
 /// project root (from the job's manifest) and the worktree the node was handed. `None` for a node
 /// with no tree job, which keeps the plain launch. Holds no connection after it returns.
 async fn tree_launch_context(
     pool: &SqlitePool,
     node_id: &str,
+    kind: &str,
     project_id: &str,
     worktree: &str,
 ) -> Result<Option<(String, String, crate::execution::runs::TreeWorktree)>, NodeRunError> {
@@ -434,12 +535,28 @@ async fn tree_launch_context(
     )
     .await
     .map_err(NodeRunError::Worktree)?;
+    // The tree launch's own map (stored in the manifest, so a relaunch resolves the same pins),
+    // then the project's. An unreadable stored map or setting fails the launch, never defaults.
+    let launch_override = match job.manifest.extra.get(super::http::ENGINE_KEY) {
+        Some(value) => Some(
+            serde_json::from_value::<RoleMap>(value.clone()).map_err(|error| {
+                NodeRunError::Engine(format!(
+                    "the engine stored with tree job {tree_job_id} cannot be read: {error}"
+                ))
+            })?,
+        ),
+        None => None,
+    };
+    let project = crate::project::rules::engine_choice(project_id)
+        .map_err(|error| NodeRunError::Engine(error.to_string()))?;
+    let launch = launch_route(launch_override.as_ref(), &project, kind)?;
     Ok(Some((
         project_id.to_owned(),
         job.manifest.project_root,
         crate::execution::runs::TreeWorktree {
             worktree_path: worktree.to_owned(),
             branch,
+            launch,
         },
     )))
 }
@@ -552,18 +669,31 @@ pub async fn launch_resuming(
     // created as such (no second checkout, no gate, the project's classifier hook inherited from
     // the project root). Any other launch keeps the plain path, including "worktree" with no cwd,
     // which `create_run_with_policy` refuses as `Invalid`.
-    let tree_run = match (mode, project_id.as_ref(), cwd.as_ref()) {
+    let mut tree_run = match (mode, project_id.as_ref(), cwd.as_ref()) {
         ("worktree", Some(project_id), Some(worktree)) => {
-            tree_launch_context(pool, node_id, project_id, worktree).await?
+            tree_launch_context(pool, node_id, &node_kind, project_id, worktree).await?
         }
         _ => None,
     };
+    if let (Some(_), Some((_, _, tree))) = (&resume, &mut tree_run) {
+        let previous = previous_runner(pool, node_id).await?;
+        refuse_engine_change(previous.as_deref(), &tree.launch)?;
+        keep_engine(previous.as_deref(), &mut tree.launch);
+    }
     let run_id = match tree_run {
         Some((project_id, project_root, tree)) => {
             let (prompt, session) = match resume {
                 Some((session, continuation)) => (continuation, Some(session)),
                 None => (prompt, None),
             };
+            // Handed to the run itself: the node's `run_id` is written below, after the run has
+            // already been spawned, so the spawn cannot look the node up by run id.
+            let root_id: Option<String> =
+                sqlx::query_scalar("SELECT root_id FROM work_nodes WHERE id = ?")
+                    .bind(node_id)
+                    .fetch_optional(pool)
+                    .await?
+                    .flatten();
             crate::execution::runs::create_tree_node_run_resuming(
                 state,
                 prompt,
@@ -572,6 +702,7 @@ pub async fn launch_resuming(
                 tree,
                 session,
                 node_schema_diet(&node_kind),
+                root_id,
             )
             .await?
         }
@@ -772,6 +903,131 @@ mod tests {
     }
 
     // ----- apply -----
+
+    fn leaf_map(runner: &str) -> RoleMap {
+        RoleMap {
+            leaf: Some(crate::engines::choice::EngineSpec::Short(runner.to_owned())),
+            ..RoleMap::default()
+        }
+    }
+
+    #[test]
+    fn a_leaf_pin_reaches_the_route_query() {
+        use crate::models::route_advice::RunnerKind;
+        let launch = launch_route(Some(&leaf_map("codex")), &RoleMap::default(), "leaf").unwrap();
+        let pin = launch.pin.expect("the leaf is pinned");
+        assert_eq!(pin.runner, RunnerKind::Codex);
+        assert_eq!(pin.sandbox, Some("workspace-write"));
+        // Another role of the same launch is not touched by a leaf pin.
+        let root = launch_route(Some(&leaf_map("codex")), &RoleMap::default(), "root").unwrap();
+        assert!(root.pin.is_none());
+        // The project's map pins when the launch names nothing.
+        let project = launch_route(None, &leaf_map("codex"), "leaf").unwrap();
+        assert_eq!(project.pin.map(|pin| pin.runner), Some(RunnerKind::Codex));
+    }
+
+    #[test]
+    fn a_root_on_codex_resolves_to_workspace_write() {
+        let all = RoleMap {
+            all: Some(crate::engines::choice::EngineSpec::Short(
+                "codex".to_owned(),
+            )),
+            ..RoleMap::default()
+        };
+        let root = launch_route(Some(&all), &RoleMap::default(), "root").unwrap();
+        assert_eq!(
+            root.pin.and_then(|pin| pin.sandbox),
+            Some("workspace-write")
+        );
+        let auto = launch_route(None, &RoleMap::default(), "root").unwrap();
+        assert_eq!(
+            auto.codex_profile.map(|profile| profile.sandbox),
+            Some("workspace-write")
+        );
+        // A pinned leaf is writable too (ticket #431).
+        let leaf = launch_route(Some(&all), &RoleMap::default(), "leaf").unwrap();
+        assert_eq!(
+            leaf.pin.and_then(|pin| pin.sandbox),
+            Some("workspace-write")
+        );
+    }
+
+    #[test]
+    fn auto_may_fall_back_but_a_pin_never_does() {
+        use crate::models::route_advice::RunnerKind;
+        let auto = launch_route(None, &RoleMap::default(), "leaf").unwrap();
+        assert!(auto.pin.is_none() && auto.restrict_runners.is_none());
+        let pinned = launch_route(Some(&leaf_map("codex")), &RoleMap::default(), "leaf").unwrap();
+        assert!(pinned.pin.is_some());
+        assert_eq!(pinned.restrict_runners, Some(vec![RunnerKind::Codex]));
+    }
+
+    #[tokio::test]
+    async fn a_pin_to_an_ineligible_engine_fails_the_node_with_the_reason() {
+        // The refusal itself (`route_advice::resolve`, covered there) ends the run `failed` with the
+        // reason in `runs.stderr` and no output; this is the part the tree adds: the owner's
+        // question about the node carries that reason.
+        let pool = pool_with_job().await;
+        seed_node(&pool, "node-1", "running", Some(JOB), Some(31)).await;
+        seed_run(&pool, 31, "failed").await;
+        sqlx::query("UPDATE runs SET stderr = 'codex exec cannot honour ToolPolicy::ReadOnly' WHERE id = 31")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let suffix = crate::tree_job::gate_summary::reason_suffix(&pool, "node-1").await;
+        assert!(suffix.contains("cannot honour ToolPolicy"), "{suffix}");
+        assert!(suffix.contains("never started"), "{suffix}");
+    }
+
+    #[tokio::test]
+    async fn an_engine_change_on_resume_is_refused() {
+        let pool = pool_with_job().await;
+        seed_node(&pool, "node-1", "running", Some(JOB), Some(41)).await;
+        seed_run(&pool, 41, "completed").await;
+        sqlx::query("UPDATE runs SET runner = 'claude' WHERE id = 41")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO work_node_runs (node_id, run_id) VALUES ('node-1', 41)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let previous = previous_runner(&pool, "node-1").await.unwrap();
+        assert_eq!(previous.as_deref(), Some("claude"));
+
+        let to_codex = launch_route(Some(&leaf_map("codex")), &RoleMap::default(), "leaf").unwrap();
+        let error = refuse_engine_change(previous.as_deref(), &to_codex).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("claude") && text.contains("codex"), "{text}");
+        // The same engine, an Auto choice and a node with no earlier run never refuse.
+        let same = launch_route(Some(&leaf_map("claude")), &RoleMap::default(), "leaf").unwrap();
+        assert!(refuse_engine_change(previous.as_deref(), &same).is_ok());
+        let auto = launch_route(None, &RoleMap::default(), "leaf").unwrap();
+        assert!(refuse_engine_change(previous.as_deref(), &auto).is_ok());
+        assert!(refuse_engine_change(None, &to_codex).is_ok());
+    }
+
+    #[test]
+    fn a_resumed_codex_node_is_held_to_codex() {
+        use crate::models::route_advice::RunnerKind;
+        let mut auto = launch_route(None, &RoleMap::default(), "leaf").unwrap();
+        keep_engine(Some("codex"), &mut auto);
+        assert_eq!(auto.restrict_runners, Some(vec![RunnerKind::Codex]));
+        assert!(auto.pin.is_none());
+
+        // A node with no earlier runner, or an unknown one, restricts nothing.
+        let mut fresh = launch_route(None, &RoleMap::default(), "leaf").unwrap();
+        keep_engine(None, &mut fresh);
+        keep_engine(Some("nonexistent"), &mut fresh);
+        assert_eq!(fresh.restrict_runners, None);
+
+        // A pin is left exactly as it was.
+        let mut pinned =
+            launch_route(Some(&leaf_map("claude")), &RoleMap::default(), "leaf").unwrap();
+        let before = pinned.restrict_runners.clone();
+        keep_engine(Some("claude"), &mut pinned);
+        assert_eq!(pinned.restrict_runners, before);
+    }
 
     #[tokio::test]
     async fn apply_first_call_is_not_a_replay_and_writes_one_row() {
@@ -1603,6 +1859,18 @@ mod tests {
             assert!(without.contains("Spec: none"), "{without}");
             assert!(without.ends_with("Task."), "{without}");
         }
+    }
+
+    #[test]
+    fn node_prompt_stays_idempotent_with_the_new_block() {
+        let block = crate::phase_prompt::role_instructions("leaf").expect("leaf block");
+        let once = node_prompt("node-abc-123", "root-9", "job-1", "leaf", "Task.", None);
+        let twice = node_prompt("node-abc-123", "root-9", "job-1", "leaf", &once, None);
+        assert_eq!(once, twice);
+        assert_eq!(once.matches(&block).count(), 1, "{once}");
+        assert!(once.starts_with(HEADLESS_PREAMBLE), "{once}");
+        let block_at = once.find(&block).expect("block");
+        assert!(block_at < once.rfind("Task.").expect("task"), "{once}");
     }
 
     #[test]

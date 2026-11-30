@@ -4383,6 +4383,33 @@ mod tests {
         assert!(!resumed.iter().any(|arg| arg == "--add-dir"), "{resumed:?}");
     }
 
+    /// On a Windows host a workspace-write pin also names the Windows sandbox, or Codex runs the
+    /// turn read-only; a read-only pin adds nothing.
+    #[test]
+    fn a_workspace_write_pin_names_the_windows_sandbox_only_on_windows() {
+        let request = baseline_run_request();
+        let windows_sandbox = r#"windows.sandbox="unelevated""#;
+        let write = CodexStaged {
+            sandbox_mode: Some("workspace-write"),
+            ..CodexStaged::default()
+        };
+        let args = codex_cli_args(&request, "gpt-5.6-terra", &write).unwrap();
+        assert_eq!(
+            args.iter().any(|arg| arg == windows_sandbox),
+            cfg!(windows),
+            "{args:?}"
+        );
+        let read = CodexStaged {
+            sandbox_mode: Some("read-only"),
+            ..CodexStaged::default()
+        };
+        let args = codex_cli_args(&request, "gpt-5.6-terra", &read).unwrap();
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("windows.sandbox")),
+            "{args:?}"
+        );
+    }
+
     /// An explicit override beats the user's `~/.codex/config.toml`, which exec's own default does
     /// not; this is `-c` because `codex exec resume` has no `-s`.
     #[test]
