@@ -277,6 +277,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "list_areas_route",
     },
     RouteEntry {
+        method: "POST",
+        path: "/areas",
+        purpose: "Create area route.",
+        body: Body::Shapeless("CreateAreaBody"),
+        handler: "create_area_route",
+    },
+    RouteEntry {
         method: "GET",
         path: "/areas/{slug}",
         purpose: "Get area route.",

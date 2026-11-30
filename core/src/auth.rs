@@ -5755,6 +5755,7 @@ mod tests {
     fn the_area_routes_are_the_owners_alone() {
         for (method, path) in [
             (Method::GET, "/areas"),
+            (Method::POST, "/areas"),
             (Method::GET, "/areas/coding"),
             (Method::PUT, "/agents/a/area"),
         ] {

@@ -27118,6 +27118,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn areas_post_creates_an_area_and_refuses_an_unusable_name() {
+        let state = test_state().await;
+        let name = |text: &str| Some(serde_json::json!({ "name": text }));
+        let (status, body) = call(state.clone(), "POST", "/areas", name("Data Science")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["slug"], "data-science");
+        let (_, list) = call(state.clone(), "GET", "/areas", None).await;
+        assert!(
+            list.as_array().unwrap().iter().any(|a| a["slug"] == "data-science"),
+            "{list}"
+        );
+        let (status, _) = call(state.clone(), "POST", "/areas", name("data science")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(state.clone(), "POST", "/areas", name("  ")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _) = call(state, "POST", "/areas", name("!")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
     async fn areas_detail_is_404_for_an_unknown_slug() {
         let state = test_state().await;
         let (status, body) = call(state.clone(), "GET", "/areas/coding", None).await;

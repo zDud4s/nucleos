@@ -93,6 +93,14 @@ async fn view_with_area(pool: &sqlx::SqlitePool, agent: agent::Agent) -> AgentVi
     AgentView::from(agent).with_area(area)
 }
 
+/// Puts a just-created or just-edited user agent into an area by its speciality, best effort: a
+/// failure leaves it area-less, as the startup sweep would have found it.
+async fn classify_new(pool: &sqlx::SqlitePool, id: &str) {
+    if let Err(error) = crate::area::classify::classify_user_agent(pool, id).await {
+        tracing::warn!(agent_id = %id, %error, "classifying the agent's area failed");
+    }
+}
+
 pub(super) async fn list_agents(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<AgentView>>, StatusCode> {
@@ -122,7 +130,10 @@ pub(super) async fn create_agent(
     Json(request): Json<agent::AgentRequest>,
 ) -> Result<Json<AgentView>, StatusCode> {
     match agent::create(&state.pool, request).await {
-        Ok(created) => Ok(Json(view_with_area(&state.pool, created).await)),
+        Ok(created) => {
+            classify_new(&state.pool, &created.id).await;
+            Ok(Json(view_with_area(&state.pool, created).await))
+        }
         Err(error) => {
             tracing::warn!(%error, "creating agent failed");
             Err(agent_status(&error))
@@ -150,7 +161,10 @@ pub(super) async fn update_agent(
     Json(request): Json<agent::AgentRequest>,
 ) -> Result<Json<AgentView>, StatusCode> {
     match agent::update(&state.pool, &id, request).await {
-        Ok(updated) => Ok(Json(view_with_area(&state.pool, updated).await)),
+        Ok(updated) => {
+            classify_new(&state.pool, &updated.id).await;
+            Ok(Json(view_with_area(&state.pool, updated).await))
+        }
         Err(error) => {
             tracing::warn!(agent_id = %id, %error, "updating agent failed");
             Err(agent_status(&error))

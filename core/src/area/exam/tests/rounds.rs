@@ -150,3 +150,23 @@ async fn the_without_condition_never_carries_the_principle_and_with_carries_only
     assert_eq!(seen.iter().filter(|(p, _)| p.is_some()).count(), 5);
     assert_eq!(seen.iter().filter(|(p, _)| p.is_none()).count(), 5);
 }
+
+#[tokio::test]
+async fn one_call_of_run_due_runs_a_single_round_even_with_two_due_rows() {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_agent(&pool, "subject", Some("research"), "package").await;
+    seed_research_tasks(&pool, 10).await;
+    let first = trial_row(&pool, "research", "Principle 0").await;
+    let second = trial_row(&pool, "research", "Principle 1").await;
+    let runner = ScriptedRunner::recording();
+    let report = run_due_with(&pool, &runner, &FakeExec::panicking(), Utc::now(), &|_| {
+        true
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.rounds_run, 1, "the tick is bounded to one round");
+    assert_eq!(runner.calls(), 2 * EXAM_K, "one row spent the agent runs");
+    let touched: Vec<i64> = runner.seen().iter().filter_map(|(p, _)| *p).collect();
+    assert!(touched.iter().all(|id| *id == first));
+    assert!(!touched.contains(&second));
+}

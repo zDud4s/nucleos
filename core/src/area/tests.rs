@@ -362,6 +362,49 @@ async fn classification_runs_once_and_never_touches_set_areas() {
     assert_eq!(area_of(&pool, "pkg").await.unwrap(), None);
 }
 
+#[tokio::test]
+async fn a_user_agent_created_at_runtime_is_classified_without_a_restart() {
+    let pool = pool().await;
+    let created = crate::agent::create(
+        &pool,
+        crate::agent::AgentRequest {
+            name: "Rusty".into(),
+            speciality: "rust developer".into(),
+            prompt: "p".into(),
+            engine: None,
+            model: None,
+            capabilities: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(area_of(&pool, &created.id).await.unwrap(), None);
+    assert!(
+        super::classify::classify_user_agent(&pool, &created.id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        area_of(&pool, &created.id).await.unwrap().as_deref(),
+        Some("coding")
+    );
+    // An area now set (by the owner or a first pass) is never overwritten by a later edit.
+    sqlx::query("UPDATE agents SET area = 'review', speciality = 'rust developer' WHERE id = ?")
+        .bind(&created.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !super::classify::classify_user_agent(&pool, &created.id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        area_of(&pool, &created.id).await.unwrap().as_deref(),
+        Some("review")
+    );
+}
+
 use super::block::{block_for_agent, build_block, record_shown, truncate_chars};
 
 async fn seed_area_row(

@@ -906,10 +906,6 @@ pub async fn tick(pool: &SqlitePool, asked: Extractor<'_>, embedder: Option<&dyn
     if let Err(error) = crate::knowledge::sweep_observations(pool, Utc::now()).await {
         tracing::warn!(%error, "distillation: could not sweep the observations");
     }
-    // Idempotent and a cheap read: the guards keep a study from being queued twice or retried at once.
-    if let Err(error) = crate::area::study_trigger::tick(pool, Utc::now()).await {
-        tracing::warn!(%error, "distillation: could not check the areas for study");
-    }
     let drained = loop {
         let row = match claim_next(pool, Utc::now()).await {
             Ok(Some(row)) => row,
@@ -3370,7 +3366,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tick_in_distill_queues_the_study() {
+    async fn tick_in_distill_leaves_the_study_to_the_study_loop() {
         let pool = test_pool().await;
         for i in 0..6 {
             let title = format!("coding principle {i}");
@@ -3400,6 +3396,16 @@ mod tests {
         .unwrap();
         let runner = fake_failing();
         tick(&pool, Extractor::Cli(&runner), None).await;
+        let queued: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM area_study_queue WHERE area = 'coding'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, 0, "queueing studies is the study loop's job now");
+        // The study loop's own tick queues it, with no distill model involved.
+        crate::area::study_trigger::tick(&pool, chrono::Utc::now())
+            .await
+            .unwrap();
         let queued: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM area_study_queue WHERE area = 'coding'")
                 .fetch_one(&pool)

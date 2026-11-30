@@ -7,7 +7,7 @@ use super::*;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/areas", get(list_areas_route))
+        .route("/areas", get(list_areas_route).post(create_area_route))
         .route("/areas/{slug}", get(get_area_route))
         .route("/agents/{id}/area", put(put_agent_area))
 }
@@ -22,6 +22,41 @@ async fn list_areas_route(
             tracing::warn!(%error, "listing areas failed");
             StatusCode::INTERNAL_SERVER_ERROR
         })
+}
+
+#[derive(Deserialize)]
+struct CreateAreaBody {
+    name: String,
+}
+
+/// The owner makes an area by name. The slug is the normalised name; a name with no usable
+/// slug is refused with 422. An area that already exists answers 200, a new one 201.
+async fn create_area_route(
+    State(state): State<AppState>,
+    Json(body): Json<CreateAreaBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), StatusCode> {
+    let Some(slug) = crate::area::normalise_slug(&body.name) else {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    };
+    let display_name = body.name.trim();
+    let mut connection = state.pool.acquire().await.map_err(|error| {
+        tracing::warn!(%error, "creating an area failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    match crate::area::ensure_area_in(&mut connection, &slug, display_name).await {
+        Ok(created) => {
+            let status = if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            Ok((status, Json(serde_json::json!({ "slug": slug }))))
+        }
+        Err(error) => {
+            tracing::warn!(%slug, %error, "creating an area failed");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
 async fn get_area_route(

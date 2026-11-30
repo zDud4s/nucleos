@@ -62,18 +62,41 @@ pub async fn classify_user_agents(pool: &SqlitePool) -> sqlx::Result<usize> {
             .await?;
     let mut set = 0;
     for (id, speciality) in rows {
-        let Some(area) = classify_speciality(&speciality) else {
-            continue;
-        };
-        let done = sqlx::query(
-            "UPDATE agents SET area = ?1
-             WHERE id = ?2 AND area IS NULL AND EXISTS (SELECT 1 FROM areas WHERE slug = ?1)",
-        )
-        .bind(area)
-        .bind(&id)
-        .execute(pool)
-        .await?;
-        set += done.rows_affected() as usize;
+        if set_area_for(pool, &id, &speciality).await? {
+            set += 1;
+        }
     }
     Ok(set)
+}
+
+/// Classifies one user agent right after it is created or edited, so it has an area without a
+/// restart. Same rules as [`classify_user_agents`]: only a `user` agent with no area is written, so
+/// an area the owner set is never touched. Returns whether an area was set.
+pub async fn classify_user_agent(pool: &SqlitePool, id: &str) -> sqlx::Result<bool> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT speciality FROM agents WHERE id = ? AND source = 'user' AND area IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    match row {
+        Some((speciality,)) => set_area_for(pool, id, &speciality).await,
+        None => Ok(false),
+    }
+}
+
+/// Writes the area `speciality` points at onto an area-less agent, when that area exists.
+async fn set_area_for(pool: &SqlitePool, id: &str, speciality: &str) -> sqlx::Result<bool> {
+    let Some(area) = classify_speciality(speciality) else {
+        return Ok(false);
+    };
+    let done = sqlx::query(
+        "UPDATE agents SET area = ?1
+         WHERE id = ?2 AND area IS NULL AND EXISTS (SELECT 1 FROM areas WHERE slug = ?1)",
+    )
+    .bind(area)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
 }

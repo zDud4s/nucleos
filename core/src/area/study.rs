@@ -319,6 +319,11 @@ pub async fn run_study_loop(state: AppState) {
         if let Err(error) = reset_stale(&state.pool, Utc::now()).await {
             tracing::warn!("could not reset stale studies: {error}");
         }
+        // Studies run on cloud agents, so queueing them must not depend on the distill model.
+        // Idempotent and a cheap read: the guards keep a study from being queued twice.
+        if let Err(error) = crate::area::study_trigger::tick(&state.pool, Utc::now()).await {
+            tracing::warn!(%error, "could not check the areas for study");
+        }
         if let Err(error) = run_next_study(&state).await {
             tracing::warn!("the study loop could not run a study: {error}");
         }

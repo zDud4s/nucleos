@@ -173,7 +173,8 @@ async fn run_due_promotes_a_row_that_wins_two_rounds_and_expires_one_that_never_
     let (pool, winner, loser) = setup_two_trial_rows_with_tasks(10).await;
     let runner = ScriptedRunner::correct_only_with_principle_of(&[winner]); // the loser's principle changes nothing
     let now = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
-    for _ in 0..2 {
+    for _ in 0..4 {
+        // one round per call: two rows x two rounds
         run_due_with(&pool, &runner, &FakeExec::panicking(), now, &|_| true)
             .await
             .unwrap();
@@ -191,15 +192,22 @@ async fn run_due_promotes_a_row_that_wins_two_rounds_and_expires_one_that_never_
 }
 
 #[tokio::test]
-async fn run_due_runs_at_most_one_round_per_row_per_call_and_only_for_the_in_flight_rows() {
+async fn run_due_runs_only_for_the_in_flight_rows() {
     let (pool, rows) = setup_n_trial_rows_with_tasks(4, 10).await; // 4 rows: 4th waits
     let runner = ScriptedRunner::recording();
-    let report = run_due_with(&pool, &runner, &FakeExec::panicking(), Utc::now(), &|_| {
-        true
-    })
-    .await
-    .unwrap();
-    assert_eq!(report.rounds_run, 3);
+    let clock = AttemptClock::default();
+    let at = std::time::Instant::now();
+    let mut rounds = 0;
+    for _ in 0..4 {
+        // The attempt clock hands each row one attempt, so the ticks walk the in-flight rows.
+        let report = run_due_with(&pool, &runner, &FakeExec::panicking(), Utc::now(), &|id| {
+            clock.try_take(id, at)
+        })
+        .await
+        .unwrap();
+        rounds += report.rounds_run;
+    }
+    assert_eq!(rounds, 3);
     assert!(
         runner
             .seen()

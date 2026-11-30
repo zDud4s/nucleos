@@ -3,13 +3,14 @@ import {
   gainLabel,
   useArea,
   useAreas,
+  useCreateArea,
   useKeepAreaRow,
   useRemoveAreaRow,
   type AreaRowView,
   type AreaSummary,
 } from "../../data/areas";
 import { DecisionRefusal } from "./WaitingPanel";
-import { Button, ErrorNote, Quiet, Rows, Row, SectionHead, Segmented, Skeleton, Disclosure, Tip, relativeText } from "../../ui";
+import { Button, ErrorNote, Field, Quiet, Rows, Row, SectionHead, Segmented, Skeleton, Disclosure, Tip, relativeText } from "../../ui";
 import "./knowledge.css";
 
 export interface AreasViewProps {
@@ -92,7 +93,14 @@ export function AreasView({ slug, onSlug }: AreasViewProps) {
     return <ErrorNote onRetry={() => void areas.refetch()}>The areas could not be loaded</ErrorNote>;
   }
   if (areas.data === undefined) return <Skeleton label="Loading the areas" lines={3} />;
-  if (areas.data.length === 0) return <Quiet says="No areas yet" />;
+  if (areas.data.length === 0) {
+    return (
+      <div className="areas-view">
+        <Quiet says="No areas yet" />
+        <CreateArea />
+      </div>
+    );
+  }
 
   let body: ReactNode;
   if (area.isError) {
@@ -134,8 +142,83 @@ export function AreasView({ slug, onSlug }: AreasViewProps) {
           </span>
         )}
       </div>
+      <CreateArea onCreated={(created) => onSlug?.(created)} />
       {body}
     </div>
+  );
+}
+
+/** PURE: the slug the daemon will settle on, for choosing the new area once it is listed. */
+function slugOf(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[ _]+/g, "-")
+    .replace(/[^a-z0-9-]/g, "")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
+/** The owner's way to make an area: a name and a Create action. A refusal says why beneath. */
+function CreateArea({ onCreated }: { onCreated?(slug: string): void }) {
+  const create = useCreateArea();
+  const [name, setName] = useState("");
+  const trimmed = name.trim();
+  return (
+    <div className="areas-create">
+      <Field label="New area" labelHidden>
+        <input
+          value={name}
+          placeholder="New area"
+          onChange={(event) => setName(event.target.value)}
+        />
+      </Field>
+      <Button
+        variant="quiet"
+        disabled={trimmed === "" || create.isPending}
+        onClick={() =>
+          create.mutate(trimmed, {
+            onSuccess: () => {
+              setName("");
+              onCreated?.(slugOf(trimmed));
+            },
+          })
+        }
+      >
+        Create
+      </Button>
+      {create.isError && <DecisionRefusal error={create.error} />}
+    </div>
+  );
+}
+
+/** The cited source of a study row: the first evidence entry's `source`, or null when there is none. */
+export function citedSource(evidence: string | null): string | null {
+  if (evidence === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(evidence);
+    const entries = Array.isArray(parsed) ? parsed : [parsed];
+    for (const entry of entries) {
+      if (typeof entry === "object" && entry !== null) {
+        const source = (entry as { source?: unknown }).source;
+        if (typeof source === "string" && source.trim() !== "") return source.trim();
+      }
+    }
+  } catch {
+    // Not JSON: the row has no cited source to show.
+  }
+  return null;
+}
+
+function SourceValue({ row }: { row: AreaRowView }) {
+  const cited = citedSource(row.evidence);
+  if (cited === null) return <>{row.source}</>;
+  return /^https?:\/\//i.test(cited) ? (
+    <a href={cited} target="_blank" rel="noreferrer noopener">
+      {cited}
+    </a>
+  ) : (
+    <>{cited}</>
   );
 }
 
@@ -171,16 +254,22 @@ export function AreaRow({ row, controls }: { row: AreaRowView; controls?: RowCon
         <span className="learned-title">{row.title}</span>
       </div>
       <dl className="areas-values">
-        <Value name="shown" value={row.shown_count} />
-        <Value name="green" value={row.green_count} />
-        <Value name="outcome" value={row.outcome_count} />
+        <Value name="Shown" value={row.shown_count} />
+        <Value name="Green" value={row.green_count} />
+        <Value name="Outcome" value={row.outcome_count} />
         {row.trial && <Value name="Gain" value={gainLabel(row.exam)} />}
       </dl>
       {controls !== undefined && <RowActions row={row} controls={controls} />}
       <Disclosure label="Details">
         <p className="learned-body">{row.body}</p>
-        <span className="learned-source">Source: {row.source}</span>
-        {row.evidence !== null && <pre className="areas-evidence">{row.evidence}</pre>}
+        <dl className="areas-values">
+          <Value name="Source" value={<SourceValue row={row} />} />
+        </dl>
+        {row.evidence !== null && (
+          <Disclosure label="Evidence">
+            <pre className="areas-evidence">{row.evidence}</pre>
+          </Disclosure>
+        )}
       </Disclosure>
     </Row>
   );
@@ -228,7 +317,7 @@ function withoutId(set: ReadonlySet<number>, id: number): ReadonlySet<number> {
   return next;
 }
 
-function Value({ name, value }: { name: string; value: string | number }) {
+function Value({ name, value }: { name: string; value: ReactNode }) {
   return (
     <div className="areas-value">
       <dt>{name}</dt>

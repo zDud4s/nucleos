@@ -130,6 +130,23 @@ pub(crate) fn failure_text(stdout: Option<&str>, stderr: Option<&str>) -> String
     )
 }
 
+/// How many of the most recent failed items one scan reads.
+pub(crate) const MAX_FAILED_ITEMS: i64 = 50;
+/// Characters read from the end of each stream in SQL; equals `SIGN_CHARS`, so signing sees what it
+/// always saw.
+const TAIL_READ_CHARS: i64 = SIGN_CHARS as i64;
+
+/// Whether a failed item's stream says the failure was the platform's, not the agent's craft: the
+/// API rate-limited or hit a usage limit, or a transient API/network error. Such a failure says
+/// nothing about how the agent works, so it never counts as a repeat. Reuses the runner's readers.
+fn is_infra_failure(stdout: Option<&str>) -> bool {
+    let Some(stdout) = stdout else {
+        return false;
+    };
+    crate::execution::runner::failed_on_a_transient_api_error(stdout)
+        || crate::accounts::adapters::classify_claude_stream(stdout, chrono::Utc::now()).is_some()
+}
+
 /// One failed team item: (team_run_id, agent_id, area, run_id, stdout, stderr).
 type FailedItemRow = (String, String, String, i64, Option<String>, Option<String>);
 
@@ -142,20 +159,29 @@ pub async fn gather_occurrences(
     let cutoff = (now - chrono::Duration::days(TEAM_WINDOW_DAYS)).to_rfc3339();
     let mut out = Vec::new();
 
+    // Only the tails are read (the verdict and the error live at the end), and only the most recent
+    // failures: a long-lived install must not pull every big blob of the window into memory.
     let failed: Vec<FailedItemRow> = sqlx::query_as(
-        "SELECT i.team_run_id, i.agent_id, a.area, r.id, r.stdout, r.stderr
+        "SELECT i.team_run_id, i.agent_id, a.area, r.id,
+                substr(r.stdout, -?1), substr(r.stderr, -?1)
            FROM team_items i
            JOIN runs r ON r.id = i.run_id
            JOIN agents a ON a.id = i.agent_id
            JOIN team_runs t ON t.id = i.team_run_id
           WHERE i.state = 'failed' AND r.status = 'failed' AND a.area IS NOT NULL
-            AND t.finished_at >= ?
-          ORDER BY i.team_run_id, i.ordinal",
+            AND t.finished_at >= ?2
+          ORDER BY t.finished_at DESC, i.team_run_id, i.ordinal
+          LIMIT ?3",
     )
+    .bind(TAIL_READ_CHARS)
     .bind(&cutoff)
+    .bind(MAX_FAILED_ITEMS)
     .fetch_all(pool)
     .await?;
     for (team_run_id, agent_id, area, run_id, stdout, stderr) in failed {
+        if is_infra_failure(stdout.as_deref()) {
+            continue;
+        }
         let text = failure_text(stdout.as_deref(), stderr.as_deref());
         let Some(sig) = crate::knowledge::failure_signature(&text) else {
             continue;

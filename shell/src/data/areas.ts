@@ -81,6 +81,13 @@ function useAreaMutation<Input>(
   });
 }
 
+/** The owner makes an area by name; the daemon answers with the slug it settled on. */
+export function useCreateArea() {
+  return useAreaMutation<string>(async (name) => {
+    await apiFetch<unknown>("/areas", { method: "POST", body: JSON.stringify({ name }) });
+  });
+}
+
 /** A trial row is retired; a permanent one is reverted with the owner's note. */
 export function useRemoveAreaRow() {
   return useAreaMutation<AreaRowView>(async (row) => {

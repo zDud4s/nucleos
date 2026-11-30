@@ -270,7 +270,7 @@ pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport>
     .await
 }
 
-/// One round per in-flight trial row of every area, then the verdict of each finished round.
+/// At most ONE round (of the first due in-flight trial row), then the verdict of that round.
 /// `due(knowledge_id)` says whether the row may be attempted now; it is asked once per row, just
 /// before the round, so the attempt is recorded whatever the outcome.
 pub async fn run_due_with(
@@ -293,10 +293,12 @@ pub async fn run_due_with(
             }
             match run_round(pool, runner, exec, &slug, id).await? {
                 RoundOutcome::Finished { .. } => report.rounds_run += 1,
+                // Nothing ran (no interpreter yet): the next row may still be tried.
                 RoundOutcome::Waiting => continue,
                 RoundOutcome::Infra(why) => {
                     tracing::warn!(area = %slug, knowledge_id = id, %why, "area exam: round not finished");
-                    continue;
+                    // Agent runs were spent: this tick's budget is gone.
+                    return Ok(report);
                 }
             }
             let gains = round_gains(pool, id).await?;
@@ -318,6 +320,9 @@ pub async fn run_due_with(
                 Decision::Continue => {}
             }
             report.tasks_retired += retire_flat_tasks(pool, &slug).await?;
+            // One round per call keeps each study-loop tick bounded; the next tick takes the
+            // next row (the attempt clock holds this one back).
+            return Ok(report);
         }
     }
     Ok(report)

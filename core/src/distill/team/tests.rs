@@ -310,6 +310,69 @@ async fn gather_reads_failed_items_and_refusals_but_not_cancelled_runs_or_direct
     assert!(got.iter().any(|o| o.kind == OccurrenceKind::Failure));
 }
 
+fn api_error_stdout(status: &str) -> String {
+    format!(
+        "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\"}}\n\
+         {{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\
+         \"terminal_reason\":\"api_error\",\"api_error_status\":{status},\
+         \"result\":\"API Error\"}}"
+    )
+}
+
+#[tokio::test]
+async fn an_infra_failure_is_not_an_occurrence() {
+    let pool = crate::testdb::fresh_pool().await;
+    let now = chrono::Utc::now();
+    for (run, status) in [("r1", "429"), ("r2", "503"), ("r3", "400")] {
+        seed_run(&pool, run, "failed", &[(1, "c1", Some("coding"))]).await;
+        finish_at(&pool, run, now).await;
+        set_item_run(&pool, run, 1, "failed", "error: boom in run-12").await;
+        sqlx::query(
+            "UPDATE runs SET stdout = ? WHERE id = (SELECT run_id FROM team_items
+                                                     WHERE team_run_id = ? AND ordinal = 1)",
+        )
+        .bind(api_error_stdout(status))
+        .bind(run)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let got = gather_occurrences(&pool, now).await.unwrap();
+    // The rate limit and the 5xx are the platform's; the 400 is the request's own, so it counts.
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].team_run_id, "r3");
+}
+
+#[tokio::test]
+async fn the_failure_scan_is_bounded_to_the_most_recent_items() {
+    let pool = crate::testdb::fresh_pool().await;
+    let now = chrono::Utc::now();
+    let total = MAX_FAILED_ITEMS + 5;
+    for n in 0..total {
+        let run = format!("r{n}");
+        seed_run(
+            &pool,
+            &run,
+            "failed",
+            &[(1, &format!("c{n}"), Some("coding"))],
+        )
+        .await;
+        finish_at(&pool, &run, now - chrono::Duration::minutes(n)).await;
+        set_item_run(&pool, &run, 1, "failed", "error: boom in run-12").await;
+    }
+    let got = gather_occurrences(&pool, now).await.unwrap();
+    assert_eq!(got.len() as i64, MAX_FAILED_ITEMS);
+    assert!(
+        got.iter().any(|o| o.team_run_id == "r0"),
+        "the most recent run is kept"
+    );
+    assert!(
+        got.iter()
+            .all(|o| o.team_run_id != format!("r{}", total - 1)),
+        "the oldest run is dropped"
+    );
+}
+
 #[test]
 fn a_group_mixing_refusals_and_failures_targets_the_failure_fingerprint() {
     let mut refusal = occ("r1", "a1", "coding", "F", OccurrenceKind::Refusal);

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { AreasView, splitRows } from "./AreasView";
+import { AreasView, citedSource, splitRows } from "./AreasView";
 import { renderWithRouter } from "../../test/harness";
 import type { AreaRowView, AreaSummary } from "../../data/areas";
 import { ApiRefusal } from "../../data/client";
@@ -110,11 +110,11 @@ describe("AreasView", () => {
     const permanent = screen.getByRole("region", { name: "Permanent" });
     expect(trial.textContent).toContain("+0.35");
     expect(trial.textContent).toContain("Gain");
-    expect(trial.textContent).toContain("shown");
-    expect(trial.textContent).toContain("green");
-    expect(trial.textContent).toContain("outcome");
+    expect(trial.textContent).toContain("Shown");
+    expect(trial.textContent).toContain("Green");
+    expect(trial.textContent).toContain("Outcome");
     expect(permanent.textContent).not.toContain("Gain");
-    expect(permanent.textContent).toContain("green");
+    expect(permanent.textContent).toContain("Green");
   });
 
   it("hides source and evidence until Details is opened", async () => {
@@ -124,11 +124,65 @@ describe("AreasView", () => {
     await screen.findByText("Only row");
     const details = screen.getByRole("button", { name: "Details" });
     expect(details.getAttribute("aria-expanded")).toBe("false");
-    expect(screen.queryByText("author/work")).toBeNull();
     fireEvent.click(details);
     expect(details.getAttribute("aria-expanded")).toBe("true");
-    expect(screen.getByText(/author\/work/)).toBeDefined();
-    expect(screen.getByText(/seen in run 12/)).toBeDefined();
+    expect(screen.getByText("author/work")).toBeDefined();
+    // The raw evidence sits behind its own Disclosure.
+    const evidence = screen.getByRole("button", { name: "Evidence" });
+    expect(evidence.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(evidence);
+    expect(screen.getByText("seen in run 12")).toBeDefined();
+  });
+
+  it("shows the cited source, not the provenance kind, as the Source value", async () => {
+    const evidence = JSON.stringify([
+      { kind: "study_source", source: "https://example.com/craft", claim: "Small commits help" },
+    ]);
+    serve([areaSummary()], [areaRow({ id: 6, title: "Studied", source: "study", evidence })]);
+    await renderWithRouter(<AreasView />);
+
+    await screen.findByText("Studied");
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    const link = screen.getByRole("link", { name: "https://example.com/craft" });
+    expect(link.getAttribute("href")).toBe("https://example.com/craft");
+    expect(screen.queryByText("study")).toBeNull();
+    expect(citedSource(evidence)).toBe("https://example.com/craft");
+    expect(citedSource("seen in run 12")).toBeNull();
+    expect(citedSource(null)).toBeNull();
+  });
+
+  it("Create posts the name and refreshes the list", async () => {
+    serve([areaSummary()]);
+    await renderWithRouter(<AreasView />);
+    await screen.findByText("Trial principle");
+
+    const create = screen.getByRole("button", { name: "Create" });
+    expect(create.hasAttribute("disabled")).toBe(true);
+    const base = daemon.apiFetch.getMockImplementation()!;
+    daemon.apiFetch.mockImplementation(async (path: string, init?: { method?: string }) => {
+      if (init?.method === "POST") return { slug: "data-science" };
+      return base(path);
+    });
+    fireEvent.change(screen.getByLabelText("New area"), { target: { value: "Data Science" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+
+    await waitFor(() =>
+      expect(daemon.apiFetch).toHaveBeenCalledWith("/areas", {
+        method: "POST",
+        body: '{"name":"Data Science"}',
+      }),
+    );
+    await waitFor(() => {
+      const lists = daemon.apiFetch.mock.calls.filter((call) => call[0] === "/areas" && call[1] === undefined);
+      expect(lists.length).toBeGreaterThan(1);
+    });
+  });
+
+  it("offers Create when there are no areas yet", async () => {
+    serve([]);
+    await renderWithRouter(<AreasView />);
+
+    expect(await screen.findByRole("button", { name: "Create" })).toBeDefined();
   });
 
   it("has no paragraph under a heading", async () => {
