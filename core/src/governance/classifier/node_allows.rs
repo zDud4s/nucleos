@@ -971,8 +971,9 @@ mod tests {
             r"python scripts\heavy.py --agent leaf-x cargo fmt -p nucleos-core",
             r"python scripts\check_invariants.py",
         ] {
-            let line =
-                format!(r#"& 'C:\nucleos-dev\run\nucleos-core.exe' --filter-run --log '{log}' -- {inner}"#);
+            let line = format!(
+                r#"& 'C:\nucleos-dev\run\nucleos-core.exe' --filter-run --log '{log}' -- {inner}"#
+            );
             let unwrapped = unwrapped_filter_run(&line, exe, root);
             assert_eq!(unwrapped.as_deref(), Some(inner), "{line}");
             let (decision, class) = judged(inner);
