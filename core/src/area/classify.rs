@@ -34,8 +34,19 @@ pub fn classify_speciality(speciality: &str) -> Option<&'static str> {
     let text = speciality.to_lowercase();
     KEYWORDS
         .iter()
-        .find(|(_, words)| words.iter().any(|w| text.contains(w)))
+        .find(|(_, words)| words.iter().any(|w| starts_a_word(&text, w)))
         .map(|(area, _)| *area)
+}
+
+/// True when `keyword` occurs in `text` at a word start: the character before it is the start of
+/// the string or non-alphanumeric. What follows is free, so "develop" matches "development".
+fn starts_a_word(text: &str, keyword: &str) -> bool {
+    text.match_indices(keyword).any(|(at, _)| {
+        text[..at]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !c.is_alphanumeric())
+    })
 }
 
 /// Fills `agents.area` for `source = 'user'` rows that have none; returns how many were set. Only

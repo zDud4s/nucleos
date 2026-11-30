@@ -271,6 +271,16 @@ fn speciality_keywords_pick_an_area() {
     );
 }
 
+#[test]
+fn keywords_match_only_at_word_starts() {
+    assert_eq!(classify_speciality("Trust and safety"), None);
+    assert_eq!(classify_speciality("Decoder ring collector"), None);
+    assert_eq!(classify_speciality("Senior developer"), Some("coding"));
+    assert_eq!(classify_speciality("Code reviewer"), Some("coding"));
+    assert_eq!(classify_speciality("QA lead"), Some("review"));
+    assert_eq!(classify_speciality("Qatar liaison"), None);
+}
+
 #[tokio::test]
 async fn classification_runs_once_and_never_touches_set_areas() {
     let pool = pool().await;
