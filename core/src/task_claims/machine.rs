@@ -1104,8 +1104,8 @@ mod tests {
         assert!(live_conflict(&pool, &source, "master").await.is_none());
         assert_eq!(
             report_count(&pool, parent.id).await,
-            2,
-            "own plus one conflict"
+            3,
+            "own plus one report per distinct landing request"
         );
     }
 
