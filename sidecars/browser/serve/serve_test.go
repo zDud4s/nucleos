@@ -124,7 +124,7 @@ func TestEveryRouteNeedsTheToken(t *testing.T) {
 	}
 }
 
-// TestFenceNotAttachedIs503 pins the wire half of spec §6.2a. It must not be a 500: a crash invites
+// TestFenceNotAttachedIs503 pins the wire half of the fence rule. It must not be a 500: a crash invites
 // a retry loop, and the thing being retried would be browsing without a fence.
 func TestFenceNotAttachedIs503(t *testing.T) {
 	server := testServer(t, &browser.Fake{}) // zero value: no fence
@@ -263,7 +263,7 @@ func TestTheCeilingSaysItIsTheCeiling(t *testing.T) {
 	}
 }
 
-// TestUnknownActionKindIsRefusedAtTheDoor. The vocabulary is closed (spec §6.2, consequence-free in
+// TestUnknownActionKindIsRefusedAtTheDoor. The vocabulary is closed (consequence-free in
 // v1); an unknown verb must not reach a driver that might interpret it generously.
 func TestUnknownActionKindIsRefusedAtTheDoor(t *testing.T) {
 	driver := &browser.Fake{FenceAttached: true}
@@ -296,7 +296,7 @@ func TestUnknownSessionIs404(t *testing.T) {
 
 // TestOpenWithoutAPlacementIsRefusedAtTheDoor. There is no answer to give a request that does not
 // say which profile it belongs to: one guess loses the person's logins, the other hands them to a
-// stranger's page (spec §5.1). So it is a 400, and the driver never sees it — the same treatment an
+// stranger's page. So it is a 400, and the driver never sees it — the same treatment an
 // unknown action kind gets, for the same reason.
 func TestOpenWithoutAPlacementIsRefusedAtTheDoor(t *testing.T) {
 	driver := &browser.Fake{FenceAttached: true}
@@ -445,7 +445,7 @@ func (halfADriver) Close(context.Context, browser.SessionID) error { return brow
 // TestTheWheelRoutesRefuseADriverThatCannotSwapProcesses.
 //
 // 501 and not 500: nothing failed. Handing the wheel over means closing one browser and starting
-// another over the same profile (spec §4.2), and a driver that is one browser cannot do it. Saying
+// another over the same profile, and a driver that is one browser cannot do it. Saying
 // so is better than a handover that appears to work and leaves the person looking at nothing.
 func TestTheWheelRoutesRefuseADriverThatCannotSwapProcesses(t *testing.T) {
 	server := testServer(t, halfADriver{})
@@ -505,7 +505,7 @@ func TestTheWheelCrossesTheWireWithThePlacementAndReturnsTheChain(t *testing.T) 
 	}
 }
 
-// Spec §4.5, refused at the door. A handover into a throwaway asks a person to log in somewhere that
+// Refused at the door. A handover into a throwaway asks a person to log in somewhere that
 // is deleted with the run.
 func TestAHandoverIntoAThrowawayIsRefusedAtTheDoor(t *testing.T) {
 	server := testServer(t, &browser.Fake{FenceAttached: true})
