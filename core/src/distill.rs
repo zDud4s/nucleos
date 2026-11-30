@@ -304,7 +304,7 @@ pub async fn recover_running(pool: &SqlitePool) -> sqlx::Result<u64> {
 /// alone: the pool-only worker has no `AppState` for the admission judge, so [`claim_team_end`]
 /// takes them.
 pub async fn claim_next(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Option<QueueRow>> {
-    claim_where(pool, now, "q.cause <> ?").await
+    claim_where(pool, now, false).await
 }
 
 /// Like [`claim_next`], but ONLY `team_run_ended` rows (same daily model-call cap, same
@@ -313,40 +313,39 @@ pub(crate) async fn claim_team_end(
     pool: &SqlitePool,
     now: DateTime<Utc>,
 ) -> sqlx::Result<Option<QueueRow>> {
-    claim_where(pool, now, "q.cause = ?").await
+    claim_where(pool, now, true).await
 }
 
-/// The shared claim; `cause_filter` is one predicate on `q.cause` with a single `?` bound to the
-/// team-run spelling.
+/// The shared claim: `team_only` picks the `team_run_ended` rows (true) or every other row (false).
 async fn claim_where(
     pool: &SqlitePool,
     now: DateTime<Utc>,
-    cause_filter: &str,
+    team_only: bool,
 ) -> sqlx::Result<Option<QueueRow>> {
     // The daily cap on model calls: the rows wait for the next UTC day.
     if model_calls_today(pool, now).await? >= DISTILL_MODEL_CALLS_PER_DAY {
         return Ok(None);
     }
-    let sql = format!(
-        "UPDATE distill_queue SET status = ?
-          WHERE id = (SELECT q.id FROM distill_queue q
-                       WHERE q.status = ? AND (q.not_before IS NULL OR q.not_before <= ?)
-                         AND {cause_filter}
-                       ORDER BY q.id LIMIT 1)
-         RETURNING id, cause, project_id, job_id, item_id, run_id, chat_id, attempts,
-                   tree_id, node_id, request_id, decision_id, team_run_id"
-    );
     loop {
         // IMMEDIATE: the claim writes, and a deferred transaction that read first could fail to
         // upgrade to the write lock in WAL mode.
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row: Option<QueueRow> = sqlx::query_as(&sql)
-            .bind(STATUS_RUNNING)
-            .bind(STATUS_PENDING)
-            .bind(now.to_rfc3339())
-            .bind(Cause::TeamRunEnded.as_str())
-            .fetch_optional(&mut *tx)
-            .await?;
+        let row: Option<QueueRow> = sqlx::query_as(
+            "UPDATE distill_queue SET status = ?
+              WHERE id = (SELECT q.id FROM distill_queue q
+                           WHERE q.status = ? AND (q.not_before IS NULL OR q.not_before <= ?)
+                             AND (q.cause = ?) = ?
+                           ORDER BY q.id LIMIT 1)
+             RETURNING id, cause, project_id, job_id, item_id, run_id, chat_id, attempts,
+                       tree_id, node_id, request_id, decision_id, team_run_id",
+        )
+        .bind(STATUS_RUNNING)
+        .bind(STATUS_PENDING)
+        .bind(now.to_rfc3339())
+        .bind(Cause::TeamRunEnded.as_str())
+        .bind(team_only)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(row) = row else {
             tx.commit().await?;
             return Ok(None);
@@ -1759,6 +1758,8 @@ mod tests {
 
     #[tokio::test]
     async fn two_team_run_rows_both_survive_the_unique_index_and_claim_next_skips_them() {
+        use super::claim_team_end;
+        use chrono::Utc;
         let pool = crate::testdb::fresh_pool().await;
         for run in ["tr-a", "tr-b"] {
             let n = sqlx::query(
