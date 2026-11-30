@@ -8,7 +8,7 @@ use sqlx::SqlitePool;
 use super::generalise::{Lesson, lesson_format, parse_lessons};
 use super::{Cause, QueueRow};
 use crate::area::admission::{
-    Candidate, Verdict, is_retryable, log_rejection, looks_project_specific,
+    Candidate, Verdict, is_retryable, log_rejection_signed, log_skip_marker, looks_project_specific,
 };
 use crate::map::intent::Extractor;
 
@@ -117,6 +117,19 @@ pub fn refusal_text(kind: &str) -> String {
     format!("error: owner rejected a team action of kind {kind}")
 }
 
+/// The text a failed team item is signed from: its stderr tail, then the tail of the extracted reply.
+/// Shared with the area real-use sweep so both fingerprint a failure the same way.
+pub(crate) fn failure_text(stdout: Option<&str>, stderr: Option<&str>) -> String {
+    let reply = stdout
+        .map(|s| crate::execution::runner::extract_reply(s).unwrap_or_else(|| s.to_string()))
+        .unwrap_or_default();
+    format!(
+        "{}\n{}",
+        super::clip_tail(stderr.unwrap_or(""), SIGN_CHARS),
+        super::clip_tail(&reply, SIGN_CHARS)
+    )
+}
+
 /// One failed team item: (team_run_id, agent_id, area, run_id, stdout, stderr).
 type FailedItemRow = (String, String, String, i64, Option<String>, Option<String>);
 
@@ -143,15 +156,7 @@ pub async fn gather_occurrences(
     .fetch_all(pool)
     .await?;
     for (team_run_id, agent_id, area, run_id, stdout, stderr) in failed {
-        let reply = stdout
-            .as_deref()
-            .map(|s| crate::execution::runner::extract_reply(s).unwrap_or_else(|| s.to_string()))
-            .unwrap_or_default();
-        let text = format!(
-            "{}\n{}",
-            super::clip_tail(stderr.as_deref().unwrap_or(""), SIGN_CHARS),
-            super::clip_tail(&reply, SIGN_CHARS)
-        );
+        let text = failure_text(stdout.as_deref(), stderr.as_deref());
         let Some(sig) = crate::knowledge::failure_signature(&text) else {
             continue;
         };
@@ -254,6 +259,9 @@ pub enum TeamError {
     Model(std::io::Error),
     /// The admission judge was unavailable or omitted a candidate: try the row again later.
     JudgeUnavailable,
+    /// Too little of the day's model-call cap is left for even one generalise plus one judge run: the
+    /// row waits (is released) for the next UTC day.
+    OverBudget,
 }
 
 impl From<sqlx::Error> for TeamError {
@@ -313,15 +321,14 @@ fn team_prompt(repeat: &Repeat) -> String {
     out
 }
 
-/// Model call for ONE repeat: at most one lesson.
-async fn generalise_repeat(asked: Extractor<'_>, repeat: &Repeat) -> std::io::Result<Vec<Lesson>> {
+/// Model call for ONE repeat: at most one lesson. `Ok(None)` is an answer that is not a lesson array:
+/// it spoils that repeat only, not the row (a failed call is still an `Err`).
+async fn generalise_repeat(
+    asked: Extractor<'_>,
+    repeat: &Repeat,
+) -> std::io::Result<Option<Vec<Lesson>>> {
     let answer = super::ask(asked, team_prompt(repeat), TEAM_STANDING, lesson_format()).await?;
-    parse_lessons(&answer).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "the answer is not a lesson array",
-        )
-    })
+    Ok(parse_lessons(&answer).ok())
 }
 
 /// `[{"t":"team_run",..}.., {"t":"run"|"team_action",..}..]`, capped to the newest items.
@@ -352,12 +359,17 @@ fn evidence_of(repeat: &Repeat) -> String {
 }
 
 async fn already_proposed(pool: &SqlitePool, area: &str, fingerprint: &str) -> sqlx::Result<bool> {
-    // Any status. A project fact is stored in project scope, so a row there stops it too.
+    // Any status. A project fact is stored in project scope, so a row there stops it too. A rejected
+    // row (or a skip marker) carries the signature in `gate_signature`, not in `fingerprint`.
     let n: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM knowledge
-          WHERE fingerprint = ?
-            AND ((scope_kind = 'area' AND scope_id = ?) OR scope_kind = 'project')",
+          WHERE (fingerprint = ?
+                 AND ((scope_kind = 'area' AND scope_id = ?) OR scope_kind = 'project'))
+             OR (gate_signature = ? AND status = 'rejected'
+                 AND scope_kind = 'area' AND scope_id = ?)",
     )
+    .bind(fingerprint)
+    .bind(area)
     .bind(fingerprint)
     .bind(area)
     .fetch_one(pool)
@@ -387,14 +399,30 @@ async fn project_of(pool: &SqlitePool, repeat: &Repeat) -> sqlx::Result<Option<S
 }
 
 /// Gather, count repeats that include `team_run_id`, skip the already-proposed, generalise, classify and
-/// `precheck`. Nothing is written and no judge runs here. A project fact skips `precheck` (it is not an area
-/// principle); a candidate that `precheck` rejects is dropped.
+/// `precheck`. No judge runs here. A project fact skips `precheck` (it is not an area principle). A
+/// repeat that yields nothing (no lesson, an unreadable answer, an empty lesson, or a candidate
+/// `precheck` rejects) is recorded as a rejected row carrying its `team:<fp>` signature, so no later
+/// run generalises it again.
 pub async fn plan_candidates(
     pool: &SqlitePool,
     asked: Extractor<'_>,
     team_run_id: &str,
     now: DateTime<Utc>,
 ) -> Result<Vec<(String, Proposed)>, TeamError> {
+    Ok(plan_within(pool, asked, team_run_id, now, usize::MAX)
+        .await?
+        .0)
+}
+
+/// [`plan_candidates`] that makes at most `max_repeats` generalise calls (the rest of the repeats wait
+/// for a later run) and also returns how many calls it made.
+async fn plan_within(
+    pool: &SqlitePool,
+    asked: Extractor<'_>,
+    team_run_id: &str,
+    now: DateTime<Utc>,
+    max_repeats: usize,
+) -> Result<(Vec<(String, Proposed)>, usize), TeamError> {
     let occurrences = gather_occurrences(pool, now).await?;
     let mut todo = Vec::new();
     for repeat in repeats(&occurrences) {
@@ -409,25 +437,58 @@ pub async fn plan_candidates(
         if already_proposed(pool, &repeat.area, &fingerprint).await? {
             continue;
         }
-        todo.push(repeat);
-        if todo.len() == MAX_REPEATS_PER_ROW {
+        if todo.len() >= MAX_REPEATS_PER_ROW.min(max_repeats) {
+            if todo.is_empty() {
+                return Err(TeamError::OverBudget);
+            }
             break;
         }
+        todo.push(repeat);
     }
     if todo.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let names = crate::area::admission::project_names(pool).await?;
     let mut planned = Vec::new();
+    let mut calls = 0;
     for repeat in todo {
-        let lessons = generalise_repeat(asked, &repeat)
+        let signature = format!("{TEAM_FP_PREFIX}{}", repeat.fingerprint);
+        calls += 1;
+        let answer = generalise_repeat(asked, &repeat)
             .await
             .map_err(TeamError::Model)?;
+        let Some(lessons) = answer else {
+            log_skip_marker(
+                pool,
+                &repeat.area,
+                &signature,
+                &repeat.headline,
+                "generalise answer unreadable",
+            )
+            .await?;
+            continue;
+        };
         let Some(lesson) = lessons.into_iter().next() else {
+            log_skip_marker(
+                pool,
+                &repeat.area,
+                &signature,
+                &repeat.headline,
+                "generalise found no general rule",
+            )
+            .await?;
             continue;
         };
         let disposition = classify(&lesson, &names);
         if disposition == Disposition::Nothing {
+            log_skip_marker(
+                pool,
+                &repeat.area,
+                &signature,
+                &repeat.headline,
+                "generalise lesson was empty",
+            )
+            .await?;
             continue;
         }
         let candidate = Candidate {
@@ -439,7 +500,8 @@ pub async fn plan_candidates(
             project_of(pool, &repeat).await?
         } else {
             let verdict = crate::area::admission::precheck(pool, &repeat.area, &candidate).await?;
-            if verdict != Verdict::Admit {
+            if let Verdict::Reject(why) = &verdict {
+                log_rejection_signed(pool, &repeat.area, &candidate, why, Some(&signature)).await?;
                 continue;
             }
             None
@@ -455,7 +517,7 @@ pub async fn plan_candidates(
             },
         ));
     }
-    Ok(planned)
+    Ok((planned, calls))
 }
 
 /// Writes the admitted ones in ONE transaction: a candidate as an area trial row (source 'distiller',
@@ -541,9 +603,24 @@ pub async fn process_team_end_with(
     asked: Extractor<'_>,
     team_run_id: &str,
 ) -> Result<usize, TeamError> {
-    let planned = plan_candidates(&state.pool, asked, team_run_id, Utc::now()).await?;
+    Ok(process_within(state, asked, team_run_id, usize::MAX)
+        .await?
+        .0)
+}
+
+/// [`process_team_end_with`] under a budget of `budget` agent calls (each generalise run and each
+/// judge run is one). Every repeat can cost its own generalise plus its own judge run, so at most
+/// `budget / 2` repeats are taken; the rest wait for a later run. Returns (written, calls made).
+async fn process_within(
+    state: &crate::state::AppState,
+    asked: Extractor<'_>,
+    team_run_id: &str,
+    budget: usize,
+) -> Result<(usize, usize), TeamError> {
+    let (planned, mut calls) =
+        plan_within(&state.pool, asked, team_run_id, Utc::now(), budget / 2).await?;
     if planned.is_empty() {
-        return Ok(0);
+        return Ok((0, calls));
     }
     // One judge run per area; project facts are not area principles and need no judge.
     let mut verdicts: Vec<Verdict> = vec![Verdict::Admit; planned.len()];
@@ -561,11 +638,20 @@ pub async fn process_team_end_with(
             .iter()
             .map(|&i| planned[i].1.candidate.clone())
             .collect();
+        calls += 1;
         let got = crate::area::admission::admit_batch(state, area, batch).await?;
         for (&i, verdict) in idx.iter().zip(got) {
             if let Verdict::Reject(why) = &verdict {
                 retry |= is_retryable(why);
-                log_rejection(&state.pool, area, &planned[i].1.candidate, why).await?;
+                let signature = format!("{TEAM_FP_PREFIX}{}", planned[i].1.repeat.fingerprint);
+                log_rejection_signed(
+                    &state.pool,
+                    area,
+                    &planned[i].1.candidate,
+                    why,
+                    Some(&signature),
+                )
+                .await?;
             }
             verdicts[i] = verdict;
         }
@@ -580,7 +666,7 @@ pub async fn process_team_end_with(
         // What was judged is written and now skipped by its fingerprint; the rest waits for the judge.
         return Err(TeamError::JudgeUnavailable);
     }
-    Ok(written)
+    Ok((written, calls))
 }
 
 /// Contract 3.9: route, extractor, then [`process_team_end_with`]. A refused route is Ok(0).
@@ -598,6 +684,8 @@ pub async fn process_team_end(
 /// Worker half: claims `team_run_ended` rows one by one and closes, fails or releases each.
 pub(crate) async fn drain(state: &crate::state::AppState, asked: Extractor<'_>) {
     let pool = &state.pool;
+    // Calls this pass made beyond the one the queue count credits to each closed row.
+    let mut extra: usize = 0;
     loop {
         let row: QueueRow = match super::claim_team_end(pool, Utc::now()).await {
             Ok(Some(row)) => row,
@@ -619,16 +707,19 @@ pub(crate) async fn drain(state: &crate::state::AppState, asked: Extractor<'_>) 
             .await;
             continue;
         };
-        match process_team_end_with(state, asked, &team_run_id).await {
-            Ok(n) => {
-                let note = if n == 0 {
-                    "nothing: no repeat".to_owned()
-                } else {
-                    format!("written {n}")
-                };
+        // The daily cap counts agent calls, not rows: what is left bounds this row's calls.
+        let today = super::model_calls_today(pool, now).await.unwrap_or(0);
+        let budget = (super::DISTILL_MODEL_CALLS_PER_DAY - today).max(0) as usize;
+        let budget = budget.saturating_sub(extra);
+        match process_within(state, asked, &team_run_id, budget).await {
+            Ok((_, calls)) => {
+                // A row that asked the model closes without an error note, which is how the cap
+                // counts it (one call); the calls past the first are tracked in `extra`.
+                let note = (calls == 0).then_some("nothing: no repeat");
+                extra += calls.saturating_sub(1);
                 let closed = async {
                     let mut tx = pool.begin().await?;
-                    super::close_row(&mut tx, row.id, now, Some(&note)).await?;
+                    super::close_row(&mut tx, row.id, now, note).await?;
                     tx.commit().await
                 }
                 .await;
@@ -637,6 +728,10 @@ pub(crate) async fn drain(state: &crate::state::AppState, asked: Extractor<'_>) 
                 }
             }
             Err(TeamError::Model(error)) if crate::models::local_gate::is_preempted(&error) => {
+                super::release(pool, &row).await;
+                break;
+            }
+            Err(TeamError::OverBudget) => {
                 super::release(pool, &row).await;
                 break;
             }

@@ -483,3 +483,42 @@ fn an_invalid_last_fence_with_an_inline_example_admits_nothing() {
     let reply = "Use the shape {\"verdicts\":[{\"i\":0,\"accept\":true}]} as asked.\n```json\n{\"verdicts\": [\n```";
     assert_eq!(parse_verdicts(reply, 1), unavailable_all(1));
 }
+
+#[tokio::test]
+async fn log_rejection_signed_records_the_signature_and_a_skip_marker_does_not_tombstone() {
+    let pool = crate::testdb::fresh_pool().await;
+    let c = cand("Validate at the boundary", GOOD_BODY);
+    log_rejection_signed(
+        &pool,
+        "coding",
+        &c,
+        &RejectReason::JudgeRejected("vague".to_owned()),
+        Some("team:abc"),
+    )
+    .await
+    .unwrap();
+    log_skip_marker(&pool, "coding", "team:def", "a flaky service", "no rule")
+        .await
+        .unwrap();
+    let rows: Vec<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT status, fingerprint, gate_signature FROM knowledge ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.0 == "rejected"));
+    assert_eq!(rows[0].2.as_deref(), Some("team:abc"));
+    assert!(rows[0].1.is_some());
+    assert_eq!(rows[1].1, None);
+    assert_eq!(rows[1].2.as_deref(), Some("team:def"));
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(events, 2);
+    let other = cand("Name the failing step first", GOOD_BODY);
+    assert_eq!(
+        precheck_with(&pool, None, "coding", &other).await.unwrap(),
+        Verdict::Admit
+    );
+}

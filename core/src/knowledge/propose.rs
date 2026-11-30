@@ -1183,6 +1183,7 @@ mod rework_core_tests {
         .unwrap();
         tx.commit().await.unwrap();
 
+        #[allow(clippy::type_complexity)]
         let row: (
             String,
             Option<String>,

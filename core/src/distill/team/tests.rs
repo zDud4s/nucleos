@@ -720,3 +720,123 @@ async fn claim_team_end_takes_team_rows_only_and_claim_next_leaves_them() {
         .unwrap();
     assert_eq!(job.cause, "job_landed");
 }
+
+async fn seed_two_run_repeat(pool: &SqlitePool) {
+    seed_failed_item(
+        pool,
+        "tr-1",
+        "coder-1",
+        "coding",
+        "error: assertion failed in run-3",
+    )
+    .await;
+    seed_failed_item(
+        pool,
+        "tr-2",
+        "coder-1",
+        "coding",
+        "error: assertion failed in run-5",
+    )
+    .await;
+}
+
+async fn skip_markers(pool: &SqlitePool) -> Vec<(String, Option<String>, Option<String>)> {
+    sqlx::query_as(
+        "SELECT status, fingerprint, gate_signature FROM knowledge
+          WHERE source = 'admission' AND scope_kind = 'area' AND scope_id = 'coding'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_empty_generalisation_leaves_a_marker_so_the_repeat_is_not_asked_again() {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_two_run_repeat(&pool).await;
+    let planned = plan_candidates(&pool, Extractor::Cli(&answering("[]")), "tr-2", Utc::now())
+        .await
+        .unwrap();
+    assert!(planned.is_empty());
+    let markers = skip_markers(&pool).await;
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].0, "rejected");
+    assert_eq!(markers[0].1, None);
+    assert!(markers[0].2.as_deref().unwrap().starts_with("team:"));
+
+    let runner = answering(GENERAL);
+    let again = plan_candidates(&pool, Extractor::Cli(&runner), "tr-2", Utc::now())
+        .await
+        .unwrap();
+    assert!(again.is_empty());
+    assert!(
+        runner.canned.lock().unwrap().is_some(),
+        "no model call for a marked repeat"
+    );
+    assert_eq!(skip_markers(&pool).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_unreadable_answer_skips_that_repeat_with_a_marker_instead_of_failing_the_row() {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_two_run_repeat(&pool).await;
+    let planned = plan_candidates(
+        &pool,
+        Extractor::Cli(&answering("this is not json at all")),
+        "tr-2",
+        Utc::now(),
+    )
+    .await
+    .expect("a bad answer is not a row error");
+    assert!(planned.is_empty());
+    assert_eq!(skip_markers(&pool).await.len(), 1);
+    let runner = answering(GENERAL);
+    assert!(
+        plan_candidates(&pool, Extractor::Cli(&runner), "tr-2", Utc::now())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(runner.canned.lock().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_rejected_team_candidate_carries_the_signature_and_is_not_proposed_again() {
+    use crate::area::admission::{RejectReason, log_rejection_signed};
+    let pool = crate::testdb::fresh_pool().await;
+    let p = plan_one_failure_repeat(&pool).await;
+    let signature = format!("team:{}", p.repeat.fingerprint);
+    log_rejection_signed(
+        &pool,
+        "coding",
+        &p.candidate,
+        &RejectReason::JudgeRejected("vague".into()),
+        Some(&signature),
+    )
+    .await
+    .unwrap();
+    let markers = skip_markers(&pool).await;
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].2.as_deref(), Some(signature.as_str()));
+    let runner = answering(GENERAL);
+    let again = plan_candidates(&pool, Extractor::Cli(&runner), "tr-2", Utc::now())
+        .await
+        .unwrap();
+    assert!(again.is_empty());
+    assert!(runner.canned.lock().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_row_with_less_than_two_calls_of_budget_asks_nothing_and_reports_over_budget() {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_two_run_repeat(&pool).await;
+    let runner = answering(GENERAL);
+    let result = plan_within(&pool, Extractor::Cli(&runner), "tr-2", Utc::now(), 0).await;
+    assert!(matches!(result, Err(TeamError::OverBudget)));
+    assert!(runner.canned.lock().unwrap().is_some());
+
+    let (planned, calls) = plan_within(&pool, Extractor::Cli(&runner), "tr-2", Utc::now(), 1)
+        .await
+        .unwrap();
+    assert_eq!((planned.len(), calls), (1, 1));
+}

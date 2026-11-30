@@ -449,23 +449,80 @@ pub async fn log_rejection(
     c: &Candidate,
     why: &RejectReason,
 ) -> sqlx::Result<()> {
+    log_rejection_signed(pool, area, c, why, None).await
+}
+
+/// [`log_rejection`] that also records `gate_signature` on the rejected row (the same transaction),
+/// so a caller that dedups by a signature (the team loop's `team:<fp>`) sees the rejection and does
+/// not generalise and judge the same repeat again.
+pub async fn log_rejection_signed(
+    pool: &SqlitePool,
+    area: &str,
+    c: &Candidate,
+    why: &RejectReason,
+    gate_signature: Option<&str>,
+) -> sqlx::Result<()> {
     if is_retryable(why) {
         return Ok(());
     }
+    insert_rejected(
+        pool,
+        area,
+        &c.title,
+        &c.body,
+        title_fingerprint(&c.title),
+        gate_signature,
+        &format!("admission: {}", reason_text(why)),
+    )
+    .await
+}
+
+/// A rejected row that stands for "this signature was looked at and there is nothing to learn from
+/// it" (generalise returned no lesson, or its answer was unreadable). It has no title fingerprint, so
+/// it never tombstones a real candidate; only the `gate_signature` lookup finds it.
+pub async fn log_skip_marker(
+    pool: &SqlitePool,
+    area: &str,
+    gate_signature: &str,
+    headline: &str,
+    note: &str,
+) -> sqlx::Result<()> {
+    insert_rejected(
+        pool,
+        area,
+        "No general rule for a repeated failure",
+        headline,
+        None,
+        Some(gate_signature),
+        &format!("admission: {note}"),
+    )
+    .await
+}
+
+async fn insert_rejected(
+    pool: &SqlitePool,
+    area: &str,
+    title: &str,
+    body: &str,
+    fingerprint: Option<String>,
+    gate_signature: Option<&str>,
+    note: &str,
+) -> sqlx::Result<()> {
     let now = Utc::now().to_rfc3339();
     let mut tx = pool.begin().await?;
     let id = sqlx::query(
         "INSERT INTO knowledge
            (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
-            created_at, ended_at)
-         VALUES ('procedural', 'area', ?, 'admission', 'memory', ?, ?, ?, 'rejected', ?, ?)",
+            created_at, ended_at, gate_signature)
+         VALUES ('procedural', 'area', ?, 'admission', 'memory', ?, ?, ?, 'rejected', ?, ?, ?)",
     )
     .bind(area)
-    .bind(&c.title)
-    .bind(&c.body)
-    .bind(title_fingerprint(&c.title))
+    .bind(title)
+    .bind(body)
+    .bind(fingerprint)
     .bind(&now)
     .bind(&now)
+    .bind(gate_signature)
     .execute(&mut *tx)
     .await?
     .last_insert_rowid();
@@ -474,7 +531,7 @@ pub async fn log_rejection(
          VALUES (?, NULL, 'rejected', ?, ?)",
     )
     .bind(id)
-    .bind(format!("admission: {}", reason_text(why)))
+    .bind(note)
     .bind(&now)
     .execute(&mut *tx)
     .await?;
