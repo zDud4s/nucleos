@@ -221,12 +221,14 @@ pub(in crate::task_claims) async fn reserved_tree(
         owners.push(parent);
     }
     for owner in owners {
-        let tree: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM tree_jobs WHERE id LIKE ? AND state != 'finished' LIMIT 1",
-        )
-        .bind(format!("ticket-{owner}-%"))
-        .fetch_optional(&mut *conn)
-        .await?;
+        // GLOB, as `launch::ticket_tree_is_live` does: the attempt must be a number, so a longer or
+        // odd id is never taken for this ticket's tree.
+        let tree: Option<String> =
+            sqlx::query_scalar("SELECT id FROM tree_jobs WHERE id GLOB ? AND state != ? LIMIT 1")
+                .bind(format!("ticket-{owner}-[0-9]*"))
+                .bind(crate::tree_job::model::JOB_TERMINAL_STATE)
+                .fetch_optional(&mut *conn)
+                .await?;
         if tree.is_some() {
             return Ok(tree);
         }
