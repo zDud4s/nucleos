@@ -30,6 +30,7 @@ pub struct ShadowDecision {
     /// When the outcome landed.
     pub outcome_at: Option<String>,
     /// Which hook reported it: `PostToolUse` (success) or `PostToolUseFailure` (failure).
+    /// The CLI never fires `PostToolUse` for a failed call, so this column tells success from failure.
     pub outcome_event: Option<String>,
 }
 

@@ -118,7 +118,8 @@ pub enum JudgeGuard {
 
 /// PURE: the first guard this call trips, over the tokens of a shell line and the path of a write.
 ///
-/// **Only the path of a write, not its content.**
+/// **Only the path of a write, not its content.** Scanning content too would be stricter but is
+/// deliberately not done.
 ///
 /// The normalisation is the classifier's own (`normalize_path`, `fold_for_containment`, the
 /// comparison `writes_outside_cwd` makes, `with_git_bash_drive` for `/c/…` under Git's bash), and

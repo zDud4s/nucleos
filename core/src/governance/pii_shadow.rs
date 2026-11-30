@@ -306,6 +306,9 @@ async fn record_at_attempt(
 /// Bounded because each one is a model call, and the local model also answers triage and the chat.
 /// A reasoning pass over one field takes about forty seconds, so six is about four minutes of every
 /// fifteen. A slower catch-up only delays a decision that is months away.
+///
+/// Migration 0060's comment still says twenty: sqlx checksums applied migrations, so do not edit it
+/// to match.
 const SWEEP_BATCH: i64 = 6;
 
 /// Whether the model reasons before answering; it is the difference between measuring and not.
