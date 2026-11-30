@@ -16,7 +16,10 @@ async fn pool_with_coding_only() -> SqlitePool {
 
 async fn insert_area_rows(pool: &SqlitePool, area: &str, count: usize, trial: bool) {
     for i in 0..count {
-        let title = format!("{area} {} principle {i}", if trial { "trial" } else { "permanent" });
+        let title = format!(
+            "{area} {} principle {i}",
+            if trial { "trial" } else { "permanent" }
+        );
         sqlx::query(
             "INSERT INTO knowledge
                (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
