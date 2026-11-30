@@ -5,6 +5,17 @@
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
+mod ingest;
+mod parse;
+mod prompt;
+
+#[allow(unused_imports)] // consumed by the study loop (chunk 02, task 6)
+pub use ingest::{IngestReport, ingest};
+#[allow(unused_imports)]
+pub use parse::{ParseError, StudyOutput, StudyPrinciple, StudyTask, parse_output};
+#[allow(unused_imports)]
+pub use prompt::{MAX_PRINCIPLES, MAX_TASKS, STUDY_CONTRACT, STUDY_TARGET, study_task};
+
 /// A study still `running` after this long belongs to a daemon that died: `reset_stale` fails it.
 pub const STUDY_STALE_SECS: i64 = 3600;
 

@@ -221,3 +221,279 @@ async fn a_late_finish_after_reset_stale_leaves_a_newer_claim_alone() {
     assert_eq!(row_state(&pool, "security").await.0, "done");
     assert_eq!(flag(&pool, "security").await.0, 0);
 }
+
+// ---- researcher prompt, parser and ingest ----
+
+use crate::area::agent_run::fake::FakeAgentText;
+
+const BLOCK_TWO: &str = r#"```json
+{"principles":[{"title":"A","body":"b","source":"s","claim":"c"}]}
+```
+text
+```json
+{"principles":[{"title":"Validate at the boundary","body":"Validate every input where it enters the system and reject what does not match.","source":"Hunt and Thomas / The Pragmatic Programmer","claim":"Crash early on bad input."}],
+ "tasks":[{"kind":"research","prompt":"Who wrote it?","answer_key":{"answers":["x"],"quote":"q"},"source_ref":"book"}]}
+```"#;
+
+#[test]
+fn parse_output_reads_the_last_fenced_json_block() {
+    let out = parse_output(BLOCK_TWO).unwrap();
+    assert_eq!(out.principles.len(), 1);
+    assert_eq!(out.principles[0].title, "Validate at the boundary");
+    assert_eq!(out.tasks.len(), 1);
+    assert_eq!(out.tasks[0].source_ref.as_deref(), Some("book"));
+    assert_eq!(out.dropped, 0);
+}
+
+#[test]
+fn parse_output_accepts_a_bare_json_object_reply() {
+    let out = parse_output(
+        r#"  {"principles":[{"title":"t","body":"b","source":"s","claim":"c"}],"tasks":[]}  "#,
+    )
+    .unwrap();
+    assert_eq!(out.principles.len(), 1);
+}
+
+#[test]
+fn parse_output_drops_a_principle_without_a_source_and_counts_it() {
+    let out = parse_output(
+        r#"{"principles":[{"title":"t","body":"b","source":"s","claim":"c"},
+                          {"title":"u","body":"b","source":"  ","claim":"c"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(out.principles.len(), 1);
+    assert_eq!(out.dropped, 1);
+}
+
+#[test]
+fn parse_output_drops_a_task_with_an_unknown_kind_or_a_non_object_key() {
+    let out = parse_output(
+        r#"{"principles":[{"title":"t","body":"b","source":"s","claim":"c"}],"tasks":[
+            {"kind":"poetry","prompt":"p","answer_key":{}},
+            {"kind":"coding","prompt":"p","answer_key":"yes"},
+            {"kind":"coding","prompt":"","answer_key":{}},
+            {"kind":"review","prompt":"p","answer_key":{"seeded":[]}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(out.tasks.len(), 1);
+    assert_eq!(out.tasks[0].kind, "review");
+    assert_eq!(out.dropped, 3);
+}
+
+#[test]
+fn parse_output_truncates_to_the_caps() {
+    let items = (0..MAX_PRINCIPLES + 3)
+        .map(|i| format!(r#"{{"title":"t{i}","body":"b","source":"s","claim":"c"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let out = parse_output(&format!(r#"{{"principles":[{items}]}}"#)).unwrap();
+    assert_eq!(out.principles.len(), MAX_PRINCIPLES);
+    assert_eq!(out.dropped, 3);
+}
+
+#[test]
+fn parse_output_rejects_prose_malformed_json_and_an_empty_result() {
+    assert!(matches!(parse_output("no block here"), Err(ParseError::NoJson)));
+    assert!(matches!(parse_output("```json\n{oops\n```"), Err(ParseError::Malformed(_))));
+    assert!(matches!(
+        parse_output("```json\n{\"principles\":[],\"tasks\":[]}\n```"),
+        Err(ParseError::Empty)
+    ));
+}
+
+#[test]
+fn study_task_lists_existing_titles_and_the_contract_names_all_three_key_shapes() {
+    let task = study_task(
+        "coding",
+        "Coding",
+        &[
+            "Validate input at the boundary".to_owned(),
+            "Name tests after behaviour".to_owned(),
+        ],
+    );
+    assert!(
+        task.contains("Validate input at the boundary") && task.contains("Name tests after behaviour")
+    );
+    assert!(task.to_lowercase().contains("repeat"));
+    assert!(!study_task("coding", "Coding", &[]).contains("Validate input"));
+    assert!(
+        STUDY_CONTRACT.contains("\"tests\"")
+            && STUDY_CONTRACT.contains("\"seeded\"")
+            && STUDY_CONTRACT.contains("\"answers\"")
+    );
+}
+
+fn principle(title: &str, body: &str) -> StudyPrinciple {
+    StudyPrinciple {
+        title: title.to_owned(),
+        body: body.to_owned(),
+        source: "Hunt and Thomas / The Pragmatic Programmer".to_owned(),
+        claim: "It says so.".to_owned(),
+    }
+}
+
+fn three() -> Vec<StudyPrinciple> {
+    vec![
+        principle(
+            "Validate at the boundary",
+            "Validate every input where it enters the system and reject what does not match.",
+        ),
+        principle(
+            "Name tests after behaviour",
+            "Name each test after the behaviour it proves so a failure explains itself.",
+        ),
+        principle(
+            "Keep functions small",
+            "Keep each function to one job and split it when a second job appears.",
+        ),
+    ]
+}
+
+fn output(principles: Vec<StudyPrinciple>, tasks: Vec<StudyTask>) -> StudyOutput {
+    StudyOutput {
+        principles,
+        tasks,
+        dropped: 0,
+    }
+}
+
+fn exam_task(prompt: &str) -> StudyTask {
+    StudyTask {
+        kind: "research".to_owned(),
+        prompt: prompt.to_owned(),
+        answer_key: serde_json::json!({"answers": ["x"], "quote": "q"}),
+        source_ref: None,
+    }
+}
+
+const JUDGE_TWO_OF_THREE: &str = r#"```json
+{"verdicts":[{"i":0,"accept":true,"reason":"ok"},{"i":1,"accept":false,"reason":"vague"},{"i":2,"accept":true,"reason":"ok"}]}
+```"#;
+
+async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn ingest_writes_admitted_principles_as_area_trial_rows_with_their_source() {
+    let pool = crate::testdb::fresh_pool().await;
+    area(&pool, "coding").await;
+    let driver = FakeAgentText::new().reply("reviewer", JUDGE_TWO_OF_THREE);
+    let report = ingest(&pool, &driver, None, "coding", output(three(), vec![]))
+        .await
+        .unwrap();
+    assert_eq!(
+        report,
+        IngestReport {
+            principles: 2,
+            rejected: 1,
+            tasks: 0
+        }
+    );
+    assert_eq!(driver.calls.lock().unwrap().len(), 1);
+    let rows: Vec<(String, i64, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT scope_id, trial, source, title, evidence FROM knowledge
+         WHERE scope_kind = 'area' AND status = 'active' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    for (scope, trial, source, _, evidence) in &rows {
+        assert_eq!((scope.as_str(), *trial, source.as_str()), ("coding", 1, "study"));
+        assert!(evidence.as_deref().unwrap().contains("The Pragmatic Programmer"));
+    }
+    assert_eq!(rows[1].3, "Keep functions small");
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM knowledge WHERE status = 'rejected'").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn ingest_adds_the_exam_tasks_and_skips_one_already_present() {
+    let pool = crate::testdb::fresh_pool().await;
+    area(&pool, "coding").await;
+    let driver = FakeAgentText::new();
+    let first = ingest(
+        &pool,
+        &driver,
+        None,
+        "coding",
+        output(vec![], vec![exam_task("one"), exam_task("two")]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.tasks, 2);
+    let again = ingest(
+        &pool,
+        &driver,
+        None,
+        "coding",
+        output(vec![], vec![exam_task("two"), exam_task("three")]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.tasks, 1);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 3);
+    // No principle survived, so the reviewer never ran.
+    assert!(driver.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_failing_write_leaves_no_half_ingested_batch() {
+    let pool = crate::testdb::fresh_pool().await;
+    area(&pool, "coding").await;
+    sqlx::query(
+        "CREATE TRIGGER one_area_row BEFORE INSERT ON knowledge
+         WHEN NEW.scope_kind = 'area' AND NEW.status = 'active'
+              AND (SELECT COUNT(*) FROM knowledge WHERE scope_kind = 'area' AND status = 'active') >= 1
+         BEGIN SELECT RAISE(ABORT, 'second area row'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let driver = FakeAgentText::new().reply(
+        "reviewer",
+        r#"```json
+{"verdicts":[{"i":0,"accept":true},{"i":1,"accept":true},{"i":2,"accept":true}]}
+```"#,
+    );
+    let result = ingest(&pool, &driver, None, "coding", output(three(), vec![])).await;
+    assert!(result.is_err());
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM knowledge WHERE scope_kind = 'area' AND status = 'active'"
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn an_unparseable_study_writes_nothing() {
+    let pool = crate::testdb::fresh_pool().await;
+    area(&pool, "coding").await;
+    assert!(parse_output("sorry, no study today").is_err());
+    let driver = FakeAgentText::panicking();
+    let result = ingest(&pool, &driver, None, "coding", output(vec![], vec![])).await;
+    assert!(result.is_err());
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM knowledge").await, 0);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 0);
+}
+
+#[tokio::test]
+async fn a_judge_outage_logs_no_rejection_and_fails_the_ingest() {
+    let pool = crate::testdb::fresh_pool().await;
+    area(&pool, "coding").await;
+    let driver = FakeAgentText::new().error(
+        "reviewer",
+        crate::area::agent_run::AgentRunError::Failed("down".to_owned()),
+    );
+    let result =
+        ingest(&pool, &driver, None, "coding", output(three(), vec![exam_task("one")])).await;
+    assert_eq!(result, Err(crate::area::admission::JUDGE_UNAVAILABLE.to_owned()));
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM knowledge").await, 0);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 1);
+}

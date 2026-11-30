@@ -10,6 +10,7 @@ pub mod admission;
 pub mod agent_run;
 pub mod block;
 pub mod classify;
+pub mod exam;
 pub mod study;
 pub mod views;
 
