@@ -6,7 +6,20 @@ use std::collections::HashMap;
 
 use sqlx::SqlitePool;
 
+pub mod block;
 pub mod classify;
+
+/// Exam gain of the knowledge row aliased `k`: mean(score `with`) - mean(score `without`) of its
+/// newest round that has both conditions; NULL when it has none (callers COALESCE to 0). Shared by
+/// `block` and the views; interpolated into SQL, so it must stay a constant.
+pub(crate) const GAIN_SQL: &str = "(SELECT AVG(CASE WHEN r.condition = 'with' THEN r.score END)
+        - AVG(CASE WHEN r.condition = 'without' THEN r.score END)
+   FROM area_exam_results r
+   WHERE r.knowledge_id = k.id
+     AND r.round = (SELECT MAX(w.round) FROM area_exam_results w
+                    WHERE w.knowledge_id = k.id AND w.condition = 'with'
+                      AND w.round IN (SELECT x.round FROM area_exam_results x
+                                      WHERE x.knowledge_id = k.id AND x.condition = 'without')))";
 
 /// Permanent principles shown in full in an agent's prompt block.
 pub const AREA_TOP_N: usize = 8;

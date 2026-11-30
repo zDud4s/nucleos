@@ -241,13 +241,33 @@ pub(super) async fn specialist_prompt(
     mission: &str,
     item: &TeamItem,
 ) -> String {
+    specialist_prompt_with_area(state, run, mission, item).await.0
+}
+
+/// `specialist_prompt` plus the ids of the area principles whose text it carries, so the launch can
+/// record them as shown.
+pub(super) async fn specialist_prompt_with_area(
+    state: &AppState,
+    run: &TeamRun,
+    mission: &str,
+    item: &TeamItem,
+) -> (String, Vec<i64>) {
     let own = crate::agent::get(&state.pool, &item.agent_id)
         .await
         .ok()
         .flatten()
         .map(|agent| agent.prompt)
         .unwrap_or_default();
-    format!(
+    let block =
+        crate::area::block::block_for_agent(&state.pool, &item.agent_id, &item.description).await;
+    let own = if block.text.is_empty() {
+        own
+    } else {
+        format!("{own}
+
+{}", block.text)
+    };
+    let prompt = format!(
         "{own}\n\n\
          You are working inside a department whose mission is: {mission}\n\
          The department was asked to: {}\n\n\
@@ -263,5 +283,6 @@ pub(super) async fn specialist_prompt(
         item.description,
         colleagues_lines(state, &run.team_id, &item.agent_id).await,
         folder_index(state, run).await,
-    )
+    );
+    (prompt, block.shown_ids)
 }

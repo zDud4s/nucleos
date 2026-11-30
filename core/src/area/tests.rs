@@ -317,3 +317,204 @@ async fn classification_runs_once_and_never_touches_set_areas() {
     );
     assert_eq!(area_of(&pool, "pkg").await.unwrap(), None);
 }
+
+use super::block::{block_for_agent, build_block, record_shown, truncate_chars};
+
+async fn seed_area_row(
+    pool: &SqlitePool,
+    slug: &str,
+    title: &str,
+    body: &str,
+    trial: bool,
+    created_at: &str,
+) -> i64 {
+    sqlx::query(
+        "INSERT INTO knowledge
+           (layer, scope_kind, scope_id, source, kind, title, body, status, trial, trial_started_at, created_at)
+         VALUES ('semantic', 'area', ?, 'seed', 'memory', ?, ?, 'active', ?, ?, ?)",
+    )
+    .bind(slug)
+    .bind(title)
+    .bind(body)
+    .bind(i64::from(trial))
+    .bind(trial.then_some(created_at))
+    .bind(created_at)
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid()
+}
+
+async fn exam(pool: &SqlitePool, knowledge_id: i64, with: f64, without: f64) {
+    for (condition, score) in [("with", with), ("without", without)] {
+        sqlx::query(
+            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at)
+             VALUES (?, 1, 1, ?, ?, 't')",
+        )
+        .bind(knowledge_id)
+        .bind(condition)
+        .bind(score)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// The permanent part of a block: up to the first trial line or the titles-only index.
+fn permanent_part(text: &str) -> &str {
+    let end = ["(on trial) ", "More principles"]
+        .iter()
+        .filter_map(|marker| text.find(marker))
+        .min()
+        .unwrap_or(text.len());
+    text[..end].trim_end()
+}
+
+#[tokio::test]
+async fn thirty_long_principles_are_capped_by_the_budget_with_an_index_for_the_rest() {
+    let pool = pool().await;
+    let body = "é".repeat(600);
+    for i in 1..=30 {
+        let id = seed_area_row(&pool, "coding", &format!("p{i:02}"), &body, false, "2026-11-30T00:00:00+00:00").await;
+        // Gain favours p01..p08; green rate is set in the opposite order to prove it is ignored.
+        exam(&pool, id, if i <= 8 { 0.9 } else { 0.5 }, 0.4).await;
+        sqlx::query("UPDATE knowledge SET green_count = ?, outcome_count = ? WHERE id = ?")
+            .bind(i)
+            .bind(i)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let block = build_block(&pool, "coding", "anything").await.unwrap();
+    // 280-char principles: the 2000-char budget fits fewer than AREA_TOP_N of them.
+    let shown = block.shown_ids.len();
+    assert!(shown > 0 && shown < AREA_TOP_N, "the budget did not bind: {shown}");
+    for line in block.text.lines().filter(|l| l.starts_with("- p") && l.contains(": ")) {
+        assert!(line.split_once(": ").unwrap().1.chars().count() <= AREA_PRINCIPLE_CHARS);
+    }
+    assert!(permanent_part(&block.text).chars().count() <= AREA_TOP_CHARS);
+    assert_eq!(block.text.matches("\n- p").count(), 30);
+    assert!(block.text.contains("p30") && block.text.contains("p09"));
+    // The first line is a highest-gain row (p01..p08), not a high green-rate one.
+    let first = block.text.lines().nth(1).unwrap();
+    assert!(
+        ["p01", "p02", "p03", "p04", "p05", "p06", "p07", "p08"]
+            .iter()
+            .any(|t| first.starts_with(&format!("- {t}:"))),
+        "{first}"
+    );
+}
+
+#[tokio::test]
+async fn short_principles_stop_at_the_top_eight() {
+    let pool = pool().await;
+    for i in 1..=30 {
+        seed_area_row(&pool, "coding", &format!("p{i:02}"), "short body", false, "2026-11-30T00:00:00+00:00").await;
+    }
+    let block = build_block(&pool, "coding", "anything").await.unwrap();
+    assert_eq!(block.shown_ids.len(), AREA_TOP_N);
+    assert_eq!(block.text.matches("\n- p").count(), 30);
+    assert_eq!(block.text.matches(": short body").count(), AREA_TOP_N);
+}
+
+#[tokio::test]
+async fn permanent_rows_are_ordered_by_exam_gain_then_recency_not_green_rate() {
+    let pool = pool().await;
+    let a = seed_area_row(&pool, "coding", "a", "ba", false, "2026-11-01T00:00:00+00:00").await;
+    let b = seed_area_row(&pool, "coding", "b", "bb", false, "2026-11-02T00:00:00+00:00").await;
+    let c = seed_area_row(&pool, "coding", "c", "bc", false, "2026-11-20T00:00:00+00:00").await;
+    let d = seed_area_row(&pool, "coding", "d", "bd", false, "2026-11-10T00:00:00+00:00").await;
+    exam(&pool, a, 0.8, 0.2).await;
+    exam(&pool, b, 0.6, 0.4).await;
+    sqlx::query("UPDATE knowledge SET green_count = 10, outcome_count = 10 WHERE id = ?")
+        .bind(b)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let block = build_block(&pool, "coding", "x").await.unwrap();
+    assert_eq!(block.shown_ids, vec![a, b, c, d]);
+}
+
+#[tokio::test]
+async fn trial_lines_are_at_most_three_on_their_own_cap_and_marked() {
+    let pool = pool().await;
+    for i in 1..=8 {
+        seed_area_row(&pool, "coding", &format!("p{i:02}"), "short", false, "2026-11-30T00:00:00+00:00").await;
+    }
+    let mut trial = Vec::new();
+    for day in 1..=5 {
+        let at = format!("2026-11-0{day}T00:00:00+00:00");
+        trial.push(seed_area_row(&pool, "coding", &format!("t{day}"), "on probation", true, &at).await);
+    }
+    let block = build_block(&pool, "coding", "x").await.unwrap();
+    assert_eq!(block.shown_ids.len(), AREA_TOP_N + AREA_TRIAL_LINES);
+    assert_eq!(block.text.matches("(on trial) ").count(), 3);
+    assert_eq!(&block.shown_ids[AREA_TOP_N..], &trial[..3]);
+}
+
+#[test]
+fn truncation_never_splits_a_codepoint() {
+    let s = "日本語".repeat(200);
+    let t = truncate_chars(&s, 280);
+    assert!(t.chars().count() <= 280 && t.ends_with('…'));
+    assert_eq!(truncate_chars("short", 280), "short");
+}
+
+#[tokio::test]
+async fn shown_ids_are_recorded_as_run_knowledge_rows_exactly() {
+    let pool = pool().await;
+    for i in 1..=12 {
+        seed_area_row(&pool, "coding", &format!("p{i:02}"), "short", false, "2026-11-30T00:00:00+00:00").await;
+    }
+    let run_id = sqlx::query(
+        "INSERT INTO runs (prompt, status, mode, created_at) VALUES ('p', 'running', 'worktree', 't')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    let block = build_block(&pool, "coding", "x").await.unwrap();
+    let n = record_shown(&pool, run_id, &block.shown_ids).await.unwrap();
+    assert_eq!(n as usize, block.shown_ids.len());
+    let mut got: Vec<i64> =
+        sqlx::query_scalar("SELECT knowledge_id FROM run_knowledge WHERE run_id = ? AND shown = 1")
+            .bind(run_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    got.sort_unstable();
+    let mut want = block.shown_ids.clone();
+    want.sort_unstable();
+    assert_eq!(got, want);
+    assert_eq!(want.len(), AREA_TOP_N, "the index-only titles must have no row");
+}
+
+#[tokio::test]
+async fn a_failing_read_gives_the_empty_block_not_an_error() {
+    let pool = pool().await;
+    pool.close().await;
+    let block = block_for_agent(&pool, "a", "task").await;
+    assert!(block.text.is_empty() && block.shown_ids.is_empty());
+}
+
+#[tokio::test]
+async fn no_area_or_an_unknown_one_gives_the_empty_block() {
+    let pool = pool().await;
+    seed_area_row(&pool, "coding", "p", "body", false, "2026-11-30T00:00:00+00:00").await;
+    insert_agent(&pool, "none", "user").await;
+    insert_agent(&pool, "ghost", "user").await;
+    insert_agent(&pool, "empty", "user").await;
+    sqlx::query("UPDATE agents SET area = 'ghost' WHERE id = 'ghost'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agents SET area = 'research' WHERE id = 'empty'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for id in ["none", "ghost", "empty", "missing"] {
+        let block = block_for_agent(&pool, id, "t").await;
+        assert!(block.text.is_empty() && block.shown_ids.is_empty(), "{id}");
+    }
+}

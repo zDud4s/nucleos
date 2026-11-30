@@ -2617,6 +2617,58 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_specialist_with_no_area_gets_exactly_todays_prompt_and_one_with_an_area_gets_the_block() {
+        let (state, _root) = state_with_root().await;
+        marketing(&state).await;
+        let id = start(&state, "marketing", "write the launch post", None)
+            .await
+            .unwrap();
+        let run = load_run(&state, &id).await;
+        let item = TeamItem {
+            ordinal: 1,
+            round: 0,
+            agent_id: "copywriter".to_owned(),
+            description: "draft the post".to_owned(),
+            state: "pending".to_owned(),
+            run_id: None,
+            output_path: None,
+        };
+
+        let plain = specialist_prompt(&state, &run, "sell the thing", &item).await;
+        assert!(!plain.contains("Craft principles"), "{plain}");
+        assert!(plain.contains("researcher") && plain.contains("send_team_note"));
+
+        for title in ["first rule", "second rule"] {
+            sqlx::query(
+                "INSERT INTO knowledge
+                   (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at)
+                 VALUES ('semantic', 'area', 'coding', 'seed', 'memory', ?, 'do it well', 'active', 0,
+                         '2026-11-30T00:00:00+00:00')",
+            )
+            .bind(title)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+        crate::area::set_agent_area(&state.pool, "copywriter", Some("coding"))
+            .await
+            .unwrap();
+        let (with_area, ids) =
+            specialist_prompt_with_area(&state, &run, "sell the thing", &item).await;
+        assert_eq!(ids.len(), 2);
+        let block_at = with_area.find("Craft principles for your area").unwrap();
+        let dept_at = with_area.find("You are working inside a department").unwrap();
+        assert!(block_at < dept_at, "{with_area}");
+
+        sqlx::query("DELETE FROM knowledge")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let (again, ids) = specialist_prompt_with_area(&state, &run, "sell the thing", &item).await;
+        assert!(!again.contains("Craft principles") && ids.is_empty());
+    }
+
     fn a_lawyer() -> RecruitRequest {
         RecruitRequest {
             name: "Contracts lawyer".to_owned(),
