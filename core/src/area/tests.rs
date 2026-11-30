@@ -12,8 +12,12 @@ async fn migration_seeds_three_areas_and_the_new_tables() {
         .await
         .unwrap();
     assert_eq!(slugs, ["coding", "research", "review"]);
-    for table in ["area_study_queue", "area_exam_tasks", "area_exam_results"] {
-        let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+    for sql in [
+        "SELECT COUNT(*) FROM area_study_queue",
+        "SELECT COUNT(*) FROM area_exam_tasks",
+        "SELECT COUNT(*) FROM area_exam_results",
+    ] {
+        let n: i64 = sqlx::query_scalar(sql)
             .fetch_one(&pool)
             .await
             .unwrap();
