@@ -1748,7 +1748,7 @@ mod tests {
         );
         assert!(
             row.get::<Option<String>, _>("body_text").is_some(),
-            "with retention on, classification keeps the body for the calibration week (§7.2)"
+            "with retention on, classification keeps the body for the calibration week"
         );
         assert!(row.get::<Option<i64>, _>("triage_run_id").is_none());
         assert!(row.get::<Option<String>, _>("triaged_at").is_some());

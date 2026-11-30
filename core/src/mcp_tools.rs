@@ -1306,9 +1306,9 @@ mod tests {
                 "browser_snapshot",
                 "browser_tabs",
             ],
-            "the browser surface changed; spec §6.1a classifies exactly these six verbs, \
+            "the browser surface changed; exactly these six verbs are classified, \
              browser_agent opens a conversation, not a page, and browser_tabs only lists the \
-             owner tabs lent to the caller (spec 2026-11-18)"
+             owner tabs lent to the caller"
         );
     }
 

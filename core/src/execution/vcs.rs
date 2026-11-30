@@ -329,7 +329,7 @@ impl Op {
             // Neither unknown nor deferred: the daemon performs it, and only the daemon asks.
             "revert" => Err(
                 "revert is not something a caller asks for: the daemon's post-merge \
-                 gate queues it when a bisection confirms a culprit (spec 2026-10-05 §6.2)"
+                 gate queues it when a bisection confirms a culprit"
                     .to_owned(),
             ),
             "promote" => Err(

@@ -1705,12 +1705,12 @@ mod tests {
         assert_eq!(
             row.mode,
             mode::AGENT,
-            "the agent starts at the wheel (§3.1 step 2)"
+            "the agent starts at the wheel"
         );
         assert!(row.visible, "a window the person can see, with the panel");
         assert_eq!(
             row.profile_kind, "ephemeral",
-            "the project has no site yet, so the policy's throwaway (§3.6)"
+            "the project has no site yet, so the policy's throwaway"
         );
         assert_eq!(row.run_id, None, "no turn has run yet");
         assert_eq!(row.owner_chat_id.as_deref(), Some(opened.chat_id.as_str()));

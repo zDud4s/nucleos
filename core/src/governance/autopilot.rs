@@ -1424,7 +1424,7 @@ pub mod tests {
         assert_eq!(
             autopilot_judge_mode(&pool, "p").await.unwrap(),
             JudgeMode::Off,
-            "independent of spec A's judge"
+            "independent of the judge"
         );
         assert!(matches!(
             set_project_judge_resolve(&pool, "p", JudgeMode::Enforce).await,
