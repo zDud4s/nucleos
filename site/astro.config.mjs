@@ -21,6 +21,15 @@ export default defineConfig({
         { label: "Use", items: [{ autogenerate: { directory: "use" } }] },
         { label: "Develop", items: [{ autogenerate: { directory: "develop" } }] },
       ],
+      customCss: ["./src/styles/theme.css"],
+      components: {
+        Header: "./src/components/Header.astro",
+        Sidebar: "./src/components/Sidebar.astro",
+        ThemeProvider: "./src/components/ThemeProvider.astro",
+        ThemeSelect: "./src/components/ThemeSelect.astro",
+      },
+      // Synchronous and external (CSP): sets data-theme before the first paint.
+      head: [{ tag: "script", attrs: { src: `${DOCS_BASE}/theme.js` } }],
       plugins: [starlightLinksValidator()],
     }),
     externalizeInline(),

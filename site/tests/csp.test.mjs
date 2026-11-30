@@ -142,3 +142,24 @@ test("both sidebar group labels are present on the label element", () => {
   assert.ok(labels.includes("Use"), `labels: ${labels}`);
   assert.ok(labels.includes("Develop"), `labels: ${labels}`);
 });
+
+test("every page loads /docs/theme.js synchronously in the head, before any stylesheet", () => {
+  const bad = [];
+  for (const [p, html] of pages) {
+    const head = html.slice(0, html.indexOf("</head>"));
+    const tag = head.match(/<script\b[^>]*\bsrc="\/docs\/theme\.js"[^>]*>/);
+    if (!tag || /\b(async|defer|type="module")/.test(tag[0])) bad.push(`${p}: missing or deferred`);
+    else if (head.indexOf("rel=\"stylesheet\"") !== -1 && head.indexOf(tag[0]) > head.indexOf("rel=\"stylesheet\"")) {
+      bad.push(`${p}: after a stylesheet`);
+    }
+  }
+  assert.deepEqual(bad, []);
+});
+
+test("Starlight's own theme persistence is gone, so the URL parameter is the only input", () => {
+  assert.ok(readFileSync(join(out, "theme.js"), "utf8").length > 0);
+  const bad = pages.filter(([, html]) => html.includes("starlight-theme")).map(([p]) => p);
+  assert.deepEqual(bad, []);
+  const scripts = walk(join(out, "_inline"), ".js").filter((f) => readFileSync(f, "utf8").includes("starlight-theme"));
+  assert.deepEqual(scripts, []);
+});

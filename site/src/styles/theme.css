@@ -1,0 +1,91 @@
+/* The docs site wears the shell's design system. Values live in the shell's token files and are
+   only referenced here; `tokens.test.mjs` fails on a copied colour. Dark is the token base and
+   light the `:root[data-theme="light"]` override, selected by /docs/theme.js. */
+@import "../../../shell/src/fonts.css";
+@import "../../../shell/src/tokens.css";
+
+:root,
+:root[data-theme="light"] {
+  --sl-font: var(--font-body);
+  --sl-font-mono: var(--font-mono);
+  --sl-content-width: var(--width-column);
+
+  --sl-text-body: var(--text-md);
+  --sl-text-body-sm: var(--text-sm);
+  --sl-text-code: var(--text-sm);
+  --sl-text-code-sm: var(--text-xs);
+  --sl-text-h1: var(--text-3xl);
+  --sl-text-h2: var(--text-2xl);
+  --sl-text-h3: var(--text-xl);
+  --sl-text-h4: var(--text-lg);
+  --sl-text-h5: var(--text-md);
+
+  --sl-color-white: var(--text);
+  --sl-color-gray-1: var(--text);
+  --sl-color-gray-2: var(--text-muted);
+  --sl-color-gray-3: var(--text-faint);
+  --sl-color-gray-4: var(--border-field);
+  --sl-color-gray-5: var(--border-strong);
+  --sl-color-gray-6: var(--surface-raised);
+  --sl-color-gray-7: var(--surface);
+  --sl-color-black: var(--bg);
+
+  --sl-color-bg: var(--bg);
+  --sl-color-bg-nav: var(--bg);
+  --sl-color-bg-sidebar: var(--surface-rail);
+  --sl-color-bg-inline-code: var(--surface-raised);
+  --sl-color-hairline: var(--border);
+  --sl-color-hairline-light: var(--border);
+  --sl-color-hairline-shade: var(--border-row);
+  --sl-color-backdrop-overlay: var(--scrim);
+  --sl-shadow-sm: var(--shadow-sm);
+  --sl-shadow-md: var(--shadow-md);
+  --sl-shadow-lg: var(--shadow-lg);
+
+  --sl-color-text: var(--text-muted);
+  --sl-color-text-invert: var(--solid-ink);
+
+  /* The accent slots stay neutral: cyan is reserved (DESIGN.md section 2) and is applied below,
+     rule by rule, to links, the wordmark and the current location only. */
+  --sl-color-accent-low: var(--surface-raised);
+  --sl-color-accent: var(--solid);
+  --sl-color-accent-high: var(--text);
+  --sl-color-text-accent: var(--text);
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  font-family: var(--font-display);
+}
+
+:focus-visible {
+  outline-color: var(--focus-ring);
+}
+
+.nav .sidebar-pane {
+  background: var(--surface-rail);
+}
+
+.nav-brand .site-title {
+  font-family: var(--font-display);
+  font-weight: var(--weight-bold);
+  color: var(--accent);
+}
+
+.sl-markdown-content a {
+  color: var(--accent);
+}
+
+.nav a[aria-current="page"] {
+  background: var(--accent-quiet);
+  color: var(--text);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.right-sidebar a[aria-current="true"] {
+  color: var(--accent);
+}
