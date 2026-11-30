@@ -153,3 +153,139 @@ async fn a_refusal_after_the_run_ended_enqueues_a_late_row_but_not_while_live() 
     );
     assert!(!enqueue_team_refusal(&pool, 77).await.unwrap());
 }
+
+fn occ(run: &str, agent: &str, area: &str, fp: &str, kind: OccurrenceKind) -> Occurrence {
+    Occurrence {
+        team_run_id: run.into(),
+        agent_id: agent.into(),
+        area: area.into(),
+        fingerprint: fp.into(),
+        headline: String::new(),
+        kind,
+        evidence_id: String::new(),
+        excerpt: String::new(),
+        target_signature: fp.into(),
+    }
+}
+
+#[test]
+fn two_equal_failures_in_one_run_count_once() {
+    let o = [
+        occ("r1", "a1", "coding", "F", OccurrenceKind::Failure),
+        occ("r1", "a2", "coding", "F", OccurrenceKind::Failure),
+    ];
+    assert!(repeats(&o).is_empty());
+}
+
+#[test]
+fn the_same_failure_in_two_runs_is_a_repeat_with_both_cases() {
+    let o = [
+        occ("r1", "a1", "coding", "F", OccurrenceKind::Failure),
+        occ("r2", "a1", "coding", "F", OccurrenceKind::Failure),
+    ];
+    let r = repeats(&o);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].occurrences.len(), 2);
+}
+
+#[test]
+fn one_refusal_and_one_failure_with_the_same_signature_in_two_runs_count_as_two() {
+    let o = [
+        occ("r1", "a1", "coding", "F", OccurrenceKind::Refusal),
+        occ("r2", "a1", "coding", "F", OccurrenceKind::Failure),
+    ];
+    assert_eq!(repeats(&o).len(), 1);
+}
+
+#[test]
+fn the_same_signature_in_two_different_areas_is_two_isolated_errors() {
+    let o = [
+        occ("r1", "a1", "coding", "F", OccurrenceKind::Failure),
+        occ("r2", "b1", "review", "F", OccurrenceKind::Failure),
+    ];
+    assert!(repeats(&o).is_empty());
+}
+
+#[test]
+fn an_isolated_error_yields_nothing() {
+    assert!(repeats(&[occ("r1", "a1", "coding", "F", OccurrenceKind::Failure)]).is_empty());
+}
+
+async fn set_item_run(pool: &SqlitePool, team_run_id: &str, ordinal: i64, status: &str, stderr: &str) {
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO runs (prompt, status, created_at, stdout, stderr)
+         VALUES ('p', ?, '2026-11-20T00:00:00+00:00', '', ?) RETURNING id",
+    )
+    .bind(status)
+    .bind(stderr)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE team_items SET state = 'failed', run_id = ? WHERE team_run_id = ? AND ordinal = ?",
+    )
+    .bind(id)
+    .bind(team_run_id)
+    .bind(ordinal)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn reject_action(pool: &SqlitePool, team_run_id: &str, ordinal: Option<i64>, kind: &str, n: i64) {
+    seed_action(pool, team_run_id, ordinal, kind, n).await;
+    sqlx::query("UPDATE team_actions SET state = 'failed', error = 'rejected' WHERE proposal_id = ?")
+        .bind(n)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn finish_at(pool: &SqlitePool, team_run_id: &str, at: chrono::DateTime<chrono::Utc>) {
+    sqlx::query("UPDATE team_runs SET finished_at = ? WHERE id = ?")
+        .bind(at.to_rfc3339())
+        .bind(team_run_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn gather_reads_failed_items_and_refusals_but_not_cancelled_runs_or_director_actions() {
+    let pool = crate::testdb::fresh_pool().await;
+    let now = chrono::Utc::now();
+    seed_run(
+        &pool,
+        "r1",
+        "failed",
+        &[
+            (1, "c1", Some("coding")),
+            (2, "c2", Some("coding")),
+            (3, "n1", None),
+        ],
+    )
+    .await;
+    finish_at(&pool, "r1", now).await;
+    set_item_run(&pool, "r1", 1, "failed", "error: boom 12").await;
+    set_item_run(&pool, "r1", 2, "cancelled", "error: killed").await;
+    set_item_run(&pool, "r1", 3, "failed", "error: no area").await;
+    reject_action(&pool, "r1", Some(1), "send_email", 1).await;
+    reject_action(&pool, "r1", None, "send_email", 2).await;
+
+    seed_run(&pool, "r0", "failed", &[(1, "c3", Some("coding"))]).await;
+    finish_at(&pool, "r0", now - chrono::Duration::days(100)).await;
+    set_item_run(&pool, "r0", 1, "failed", "error: boom 12").await;
+
+    let got = gather_occurrences(&pool, now).await.unwrap();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|o| o.area == "coding" && o.team_run_id == "r1"));
+    let refusal = got.iter().find(|o| o.kind == OccurrenceKind::Refusal).unwrap();
+    assert_eq!(
+        refusal.fingerprint,
+        crate::knowledge::failure_signature(&refusal_text("send_email"))
+            .unwrap()
+            .fingerprint
+    );
+    assert_eq!(refusal.target_signature, "refused:send_email");
+    assert!(got.iter().any(|o| o.kind == OccurrenceKind::Failure));
+}
