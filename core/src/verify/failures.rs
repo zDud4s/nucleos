@@ -1,4 +1,4 @@
-//! Per-test failure ids, read from a runner's output (task-claims spec 2026-10-22, section 3 Verify).
+//! Per-test failure ids, read from a runner's output.
 //!
 //! `verify_runs` keeps a 4000-character tail, which cannot say *which* tests failed. The executor
 //! therefore runs [`extract`] on the full output (up to 1 MiB, `gate::GATE_OUTPUT_CAP`) before that
@@ -555,7 +555,7 @@ mod tests {
         );
     }
 
-    /// S6: a gate whose output passed the 1 MiB cap keeps its tail, and nextest's closing recap and
+    /// A gate whose output passed the 1 MiB cap keeps its tail, and nextest's closing recap and
     /// summary live there, so the ids are still read.
     #[test]
     fn nextest_and_pytest_recaps_survive_a_truncated_head() {

@@ -29,11 +29,11 @@ pub enum Caller {
     Probe,
 }
 
-/// The post-merge gate runs the whole gate as one unit: run 86 took 1746 s and run 83 was cut at
-/// the 1800 s default, so this is about twice the observed time.
+/// The post-merge gate runs the whole gate as one unit that can take ~1750 s, past the 1800 s
+/// default's margin, so this is about twice the observed time.
 pub const POSTGATE_UNIT_TIMEOUT: Duration = Duration::from_secs(3600);
 
-/// What a daemon gate asks of the queue beyond who it is (autonomy-trees spec A7).
+/// What a daemon gate asks of the queue beyond who it is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GateTerms {
     /// The gate re-measures a fix of a red: served before the gate of a new branch.
@@ -82,7 +82,7 @@ impl Caller {
         }
     }
 
-    /// A person waiting at the keyboard goes ahead of an autonomous run (spec, "Prioridades").
+    /// A person waiting at the keyboard goes ahead of an autonomous run.
     pub fn priority(self) -> i64 {
         match self {
             Caller::Merge(_) => PRIORITY_AUTONOMOUS,

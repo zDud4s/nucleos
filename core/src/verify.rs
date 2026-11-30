@@ -1,11 +1,11 @@
 //! `verify` / `verify_status`: the daemon verifies a worktree on a caller's behalf.
 //!
-//! Spec `2026-10-05-selecao-de-testes-design.md`, F2a-2. A caller names a kind (`check`/`test`)
-//! and a scope (`own`/`scope`/`full`); this module resolves which worktree and base that means,
-//! asks the pure planner (`verify_plan`) which units to run, answers what it can from the green
-//! cache (`verify_store`), queues the rest on the executor (`verify_exec`), and hands back a
-//! ticket. The ticket's live state is always derived from `verify_runs`, never stored, so a
-//! status read can never disagree with what the executor actually did.
+//! A caller names a kind (`check`/`test`) and a scope (`own`/`scope`/`full`); this module resolves
+//! which worktree and base that means, asks the pure planner (`verify_plan`) which units to run,
+//! answers what it can from the green cache (`verify_store`), queues the rest on the executor
+//! (`verify_exec`), and hands back a ticket. The ticket's live state is always derived from
+//! `verify_runs`, never stored, so a status read can never disagree with what the executor
+//! actually did.
 
 pub mod batch;
 pub mod bisect;
@@ -91,8 +91,7 @@ const WAIT_POLL: Duration = Duration::from_millis(250);
 /// How long `POST /verify` and `POST /verify/status` hold a caller that asked to wait.
 ///
 /// Short on purpose: the verdict of a ticket is pushed when it is done (see `wake.rs`), so a
-/// caller no longer needs a long hold to avoid polling. `vcs::DEFAULT_WAIT` keeps bounding vcs
-/// ticket waits only.
+/// caller needs no long hold to avoid polling. `vcs::DEFAULT_WAIT` bounds vcs ticket waits only.
 pub const HOLD: Duration = Duration::from_secs(5);
 
 fn yes() -> bool {
@@ -114,7 +113,7 @@ pub struct VerifyArgs {
     pub base: Option<String>,
     #[serde(default = "yes")]
     pub wait: bool,
-    /// F3-13: the daemon picks the base itself, from the post-merge gate's state for the project's
+    /// The daemon picks the base itself, from the post-merge gate's state for the project's
     /// land target (`cover_base`), so a green run over it can stand as evidence for the tip it
     /// measured. Only a `test`/`scope` request with no `base` and no `files`, over a clean
     /// worktree whose map is the root's, may ask for it; anything else is refused before a row or
@@ -255,7 +254,7 @@ pub async fn submit(
 /// narrow it, as they narrow a session's own run, so a branch touching one filtered module runs
 /// that module's tests instead of its whole group. The tree's own land still measures every group
 /// whole, so the narrowed run only has to tell the branch's own break early. A narrowed run is no
-/// evidence that a tree is green: it records no measured tree (F3-12). Anything else is refused
+/// evidence that a tree is green: it records no measured tree. Anything else is refused
 /// before a row exists.
 pub async fn submit_narrowed(
     executor: &Arc<Executor>,
@@ -352,7 +351,7 @@ async fn submit_with(
     let (root, project_id) =
         resolve_worktree(pool, caller, args.worktree.as_deref(), deadline).await?;
 
-    // F3-13: `cover` only narrows what F3-12's evidence rules accept; it never widens them.
+    // `cover` only narrows what the evidence rules accept; it never widens them.
     if args.cover
         && (args.kind != Kind::Test
             || args.scope != ScopeArg::Scope
@@ -364,7 +363,7 @@ async fn submit_with(
         ));
     }
 
-    // F3-12: read before anything else is, so the tree is the one the plan below is made from. An
+    // Read before anything else is, so the tree is the one the plan below is made from. An
     // error is no tree; it never fails the request.
     let submitted_tree = if args.kind == Kind::Test && args.scope == ScopeArg::Scope {
         match clean_tree(&root, deadline).await {
@@ -392,12 +391,12 @@ async fn submit_with(
             .map_err(internal)?
     };
 
-    // F3-12: the map the plan is built from must be the root's at this moment, not only when the
+    // The map the plan is built from must be the root's at this moment, not only when the
     // ticket ends. Untrusted here means no tree is held, so `confirm_measured_tree` never runs.
     let map_trusted = submitted_tree.is_some()
         && matches!(map, MapState::Valid(_))
         && map_trusted_now(pool, &project_id, &root).await;
-    // F3-13: a cover request is worth nothing without a tree to record, so it is refused here,
+    // A cover request is worth nothing without a tree to record, so it is refused here,
     // before any row exists, rather than run and then not count.
     if args.cover && submitted_tree.is_none() {
         return Err(VerifyError::Unprocessable(
@@ -809,9 +808,8 @@ async fn submit_with(
 }
 
 /// Records, once request `id`'s ticket is done, the tree its `test`/`scope` run measured, and only
-/// when the daemon can vouch that it measured that tree (F3-12, decision 2): the worktree was
-/// clean when the request was submitted (`submitted`), is clean now with the very same tree, and
-/// its test map is the one the project's root holds (`job::map_is_trusted`) — so what the groups
+/// when the daemon can vouch that it measured that tree: the worktree was clean when the request
+/// was submitted (`submitted`), is clean now with the very same tree, and its test map is the one the project's root holds (`job::map_is_trusted`) — so what the groups
 /// ran is what the root's map says they run, not something the worktree wrote for itself.
 ///
 /// Writes only on success; any failure or doubt leaves `measured_tree` NULL, and a NULL never
@@ -2703,7 +2701,7 @@ tests:
         assert_eq!(priority, PRIORITY_AUTONOMOUS);
     }
 
-    // F3-12 (decision 2): `verify_requests.measured_tree` is the daemon's record of the exact tree
+    // `verify_requests.measured_tree` is the daemon's record of the exact tree
     // a `test`/`scope` request measured, written only from a clean worktree whose tree and map did
     // not move while the ticket ran.
 
@@ -2876,7 +2874,7 @@ tests:
         assert_nothing_recorded(&f.pool, id).await;
     }
 
-    // F3-13: `cover` asks the daemon to choose the base itself, from the post-merge gate's state,
+    // `cover` asks the daemon to choose the base itself, from the post-merge gate's state,
     // so a green run over it can be taken as evidence for the tip it was measured against.
 
     /// Marks `sha` as the post-merge gate's last full green on `main`.
@@ -3112,7 +3110,7 @@ tests:
         );
     }
 
-    // F3-12 (decisions 4 and 9): a passed `test`/`scope` request covers the tree it recorded, but
+    // A passed `test`/`scope` request covers the tree it recorded, but
     // only from a base the caller lists, and only when it ran something and nothing failed.
 
     #[tokio::test]
@@ -3226,7 +3224,7 @@ tests:
         assert!(evidence.is_none(), "{evidence:?}");
     }
 
-    // ---- task claims: a red that belongs to the master incident (chunk 4 Task 4) ----------------
+    // ---- task claims: a red that belongs to the master incident ----------------
 
     use crate::task_claims::TaskKey;
 
@@ -3831,7 +3829,7 @@ tests:
         ));
     }
 
-    // ---- task claims: case 2, suspect groups and the single proof (chunk 4 Task 5) -----------------
+    // ---- task claims: case 2, suspect groups and the single proof -----------------
 
     use crate::task_claims::Status as ClaimStatus;
     use crate::task_claims::store as claims;
@@ -3911,7 +3909,7 @@ tests:
         assert_eq!(requested_by, verify_runs::REQUESTED_BY_PROBE);
     }
 
-    // ---- case 2 end to end (spec section 5: "Verify") ------------------------------------------------
+    // ---- case 2 end to end ------------------------------------------------
 
     /// Probe worktrees go under a space-free temp root, as the postgate worktree tests do. The root
     /// is a keyed override for this fixture's own project root, so no test blocks another. Field
