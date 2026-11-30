@@ -43,6 +43,7 @@ use super::no_change::parked_as_no_change;
 use super::open::{FIX_PREFIX, relaunch_node, run_is_live};
 use super::relaunch::{budget_refusal, refusal_question};
 use super::rescue;
+use super::retry;
 use super::store::{self, TreeJob};
 use crate::execution::git_exec::OPERATION_TIMEOUT;
 use crate::execution::vcs::{Origin, ResolvedRepo, resolve_repo};
@@ -726,8 +727,33 @@ async fn red(
         return persist(pool, job).await;
     }
 
+    // A red the machine caused (broker exit 75/76, pool timeout) measured nothing about the code
+    // (spec G2): no fix and no rescue is spent. It gates again after a backoff, and past the cap
+    // the branch is parked with an explicit infrastructure reason.
+    {
+        let held = job
+            .manifest
+            .branches
+            .get_mut(name)
+            .ok_or("branch vanished")?;
+        match retry::infra_red_step(name, &mut held.extra, &findings) {
+            retry::InfraRed::Real => {}
+            retry::InfraRed::Retry => {
+                apply_transition(held, "fixing").map_err(|e| e.to_string())?;
+                return persist(pool, job).await;
+            }
+            retry::InfraRed::Park(question) => {
+                parks.push((node, question));
+                return persist(pool, job).await;
+            }
+        }
+    }
+
     // A rustfmt-only red is deterministic: the daemon formats the branch itself and re-gates the new
     // HEAD (next tick, `at_work` sees the finished run). No leaf run, so no fix is counted.
+    let Some(branch) = job.manifest.branches.get(name) else {
+        return Ok(());
+    };
     let heal_ctx = super::checkpoint_ctx::for_branch(job, name, false);
     if autofmt::heal_red(branch, &findings, &heal_ctx).await {
         let held = job
@@ -1167,8 +1193,8 @@ pub(super) mod tests {
     use crate::tree_job::node_run;
     use crate::tree_job::open::{self, StoredLaunch};
     use crate::tree_job::retry::{
-        GATE_ATTEMPTS, GATE_FAILURES, LAND_ATTEMPTS, LAND_ATTEMPTS_KEY, LAND_ESCALATED_REQUEST,
-        LAND_ESCALATED_SINCE, gate_backing_off,
+        GATE_ATTEMPTS, GATE_FAILURES, GATE_LOAD_WAITED_SECS, GATE_LOAD_WAITS, LAND_ATTEMPTS,
+        LAND_ATTEMPTS_KEY, LAND_ESCALATED_REQUEST, LAND_ESCALATED_SINCE, gate_backing_off,
     };
     use crate::tree_job::store::{self, TreeJob};
     use crate::work_nodes;
@@ -2266,6 +2292,108 @@ pub(super) mod tests {
             question.contains(&format!("boom-{}-end", cap + 2)),
             "{question:?}"
         );
+    }
+
+    const BROKER_RED: &str = "the broker gave up its queue wait (exit 75)";
+
+    #[tokio::test]
+    async fn an_infrastructure_red_spends_no_fix_and_no_rescue_and_gates_again_after_a_backoff() {
+        const JOB: &str = "drv-infra-red";
+        const NODE: &str = "api-node";
+        let fx = Fixture::new().await;
+        gated_job(&fx, JOB, NODE).await;
+        fx.save_launch(NODE).await;
+        let gate = FakeGate::answering(vec![red(BROKER_RED), red("failure: boom-real-end")]);
+
+        // More infra reds than the fix cap would allow: none of them is a fix or the rescue.
+        fx.tick(JOB, &gate).await;
+        wait_calls(&gate, 1).await;
+        fx.wait_branch_state(JOB, "api", "red").await;
+        fx.tick(JOB, &gate).await;
+
+        let held = fx.branch(JOB, "api").await;
+        assert_eq!(held.state, "fixing", "it gates again, it is not parked");
+        assert_eq!(fx.launches(NODE, "fix-").await, 0, "no fix was spent");
+        assert_eq!(fx.launches(NODE, "rescue-").await, 0, "no rescue was spent");
+        assert_eq!(held.extra.get(GATE_LOAD_WAITS), Some(&json!(1)));
+        assert!(gate_backing_off(&held.extra), "a backoff is stamped");
+        assert!(fx.open_questions(JOB, NODE).await.is_empty());
+
+        // Inside the backoff it does not gate; after it, it gates again.
+        fx.tick(JOB, &gate).await;
+        assert_eq!(gate.calls().len(), 1, "gated inside the backoff");
+        skip_gate_backoff(&fx, JOB, "api").await;
+        fx.tick(JOB, &gate).await;
+        wait_calls(&gate, 2).await;
+        fx.wait_branch_state(JOB, "api", "red").await;
+
+        // The second red is a real one: the fix ladder applies as ever.
+        fx.tick(JOB, &gate).await;
+        assert_eq!(fx.launches(NODE, "fix-").await, 1, "a real red is fixed");
+        assert!(
+            fx.prompt_of(fx.current_run(NODE).await)
+                .await
+                .contains("boom-real-end")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_infrastructure_red_that_persists_past_the_cap_parks_with_an_infra_reason() {
+        const JOB: &str = "drv-infra-cap";
+        const NODE: &str = "api-node";
+        let fx = Fixture::new().await;
+        let mut branch = code_branch("api", "building", Some(NODE));
+        branch.extra.insert(
+            GATE_LOAD_WAITED_SECS.to_owned(),
+            json!(crate::tree_job::retry::GATE_LOAD_CAP_SECS - 1),
+        );
+        fx.seed_job(JOB, vec![branch], None).await;
+        fx.add_node(JOB, NODE, "orchestrator").await;
+        fx.run_ended(NODE, Some("done")).await;
+        fx.save_launch(NODE).await;
+        let gate = FakeGate::answering(vec![red(BROKER_RED)]);
+
+        fx.tick(JOB, &gate).await;
+        wait_calls(&gate, 1).await;
+        fx.wait_branch_state(JOB, "api", "red").await;
+        fx.tick(JOB, &gate).await;
+
+        assert_eq!(fx.branch(JOB, "api").await.state, "parked");
+        let questions = fx.open_questions(JOB, NODE).await;
+        assert_eq!(questions.len(), 1, "the owner is asked once: {questions:?}");
+        assert!(
+            questions[0].starts_with("Infrastructure"),
+            "{:?}",
+            questions[0]
+        );
+        assert!(questions[0].contains(BROKER_RED), "{:?}", questions[0]);
+        assert_eq!(fx.launches(NODE, "fix-").await, 0);
+        assert_eq!(fx.launches(NODE, "rescue-").await, 0);
+        let parked = fx.branch(JOB, "api").await;
+        assert!(!parked.extra.contains_key(GATE_LOAD_WAITED_SECS));
+    }
+
+    #[tokio::test]
+    async fn a_real_red_is_fixed_as_before_and_never_counts_as_infrastructure() {
+        const JOB: &str = "drv-real-red";
+        const NODE: &str = "api-node";
+        let fx = Fixture::new().await;
+        gated_job(&fx, JOB, NODE).await;
+        fx.save_launch(NODE).await;
+        let gate = FakeGate::answering(vec![red(&format!(
+            "error[E0308]: mismatched types\n{BROKER_RED}"
+        ))]);
+
+        fx.tick(JOB, &gate).await;
+        wait_calls(&gate, 1).await;
+        fx.wait_branch_state(JOB, "api", "red").await;
+        fx.tick(JOB, &gate).await;
+
+        let held = fx.branch(JOB, "api").await;
+        assert_eq!(held.state, "fixing");
+        assert_eq!(fx.launches(NODE, "fix-").await, 1, "the fix is spent");
+        assert!(!held.extra.contains_key(GATE_LOAD_WAITS));
+        assert!(!gate_backing_off(&held.extra));
     }
 
     /// Drives `api` through the ladder's fix retries, a rescue run, then one more red gate that parks it on the

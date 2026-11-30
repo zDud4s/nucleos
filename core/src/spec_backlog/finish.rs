@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Mutex, PoisonError};
 use std::task::Poll;
+use std::time::Duration;
 
 use rand::RngExt;
 use sqlx::SqlitePool;
@@ -486,6 +487,47 @@ fn only_doubts_left(report: &AuditReport) -> Option<usize> {
     (doubts > 0).then_some(doubts)
 }
 
+/// Waits on the tries of one tree wait that may hit infrastructure before the spec is parked (spec G2).
+const INFRA_WAIT_ATTEMPTS: u32 = 4;
+/// The first pause between those tries; each next one is three times longer (5 s, 15 s, 45 s).
+#[cfg(not(test))]
+const INFRA_WAIT_BASE: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const INFRA_WAIT_BASE: Duration = Duration::from_millis(1);
+
+/// Whether a wait's error says the machine failed (a DB pool timeout, a locked database), not that
+/// the tree cannot be waited on.
+fn is_infra_error(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    [
+        "pool timed out",
+        "database is locked",
+        "infrastructure failure",
+    ]
+    .iter()
+    .any(|marker| reason.contains(marker))
+}
+
+/// `wait_tree`, repeated with a growing pause while it fails on infrastructure, up to
+/// [`INFRA_WAIT_ATTEMPTS`] tries in all. Any other answer is returned at once.
+async fn wait_tree_retrying(
+    launcher: &dyn TreeLauncher,
+    tree_id: &str,
+) -> Result<TreeOutcome, String> {
+    let mut pause = INFRA_WAIT_BASE;
+    let mut attempt = 1;
+    loop {
+        match launcher.wait_tree(tree_id).await {
+            Err(reason) if is_infra_error(&reason) && attempt < INFRA_WAIT_ATTEMPTS => {
+                tokio::time::sleep(pause).await;
+                pause *= 3;
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// One spec, start to end: up to `max_rounds` trees, each followed by an audit.
 async fn drive_spec(
     pool: &SqlitePool,
@@ -512,13 +554,35 @@ async fn drive_spec(
             {
                 return Ok(SpecRun::ended(trees, true));
             }
-            match launcher.wait_tree(&tree_id).await {
+            match wait_tree_retrying(launcher, &tree_id).await {
                 // No tree and no accepted launch: a crash fell between recording the id and
                 // creating the tree. Nothing vanished, so the same id is launched again (the
                 // launcher replays an id it already has instead of making a second tree).
                 Err(_) if !spec.tree_launched => {
                     relaunch = Some(tree_id);
                     None
+                }
+                // The machine, not the tree, failed the wait (a DB pool timeout): the spec is not
+                // handed to the owner for good. It stays `in_progress` with its tree id and an
+                // explicit infrastructure reason, and the next pass adopts the tree again.
+                Err(reason) if is_infra_error(&reason) => {
+                    tracing::warn!(spec = %spec.id, %tree_id, %reason, "waiting on the tree hit infrastructure");
+                    store::set_status(
+                        pool,
+                        &spec.id,
+                        SpecStatus::InProgress,
+                        Some(&format!(
+                            "infrastructure: waiting on tree {tree_id} failed {} times in a row \
+                             ({reason}); parked, retried on the next pass",
+                            INFRA_WAIT_ATTEMPTS
+                        )),
+                    )
+                    .await?;
+                    return Ok(SpecRun {
+                        trees,
+                        finished: false,
+                        postponed: true,
+                    });
                 }
                 Err(reason) => {
                     mark_needs_owner(
@@ -1191,6 +1255,8 @@ mod tests {
         requests: Mutex<Vec<TreeRequest>>,
         waited_tree_ids: Mutex<Vec<String>>,
         wait_outcomes: Mutex<BTreeMap<String, Result<TreeOutcome, String>>>,
+        /// `tree_id -> (waits that still fail, their error)`, tried before `wait_outcomes`.
+        wait_failures: Mutex<BTreeMap<String, (usize, String)>>,
         free_disk_bytes: AtomicUsize,
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
@@ -1208,6 +1274,7 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
                 waited_tree_ids: Mutex::new(Vec::new()),
                 wait_outcomes: Mutex::new(BTreeMap::new()),
+                wait_failures: Mutex::new(BTreeMap::new()),
                 free_disk_bytes: AtomicUsize::new(usize::MAX),
                 in_flight: AtomicUsize::new(0),
                 max_in_flight: AtomicUsize::new(0),
@@ -1231,6 +1298,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(tree_id.to_owned(), result);
+        }
+
+        fn wait_fails_times(&self, tree_id: &str, times: usize, error: &str) {
+            self.wait_failures
+                .lock()
+                .unwrap()
+                .insert(tree_id.to_owned(), (times, error.to_owned()));
         }
 
         fn waited_tree_ids(&self) -> Vec<String> {
@@ -1275,6 +1349,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(tree_id.to_owned());
+            if let Some((left, error)) = self.wait_failures.lock().unwrap().get_mut(tree_id)
+                && *left > 0
+            {
+                *left -= 1;
+                return Err(error.clone());
+            }
             self.wait_outcomes
                 .lock()
                 .unwrap()
@@ -2881,6 +2961,125 @@ mod tests {
             reason.contains("does not exist"),
             "the reason states the missing-tree fact"
         );
+    }
+
+    async fn adopted_launched_spec(pool: &SqlitePool, name: &str, tree: &str) -> String {
+        let id = add_spec(pool, name, SpecStatus::Extracted).await;
+        store::set_status(pool, &id, SpecStatus::InProgress, None)
+            .await
+            .unwrap();
+        store::set_tree_id(pool, &id, tree).await.unwrap();
+        store::set_tree_launched(pool, &id).await.unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn a_pool_timeout_on_the_wait_is_retried_and_does_not_need_the_owner() {
+        let pool = crate::testdb::fresh_pool().await;
+        let tree = "tree-pool-blip";
+        let id = adopted_launched_spec(&pool, "pool-blip", tree).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        launcher.wait_fails_times(
+            tree,
+            INFRA_WAIT_ATTEMPTS as usize - 1,
+            "pool timed out while waiting for an open connection",
+        );
+        let prep = FakePreparer::new(&pool, &log, &[&id]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &cfg(),
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert!(report.needs_owner.is_empty(), "{:?}", report.needs_owner);
+        assert_eq!(
+            launcher.waited_tree_ids().len(),
+            INFRA_WAIT_ATTEMPTS as usize,
+            "retried until the wait answered"
+        );
+        assert_eq!(
+            launcher.requests().len(),
+            0,
+            "the tree is adopted, not replaced"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pool_timeout_that_persists_parks_with_an_infra_reason_not_needs_owner() {
+        let pool = crate::testdb::fresh_pool().await;
+        let tree = "tree-pool-down";
+        let id = adopted_launched_spec(&pool, "pool-down", tree).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        launcher.wait_fails_times(
+            tree,
+            1000,
+            "pool timed out while waiting for an open connection",
+        );
+        let prep = FakePreparer::new(&pool, &log, &[]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &cfg(),
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert!(report.needs_owner.is_empty(), "{:?}", report.needs_owner);
+        assert_eq!(
+            launcher.waited_tree_ids().len(),
+            INFRA_WAIT_ATTEMPTS as usize,
+            "the retry is capped"
+        );
+        let spec = store::get_spec(&pool, &id).await.unwrap().unwrap();
+        assert_eq!(
+            spec.status,
+            SpecStatus::InProgress,
+            "not a permanent needs_owner"
+        );
+        let reason = spec.status_reason.unwrap_or_default();
+        assert!(reason.starts_with("infrastructure:"), "{reason}");
+        assert!(reason.contains(tree), "{reason}");
+        assert_eq!(launcher.requests().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_real_wait_error_is_not_retried_and_still_needs_the_owner() {
+        let pool = crate::testdb::fresh_pool().await;
+        let tree = "tree-real-gone";
+        let id = adopted_launched_spec(&pool, "real-gone", tree).await;
+        let log = Log::default();
+        let launcher = FakeLauncher::new(&log);
+        launcher.wait_result(tree, Err("tree does not exist".to_owned()));
+        let prep = FakePreparer::new(&pool, &log, &[]);
+
+        let report = finish_with(
+            &pool,
+            &FinishDeps {
+                launcher: &launcher,
+                preparer: &prep,
+            },
+            &cfg(),
+            scope_all(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.needs_owner, vec![id]);
+        assert_eq!(launcher.waited_tree_ids().len(), 1);
     }
 
     // ---- Fix I: "launched" is durable ---------------------------------------------------------------
