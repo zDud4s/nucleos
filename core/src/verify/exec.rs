@@ -116,6 +116,29 @@ fn is_broker_queue_timeout(outcome: &ArgvOutcome) -> bool {
         && outcome.exit_code == Some(BROKER_QUEUE_TIMEOUT_EXIT)
 }
 
+/// The exit code `scripts/heavy.py` returns when the wrapped command stopped using CPU and was
+/// killed. Keep in step with `EXIT_STALLED` in `scripts/heavy.py`.
+pub const BROKER_STALLED_EXIT: i32 = 76;
+
+/// Why a finished unit is "not measured" (the machine, not the code, ended it): the broker gave up
+/// its queue wait (exit 75) or killed a stalled command (exit 76). Recognised only behind a broker
+/// and only by its exit code; a failing test (any other code) is never not-measured, and neither
+/// is a timeout or a spawn error. `None` for everything else.
+pub(crate) fn not_measured_reason(outcome: &ArgvOutcome, via_broker: bool) -> Option<String> {
+    if !via_broker || outcome.timed_out || outcome.error.is_some() {
+        return None;
+    }
+    match outcome.exit_code {
+        Some(BROKER_QUEUE_TIMEOUT_EXIT) => {
+            Some("the broker gave up its queue wait (exit 75)".to_owned())
+        }
+        Some(BROKER_STALLED_EXIT) => {
+            Some("the broker killed a stalled command (exit 76)".to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// How a finished process maps onto a row's status and exit code. `via_broker` says the argv
 /// ran behind the heavy-command broker prefix.
 fn status_of(outcome: &ArgvOutcome, via_broker: bool) -> (&'static str, Option<i64>) {
@@ -140,10 +163,9 @@ fn status_of(outcome: &ArgvOutcome, via_broker: bool) -> (&'static str, Option<i
         // Ticket #416: the broker giving up its queue wait ran nothing, so the unit is errored.
         // `failed` would be cached by `prior_run`, and every later run at the same fingerprint
         // would answer "already ended failed" without compiling anything.
-        Some(BROKER_QUEUE_TIMEOUT_EXIT) if via_broker => (
-            verify_runs::STATUS_ERRORED,
-            Some(i64::from(BROKER_QUEUE_TIMEOUT_EXIT)),
-        ),
+        Some(code) if not_measured_reason(outcome, via_broker).is_some() => {
+            (verify_runs::STATUS_ERRORED, Some(i64::from(code)))
+        }
         Some(code) => (verify_runs::STATUS_FAILED, Some(i64::from(code))),
         None => (verify_runs::STATUS_ERRORED, None),
     }
@@ -1056,7 +1078,11 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
         }
     }
     let (status, exit_code) = status_of(&outcome, via_broker);
-    let tail = tail_of(&outcome);
+    let mut tail = tail_of(&outcome);
+    if let Some(reason) = not_measured_reason(&outcome, via_broker) {
+        // Said at the end: a row keeps only the last characters of its tail.
+        tail = crate::verify::store::with_not_measured_mark(&tail, &reason);
+    }
     tracing::info!(
         id = claimed.id,
         status,
@@ -1651,6 +1677,38 @@ mod tests {
             ),
             (verify_runs::STATUS_FAILED, Some(75))
         );
+    }
+
+    #[test]
+    fn broker_exit_75_and_76_are_not_measured_and_a_real_red_is_not() {
+        for code in [BROKER_QUEUE_TIMEOUT_EXIT, BROKER_STALLED_EXIT] {
+            let o = outcome(Some(code), false, None);
+            assert!(not_measured_reason(&o, true).is_some(), "{code}");
+            assert_eq!(
+                status_of(&o, true),
+                (verify_runs::STATUS_ERRORED, Some(i64::from(code)))
+            );
+            // Without a broker the exit is the program's own: a verdict.
+            assert!(not_measured_reason(&o, false).is_none());
+        }
+        // A failing test, a timeout and a pass are never not-measured.
+        for o in [
+            outcome(Some(1), false, None),
+            outcome(Some(101), false, None),
+            outcome(Some(0), false, None),
+            outcome(Some(75), true, None),
+        ] {
+            assert!(not_measured_reason(&o, true).is_none());
+        }
+        assert_eq!(
+            status_of(&outcome(Some(101), false, None), true),
+            (verify_runs::STATUS_FAILED, Some(101))
+        );
+        let tail = crate::verify::store::with_not_measured_mark("out", "r");
+        assert!(crate::verify::store::is_not_measured(
+            verify_runs::STATUS_ERRORED,
+            Some(&tail)
+        ));
     }
 
     #[test]
