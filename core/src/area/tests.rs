@@ -113,12 +113,14 @@ async fn the_backfill_statements_set_the_area_of_package_agents_by_package_ref_p
 
 async fn insert_agent(pool: &SqlitePool, id: &str, source: &str) {
     sqlx::query(
-        "INSERT INTO agents (id, name, speciality, prompt, engine, capabilities, source, created_at, updated_at)
-         VALUES (?, ?, 's', 'p', NULL, '[]', ?, 't', 't')",
+        "INSERT INTO agents
+           (id, name, speciality, prompt, engine, capabilities, source, package_ref, created_at, updated_at)
+         VALUES (?, ?, 's', 'p', NULL, '[]', ?, ?, 't', 't')",
     )
     .bind(id)
     .bind(id)
     .bind(source)
+    .bind((source == "package").then(|| format!("pkg/{id}")))
     .execute(pool)
     .await
     .unwrap();
@@ -162,7 +164,7 @@ impl crate::embed::Embedder for Stub {
 async fn area_of_is_none_for_null_unknown_agent_and_deleted_area() {
     let pool = pool().await;
     assert_eq!(area_of(&pool, "nobody").await.unwrap(), None);
-    insert_agent(&pool, "a", "owner").await;
+    insert_agent(&pool, "a", "user").await;
     assert_eq!(area_of(&pool, "a").await.unwrap(), None);
     sqlx::query("UPDATE agents SET area = 'ghost' WHERE id = 'a'")
         .execute(&pool)
@@ -213,7 +215,7 @@ async fn set_agent_area_checks_both_ends() {
         set_agent_area(&pool, "nobody", Some("coding")).await,
         Err(SetAreaError::NoSuchAgent)
     ));
-    insert_agent(&pool, "a", "owner").await;
+    insert_agent(&pool, "a", "user").await;
     assert!(matches!(
         set_agent_area(&pool, "a", Some("ghost")).await,
         Err(SetAreaError::NoSuchArea)
