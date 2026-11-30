@@ -551,7 +551,7 @@ describe("RunDetail — why it stopped", () => {
     // Scoped to this panel and not to the page. "Exit code" is also a label in
     // the facts panel above, so a bare `queryByText` here asserts something
     // about a block this test is not about — and fails for a reason that has
-    // nothing to do with §9. Found by writing it the loose way first.
+    // nothing to do with this block.
     const panel = screen.getByText("Why it stopped").closest("section");
     expect(panel).not.toBeNull();
     expect(within(panel as HTMLElement).queryByText(/silence ceiling/)).toBeNull();
