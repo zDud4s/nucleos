@@ -176,5 +176,8 @@ pub async fn add_task(pool: &SqlitePool, area: &str, t: &NewTask) -> sqlx::Resul
     Ok(Some(id))
 }
 
+mod coding;
+pub use coding::*;
+
 #[cfg(test)]
 mod tests;
