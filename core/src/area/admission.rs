@@ -151,7 +151,7 @@ pub async fn precheck_with(
 
 /// Ids and names of the projects the daemon knows (there is no `projects` table: they come from
 /// `autopilot_state`), lowercased, names under three characters dropped.
-async fn project_names(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
+pub(crate) async fn project_names(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
     let rows: Vec<(String, Option<String>)> =
         sqlx::query_as("SELECT project_id, project_root FROM autopilot_state")
             .fetch_all(pool)

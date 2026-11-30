@@ -2,9 +2,15 @@
 //! `team_run_ended` row in the distiller's queue, keyed by `team_run_id`. Team rows carry
 //! `project_id = ''` because a department works on no repository.
 
+use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-use super::Cause;
+use super::generalise::{Lesson, lesson_format, parse_lessons};
+use super::{Cause, QueueRow};
+use crate::area::admission::{
+    Candidate, Verdict, is_retryable, log_rejection, looks_project_specific,
+};
+use crate::map::intent::Extractor;
 
 /// Writes one `team_run_ended` row (project_id '', team_run_id set). Ok(true) when inserted; Ok(false) when the run
 /// does not exist, already has a row, or no agent of it belongs to an area (nothing could ever come of it).
@@ -99,7 +105,8 @@ pub struct Repeat {
     pub area: String,
     pub fingerprint: String,
     pub headline: String,
-    /// Taken from the first occurrence of the group.
+    /// The first FAILURE fingerprint of the group when it has one (only a fingerprint can be matched by a
+    /// real-use recurrence), otherwise the first occurrence's `refused:<kind>`.
     pub target_signature: String,
     pub occurrences: Vec<Occurrence>,
 }
@@ -214,10 +221,427 @@ pub fn repeats(occurrences: &[Occurrence]) -> Vec<Repeat> {
             area,
             fingerprint,
             headline: occurrences[0].headline.clone(),
-            target_signature: occurrences[0].target_signature.clone(),
+            target_signature: occurrences
+                .iter()
+                .find(|o| !o.target_signature.starts_with(REFUSED_PREFIX))
+                .unwrap_or(&occurrences[0])
+                .target_signature
+                .clone(),
             occurrences,
         })
         .collect()
+}
+
+/// The prefix of the target signature of a refusal.
+const REFUSED_PREFIX: &str = "refused:";
+
+// ---- From a repeat to an admitted trial principle ----
+
+/// At most this many repeats are generalised per team-run row (one model call each); the rest are
+/// picked up by the next run that hits them, since gathering is windowed and consumes nothing.
+pub const MAX_REPEATS_PER_ROW: usize = 3;
+/// Occurrences shown to the model per repeat.
+const MAX_CASES_SHOWN: usize = 6;
+/// The prefix of the fingerprint a team-derived row carries.
+const TEAM_FP_PREFIX: &str = "team:";
+
+/// Why a team row could not be processed; the worker maps each to `fail` or `release`.
+#[derive(Debug)]
+pub enum TeamError {
+    Db(sqlx::Error),
+    Model(std::io::Error),
+    /// The admission judge was unavailable or omitted a candidate: try the row again later.
+    JudgeUnavailable,
+}
+
+impl From<sqlx::Error> for TeamError {
+    fn from(error: sqlx::Error) -> Self {
+        TeamError::Db(error)
+    }
+}
+
+const TEAM_STANDING: &str = "Several specialists of the same kind made the same mistake in different team runs. \
+You get the cases, scrubbed. Answer with a JSON array and nothing else: either ONE lesson or `[]`. State ONE rule \
+that would have prevented the mistake in ANY project: a lesson is an object with `layer` (procedural), `title` \
+(one line), `body` (one or two imperative sentences) and `files` (always empty). No paths, names, ids or \
+versions. `[]` when there is no general rule.";
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Disposition {
+    Candidate,
+    ProjectFact,
+    Nothing,
+}
+
+#[derive(Debug, Clone)]
+pub struct Proposed {
+    pub repeat: Repeat,
+    pub candidate: Candidate,
+    /// JSON array, capped.
+    pub evidence: String,
+    /// The failing run's project, when one run of the repeat had one (project facts only).
+    pub project: Option<String>,
+    pub disposition: Disposition,
+}
+
+/// Pure: a lesson is a project fact when it names files, or a path, id, version or project name
+/// (the same family as admission's generality check).
+pub fn classify(lesson: &Lesson, project_names: &[String]) -> Disposition {
+    if lesson.title.trim().is_empty() || lesson.body.trim().is_empty() {
+        return Disposition::Nothing;
+    }
+    let text = format!("{}\n{}", lesson.title, lesson.body);
+    if !lesson.files.is_empty() || looks_project_specific(&text, project_names) {
+        Disposition::ProjectFact
+    } else {
+        Disposition::Candidate
+    }
+}
+
+fn team_prompt(repeat: &Repeat) -> String {
+    let mut out = format!(
+        "Area: {}\nThe mistake: {}\nCases ({} in total):\n",
+        repeat.area,
+        repeat.headline,
+        repeat.occurrences.len()
+    );
+    for (i, o) in repeat.occurrences.iter().take(MAX_CASES_SHOWN).enumerate() {
+        out.push_str(&format!("--- case {} ---\n{}\n", i + 1, o.excerpt));
+    }
+    out
+}
+
+/// Model call for ONE repeat: at most one lesson.
+async fn generalise_repeat(asked: Extractor<'_>, repeat: &Repeat) -> std::io::Result<Vec<Lesson>> {
+    let answer = super::ask(asked, team_prompt(repeat), TEAM_STANDING, lesson_format()).await?;
+    parse_lessons(&answer).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the answer is not a lesson array",
+        )
+    })
+}
+
+/// `[{"t":"team_run",..}.., {"t":"run"|"team_action",..}..]`, capped to the newest items.
+fn evidence_of(repeat: &Repeat) -> String {
+    let id = |raw: &str| {
+        raw.parse::<i64>()
+            .map(serde_json::Value::from)
+            .unwrap_or_else(|_| serde_json::Value::from(raw))
+    };
+    let runs: std::collections::BTreeSet<&str> = repeat
+        .occurrences
+        .iter()
+        .map(|o| o.team_run_id.as_str())
+        .collect();
+    let mut items: Vec<serde_json::Value> = runs
+        .into_iter()
+        .map(|r| serde_json::json!({"t": "team_run", "id": r}))
+        .collect();
+    items.extend(repeat.occurrences.iter().map(|o| {
+        let t = match o.kind {
+            OccurrenceKind::Failure => "run",
+            OccurrenceKind::Refusal => "team_action",
+        };
+        serde_json::json!({"t": t, "id": id(&o.evidence_id)})
+    }));
+    crate::knowledge::cap_evidence(&mut items);
+    serde_json::Value::Array(items).to_string()
+}
+
+async fn already_proposed(pool: &SqlitePool, area: &str, fingerprint: &str) -> sqlx::Result<bool> {
+    // Any status. A project fact is stored in project scope, so a row there stops it too.
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge
+          WHERE fingerprint = ?
+            AND ((scope_kind = 'area' AND scope_id = ?) OR scope_kind = 'project')",
+    )
+    .bind(fingerprint)
+    .bind(area)
+    .fetch_one(pool)
+    .await?;
+    Ok(n > 0)
+}
+
+async fn project_of(pool: &SqlitePool, repeat: &Repeat) -> sqlx::Result<Option<String>> {
+    for o in repeat
+        .occurrences
+        .iter()
+        .filter(|o| o.kind == OccurrenceKind::Failure)
+    {
+        let Ok(run_id) = o.evidence_id.parse::<i64>() else {
+            continue;
+        };
+        let project: Option<Option<String>> =
+            sqlx::query_scalar("SELECT project_id FROM runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_optional(pool)
+                .await?;
+        if let Some(project) = project.flatten().filter(|p| !p.is_empty()) {
+            return Ok(Some(project));
+        }
+    }
+    Ok(None)
+}
+
+/// Gather, count repeats that include `team_run_id`, skip the already-proposed, generalise, classify and
+/// `precheck`. Nothing is written and no judge runs here. A project fact skips `precheck` (it is not an area
+/// principle); a candidate that `precheck` rejects is dropped.
+pub async fn plan_candidates(
+    pool: &SqlitePool,
+    asked: Extractor<'_>,
+    team_run_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<(String, Proposed)>, TeamError> {
+    let occurrences = gather_occurrences(pool, now).await?;
+    let mut todo = Vec::new();
+    for repeat in repeats(&occurrences) {
+        if !repeat
+            .occurrences
+            .iter()
+            .any(|o| o.team_run_id == team_run_id)
+        {
+            continue;
+        }
+        let fingerprint = format!("{TEAM_FP_PREFIX}{}", repeat.fingerprint);
+        if already_proposed(pool, &repeat.area, &fingerprint).await? {
+            continue;
+        }
+        todo.push(repeat);
+        if todo.len() == MAX_REPEATS_PER_ROW {
+            break;
+        }
+    }
+    if todo.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names = crate::area::admission::project_names(pool).await?;
+    let mut planned = Vec::new();
+    for repeat in todo {
+        let lessons = generalise_repeat(asked, &repeat)
+            .await
+            .map_err(TeamError::Model)?;
+        let Some(lesson) = lessons.into_iter().next() else {
+            continue;
+        };
+        let disposition = classify(&lesson, &names);
+        if disposition == Disposition::Nothing {
+            continue;
+        }
+        let candidate = Candidate {
+            title: lesson.title.trim().to_owned(),
+            body: lesson.body.trim().to_owned(),
+            source_cite: None,
+        };
+        let project = if disposition == Disposition::ProjectFact {
+            project_of(pool, &repeat).await?
+        } else {
+            let verdict = crate::area::admission::precheck(pool, &repeat.area, &candidate).await?;
+            if verdict != Verdict::Admit {
+                continue;
+            }
+            None
+        };
+        planned.push((
+            repeat.area.clone(),
+            Proposed {
+                evidence: evidence_of(&repeat),
+                repeat,
+                candidate,
+                project,
+                disposition,
+            },
+        ));
+    }
+    Ok(planned)
+}
+
+/// Writes the admitted ones in ONE transaction: a candidate as an area trial row (source 'distiller',
+/// cause 'team_run_ended', fingerprint `team:<fp>`, `gate_signature` = the repeat's target signature), a
+/// project fact as a project trial row when its run had a project (otherwise dropped). Returns the number
+/// of AREA rows written.
+pub async fn write_admitted(
+    pool: &SqlitePool,
+    planned: Vec<(String, Proposed, Verdict)>,
+) -> sqlx::Result<usize> {
+    use crate::knowledge::{
+        AreaCandidate, Declaration, Kind, Layer, Provenance, record_area_trial,
+        record_distilled_trial,
+    };
+    let mut tx = pool.begin().await?;
+    let mut written = 0;
+    for (area, p, verdict) in &planned {
+        if *verdict != Verdict::Admit {
+            continue;
+        }
+        let fingerprint = format!("{TEAM_FP_PREFIX}{}", p.repeat.fingerprint);
+        match p.disposition {
+            Disposition::Candidate => {
+                let id = record_area_trial(
+                    &mut tx,
+                    &AreaCandidate {
+                        area,
+                        kind: Kind::Memory,
+                        title: &p.candidate.title,
+                        body: &p.candidate.body,
+                        source: "distiller",
+                        fingerprint: &fingerprint,
+                        evidence: Some(&p.evidence),
+                        distill_cause: Some(Cause::TeamRunEnded.as_str()),
+                        layer: None,
+                    },
+                )
+                .await?;
+                // `AreaCandidate` has no gate signature; without it real use never demotes the row.
+                sqlx::query("UPDATE knowledge SET gate_signature = ? WHERE id = ?")
+                    .bind(&p.repeat.target_signature)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                written += 1;
+            }
+            Disposition::ProjectFact => {
+                let Some(project) = p.project.as_deref() else {
+                    continue;
+                };
+                record_distilled_trial(
+                    &mut tx,
+                    &Declaration {
+                        project_id: Some(project),
+                        origin_run_id: None,
+                        kind: Kind::Memory,
+                        title: &p.candidate.title,
+                        body: &p.candidate.body,
+                        reasoning: &p.repeat.headline,
+                        supersedes: None,
+                    },
+                    &Provenance {
+                        source: Some("distiller"),
+                        distill_cause: Some(Cause::TeamRunEnded.as_str()),
+                        evidence: Some(&p.evidence),
+                        fingerprint: Some(&fingerprint),
+                        layer: Some(Layer::Semantic),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            }
+            Disposition::Nothing => {}
+        }
+    }
+    tx.commit().await?;
+    Ok(written)
+}
+
+/// [`process_team_end`] with the extractor given (the worker has it already).
+pub async fn process_team_end_with(
+    state: &crate::state::AppState,
+    asked: Extractor<'_>,
+    team_run_id: &str,
+) -> Result<usize, TeamError> {
+    let planned = plan_candidates(&state.pool, asked, team_run_id, Utc::now()).await?;
+    if planned.is_empty() {
+        return Ok(0);
+    }
+    // One judge run per area; project facts are not area principles and need no judge.
+    let mut verdicts: Vec<Verdict> = vec![Verdict::Admit; planned.len()];
+    let areas: std::collections::BTreeSet<&str> = planned
+        .iter()
+        .filter(|(_, p)| p.disposition == Disposition::Candidate)
+        .map(|(a, _)| a.as_str())
+        .collect();
+    let mut retry = false;
+    for area in areas {
+        let idx: Vec<usize> = (0..planned.len())
+            .filter(|&i| planned[i].0 == area && planned[i].1.disposition == Disposition::Candidate)
+            .collect();
+        let batch: Vec<Candidate> = idx
+            .iter()
+            .map(|&i| planned[i].1.candidate.clone())
+            .collect();
+        let got = crate::area::admission::admit_batch(state, area, batch).await?;
+        for (&i, verdict) in idx.iter().zip(got) {
+            if let Verdict::Reject(why) = &verdict {
+                retry |= is_retryable(why);
+                log_rejection(&state.pool, area, &planned[i].1.candidate, why).await?;
+            }
+            verdicts[i] = verdict;
+        }
+    }
+    let rows = planned
+        .into_iter()
+        .zip(verdicts)
+        .map(|((a, p), v)| (a, p, v))
+        .collect();
+    let written = write_admitted(&state.pool, rows).await?;
+    if retry {
+        // What was judged is written and now skipped by its fingerprint; the rest waits for the judge.
+        return Err(TeamError::JudgeUnavailable);
+    }
+    Ok(written)
+}
+
+/// Contract 3.9: route, extractor, then [`process_team_end_with`]. A refused route is Ok(0).
+pub async fn process_team_end(
+    state: &crate::state::AppState,
+    team_run_id: &str,
+) -> Result<usize, TeamError> {
+    let Ok(route) = crate::distill::model::route_for(state).await else {
+        return Ok(0);
+    };
+    let asked = route.extractor(state.runner.as_ref(), &state.web.http);
+    process_team_end_with(state, asked, team_run_id).await
+}
+
+/// Worker half: claims `team_run_ended` rows one by one and closes, fails or releases each.
+pub(crate) async fn drain(state: &crate::state::AppState, asked: Extractor<'_>) {
+    let pool = &state.pool;
+    loop {
+        let row: QueueRow = match super::claim_team_end(pool, Utc::now()).await {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!("distillation: could not read the team rows: {error}");
+                break;
+            }
+        };
+        let now = Utc::now();
+        let Some(team_run_id) = row.team_run_id.clone() else {
+            super::fail(pool, &row, "vocabulary", "a team row without a team run", now).await;
+            continue;
+        };
+        match process_team_end_with(state, asked, &team_run_id).await {
+            Ok(n) => {
+                let note = if n == 0 {
+                    "nothing: no repeat".to_owned()
+                } else {
+                    format!("written {n}")
+                };
+                let closed = async {
+                    let mut tx = pool.begin().await?;
+                    super::close_row(&mut tx, row.id, now, Some(&note)).await?;
+                    tx.commit().await
+                }
+                .await;
+                if let Err(error) = closed {
+                    tracing::warn!(%error, "distillation: could not close team row {}", row.id);
+                }
+            }
+            Err(TeamError::Model(error)) if crate::models::local_gate::is_preempted(&error) => {
+                super::release(pool, &row).await;
+                break;
+            }
+            Err(TeamError::Model(error)) => {
+                super::fail(pool, &row, "model", &super::model_error_message(&error), now).await
+            }
+            Err(TeamError::JudgeUnavailable) => {
+                super::fail(pool, &row, "judge", "the admission judge was unavailable", now).await
+            }
+            Err(TeamError::Db(_)) => {
+                super::fail(pool, &row, "db", "writing the team lesson failed", now).await
+            }
+        }
+    }
 }
 
 #[cfg(test)]

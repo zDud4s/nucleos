@@ -309,3 +309,399 @@ async fn gather_reads_failed_items_and_refusals_but_not_cancelled_runs_or_direct
     assert_eq!(refusal.target_signature, "refused:send_email");
     assert!(got.iter().any(|o| o.kind == OccurrenceKind::Failure));
 }
+
+#[test]
+fn a_group_mixing_refusals_and_failures_targets_the_failure_fingerprint() {
+    let mut refusal = occ("r1", "a1", "coding", "F", OccurrenceKind::Refusal);
+    refusal.target_signature = "refused:send_email".into();
+    let failure = occ("r2", "a1", "coding", "F", OccurrenceKind::Failure);
+    let r = repeats(&[refusal.clone(), failure]);
+    assert_eq!(
+        r[0].target_signature, "F",
+        "only a fingerprint can be matched by real use"
+    );
+    let mut second = refusal.clone();
+    second.team_run_id = "r3".into();
+    let r = repeats(&[refusal, second]);
+    assert_eq!(r[0].target_signature, "refused:send_email");
+}
+
+// ---- Task 4: generalise, classify, admit, write ----
+
+use chrono::Utc;
+
+use crate::map::intent::Extractor;
+
+const GENERAL: &str = r#"[{"layer":"procedural","title":"Read the failing assertion before editing","body":"When a test fails, read the assertion and the value it compared before changing code; fix the cause, not the symptom.","files":[]}]"#;
+const PROJECT_FACT: &str = r#"[{"layer":"semantic","title":"Project X keeps sessions in Redis","body":"The project X keeps sessions in Redis at src/session/store.ts.","files":["src/session/store.ts"]}]"#;
+
+fn answering(stdout: &str) -> crate::execution::runner::FakeCommandRunner {
+    crate::execution::runner::FakeCommandRunner {
+        canned: std::sync::Mutex::new(Some(crate::execution::runner::RunOutcome {
+            exit_code: 0,
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+            session_id: None,
+            cost_usd: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+            num_turns: None,
+            compacted: false,
+            model_requested: false,
+        })),
+        ..Default::default()
+    }
+}
+
+/// A finished team run whose one item (ordinal 1) of `agent` in `area` failed with `stderr`.
+async fn seed_failed_item(pool: &SqlitePool, run: &str, agent: &str, area: &str, stderr: &str) {
+    seed_run(pool, run, "failed", &[(1, agent, Some(area))]).await;
+    finish_at(pool, run, Utc::now()).await;
+    set_item_run(pool, run, 1, "failed", stderr).await;
+}
+
+async fn area_rows(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM knowledge WHERE scope_kind='area'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn two_equal_failures_in_two_runs_make_one_candidate_with_two_evidence_cases() {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_failed_item(
+        &pool,
+        "tr-1",
+        "coder-1",
+        "coding",
+        "error: assertion failed left 3 right 4",
+    )
+    .await;
+    seed_failed_item(
+        &pool,
+        "tr-2",
+        "coder-1",
+        "coding",
+        "error: assertion failed left 5 right 6",
+    )
+    .await;
+    let planned = plan_candidates(
+        &pool,
+        Extractor::Cli(&answering(GENERAL)),
+        "tr-2",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(planned.len(), 1);
+    let ev: Vec<serde_json::Value> = serde_json::from_str(&planned[0].1.evidence).unwrap();
+    assert_eq!(ev.iter().filter(|e| e["t"] == "run").count(), 2);
+    assert_eq!(ev.iter().filter(|e| e["t"] == "team_run").count(), 2);
+    assert_eq!(planned[0].0, "coding");
+}
+
+#[tokio::test]
+async fn a_single_failure_makes_no_candidate_and_never_asks_the_model() {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_failed_item(&pool, "tr-1", "coder-1", "coding", "error: boom 12").await;
+    let runner = answering(GENERAL);
+    let planned = plan_candidates(&pool, Extractor::Cli(&runner), "tr-1", Utc::now())
+        .await
+        .unwrap();
+    assert!(planned.is_empty());
+    assert!(
+        runner.canned.lock().unwrap().is_some(),
+        "the canned answer was never consumed: no model call"
+    );
+}
+
+#[tokio::test]
+async fn a_project_fact_generalisation_is_not_written_to_the_area_and_routes_to_its_project() {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_failed_item(&pool, "tr-1", "coder-1", "coding", "error: boom 12").await;
+    seed_failed_item(&pool, "tr-2", "coder-1", "coding", "error: boom 34").await;
+    let planned = plan_candidates(
+        &pool,
+        Extractor::Cli(&answering(PROJECT_FACT)),
+        "tr-2",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(planned.len(), 1);
+    assert_eq!(planned[0].1.disposition, Disposition::ProjectFact);
+    assert_eq!(planned[0].1.project, None, "no run had a project");
+    let rows = vec![(planned[0].0.clone(), planned[0].1.clone(), Verdict::Admit)];
+    assert_eq!(write_admitted(&pool, rows).await.unwrap(), 0);
+    assert_eq!(area_rows(&pool).await, 0);
+    let all: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(all, 0, "without a project the fact is dropped");
+
+    sqlx::query("UPDATE runs SET project_id = 'proj-a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let again = plan_candidates(
+        &pool,
+        Extractor::Cli(&answering(PROJECT_FACT)),
+        "tr-2",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again[0].1.project.as_deref(), Some("proj-a"));
+    let rows = vec![(again[0].0.clone(), again[0].1.clone(), Verdict::Admit)];
+    assert_eq!(write_admitted(&pool, rows).await.unwrap(), 0);
+    let project_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge WHERE scope_kind='project' AND scope_id='proj-a' AND trial=1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(project_rows, 1);
+    assert_eq!(area_rows(&pool).await, 0);
+}
+
+fn lesson(title: &str, body: &str, files: &[&str]) -> Lesson {
+    Lesson {
+        layer: crate::knowledge::Layer::Procedural,
+        title: title.into(),
+        body: body.into(),
+        owner: false,
+        files: files.iter().map(|f| f.to_string()).collect(),
+    }
+}
+
+#[test]
+fn classify_marks_files_paths_and_versions_as_project_facts_and_a_plain_rule_as_a_candidate() {
+    let none: [String; 0] = [];
+    let plain = lesson(
+        "Read first",
+        "Read the assertion before editing code; fix the cause.",
+        &[],
+    );
+    assert_eq!(classify(&plain, &none), Disposition::Candidate);
+    let with_file = lesson("Read first", "Read the assertion before editing.", &["a.rs"]);
+    assert_eq!(classify(&with_file, &none), Disposition::ProjectFact);
+    let versioned = lesson("Pin it", "Keep the lock file in sync with tokio 1.38.2.", &[]);
+    assert_eq!(classify(&versioned, &none), Disposition::ProjectFact);
+    let named = lesson("Use acme", "Never call the acme service without a timeout.", &[]);
+    assert_eq!(
+        classify(&named, &["acme".to_owned()]),
+        Disposition::ProjectFact
+    );
+    assert_eq!(classify(&lesson(" ", "x", &[]), &none), Disposition::Nothing);
+}
+
+async fn plan_one_failure_repeat(pool: &SqlitePool) -> Proposed {
+    seed_failed_item(
+        pool,
+        "tr-1",
+        "coder-1",
+        "coding",
+        "error: assertion failed left 3 right 4",
+    )
+    .await;
+    seed_failed_item(
+        pool,
+        "tr-2",
+        "coder-1",
+        "coding",
+        "error: assertion failed left 5 right 6",
+    )
+    .await;
+    let mut planned = plan_candidates(
+        pool,
+        Extractor::Cli(&answering(GENERAL)),
+        "tr-2",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    planned.remove(0).1
+}
+
+#[tokio::test]
+async fn write_admitted_writes_trial_rows_in_scope_area_with_the_fingerprint_and_skips_rejected() {
+    use crate::area::admission::RejectReason;
+    let pool = crate::testdb::fresh_pool().await;
+    let first = plan_one_failure_repeat(&pool).await;
+    let mut second = first.clone();
+    second.candidate.title = "Another rule".into();
+    let fp = first.repeat.fingerprint.clone();
+    let n = write_admitted(
+        &pool,
+        vec![
+            ("coding".into(), first, Verdict::Admit),
+            (
+                "coding".into(),
+                second,
+                Verdict::Reject(RejectReason::NotGeneral),
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+    let (scope_kind, scope_id, trial, status, source, cause, fingerprint, gate): (
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT scope_kind, scope_id, trial, status, source, distill_cause, fingerprint,
+                gate_signature
+           FROM knowledge",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            scope_kind.as_str(),
+            scope_id.as_str(),
+            trial,
+            status.as_str()
+        ),
+        ("area", "coding", 1, "active")
+    );
+    assert_eq!(
+        (source.as_str(), cause.as_str()),
+        ("distiller", "team_run_ended")
+    );
+    assert_eq!(fingerprint, format!("team:{fp}"));
+    assert_eq!(
+        gate.as_deref(),
+        Some(fp.as_str()),
+        "real use matches on the failure fingerprint"
+    );
+    let events: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_events WHERE note = 'created'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 1);
+}
+
+#[tokio::test]
+async fn a_refusal_repeat_is_written_with_the_refused_kind_as_its_gate_signature() {
+    let pool = crate::testdb::fresh_pool().await;
+    for (i, run) in ["tr-1", "tr-2"].into_iter().enumerate() {
+        seed_run(&pool, run, "failed", &[(1, "coder-1", Some("coding"))]).await;
+        finish_at(&pool, run, Utc::now()).await;
+        reject_action(&pool, run, Some(1), "send_email", 10 + i as i64).await;
+    }
+    let mut planned = plan_candidates(
+        &pool,
+        Extractor::Cli(&answering(GENERAL)),
+        "tr-2",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(planned.len(), 1);
+    let (area, p) = planned.remove(0);
+    let ev: Vec<serde_json::Value> = serde_json::from_str(&p.evidence).unwrap();
+    assert_eq!(ev.iter().filter(|e| e["t"] == "team_action").count(), 2);
+    assert_eq!(
+        write_admitted(&pool, vec![(area, p, Verdict::Admit)])
+            .await
+            .unwrap(),
+        1
+    );
+    let gate: Option<String> = sqlx::query_scalar("SELECT gate_signature FROM knowledge")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(gate.as_deref(), Some("refused:send_email"));
+}
+
+#[tokio::test]
+async fn a_signature_already_in_the_area_library_is_not_proposed_again() {
+    let pool = crate::testdb::fresh_pool().await;
+    let p = plan_one_failure_repeat(&pool).await;
+    assert_eq!(
+        write_admitted(&pool, vec![("coding".into(), p, Verdict::Admit)])
+            .await
+            .unwrap(),
+        1
+    );
+    seed_failed_item(
+        &pool,
+        "tr-3",
+        "coder-1",
+        "coding",
+        "error: assertion failed left 7 right 8",
+    )
+    .await;
+    let runner = answering(GENERAL);
+    let again = plan_candidates(&pool, Extractor::Cli(&runner), "tr-3", Utc::now())
+        .await
+        .unwrap();
+    assert!(again.is_empty());
+    assert!(
+        runner.canned.lock().unwrap().is_some(),
+        "no model call for a known signature"
+    );
+}
+
+#[tokio::test]
+async fn a_whole_team_error_with_no_area_agent_writes_nothing() {
+    let pool = crate::testdb::fresh_pool().await;
+    for run in ["tr-1", "tr-2"] {
+        seed_run(&pool, run, "failed", &[(1, "plain", None)]).await;
+        finish_at(&pool, run, Utc::now()).await;
+        set_item_run(&pool, run, 1, "failed", "error: boom 12").await;
+    }
+    let planned = plan_candidates(
+        &pool,
+        Extractor::Cli(&answering(GENERAL)),
+        "tr-2",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(planned.is_empty());
+    assert_eq!(area_rows(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn claim_team_end_takes_team_rows_only_and_claim_next_leaves_them() {
+    let pool = crate::testdb::fresh_pool().await;
+    sqlx::query(
+        "INSERT INTO distill_queue (cause, project_id, job_id, status, attempts, created_at)
+         VALUES ('job_landed', 'p', 1, 'pending', 0, '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    seed_run(&pool, "tr-1", "failed", &[(1, "coder-1", Some("coding"))]).await;
+    assert!(enqueue_team_end(&pool, "tr-1").await.unwrap());
+    let now = Utc::now();
+    let team = crate::distill::claim_team_end(&pool, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(team.team_run_id.as_deref(), Some("tr-1"));
+    assert!(
+        crate::distill::claim_team_end(&pool, now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let job = crate::distill::claim_next(&pool, now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.cause, "job_landed");
+}

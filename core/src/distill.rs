@@ -1230,6 +1230,7 @@ pub(crate) async fn step(state: &crate::state::AppState) {
         Err(_) => return,
     };
     let asked = route.extractor(state.runner.as_ref(), &state.web.http);
+    team::drain(state, asked).await;
     tick(&state.pool, asked, crate::embed::installed().as_deref()).await;
 }
 

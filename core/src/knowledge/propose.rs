@@ -796,7 +796,7 @@ pub async fn promote_confirmed_layer_in(
 }
 
 /// Keep only the newest `EVIDENCE_CAP` items of an evidence array (items are appended oldest first).
-pub(super) fn cap_evidence(items: &mut Vec<serde_json::Value>) {
+pub(crate) fn cap_evidence(items: &mut Vec<serde_json::Value>) {
     if items.len() > EVIDENCE_CAP {
         items.drain(..items.len() - EVIDENCE_CAP);
     }
