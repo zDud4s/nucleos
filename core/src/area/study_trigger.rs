@@ -64,7 +64,7 @@ pub async fn due_for_study(
         // Studying only adds trial rows, and only an exam credits them: skip an area whose exam cannot
         // run, or whose waiting rows already fill the backlog.
         if super::exam::exam_subject(pool, &area.slug).await?.is_none() {
-            tracing::debug!(area = %area.slug, "study skipped: the area has no exam subject");
+            tracing::debug!(area = %area.slug, "study skipped: no agent can sit the area's exam");
             continue;
         }
         let waiting: i64 = sqlx::query_scalar(
