@@ -441,11 +441,7 @@ mod tests {
             r#"cmd /c "rg 'a < b' f""#,
             r#"cmd /c "rg '(a)' f""#,
         ] {
-            assert_eq!(
-                unwrapped_shell_command("codex", line, true),
-                None,
-                "{line}"
-            );
+            assert_eq!(unwrapped_shell_command("codex", line, true), None, "{line}");
         }
     }
 
@@ -558,9 +554,13 @@ mod tests {
         for line in [
             // Quoted and unquoted, with and without the call operator, `/` for `\`, any case.
             format!(r#""{own_exe}" --filter-run --log "{log}" -- {inner}"#),
-            format!("& 'C:/nucleos-dev/run/nucleos-core.exe' --filter-run --log '{log}' -- {inner}"),
+            format!(
+                "& 'C:/nucleos-dev/run/nucleos-core.exe' --filter-run --log '{log}' -- {inner}"
+            ),
             format!(r"C:\NUCLEOS-DEV\run\nucleos-core.exe --filter-run --log {log} -- {inner}"),
-            format!(r#"& "c:/nucleos-dev/run/nucleos-core.exe" --filter-run --log {log_fwd} -- {inner}"#),
+            format!(
+                r#"& "c:/nucleos-dev/run/nucleos-core.exe" --filter-run --log {log_fwd} -- {inner}"#
+            ),
         ] {
             assert_eq!(
                 unwrapped_filter_run(&line, exe, root).as_deref(),

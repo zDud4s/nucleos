@@ -1320,7 +1320,8 @@ mod tests {
         request.add_dirs = vec![PathBuf::from("C:/x/nodes/r")];
         let args = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
         assert!(
-            args.iter().any(|a| a == r#"sandbox_mode="workspace-write""#),
+            args.iter()
+                .any(|a| a == r#"sandbox_mode="workspace-write""#),
             "{args:?}"
         );
         assert!(has_override_pair(&args, HANDOFF_ROOTS), "{args:?}");
@@ -1363,16 +1364,12 @@ mod tests {
     #[test]
     fn without_windowsapps_drops_only_the_store_alias_dir() {
         assert_eq!(
-            without_windowsapps(
-                r"C:\a;C:\Users\U\AppData\Local\Microsoft\WindowsApps;C:\b"
-            ),
+            without_windowsapps(r"C:\a;C:\Users\U\AppData\Local\Microsoft\WindowsApps;C:\b"),
             r"C:\a;C:\b"
         );
         // Case-insensitive, either separator, a trailing slash, empty entries dropped.
         assert_eq!(
-            without_windowsapps(
-                r"C:\a;;C:/Users/U/AppData/Local/MICROSOFT/windowsapps/;C:\b\"
-            ),
+            without_windowsapps(r"C:\a;;C:/Users/U/AppData/Local/MICROSOFT/windowsapps/;C:\b\"),
             r"C:\a;C:\b\"
         );
         assert_eq!(
@@ -1383,7 +1380,8 @@ mod tests {
 
     #[test]
     fn without_windowsapps_leaves_other_microsoft_dirs() {
-        let path = r"C:\Program Files\Microsoft\WindowsApps2;C:\Windows\System32\WindowsPowerShell\v1.0";
+        let path =
+            r"C:\Program Files\Microsoft\WindowsApps2;C:\Windows\System32\WindowsPowerShell\v1.0";
         assert_eq!(without_windowsapps(path), path);
     }
 
@@ -1399,11 +1397,7 @@ mod tests {
     fn the_codex_child_env_carries_a_path_without_the_alias() {
         let alias = r"C:\Users\U\AppData\Local\Microsoft\WindowsApps";
         let mut cmd = Command::new("codex");
-        apply_path_without_windowsapps(
-            &mut cmd,
-            &[],
-            Some(format!(r"C:\a;{alias};C:\b")),
-        );
+        apply_path_without_windowsapps(&mut cmd, &[], Some(format!(r"C:\a;{alias};C:\b")));
         let path = cmd
             .as_std()
             .get_envs()
