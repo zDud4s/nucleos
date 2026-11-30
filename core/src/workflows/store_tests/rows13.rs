@@ -1,4 +1,4 @@
-//! The rows of spec §13 that are distinctions rather than features, one test each:
+//! The standings that are distinctions rather than features, one test each:
 //! disabled-by-shadow vs disabled-by-project, and newer-exists vs drifted vs ejected.
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,7 +52,7 @@ fn a_node_in_both_reads_as_the_projects() {
     );
 }
 
-/* ----------------------------- newer exists vs drifted vs ejected (§6.1) -- */
+/* ----------------------------- newer exists vs drifted vs ejected -- */
 
 #[tokio::test]
 async fn a_newer_version_is_an_offer_and_not_drift() {
