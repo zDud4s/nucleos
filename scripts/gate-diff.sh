@@ -5,7 +5,8 @@
 #
 #   --dry-run   print which paths select which target, run nothing
 #   --provision before running, make this tree able to run shell/tauri: `npm ci` in shell/ if
-#               shell/node_modules is missing (shell or tauri selected), and `npm run build` there
+#               shell/node_modules is missing (shell or tauri selected), `npm ci` in site/ likewise
+#               (shell selected), and `npm run build` in shell/
 #               if tauri is selected, so shell/dist exists. For a bare checkout (the daemon's
 #               post-land worktree). A provisioning failure exits non-zero. Never runs under
 #               --dry-run. Without it a missing node_modules still fails in gates.sh: locally that
@@ -60,6 +61,9 @@ if mb="$(git merge-base HEAD "$base" 2>/dev/null)" && [ -n "$mb" ]; then
       # nucleos.tests.yaml (`tests.groups`) is the source of truth for this path -> target list;
       # keep this case in step with it. First match wins, so a path in two groups uses add twice.
       core/hooks/*|core/assets/nucleos-dev/scripts/*) add core "$p"; add hooks "$p" ;;
+      # Two manifest sources of the docs site live under core/: the site's build and its link check
+      # read them, so they gate shell as well.
+      core/MODULE_MAP.md|core/AGENTS.md) add core "$p"; add shell "$p" ;;
       core/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|.config/*|.nucleos/flows.yaml) add core "$p" ;;
       sidecars/*|scripts/build-sidecars.sh) add sidecars "$p" ;;
       # src-tauri does not path-depend on core and is outside the cargo workspace, so a core change
@@ -68,6 +72,11 @@ if mb="$(git merge-base HEAD "$base" 2>/dev/null)" && [ -n "$mb" ]; then
       shell/src-tauri/*) add tauri "$p"; add shell "$p" ;;
       shell/*) add shell "$p" ;;
       scripts/csp-gate.mjs) add shell "$p" ;;
+      # The docs site (site/), its pages and the files its manifest reads in place; `gates.sh shell`
+      # builds and tests it. The reference verifier gates both shell and hooks (it has unit tests).
+      site/*|docs/index.md|docs/use/*|docs/develop/*|README.md|REMOTE_ACCESS.md|PLATFORM_SUPPORT.md|THREAT_MODEL.md|CONTRIBUTING.md|RELEASING.md) add shell "$p" ;;
+      scripts/docs_refs.py) add shell "$p"; add hooks "$p" ;;
+      scripts/comment_history.py|scripts/comment-history-baseline.json) add hooks "$p" ;;
       .claude/hooks/*|scripts/test-*.py|scripts/refresh-models.py|scripts/run-daemon.ps1|VERSION|scripts/bump-version.py|scripts/release-manifest.py|scripts/install.ps1|scripts/install.sh)
         add hooks "$p" ;;
       scripts/heavy.py|scripts/heavy_classify.py|scripts/heavy_guard.py|scripts/heavy_cost.py|scripts/heavy_watch.py|scripts/heavy_wait.py|scripts/heavy_cache.py|scripts/heavy_failfirst.py|scripts/heavy_tests/*)
@@ -269,6 +278,12 @@ if [ "$provision" -eq 1 ]; then
       [ shell/package-lock.json -nt shell/node_modules/.package-lock.json ]; }; then
     echo "gate-diff: provisioning shell/node_modules (npm ci)"
     (cd shell && npm ci) || { echo "gate-diff: provisioning failed: npm ci in shell/" >&2; exit 1; }
+  fi
+  # The docs site has its own lockfile, needed by `gates.sh shell` only.
+  if [ "$sel_shell" -eq 1 ] && { [ ! -d site/node_modules ] ||
+      [ site/package-lock.json -nt site/node_modules/.package-lock.json ]; }; then
+    echo "gate-diff: provisioning site/node_modules (npm ci)"
+    (cd site && npm ci) || { echo "gate-diff: provisioning failed: npm ci in site/" >&2; exit 1; }
   fi
   if [ "$sel_tauri" -eq 1 ]; then
     echo "gate-diff: provisioning shell/dist (npm run build)"

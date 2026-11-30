@@ -636,6 +636,17 @@ if [ "$target" = shell ] || [ "$target" = all ]; then
     else
       run "shell: test"      shell npm test
     fi
+    # The docs site (site/) is built and tested here, so a broken site is red. It stays inside
+    # `shell`: a tree that never touches the shell and has no site/node_modules is unaffected.
+    run "shell: stage docs" shell node --test scripts/stage-docs.test.mjs
+    if [ ! -d site/node_modules ]; then
+      echo "site/node_modules missing — run (cd site && npm ci) first" >&2
+      failures="$failures  site: deps not installed"$'
+'
+    else
+      run "site: build"      site npm run build
+      run "site: test"       site npm test
+    fi
     # The one property no test runner can check, because a Content-Security-Policy is enforced by
     # the engine and jsdom does not enforce one. It matters here more than it would elsewhere:
     # `tauri.conf.json` carries a permissive `devCsp` alongside the strict `csp`, so a dependency
@@ -662,6 +673,11 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
   if [ ! -d shell/dist ]; then
     if [ ! -d shell/node_modules ]; then
       run "shell/src-tauri: npm ci" shell npm ci
+    fi
+    # Fail-open: without site/node_modules the docs are simply not bundled (`npm run build` stages
+    # them when site/dist exists).
+    if [ -d site/node_modules ]; then
+      run "site: build (for tauri)" site npm run build
     fi
     run "shell/src-tauri: frontend build" shell npm run build
     if [ ! -d shell/dist ] && [ -z "$failures" ]; then
@@ -710,6 +726,10 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     run "hooks: generated context" . "$py" scripts/test-generated-context-hook.py
     run "gates: summary"  . "$py" scripts/test-gates-summary.py
     run "gates: own target" . "$py" scripts/test-own-cargo-target.py
+    run "docs: refs tests"  . "$py" scripts/test-docs-refs.py
+    run "docs: refs"        . "$py" scripts/docs_refs.py
+    run "comments: history tests" . "$py" scripts/test-comment-history.py
+    run "comments: history" . "$py" scripts/comment_history.py
     run "gates: warm seed" . "$py" scripts/test-gate-seed.py
     run "gates: build slot" . "$py" scripts/test-build-slot.py
     run "daemon: from copy" . "$py" scripts/test-run-daemon.py
