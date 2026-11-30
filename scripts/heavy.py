@@ -107,6 +107,8 @@ SUBCOMMANDS = ("status", "report", "hold-worktree", "warm", "idle", "gc", "confi
 SWEEP_EVERY_S = 3600.0
 PROGRESS_LEGACY_STALE_S = 86400.0
 TMP_STALE_S = 3600.0
+# failfirst/ and td/ records untouched this long are aged out by sweep() (both are caches).
+RECORD_RETENTION_S = 7 * 86400.0
 SWEEP_STAMP = "sweep.stamp"
 WARM_PRIO = 3
 # The packages whose sources live under core/ and share its target dir.
@@ -2080,11 +2082,44 @@ def _sweep_progress(directory: Path) -> int:
     return removed
 
 
+def _old_files(directory: Path, pattern: str, max_age_s: float) -> list[Path]:
+    """Files in `directory` matching `pattern` whose mtime is older than `max_age_s`."""
+    now = time.time()
+    found: list[Path] = []
+    try:
+        for f in directory.glob(pattern):
+            try:
+                if f.is_file() and now - f.stat().st_mtime > max_age_s:
+                    found.append(f)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return found
+
+
+def _sweep_old(directory: Path, pattern: str, max_age_s: float) -> int:
+    """Unlink the files `_old_files` finds, tolerating a racing writer or reaper."""
+    removed = 0
+    for f in _old_files(directory, pattern, max_age_s):
+        try:
+            f.unlink()
+            removed += 1
+        except (FileNotFoundError, PermissionError):
+            pass
+        except OSError:
+            pass
+    return removed
+
+
 def sweep(directory: Path, timeout: float = MUTEX_WAIT_S) -> dict:
     """Collect dead broker state under the Mutex: lock files of dead holders, empty or
-    all-dead waiter dirs, and progress files whose writer is gone. Returns the counts."""
+    all-dead waiter dirs, progress files whose writer is gone, `*.tmp` leftovers of a writer
+    that died between write and rename (state root and target-slots/), and failfirst/ and td/
+    records past RECORD_RETENTION_S (both are caches: a missing record means no history).
+    Returns the counts."""
     directory = Path(directory)
-    counts = {"locks": 0, "waiters": 0, "progress": 0}
+    counts = {"locks": 0, "waiters": 0, "progress": 0, "tmp": 0, "records": 0}
     with Mutex(directory, timeout):
         wt = directory / "wt"
         try:
@@ -2105,6 +2140,10 @@ def sweep(directory: Path, timeout: float = MUTEX_WAIT_S) -> dict:
             except OSError:
                 pass
         counts["progress"] = _sweep_progress(directory)
+        for tmp_dir in (directory, directory / "target-slots"):
+            counts["tmp"] += _sweep_old(tmp_dir, "*.tmp", TMP_STALE_S)
+        for rec_dir in ("failfirst", "td"):
+            counts["records"] += _sweep_old(directory / rec_dir, "*.json", RECORD_RETENTION_S)
     return counts
 
 
@@ -5169,6 +5208,14 @@ def cmd_status() -> int:
         print(f"reaped dead locks: {len(reaped)} ({', '.join(reaped)})")
     for text in lock_lines:
         print(text)
+    try:
+        stale_tmp = sum(len(_old_files(p, "*.tmp", TMP_STALE_S))
+                        for p in (d, d / "target-slots"))
+        stale_rec = sum(len(_old_files(d / sub, "*.json", RECORD_RETENTION_S))
+                        for sub in ("failfirst", "td"))
+        print(f"stale: {stale_tmp} tmp, {stale_rec} records")
+    except Exception as exc:
+        print(f"stale: unreadable ({exc})")
     try:
         n = target_slots()
         print(f"target slots: {n} (source: {target_slots_source()})  root: {_td_root()}")
