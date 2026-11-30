@@ -29,7 +29,8 @@ use std::time::{Duration, Instant};
 
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use windows_sys::Win32::Foundation::{
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
@@ -57,8 +58,6 @@ use super::desktop::Desktop;
 use super::job::Job;
 use crate::sandbox::Profile;
 
-/// `GetExitCodeProcess` answer for a process that has not exited.
-const STILL_ACTIVE: u32 = 259;
 /// `CreateRestrictedToken` flags (winnt.h): drop privileges, LUA token, check writes twice.
 const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
 const LUA_TOKEN: u32 = 0x4;
@@ -69,9 +68,38 @@ const PIPE_BUFFER: u32 = 64 * 1024;
 const SW_HIDE: u16 = 0;
 
 static PIPE_COUNTER: AtomicU32 = AtomicU32::new(0);
-/// Inheritable pipe ends exist only while a launch is in flight; two launches at once would leak each
-/// other's ends into the wrong child and stop that child's pipes from ever reaching EOF.
+/// Serialises launches. The child's pipe ends are not inheritable (see `create_pipe`), which is what
+/// keeps them out of other children; this lock only keeps one launch's pipes and logon call from
+/// interleaving with another's.
 static LAUNCH_LOCK: Mutex<()> = Mutex::new(());
+
+/// A UTF-16 secret that is overwritten with zeros when it goes out of scope, on every path.
+struct ZeroOnDrop(Vec<u16>);
+
+impl Drop for ZeroOnDrop {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+/// Whether `process` has exited, and with what code. Liveness comes from the process object being
+/// signalled, never from the exit code: a child may itself exit with 259 (`STILL_ACTIVE`), which
+/// `GetExitCodeProcess` cannot tell apart from "still running".
+fn poll_exit(process: HANDLE) -> io::Result<Option<u32>> {
+    // SAFETY: the caller passes a live process handle.
+    match unsafe { WaitForSingleObject(process, 0) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => return Ok(None),
+        WAIT_FAILED => return Err(io::Error::last_os_error()),
+        other => return Err(io::Error::other(format!("unexpected wait result {other}"))),
+    }
+    let mut code = 0u32;
+    // SAFETY: as above; the process is signalled, so the code is final.
+    if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(code))
+}
 
 // ---------------------------------------------------------------------------------------------
 // Pure helpers
@@ -298,6 +326,8 @@ fn into_pipe(handle: Option<OwnedHandle>) -> io::Result<Option<NamedPipeServer>>
     match handle {
         None => Ok(None),
         // SAFETY: the handle is an overlapped named-pipe server end, and ownership moves into tokio.
+        // `from_raw_handle` registers it with the reactor and, if that fails, drops (closes) it
+        // before returning the error, so a failure here leaks no handle.
         Some(h) => unsafe { NamedPipeServer::from_raw_handle(h.into_raw_handle()) }.map(Some),
     }
 }
@@ -342,16 +372,9 @@ impl WinChild {
         if let Some(code) = self.exit {
             return Ok(Some(code));
         }
-        let mut code = 0u32;
-        // SAFETY: the process handle is live and owned.
-        if unsafe { GetExitCodeProcess(self.process.as_raw_handle() as HANDLE, &mut code) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if code == STILL_ACTIVE {
-            return Ok(None);
-        }
-        self.exit = Some(code);
-        Ok(Some(code))
+        let code = poll_exit(self.process.as_raw_handle() as HANDLE)?;
+        self.exit = code;
+        Ok(code)
     }
 
     /// Blocks until the child itself exits (descendants may live on; the job reaps them).
@@ -435,7 +458,8 @@ pub fn launch_suspended(spec: &LaunchSpec) -> Result<SuspendedChild, LaunchError
 
     let user_w = wide(&spec.logon.user);
     let domain_w = wide(spec.logon.domain.as_deref().unwrap_or("."));
-    let mut password_w = wide(&spec.logon.password);
+    // Zeroed on drop, so every return below (the `?` on the pipes included) wipes the password.
+    let password_w = ZeroOnDrop(wide(&spec.logon.password));
 
     let guard = LAUNCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pipes = StdioPipes::create(&spec.logon.sid)?;
@@ -454,12 +478,14 @@ pub fn launch_suspended(spec: &LaunchSpec) -> Result<SuspendedChild, LaunchError
 
     // One call, no retry, whatever it answers: a failed logon counts against the account.
     // SAFETY: every pointer is to a NUL-terminated buffer that outlives the call; `env_block` is a
-    // UTF-16 block (CREATE_UNICODE_ENVIRONMENT); the handles in `startup` are live and inheritable.
+    // UTF-16 block (CREATE_UNICODE_ENVIRONMENT); the handles in `startup` are live. They are NOT
+    // inheritable (see `create_pipe`): the seclogon service duplicates the standard handles of
+    // `STARTUPINFO` into the child itself.
     let ok = unsafe {
         CreateProcessWithLogonW(
             user_w.as_ptr(),
             domain_w.as_ptr(),
-            password_w.as_ptr(),
+            password_w.0.as_ptr(),
             0, // dwLogonFlags = 0: no profile is loaded
             application_w.as_ptr(),
             command_line.as_mut_ptr(),
@@ -475,7 +501,7 @@ pub fn launch_suspended(spec: &LaunchSpec) -> Result<SuspendedChild, LaunchError
     } else {
         None
     };
-    password_w.fill(0);
+    drop(password_w);
     if ok == 0 {
         let code = logon_error.unwrap_or(0) as u32;
         return Err(LaunchError::Logon {
@@ -501,7 +527,11 @@ pub fn launch_suspended(spec: &LaunchSpec) -> Result<SuspendedChild, LaunchError
 
     // The process cannot run yet. If the job refuses it, nothing else can contain it: kill it directly.
     if let Err(e) = job.assign_process(&process) {
-        // SAFETY: the process handle is live; this is the one path where no job holds the process.
+        // `TerminateProcess` is allowed here and only here: the child was created CREATE_SUSPENDED, its
+        // main thread has not been resumed (it ran no instruction and spawned nothing), and the failed
+        // assignment means no job owns it. Its handle is the only way left to stop it; once it is in
+        // the job, kill goes through the job instead (§3.1 k).
+        // SAFETY: the process handle is live and owned.
         unsafe { TerminateProcess(process.as_raw_handle() as HANDLE, 1) };
         return Err(LaunchError::Setup(e));
     }
@@ -585,7 +615,7 @@ impl Drop for SecurityDescriptor {
     }
 }
 
-/// One stream: the daemon's overlapped server end and the child's inheritable client end.
+/// One stream: the daemon's overlapped server end and the child's client end (not inheritable).
 struct PipePair {
     server: OwnedHandle,
     client: OwnedHandle,
@@ -617,7 +647,12 @@ fn create_pipe(sd: &SecurityDescriptor, stream: &str, daemon_writes: bool) -> io
         stream
     ));
     let server_sa = sd.attributes(false);
-    let client_sa = sd.attributes(true);
+    // The client end is created NON-inheritable. `LAUNCH_LOCK` only serialises our own launches: any
+    // other `CreateProcess` in the daemon (std `Command` always passes bInheritHandles = TRUE) would
+    // copy an inheritable end into its child and keep the pipe from reaching EOF. Handing the ends to
+    // the sandboxed child needs no inheritance: `CreateProcessWithLogonW` runs in the seclogon
+    // service, which duplicates the `STARTUPINFO` standard handles from this process into the child.
+    let client_sa = sd.attributes(false);
     let direction = if daemon_writes {
         PIPE_ACCESS_OUTBOUND
     } else {
@@ -782,7 +817,12 @@ mod tests {
     use super::*;
     use std::process::Command;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, GetLastError, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{
+        IsTokenRestricted, SE_PRIVILEGE_ENABLED, TOKEN_ACCESS_INFORMATION, TOKEN_PRIVILEGES,
+        TokenAccessInformation, TokenPrivileges, TokenRestrictedSids,
+    };
     use windows_sys::Win32::System::DataExchange::{GlobalAddAtomW, OpenClipboard};
     use windows_sys::Win32::System::StationsAndDesktops::{
         GetThreadDesktop, GetUserObjectInformationW,
@@ -980,6 +1020,255 @@ mod tests {
             crate::sandbox::logon_class_of(&io::Error::other("plain")),
             None
         );
+    }
+
+    // ---- Liveness comes from the process object, not from the exit code ----
+
+    /// A `WinChild` around an ordinary child of this test (no logon, no account): enough to drive
+    /// `try_wait` / `wait_async`. The second handle lets a test end the child from outside.
+    fn child_of(mut command: Command) -> (WinChild, OwnedHandle) {
+        let child = command.spawn().expect("spawn the helper child");
+        let pid = child.id();
+        let process = OwnedHandle::from(child);
+        let killer = process.try_clone().expect("duplicate the process handle");
+        let win = WinChild {
+            job: Job::new_kill_on_close().expect("job"),
+            process,
+            pid,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            exit: None,
+            desktop: Desktop::create().expect("desktop"),
+        };
+        (win, killer)
+    }
+
+    fn ping_for_a_minute() -> Command {
+        let mut command = Command::new(system32("ping.exe"));
+        command
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command
+    }
+
+    #[tokio::test]
+    async fn a_child_that_exits_with_259_is_reported_exited_and_wait_async_returns() {
+        let mut command = Command::new(system32("cmd.exe"));
+        command.args(["/c", "exit", "259"]);
+        let (mut child, _killer) = child_of(command);
+        let code = tokio::time::timeout(Duration::from_secs(30), child.wait_async())
+            .await
+            .expect("wait_async hung on an exit code of 259")
+            .expect("wait_async");
+        assert_eq!(code, 259);
+        assert_eq!(child.try_wait().expect("try_wait"), Some(259));
+    }
+
+    #[tokio::test]
+    async fn a_running_child_is_not_exited_until_it_is_terminated() {
+        let (mut child, killer) = child_of(ping_for_a_minute());
+        assert_eq!(child.try_wait().expect("try_wait"), None, "still running");
+        // SAFETY: `killer` is a live handle to the child with terminate access.
+        assert_ne!(
+            unsafe { TerminateProcess(killer.as_raw_handle() as HANDLE, 7) },
+            0
+        );
+        let code = tokio::time::timeout(Duration::from_secs(30), child.wait_async())
+            .await
+            .expect("wait_async hung after the child was terminated")
+            .expect("wait_async");
+        assert_eq!(code, 7);
+    }
+
+    // ---- The child's pipe ends never leak into other processes ----
+
+    #[test]
+    fn the_pipe_ends_are_not_inheritable() {
+        let pipes = StdioPipes::create(EVERYONE_SID).expect("pipes");
+        for pair in [&pipes.stdin, &pipes.stdout, &pipes.stderr] {
+            for end in [&pair.server, &pair.client] {
+                let mut flags = 0u32;
+                // SAFETY: a live handle owned by `pipes`.
+                let ok = unsafe { GetHandleInformation(end.as_raw_handle() as HANDLE, &mut flags) };
+                assert_ne!(ok, 0);
+                assert_eq!(flags & HANDLE_FLAG_INHERIT, 0, "a pipe end is inheritable");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_child_does_not_keep_a_pipe_open() {
+        let pipes = StdioPipes::create(EVERYONE_SID).expect("pipes");
+        // std's `Command` always passes bInheritHandles = TRUE, as any other CreateProcess in the daemon.
+        let mut bystander = ping_for_a_minute().spawn().expect("spawn the bystander");
+        let StdioPipes { stdout, .. } = pipes;
+        drop(stdout.client);
+        let mut server = into_pipe(Some(stdout.server))
+            .expect("register the pipe")
+            .expect("a pipe");
+        let mut buf = [0u8; 16];
+        // The only writer is gone, so the read ends at once (EOF or broken pipe); an inherited
+        // client end in the bystander would leave it pending.
+        let read = tokio::time::timeout(Duration::from_secs(10), server.read(&mut buf)).await;
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        assert!(
+            read.is_ok(),
+            "the bystander child holds the pipe's client end"
+        );
+    }
+
+    // ---- The WRITE_RESTRICTED token chain and the executor wrapping (no account needed) ----
+
+    const TEST_UNIT_SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+
+    fn sid_string(sid: PSID) -> String {
+        let mut text: *mut u16 = null_mut();
+        // SAFETY: `sid` is a valid SID; the result is freed with LocalFree below.
+        assert_ne!(unsafe { ConvertSidToStringSidW(sid, &mut text) }, 0);
+        let mut len = 0;
+        // SAFETY: `text` is a NUL-terminated UTF-16 string returned by the call.
+        while unsafe { *text.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: as above, `len` units are initialised.
+        let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        // SAFETY: allocated by ConvertSidToStringSidW, freed once.
+        unsafe { LocalFree(text as _) };
+        s
+    }
+
+    fn sids_of(token: &OwnedHandle, class: i32) -> Vec<String> {
+        let buf = token_information(token.as_raw_handle() as HANDLE, class).expect("token info");
+        // SAFETY: the restricted-SIDs class returns a TOKEN_GROUPS in `buf`.
+        let groups = unsafe { &*(buf.as_ptr() as *const TOKEN_GROUPS) };
+        // SAFETY: `GroupCount` entries follow the header in the same buffer.
+        let entries = unsafe {
+            std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize)
+        };
+        entries.iter().map(|e| sid_string(e.Sid)).collect()
+    }
+
+    #[test]
+    fn the_restricted_token_is_write_restricted_with_the_unit_sid_chain() {
+        let token = restricted_write_token(TEST_UNIT_SID).expect("restricted token");
+        let handle = token.as_raw_handle() as HANDLE;
+        // SAFETY: a live token handle.
+        assert_ne!(
+            unsafe { IsTokenRestricted(handle) },
+            0,
+            "the token is restricted"
+        );
+
+        let access = token_information(handle, TokenAccessInformation).expect("access information");
+        // SAFETY: the class returns a TOKEN_ACCESS_INFORMATION at the start of the buffer.
+        let flags = unsafe { (*(access.as_ptr() as *const TOKEN_ACCESS_INFORMATION)).Flags };
+        const TOKEN_WRITE_RESTRICTED: u32 = 0x8;
+        assert_ne!(
+            flags & TOKEN_WRITE_RESTRICTED,
+            0,
+            "writes are checked twice"
+        );
+
+        let restricting = sids_of(&token, TokenRestrictedSids);
+        assert!(
+            restricting.contains(&TEST_UNIT_SID.to_string()),
+            "{restricting:?}"
+        );
+        assert!(
+            restricting.contains(&EVERYONE_SID.to_string()),
+            "{restricting:?}"
+        );
+        let user_buf = token_information(handle, TokenUser).expect("user");
+        // SAFETY: the user class returns a TOKEN_USER.
+        let user = sid_string(unsafe { (*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid });
+        assert!(
+            restricting.contains(&user),
+            "the account itself restricts: {restricting:?}"
+        );
+        // Unit, account, Everyone, and the logon SID when the process has one.
+        assert!((3..=4).contains(&restricting.len()), "{restricting:?}");
+    }
+
+    #[test]
+    fn the_restricted_token_keeps_no_privilege_but_change_notify() {
+        let token = restricted_write_token(TEST_UNIT_SID).expect("restricted token");
+        let buf = token_information(token.as_raw_handle() as HANDLE, TokenPrivileges)
+            .expect("privileges");
+        // SAFETY: the privileges class returns a TOKEN_PRIVILEGES in `buf`.
+        let privileges = unsafe { &*(buf.as_ptr() as *const TOKEN_PRIVILEGES) };
+        // SAFETY: `PrivilegeCount` entries follow the header in the same buffer.
+        let all = unsafe {
+            std::slice::from_raw_parts(
+                privileges.Privileges.as_ptr(),
+                privileges.PrivilegeCount as usize,
+            )
+        };
+        let enabled = all
+            .iter()
+            .filter(|p| p.Attributes & SE_PRIVILEGE_ENABLED != 0)
+            .count();
+        // DISABLE_MAX_PRIVILEGE leaves SeChangeNotifyPrivilege (bypass traverse checking) alone.
+        assert!(enabled <= 1, "{enabled} privileges are still enabled");
+    }
+
+    #[test]
+    fn a_malformed_unit_sid_builds_no_token() {
+        assert!(restricted_write_token("not-a-sid").is_err());
+    }
+
+    fn executor_spec(executor: Option<Executor>) -> LaunchSpec {
+        LaunchSpec {
+            logon: Logon {
+                user: "u".into(),
+                domain: None,
+                password: "p".into(),
+                sid: TEST_UNIT_SID.into(),
+            },
+            program: "C:\\tools\\agent.exe".into(),
+            args: vec!["--flag".into(), "two words".into()],
+            cwd: None,
+            env: BTreeMap::new(),
+            executor,
+        }
+    }
+
+    #[test]
+    fn without_an_executor_the_command_is_started_as_is() {
+        let (application, args) = executor_spec(None).effective();
+        assert_eq!(application, "C:\\tools\\agent.exe");
+        assert_eq!(args, ["--flag", "two words"]);
+    }
+
+    #[test]
+    fn the_executor_wraps_the_command_and_keeps_its_arguments_intact() {
+        let spec = executor_spec(Some(Executor {
+            path: PathBuf::from("C:\\Program Files\\nucleos\\executor.exe"),
+            unit_sid: TEST_UNIT_SID.into(),
+        }));
+        let (application, args) = spec.effective();
+        assert_eq!(application, "C:\\Program Files\\nucleos\\executor.exe");
+        assert_eq!(
+            args,
+            [
+                "--write-restricted",
+                TEST_UNIT_SID,
+                "--",
+                "C:\\tools\\agent.exe",
+                "--flag",
+                "two words",
+            ]
+        );
+        let line = String::from_utf16(&build_command_line(&application, &args)[..])
+            .expect("utf-16")
+            .trim_end_matches('\0')
+            .to_string();
+        let mut expected = vec![application];
+        expected.extend(args);
+        assert_eq!(parse_command_line(&line), expected);
     }
 
     // ---- account-dependent tests (gate group `sandbox`) ----
