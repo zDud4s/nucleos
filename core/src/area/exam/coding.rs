@@ -61,7 +61,7 @@ impl CodeExec for SandboxPython {
     /// armed sandbox still cannot (`gate::start` answers `Unsupported`). Reads one small config
     /// file at most; spawns nothing.
     fn available(&self) -> bool {
-        let status = crate::sandbox::status_with(crate::sandbox::switch_dir().as_deref());
+        let status = crate::sandbox::status();
         contained(&status, cfg!(windows))
     }
 
