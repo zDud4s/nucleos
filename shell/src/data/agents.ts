@@ -68,7 +68,7 @@ export function sameCapabilities(a: string[], b: string[]): boolean {
 export interface Agent {
   id: string;
   name: string;
-  /** `GET /agents`: the agent's area slug, `null` when none; absent from a daemon older than migration 0356. */
+  /** `GET /agents`: the agent's area slug, `null` when none; absent from a daemon older than migration 0357. */
   area?: string | null;
   /** One line. What a director reads to decide who gets the work. */
   speciality: string;

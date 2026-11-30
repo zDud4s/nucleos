@@ -88,7 +88,7 @@ async fn the_backfill_statements_set_the_area_of_package_agents_by_package_ref_p
         .unwrap();
     }
     // Re-run only the UPDATE lines of the migration: the CREATE/INSERT lines are not idempotent.
-    for line in include_str!("../../migrations/0356_areas.sql")
+    for line in include_str!("../../migrations/0357_areas.sql")
         .lines()
         .filter(|l| l.starts_with("UPDATE agents"))
     {
