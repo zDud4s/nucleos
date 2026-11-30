@@ -93,38 +93,47 @@ impl AgentText for RunsAgentText {
             Err(other) => return Err(AgentRunError::Failed(other.to_string())),
         };
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(RUN_WAIT_SECS);
-        loop {
-            let row: Option<(String, Option<String>)> =
-                sqlx::query_as("SELECT status, stdout FROM runs WHERE id = ?")
-                    .bind(run_id)
-                    .fetch_optional(&self.state.pool)
-                    .await
-                    .map_err(|e| AgentRunError::Failed(e.to_string()))?;
-            let Some((status, stdout)) = row else {
-                return Err(AgentRunError::Failed(format!("run {run_id} vanished")));
-            };
-            if !crate::execution::concurrency::LIVE_RUN_STATUSES.contains(&status.as_str()) {
-                if status != "completed" {
-                    return Err(AgentRunError::Failed(format!(
-                        "run {run_id} ended {status}"
-                    )));
-                }
-                return crate::execution::runner::extract_reply(&stdout.unwrap_or_default())
-                    .filter(|reply| !reply.trim().is_empty())
-                    .ok_or_else(|| AgentRunError::Failed(format!("run {run_id} left no reply")));
+        wait_for_reply(&self.state, run_id).await
+    }
+}
+
+/// Waits for a run to end and returns its reply text; a run that overstays `RUN_WAIT_SECS` is cancelled.
+/// Shared by every driver that launches a run and needs its answer (the area pipeline and the exam).
+pub(crate) async fn wait_for_reply(
+    state: &crate::state::AppState,
+    run_id: i64,
+) -> Result<String, AgentRunError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(RUN_WAIT_SECS);
+    loop {
+        let row: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT status, stdout FROM runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| AgentRunError::Failed(e.to_string()))?;
+        let Some((status, stdout)) = row else {
+            return Err(AgentRunError::Failed(format!("run {run_id} vanished")));
+        };
+        if !crate::execution::concurrency::LIVE_RUN_STATUSES.contains(&status.as_str()) {
+            if status != "completed" {
+                return Err(AgentRunError::Failed(format!(
+                    "run {run_id} ended {status}"
+                )));
             }
-            if std::time::Instant::now() >= deadline {
-                // Best effort: a run left live would keep its concurrency slot.
-                if !crate::execution::runs::finalize_termination(&self.state, run_id, "cancelled")
-                    .await
-                {
-                    tracing::warn!(run_id, "could not cancel the timed-out area run");
-                }
-                return Err(AgentRunError::Failed(format!("run {run_id} timed out")));
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
+            return crate::execution::runner::extract_reply(&stdout.unwrap_or_default())
+                .filter(|reply| !reply.trim().is_empty())
+                .ok_or_else(|| AgentRunError::Failed(format!("run {run_id} left no reply")));
         }
+        if std::time::Instant::now() >= deadline {
+            // Best effort: a run left live would keep its concurrency slot.
+            if !crate::execution::runs::finalize_termination(state, run_id, "cancelled")
+                .await
+            {
+                tracing::warn!(run_id, "could not cancel the timed-out area run");
+            }
+            return Err(AgentRunError::Failed(format!("run {run_id} timed out")));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
     }
 }
 

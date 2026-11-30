@@ -183,3 +183,252 @@ async fn real_python_passes_a_correct_solution_when_available() {
         Scored::Infra(_) => {}
     }
 }
+
+// ---- round runner -------------------------------------------------------------------------------
+
+async fn seed_agent(pool: &sqlx::SqlitePool, id: &str, area: Option<&str>, source: &str) {
+    sqlx::query(
+        "INSERT INTO agents
+           (id, name, speciality, prompt, engine, capabilities, source, package_ref, area, created_at, updated_at)
+         VALUES (?, ?, 's', 'p', NULL, '[]', ?, ?, ?, 't', 't')",
+    )
+    .bind(id)
+    .bind(id)
+    .bind(source)
+    .bind((source == "package").then(|| format!("pkg/{id}")))
+    .bind(area)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// `n` runs of `agent`, counted through `run_loadout`.
+async fn seed_runs_for_agent(pool: &sqlx::SqlitePool, agent: &str, n: usize) {
+    for _ in 0..n {
+        let run_id = sqlx::query("INSERT INTO runs (prompt, status, created_at) VALUES ('p', 'completed', 't')")
+            .execute(pool)
+            .await
+            .unwrap()
+            .last_insert_rowid();
+        sqlx::query("INSERT INTO run_loadout (run_id, agent_id, tools, resolved_at) VALUES (?, ?, '[]', 't')")
+            .bind(run_id)
+            .bind(agent)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// An active trial row in the area's scope; returns its id.
+async fn trial_row(pool: &sqlx::SqlitePool, area: &str, title: &str) -> i64 {
+    sqlx::query(
+        "INSERT INTO knowledge
+           (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at)
+         VALUES ('procedural', 'area', ?, 'owner', 'memory', ?, 'a body', 'active', 1, '2026-11-30T00:00:00+00:00')",
+    )
+    .bind(area)
+    .bind(title)
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid()
+}
+
+/// `n` research tasks: prompt "question i", key "answer i".
+async fn seed_research_tasks(pool: &sqlx::SqlitePool, n: usize) {
+    for i in 0..n {
+        let t = NewTask {
+            kind: TaskKind::Research,
+            prompt: format!("question {i}"),
+            answer_key: json!({"answers": [format!("answer {i}")], "quote": "q"}),
+            source_ref: None,
+        };
+        add_task(pool, "research", &t).await.unwrap().unwrap();
+    }
+}
+
+/// A research area with a subject agent, `n` tasks and one trial row; returns (pool, the row's id).
+async fn setup_area_with_tasks(n: usize) -> (sqlx::SqlitePool, i64) {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_agent(&pool, "subject", Some("research"), "package").await;
+    seed_research_tasks(&pool, n).await;
+    let k = trial_row(&pool, "research", "Cite the source").await;
+    (pool, k)
+}
+
+async fn setup_area_with_tasks_no_subject(n: usize) -> (sqlx::SqlitePool, i64) {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_research_tasks(&pool, n).await;
+    let k = trial_row(&pool, "research", "Cite the source").await;
+    (pool, k)
+}
+
+enum Script {
+    Panic,
+    CorrectOnlyWithPrinciple,
+    FailOnNthCall(usize),
+}
+
+/// A scripted [`ExamRunner`]: "question i" is answered "answer i" only when the principle is present.
+struct ScriptedRunner {
+    script: Script,
+    calls: std::sync::atomic::AtomicUsize,
+    seen: std::sync::Mutex<Vec<(Option<i64>, String)>>,
+}
+
+impl ScriptedRunner {
+    fn new(script: Script) -> Self {
+        Self { script, calls: Default::default(), seen: Default::default() }
+    }
+    fn panicking() -> Self {
+        Self::new(Script::Panic)
+    }
+    fn answering_correctly_only_with_principle() -> Self {
+        Self::new(Script::CorrectOnlyWithPrinciple)
+    }
+    fn recording() -> Self {
+        Self::answering_correctly_only_with_principle()
+    }
+    fn failing_on_nth_call(n: usize) -> Self {
+        Self::new(Script::FailOnNthCall(n))
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn seen(&self) -> Vec<(Option<i64>, String)> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ExamRunner for ScriptedRunner {
+    async fn run(
+        &self,
+        _subject: &str,
+        principle: Option<&Principle>,
+        task_prompt: &str,
+    ) -> Result<ExamOutput, String> {
+        let nth = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.seen.lock().unwrap().push((principle.map(|p| p.id), task_prompt.to_string()));
+        let text = match self.script {
+            Script::Panic => panic!("no agent run was expected"),
+            Script::FailOnNthCall(n) if nth == n => return Err("the run broke".into()),
+            _ if principle.is_some() => task_prompt.replace("question", "answer"),
+            _ => "no idea".to_string(),
+        };
+        Ok(ExamOutput { text, run_id: None })
+    }
+}
+
+#[tokio::test]
+async fn subject_is_the_most_used_package_agent_of_the_area() {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_agent(&pool, "c1", Some("coding"), "package").await;
+    seed_agent(&pool, "c2", Some("coding"), "package").await;
+    seed_agent(&pool, "u1", Some("coding"), "user").await;
+    seed_runs_for_agent(&pool, "c2", 3).await;
+    seed_runs_for_agent(&pool, "c1", 1).await;
+    assert_eq!(exam_subject(&pool, "coding").await.unwrap().as_deref(), Some("c2"));
+    assert_eq!(exam_subject(&pool, "review").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn in_flight_is_the_oldest_three_and_a_fourth_waits() {
+    let pool = crate::testdb::fresh_pool().await;
+    let ids = [
+        trial_row(&pool, "coding", "a").await,
+        trial_row(&pool, "coding", "b").await,
+        trial_row(&pool, "coding", "c").await,
+        trial_row(&pool, "coding", "d").await,
+    ];
+    assert_eq!(in_flight(&pool, "coding").await.unwrap(), ids[..3].to_vec());
+    // the waiting row is still an active trial row, not discarded
+    assert_eq!(crate::area::trial_rows(&pool, "coding").await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn a_round_uses_the_same_k_tasks_in_both_conditions_and_writes_2k_rows() {
+    let (pool, k) = setup_area_with_tasks(5).await;
+    let runner = ScriptedRunner::answering_correctly_only_with_principle();
+    let out = run_round(&pool, &runner, &FakeExec::panicking(), "research", k).await.unwrap();
+    assert!(matches!(out, RoundOutcome::Finished { round: 1 }));
+    let rows: Vec<(i64, String, f64)> = sqlx::query_as(
+        "SELECT task_id, condition, score FROM area_exam_results WHERE knowledge_id = ? AND round = 1 ORDER BY task_id, condition",
+    )
+    .bind(k)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 10);
+    for pair in rows.chunks(2) {
+        assert_eq!(pair[0].0, pair[1].0);
+        assert_eq!((pair[0].1.as_str(), pair[1].1.as_str()), ("with", "without"));
+    }
+    assert!(rows.iter().filter(|r| r.1 == "with").all(|r| r.2 == 1.0));
+    assert!(rows.iter().filter(|r| r.1 == "without").all(|r| r.2 == 0.0));
+}
+
+#[tokio::test]
+async fn fewer_than_k_live_tasks_or_no_subject_means_waiting_and_nothing_runs() {
+    let (pool, k) = setup_area_with_tasks(4).await;
+    assert!(matches!(
+        run_round(&pool, &ScriptedRunner::panicking(), &FakeExec::panicking(), "research", k).await.unwrap(),
+        RoundOutcome::Waiting
+    ));
+    let (pool2, k2) = setup_area_with_tasks_no_subject(5).await;
+    assert!(matches!(
+        run_round(&pool2, &ScriptedRunner::panicking(), &FakeExec::panicking(), "research", k2).await.unwrap(),
+        RoundOutcome::Waiting
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_run_leaves_the_round_unfinished_and_a_retry_runs_only_the_missing_pairs() {
+    let (pool, k) = setup_area_with_tasks(5).await;
+    let runner = ScriptedRunner::failing_on_nth_call(7);
+    assert!(matches!(
+        run_round(&pool, &runner, &FakeExec::panicking(), "research", k).await.unwrap(),
+        RoundOutcome::Infra(_)
+    ));
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM area_exam_results WHERE knowledge_id = ?")
+        .bind(k)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 6);
+    let runner2 = ScriptedRunner::answering_correctly_only_with_principle();
+    assert!(matches!(
+        run_round(&pool, &runner2, &FakeExec::panicking(), "research", k).await.unwrap(),
+        RoundOutcome::Finished { round: 1 }
+    ));
+    assert_eq!(runner2.calls(), 4, "only the 4 missing pairs ran");
+}
+
+#[tokio::test]
+async fn the_second_round_prefers_tasks_the_row_has_not_seen() {
+    let (pool, k) = setup_area_with_tasks(10).await;
+    let r = ScriptedRunner::answering_correctly_only_with_principle();
+    run_round(&pool, &r, &FakeExec::panicking(), "research", k).await.unwrap();
+    run_round(&pool, &r, &FakeExec::panicking(), "research", k).await.unwrap();
+    let distinct: i64 =
+        sqlx::query_scalar("SELECT COUNT(DISTINCT task_id) FROM area_exam_results WHERE knowledge_id = ?")
+            .bind(k)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(distinct, 10);
+}
+
+#[tokio::test]
+async fn the_without_condition_never_carries_the_principle_and_with_carries_only_it() {
+    let (pool, k) = setup_area_with_tasks(5).await;
+    // another row on trial in the same area must never reach a run
+    trial_row(&pool, "research", "Another principle").await;
+    let r = ScriptedRunner::recording();
+    run_round(&pool, &r, &FakeExec::panicking(), "research", k).await.unwrap();
+    let seen = r.seen();
+    assert_eq!(seen.len(), 10);
+    assert!(seen.iter().all(|(p, _)| p.is_none_or(|id| id == k)));
+    assert_eq!(seen.iter().filter(|(p, _)| p.is_some()).count(), 5);
+    assert_eq!(seen.iter().filter(|(p, _)| p.is_none()).count(), 5);
+}
