@@ -1174,8 +1174,8 @@ async fn real_use_never_promotes_however_green_the_runs_are() {
         show(&pool, r, k, true).await;
     }
     demote_by_real_use(&pool, "coding", Utc::now()).await.unwrap();
+    // The consolidate pass lives in nucleos-app; its own tests pin that it leaves area rows alone.
     expire_area_trials(&pool, Utc::now()).await.unwrap();
-    crate::consolidate::run_pass(&pool, Utc::now()).await.unwrap();
     assert_eq!(row_state(&pool, k).await, ("active".to_string(), 1), "still on trial");
 }
 
