@@ -16,7 +16,9 @@ mod finished;
 mod gate_infra;
 mod gate_retry;
 mod inherited;
+mod merge_scope;
 mod moot;
+mod parent_red;
 mod refusal_store;
 mod skips;
 
