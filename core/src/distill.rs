@@ -50,9 +50,11 @@ pub enum Cause {
     BranchRecovered,
     /// A merge into a protected branch that is neither a job's nor a tree's own.
     BranchLanded,
+    /// A team run ended; read per area of the agents that ran, never per job.
+    TeamRunEnded,
 }
 
-pub const CAUSES: [Cause; 13] = [
+pub const CAUSES: [Cause; 14] = [
     Cause::JobLanded,
     Cause::JobFailed,
     Cause::GateRecovered,
@@ -66,6 +68,7 @@ pub const CAUSES: [Cause; 13] = [
     Cause::TreeParked,
     Cause::BranchRecovered,
     Cause::BranchLanded,
+    Cause::TeamRunEnded,
 ];
 
 impl Cause {
@@ -84,6 +87,7 @@ impl Cause {
             Cause::TreeParked => "tree_parked",
             Cause::BranchRecovered => "branch_recovered",
             Cause::BranchLanded => "branch_landed",
+            Cause::TeamRunEnded => "team_run_ended",
         }
     }
 
@@ -282,6 +286,7 @@ pub struct QueueRow {
     pub node_id: Option<String>,
     pub request_id: Option<i64>,
     pub decision_id: Option<String>,
+    pub team_run_id: Option<String>,
 }
 
 /// Put every row a dead daemon left `running` back in line. Returns the rows changed.
@@ -295,29 +300,53 @@ pub async fn recover_running(pool: &SqlitePool) -> sqlx::Result<u64> {
 }
 
 /// Take the oldest due row, marking it `running` in the same statement. A row whose cause this
-/// build does not know is failed on the spot and the next one is tried.
+/// build does not know is failed on the spot and the next one is tried. Team-run rows are left
+/// alone: the pool-only worker has no `AppState` for the admission judge, so [`claim_team_end`]
+/// takes them.
 pub async fn claim_next(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Option<QueueRow>> {
+    claim_where(pool, now, "q.cause <> ?").await
+}
+
+/// Like [`claim_next`], but ONLY `team_run_ended` rows (same daily model-call cap, same
+/// IMMEDIATE claim).
+pub(crate) async fn claim_team_end(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<QueueRow>> {
+    claim_where(pool, now, "q.cause = ?").await
+}
+
+/// The shared claim; `cause_filter` is one predicate on `q.cause` with a single `?` bound to the
+/// team-run spelling.
+async fn claim_where(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    cause_filter: &str,
+) -> sqlx::Result<Option<QueueRow>> {
     // The daily cap on model calls: the rows wait for the next UTC day.
     if model_calls_today(pool, now).await? >= DISTILL_MODEL_CALLS_PER_DAY {
         return Ok(None);
     }
+    let sql = format!(
+        "UPDATE distill_queue SET status = ?
+          WHERE id = (SELECT q.id FROM distill_queue q
+                       WHERE q.status = ? AND (q.not_before IS NULL OR q.not_before <= ?)
+                         AND {cause_filter}
+                       ORDER BY q.id LIMIT 1)
+         RETURNING id, cause, project_id, job_id, item_id, run_id, chat_id, attempts,
+                   tree_id, node_id, request_id, decision_id, team_run_id"
+    );
     loop {
         // IMMEDIATE: the claim writes, and a deferred transaction that read first could fail to
         // upgrade to the write lock in WAL mode.
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row: Option<QueueRow> = sqlx::query_as(
-            "UPDATE distill_queue SET status = ?
-              WHERE id = (SELECT q.id FROM distill_queue q
-                           WHERE q.status = ? AND (q.not_before IS NULL OR q.not_before <= ?)
-                           ORDER BY q.id LIMIT 1)
-             RETURNING id, cause, project_id, job_id, item_id, run_id, chat_id, attempts,
-                       tree_id, node_id, request_id, decision_id",
-        )
-        .bind(STATUS_RUNNING)
-        .bind(STATUS_PENDING)
-        .bind(now.to_rfc3339())
-        .fetch_optional(&mut *tx)
-        .await?;
+        let row: Option<QueueRow> = sqlx::query_as(&sql)
+            .bind(STATUS_RUNNING)
+            .bind(STATUS_PENDING)
+            .bind(now.to_rfc3339())
+            .bind(Cause::TeamRunEnded.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(row) = row else {
             tx.commit().await?;
             return Ok(None);
@@ -1049,6 +1078,19 @@ pub async fn process_one_with(
         week::process(pool, asked, row, now).await;
         return;
     }
+    // A team-run row is claimed by `claim_team_end`, never here; put a stray one back untouched
+    // rather than read a job it does not have.
+    if cause == Cause::TeamRunEnded {
+        crate::storage::settle_write("distill queue row", row.id, || {
+            sqlx::query("UPDATE distill_queue SET status = ? WHERE id = ? AND status = ?")
+                .bind(STATUS_PENDING)
+                .bind(row.id)
+                .bind(STATUS_RUNNING)
+                .execute(pool)
+        })
+        .await;
+        return;
+    }
     // A chat batch reads no job: its own path, which never takes the `gone` branch below.
     if cause == Cause::ChatExchanges {
         chats::process(pool, asked, embedder, &row, now).await;
@@ -1684,8 +1726,8 @@ mod tests {
 
         let spellings: std::collections::HashSet<&str> =
             CAUSES.iter().map(|c| c.as_str()).collect();
-        assert_eq!(CAUSES.len(), 13);
-        assert_eq!(spellings.len(), 13, "two causes share a spelling");
+        assert_eq!(CAUSES.len(), 14);
+        assert_eq!(spellings.len(), 14, "two causes share a spelling");
         for expected in [
             "job_landed",
             "job_failed",
@@ -1700,9 +1742,44 @@ mod tests {
             "tree_parked",
             "branch_recovered",
             "branch_landed",
+            "team_run_ended",
         ] {
             assert!(spellings.contains(expected), "{expected} is not a cause");
         }
+    }
+
+    #[test]
+    fn team_run_ended_is_a_cause_with_a_stable_wire_name() {
+        assert_eq!(Cause::TeamRunEnded.as_str(), "team_run_ended");
+        assert_eq!(Cause::parse("team_run_ended"), Some(Cause::TeamRunEnded));
+        assert_eq!(CAUSES.len(), 14);
+        assert!(!super::TREE_CAUSES.contains(&Cause::TeamRunEnded));
+        assert!(!crate::capture::ASKING_CAUSES.contains(&Cause::TeamRunEnded));
+    }
+
+    #[tokio::test]
+    async fn two_team_run_rows_both_survive_the_unique_index_and_claim_next_skips_them() {
+        let pool = crate::testdb::fresh_pool().await;
+        for run in ["tr-a", "tr-b"] {
+            let n = sqlx::query(
+                "INSERT OR IGNORE INTO distill_queue (cause, project_id, team_run_id, status, attempts, created_at)
+                 VALUES ('team_run_ended', '', ?, 'pending', 0, ?)",
+            )
+            .bind(run)
+            .bind(Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected();
+            assert_eq!(n, 1, "{run} was swallowed by distill_queue_once");
+        }
+        assert!(
+            claim_next(&pool, Utc::now()).await.unwrap().is_none(),
+            "the pool-only worker must not take team rows"
+        );
+        let a = claim_team_end(&pool, Utc::now()).await.unwrap().unwrap();
+        assert_eq!(a.team_run_id.as_deref(), Some("tr-a"));
+        assert_eq!(a.cause, "team_run_ended");
     }
 
     /// `gate_attempts` counts RED gates: a pass after one red is a recovery, and an item is
