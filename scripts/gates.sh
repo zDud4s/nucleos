@@ -673,6 +673,17 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
     run "shell/src-tauri: clippy" shell/src-tauri cargo clippy --all-targets -- -D warnings
     run "shell/src-tauri: test"   shell/src-tauri cargo test
   fi
+  # The voice pillar's Rust side (voice.rs, voice_capture.rs, dictation.rs): its decisions are pure
+  # and tested, so this one has to run wherever the crate can compile -- including a checkout with
+  # no shell/node_modules and so no shell/dist. `generate_context!()` only needs `frontendDist` to
+  # be a directory, so without a built frontend it is pointed at the tracked icons folder for this
+  # run alone (tauri-build reads TAURI_CONFIG as a merge patch); a built one is used as it is.
+  if [ -d shell/dist ]; then
+    run "shell/src-tauri: voice test" . cargo test --manifest-path shell/src-tauri/Cargo.toml
+  else
+    TAURI_CONFIG='{"build":{"frontendDist":"icons"}}' \
+      run "shell/src-tauri: voice test" . cargo test --manifest-path shell/src-tauri/Cargo.toml
+  fi
 fi
 
 # The Python this repo ships. In `all`, unlike `security`, because it is offline and hermetic and
