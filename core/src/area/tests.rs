@@ -1,3 +1,4 @@
+use super::*;
 use sqlx::SqlitePool;
 
 async fn pool() -> SqlitePool {
@@ -108,4 +109,145 @@ async fn the_backfill_statements_set_the_area_of_package_agents_by_package_ref_p
     assert_eq!(area("reviewer").await.as_deref(), Some("review"));
     assert_eq!(area("researcher").await.as_deref(), Some("research"));
     assert_eq!(area("other").await, None);
+}
+
+async fn insert_agent(pool: &SqlitePool, id: &str, source: &str) {
+    sqlx::query(
+        "INSERT INTO agents (id, name, speciality, prompt, engine, capabilities, source, created_at, updated_at)
+         VALUES (?, ?, 's', 'p', NULL, '[]', ?, 't', 't')",
+    )
+    .bind(id)
+    .bind(id)
+    .bind(source)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn insert_row(pool: &SqlitePool, scope_id: &str, status: &str, trial: i64) {
+    sqlx::query(
+        "INSERT INTO knowledge
+           (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at)
+         VALUES ('procedural', 'area', ?, 'owner', 'memory', 't', 'b', ?, ?, '2026-11-30T00:00:00+00:00')",
+    )
+    .bind(scope_id)
+    .bind(status)
+    .bind(trial)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A deterministic embedder: "coding"/"programming" texts point one way, "legal" another, the rest
+/// a third, so only the intended pairs are similar.
+struct Stub;
+
+#[async_trait::async_trait]
+impl crate::embed::Embedder for Stub {
+    fn model(&self) -> &str {
+        "stub"
+    }
+    async fn embed(&self, text: &str) -> std::io::Result<Vec<f32>> {
+        Ok(if text.contains("coding") || text.contains("programming") {
+            vec![1.0, 0.0, 0.0]
+        } else if text.contains("legal") {
+            vec![0.0, 0.0, 1.0]
+        } else {
+            vec![0.0, 1.0, 0.0]
+        })
+    }
+}
+
+#[tokio::test]
+async fn area_of_is_none_for_null_unknown_agent_and_deleted_area() {
+    let pool = pool().await;
+    assert_eq!(area_of(&pool, "nobody").await.unwrap(), None);
+    insert_agent(&pool, "a", "owner").await;
+    assert_eq!(area_of(&pool, "a").await.unwrap(), None);
+    sqlx::query("UPDATE agents SET area = 'ghost' WHERE id = 'a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(area_of(&pool, "a").await.unwrap(), None);
+    sqlx::query("UPDATE agents SET area = 'coding' WHERE id = 'a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(area_of(&pool, "a").await.unwrap().as_deref(), Some("coding"));
+}
+
+#[tokio::test]
+async fn ensure_area_creates_once() {
+    let pool = pool().await;
+    assert!(ensure_area(&pool, "legal", "Legal").await.unwrap());
+    assert!(!ensure_area(&pool, "legal", "Legal").await.unwrap());
+    assert_eq!(list_areas(&pool).await.unwrap().len(), 4);
+    assert_eq!(get_area(&pool, "legal").await.unwrap().unwrap().display_name, "Legal");
+    assert_eq!(get_area(&pool, "nope").await.unwrap(), None);
+}
+
+#[test]
+fn slugs_are_normalised() {
+    assert_eq!(normalise_slug(" Legal Review ").as_deref(), Some("legal-review"));
+    assert_eq!(normalise_slug("data_science").as_deref(), Some("data-science"));
+    assert_eq!(normalise_slug("x"), None);
+    assert_eq!(normalise_slug(&"a".repeat(41)), None);
+}
+
+#[tokio::test]
+async fn programming_resolves_to_coding_and_a_distinct_slug_stays_new() {
+    let pool = pool().await;
+    let e = Stub;
+    assert_eq!(
+        nearest_existing_area_with(&pool, Some(&e), "programming").await.unwrap().as_deref(),
+        Some("coding")
+    );
+    assert_eq!(nearest_existing_area_with(&pool, Some(&e), "legal").await.unwrap(), None);
+    assert_eq!(nearest_existing_area_with(&pool, None, "programming").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn set_agent_area_checks_both_ends() {
+    let pool = pool().await;
+    assert!(matches!(
+        set_agent_area(&pool, "nobody", Some("coding")).await,
+        Err(SetAreaError::NoSuchAgent)
+    ));
+    insert_agent(&pool, "a", "owner").await;
+    assert!(matches!(
+        set_agent_area(&pool, "a", Some("ghost")).await,
+        Err(SetAreaError::NoSuchArea)
+    ));
+    set_agent_area(&pool, "a", Some("coding")).await.unwrap();
+    assert_eq!(area_of(&pool, "a").await.unwrap().as_deref(), Some("coding"));
+    assert_eq!(agents_in_area(&pool, "coding").await.unwrap(), ["a"]);
+    assert_eq!(areas_of_all(&pool).await.unwrap().get("a").map(String::as_str), Some("coding"));
+    set_agent_area(&pool, "a", None).await.unwrap();
+    assert_eq!(area_of(&pool, "a").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn counts_split_permanent_from_trial() {
+    let pool = pool().await;
+    insert_row(&pool, "coding", "active", 0).await;
+    insert_row(&pool, "coding", "active", 0).await;
+    insert_row(&pool, "coding", "active", 1).await;
+    insert_row(&pool, "coding", "reverted", 0).await;
+    insert_row(&pool, "review", "active", 0).await;
+    assert_eq!(permanent_count(&pool, "coding").await.unwrap(), 2);
+    assert_eq!(trial_rows(&pool, "coding").await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_package_install_sets_the_area_only_when_unset() {
+    let pool = pool().await;
+    insert_agent(&pool, "a", "package").await;
+    set_package_area(&pool, "a", "coder").await.unwrap();
+    assert_eq!(area_of(&pool, "a").await.unwrap().as_deref(), Some("coding"));
+    set_agent_area(&pool, "a", Some("review")).await.unwrap();
+    set_package_area(&pool, "a", "coder").await.unwrap();
+    assert_eq!(area_of(&pool, "a").await.unwrap().as_deref(), Some("review"));
+    insert_agent(&pool, "b", "package").await;
+    set_package_area(&pool, "b", "mystery").await.unwrap();
+    assert_eq!(area_of(&pool, "b").await.unwrap(), None);
 }
