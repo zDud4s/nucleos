@@ -29,6 +29,10 @@ pub(super) struct TreeLaunchParams {
     /// Your own id for the job; launching it again replays the stored one.
     pub(super) id: String,
     pub(super) goal: String,
+    /// Required. A short name for the tree, in plain language for the owner (max 120 characters).
+    pub(super) title: String,
+    /// Required. What the tree is for, in plain language for the owner (max 300 characters).
+    pub(super) purpose: String,
     pub(super) feature_branch: String,
     pub(super) project_root: String,
     /// Optional: the daemon finds the project registered with `project_root` when it is omitted.
@@ -47,12 +51,6 @@ pub(super) struct TreeLaunchParams {
     pub(super) engine: Option<crate::engines::choice::EngineArg>,
     /// Filled in by the NucleOS hook. Leave empty.
     pub(super) session_id: Option<String>,
-    /// REQUIRED on a first launch: what the owner calls this tree, at most 300 characters. Kept
-    /// optional in the schema so a missing one is answered by the daemon's 422 naming the field.
-    pub(super) title: Option<String>,
-    /// REQUIRED on a first launch: what the tree is for, in the owner's words, at most 300
-    /// characters. A relaunch of an existing id does not need it.
-    pub(super) para_que_serve: Option<String>,
 }
 
 /// What `tree_launch` sends when the caller names no landing mode. Owner, 2026-11-04: a tree must
@@ -70,6 +68,8 @@ impl TreeLaunchParams {
         serde_json::json!({
             "id": self.id,
             "goal": self.goal,
+            "title": self.title,
+            "purpose": self.purpose,
             "feature_branch": self.feature_branch,
             "project_root": self.project_root,
             "project_id": self.project_id,
@@ -79,8 +79,6 @@ impl TreeLaunchParams {
             "after": self.after,
             "engine": self.engine,
             "launching_session_id": self.session_id,
-            "title": self.title,
-            "para_que_serve": self.para_que_serve,
         })
     }
 }

@@ -422,20 +422,29 @@ fn spec_tree_body(request: &TreeRequest) -> Result<serde_json::Value, String> {
         .project_id
         .as_deref()
         .ok_or_else(|| "the spec has no project, and a tree needs one".to_owned())?;
+    let stem = request
+        .feature_branch
+        .strip_prefix("spec/")
+        .unwrap_or(&request.feature_branch);
+    let title: String = format!("Finish spec {stem}")
+        .chars()
+        .take(crate::tree_job::http::LAUNCH_TITLE_MAX)
+        .collect();
+    let purpose: String = format!(
+        "Carries the spec {stem} through to its end and lands it on the integration branch."
+    )
+    .chars()
+    .take(crate::tree_job::http::LAUNCH_PURPOSE_MAX)
+    .collect();
     Ok(serde_json::json!({
         "id": request.id,
         "goal": request.goal,
+        "title": title,
+        "purpose": purpose,
         "feature_branch": request.feature_branch,
         "project_root": request.project_root,
         "project_id": project_id,
         "land": SPEC_TREE_LANDING,
-        // The daemon launches spec trees itself, so it names them: the owner reads these in the
-        // overview and the briefing.
-        "title": format!("Spec {} (round {})", request.spec_id, request.round),
-        "para_que_serve": format!(
-            "Deliver everything spec {} asks for, until it is done and audited",
-            request.spec_id
-        ),
     }))
 }
 

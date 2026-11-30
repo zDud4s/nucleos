@@ -1251,11 +1251,11 @@ mod tests {
             json!({
                 "id": TREE,
                 "goal": "Ship it",
+                "title": "Ship it",
+                "purpose": "Gets the feature shipped so people can use it.",
                 "feature_branch": "feat/branch-start",
                 "project_root": repo.path.to_string_lossy().replace('\\', "/"),
                 "project_id": "project-0",
-                "title": "Branch start",
-                "para_que_serve": "Exercise branch_start",
             }),
         )
         .await;
@@ -1840,11 +1840,11 @@ mod tests {
             json!({
                 "id": TREE,
                 "goal": "Ship it",
+                "title": "Ship it",
+                "purpose": "Gets the feature shipped so people can use it.",
                 "feature_branch": "feat/branch-start",
                 "project_root": repo.path.to_string_lossy().replace('\\', "/"),
                 "project_id": "project-0",
-                "title": "Branch start",
-                "para_que_serve": "Exercise branch_start",
             }),
         )
         .await;

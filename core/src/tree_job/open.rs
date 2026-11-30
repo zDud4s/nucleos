@@ -3498,10 +3498,10 @@ mod tests {
         json!({
             "id": TREE,
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": FEATURE,
             "project_root": NOWHERE,
-            "title": "Ship it",
-            "para_que_serve": "Test launch",
         })
     }
 

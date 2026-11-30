@@ -651,6 +651,7 @@ the contract, not a snapshot.
 | `http/themes.rs` | Themes (`/themes/*`, owner-only, spec `2026-10-22-segundo-cerebro-abstrato` section 6): list, detail with the members resolved, accept, refuse, rename, merge, add and exclude a member. One of the three files allowed to name the theme tables. |
 | `http/tree_overview.rs` | `GET /trees/overview` -> `{ "trees": [TreeOverview] }`, the route over `tree_overview::build`. |
 | `http/tree_diff.rs` | `GET /trees/{id}/diff?branch=<name>`: one tree branch against the tree's feature branch as plain `git diff` text (Trees screen "View diff"); `branch` must be a manifest branch of that tree, admin only. |
+| `http/tree_overview.rs` | `GET /trees/overview` -> `{ "trees": [TreeOverview] }`, the route over `tree_overview::build`. |
 | `http/tuner_changes.rs` | `GET /projects/{id}/tuner-changes`: the parameter writes the tuner made (history rows whose actor is `tuner:*`) over `workflows::param_service`. In no scope table: control token and Admin key only. |
 | `http/workflow_params.rs` | The owner door for declared workflow parameters over `workflows::param_service`: `/projects/{id}/workflow-params*` (list, set, history, rollback, project mode) and `/workflow-params/{bundle}/{name}/mode` (machine mode). In no scope table: control token and Admin key only. |
 | `http/workflows.rs` | Workflows (`/workflows/*`, `/projects/{id}/workflows/*`). |

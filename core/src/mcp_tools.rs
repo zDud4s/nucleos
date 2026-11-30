@@ -3250,6 +3250,8 @@ mod tests {
         let mut args = serde_json::json!({
             "id": "tree-1",
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": "feat/tree",
             "project_root": "C:/repo",
         });
@@ -3284,36 +3286,17 @@ mod tests {
     #[test]
     fn tree_launch_body_carries_every_field_of_the_daemon_route() {
         let body = tree_launch_args(None).into_body();
-        for field in ["id", "goal", "feature_branch", "project_root"] {
+        for field in [
+            "id",
+            "goal",
+            "title",
+            "purpose",
+            "feature_branch",
+            "project_root",
+        ] {
             assert!(body[field].is_string(), "{field} missing from {body}");
         }
         assert!(body["project_id"].is_null(), "{body}");
-    }
-
-    /// `title` and `para_que_serve` reach the daemon body as given; left out they are null, and the
-    /// daemon's 422 (not a client-side parse error) names them.
-    #[test]
-    fn tree_launch_forwards_the_owner_title_and_purpose() {
-        let params: TreeLaunchParams = serde_json::from_value(serde_json::json!({
-            "id": "tree-4",
-            "goal": "Ship it",
-            "feature_branch": "feat/tree",
-            "project_root": "C:/repo",
-            "title": "Ship the thing",
-            "para_que_serve": "So the owner can see it done",
-        }))
-        .expect("the arguments deserialise");
-        let body = params.into_body();
-        assert_eq!(body["title"], serde_json::json!("Ship the thing"));
-        assert_eq!(
-            body["para_que_serve"],
-            serde_json::json!("So the owner can see it done")
-        );
-        let bare = tree_launch_args(None).into_body();
-        assert!(
-            bare["title"].is_null() && bare["para_que_serve"].is_null(),
-            "{bare}"
-        );
     }
 
     /// `after` is forwarded as the JSON key `after` when given, and is null when left out.
@@ -3322,6 +3305,8 @@ mod tests {
         let mut args = serde_json::json!({
             "id": "tree-2",
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": "feat/tree",
             "project_root": "C:/repo",
             "after": "tree-1",
@@ -3341,6 +3326,8 @@ mod tests {
         let mut args = serde_json::json!({
             "id": "tree-3",
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Ship the feature to the owner",
             "feature_branch": "feat/tree",
             "project_root": "C:/repo",
             "engine": "codex",

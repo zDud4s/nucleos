@@ -1154,11 +1154,11 @@ mod tests {
                 serde_json::json!({
                     "id": JOB,
                     "goal": "Wrap the root",
+                    "title": "Wrap the root",
+                    "purpose": "Checks that a root wraps up cleanly.",
                     "feature_branch": "feat/wrap",
                     "project_root": repo.to_string_lossy().replace('\\', "/"),
                     "project_id": "project-0",
-                    "title": "Wrap the root",
-                    "para_que_serve": "Test launch",
                 })
                 .to_string(),
             ))

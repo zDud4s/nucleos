@@ -399,16 +399,31 @@ impl TicketLauncher for DaemonTicketLauncher {
 /// `fix/ticket-N` on the integration branch; without it the tree defaults to `hold`, finishes held,
 /// and the ticket is reopened with the fix never landed (ticket #280).
 fn tree_body(task: &TaskRow, id: &str, goal: String, root: &str) -> Value {
+    let name = task.title.trim();
+    let title: String = if name.is_empty() {
+        format!("Fix ticket {}", task.id)
+    } else {
+        format!("Fix ticket {}: {name}", task.id)
+    }
+    .chars()
+    .take(crate::tree_job::http::LAUNCH_TITLE_MAX)
+    .collect();
+    let purpose: String = format!(
+        "Fixes ticket {} and lands the fix on the integration branch.",
+        task.id
+    )
+    .chars()
+    .take(crate::tree_job::http::LAUNCH_PURPOSE_MAX)
+    .collect();
     json!({
         "id": id,
         "goal": goal,
+        "title": title,
+        "purpose": purpose,
         "feature_branch": format!("fix/ticket-{}", task.id),
         "project_root": root,
         "project_id": task.project_id,
         "land": "integration",
-        // The daemon launches ticket trees itself, so it names them for the owner's overview.
-        "title": format!("Ticket #{}: {}", task.id, task.title.chars().take(200).collect::<String>()),
-        "para_que_serve": format!("Fix ticket #{} and land the fix", task.id),
     })
 }
 
