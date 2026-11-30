@@ -203,6 +203,8 @@ export interface StartedRun {
 /** `POST /proposals/{id}/approve` for a recruitment. The corrections travel under `hire`. */
 export interface HireBody {
   hire: AgentRequest;
+  /** An existing area slug overriding the proposed one; absent keeps the proposal's. */
+  area?: string;
 }
 
 /* --------------------------------------------------------- constants and helpers -- */
@@ -573,10 +575,20 @@ export function useApproveTeamAction() {
 export function useHireRecruit() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ proposalId, hire }: { proposalId: number; hire: AgentRequest }) =>
+    mutationFn: ({
+      proposalId,
+      hire,
+      area,
+    }: {
+      proposalId: number;
+      hire: AgentRequest;
+      area?: string;
+    }) =>
       apiFetch<{ agent_id: string }>(`/proposals/${proposalId}/approve`, {
         method: "POST",
-        body: JSON.stringify({ hire } satisfies HireBody),
+        body: JSON.stringify(
+          (area === undefined ? { hire } : { hire, area }) satisfies HireBody,
+        ),
       }),
     retry: false,
     onSettled: () => {

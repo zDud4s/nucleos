@@ -606,6 +606,7 @@ mod tests {
             node_id: None,
             request_id: None,
             decision_id: None,
+            team_run_id: None,
         }
     }
 

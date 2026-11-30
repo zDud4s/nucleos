@@ -547,6 +547,10 @@ pub async fn refuse_action(pool: &sqlx::SqlitePool, proposal_id: i64) -> sqlx::R
     .bind(chrono::Utc::now().to_rfc3339())
     .bind(proposal_id)
     .execute(pool)
-    .await
-    .map(|_| ())
+    .await?;
+    // A refusal after the run ended is a lesson the run's own row could not hold.
+    if let Err(e) = crate::distill::team::enqueue_team_refusal(pool, proposal_id).await {
+        tracing::warn!(proposal_id, error = %e, "could not queue a late refusal for distillation");
+    }
+    Ok(())
 }

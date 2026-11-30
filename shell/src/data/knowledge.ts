@@ -55,7 +55,7 @@ export type KnownLayer = "semantic" | "episodic" | "procedural" | "working";
  * Whose it is. Two columns rather than one, because a `job` is not
  * a project and a single nullable `project_id` could not say so.
  */
-export type KnownScope = "machine" | "project" | "team" | "agent" | "job" | "observation";
+export type KnownScope = "machine" | "project" | "team" | "agent" | "job" | "observation" | "area";
 
 /** The scope kinds a pending refinement can be approved into, with an id. */
 export const APPROVABLE_SCOPES = ["project", "team", "agent"] as const;

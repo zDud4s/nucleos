@@ -594,6 +594,7 @@ pub(super) fn refinement_target(raw: &str) -> Option<crate::knowledge::Scope> {
         return None;
     }
     match kind {
+        "area" => Some(crate::knowledge::Scope::Area(id.to_owned())),
         "project" => Some(crate::knowledge::Scope::Project(id.to_owned())),
         "team" => Some(crate::knowledge::Scope::Team(id.to_owned())),
         "agent" => Some(crate::knowledge::Scope::Agent(id.to_owned())),

@@ -307,6 +307,9 @@ pub fn standing_for(cause: Cause) -> String {
         Cause::BranchLanded => {
             " A branch was merged by hand: ask what the commit messages and the diff teach."
         }
+        Cause::TeamRunEnded => {
+            " The dossier is a repeated mistake of one kind of specialist: state the rule that prevents it in any project."
+        }
         Cause::JobFailed
         | Cause::GateRecovered
         | Cause::ReviewBlocking
