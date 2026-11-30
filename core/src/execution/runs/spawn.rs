@@ -258,7 +258,7 @@ pub async fn watch_model_request(
 /// Whether a run can be a conflict resolution, decided from what the spawner already holds. A
 /// resolution is created never steerable (`NewRun::provisioned`) and its resume and handoff
 /// successors copy `steerable` from it, nothing ever sets it later, so a steerable run is never
-/// one and skips the `vcs_requests` lookup entirely.
+/// one, so it skips the `vcs_requests` lookup entirely.
 fn may_be_resolution(steerable: bool) -> bool {
     !steerable
 }
