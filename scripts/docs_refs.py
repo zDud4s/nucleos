@@ -10,7 +10,7 @@ has no space, does not start with `-` and holds no `=` or `:`:
   * a path (has a `/`, or ends in a known extension) must be a tracked file or directory, taken from
     the repo root or from the page's own folder;
   * an identifier (`snake_case`, `CamelCase`, `UPPER_CASE`, 3+ chars) must appear as a whole word in a
-    Rust, Go or TypeScript source under `core/`, `sidecars/` or `shell/src`;
+    Rust, Go or TypeScript source under `core/`, `sidecars/`, `shell/src` or `shell/src-tauri/src`;
   * a reference into `docs/plans|specs|spikes|notes`, or to `state_dir`, is always a problem: those are
     local working material that a clean clone does not have.
 

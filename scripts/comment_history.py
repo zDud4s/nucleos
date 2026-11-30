@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ratchet on history-style comments in `core/`, `sidecars/` and `shell/src`.
+"""Ratchet on history-style comments in `core/`, `sidecars/`, `shell/src` and `shell/src-tauri/src`.
 
 A comment that narrates the past ("used to", "no longer", a date, a spec step `S12`) goes stale the
 moment the code moves on. Each file's count of such comment lines is pinned in
@@ -27,7 +27,7 @@ EXEMPT = "history-ok"
 # step (S1-S99 before `:`/`-`/`)` or at the end of the comment, or after `spec`/`step`), not S3 or S256.
 HISTORY = re.compile(
     r"\b20\d\d-\d\d-\d\d\b|\bno longer\b"
-    r"|\b(?:it|this|we|that) used to\b|\bused to (?:be|have|do|work|return|live|run)\b"
+    r"|\b(?i:it|this|we|that) used to\b|\bused to (?:be|have|do|work|return|live|run)\b"
     r"|\b(?:spec|step) S\d{1,2}\b|\bS\d{1,2}\b(?=\s*(?:[:)\-–]|$))"
 )
 QUOTED = re.compile(r'"[^"\n]*"')

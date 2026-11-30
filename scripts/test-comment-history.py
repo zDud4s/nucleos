@@ -48,6 +48,13 @@ class Counting(unittest.TestCase):
         self.assertEqual(self.count("// it used to return 3\n"), 1)
         self.assertEqual(self.count("// used to be a map\n"), 1)
 
+    def test_sentence_initial_used_to_counts(self):
+        self.assertEqual(self.count("// It used to centre the window\n"), 1)
+        self.assertEqual(self.count("// This used to be slow\n"), 1)
+        self.assertEqual(self.count("// We used to keep a copy\n"), 1)
+        self.assertEqual(self.count("// That used to fail\n"), 1)
+        self.assertEqual(self.count("// Is used to compute the total\n"), 0)
+
     def test_spec_steps_need_a_marker_context(self):
         self.assertEqual(self.count("// upload to S3 and hash with S256\n"), 0)
         self.assertEqual(self.count("// S3: the first step\n"), 1)
