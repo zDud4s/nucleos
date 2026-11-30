@@ -1273,12 +1273,30 @@ async fn create_run_with_policy(
     } else {
         None
     };
+    // A tree leaf also self-checks through `scripts/heavy.py`, which writes heavy's state dir, the
+    // run's full-log dir and the dev home; a sandboxed Codex run can only write what is listed.
+    let self_check_dirs = if tree.is_some() {
+        let data_dir = crate::daemon_client::data_dir();
+        let dirs = crate::tree_job::open::leaf_self_check_dirs(
+            crate::tree_job::open::heavy_state_dir(),
+            data_dir.as_deref(),
+            id,
+            crate::tree_job::open::dev_home(),
+        );
+        for dir in &dirs {
+            // Best effort: a directory that cannot be made simply stays unwritable.
+            let _ = std::fs::create_dir_all(dir);
+        }
+        dirs
+    } else {
+        Vec::new()
+    };
     let job_mcp = job_mcp.map(|mut mcp| {
         mcp.schema_diet = schema_diet;
-        if let Some(dir) = handoff_dir
-            && !mcp.add_dirs.contains(&dir)
-        {
-            mcp.add_dirs.push(dir);
+        for dir in handoff_dir.into_iter().chain(self_check_dirs) {
+            if !mcp.add_dirs.contains(&dir) {
+                mcp.add_dirs.push(dir);
+            }
         }
         mcp
     });
