@@ -10,6 +10,7 @@ pub mod admission;
 pub mod agent_run;
 pub mod block;
 pub mod classify;
+pub mod study;
 pub mod views;
 
 /// Exam gain of the knowledge row aliased `k`: mean(score `with`) - mean(score `without`) of its

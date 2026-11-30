@@ -423,11 +423,13 @@ pub async fn approve_recruit(
     {
         return Err(HireError::NotPending);
     }
+    let mut area_created = false;
     if let Some(slug) = &area {
         // The area exists from the moment its first agent does, and not before: a rejected
-        // proposal leaves nothing behind. The returned bool (created now) is what chunk 02 uses.
-        // chunk 02: when created, study::enqueue_study(pool, slug, "new_area")
-        crate::area::ensure_area_in(&mut transaction, slug, &display_name_of(slug)).await?;
+        // proposal leaves nothing behind. The returned bool (created now) triggers the first
+        // study, queued only after the commit below.
+        area_created =
+            crate::area::ensure_area_in(&mut transaction, slug, &display_name_of(slug)).await?;
     }
     let written = sqlx::query(
         "INSERT INTO agents (id, name, speciality, prompt, engine, model, capabilities,
@@ -461,5 +463,14 @@ pub async fn approve_recruit(
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await?;
+    // Best effort, and after the commit: queueing inside the open write transaction would block on
+    // it, and a rolled-back hire must leave no queue row. The specialist starts without a library
+    // if this fails.
+    if area_created
+        && let Some(slug) = &area
+        && let Err(error) = crate::area::study::enqueue_study(pool, slug, "new_area").await
+    {
+        tracing::warn!(%error, area = %slug, "could not queue the first study of a new area");
+    }
     Ok(id)
 }

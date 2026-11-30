@@ -2981,6 +2981,65 @@ mod tests {
         );
     }
 
+    async fn study_rows(state: &AppState, slug: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM area_study_queue WHERE area = ?")
+            .bind(slug)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn recruiting_into_a_new_area_enqueues_exactly_one_study() {
+        let (state, _root) = state_with_root().await;
+        let request = RecruitRequest {
+            area: "legal-drafting".to_owned(),
+            ..a_lawyer()
+        };
+        let first = file_recruit(&state, &request).await.unwrap();
+        // A proposal alone leaves nothing behind.
+        assert_eq!(study_rows(&state, "legal-drafting").await, 0);
+        approve_recruit(&state.pool, first, None).await.unwrap();
+        assert_eq!(study_rows(&state, "legal-drafting").await, 1);
+
+        // A second hire into the now-existing area queues nothing more.
+        let second_request = RecruitRequest {
+            name: "Tax adviser".to_owned(),
+            area: "legal-drafting".to_owned(),
+            ..a_lawyer()
+        };
+        let run_id: String = sqlx::query_scalar("SELECT id FROM team_runs LIMIT 1")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        let director: i64 = sqlx::query_scalar("SELECT director_run_id FROM team_runs WHERE id = ?")
+            .bind(&run_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        let second = propose_teammate(
+            &state,
+            &Scope::TeamRun(run_id),
+            &as_node(director),
+            &second_request,
+        )
+        .await
+        .unwrap()
+        .proposal_id;
+        approve_recruit(&state.pool, second, None).await.unwrap();
+        assert_eq!(study_rows(&state, "legal-drafting").await, 1);
+
+        // An area that already existed (`coding`) is not studied on a hire.
+        let existing = RecruitRequest {
+            name: "Staff engineer".to_owned(),
+            area: "coding".to_owned(),
+            ..a_lawyer()
+        };
+        let existing = file_recruit(&state, &existing).await.unwrap();
+        approve_recruit(&state.pool, existing, None).await.unwrap();
+        assert_eq!(study_rows(&state, "coding").await, 0);
+    }
+
     #[tokio::test]
     async fn an_existing_area_recruit_sets_agents_area_and_creates_nothing() {
         let (state, _root) = state_with_root().await;
