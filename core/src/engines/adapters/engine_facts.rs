@@ -138,7 +138,10 @@ pub fn engine_reason(engine: &str, reason: &str) -> String {
             "read with Read/Grep/Glob",
             "read with `Get-Content`/`Select-String`",
         )
-        .replace("change files with Edit/Write", "change files with `apply_patch`")
+        .replace(
+            "change files with Edit/Write",
+            "change files with `apply_patch`",
+        )
         .replace(
             "edit files with the Edit or Write tool",
             "edit files with `apply_patch`",
