@@ -1,0 +1,116 @@
+//! The documentation window: one webview that shows the bundled docs site (`/docs/`, staged into
+//! the frontend assets by `shell/scripts/stage-docs.mjs`).
+//!
+//! The docs can never sit in an iframe (the shell CSP says `frame-ancestors 'none'`) and must not
+//! replace the main window, so "Learn more" asks for a window of their own. That window holds **no
+//! capability file**: no `capabilities/*.json` names the label below, so the page has no IPC at
+//! all, and `open_docs` itself is an app command, which this app (no ACL manifest of its own, see
+//! `lib.rs`) needs no permission for.
+
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+
+/// The window's label. No capability may scope itself to this word.
+pub const LABEL: &str = "docs";
+
+/// Logical size of the window.
+const WIDTH: f64 = 1000.0;
+const HEIGHT: f64 = 800.0;
+
+/// Whether `url` is a path into the bundled docs: it starts with `/docs/` and cannot climb out of
+/// it or name another origin. The shell sends `/docs/<page>?theme=<theme>`.
+fn docs_path_ok(url: &str) -> bool {
+    url.starts_with("/docs/")
+        && !url.contains("..")
+        && !url.contains("//")
+        && !url.contains(':')
+        && !url.contains('\')
+        && !url.chars().any(char::is_control)
+}
+
+/// Opens the docs window at `url`, or re-navigates and focuses the one that already exists.
+///
+/// The build blocks until the main thread has created the window, so it runs on a blocking worker
+/// and never on the main thread (see the "Threading" note in `browser.rs`).
+#[tauri::command]
+pub async fn open_docs(app: AppHandle, url: String) -> Result<(), String> {
+    if !docs_path_ok(&url) {
+        return Err("not a docs path".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || show(&app, &url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn show(app: &AppHandle, url: &str) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(LABEL) {
+        // Closing the window only hides it, so the next open re-navigates a hidden one.
+        let target = window.url().map_err(|e| e.to_string())?;
+        let next = target.join(url).map_err(|e| e.to_string())?;
+        window.navigate(next).map_err(|e| e.to_string())?;
+        let _ = window.unminimize();
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
+        .title("NucleOS docs")
+        .inner_size(WIDTH, HEIGHT)
+        .center()
+        .focused(true)
+        // Same origin as the main window (`useHttpsScheme` in tauri.conf.json).
+        .use_https_scheme(true)
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_paths_inside_the_docs() {
+        assert!(docs_path_ok("/docs/"));
+        assert!(docs_path_ok("/docs/use/x/?theme=dark"));
+    }
+
+    #[test]
+    fn rejects_everything_else() {
+        for bad in [
+            "/docs/../x",
+            "/other",
+            "//docs/",
+            "https://x/docs/",
+            "/docs",
+            "/docs//evil.example/",
+            "/docs/a:b",
+            "",
+        ] {
+            assert!(!docs_path_ok(bad), "{bad}");
+        }
+    }
+
+    /// The docs window gets no IPC: no capability may be scoped to it, by name or by glob.
+    #[test]
+    fn no_capability_reaches_the_docs_window() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        for entry in std::fs::read_dir(dir).expect("capabilities dir") {
+            let path = entry.expect("entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read"))
+                    .expect("capability parses");
+            let windows = json["windows"].as_array().cloned().unwrap_or_default();
+            for w in windows {
+                let w = w.as_str().unwrap_or_default();
+                assert!(
+                    w != LABEL && !w.contains('*'),
+                    "{} scopes a capability to `{w}`, which reaches the docs window",
+                    path.display()
+                );
+            }
+        }
+    }
+}

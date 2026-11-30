@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { Kbd } from "./Kbd";
+import { LearnMore } from "./LearnMore";
 
 /** How long the pointer must rest on a trigger before a hover tip opens. */
 const HOVER_OPEN_DELAY_MS = 700;
@@ -41,6 +42,8 @@ export interface TipProps {
   persist?: boolean;
   /** Extra class for the root. */
   className?: string;
+  /** A docs page (like `use/remote-access/`); adds a "Learn more" link when the docs are bundled. */
+  docs?: string;
 }
 
 /**
@@ -55,7 +58,7 @@ export interface TipProps {
  * The tip's text is in the document only while it shows (a closed one costs no DOM and no
  * pixels) unless `persist` keeps it there, hidden.
  */
-export function Tip({ tip, children, name, shortcut, persist, className }: TipProps) {
+export function Tip({ tip, children, name, shortcut, persist, className, docs }: TipProps) {
   const tipId = useId();
   const [root, setRoot] = useState<HTMLSpanElement | null>(null);
   const [hover, setHover] = useState(false);
@@ -184,6 +187,12 @@ export function Tip({ tip, children, name, shortcut, persist, className }: TipPr
               <>
                 {" "}
                 {typeof shortcut === "string" ? <Kbd>{shortcut}</Kbd> : <Kbd keys={shortcut} />}
+              </>
+            )}
+            {docs === undefined ? null : (
+              <>
+                {" "}
+                <LearnMore page={docs} />
               </>
             )}
           </span> : null}

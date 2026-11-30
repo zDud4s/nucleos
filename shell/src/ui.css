@@ -4028,6 +4028,10 @@ ol.ui-well {
 .ui-disclosure-region {
   padding-top: var(--space-2);
 }
+.ui-disclosure-region > .ui-learn-more {
+  display: inline-block;
+  margin-block-start: var(--space-2);
+}
 .ui-disclosure-region[hidden] {
   display: none;
 }

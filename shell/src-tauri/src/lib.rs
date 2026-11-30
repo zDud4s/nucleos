@@ -7,6 +7,8 @@ mod browser;
 mod browser_agent;
 mod browser_bind;
 pub mod daemon;
+/// The window that shows the bundled documentation site. It holds no capability.
+pub mod docs_window;
 /// The OS calls that carry those decisions out, and nothing else. Holds no rules.
 pub mod dictation;
 /// What a drop onto the window means, and the only paths this process will read because of one.
@@ -66,7 +68,7 @@ const CLOSE: CloseAction = if cfg!(target_os = "linux") {
 fn close_action_for(label: &str) -> Option<CloseAction> {
     if label == notch::LABEL {
         None
-    } else if label == quick_capture::LABEL {
+    } else if label == quick_capture::LABEL || label == docs_window::LABEL {
         Some(CloseAction::Hide)
     } else {
         Some(CLOSE)
@@ -279,6 +281,7 @@ pub fn run() {
             machines::machine_forget,
             daemon::updates_enabled,
             daemon::install_kind,
+            docs_window::open_docs,
             dictation::voice_hotkey,
             dictation::voice_phase,
             dictation::voice_paste,
@@ -352,6 +355,15 @@ mod tests {
     fn closing_the_quick_capture_box_only_hides_it_on_every_platform() {
         assert_eq!(
             close_action_for(quick_capture::LABEL),
+            Some(CloseAction::Hide)
+        );
+    }
+
+    /// The docs window only hides when closed, so closing it never quits the app on Linux.
+    #[test]
+    fn closing_the_docs_window_only_hides_it() {
+        assert_eq!(
+            close_action_for(docs_window::LABEL),
             Some(CloseAction::Hide)
         );
     }
