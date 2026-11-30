@@ -4394,13 +4394,20 @@ mod tests {
             ..CodexStaged::default()
         };
         let args = codex_cli_args(&request, "gpt-5.6-terra", &write).unwrap();
-        assert_eq!(args.iter().any(|arg| arg == windows_sandbox), cfg!(windows), "{args:?}");
+        assert_eq!(
+            args.iter().any(|arg| arg == windows_sandbox),
+            cfg!(windows),
+            "{args:?}"
+        );
         let read = CodexStaged {
             sandbox_mode: Some("read-only"),
             ..CodexStaged::default()
         };
         let args = codex_cli_args(&request, "gpt-5.6-terra", &read).unwrap();
-        assert!(!args.iter().any(|arg| arg.starts_with("windows.sandbox")), "{args:?}");
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("windows.sandbox")),
+            "{args:?}"
+        );
     }
 
     /// An explicit override beats the user's `~/.codex/config.toml`, which exec's own default does
