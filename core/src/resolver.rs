@@ -19,6 +19,7 @@ mod inherited;
 mod merge_scope;
 mod moot;
 mod parent_red;
+mod prefmt;
 mod refusal_store;
 mod skips;
 
@@ -1358,6 +1359,8 @@ async fn land_finished_with(
                 continue;
             }
         }
+        // A formatting-only red must never fail a resolution (once per head).
+        prefmt::before_gate(row.id, &head, &row.worktree_path, &row.gate_status).await;
         // `completed` says the agent stopped, not that the project's gate passed; the queue's land
         // builds nothing, so a resolution that broke the tests would be published unseen.
         match row.gate_status.as_deref() {
