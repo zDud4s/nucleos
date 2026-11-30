@@ -188,7 +188,8 @@ function brainSearch(search: BrainSearch): Record<string, unknown> {
   if (search.capture !== undefined) out.capture = search.capture;
   if (search.view !== "list") out.view = search.view;
   if (search.item !== undefined) out.item = search.item;
-  if (search.area !== undefined) out.area = search.area;
+  // The area belongs to the areas view alone; leaving it must not leave the slug behind.
+  if (search.area !== undefined && search.view === "areas") out.area = search.area;
   return out;
 }
 

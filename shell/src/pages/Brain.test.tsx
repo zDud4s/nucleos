@@ -399,6 +399,24 @@ describe("Brain", () => {
     expect(screen.queryByRole("textbox", { name: /capture|note/i })).toBeNull();
   });
 
+  it.each(["Graph", "List"])("switching from Areas to %s clears the area", async (name) => {
+    daemon.apiFetch.mockImplementation(daemonWith());
+    const { router } = await renderWithRouter(<Brain />, { initialPath: "/brain?view=areas&area=review" });
+    await waitFor(() => expect(daemon.apiFetch.mock.calls.map((call) => call[0])).toContain("/areas/review"));
+
+    fireEvent.click(await screen.findByRole("button", { name }));
+    await waitFor(() => expect(router.state.location.search).not.toHaveProperty("area"));
+    expect(router.state.location.search).toEqual(name === "Graph" ? { view: "graph" } : {});
+  });
+
+  it("an explicit ?view=list beats a remembered Areas view", async () => {
+    daemon.apiFetch.mockImplementation(daemonWith());
+    window.localStorage.setItem("brain.view", "areas");
+    const { router } = await renderWithRouter(<Brain />, { initialPath: "/brain?view=list" });
+    await screen.findByRole("button", { name: "Areas" });
+    expect(router.state.location.search).toEqual({ view: "list" });
+  });
+
   it("area is dropped unless the view is areas", () => {
     expect(validateBrainSearch({ view: "areas", area: "review" })).toEqual({ view: "areas", area: "review" });
     expect(validateBrainSearch({ view: "graph", area: "review" })).toEqual({ view: "graph" });
