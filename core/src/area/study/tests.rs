@@ -243,7 +243,7 @@ const BLOCK_TWO: &str = r#"```json
 text
 ```json
 {"principles":[{"title":"Validate at the boundary","body":"Validate every input where it enters the system and reject what does not match.","source":"Hunt and Thomas / The Pragmatic Programmer","claim":"Crash early on bad input."}],
- "tasks":[{"kind":"research","prompt":"Who wrote it?","answer_key":{"answers":["x"],"quote":"q"},"source_ref":"book"}]}
+ "tasks":[{"kind":"research","prompt":"Who wrote it?","answer_key":{"answers": ["blue whale"],"quote":"q"},"source_ref":"book"}]}
 ```"#;
 
 #[test]
@@ -379,7 +379,7 @@ fn exam_task(prompt: &str) -> StudyTask {
     StudyTask {
         kind: "research".to_owned(),
         prompt: prompt.to_owned(),
-        answer_key: serde_json::json!({"answers": ["x"], "quote": "q"}),
+        answer_key: serde_json::json!({"answers": ["blue whale"], "quote": "q"}),
         source_ref: None,
     }
 }
@@ -563,7 +563,7 @@ fn researcher_reply() -> String {
             serde_json::json!({
                 "kind": "research",
                 "prompt": prompt,
-                "answer_key": {"answers": ["x"], "quote": "q"},
+                "answer_key": {"answers": ["blue whale"], "quote": "q"},
             })
         })
         .collect();
