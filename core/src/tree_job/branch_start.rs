@@ -132,9 +132,10 @@ fn node_refusal(error: NodeError) -> Refusal {
 /// live branches lifts only when a branch ends (and is named `max_live_branches`).
 fn reasons_are_waitable(reasons: &[String]) -> bool {
     !reasons.is_empty()
-        && !reasons
-            .iter()
-            .any(|reason| reason.starts_with("max_live_branches"))
+        && !reasons.iter().any(|reason| {
+            reason.starts_with("max_live_branches")
+                || reason.starts_with(super::budget::LEAF_LIMIT_REASON)
+        })
 }
 
 /// A 409 from the open route that is an admission refusal (it carries `reasons`) and transient.
@@ -2243,7 +2244,7 @@ mod tests {
         // limit of four; this test is about who may start, not about that limit.
         std::fs::write(
             repo.path.join(".nucleos/workflow/speed.yaml"),
-            "tree:\n  floor_gb: 0\n  max_live_branches: 12\n",
+            "tree:\n  floor_gb: 0\n  max_live_branches: 12\n  max_live_leaves: 12\n",
         )
         .unwrap();
         let api_node = stem_orchestrator(&app, &caller).await;

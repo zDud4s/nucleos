@@ -31,8 +31,11 @@ fn windows_script(post: bool, mcp_only: bool) -> String {
     let tail = if post {
         "} catch { }; exit 0"
     } else {
-        "if ($r.decision.decision -eq 'allow') { exit 0 }; \
-         [Console]::Error.WriteLine([string]$r.decision.reason) } \
+        // The daemon answers flat (`{"decision":"..","reason":".."}`). Codex fails open on exit 2 with
+        // an empty stderr, so the message is never empty.
+        "if ($r.decision -eq 'allow') { exit 0 }; \
+         $m = [string]$r.reason; if (-not $m) { $m = 'decision=' + [string]$r.decision }; \
+         [Console]::Error.WriteLine('nucleos gate: ' + $m) } \
          catch { [Console]::Error.WriteLine('nucleos gate: ' + $_.Exception.Message) }; exit 2"
     };
     format!(
@@ -145,13 +148,128 @@ mod tests {
         assert!(win.contains("try {") && win.contains("catch {"));
         assert_eq!(win.matches("exit 0").count(), 1, "{win}");
         assert!(
-            win.contains("if ($r.decision.decision -eq 'allow') { exit 0 }"),
+            win.contains("if ($r.decision -eq 'allow') { exit 0 }"),
             "{win}"
         );
         // Whatever follows the allow check, including the catch, ends in exit 2.
         assert!(win.trim_end().ends_with("exit 2"), "{win}");
         assert!(win.contains("-TimeoutSec 20"));
         assert!(win.contains("/hooks/node-gate'"));
+    }
+
+    #[test]
+    fn the_windows_wrapper_reads_the_flat_daemon_answer() {
+        let (_, win) = scripts(false);
+        assert!(win.contains("$r.decision -eq 'allow'"), "{win}");
+        assert!(win.contains("$r.reason"), "{win}");
+        // The daemon answers `{"decision":"..","reason":".."}`; there is no nested `decision`.
+        assert!(!win.contains("$r.decision.decision"), "{win}");
+    }
+
+    #[test]
+    fn the_windows_wrapper_never_blocks_with_an_empty_message() {
+        let (_, win) = scripts(false);
+        // Codex fails open on exit 2 with an empty stderr, so the deny branch always writes a prefix.
+        assert!(win.contains("'nucleos gate: ' +"), "{win}");
+        assert!(
+            !win.contains("WriteLine([string]$r.decision.reason)"),
+            "{win}"
+        );
+        assert!(win.contains("'decision=' +"), "{win}");
+    }
+
+    #[cfg(windows)]
+    mod live_windows {
+        use super::*;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::process::{Command, Stdio};
+
+        /// Serves one canned reply, after reading the whole request.
+        fn serve_once(reply: &'static str) -> (u16, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&seen).to_string();
+                    if let Some(at) = text.find("\r\n\r\n") {
+                        let length = text
+                            .to_ascii_lowercase()
+                            .split("content-length:")
+                            .nth(1)
+                            .and_then(|rest| rest.split("\r\n").next())
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if seen.len() >= at + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            });
+            (port, handle)
+        }
+
+        /// Runs the wrapper against `port`; returns the exit code and stderr.
+        fn run(port: u16) -> (i32, String) {
+            let token = std::env::temp_dir().join(format!("gate-wrapper-win-token-{port}"));
+            std::fs::write(&token, "tok\n").unwrap();
+            let (_, win) = scripts(false);
+            let mut child = Command::new("powershell")
+                .args(["-NoProfile", "-Command"])
+                .arg(&win)
+                .env("NUCLEOS_DAEMON_URL", format!("http://127.0.0.1:{port}"))
+                .env("NUCLEOS_DAEMON_TOKEN_FILE", &token)
+                .env("NUCLEOS_RUN_ID", "7")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(br#"{"tool_name":"Bash","tool_input":{"command":"x"}}"#)
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            let _ = std::fs::remove_file(&token);
+            (
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        }
+
+        #[test]
+        fn the_windows_wrapper_follows_the_daemon_answer() {
+            let (port, server) = serve_once(r#"{"decision":"allow","reason":"ok"}"#);
+            assert_eq!(run(port).0, 0);
+            server.join().unwrap();
+
+            let (port, server) = serve_once(r#"{"decision":"deny","reason":"nope"}"#);
+            let (code, err) = run(port);
+            assert_eq!(code, 2, "{err}");
+            assert!(err.contains("nope"), "{err}");
+            server.join().unwrap();
+
+            let (port, server) = serve_once(r#"{"decision":"pending_approval","reason":"r"}"#);
+            let (code, err) = run(port);
+            assert_eq!(code, 2, "{err}");
+            assert!(!err.trim().is_empty(), "{err}");
+            server.join().unwrap();
+        }
     }
 
     #[test]

@@ -204,7 +204,7 @@ pub(super) async fn launch_specialist(
         .bind(&run.team_id)
         .fetch_one(&state.pool)
         .await?;
-    let mut prompt = specialist_prompt(state, run, &team, item).await;
+    let (mut prompt, area_ids) = specialist_prompt_with_area(state, run, &team, item).await;
 
     // Read BEFORE the run is opened and stamped AFTER, and never both in one breath. A read taken
     // and claimed together looks identical from here right up until this launch fails — and a
@@ -217,6 +217,10 @@ pub(super) async fn launch_specialist(
     }
 
     let (run_id, session_id) = open_run(state, &run.id, &prompt, !waiting.is_empty()).await?;
+    // After the run exists, like the notes below: rows shown to a node that never started are not shown.
+    if let Err(error) = crate::area::block::record_shown(&state.pool, run_id, &area_ids).await {
+        tracing::warn!(run_id, %error, "could not record the area principles shown to a specialist");
+    }
 
     let ids: Vec<i64> = waiting.iter().map(|note| note.id).collect();
     if let Err(error) = crate::team_notes::mark_delivered(&state.pool, &ids, run_id).await {
@@ -266,6 +270,8 @@ async fn resolve_node_loadout(
         &crate::loadout::LoadoutInput {
             agent: Some(&agent.id),
             team: Some(&run.team_id),
+            // The area block is rendered by `area::block`, not by the generic brief.
+            area: None,
             project: None,
             job: None,
             task_text: prompt,

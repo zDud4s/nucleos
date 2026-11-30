@@ -415,7 +415,7 @@ slot_run() {
 # sidecars waited ~25 min behind core on an idle machine.
 gate_holds_worktree() {
   case "$1" in
-    core|tauri|all) return 0 ;;
+    core|tauri|sandbox|all) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -444,8 +444,8 @@ fi
 
 target="${1:-all}"
 case "$target" in
-  core|sidecars|shell|tauri|hooks|security|broker|all) ;;
-  *) echo "usage: $0 [core|sidecars|shell|tauri|hooks|security|broker|all]" >&2; exit 2 ;;
+  core|sidecars|shell|tauri|hooks|security|broker|sandbox|all) ;;
+  *) echo "usage: $0 [core|sidecars|shell|tauri|hooks|security|broker|sandbox|all]" >&2; exit 2 ;;
 esac
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -688,6 +688,17 @@ if [ "$target" = tauri ] || [ "$target" = all ]; then
     run "shell/src-tauri: clippy" shell/src-tauri cargo clippy --all-targets -- -D warnings
     run "shell/src-tauri: test"   shell/src-tauri cargo test
   fi
+  # The voice pillar's Rust side (voice.rs, voice_capture.rs, dictation.rs): its decisions are pure
+  # and tested, so this one has to run wherever the crate can compile -- including a checkout with
+  # no shell/node_modules and so no shell/dist. `generate_context!()` only needs `frontendDist` to
+  # be a directory, so without a built frontend it is pointed at the tracked icons folder for this
+  # run alone (tauri-build reads TAURI_CONFIG as a merge patch); a built one is used as it is.
+  if [ -d shell/dist ]; then
+    run "shell/src-tauri: voice test" . cargo test --manifest-path shell/src-tauri/Cargo.toml
+  else
+    TAURI_CONFIG='{"build":{"frontendDist":"icons"}}' \
+      run "shell/src-tauri: voice test" . cargo test --manifest-path shell/src-tauri/Cargo.toml
+  fi
 fi
 
 # The Python this repo ships. In `all`, unlike `security`, because it is offline and hermetic and
@@ -829,6 +840,34 @@ if [ "$target" = broker ]; then
   else
     # NUCLEOS_HEAVY_LOCAL: the code under test is this checkout's broker, not master's staged one.
     NUCLEOS_HEAVY_LOCAL=1 run "broker: tests" . "$py" -m unittest discover -s scripts/heavy_tests -p 'test_heavy_*.py'
+  fi
+fi
+
+# The sandbox group: the `#[ignore]` tests that need the installed Windows sandbox account (and, for
+# the install test, an elevated shell). Not in `all`: they log on as a real OS account. They run
+# ignored-only, so a machine without the account FAILS here ("not installed" / "not elevated" from
+# the tests' own panics, plus the line below): never a silent skip and never a pass. The selector
+# is by module, so win::install::tests::install_then_uninstall_leaves_no_account_group_or_filter
+# is picked up when it lands. Serial, fail-fast and `--retries 0` on the command line (the profile's
+# default of one retry would repeat a failed logon, which counts against the account's lockout).
+if [ "$target" = sandbox ]; then
+  case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *)
+      echo "sandbox: the Windows sandbox tests need Windows: not run" >&2
+      failures="$failures  sandbox: not Windows, nothing ran"$'\n'
+      print_summary
+      exit "$?" ;;
+  esac
+  if [ -z "${NUCLEOS_SANDBOX_TEST_USER:-}" ] || [ -z "${NUCLEOS_SANDBOX_TEST_PASSWORD:-}" ] || [ -z "${NUCLEOS_SANDBOX_TEST_SID:-}" ]; then
+    echo "sandbox: account not installed (NUCLEOS_SANDBOX_TEST_USER / _PASSWORD / _SID unset): the account tests will fail" >&2
+  fi
+  gate_build_args
+  sandbox_filter='test(/^sandbox::win::launch::tests::/) | test(/^sandbox::win::install::tests::/)'
+  if cargo nextest --version >/dev/null 2>&1; then
+    run "sandbox: test" . cargo nextest run ${gate_args[@]+"${gate_args[@]}"} -p nucleos-core --run-ignored ignored-only --max-fail=1 --test-threads 1 --retries 0 -E "$sandbox_filter"
+  else
+    run "sandbox: test" . cargo test ${gate_args[@]+"${gate_args[@]}"} -p nucleos-core --lib sandbox::win:: -- --ignored --test-threads 1
   fi
 fi
 

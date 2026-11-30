@@ -10,6 +10,29 @@ use sqlx::{Row as _, SqlitePool};
 
 use crate::verify::runs as verify_runs;
 
+/// Closes the tail of an `errored` row that measured nothing about the code (broker exit 75/76):
+/// the unit's "not measured" state. The row stays `errored`, so every existing reader counts it as
+/// neither a pass nor a red, and `prior_run` and the replay cache never reuse it.
+pub const NOT_MEASURED_MARK: &str = "[not measured:";
+
+/// `tail` with the not-measured mark and `reason` appended (at the end: a row keeps only the last
+/// characters of its tail).
+pub fn with_not_measured_mark(tail: &str, reason: &str) -> String {
+    let mark = format!("{NOT_MEASURED_MARK} {reason}; retry later]");
+    if tail.is_empty() {
+        mark
+    } else {
+        format!("{tail}\n{mark}")
+    }
+}
+
+/// True when a unit with this `status` and `output_tail` is "not measured": an infrastructure
+/// result (broker exit 75/76), distinct from `passed` and `failed`. Never true for a pass or a red.
+pub fn is_not_measured(status: &str, output_tail: Option<&str>) -> bool {
+    status == verify_runs::STATUS_ERRORED
+        && output_tail.is_some_and(|tail| tail.contains(NOT_MEASURED_MARK))
+}
+
 /// One unit of a plan, as the ticket keeps it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlannedUnit {
@@ -393,6 +416,7 @@ pub async fn prior_run(
                 OR (status = ? AND instr(COALESCE(output_tail, ''), '[timed out after') > 0)) \
            AND NOT (status = 'failed' AND exit_code IN (75, 76) \
                     AND instr(COALESCE(output_tail, ''), 'heavy:') > 0) \
+           AND instr(COALESCE(output_tail, ''), '[not measured:') = 0 \
          ORDER BY id DESC LIMIT 1",
     )
     .bind(worktree)
@@ -1127,6 +1151,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, own);
+    }
+
+    #[tokio::test]
+    async fn a_not_measured_unit_is_never_a_prior_result_and_a_red_stays_failed() {
+        let pool = test_pool().await;
+        let tail = with_not_measured_mark("heavy: QUEUE TIMEOUT", "exit 75");
+        assert!(is_not_measured(verify_runs::STATUS_ERRORED, Some(&tail)));
+        finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_ERRORED,
+            Some(&tail),
+        )
+        .await;
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+
+        // Not-measured never hides behind an older pass or red either: the red is still found.
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some("x")).await;
+        finished(
+            &pool,
+            "/w/a",
+            None,
+            verify_runs::STATUS_ERRORED,
+            Some(&tail),
+        )
+        .await;
+        let found = prior(&pool, "/w/a", None).await.unwrap();
+        assert_eq!(found.id, red);
+        assert_eq!(found.status, verify_runs::STATUS_FAILED);
+    }
+
+    #[test]
+    fn only_an_errored_row_with_the_mark_is_not_measured() {
+        let tail = with_not_measured_mark("", "exit 76");
+        assert!(is_not_measured(verify_runs::STATUS_ERRORED, Some(&tail)));
+        assert!(!is_not_measured(
+            verify_runs::STATUS_ERRORED,
+            Some("cancelled")
+        ));
+        assert!(!is_not_measured(verify_runs::STATUS_ERRORED, None));
+        assert!(!is_not_measured(verify_runs::STATUS_FAILED, Some(&tail)));
+        assert!(!is_not_measured(verify_runs::STATUS_PASSED, Some(&tail)));
     }
 
     #[tokio::test]

@@ -658,6 +658,7 @@ impl NucleosTools {
             model,
             tool_policy,
             why,
+            area,
         }): Parameters<ProposeTeammateParams>,
     ) -> String {
         json_result(
@@ -670,6 +671,7 @@ impl NucleosTools {
                     "model": model,
                     "tool_policy": tool_policy,
                     "why": why,
+                    "area": area,
                 }))
                 .await,
         )

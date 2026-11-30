@@ -264,6 +264,9 @@ async fn step(
         // At the project-wide cap of live leaves the pass is skipped before the attempt is counted:
         // the ticket keeps its launches and is looked at again on the next tick.
         Due::Launch if project_at_global_cap(pool, &task.project_id).await => Ok(()),
+        // The project already holds its limit of live leaves across all trees: this automatic launch
+        // waits its turn, without counting an attempt.
+        Due::Launch if global_leaves_full_for(pool, &task.project_id).await => Ok(()),
         Due::Launch => launch(pool, launcher, &task, now).await,
         Due::Park => park(pool, &task, now).await,
     }
@@ -285,6 +288,15 @@ async fn project_at_global_cap(pool: &SqlitePool, project_id: &str) -> bool {
     };
     let live = crate::tree_job::http::project_live_branches(pool, &root).await;
     crate::tree_job::http::global_cap_reached(live, crate::tree_job::http::global_cap(&root))
+}
+
+/// Whether `project_id` already holds its global limit of live leaves. Fails open: a project with no
+/// registered root, or an unreadable store, never defers a launch.
+async fn global_leaves_full_for(pool: &SqlitePool, project_id: &str) -> bool {
+    match crate::governance::autopilot::root_of(pool, project_id).await {
+        Ok(Some(root)) => crate::tree_job::budget::global_leaves_full(pool, &root).await,
+        _ => false,
+    }
 }
 
 /// Whether a tree launched for ticket `id` (`ticket-<id>-<attempt>`) has not finished yet. Every end
@@ -907,6 +919,52 @@ mod tests {
         tick(&pool, &launcher, t0()).await.unwrap();
 
         assert_eq!(launcher.calls(), [(id, LaunchKind::Leaf, 1)]);
+    }
+
+    /// Registers `root` as the root of project `alpha` and stores two open trees of it holding two
+    /// building leaves each: the project's global limit of four live leaves is full.
+    async fn fill_the_global_leaf_limit(pool: &SqlitePool, root: &str) {
+        sqlx::query("INSERT INTO autopilot_state (project_id, mode, project_root) VALUES ('alpha', 'off', ?)")
+            .bind(root)
+            .execute(pool)
+            .await
+            .unwrap();
+        for tree_id in ["full-1", "full-2"] {
+            let mut manifest =
+                crate::tree_job::model::Manifest::new(tree_id, "feat/x", "g", root, &[]);
+            for index in 0..2 {
+                let name = format!("leaf-{index}");
+                let mut branch = crate::tree_job::model::Branch::new(&name, &[], "backend", None);
+                branch.state = "building".to_owned();
+                manifest.branches.insert(name, branch);
+            }
+            let job = crate::tree_job::store::TreeJob {
+                id: tree_id.to_owned(),
+                root_node_id: format!("root-{tree_id}"),
+                project_id: None,
+                feature_branch: Some("feat/x".to_owned()),
+                goal: "g".to_owned(),
+                state: "open".to_owned(),
+                manifest,
+                contract: None,
+                created_at: "t".to_owned(),
+                updated_at: "t".to_owned(),
+            };
+            crate::tree_job::store::save(pool, &job).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_due_ticket_waits_while_the_global_leaf_limit_is_full() {
+        let pool = crate::testdb::fresh_pool().await;
+        fill_the_global_leaf_limit(&pool, "C:/Projects/global-leaf-limit-launch").await;
+        let id = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        let launcher = FakeLauncher::default();
+
+        tick(&pool, &launcher, t0()).await.unwrap();
+
+        assert!(launcher.calls().is_empty());
+        assert_eq!(task(&pool, id).await.launch_attempts, 0);
     }
 
     async fn insert_tree(pool: &SqlitePool, id: &str, state: &str) {

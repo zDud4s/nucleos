@@ -240,19 +240,21 @@ pub fn codex_cli_args(
             args.push("--add-dir".to_string());
             args.push(dir.to_string_lossy().into_owned());
         }
-    } else if !request.add_dirs.is_empty() {
-        let roots: Vec<String> = request
-            .add_dirs
+    }
+    /// The `-c` value that makes every extra directory writable under `workspace-write`. `--add-dir`
+    /// alone only widens what a fresh run can read; the Windows sandbox does not honour it for writes.
+    fn writable_roots_override(dirs: &[PathBuf]) -> Option<String> {
+        if dirs.is_empty() {
+            return None;
+        }
+        let roots: Vec<String> = dirs
             .iter()
             .map(|dir| dir.to_string_lossy().into_owned())
             .collect();
-        args.extend([
-            "-c".to_string(),
-            format!(
-                "sandbox_workspace_write.writable_roots={}",
-                serde_json::to_string(&roots).expect("serializing paths cannot fail")
-            ),
-        ]);
+        Some(format!(
+            "sandbox_workspace_write.writable_roots={}",
+            serde_json::to_string(&roots).expect("serializing paths cannot fail")
+        ))
     }
     // On native Windows, Codex writes nothing under `workspace-write` unless `windows.sandbox` names
     // a Windows sandbox; with it unset the turn ran read-only and every apply_patch was rejected.
@@ -285,6 +287,12 @@ pub fn codex_cli_args(
         if let Some(value) = windows_sandbox_override(mode, cfg!(windows)) {
             args.extend(["-c".to_string(), value]);
         }
+    }
+    // A resume always names the roots (it has no `--add-dir`); a fresh run only when it can write.
+    if (request.resume_session_id.is_some() || sandbox_mode == Some("workspace-write"))
+        && let Some(value) = writable_roots_override(&request.add_dirs)
+    {
+        args.extend(["-c".to_string(), value]);
     }
     if let Some(effort) = &request.effort {
         args.extend([
@@ -477,11 +485,48 @@ fn codex_cost(models: &crate::config::ModelsConfig, model: &str, usage: &RunUsag
 fn apply_run_env(cmd: &mut Command, child_env: Vec<&(String, String)>, token_file: Option<&Path>) {
     cmd.env_remove("NUCLEOS_DAEMON_TOKEN");
     cmd.env_remove(crate::daemon_client::TOKEN_FILE_VAR);
-    for (k, v) in child_env {
+    for (k, v) in &child_env {
         cmd.env(k, v);
     }
     if let Some(path) = token_file {
         cmd.env(crate::daemon_client::TOKEN_FILE_VAR, path);
+    }
+    #[cfg(windows)]
+    apply_path_without_windowsapps(cmd, &child_env, std::env::var("PATH").ok());
+}
+
+/// `path` without the Microsoft Store App Execution Alias directory (`...\Microsoft\WindowsApps`).
+/// Codex resolves `pwsh` through it, and the restricted sandbox token cannot launch an alias
+/// (`CreateProcessAsUserW failed: 5`). Order is kept and empty entries are dropped.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn without_windowsapps(path: &str) -> String {
+    path.split(';')
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| {
+            let normal = entry.to_lowercase().replace('/', "\\");
+            !normal
+                .trim_end_matches('\\')
+                .ends_with("\\microsoft\\windowsapps")
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Sets the child's `PATH` to the request's own `PATH` entry (matched case-insensitively), else
+/// `process_path`, minus the Store alias directory. Nothing is set when neither exists.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn apply_path_without_windowsapps(
+    cmd: &mut Command,
+    child_env: &[&(String, String)],
+    process_path: Option<String>,
+) {
+    let base = child_env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.clone())
+        .or(process_path);
+    if let Some(base) = base {
+        cmd.env("PATH", without_windowsapps(&base));
     }
 }
 
@@ -1259,6 +1304,117 @@ mod tests {
             chat.iter().any(|a| a == r#"sandbox_mode="read-only""#),
             "{chat:?}"
         );
+    }
+
+    const HANDOFF_ROOTS: &str = r#"sandbox_workspace_write.writable_roots=["C:/x/nodes/r"]"#;
+
+    fn has_override_pair(args: &[String], value: &str) -> bool {
+        args.windows(2).any(|w| w[0] == "-c" && w[1] == value)
+    }
+
+    #[test]
+    fn a_fresh_workspace_write_codex_run_names_its_add_dirs_as_writable_roots() {
+        let mut request = request_with(ToolPolicy::Unrestricted, Vec::new());
+        request.cwd = Some(PathBuf::from("work"));
+        request.mcp_config = Some(PathBuf::from("mcp.json"));
+        request.add_dirs = vec![PathBuf::from("C:/x/nodes/r")];
+        let args = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(
+            args.iter()
+                .any(|a| a == r#"sandbox_mode="workspace-write""#),
+            "{args:?}"
+        );
+        assert!(has_override_pair(&args, HANDOFF_ROOTS), "{args:?}");
+        // The directory stays readable through `--add-dir` on a fresh run.
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--add-dir" && w[1] == "C:/x/nodes/r"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn a_read_only_codex_run_gets_no_writable_roots() {
+        let mut request = request_with(ToolPolicy::McpOnly, Vec::new());
+        request.cwd = Some(PathBuf::from("work"));
+        request.mcp_config = Some(PathBuf::from("mcp.json"));
+        request.add_dirs = vec![PathBuf::from("C:/x/nodes/r")];
+        let args = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(
+            args.iter().any(|a| a == r#"sandbox_mode="read-only""#),
+            "{args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains("writable_roots")),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn a_resumed_codex_run_keeps_its_writable_roots() {
+        let mut request = request_with(ToolPolicy::Unrestricted, Vec::new());
+        request.cwd = Some(PathBuf::from("work"));
+        request.mcp_config = Some(PathBuf::from("mcp.json"));
+        request.resume_session_id = Some("T1".to_string());
+        request.add_dirs = vec![PathBuf::from("C:/x/nodes/r")];
+        let args = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(has_override_pair(&args, HANDOFF_ROOTS), "{args:?}");
+    }
+
+    #[test]
+    fn without_windowsapps_drops_only_the_store_alias_dir() {
+        assert_eq!(
+            without_windowsapps(r"C:\a;C:\Users\U\AppData\Local\Microsoft\WindowsApps;C:\b"),
+            r"C:\a;C:\b"
+        );
+        // Case-insensitive, either separator, a trailing slash, empty entries dropped.
+        assert_eq!(
+            without_windowsapps(r"C:\a;;C:/Users/U/AppData/Local/MICROSOFT/windowsapps/;C:\b\"),
+            r"C:\a;C:\b\"
+        );
+        assert_eq!(
+            without_windowsapps(r"C:\Users\U\AppData\Local\Microsoft\WindowsApps\"),
+            ""
+        );
+    }
+
+    #[test]
+    fn without_windowsapps_leaves_other_microsoft_dirs() {
+        let path =
+            r"C:\Program Files\Microsoft\WindowsApps2;C:\Windows\System32\WindowsPowerShell\v1.0";
+        assert_eq!(without_windowsapps(path), path);
+    }
+
+    #[test]
+    fn without_windowsapps_of_a_clean_path_is_identity() {
+        let path = r"C:\Windows\System32;C:\Windows;C:\Projects\cargo\bin";
+        assert_eq!(without_windowsapps(path), path);
+        assert_eq!(without_windowsapps(""), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_codex_child_env_carries_a_path_without_the_alias() {
+        let alias = r"C:\Users\U\AppData\Local\Microsoft\WindowsApps";
+        let mut cmd = Command::new("codex");
+        apply_path_without_windowsapps(&mut cmd, &[], Some(format!(r"C:\a;{alias};C:\b")));
+        let path = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(path.as_deref(), Some(r"C:\a;C:\b"));
+
+        // The request's own PATH wins over the process one.
+        let own = ("PATH".to_string(), format!(r"C:\c;{alias}"));
+        let mut cmd = Command::new("codex");
+        apply_path_without_windowsapps(&mut cmd, &[&own], Some(r"C:\ignored".to_string()));
+        let path = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(path.as_deref(), Some(r"C:\c"));
     }
 
     #[test]

@@ -614,6 +614,9 @@ pub async fn open_branch(
         project_live,
         super::http::global_cap(&job.manifest.project_root),
     );
+    let admission =
+        super::budget::global_leaf_gate(pool, &job.manifest, branch_name, &branch.layer, admission)
+            .await;
     if !admission.admit {
         return Err(OpenError::NotAdmitted(admission.reasons));
     }
@@ -2204,12 +2207,13 @@ mod tests {
         checkout.assert_nothing_made();
         assert_still_queued(&pool, BRANCH).await;
 
-        // The cap alone was what refused it: widen the per-tree cap and the project-wide one.
+        // The cap alone was what refused it: widen the per-tree cap and both project-wide limits
+        // (live branches and live leaves), as five live leaves would otherwise meet them.
         let workflow = checkout.repo.join(".nucleos/workflow");
         std::fs::create_dir_all(&workflow).unwrap();
         std::fs::write(
             workflow.join("speed.yaml"),
-            "tree:\n  max_live_branches_global: 5\n",
+            "tree:\n  max_live_branches_global: 5\n  max_live_leaves: 12\n",
         )
         .unwrap();
         let wider = OpenConfig {
