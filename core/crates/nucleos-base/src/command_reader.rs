@@ -506,10 +506,52 @@ fn walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> {
 /// tail becomes a piece that has to earn its own verdict. That is a false alarm and never a false
 /// permission, which is the only direction a reader is allowed to be wrong in.
 fn blind_walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> {
+    // A `|` inside a quoted string is text (`rg -n "A|B" f`), not a pipeline. Only `|` is spared:
+    // every other separator keeps its blind split. A quote left open proves nothing, so that line
+    // is walked with no quote awareness at all, the old and safer reading.
+    blind_walk_with(command, policy, true)
+        .or_else(|| blind_walk_with(command, policy, false))
+        .unwrap_or(Ok(Vec::new()))
+}
+
+/// `None` only when `quote_aware` and a quote is still open at the end of the line.
+fn blind_walk_with(
+    command: &str,
+    policy: Policy,
+    quote_aware: bool,
+) -> Option<Result<Vec<&str>, &'static str>> {
     let bytes = command.as_bytes();
     let mut segments = Vec::new();
     let (mut start, mut index) = (0, 0);
+    let mut quote: Option<u8> = None;
     while index < bytes.len() {
+        if quote_aware {
+            let byte = bytes[index];
+            match quote {
+                Some(q) => {
+                    // Inside "...", the backtick escapes the next character; inside '...' a
+                    // doubled quote closes and reopens harmlessly.
+                    if q == b'"' && byte == b'`' {
+                        index += 2;
+                        continue;
+                    }
+                    if byte == q {
+                        quote = None;
+                    }
+                    if byte == b'|' {
+                        index += 1;
+                        continue;
+                    }
+                }
+                None => {
+                    if byte == b'\'' || byte == b'"' {
+                        quote = Some(byte);
+                        index += 1;
+                        continue;
+                    }
+                }
+            }
+        }
         // Separators are ASCII, and every cut lands on one or just after one, so the slices below
         // are always on a character boundary. A UTF-8 continuation byte is >= 0x80 and falls
         // through to the step at the bottom.
@@ -521,7 +563,7 @@ fn blind_walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> 
                 }
                 if bytes.get(index + 1) != Some(&b'&') {
                     if policy.lone_ampersand_refuses {
-                        return Err("a lone `&` backgrounds a command past this decision");
+                        return Some(Err("a lone `&` backgrounds a command past this decision"));
                     }
                     1
                 } else {
@@ -546,8 +588,11 @@ fn blind_walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> 
         index += width;
         start = index;
     }
+    if quote.is_some() {
+        return None;
+    }
     push_segment(&mut segments, &command[start..]);
-    Ok(segments)
+    Some(Ok(segments))
 }
 
 /// PURE: the loader variable this line assigns, lowercased, or `None`.
