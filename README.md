@@ -7,7 +7,7 @@
 **Write the spec. NucleOS runs the agents, verifies the work, lands it — and only wakes you for the decisions that are yours.**
 
 [![CI](https://github.com/zDud4s/nucleos/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/zDud4s/nucleos/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
 ![Status](https://img.shields.io/badge/status-pre--release-orange)
 
@@ -119,7 +119,7 @@ threat model is in [`THREAT_MODEL.md`](THREAT_MODEL.md).
 
 | Tool | Version |
 |---|---|
-| Rust | Pinned in [`rust-toolchain.toml`](rust-toolchain.toml); installed by rustup |
+| Rust | Pinned in ``rust-toolchain.toml``; installed by rustup |
 | Go | 1.26 |
 | Node.js | Current LTS |
 | Python | 3.x |
@@ -173,11 +173,11 @@ autopilot will not act on it.
 
 | Path | Contents |
 |---|---|
-| [`core/`](core) | The daemon, `nucleos-core` (Rust), and its crates under `core/crates/` |
-| [`core/hooks/`](core/hooks) | Source of the classifier hook, compiled into the daemon |
-| [`sidecars/`](sidecars) | One Go module per integration |
-| [`shell/`](shell) | Desktop client (Tauri + React) |
-| [`scripts/`](scripts) | Quality gates, diagnostics, build and install helpers |
+| ``core/`` | The daemon, `nucleos-core` (Rust), and its crates under `core/crates/` |
+| ``core/hooks/`` | Source of the classifier hook, compiled into the daemon |
+| ``sidecars/`` | One Go module per integration |
+| ``shell/`` | Desktop client (Tauri + React) |
+| ``scripts/`` | Quality gates, diagnostics, build and install helpers |
 
 ## Development
 
@@ -198,7 +198,7 @@ Please do not report vulnerabilities in public issues. Use a
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under the Apache License, Version 2.0.
 
-The fonts bundled in [`shell/src/assets/fonts/`](shell/src/assets/fonts) are distributed under the
+The fonts bundled in ``shell/src/assets/fonts/`` are distributed under the
 SIL Open Font License 1.1. Each licence file sits next to its font.
