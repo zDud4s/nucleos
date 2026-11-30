@@ -266,6 +266,8 @@ async fn resolve_node_loadout(
         &crate::loadout::LoadoutInput {
             agent: Some(&agent.id),
             team: Some(&run.team_id),
+            // The area block is rendered by `area::block`, not by the generic brief.
+            area: None,
             project: None,
             job: None,
             task_text: prompt,

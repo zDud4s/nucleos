@@ -420,6 +420,8 @@ pub(super) async fn preview_loadout(
         &crate::loadout::LoadoutInput {
             agent: Some(&body.agent_id),
             team,
+            // The area block is rendered by `area::block`, not by the generic brief.
+            area: None,
             project: body
                 .project_id
                 .as_deref()
