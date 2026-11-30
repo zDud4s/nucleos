@@ -362,6 +362,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/hooks/devtime-session",
+        purpose: "What a starting session of an opted-in project is told about its rework, and the opt-in itself.",
+        body: Body::Shapeless("DevtimeSessionRequest"),
+        handler: "devtime_session",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/hooks/devtime-session/opt-in",
+        purpose: "Devtime session opt in.",
+        body: Body::Shapeless("DevtimeOptInRequest"),
+        handler: "devtime_session_opt_in",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/hooks/node-gate",
         purpose: "The engine-neutral pair: same key, same questions, answered per engine.",
         body: Body::Shapeless("NodeGateRequest"),
@@ -384,9 +398,9 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "POST",
         path: "/hooks/pretooluse-decision",
-        purpose: "Pretooluse decision.",
+        purpose: "Pretooluse with phase wall.",
         body: Body::Shapeless("PreToolUsePayload"),
-        handler: "pretooluse_decision",
+        handler: "pretooluse_with_phase_wall",
     },
     RouteEntry {
         method: "POST",

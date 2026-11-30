@@ -3345,6 +3345,17 @@ mod tests {
     }
 
     #[test]
+    fn propose_teammate_requires_an_area() {
+        let schema = rmcp::schemars::schema_for!(ProposeTeammateParams);
+        let schema = serde_json::to_value(schema).unwrap();
+        let required = schema["required"].as_array().expect("required");
+        assert!(
+            required.iter().any(|field| field == "area"),
+            "area is not required: {schema}"
+        );
+    }
+
+    #[test]
     fn tree_abandon_takes_a_reason_and_an_optional_force() {
         let schema = rmcp::schemars::schema_for!(TreeAbandonParams);
         let schema = serde_json::to_value(schema).unwrap();

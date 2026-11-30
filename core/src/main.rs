@@ -271,6 +271,11 @@ async fn daemon_main() -> std::process::ExitCode {
         Err(error) => tracing::warn!("could not rewire the wired projects: {error}"),
     }
     startup::install_agents(&pool, is_primary).await;
+    match area::classify::classify_user_agents(&pool).await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!("classified {count} agent(s) into an area"),
+        Err(error) => tracing::warn!("could not classify the agents into areas: {error}"),
+    }
     startup::refresh_wired_hooks(&pool, is_primary).await;
 
     // Before anything can launch a Claude run, so the first run's credential is already watched.
@@ -1098,6 +1103,8 @@ async fn daemon_main() -> std::process::ExitCode {
         owner_notes::embeddings::run_loop(state.clone()),
     ));
     tokio::spawn(owner_notes::review::run_weekly_loop(state.clone()));
+    // The area studies: one queued research pass per tick, its principles judged and written as trials.
+    tokio::spawn(area::study::run_study_loop(state.clone()));
     // A node's sender: pushes the outbox to its central; does nothing unless the role is `node`.
     tokio::spawn(central::sender::run_loop(state.clone()));
     // Its own loop: the cadence is file I/O over the transcripts directory, independent of runs.

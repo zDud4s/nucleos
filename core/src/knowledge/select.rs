@@ -280,6 +280,7 @@ pub(super) fn same_scope(row: &Known, scope: &Scope) -> bool {
 pub(super) fn scope_heading(scope: &Scope) -> String {
     match scope {
         Scope::Machine => "\n\nHouse-wide knowledge:".into(),
+        Scope::Area(id) => format!("\n\nCraft principles for area {id}:"),
         Scope::Project(id) => format!("\n\nKnowledge about project {id}:"),
         Scope::Team(id) => format!("\n\nKnowledge for team {id}:"),
         Scope::Agent(id) => format!("\n\nKnowledge for agent {id}:"),

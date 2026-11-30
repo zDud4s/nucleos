@@ -379,6 +379,8 @@ pub(super) async fn spawn_node(
         &crate::loadout::LoadoutInput {
             agent: agent.as_deref(),
             team: team.as_deref(),
+            // The area block is rendered by `area::block`, not by the generic brief.
+            area: None,
             project: Some(&job.project_id),
             job: Some(job.id),
             task_text: &task_text,

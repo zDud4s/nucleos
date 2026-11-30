@@ -35,6 +35,7 @@ import {
   requestFromDraft,
   type AgentDraft,
 } from "./Agents";
+import { AgentArea } from "./AgentArea";
 import { LoadoutPreview } from "./LoadoutPreview";
 import "./agents.css";
 import "./agent-detail.css";
@@ -172,6 +173,9 @@ function AgentPage({ agent }: { agent: Agent }) {
                 ) : (
                   <span className="agent-detail-capabilities">{agent.capabilities.join(", ")}</span>
                 )}
+              </Fact>
+              <Fact label="Area">
+                <AgentArea agent={agent} />
               </Fact>
               <Fact label="Id">
                 <Called agent={agent} />

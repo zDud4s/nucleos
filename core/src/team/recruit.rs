@@ -66,6 +66,10 @@ pub struct RecruitRequest {
     /// Absent means `mcp_only`, which is what every team agent already has.
     pub tool_policy: Option<String>,
     pub why: String,
+    /// The craft area (an existing slug, or a new one when none fits). Required for a proposal;
+    /// `suggest_model` ignores it, hence the default.
+    #[serde(default)]
+    pub area: String,
     /// `suggest_model`: answer the model adviser's suggestion for this candidate and file NOTHING.
     /// Carried on this route rather than on one of its own so the team key reaches no new route —
     /// the question is the director's alone either way, and it is answered by the same check.
@@ -103,6 +107,50 @@ pub async fn suggest_model(
         &request.prompt,
     )
     .await)
+}
+
+/// Resolves the area a recruit names with the installed embedder. See `resolve_area_with`.
+async fn resolve_area(pool: &sqlx::SqlitePool, raw: &str) -> Result<(String, bool), RecruitError> {
+    let embedder = crate::embed::installed();
+    resolve_area_with(pool, embedder.as_deref(), raw).await
+}
+
+/// `(slug, is_new)`: the normalised slug when it exists, the nearest existing area when the
+/// embedder finds one, else the slug itself as a new area. Nothing is written here; the area is
+/// created on approval. An unusable name is refused with the list of existing slugs.
+pub(super) async fn resolve_area_with(
+    pool: &sqlx::SqlitePool,
+    embedder: Option<&dyn crate::embed::Embedder>,
+    raw: &str,
+) -> Result<(String, bool), RecruitError> {
+    let Some(slug) = crate::area::normalise_slug(raw) else {
+        let slugs: Vec<String> = crate::area::list_areas(pool)
+            .await?
+            .into_iter()
+            .map(|area| area.slug)
+            .collect();
+        return Err(RecruitError::Invalid(format!(
+            "name the craft area: one of {}",
+            slugs.join(", ")
+        )));
+    };
+    if crate::area::get_area(pool, &slug).await?.is_some() {
+        return Ok((slug, false));
+    }
+    match crate::area::nearest_existing_area_with(pool, embedder, &slug).await? {
+        Some(existing) => Ok((existing, false)),
+        None => Ok((slug, true)),
+    }
+}
+
+/// "legal-drafting" -> "Legal drafting": the display name a new area starts with.
+fn display_name_of(slug: &str) -> String {
+    let spaced = slug.replace('-', " ");
+    let mut chars = spaced.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 /// A director asks for somebody it does not have. **Nothing is hired here.**
@@ -229,7 +277,11 @@ pub async fn propose_teammate(
         }
     }
 
+    let (area_slug, area_is_new) = resolve_area(&state.pool, &request.area).await?;
+
     let payload = serde_json::json!({
+        "area": area_slug,
+        "area_is_new": area_is_new,
         "name": proposed.name,
         "speciality": proposed.speciality,
         "prompt": proposed.prompt,
@@ -303,6 +355,18 @@ pub async fn approve_recruit(
     proposal_id: i64,
     edited: Option<crate::agent::AgentRequest>,
 ) -> Result<String, HireError> {
+    approve_recruit_in_area(pool, proposal_id, edited, None).await
+}
+
+/// [`approve_recruit`] with the owner's choice of area (spec R1.4). `area_override`, when present,
+/// replaces the proposed area and must name an area that already exists: the proposed new area is
+/// then not created. Absent, the proposal's own area applies, including creating it when new.
+pub async fn approve_recruit_in_area(
+    pool: &sqlx::SqlitePool,
+    proposal_id: i64,
+    edited: Option<crate::agent::AgentRequest>,
+    area_override: Option<&str>,
+) -> Result<String, HireError> {
     let proposal = crate::proposals::get(pool, proposal_id)
         .await?
         .ok_or(HireError::NotFound)?;
@@ -352,6 +416,23 @@ pub async fn approve_recruit(
             "a name must contain a letter or a digit".to_owned(),
         ));
     }
+    // Absent on a proposal filed before areas existed: the agent then has no area.
+    let area = match area_override {
+        Some(raw) => {
+            let chosen = crate::area::normalise_slug(raw)
+                .ok_or_else(|| HireError::Refused(format!("`{raw}` is not a valid area")))?;
+            if crate::area::get_area(pool, &chosen).await?.is_none() {
+                return Err(HireError::Refused(format!(
+                    "`{chosen}` is not an existing area"
+                )));
+            }
+            Some(chosen)
+        }
+        None => payload
+            .get("area")
+            .and_then(|value| value.as_str())
+            .and_then(crate::area::normalise_slug),
+    };
     let mut transaction = pool.begin().await?;
     // The decision first, and guarded: an approval that lost a race writes nothing here and the
     // rest of the transaction never runs, so nobody is hired twice.
@@ -366,10 +447,18 @@ pub async fn approve_recruit(
     {
         return Err(HireError::NotPending);
     }
+    let mut area_created = false;
+    if let Some(slug) = &area {
+        // The area exists from the moment its first agent does, and not before: a rejected
+        // proposal leaves nothing behind. The returned bool (created now) triggers the first
+        // study, queued only after the commit below.
+        area_created =
+            crate::area::ensure_area_in(&mut transaction, slug, &display_name_of(slug)).await?;
+    }
     let written = sqlx::query(
         "INSERT INTO agents (id, name, speciality, prompt, engine, model, capabilities,
-                             source, package_ref, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'user', NULL, ?, ?)",
+                             source, package_ref, area, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'user', NULL, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&request.name)
@@ -378,6 +467,7 @@ pub async fn approve_recruit(
     .bind(&request.engine)
     .bind(&request.model)
     .bind(serde_json::to_string(&request.capabilities).unwrap_or_else(|_| "[]".to_owned()))
+    .bind(&area)
     .bind(&now)
     .bind(&now)
     .execute(&mut *transaction)
@@ -397,5 +487,14 @@ pub async fn approve_recruit(
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await?;
+    // Best effort, and after the commit: queueing inside the open write transaction would block on
+    // it, and a rolled-back hire must leave no queue row. The specialist starts without a library
+    // if this fails.
+    if area_created
+        && let Some(slug) = &area
+        && let Err(error) = crate::area::study::enqueue_study(pool, slug, "new_area").await
+    {
+        tracing::warn!(%error, area = %slug, "could not queue the first study of a new area");
+    }
     Ok(id)
 }

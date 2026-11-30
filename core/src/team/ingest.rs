@@ -318,6 +318,10 @@ pub(super) async fn finish(
         .bind(&run.id)
         .execute(&state.pool)
         .await?;
+        // Never fails the finish: a missed distillation row costs a lesson, not a run.
+        if let Err(e) = crate::distill::team::enqueue_team_end(&state.pool, &run.id).await {
+            tracing::warn!(team_run = %run.id, error = %e, "could not queue the team run for distillation");
+        }
     }
 
     let _ = crate::feed::append(

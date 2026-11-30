@@ -691,6 +691,8 @@ const REMOTE_ALLOWED_SEGMENTS: &[&str] = &[
 /// list, so a new route family stays closed to devices until someone adds it here on purpose.
 const REMOTE_ADMIN_SEGMENTS: &[&str] = &[
     "agents",
+    // An area's principles and exam: the owner's own knowledge, like `knowledge` and `teams`.
+    "areas",
     "assistant",
     // Admin-only on a paired device: no route is read-only or run-creating, and a future GET must
     // not open it to lower levels by accident.
@@ -5746,6 +5748,29 @@ mod tests {
             &Method::POST,
             "/knowledge/findings"
         ));
+    }
+
+    /// The area routes are in no scope table: only the owner reaches them.
+    #[test]
+    fn the_area_routes_are_the_owners_alone() {
+        for (method, path) in [
+            (Method::GET, "/areas"),
+            (Method::POST, "/areas"),
+            (Method::GET, "/areas/coding"),
+            (Method::PUT, "/agents/a/area"),
+        ] {
+            for scope in [
+                Scope::Run(7),
+                Scope::ApiToken(ApiTokenLevel::ReadOnly),
+                Scope::ApiToken(ApiTokenLevel::RunCreating),
+                Scope::Service(Service::Email),
+                Scope::Service(Service::Council),
+                Scope::TeamRun("team-1".to_owned()),
+            ] {
+                assert!(!permits(&scope, &method, path), "{scope:?} {method} {path}");
+            }
+            assert!(permits(&Scope::Control, &method, path), "{method} {path}");
+        }
     }
 
     /// This route is owner-only by omission from every scoped route table; this test holds that

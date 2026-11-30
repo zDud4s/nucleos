@@ -573,6 +573,8 @@ pub(super) struct ProposeTeammateParams {
     pub(super) tool_policy: Option<String>,
     /// Why this department needed somebody it does not have. Required — it is what the owner reads.
     pub(super) why: String,
+    /// The craft area, one of the existing slugs (e.g. coding, review, research); a new slug only if none fits. Required.
+    pub(super) area: String,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
