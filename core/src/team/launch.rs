@@ -149,9 +149,6 @@ pub(super) async fn launch_director(
     }
 
     let (run_id, session_id) = open_run(state, &run.id, &prompt, !waiting.is_empty()).await?;
-    if let Err(error) = crate::area::block::record_shown(&state.pool, run_id, &area_ids).await {
-        tracing::warn!(run_id, %error, "could not record the area principles shown to a specialist");
-    }
 
     // AFTER the run exists, which is `notes.rs`' hard-won rule and not a detail: a node that failed
     // to start never read the words, and a note consumed by it would be lost in silence — the one
@@ -220,6 +217,10 @@ pub(super) async fn launch_specialist(
     }
 
     let (run_id, session_id) = open_run(state, &run.id, &prompt, !waiting.is_empty()).await?;
+    // After the run exists, like the notes below: rows shown to a node that never started are not shown.
+    if let Err(error) = crate::area::block::record_shown(&state.pool, run_id, &area_ids).await {
+        tracing::warn!(run_id, %error, "could not record the area principles shown to a specialist");
+    }
 
     let ids: Vec<i64> = waiting.iter().map(|note| note.id).collect();
     if let Err(error) = crate::team_notes::mark_delivered(&state.pool, &ids, run_id).await {
