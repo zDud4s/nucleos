@@ -24,16 +24,12 @@ import { usePageKeys } from "../project/pageKeys";
 /**
  * The first screen: what needs you, whether the machine is well, and what it has spent.
  *
- * Home is a *reading*, not a console — nothing on this page mutates anything.
- * That is a deliberate constraint rather than an accident of what has been
- * built: the screen the app opens on is the one people look at while doing
- * something else, and a stop/start control on it would eventually be pressed by
- * someone who was looking at the state of five seconds ago. Every action lives
- * one click away, on the page that also shows you what you are acting on — and each
- * reading here is a link to that page, which navigates and mutates nothing.
+ * Home is a *reading*, not a console: nothing on this page mutates anything, deliberately. A
+ * stop/start control here would eventually be pressed by someone looking at the state of five
+ * seconds ago. Every action lives one click away, on the page that shows what is acted on, and
+ * each reading here links to it.
  *
- * All four queries run at the fast cadence, because all four are answers to
- * "what is the machine doing right now".
+ * All four queries run at the fast cadence ("what is the machine doing right now").
  */
 /** Hovering "Home" warms the two readings the cards are built from, under the keys their hooks read. */
 registerPrefetcher("/", (qc) =>
@@ -52,7 +48,7 @@ registerPrefetcher("/", (qc) =>
 );
 
 export function Home() {
-  // #3/#4: the three places the machine is driven from, one key each. Home itself mutates nothing.
+  // The three places the machine is driven from, one key each. Home itself mutates nothing.
   const navigate = useNavigate();
   const go = (to: "/chats" | "/runs" | "/fleet") => () => void navigate({ to });
   usePaletteGroup({
@@ -490,27 +486,18 @@ function SpendRow({
 /**
  * One derived sentence about the state of the machine — the worst thing first.
  *
- * Not a description of the page: the title already says what this is. This is the
- * line that changes, and it is the reason the shell can be glanced at rather than
- * read. Which is why the order it picks in is a ladder and not a preference:
+ * The order it picks in is a ladder, not a preference:
  *
  *   1. the worst live fact about the machine — a subsystem down, or degraded;
  *   2. a ceiling holding autonomous work, or about to;
  *   3. the modes the projects are in.
  *
- * A subsystem being down outranks a ceiling holding work because one says the
- * machine is broken and the other says it is being restrained, and both outrank a
- * count of who is acting, which is only news while nothing is wrong.
+ * A subsystem being down outranks a ceiling holding work because one says the machine is broken
+ * and the other that it is being restrained; both outrank a count of who is acting.
  *
- * The wrong-fact clause is a **link**, and that is the substance of it rather than
- * decoration. `/system` is where the answer to *which one, and why* is kept, so a
- * sentence that names a problem and then goes nowhere leaves the reader to carry
- * the fact across the window by hand — and a reader who has had to do that twice
- * stops reading the sentence. Naming a problem with no door to it is the exact
- * failure this page is being repaired for.
- *
- * `ReactNode` and not `string` because of that link; this is the only headline in
- * the app that is not a string.
+ * The wrong-fact clause is a **link** to `/system`, where *which one, and why* is kept: a sentence
+ * that names a problem and goes nowhere leaves the reader to carry the fact across by hand.
+ * `ReactNode` and not `string` because of that link.
  */
 function headline(
   roster: ProjectSummary[] | undefined,
