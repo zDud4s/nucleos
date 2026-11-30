@@ -36,7 +36,8 @@ pub(super) struct GateRequest {
 pub(super) type GateRunner =
     Arc<dyn Fn(GateRequest) -> Pin<Box<dyn Future<Output = GateOutcome> + Send>> + Send + Sync>;
 
-/// The project's configured gate, run in full on the resolution's worktree and recorded as a
+/// The project's configured gate, scoped to the merge's diff when the worktree is a merge (see
+/// `merge_scope`), otherwise in full, run on the resolution's worktree and recorded as a
 /// `verify_runs` row of the run, like the gate the run itself ended with.
 pub(super) fn project_gate() -> GateRunner {
     Arc::new(|request| Box::pin(run_project_gate(request)))
@@ -65,6 +66,8 @@ async fn run_project_gate(request: GateRequest) -> GateOutcome {
         }
     };
     let project_root = std::path::PathBuf::from(repo.root());
+    // A merge is gated over what it changed (`merge_scope`); a parent's checkout keeps the full gate.
+    let command = super::merge_scope::command_for(&request.worktree, &project_root, &command).await;
     crate::verify::runs::timed_gate(
         Some(&request.pool),
         crate::verify::runs::GateContext {
@@ -104,6 +107,8 @@ enum Slot {
 pub(super) struct Refusals {
     refused: HashSet<(i64, String)>,
     retries: HashMap<(i64, String), Slot>,
+    /// The gate-only retries of resolutions whose gate hit an infrastructure error.
+    pub(super) infra: super::gate_infra::InfraRetries,
 }
 
 impl Refusals {
@@ -138,7 +143,8 @@ impl Refusals {
                     );
                 }
                 // `judged`: a red that every parent already has is not the resolution's.
-                let running = tokio::spawn(super::inherited::judged(runner.clone(), request));
+                let running =
+                    tokio::spawn(super::parent_red::judged_recorded(runner.clone(), request));
                 self.retries.insert(key, Slot::Running(running));
                 return Retry::Pending;
             }
