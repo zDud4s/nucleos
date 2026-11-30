@@ -93,6 +93,12 @@ class Config(TreeCase):
         self.assertEqual((cfg["worktrees_dir"], cfg["links"], cfg["heavy"], cfg["base_branch"]),
                          (".nucleos/worktrees", [], None, "master"))
 
+    def test_max_live_branches_global_is_accepted_and_defaults_to_4(self):
+        self.assertEqual(ts.load_config()["max_live_branches_global"], 4)
+        (self.root / ".nucleos" / "workflow" / "speed.yaml").write_text(
+            "tree:\n  max_live_branches_global: 6\n", encoding="utf-8")
+        self.assertEqual(ts.load_config()["max_live_branches_global"], 6)
+
     def test_speed_yaml_and_project_yaml_layer_over_the_defaults(self):
         (self.root / ".nucleos" / "workflow" / "speed.yaml").write_text(
             "tree:\n  floor_gb: 20\n  stale_minutes: 45\n", encoding="utf-8")
