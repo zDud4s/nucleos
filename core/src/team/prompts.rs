@@ -235,6 +235,10 @@ async fn undelivered_line(state: &AppState, run: &TeamRun) -> String {
 /// member's speciality and not their prompt, for `director_prompt`'s reason — a specialist's
 /// instructions are its own, and putting them here would make every node pay for text that only
 /// changes what somebody else does.
+///
+/// Launch uses `specialist_prompt_with_area`, which also returns the shown principle ids; this
+/// wrapper only serves the tests that need the text alone.
+#[cfg(test)]
 pub(super) async fn specialist_prompt(
     state: &AppState,
     run: &TeamRun,
