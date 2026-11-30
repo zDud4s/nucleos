@@ -280,7 +280,7 @@ async fn gather_reads_failed_items_and_refusals_but_not_cancelled_runs_or_direct
     )
     .await;
     finish_at(&pool, "r1", now).await;
-    set_item_run(&pool, "r1", 1, "failed", "error: boom 12").await;
+    set_item_run(&pool, "r1", 1, "failed", "error: boom in run-12").await;
     set_item_run(&pool, "r1", 2, "cancelled", "error: killed").await;
     set_item_run(&pool, "r1", 3, "failed", "error: no area").await;
     reject_action(&pool, "r1", Some(1), "send_email", 1).await;
@@ -288,7 +288,7 @@ async fn gather_reads_failed_items_and_refusals_but_not_cancelled_runs_or_direct
 
     seed_run(&pool, "r0", "failed", &[(1, "c3", Some("coding"))]).await;
     finish_at(&pool, "r0", now - chrono::Duration::days(100)).await;
-    set_item_run(&pool, "r0", 1, "failed", "error: boom 12").await;
+    set_item_run(&pool, "r0", 1, "failed", "error: boom in run-12").await;
 
     let got = gather_occurrences(&pool, now).await.unwrap();
     assert_eq!(got.len(), 2, "{got:?}");
@@ -377,7 +377,7 @@ async fn two_equal_failures_in_two_runs_make_one_candidate_with_two_evidence_cas
         "tr-1",
         "coder-1",
         "coding",
-        "error: assertion failed left 3 right 4",
+        "error: assertion failed in run-3",
     )
     .await;
     seed_failed_item(
@@ -385,7 +385,7 @@ async fn two_equal_failures_in_two_runs_make_one_candidate_with_two_evidence_cas
         "tr-2",
         "coder-1",
         "coding",
-        "error: assertion failed left 5 right 6",
+        "error: assertion failed in run-5",
     )
     .await;
     let planned = plan_candidates(
@@ -406,7 +406,7 @@ async fn two_equal_failures_in_two_runs_make_one_candidate_with_two_evidence_cas
 #[tokio::test]
 async fn a_single_failure_makes_no_candidate_and_never_asks_the_model() {
     let pool = crate::testdb::fresh_pool().await;
-    seed_failed_item(&pool, "tr-1", "coder-1", "coding", "error: boom 12").await;
+    seed_failed_item(&pool, "tr-1", "coder-1", "coding", "error: boom in run-12").await;
     let runner = answering(GENERAL);
     let planned = plan_candidates(&pool, Extractor::Cli(&runner), "tr-1", Utc::now())
         .await
@@ -421,8 +421,8 @@ async fn a_single_failure_makes_no_candidate_and_never_asks_the_model() {
 #[tokio::test]
 async fn a_project_fact_generalisation_is_not_written_to_the_area_and_routes_to_its_project() {
     let pool = crate::testdb::fresh_pool().await;
-    seed_failed_item(&pool, "tr-1", "coder-1", "coding", "error: boom 12").await;
-    seed_failed_item(&pool, "tr-2", "coder-1", "coding", "error: boom 34").await;
+    seed_failed_item(&pool, "tr-1", "coder-1", "coding", "error: boom in run-12").await;
+    seed_failed_item(&pool, "tr-2", "coder-1", "coding", "error: boom in run-34").await;
     let planned = plan_candidates(
         &pool,
         Extractor::Cli(&answering(PROJECT_FACT)),
@@ -505,7 +505,7 @@ async fn plan_one_failure_repeat(pool: &SqlitePool) -> Proposed {
         "tr-1",
         "coder-1",
         "coding",
-        "error: assertion failed left 3 right 4",
+        "error: assertion failed in run-3",
     )
     .await;
     seed_failed_item(
@@ -513,7 +513,7 @@ async fn plan_one_failure_repeat(pool: &SqlitePool) -> Proposed {
         "tr-2",
         "coder-1",
         "coding",
-        "error: assertion failed left 5 right 6",
+        "error: assertion failed in run-5",
     )
     .await;
     let mut planned = plan_candidates(
@@ -661,7 +661,7 @@ async fn a_whole_team_error_with_no_area_agent_writes_nothing() {
     for run in ["tr-1", "tr-2"] {
         seed_run(&pool, run, "failed", &[(1, "plain", None)]).await;
         finish_at(&pool, run, Utc::now()).await;
-        set_item_run(&pool, run, 1, "failed", "error: boom 12").await;
+        set_item_run(&pool, run, 1, "failed", "error: boom in run-12").await;
     }
     let planned = plan_candidates(
         &pool,
