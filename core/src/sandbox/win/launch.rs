@@ -926,10 +926,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_first_failed_logon_aborts_every_later_attempt() {
+        let latch = LogonLatch::new();
+        let mut attempts = 0;
+        let setup: Result<(), LaunchError> = latch.guard(|| {
+            attempts += 1;
+            Err(LaunchError::Setup(io::Error::other("not a logon")))
+        });
+        assert!(setup.is_err());
+        assert_eq!(
+            latch.tripped(),
+            None,
+            "a setup failure is not a logon failure"
+        );
+        let first: Result<(), LaunchError> = latch.guard(|| {
+            attempts += 1;
+            Err(LaunchError::Logon {
+                code: 1326,
+                class: LogonClass::Quarantine,
+            })
+        });
+        assert!(matches!(first, Err(LaunchError::Logon { code: 1326, .. })));
+        assert_eq!(latch.tripped(), Some(1326));
+        let later: Result<(), LaunchError> = latch.guard(|| {
+            attempts += 1;
+            Ok(())
+        });
+        assert!(
+            matches!(
+                later,
+                Err(LaunchError::Logon {
+                    code: 1326,
+                    class: LogonClass::Quarantine
+                })
+            ),
+            "the refusal carries the first failure's class"
+        );
+        assert_eq!(attempts, 2, "the third attempt never ran");
+    }
+
+    #[test]
+    fn a_logon_failure_keeps_its_class_through_the_io_error() {
+        let e = io::Error::other(LaunchError::Logon {
+            code: 1909,
+            class: LogonClass::LockedOut,
+        });
+        assert_eq!(
+            crate::sandbox::logon_class_of(&e),
+            Some(LogonClass::LockedOut)
+        );
+        assert_eq!(
+            crate::sandbox::logon_class_of(&io::Error::other("plain")),
+            None
+        );
+    }
+
     // ---- account-dependent tests (gate group `sandbox`) ----
     //
     // They need the installed sandbox account, handed over by the environment, so they are `#[ignore]`
-    // in the default gate and run with `--include-ignored` in the `sandbox` group. Once run without
+    // in the default gate and run (ignored-only) by `scripts/gates.sh sandbox`. Once run without
     // the account they FAIL with "not installed": never a silent skip and never a pass.
 
     fn sandbox_account() -> Logon {
@@ -951,6 +1007,66 @@ mod tests {
                  (run --install-sandbox first)"
             ),
         }
+    }
+
+    /// Process-wide latch: every account test shares one credential and each would attempt a logon,
+    /// so the first failed logon trips it and every later attempt in this process is refused before
+    /// it reaches `CreateProcessWithLogonW` (a failed logon counts against the account's lockout).
+    /// Under nextest each test is its own process, so the gate also runs them serially with
+    /// fail-fast and no retries (scripts/gates.sh `sandbox`).
+    struct LogonLatch(std::sync::atomic::AtomicU64);
+
+    impl LogonLatch {
+        const fn new() -> Self {
+            LogonLatch(std::sync::atomic::AtomicU64::new(0))
+        }
+
+        /// The code of the logon failure that tripped the latch, if any.
+        fn tripped(&self) -> Option<u32> {
+            match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                0 => None,
+                v => Some((v - 1) as u32),
+            }
+        }
+
+        /// Notes the outcome of an attempt; only a failed logon trips it (the first code is kept).
+        fn note<T>(&self, outcome: &Result<T, LaunchError>) {
+            if let Err(LaunchError::Logon { code, .. }) = outcome {
+                let _ = self.0.compare_exchange(
+                    0,
+                    u64::from(*code) + 1,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+        }
+
+        /// Runs `attempt` unless the latch is tripped; a refused attempt never logs on.
+        fn guard<T>(
+            &self,
+            attempt: impl FnOnce() -> Result<T, LaunchError>,
+        ) -> Result<T, LaunchError> {
+            if let Some(code) = self.tripped() {
+                return Err(LaunchError::Logon {
+                    code,
+                    class: LogonClass::from_code(code),
+                });
+            }
+            let outcome = attempt();
+            self.note(&outcome);
+            outcome
+        }
+    }
+
+    static LOGON_LATCH: LogonLatch = LogonLatch::new();
+
+    // Shadow the real entry points: every account test goes through the latch.
+    fn launch(spec: &LaunchSpec) -> Result<WinChild, LaunchError> {
+        LOGON_LATCH.guard(|| super::launch(spec))
+    }
+
+    fn launch_suspended(spec: &LaunchSpec) -> Result<SuspendedChild, LaunchError> {
+        LOGON_LATCH.guard(|| super::launch_suspended(spec))
     }
 
     fn system32(exe: &str) -> String {
