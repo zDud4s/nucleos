@@ -61,6 +61,7 @@ pub mod governance;
 pub use nucleos_base::handoff;
 pub mod health;
 pub use nucleos_base::inspect;
+pub use nucleos_base::instance_lock;
 pub mod integrations;
 pub use nucleos_base::join;
 pub use nucleos_base::keep_awake;
