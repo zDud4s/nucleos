@@ -347,6 +347,14 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
+    fn a_refinement_can_target_an_area() {
+        assert_eq!(
+            refinement_target("area:coding"),
+            Some(crate::knowledge::Scope::Area("coding".into()))
+        );
+    }
+
+    #[test]
     fn the_tests_map_view_reports_the_map_and_always_a_proposal() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
