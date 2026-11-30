@@ -827,3 +827,16 @@ fn the_attempt_clock_allows_one_attempt_per_row_per_day() {
     assert!(clock.try_take(8, t0), "another row is independent");
     assert!(clock.try_take(7, t0 + hours(EXAM_RETRY_MIN_HOURS)));
 }
+
+#[tokio::test]
+async fn an_exam_expired_area_row_is_tombstoned_for_the_whole_area_through_chunk_02s_function() {
+    let pool = crate::testdb::fresh_pool().await;
+    let k = trial_row(&pool, "coding", "Name things well").await;
+    crate::knowledge::expire_trial(&pool, k, &Utc::now().to_rfc3339(), "exam: no gain over 2 rounds")
+        .await
+        .unwrap();
+    let coding = crate::knowledge::Scope::Area("coding".into());
+    let review = crate::knowledge::Scope::Area("review".into());
+    assert!(crate::distill::tombstoned_in_scope(&pool, &coding, "Name things well").await.unwrap().is_some());
+    assert!(crate::distill::tombstoned_in_scope(&pool, &review, "Name things well").await.unwrap().is_none());
+}
