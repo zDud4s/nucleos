@@ -920,9 +920,8 @@ async fn post_branch(
     let admission = global_leaf_gate(&state.pool, &job.manifest, &name, &layer, admission).await;
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
-        let waitable = admission.waitable;
         let mut refusal =
-            json!({"error": error, "reasons": admission.reasons, "waitable": waitable});
+            json!({"error": error, "reasons": admission.reasons, "waitable": admission.waitable});
         if admission.disk_only {
             // `branch_start` reads this to remember the start for the driver to retry.
             refusal["disk_only"] = json!(true);
