@@ -1710,7 +1710,8 @@ pub mod tests {
     }
 
     /// A tree node run may write its handoff under `<state_dir>/nodes/<root_id>`, outside its
-    /// worktree, so that directory reaches the launch as an added directory.
+    /// worktree, so that directory reaches the launch as an added directory, followed by the
+    /// directories its self-check writes and nothing else.
     #[tokio::test(flavor = "current_thread")]
     async fn a_tree_node_run_gets_its_handoff_dir_as_an_add_dir() {
         let _env_lock = crate::execution::worktree::test_env_lock();
@@ -1753,12 +1754,17 @@ pub mod tests {
 
         let _ = wait_for_job_mcp(&runner).await;
         let state_dir = crate::project::state::dir(&home, "proj").expect("a valid project id");
+        let mut expected = vec![crate::conductor::context::handoff_dir(&state_dir, "root-1")];
+        expected.extend(crate::tree_job::open::leaf_self_check_dirs(
+            crate::tree_job::open::heavy_state_dir(),
+            crate::daemon_client::data_dir().as_deref(),
+            run_id,
+            crate::tree_job::open::dev_home(),
+        ));
         assert_eq!(
             *runner.last_add_dirs.lock().unwrap(),
-            Some(vec![crate::conductor::context::handoff_dir(
-                &state_dir, "root-1"
-            )]),
-            "a tree node's handoff directory must reach the launch"
+            Some(expected),
+            "a tree node's handoff and self-check directories must reach the launch"
         );
     }
 
