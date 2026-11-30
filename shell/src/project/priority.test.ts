@@ -50,9 +50,7 @@ describe("leadingConcern", () => {
   });
 
   /**
-   * The whole point of the ladder is that exactly one thing leads. A tie broken
-   * by whichever branch happened to be written first is a page whose top line
-   * changes when somebody reorders an `if`.
+   * Exactly one thing leads; a tie must not depend on which branch was written first.
    */
   it("names one leader when everything is wrong at once", () => {
     const everything: ProjectConcerns = {
@@ -67,9 +65,8 @@ describe("leadingConcern", () => {
   });
 
   /**
-   * A count is a fact the page shows; the ladder decides which fact leads and
-   * must hand over the number rather than making the caller look it up again
-   * against a different rule.
+   * The ladder hands over the count with the concern, so the caller never recomputes it by a
+   * different rule.
    */
   it("carries the count of whatever leads", () => {
     expect(leadingConcern({ ...calm, openProposals: 3 }).count).toBe(3);

@@ -269,8 +269,8 @@ describe("the number on a door", () => {
 });
 
 /**
- * Principle 1: every screen answers "is everything fine?" before anything else. The map used to
- * lead with its size — `245` at display size — and bury the exceptions in three paragraphs.
+ * Principle 1: every screen answers "is everything fine?" before anything else; the map leads with
+ * its exceptions, not its size.
  */
 describe("the answer before the detail", () => {
   it("leads with the size of the ground, and says when it was read", async () => {
@@ -311,7 +311,6 @@ describe("a map that could not be read", () => {
     expect(await screen.findByText(/could not read this project/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /^Specs/ }));
-    // (The failure was a toast; it stays until it times out, wherever the person goes next.)
     expect(await screen.findByRole("region", { name: "Read a spec" })).toBeTruthy();
   });
 });
