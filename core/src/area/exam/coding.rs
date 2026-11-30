@@ -97,9 +97,7 @@ for t in tests:
             passed += 1
     except Exception:
         pass
-sys.stdout.write("
-" + json.dumps({"passed": passed, "total": len(tests)}) + "
-")
+sys.stdout.write("\n" + json.dumps({"passed": passed, "total": len(tests)}) + "\n")
 sys.stdout.flush()
 "#;
 
@@ -190,5 +188,30 @@ pub async fn score_task(
     match kind {
         TaskKind::Coding => score_coding(key, output, exec).await,
         _ => Scored::Score(score(kind, key, output)),
+    }
+}
+
+#[cfg(test)]
+mod harness_tests {
+    use super::harness_source;
+
+    /// A line break inside a Python string literal is a SyntaxError that turns every coding task into Infra.
+    #[test]
+    fn the_harness_source_is_valid_python() {
+        let src = harness_source();
+        assert!(src.contains(r#"sys.stdout.write("\n" + json.dumps("#));
+        for line in src.lines() {
+            assert_eq!(line.matches('"').count() % 2, 0, "unbalanced quote: {line}");
+        }
+        for python in ["python", "python3"] {
+            let Ok(out) = std::process::Command::new(python)
+                .args(["-c", "import ast, sys; ast.parse(sys.argv[1])", &src])
+                .output()
+            else {
+                continue;
+            };
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
     }
 }
