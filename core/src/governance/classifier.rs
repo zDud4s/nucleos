@@ -2445,7 +2445,8 @@ mod tests {
     #[test]
     fn a_codex_powershell_read_is_a_local_read_once_tagged_powershell() {
         let input = json!({"command": "Get-Content -Raw '.agents/skills/executor/SKILL.md'"});
-        let tool = crate::engines::adapters::engine_facts::classified_tool_name("codex", "Bash", true);
+        let tool =
+            crate::engines::adapters::engine_facts::classified_tool_name("codex", "Bash", true);
         assert_eq!(tool, "PowerShell");
         assert_classification(classify(tool, &input, None), "allow", "read-local");
     }
