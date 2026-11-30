@@ -26,15 +26,12 @@ import { StampsPanel } from "./StampsPanel";
 /**
  * One approved decision. The anchor rarely matters here — this panel reads the verdict axis.
  *
- * **Portuguese on purpose, and it is the row a real daemon would send.** The documents under
- * `<state_dir>/specs/` are Portuguese by the owner's rule, so a decision parsed out of one arrives with a
- * Portuguese slug, a Portuguese heading and a Portuguese sentence. Translating the `text` alone
- * would leave an English sentence under `§7 O carimbo e a sua caducidade` inside a document called
- * `mapa-do-projeto` — a fixture testing a shape production cannot produce.
+ * **Portuguese on purpose**: specs are Portuguese, so a parsed decision arrives with a Portuguese
+ * slug, heading and sentence; translating `text` alone would test a shape production cannot
+ * produce.
  *
- * The `Carimbar` it opens with is the **verb**, not the component beside it, which is `GiveStamp`.
- * Worth saying out loud because a rename sweep walks straight into this line and cannot tell the
- * two apart: one already did, and turned a spec sentence into *"GiveStamp grava o veredicto"*.
+ * The `Carimbar` it opens with is the **verb**, not the `GiveStamp` component; a rename sweep
+ * must not touch it.
  */
 function anchored(overrides: Partial<Anchored> = {}): Anchored {
   return {
@@ -102,9 +99,7 @@ function junction(decisions: Anchored[]): Junction {
  *
  * This mirrors `map_stamp::counts`, which the núcleo asserts reconciles —
  * `settled + partial + never + lapsed + withdrawn === decisions`, and `unwatched` is exactly the
- * three silences added up. A fixture free to write a disagreeing header would let this panel pass
- * while showing numbers no daemon could ever send, which is the false confidence of §1 rebuilt
- * inside the test suite that is supposed to catch it.
+ * three silences added up. A free-form header could let the panel pass on numbers no daemon sends.
  */
 function tally(standings: Record<string, Standing>): StampCounts {
   const rows = Object.values(standings);
@@ -133,9 +128,8 @@ function tally(standings: Record<string, Standing>): StampCounts {
  * §5.3's `K` and `J` as `map_triage::reconcile` builds them, and never as a fixture's opinion.
  *
  * Every `never` decision falls in exactly one of `flagged`, `silenced` and `untriaged` in one pass;
- * `unseen` is the last two added up and `waiting` is `lapsed + flagged`. A fixture free to hand in a
- * disagreeing tally would let this panel pass while printing a header no daemon could ever send —
- * and the header is exactly where a reader stops checking.
+ * `unseen` is the last two added up and `waiting` is `lapsed + flagged`. A free-form tally could let
+ * the panel pass on a header no daemon sends.
  */
 function triageTally(rows: Row[], standings: Record<string, Standing>): TriageCounts {
   const never = rows.filter((pair) => pair.standing.state === "never");
@@ -183,10 +177,8 @@ describe("the owner's verdict, and what became of it", () => {
   /**
    * §5.3, and the whole of it: four numbers, in that order, in one sentence.
    *
-   * The `%` assertion is not decoration. §12 refuses coverage as a percentage — *"um número único
-   * é exactamente o colapso que o §5 proíbe"* — and this is the one panel with the numbers to
-   * build one out of, so the ban is asserted here rather than hoped for. A bar or a ring is the
-   * same collapse with no digits, so those are checked too.
+   * The `%` assertion is not decoration: §12 refuses coverage as a percentage. A bar or a ring is
+   * the same collapse with no digits, so those are checked too.
    */
   it("shows the four numbers of §5.3 and never a percentage", () => {
     const { container } = open([
@@ -219,10 +211,8 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §5.3, after slice 5 moved two of its four numbers: `J` is `lapsed + flagged` and `K` is
-   * `never − flagged`. A flagged decision has arrived in front of the owner, so counting it in both
-   * would put one decision on two lines of a header that is supposed to reconcile — and a header is
-   * exactly where a reader stops checking.
+   * §5.3: `J` is `lapsed + flagged` and `K` is `never − flagged`. Counting a flagged decision in
+   * both would break the header's reconciliation.
    */
   it("counts a flagged decision on the desk and not in the debt", () => {
     open([
@@ -244,19 +234,15 @@ describe("the owner's verdict, and what became of it", () => {
     expect(
       screen.getByText("1 stamped · 0 part-way · 1 never looked at · 2 on your desk"),
     ).toBeTruthy();
-    // And the flagged one is not drawn here at all: it is on the triage panel with the reason that
-    // put it there, and a second list of it would be the second panel answering one question.
+    // The flagged one is not drawn here at all: it is on the triage panel.
     const debt = screen.getByLabelText("Decisions nobody has stamped");
     expect(within(debt).queryAllByRole("listitem")).toHaveLength(1);
     expect(screen.getByText(/the triager.s, on its panel/)).toBeTruthy();
   });
 
   /**
-   * **The line the whole triage slice turns on.** §5.1: a silence is *"o triador não viu nada
-   * estranho. Ninguém olhou. Não é verde."* — so it never leaves `K`, and the pile still draws it.
-   * A triager that silenced three hundred decisions and drove the debt figure to zero would be §1's
-   * false confidence manufactured by the arithmetic of its own cure, with the sum still reconciling
-   * perfectly.
+   * **The line the triage feature turns on.** §5.1: a silence is not green, so it never leaves
+   * `K` and the pile still draws it; otherwise a triager could drive the debt figure to zero.
    */
   it("does not shrink the debt when the triager silences, and still draws what it silenced", () => {
     open([
@@ -275,10 +261,9 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * A green that will never come back to ask is the shape of §1's false confidence, and today it
-   * is the common case rather than the corner. So the count is printed and the three reasons are
-   * kept apart: one is repaired by writing a citation, one by a `.gitignore` line **or** by a `git
-   * add` — nothing can tell which — and one by nothing at all, because it is not a defect.
+   * A green that will never come back to ask is §1's false confidence, so the count is printed and
+   * the three reasons kept apart: a citation, a `.gitignore` line **or** a `git add` (nothing can
+   * tell which), and nothing at all because it is not a defect.
    */
   it("says how many stamps can never expire, and names which of the three reasons each one has", () => {
     open([
@@ -296,8 +281,7 @@ describe("the owner's verdict, and what became of it", () => {
     expect(screen.getByText(/^1 of them: modules name the section and git reports none of them/)).toBeTruthy();
     expect(screen.getByText(/^1 of them: this project.s folder is not a git repository/)).toBeTruthy();
 
-    // The rows sit under the reason that explains them, so the cure a reader reaches for is the
-    // one that would actually work on the decision they are looking at.
+    // The rows sit under the reason that explains them.
     expect(
       within(screen.getByLabelText("Greens with nothing to watch")).getByText(/§8 A ancora/),
     ).toBeTruthy();
@@ -318,9 +302,8 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §8: a `§` in a file here is a number and nothing else. A green over such an anchor does
-   * expire — which is why it is not one of the silences above — but what it expires against is a
-   * guess, and it can be tripped by a file that was never about this decision at all.
+   * §8: a `§` in a file is a number and nothing else. A green over such an anchor does expire,
+   * but against a guess, and it can be tripped by a file never about this decision.
    */
   it("separates a guessed anchor from a certain one, and says a guessed one may expire for an unrelated file", () => {
     open([
@@ -342,9 +325,8 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §5.2 makes the note the entire value of amber: *"falta migrar as páginas de pilar"* is worth
-   * more than the colour is. A note behind a hover is a note nobody reads, which is amber with
-   * extra steps — so it is asserted to be text on the row and asserted **not** to be a `title`.
+   * §5.2 makes the note the entire value of amber, so it is asserted to be text on the row and
+   * **not** a `title`.
    */
   it("makes the amber note visible on the row rather than behind a hover", () => {
     const NOTE = "falta migrar as paginas de pilar";
@@ -365,9 +347,8 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §7: *"re-carimbar é um clique quando o diff é cosmético, e é o momento certo para olhar quando
-   * não é"*. That judgement needs the paths, and it needs the three kinds kept apart — a file that
-   * appeared asks a completely different question from one that changed.
+   * §7: the re-stamp judgement needs the paths, with the three kinds kept apart; a file that
+   * appeared asks a different question from one that changed.
    */
   it("names which files moved under a lapsed stamp", () => {
     open([
@@ -396,10 +377,8 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * *I could not look* is the only true answer of the three available, and it is the only one a
-   * reader can act on. Drawing it as a `moved` with three empty lists would report that every
-   * anchor vanished — a change nothing measured, which is the silently-wrong answer this whole
-   * feature exists to stop.
+   * *I could not look* is the only true answer. Drawing it as a `moved` with three empty lists
+   * would report that every anchor vanished, a change nothing measured.
    */
   it("tells unreadable apart from moved instead of reporting that every anchor vanished", () => {
     open([
@@ -420,9 +399,8 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §5.2: *"Fica retirada, com o spec marcado por actualizar… Retirar é uma afirmação, não um
-   * esquecimento."* This pile is the marked-for-updating half, and without it withdrawing is just
-   * forgetting — so the document that still claims the line has to be on screen beside it.
+   * §5.2: withdrawing is a statement, not a forgetting, so the document that still claims the line
+   * has to be on screen beside it.
    */
   it("keeps a withdrawal visible and says which document still claims it", () => {
     open([
@@ -451,10 +429,8 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * The table refuses an empty note and the daemon answers `400`, so an amber button with nowhere
-   * to type is a button that can only fail — a worse answer than a field. It is disabled rather
-   * than hidden: hiding a verdict would be deciding which of the three the owner is allowed to
-   * give.
+   * The daemon answers `400` to an empty note, so amber is disabled until one is typed. Disabled
+   * rather than hidden: hiding a verdict would decide which the owner may give.
    */
   it("does not offer amber without somewhere to type the note", () => {
     const row = anchored({ decision_id: 8, section: "§5.2 Veredicto do dono" });
@@ -475,8 +451,7 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * A list that quietly stops is the same defect the whole mode treats. The rows are cut and the
-   * number never is.
+   * A list that quietly stops is a defect: the rows are cut, the number never is.
    */
   it("says how many rows it hid when a pile is longer than the cap", () => {
     open(
@@ -492,9 +467,8 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §10, and the day the owner first opens this: ~350 lines and not one stamp. The temptation is a
-   * reassuring adjective; §5.3 says the number is debt and is supposed to be uncomfortable, so the
-   * sentence says nothing is stamped and leaves it there.
+   * §10, day one: ~350 lines and not one stamp. §5.3 says the number is debt and meant to be
+   * uncomfortable, so the sentence says nothing is stamped and no more.
    */
   it("says plainly that nothing is stamped, on a project on day one", () => {
     open([
@@ -508,9 +482,8 @@ describe("the owner's verdict, and what became of it", () => {
 
   /**
    * The digest is computed once for the union of every decision's anchors, so a git that will not
-   * answer takes every settled stamp to `unreadable` at the same instant. That is a fact about the
-   * reading and not about any decision, and 350 identical rows saying it is a wall of noise nobody
-   * reads to the bottom of — which is how the one real lapse underneath goes unseen.
+   * answer takes every settled stamp to `unreadable` at once. That is a fact about the reading, not
+   * any decision, and 350 identical rows would bury the one real lapse.
    */
   it("says once, not per row, that git would not answer", () => {
     const lapsed = (id: number): Row => ({
@@ -529,10 +502,9 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * `503` is git being busy, not the owner being wrong. §7.1 makes *está como quero* the only
-   * verdict the code moving can falsify, so it is the only one that may not be recorded without
-   * knowing what it is anchored to — and a second attempt works. Copy that read as a failure would
-   * put the blame on the person who pressed the button.
+   * `503` is git being busy, not the owner being wrong. §7.1: only the *está como quero* verdict
+   * needs its anchor known, and a second attempt works. Copy reading as a failure would blame the
+   * person who pressed the button.
    */
   it("reads a 503 as try again, not as a failure the owner caused", async () => {
     const row = anchored({ decision_id: 9, section: "§7 O carimbo" });
@@ -548,11 +520,8 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * *Mudei de ideias* is one click away from every other row on this screen, and §9.2 makes the
-   * current state the last row written — so a verdict is always revisable and the panel has to
-   * offer the gesture. It did not in the first draft, which made a mis-click permanent as far as
-   * anybody using it could tell: exactly the kind of trap that would cost the trust this whole
-   * feature is buying.
+   * §9.2 makes the current state the last row written, so a verdict is always revisable and the
+   * panel must offer *Mudei de ideias* on every row, or a mis-click looks permanent.
    */
   it("lets a verdict be revised, a withdrawal included", () => {
     const row = anchored({ decision_id: 11, section: "§4 Tres modos" });
@@ -569,10 +538,8 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * The same, for a green whose anchor cannot move. Nothing on that pile is asking to be
-   * re-stamped — its repairs are a citation, a git command and nothing at all — but §6 gives the
-   * verdict to the owner, and withholding the gesture would be this panel deciding when they are
-   * allowed to change their mind.
+   * The same, for a green whose anchor cannot move: nothing there asks to be re-stamped, but §6
+   * gives the verdict to the owner and the gesture may not be withheld.
    */
   it("lets a green with nothing to watch be re-stamped", () => {
     const row = anchored({ decision_id: 13, section: "§11 Projetos sem specs" });

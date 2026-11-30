@@ -93,9 +93,8 @@ function openGraph(overrides: Partial<DaemonState> = {}, props: Partial<Paramete
 
 describe("the workflow canvas", () => {
   /**
-   * The lesson `FleetCanvas` paid for, asserted again because it is invisible until it is a
-   * performance bug. xyflow compares these by reference and rebuilds every node when either
-   * changes; declared inside the component they would be new objects on every render.
+   * xyflow compares these by reference and rebuilds every node when either changes; declared inside
+   * the component they would be new objects on every render.
    */
   it("hands xyflow the same nodeTypes and edgeTypes on every render", async () => {
     const { rendered } = openGraph();
@@ -206,9 +205,8 @@ describe("the workflow canvas", () => {
   });
 
   /**
-   * The keyboard path, which did not exist. Enter on a focused node goes through xyflow's internal
-   * selection and never through `onNodeClick`, so a canvas wired only to the click could be tabbed
-   * to and never opened — and every overlay control lives in the inspector it opens.
+   * Enter on a focused node goes through xyflow's internal selection and never through
+   * `onNodeClick`, so a canvas wired only to the click could be tabbed to and never opened.
    */
   it("opens a node from the keyboard, moves focus into the inspector, and Escape brings it back", async () => {
     openGraph();
@@ -244,8 +242,8 @@ describe("the workflow canvas", () => {
   });
 
   /**
-   * The núcleo going away between the blur and the answer is a failure, not a refusal, and it was
-   * dropped: the field kept a value that was never saved and nothing said so.
+   * The núcleo going away between the blur and the answer is a failure, not a refusal: it must not
+   * be dropped silently, or the field keeps a value that was never saved.
    */
   it("says so when a change could not be saved because the background service gave no reply", async () => {
     const { ApiUnavailable } = await import("../data/client");

@@ -51,8 +51,8 @@ describe("the workflows mode", () => {
   /**
    * A project with no workflow is a real answer, not a gap.
    *
-   * The alternative — an empty canvas, or a spinner that never resolves — would say "something is
-   * missing here" about a project that is developing perfectly well by hand.
+   * An empty canvas or a spinner would say "something is missing" about a project developing
+   * perfectly well by hand.
    */
   it("says a project has no workflow rather than showing an empty graph", async () => {
     await openWorkflows({ library: [] });
@@ -62,12 +62,9 @@ describe("the workflows mode", () => {
   /**
    * The same nothing, on two screens, saying the same thing.
    *
-   * They are rightly two shapes — a `Teach` here, over the library somebody came to install from,
-   * and one quiet line in the State mode's panel — and the claim inside them was written twice.
-   * One copy said the app does not pretend otherwise by drawing an empty graph and the other did
-   * not, so the same emptiness had two explanations and only one mentioned the graph. Asserted
-   * against the exported sentence rather than against a string typed here, because a test carrying
-   * its own third copy would go green on a page that had drifted from both.
+   * Two shapes (a `Teach` here, one quiet line in the State mode's panel) must carry one claim.
+   * Asserted against the exported sentence rather than a string typed here, because a test with
+   * its own copy would go green on a page that had drifted from both.
    */
   it("explains the emptiness in the same words as the State mode", async () => {
     const empty = await openWorkflows({ library: [] });
@@ -138,9 +135,8 @@ describe("the workflows mode", () => {
    * §6.3's guard: three exits, inline, and the middle one is the point.
    *
    * Most of the time what somebody wants is to improve the workflow rather than diverge from it.
-   * Offering both side by side is what makes ejecting deliberate instead of the path of least
-   * resistance — and the panel is inline because a modal takes the page away to ask about something
-   * that is on it.
+   * Offering both side by side makes ejecting deliberate, and the panel is inline because a modal
+   * takes the page away to ask about something on it.
    */
   it("puts editing in the library beside ejecting, and never opens a dialog", async () => {
     const { state, rendered } = await openWorkflows({
@@ -168,9 +164,8 @@ describe("the workflows mode", () => {
   /**
    * The diff comes before the button that would destroy what it shows.
    *
-   * For an ejected workflow, "update" REPLACES the project's copy. The thing that says what would
-   * be lost has to be reachable first, and it is only fetched when somebody opens it — walking two
-   * directories is not something a page does to draw its first paint.
+   * For an ejected workflow, "update" REPLACES the project's copy, so what would be lost must be
+   * reachable first. It is only fetched when opened: walking two directories is not first-paint work.
    */
   it("fetches the diff only when it is opened, and names the files that diverged", async () => {
     await openWorkflows({
@@ -222,8 +217,7 @@ describe("the workflows mode", () => {
    * The new machine: the pin travelled and the bundle did not.
    *
    * §6.1's first named weakness. The page shows the origin the pin recorded, because being told
-   * what you are missing is the difference between a fixable state and a mystery — the same
-   * mistake `CLAUDE.md` records about `.githooks/` not travelling with the repository.
+   * what is missing makes the state fixable rather than a mystery.
    */
   it("names where a missing bundle came from instead of showing nothing", async () => {
     await openWorkflows({
@@ -298,8 +292,8 @@ describe("the workflows mode", () => {
   });
 
   /**
-   * A failure that is not a refusal was dropped: with the núcleo gone, "use here" did nothing and
-   * said nothing. It is said now, in the error's own words.
+   * A failure that is not a refusal must be said, in the error's own words: with the núcleo gone,
+   * "use here" must not do nothing silently.
    */
   it("says so when the background service gives no reply to a change", async () => {
     const { ApiUnavailable } = await import("../data/client");
@@ -338,8 +332,7 @@ describe("the workflows mode", () => {
 
   /**
    * The empty state has a way out. With bundles on the machine, the folder they live in opens in
-   * the editor; with none, the path to create is there to copy — and one teach block says it,
-   * instead of two stacked empties.
+   * the editor; with none, the path to create is there to copy, in one teach block.
    */
   it("offers the library folder from the empty state", async () => {
     await openWorkflows({ library: [bundle({ path: "C:/Users/x/.nucleos/workflows/harness/1.0" })] });
@@ -350,8 +343,7 @@ describe("the workflows mode", () => {
   it("says where bundles go when the library is empty, once", async () => {
     await openWorkflows({ library: [] });
     const copy = await screen.findByRole("button", { name: "Copy the library path" });
-    // The path is the visible label, and the control beside it is only an icon — a bare "Copy"
-    // said less to the eye than the accessible name said to a screen reader.
+    // The path is the visible label, and the control beside it is only an icon.
     expect(screen.getByText("~/.nucleos/workflows/")).toBeTruthy();
     expect(copy.textContent).toBe("");
     expect(screen.queryByText("On this machine")).toBeNull();
@@ -379,7 +371,7 @@ describe("the workflows mode", () => {
 });
 
 /**
- * Installing is consenting (slice 10).
+ * Installing is consenting.
  *
  * A command node runs a string with no hook and no classifier, so the install and update steps
  * list every one of them verbatim, and an update says which ones moved. These tests assert the
