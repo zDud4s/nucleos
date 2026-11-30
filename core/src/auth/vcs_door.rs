@@ -19,7 +19,7 @@ pub(super) const VCS_DOOR_BODY_LIMIT: usize = 64 * 1024;
 ///
 /// Any other operation (push, rebase, tag, delete, another branch or project), any other vcs route,
 /// a run bound to no work node and every error stay refused: the node binding and the worktree are
-/// the credential. `grants` stays pure and lists none of this.
+/// the credential.
 pub(super) async fn vcs_tree_run_admits(
     pool: &sqlx::SqlitePool,
     scope: &Scope,
