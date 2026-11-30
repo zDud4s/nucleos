@@ -171,7 +171,10 @@ mod tests {
         let (_, win) = scripts(false);
         // Codex fails open on exit 2 with an empty stderr, so the deny branch always writes a prefix.
         assert!(win.contains("'nucleos gate: ' +"), "{win}");
-        assert!(!win.contains("WriteLine([string]$r.decision.reason)"), "{win}");
+        assert!(
+            !win.contains("WriteLine([string]$r.decision.reason)"),
+            "{win}"
+        );
         assert!(win.contains("'decision=' +"), "{win}");
     }
 
