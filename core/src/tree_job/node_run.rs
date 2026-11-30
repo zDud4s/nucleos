@@ -670,6 +670,14 @@ pub async fn launch_resuming(
                 Some((session, continuation)) => (continuation, Some(session)),
                 None => (prompt, None),
             };
+            // Handed to the run itself: the node's `run_id` is written below, after the run has
+            // already been spawned, so the spawn cannot look the node up by run id.
+            let root_id: Option<String> =
+                sqlx::query_scalar("SELECT root_id FROM work_nodes WHERE id = ?")
+                    .bind(node_id)
+                    .fetch_optional(pool)
+                    .await?
+                    .flatten();
             crate::execution::runs::create_tree_node_run_resuming(
                 state,
                 prompt,
@@ -678,6 +686,7 @@ pub async fn launch_resuming(
                 tree,
                 session,
                 node_schema_diet(&node_kind),
+                root_id,
             )
             .await?
         }

@@ -718,11 +718,13 @@ fn push_segment<'a>(segments: &mut Vec<&'a str>, raw: &'a str) {
 /// the same command — that equality is what lets the classifier keep working on strings and keep
 /// every verdict it already gives. A word counts as an assignment when it holds a `=` and does not
 /// start with `-` (`--output=x` is a flag), and only while whitespace follows it: a lone
-/// assignment (`S=x`) has no tail and is kept whole.
+/// assignment (`S=x`) has no tail and is kept whole. A word that starts with `$` is a variable
+/// assignment of PowerShell (`$lines=Get-Content f`), whose tail is its value and not a command, so
+/// it is never stripped: dropping it would judge the value's arguments as a command of their own.
 pub(crate) fn without_leading_assignments(raw: &str) -> &str {
     let mut rest = raw.trim();
     while let Some((head, tail)) = rest.split_once(char::is_whitespace) {
-        if head.contains('=') && !head.starts_with('-') {
+        if head.contains('=') && !head.starts_with(['-', '$']) {
             rest = tail.trim_start();
         } else {
             break;
