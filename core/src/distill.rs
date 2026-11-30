@@ -1229,9 +1229,35 @@ pub(crate) async fn step(state: &crate::state::AppState) {
         Ok(route) => route,
         Err(_) => return,
     };
+    // The team drain can wait on a judge run for up to 1800s, so it runs in the background and
+    // never holds the tick. At most one drain is in flight; a tick that finds one running skips it.
+    if !TEAM_DRAIN_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let background = state.clone();
+        tokio::spawn(async move {
+            let _release = TeamDrainGuard;
+            // `Route` is not `Clone`, so the task reads its own (it is a cheap per-tick read).
+            let Ok(drain_route) = crate::distill::model::route_for(&background).await else {
+                return;
+            };
+            let asked = drain_route.extractor(background.runner.as_ref(), &background.web.http);
+            team::drain(&background, asked).await;
+        });
+    }
     let asked = route.extractor(state.runner.as_ref(), &state.web.http);
-    team::drain(state, asked).await;
     tick(&state.pool, asked, crate::embed::installed().as_deref()).await;
+}
+
+/// Set while a background `team::drain` runs.
+static TEAM_DRAIN_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Clears `TEAM_DRAIN_IN_FLIGHT` when the drain task ends, including by panic or cancellation.
+struct TeamDrainGuard;
+
+impl Drop for TeamDrainGuard {
+    fn drop(&mut self) {
+        TEAM_DRAIN_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// One pass of the worker: drain the queue, and only when it ended empty spend the idle time
@@ -3743,6 +3769,15 @@ mod tests {
             .await
             .unwrap();
         }
+        // An area is studied only when it can be examined: give it a subject.
+        sqlx::query(
+            "INSERT INTO agents
+               (id, name, speciality, prompt, engine, capabilities, source, package_ref, area, created_at, updated_at)
+             VALUES ('subject-coding', 'subject-coding', 's', 'p', NULL, '[]', 'user', NULL, 'coding', 't', 't')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let runner = fake_failing();
         tick(&pool, Extractor::Cli(&runner), None).await;
         let queued: i64 =

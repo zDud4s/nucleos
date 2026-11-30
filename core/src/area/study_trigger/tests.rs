@@ -11,7 +11,23 @@ async fn pool_with_coding_only() -> SqlitePool {
         .execute(&pool)
         .await
         .unwrap();
+    seed_subject(&pool, "coding").await;
     pool
+}
+
+/// A user agent assigned to `area`: the area can be examined.
+async fn seed_subject(pool: &SqlitePool, area: &str) {
+    sqlx::query(
+        "INSERT INTO agents
+           (id, name, speciality, prompt, engine, capabilities, source, package_ref, area, created_at, updated_at)
+         VALUES (?, ?, 's', 'p', NULL, '[]', 'user', NULL, ?, 't', 't')",
+    )
+    .bind(format!("subject-{area}"))
+    .bind(format!("subject-{area}"))
+    .bind(area)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn insert_area_rows(pool: &SqlitePool, area: &str, count: usize, trial: bool) {
@@ -156,4 +172,37 @@ async fn a_finished_study_is_not_repeated_within_the_gap_and_a_failed_one_waits_
     failed_row(&pool, now - Duration::hours(25)).await;
     assert_eq!(due_for_study(&pool, now).await.unwrap().len(), 1);
     assert_eq!(tick(&pool, now).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn an_area_at_the_trial_backlog_cap_is_not_studied() {
+    let pool = pool_with_coding_only().await;
+    insert_area_rows(&pool, "coding", 3, false).await;
+    set_last_study(&pool, Some(Utc::now() - Duration::days(30))).await;
+    insert_area_rows(
+        &pool,
+        "coding",
+        (STUDY_TRIAL_BACKLOG_CAP - 1) as usize,
+        true,
+    )
+    .await;
+    assert_eq!(due_for_study(&pool, Utc::now()).await.unwrap().len(), 1);
+    insert_area_rows(&pool, "coding", 1, true).await;
+    assert!(due_for_study(&pool, Utc::now()).await.unwrap().is_empty());
+    assert_eq!(tick(&pool, Utc::now()).await.unwrap(), 0);
+    assert_eq!(queue_rows(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn an_area_without_an_exam_subject_is_not_studied() {
+    let pool = pool_with_coding_only().await;
+    insert_area_rows(&pool, "coding", 3, false).await;
+    set_last_study(&pool, Some(Utc::now() - Duration::days(30))).await;
+    sqlx::query("DELETE FROM agents WHERE area = 'coding'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(due_for_study(&pool, Utc::now()).await.unwrap().is_empty());
+    assert_eq!(tick(&pool, Utc::now()).await.unwrap(), 0);
+    assert_eq!(queue_rows(&pool).await, 0);
 }

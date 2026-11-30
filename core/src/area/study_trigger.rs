@@ -13,6 +13,8 @@ pub const STUDY_MAX_AGE_DAYS: i64 = 90;
 pub const STUDY_MIN_GAP_DAYS: i64 = 7;
 /// A failed study is not retried on every tick.
 pub const STUDY_FAIL_COOLDOWN_HOURS: i64 = 24;
+/// An area with this many trial rows still waiting for their exam is not studied again.
+pub const STUDY_TRIAL_BACKLOG_CAP: i64 = 10;
 
 fn parse(stamp: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(stamp)
@@ -57,6 +59,23 @@ pub async fn due_for_study(
         .fetch_one(pool)
         .await?;
         if failed > 0 {
+            continue;
+        }
+        // Studying only adds trial rows, and only an exam credits them: skip an area whose exam cannot
+        // run, or whose waiting rows already fill the backlog.
+        if super::exam::exam_subject(pool, &area.slug).await?.is_none() {
+            tracing::debug!(area = %area.slug, "study skipped: the area has no exam subject");
+            continue;
+        }
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM knowledge
+             WHERE scope_kind = 'area' AND scope_id = ? AND status = 'active' AND trial = 1",
+        )
+        .bind(&area.slug)
+        .fetch_one(pool)
+        .await?;
+        if waiting >= STUDY_TRIAL_BACKLOG_CAP {
+            tracing::debug!(area = %area.slug, waiting, "study skipped: trial backlog at the cap");
             continue;
         }
         if super::permanent_count(pool, &area.slug).await? < STUDY_MIN_PERMANENT {

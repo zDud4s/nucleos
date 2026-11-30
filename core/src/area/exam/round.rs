@@ -100,13 +100,15 @@ impl ExamRunner for RunExamRunner<'_> {
     }
 }
 
-/// The package agent of the area with the most runs (team items + loadouts); ties go to the smallest id.
-/// User agents are never the subject.
+/// The agent of the area with the most runs (team items + loadouts); ties go to the smallest id. A
+/// package agent always wins over any other agent of the area; the fallback to a non-package agent
+/// serves recruited areas, which have no package agent. `None` = the area cannot be examined.
 pub async fn exam_subject(pool: &SqlitePool, area: &str) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(
         "SELECT a.id FROM agents a
-         WHERE a.source = 'package' AND a.area = ?
-         ORDER BY (SELECT COUNT(*) FROM team_items ti WHERE ti.agent_id = a.id AND ti.run_id IS NOT NULL)
+         WHERE a.area = ?
+         ORDER BY (a.source = 'package') DESC,
+                  (SELECT COUNT(*) FROM team_items ti WHERE ti.agent_id = a.id AND ti.run_id IS NOT NULL)
                 + (SELECT COUNT(*) FROM run_loadout l WHERE l.agent_id = a.id) DESC,
                   a.id ASC
          LIMIT 1",
