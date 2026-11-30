@@ -654,9 +654,10 @@ async fn run_due_is_idempotent_per_round() {
     run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now()).await.unwrap();
     let before = r.calls();
     // a second concurrent call must not duplicate the round
+    let exec = FakeExec::panicking();
     let (a, b) = tokio::join!(
-        run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now()),
-        run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now())
+        run_due_with(&pool, &r, &exec, Utc::now()),
+        run_due_with(&pool, &r, &exec, Utc::now())
     );
     a.unwrap();
     b.unwrap();
