@@ -27126,7 +27126,10 @@ mod tests {
         assert_eq!(body["slug"], "data-science");
         let (_, list) = call(state.clone(), "GET", "/areas", None).await;
         assert!(
-            list.as_array().unwrap().iter().any(|a| a["slug"] == "data-science"),
+            list.as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["slug"] == "data-science"),
             "{list}"
         );
         let (status, _) = call(state.clone(), "POST", "/areas", name("data science")).await;
