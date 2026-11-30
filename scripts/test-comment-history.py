@@ -43,6 +43,25 @@ class Counting(unittest.TestCase):
         self.assertEqual(self.count('let s = "used to";\nlet S1 = 2;\n'), 0)
         self.assertEqual(self.count('let url = "http://x/2026-01-02";\n'), 0)
 
+    def test_used_to_counts_only_as_past_narrative(self):
+        self.assertEqual(self.count("// is used to compute the total\n"), 0)
+        self.assertEqual(self.count("// it used to return 3\n"), 1)
+        self.assertEqual(self.count("// used to be a map\n"), 1)
+
+    def test_spec_steps_need_a_marker_context(self):
+        self.assertEqual(self.count("// upload to S3 and hash with S256\n"), 0)
+        self.assertEqual(self.count("// S3: the first step\n"), 1)
+        self.assertEqual(self.count("// (S12) see below\n"), 1)
+        self.assertEqual(self.count("// per spec S4 rules\n"), 1)
+        self.assertEqual(self.count("// S256: not a step\n"), 0)
+
+    def test_comments_after_the_prefilter_skip_still_count(self):
+        self.assertEqual(self.count("let a = 1;\n/*\nno longer\n*/\nlet b = 2;\n"), 1)
+        self.assertEqual(self.count("let a = 1;\nlet b = 2; // no longer\n"), 1)
+
+    def test_failure_message_names_the_exemption(self):
+        self.assertIn("history-ok", ch.check({"core/a.rs": 2}, {})[0])
+
     def test_a_trailing_comment_counts(self):
         self.assertEqual(self.count("let x = 1; // used to be 2\n"), 1)
 
@@ -55,9 +74,9 @@ class Counting(unittest.TestCase):
         self.assertEqual(self.count('// "no longer" and no longer\n'), 1)
 
     def test_ts_and_go_files_are_read_and_others_are_not(self):
-        self.assertEqual(self.count("// used to\n", "a.go"), 1)
-        self.assertEqual(self.count("// used to\n", "a.tsx"), 1)
-        self.assertEqual(self.count("// used to\n", "a.md"), 0)
+        self.assertEqual(self.count("// no longer\n", "a.go"), 1)
+        self.assertEqual(self.count("// no longer\n", "a.tsx"), 1)
+        self.assertEqual(self.count("// no longer\n", "a.md"), 0)
 
 
 class Ratchet(unittest.TestCase):
@@ -74,20 +93,28 @@ class Ratchet(unittest.TestCase):
     def test_scan_covers_the_three_roots_and_skips_build_dirs(self):
         root = self.tree(
             {
-                "core/src/a.rs": "// used to\n",
-                "sidecars/x/a.go": "// used to\n// no longer\n",
+                "core/src/a.rs": "// no longer\n",
+                "sidecars/x/a.go": "// no longer\n// no longer\n",
                 "shell/src/a.ts": "// S1\n",
                 "shell/src/clean.ts": "// fine\n",
-                "shell/node_modules/p/a.ts": "// used to\n",
-                "core/target/a.rs": "// used to\n",
-                "shell/dist/a.ts": "// used to\n",
-                "shell/dist-remote/a.ts": "// used to\n",
-                "scripts/a.rs": "// used to\n",
+                "shell/node_modules/p/a.ts": "// no longer\n",
+                "core/target/a.rs": "// no longer\n",
+                "shell/dist/a.ts": "// no longer\n",
+                "shell/dist-remote/a.ts": "// no longer\n",
+                "shell/src-tauri/src/a.rs": "// no longer\n",
+                "shell/src/distro/a.ts": "// no longer\n",
+                "scripts/a.rs": "// no longer\n",
             }
         )
         self.assertEqual(
             ch.scan(root),
-            {"core/src/a.rs": 1, "sidecars/x/a.go": 2, "shell/src/a.ts": 1},
+            {
+                "core/src/a.rs": 1,
+                "sidecars/x/a.go": 2,
+                "shell/src/a.ts": 1,
+                "shell/src-tauri/src/a.rs": 1,
+                "shell/src/distro/a.ts": 1,
+            },
         )
 
     def test_growth_and_new_files_fail_and_lowering_passes(self):
@@ -104,7 +131,7 @@ class Ratchet(unittest.TestCase):
         return code, out.getvalue()
 
     def test_update_shrinks_the_baseline_and_never_adds_a_clean_file(self):
-        root = self.tree({"core/src/a.rs": "// used to\n", "core/src/clean.rs": "// ok\n"})
+        root = self.tree({"core/src/a.rs": "// no longer\n", "core/src/clean.rs": "// ok\n"})
         base = root / "scripts" / "comment-history-baseline.json"
         base.parent.mkdir()
         base.write_text(json.dumps({"core/src/a.rs": 3, "core/src/gone.rs": 1}), encoding="utf-8")
@@ -114,7 +141,7 @@ class Ratchet(unittest.TestCase):
         self.assertEqual(json.loads(base.read_text(encoding="utf-8")), {"core/src/a.rs": 1})
 
     def test_main_fails_on_growth(self):
-        root = self.tree({"core/src/a.rs": "// used to\n// no longer\n"})
+        root = self.tree({"core/src/a.rs": "// no longer\n// no longer\n"})
         base = root / "scripts" / "comment-history-baseline.json"
         base.parent.mkdir()
         base.write_text(json.dumps({"core/src/a.rs": 1}), encoding="utf-8")

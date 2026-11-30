@@ -29,8 +29,8 @@ INDEX_PAGE = "docs/index.md"
 MANIFEST = "site/src/manifest.mjs"
 PATH_EXTENSIONS = (".md", ".rs", ".go", ".ts", ".tsx", ".py", ".json", ".yaml", ".toml")
 SOURCE_EXTENSIONS = {".rs", ".go", ".ts", ".tsx"}
-SOURCE_DIRS = ("core", "sidecars", "shell/src")
-SKIP_DIRS = {"node_modules", "target", ".git"}
+SOURCE_DIRS = ("core", "sidecars", "shell/src", "shell/src-tauri/src")
+SKIP_DIRS = {"node_modules", "target", ".git", "dist", "dist-remote"}
 LOCAL_ONLY = re.compile(r"^(\./)?docs/(plans|specs|spikes|notes)(/|$)")
 IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -71,7 +71,7 @@ def manifest_sources(root):
 def walk(directory, root, found):
     for entry in directory.iterdir():
         if entry.is_dir():
-            if entry.name not in SKIP_DIRS and not entry.name.startswith("dist"):
+            if entry.name not in SKIP_DIRS:
                 walk(entry, root, found)
         else:
             found.add(entry.relative_to(root).as_posix())
@@ -117,7 +117,7 @@ class Index:
     def collect(self, directory):
         for entry in directory.iterdir():
             if entry.is_dir():
-                if entry.name not in SKIP_DIRS and not entry.name.startswith("dist"):
+                if entry.name not in SKIP_DIRS:
                     self.collect(entry)
             elif entry.suffix in SOURCE_EXTENSIONS:
                 self.words.update(WORD.findall(entry.read_text(encoding="utf-8", errors="replace")))
@@ -164,7 +164,7 @@ def problems(root, doc_dirs=DOC_DIRS, extra=None):
                     "drop the reference or describe it in words"
                 )
                 continue
-            if not is_checkable(span):
+            if not is_checkable(span) or any(c in NOT_A_PATH for c in span):
                 continue
             kind = classify(span)
             if kind == "path":

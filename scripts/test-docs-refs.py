@@ -105,6 +105,26 @@ class Problems(unittest.TestCase):
         _, out = self.run_on({"docs/use/p.md": "`core/src/a.rs` `rust_fn` `plain`\n"}, files)
         self.assertIn("checked 2 references", out)
 
+    def test_spans_with_path_noise_are_not_counted(self):
+        files = {"core/src/a.rs": "fn x() {}\n"}
+        page = "`core/*.rs` `core/<x>/a.rs` `core/src/a.rs`\n"
+        _, out = self.run_on({"docs/use/p.md": page}, files)
+        self.assertIn("checked 1 references", out)
+
+    def test_only_exact_dist_dirs_are_skipped(self):
+        files = {
+            "shell/src/distro/a.ts": "export function distro_fn() {}\n",
+            "shell/src/dist/a.ts": "export function dist_fn() {}\n",
+        }
+        found, _ = self.run_on({"docs/use/p.md": "`distro_fn` `dist_fn`\n"}, files)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("dist_fn", found[0])
+
+    def test_tauri_sources_are_indexed(self):
+        files = {"shell/src-tauri/src/a.rs": "fn tauri_fn() {}\n"}
+        found, _ = self.run_on({"docs/use/p.md": "`tauri_fn`\n"}, files)
+        self.assertEqual(found, [])
+
     def test_a_path_resolves_against_its_own_folder_too(self):
         files = {"shell/src/a.ts": "x\n"}
         found, _ = self.run_on({"shell/README.md": "`src/a.ts`\n"}, files)
