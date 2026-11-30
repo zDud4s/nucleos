@@ -1,7 +1,7 @@
 //! Starting the daemon that ships beside the shell in a release bundle.
 //!
 //! The shell may START it, but never owns it: the child is detached, never waited on and never
-//! killed, so the daemon's lifecycle stays independent of the window (Part A).
+//! killed, so the daemon's lifecycle stays independent of the window.
 
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};

@@ -1,6 +1,5 @@
 //! §spec agenticos-foundation-and-autopilot
 
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 /// The integrated browser: owner tabs as child webviews of the main window.
 mod browser;
 /// Pure helpers for the agent browser environment.
@@ -18,7 +17,7 @@ pub mod notch;
 pub mod quick_capture;
 /// Dictation decisions. `pub` because it is genuinely this crate's surface: the platform layer
 /// calls into it, and a private module of not-yet-wired functions would be dead code under the
-/// `-D warnings` clippy gate that `scripts/gates.sh` now runs over this package.
+/// `-D warnings` clippy gate that `scripts/gates.sh` runs over this package.
 pub mod voice;
 pub mod voice_capture;
 
@@ -44,7 +43,7 @@ enum CloseAction {
     Exit,
 }
 
-/// Hide where a tray is guaranteed, exit where it is not (spec D9). GNOME without the AppIndicator
+/// Hide where a tray is guaranteed, exit where it is not. GNOME without the AppIndicator
 /// extension draws no tray at all, and nothing reliable says whether one is there, so on Linux a
 /// hidden window could be unreachable. Exiting costs nothing: the daemon's life is independent of
 /// the shell's.
@@ -56,10 +55,9 @@ const CLOSE: CloseAction = if cfg!(target_os = "linux") {
 
 /// What a close request does to the window it arrived on.
 ///
-/// The notch is told apart by label because the handler below is shared by every window, and before
-/// the notch existed it hid whichever one asked: closing the floating notch would have hidden it
-/// and left the owner with no notch at all and no setting that said so (design D8, wall 3).
-/// Closing it docks it instead — the notch goes back inside the app, and the mode on disk says so.
+/// The notch is told apart by label because the handler below is shared by every window: hiding the
+/// floating notch would leave the owner with no notch and no setting that says so. Closing it docks
+/// it instead; the notch goes back inside the app, and the mode on disk says so.
 ///
 /// The quick-capture box is borderless and off the taskbar, but Alt+F4 still reaches it. It only
 /// ever hides, on every platform: `CLOSE` is `Exit` on Linux, and closing a capture box must not
@@ -114,8 +112,8 @@ fn allow_the_microphone(webview: &webkit2gtk::WebView) {
 // the crate root is already visible to every module below it.
 #[tauri::command]
 fn get_daemon_token() -> Result<String, String> {
-    // The token lives in the OS Credential Manager (spec §3.4/§5), written by the daemon's core under
-    // service "nucleos", key "daemon-token" (Chunk 1 Task 5). The shell runs as the same OS user, so
+    // The token lives in the OS Credential Manager, written by the daemon's core under
+    // service "nucleos", key "daemon-token". The shell runs as the same OS user, so
     // it reads the same entry via keyring — no shared file, no path resolution.
     keyring::Entry::new("nucleos", "daemon-token")
         .and_then(|entry| entry.get_password())
@@ -148,12 +146,11 @@ pub fn run() {
             // The no-project agent browser profile is disposable: what a last run left goes now.
             browser::sweep_none_agent_dirs_at_startup(app.handle());
             // Shell-GUI autostart convenience only — the daemon owns its OWN persistence via a
-            // Windows Scheduled Task (Part A), independent of this.
+            // Windows Scheduled Task, independent of this.
             //
-            // Enabled ONCE, on the first launch, and never asserted again: without the marker
-            // this ran on every start, so turning autostart off in Windows Settings lasted
-            // exactly until the next launch and looked like the setting was broken. A launch
-            // that cannot resolve the config dir simply skips the offer rather than re-enabling.
+            // Enabled ONCE, on the first launch, and never asserted again: otherwise turning
+            // autostart off in Windows Settings would last only until the next launch. A launch
+            // that cannot resolve the config dir skips the offer rather than re-enabling.
             if let Ok(config_dir) = app.path().app_config_dir() {
                 let marker = config_dir.join(AUTOSTART_MARKER);
                 if !marker.exists() {
@@ -209,12 +206,10 @@ pub fn run() {
                 let _ = window.with_webview(|webview| allow_the_microphone(&webview.inner()));
             }
 
-            // The owner's last choice of host. A notch window that fails to open is not a reason to
-            // refuse to start — but it IS a reason to stop calling the notch global: the main
-            // window draws its own notch only while the word on disk says `contained`, so a failed
-            // open left unrecorded leaves the notch drawn nowhere and the control that would move
-            // it back inside the window that does not exist. `restore` records contained instead,
-            // which is the recoil the design names for that window misbehaving (risk R1).
+            // The owner's last choice of host. A notch window that fails to open must not block
+            // startup, but it must stop the notch counting as global: the main window draws its own
+            // notch only while the word on disk says `contained`, so `restore` records contained
+            // instead.
             notch::restore(app.handle());
 
             Ok(())
@@ -225,7 +220,7 @@ pub fn run() {
                     // Hide instead of quit: the app stays alive in the tray. "Quit" there is the
                     // shell's own process exit. The shell may START the bundled daemon (release
                     // bundles only) but never owns it: it is detached, so there is NO child
-                    // process to kill and the daemon's lifecycle stays independent (Part A).
+                    // process to kill and the daemon's lifecycle stays independent.
                     Some(CloseAction::Hide) => {
                         api.prevent_close();
                         let _ = window.hide();
@@ -237,15 +232,11 @@ pub fn run() {
                         let _ = notch::record(window.app_handle(), notch::Mode::Contained);
                     }
                 },
-                // The notch window's screen changing under it: a new scale factor, a new resolution,
-                // a taskbar that moved, a move it did not ask for. None of them change what the
-                // page draws, so its `ResizeObserver` never fires and nothing asks to be fitted —
-                // the window keeps a size measured for the old DPI and a position that may now be
-                // off-screen. `refit` re-applies the last size the page did ask for.
-                //
-                // Handled from this app-wide subscription rather than from one registered on the
-                // notch window itself: this one already exists and already tells windows apart by
-                // label, and the deciding stays in `notch`, which is what `refit` is.
+                // The notch window's screen changing under it (new scale factor, resolution, moved
+                // taskbar) does not change what the page draws, so its `ResizeObserver` never
+                // fires; `refit` re-applies the last size the page asked for. Handled from this
+                // app-wide subscription, which already tells windows apart by label; the deciding
+                // stays in `notch`.
                 WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Moved(_) => {
                     if window.label() == notch::LABEL {
                         if let Some(notch) = window.app_handle().get_webview_window(notch::LABEL) {
@@ -312,7 +303,7 @@ pub fn run() {
         .run(on_run_event);
 }
 
-/// The dock icon: macOS reports a click on it as Reopen, and before this a hidden window stayed hidden.
+/// The dock icon: macOS reports a click on it as Reopen.
 #[cfg(target_os = "macos")]
 fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
     if let tauri::RunEvent::Reopen { .. } = event {
@@ -328,7 +319,7 @@ fn on_run_event(_app: &tauri::AppHandle, _event: tauri::RunEvent) {}
 mod tests {
     use super::*;
 
-    /// Spec D9: hide where a tray is guaranteed, exit where it is not.
+    /// Hide where a tray is guaranteed, exit where it is not.
     #[test]
     fn closing_the_window_hides_only_where_a_tray_is_guaranteed() {
         #[cfg(target_os = "linux")]
@@ -361,11 +352,10 @@ mod tests {
         );
     }
 
-    /// Closing the notch window docks it — and the arm that does it is read here, not only the
-    /// decision in front of it. `close_action_for` answering `None` says the notch is not the main
-    /// window's case; it says nothing about what happens next, so an arm rewritten to hide the
-    /// window would leave the owner with an invisible notch, a file still saying `global`, and
-    /// every test in this file green.
+    /// Closing the notch window docks it, and the arm that does it is read here, not only the
+    /// decision in front of it: `close_action_for` answering `None` says nothing about what happens
+    /// next, so an arm rewritten to hide the window would leave an invisible notch with every test
+    /// green.
     #[test]
     fn the_close_that_docks_the_notch_writes_the_word_and_hides_nothing() {
         let source = include_str!("lib.rs");
@@ -384,10 +374,9 @@ mod tests {
         assert!(!arm.contains("prevent_close"), "{arm}");
     }
 
-    /// The other notch arm, for the same reason: it is an effect on a window, so there is no app
-    /// here to raise the event and nothing but the source says whether the subscription is still
-    /// there. It is one line that a refactor drops in silence — and the failure it leaves is a
-    /// notch sized for the old DPI, or parked off the edge of a screen that shrank.
+    /// The other notch arm, for the same reason: an effect on a window, so only the source says
+    /// whether the subscription is still there. A refactor could drop it in silence, leaving a
+    /// notch sized for the old DPI or parked off-screen.
     #[test]
     fn the_notch_is_refitted_when_the_screen_changes_under_it() {
         let source = include_str!("lib.rs");
@@ -435,13 +424,10 @@ mod tests {
     /// Windows: this very binary carries the application manifest, and that is what `build.rs`'s
     /// `manifest_the_test_binaries` is for.
     ///
-    /// Without it the loader binds comctl32 5.82 rather than 6, and the first thing in the link
-    /// graph to reach a version 6 export kills the whole test binary at load with
-    /// `STATUS_ENTRYPOINT_NOT_FOUND` — before `main`, with no test having run and no name to blame.
-    /// The failure is silent about its own cause, arrives from a codegen-unit accident rather than
-    /// from anything in the source, and costs an afternoon; so the condition is asserted where a
-    /// name comes with it. A binary that loaded at all had SOME manifest, which is why this reads
-    /// the file rather than trusting its own existence.
+    /// Without it the loader binds comctl32 5.82 rather than 6, and the test binary dies at load
+    /// with `STATUS_ENTRYPOINT_NOT_FOUND`, before `main`, with no name to blame. A binary that
+    /// loaded at all had SOME manifest, which is why this reads the file rather than trusting its
+    /// own existence.
     #[cfg(windows)]
     #[test]
     fn this_test_binary_carries_the_application_manifest() {
@@ -455,7 +441,7 @@ mod tests {
         );
     }
 
-    /// Spec 1.10: without these, macOS refuses `getUserMedia` (capture.ts, conversation.ts).
+    /// Without these, macOS refuses `getUserMedia` (capture.ts, conversation.ts).
     #[test]
     fn the_microphone_is_declared_to_macos() {
         let info = include_str!("../Info.plist");
@@ -470,7 +456,7 @@ mod tests {
         );
     }
 
-    /// Criterion 6: the updater reads the GitHub release feed, and carries a key to verify it with.
+    /// The updater reads the GitHub release feed, and carries a key to verify it with.
     #[test]
     fn the_updater_reads_the_github_release_feed() {
         let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
@@ -488,7 +474,7 @@ mod tests {
         );
     }
 
-    /// Criterion 6: the release bundle ships the core and one binary per sidecar directory.
+    /// The release bundle ships the core and one binary per sidecar directory.
     #[test]
     fn the_release_bundle_carries_the_core_and_every_sidecar() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -521,7 +507,7 @@ mod tests {
         );
     }
 
-    /// Criterion 7: the installer ends the daemon and every sidecar before it writes or removes.
+    /// The installer ends the daemon and every sidecar before it writes or removes.
     #[test]
     fn the_installer_stops_the_daemon_before_it_writes() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
