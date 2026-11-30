@@ -1,3 +1,5 @@
+//! §spec atlas-layers-uml 2c
+//!
 //! A project's key flows, DECLARED in `.nucleos/flows.yaml` and VERIFIED here — never inferred.
 //!
 //! Inferring a call chain without a parser is fragile, so the owner writes the chain as ordered

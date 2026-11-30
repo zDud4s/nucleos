@@ -1,3 +1,4 @@
+//! §spec mapa-do-projeto
 //!
 //! The structure layer of a project's map: what modules exist, and what they import.
 //!

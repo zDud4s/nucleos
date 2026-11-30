@@ -1,3 +1,5 @@
+//! §spec trabalho-noturno-e-jobs-paralelos
+//!
 //! Two live worktrees of one project touching the same files.
 //!
 //! Apart from `concurrency.rs`: that is an invariant on how much work fits, this is a best-effort

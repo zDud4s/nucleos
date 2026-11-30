@@ -1,3 +1,4 @@
+// §spec mapa-do-projeto
 //! The seam between the núcleo and the shell, read from both sides.
 //!
 //! The sides of this product share no source file: nothing in `core/` imports anything in

@@ -1,3 +1,5 @@
+//! §spec mapa-do-projeto
+//!
 //! Whether a decision has no code, or lost the comment that said it had.
 //!
 //! An anchor rests on a `§N` citation in a comment; delete the comment and the decision joins the

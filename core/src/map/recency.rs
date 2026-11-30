@@ -1,3 +1,5 @@
+//! §spec mapa-do-projeto
+//!
 //! Recency ordering of decisions: what moved last arrives first.
 //!
 //! The order is by how recently the decision's anchor code changed, not by importance, which

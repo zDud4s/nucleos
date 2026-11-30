@@ -1,4 +1,5 @@
-
+//! §spec trabalho-noturno-e-jobs-paralelos
+//!
 //! Numbered concurrency slots: what bounds how much autonomous work one project, and one machine,
 //! may have in flight at once.
 //!

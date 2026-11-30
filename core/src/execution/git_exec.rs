@@ -1,3 +1,4 @@
+//! §spec fila-vcs
 //!
 //! Running git for the queue: argv, a deadline, and what it printed.
 //!

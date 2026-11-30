@@ -1,3 +1,5 @@
+//! §spec 2026-10-10-atlas-layers-uml (passo 4)
+//!
 //! What a Rust `struct` or `enum` is made of, and which paths a file `use`s: the two extra facts
 //! the class/module diagram needs beyond what [`super::items`] already says.
 //!

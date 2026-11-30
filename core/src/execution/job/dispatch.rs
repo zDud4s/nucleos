@@ -1,4 +1,5 @@
-//! How an agent node's prompt, engine and output contract are decided.
+//! §spec motor-de-workflows 3.1/3.1.1 + agentes 6/7/13: how an agent node's prompt, engine and
+//! output contract are decided.
 //!
 //! The engine composes the PROTOCOL half of a node's prompt and hands it to an [`AgentNodeLauncher`],
 //! which answers the final prompt, the engines the router may pick from, an optional pin and an

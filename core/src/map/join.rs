@@ -1,3 +1,5 @@
+//! §spec mapa-do-projeto
+//!
 //! The junction between what a spec decided and what the code implements, both halves of it.
 //!
 //! The lexical half reads `§` references out of a source file. The joining half — [`join`] —

@@ -1,3 +1,5 @@
+//! §spec mapa-do-projeto
+//!
 //! Where the intention layer's rows live.
 //!
 //! Separate from `map/intent.rs`, which knows no SQL, so the prompt and parse can be tested

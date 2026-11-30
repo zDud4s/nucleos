@@ -1,3 +1,5 @@
+//! §spec mapa-do-projeto
+//!
 //! What a single file declares, and which of those declarations use each other.
 //!
 //! The step below the file: the map draws the project as communities of files, and this reads one

@@ -1,3 +1,5 @@
+//! §spec fila-vcs
+//!
 //! The shared-state git queue: at most one operation per repository, ever.
 //!
 //! Git's index and refs are shared state with no lock a second process can wait on politely, so the

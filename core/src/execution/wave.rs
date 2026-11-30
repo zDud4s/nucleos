@@ -1,3 +1,5 @@
+//! §spec perfil-de-velocidade §4.6
+//!
 //! Slot leases for the controller's execution waves.
 //!
 //! A wave's workers are local processes bounded by the same slots as the daemon's own work. The

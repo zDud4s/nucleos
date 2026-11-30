@@ -1,3 +1,5 @@
+//! §spec mapa-do-projeto
+//!
 //! Layers of a project's modules: derived from the import graph, frozen once, judged afterwards.
 //!
 //! **Pure** — paths and imports in, layers out; no SQL and no HTTP. The layering is computed from

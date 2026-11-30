@@ -1,3 +1,5 @@
+//! §spec autopilot-job-graph
+//!
 //! The job state machine: a sequence of runs over one shared worktree.
 //!
 //! A job runs several nodes in sequence (`plan -> implement x N -> gate -> review`), each with a
