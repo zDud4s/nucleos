@@ -28,7 +28,7 @@ registerPrefetcher("/waiting", (qc) =>
  * The page is a single queue with sections rather than a tab per source, and
  * that is the whole design: a person who has to remember that browser handovers
  * live somewhere else from action approvals will find one of them a day late.
- * The sections are the design's §6.4 order, and each one reads **the route that
+ * The sections are in the design's order, and each one reads **the route that
  * actually serves it** — `GET /proposals` is action-approval only, so it is one
  * section and not the page. `data/waiting.ts` carries the table.
  *
@@ -99,7 +99,7 @@ export function Waiting() {
   });
 
   /**
-   * The design's §6.4 order, with the sections that have something in them first.
+   * The design's order, with the sections that have something in them first.
    *
    * The order below is that order and is kept exactly. What moves is emptiness: a
    * queue whose first four headings are absences makes somebody scroll past them to

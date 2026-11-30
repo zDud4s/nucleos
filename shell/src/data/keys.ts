@@ -239,9 +239,9 @@ export const keys = {
     /** The decisions waiting to be read. A table, unlike `map`, which is derived. */
     mapDecisions: (projectId: string) => ["projects", projectId, "map", "decisions"] as const,
     /**
-     * Everything this project's triager has ever silenced (§6.2).
+     * Everything this project's triager has ever silenced.
      *
-     * Its own key because it is its own route, and its own route because §6.2 says the pile is
+     * Its own key because it is its own route, and its own route because the pile must be
      * *sempre acessível* — a pile reachable only as a slice of the map is one that disappears
      * whenever the map's own reading fails. It is a table, like the pile above and unlike `map`.
      */

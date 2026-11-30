@@ -5846,7 +5846,7 @@ function Composer({
 
   const files = useChatFiles(chatId, command === null ? live(mention) : null);
   const commands = useChatCommands(chatId, live(command));
-  // The whole list, asked for as soon as the box starts with a slash (spec §4.6), so a line pasted
+  // The whole list, asked for as soon as the box starts with a slash, so a line pasted
   // or restored in one piece is recognised without the picker ever having been open. `/word` goes
   // to the command route only when `word` is a name or alias in it, so a path or a slash in prose
   // stays plain text. Keyed lower-case: the daemon matches names case-insensitively.

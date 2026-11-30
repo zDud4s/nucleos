@@ -77,7 +77,7 @@ describe("leadingConcern", () => {
   });
 
   /**
-   * The ladder is data, and the order in it is the design's §4.1 verbatim. A
+   * The ladder is data, and the order in it is the design's verbatim. A
    * reordering should have to happen here, in a list somebody reads, and not by
    * moving a branch in a function.
    */
@@ -94,7 +94,7 @@ describe("leadingConcern", () => {
 
   /**
    * Not a real number. A project the shell has not heard about yet has no
-   * concerns *and* no evidence of calm, and the difference is the one §12 keeps
+   * concerns *and* no evidence of calm, and the difference is the one the design keeps
    * insisting on: not measured never reads as measured and fine.
    */
   it("does not call a project calm before anything has been read", () => {

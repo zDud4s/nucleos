@@ -411,7 +411,7 @@ export function standingSentence(installed: Installed, now: number): string {
 /**
  * How long a copy has been on its own, in the coarsest unit that is still true.
  *
- * Coarse on purpose. §6.1 asks how long the bundle has been frozen, and the answer that changes
+ * Coarse on purpose. What matters is how long the bundle has been frozen, and the answer that changes
  * anybody's mind is *months*, not *eleven weeks and two days*. An unparseable timestamp comes back
  * as "some time" rather than "NaN days", which would hide a daemon that changed its format behind
  * a word that looks like a number.

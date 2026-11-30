@@ -37,7 +37,7 @@ export interface MapModule {
    * **Not the same question as {@link MapModule.cites} being empty, and the two disagree on
    * purpose.** A file holding a bare `§` with no number is `declares: true, cites: []`; a module
    * citing nothing itself whose sibling test names `§9.2` is `declares: false, cites: [{9.2}]`.
-   * §5.1's *code nobody asked for* is that second question and not this one — it is counted by
+   * The *code nobody asked for* is that second question and not this one — it is counted by
    * {@link Counts.unclaimed}, which is the number a surface should show.
    */
   declares: boolean;
@@ -170,7 +170,7 @@ export interface Anchored {
 }
 
 /**
- * The numbers behind §5.3's header.
+ * The numbers behind the header.
  *
  * They reconcile, and the núcleo asserts it rather than promising it:
  * `declared + ambiguous + silent + unnumbered === decisions`, and every module counted is in
@@ -203,7 +203,7 @@ export interface Counts {
 export interface Junction {
   /** Ordered by `spec_slug`, then `ordinal`, then id — deterministic rather than final. */
   decisions: Anchored[];
-  /** Modules naming no section at all. §5.1's *code nobody asked for*. */
+  /** Modules naming no section at all: *code nobody asked for*. */
   unclaimed: string[];
   /** Modules naming a section no approved decision names. Neither orphan nor matched. */
   unmatched: string[];
@@ -280,15 +280,15 @@ export type Standing =
  * anchor does expire; what is uncertain is whether it expires against the right files.
  */
 export interface StampCounts {
-  /** §5.3's `N carimbadas`. */
+  /** The header's `N carimbadas`. */
   settled: number;
-  /** §5.3's `M a meio`. */
+  /** The header's `M a meio`. */
   partial: number;
-  /** §5.3's `K nunca vistas`. Debt, and it is supposed to be uncomfortable (§5.3, §10). */
+  /** The header's `K nunca vistas`. Debt, and it is supposed to be uncomfortable. */
   never: number;
-  /** §5.3's `J à tua espera` — today. Slice 5's triager adds to it out of `never`, not out of here. */
+  /** The header's `J à tua espera` — today. Slice 5's triager adds to it out of `never`, not out of here. */
   lapsed: number;
-  /** Not in the header. §5.2 wants a withdrawal out of the way, not out of sight. */
+  /** Not in the header. A withdrawal should be out of the way, not out of sight. */
   withdrawn: number;
   /** How many of `settled` expire against an anchor set matched by section number alone. */
   guessed: number;
@@ -296,7 +296,7 @@ export interface StampCounts {
   no_anchor: number;
   /** How many of `settled` name modules git reports none of. */
   untracked: number;
-  /** How many of `settled` are in a project with no git repository (§11). */
+  /** How many of `settled` are in a project with no git repository. */
   no_repository: number;
   /** The greens that will never come back to ask: `no_anchor + untracked + no_repository`. */
   unwatched: number;
@@ -387,9 +387,9 @@ export interface TriageCounts {
   silenced: number;
   /** In `never`, and no current judgement describes it: never triaged, or the answer has gone stale. */
   untriaged: number;
-  /** §5.3's `K nunca vistas` — `silenced + untriaged`. Derived by the núcleo, never re-derived here. */
+  /** The header's `K nunca vistas` — `silenced + untriaged`. Derived by the núcleo, never re-derived here. */
   unseen: number;
-  /** §5.3's `J à tua espera` — `stamps.lapsed + flagged`. */
+  /** The header's `J à tua espera` — `stamps.lapsed + flagged`. */
   waiting: number;
   /** How many of `flagged + silenced` this reading could **not** re-check. A subset, never a fourth bucket. */
   unchecked: number;
@@ -1017,7 +1017,7 @@ export interface Loss {
 }
 
 /**
- * Whether a decision with no code was never built, or lost the comment that anchored it (§14).
+ * Whether a decision with no code was never built, or lost the comment that anchored it.
  *
  * **Six states and not a boolean with a list beside it**, because three of them are refusals.
  * `not_in_window`: *I did not find it* and *I did not search all of it* are different sentences;

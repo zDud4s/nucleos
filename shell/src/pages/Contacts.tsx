@@ -52,7 +52,7 @@ import "./contacts.css";
  * Two facts from `data/contacts.ts` shape everything below. **`GET /contacts`
  * is deliberately the unmerged view**: two rows sharing one `contact_id` ARE
  * a merge, and there is no second, already-joined shape to read instead — the
- * §6.13 badges (`urgent`, `noise`, `you write back`, `merged`) are all
+ * badges (`urgent`, `noise`, `you write back`, `merged`) are all
  * derived from the raw row, never from a daemon-side rollup. And **merge
  * decisions go through the ordinary proposal doors**, `/proposals/{id}
  * /approve|reject` — there is no `/contacts/merges/{id}/approve` — which is

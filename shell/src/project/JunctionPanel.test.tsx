@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { screen, within } from "@testing-library/react";
 
 // The harness pulls the app's router and client in with it. This surface fetches nothing on open;
-// its one request (§14's guard) leaves only on a press and is tested in `OrphanCheck.test.tsx`.
+// its one request (the orphan guard) leaves only on a press and is tested in `OrphanCheck.test.tsx`.
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 import type { Anchor, Anchored, Junction } from "../data/project-map";
@@ -13,7 +13,7 @@ import { JunctionPanel } from "./JunctionPanel";
 /**
  * One approved decision, read against the structure layer.
  *
- * The default is `silent` on purpose: it is §5.1's *declared, with no code*, the headline of this
+ * The default is `silent` on purpose: it is *declared, with no code*, the headline of this
  * panel and the one answer the núcleo is certain about today.
  */
 function anchored(overrides: Partial<Anchored> = {}): Anchored {
@@ -92,7 +92,7 @@ describe("the nodes that do not match", () => {
   });
 
   /**
-   * An empty region and a broken one look identical, and §5.1's pile being empty is worth a
+   * An empty region and a broken one look identical, and that pile being empty is worth a
    * sentence — one that does not read as a pass, because nothing here has checked a line of code
    * against what a decision actually says.
    */
@@ -105,7 +105,7 @@ describe("the nodes that do not match", () => {
   });
 
   /**
-   * §8: the code names a section and never says which document that section belongs to, so any
+   * The code names a section and never says which document that section belongs to, so any
    * positive join is a guess. It is shown, and it is never shown as a confirmation.
    */
   it("shows a plausible join with the caveat that says why it is only plausible", () => {
@@ -169,7 +169,7 @@ describe("the nodes that do not match", () => {
     expect(screen.getByText(/cannot read yet/)).toBeTruthy();
   });
 
-  /** §5.1's *code nobody asked for*: the count, and enough of the list to recognise it. */
+  /** *Code nobody asked for*: the count, and enough of the list to recognise it. */
   it("counts the modules nobody asked for and lists them", () => {
     open({ unclaimed: ["core/src/runs.rs", "shell/src/ui/Meter.tsx"] });
 
@@ -234,7 +234,7 @@ describe("the nodes that do not match", () => {
   });
 
   /**
-   * §11: a project with no specs has a real structure layer and no intention layer, and the panel
+   * A project with no specs has a real structure layer and no intention layer, and the panel
    * says what would make one. **Not a grid of zeros** — a row of `0`s reads as a measurement, and
    * nothing has been measured.
    */
@@ -268,9 +268,9 @@ describe("the nodes that do not match", () => {
   });
 
   /**
-   * §5.1 has four derived states and this panel draws two. *À espera* and *silenciado* both mean a
+   * There are four derived states and this panel draws two. *À espera* and *silenciado* both mean a
    * triager looked, and that lives on its own panel; drawing all four would flatten the triager's
-   * question and the junction's into one voice (§5 forbids) and say the same thing twice.
+   * question and the junction's into one voice and say the same thing twice.
    */
   it("says which derived states it cannot draw, and why", () => {
     open({ decisions: [anchored()] });
@@ -281,7 +281,7 @@ describe("the nodes that do not match", () => {
   });
 
   /**
-   * §14: a decision whose code somebody wrote down does not sit in *declared, with no code*.
+   * A decision whose code somebody wrote down does not sit in *declared, with no code*.
    *
    * **The two rows are identical to the junction (both `silent`, no modules) but not the same
    * fact:** one is work still to do, the other an anchor a rewrite deleted. The test asserts the
@@ -334,7 +334,7 @@ describe("the nodes that do not match", () => {
   /**
    * No verdict word: a verdict is the owner's alone, on its own panel.
    *
-   * Exactly one control per silent row (§14's button asking git *was this ever named?*), no
+   * Exactly one control per silent row (the button asking git *was this ever named?*), no
    * control anywhere else, since nothing here accepts or writes. Written as a count tied to the
    * silent rows rather than *some buttons exist*, to catch a later slice quietly hanging a second
    * control off the ambiguous piles.
@@ -353,7 +353,7 @@ describe("the nodes that do not match", () => {
     });
 
     expect(document.body.textContent ?? "").not.toMatch(/stamp|carimb/i);
-    // One silent row in the fixture, one button, and it is §14's question.
+    // One silent row in the fixture, one button, and it is the orphan question.
     // The ⓘ marks are explanations, not controls.
     const controls = screen.queryAllByRole("button").filter((b) => !b.classList.contains("ui-tip-mark"));
     expect(controls).toHaveLength(1);
@@ -371,8 +371,8 @@ describe("the nodes that do not match", () => {
   });
 
   /**
-   * §12 refuses coverage metrics as a percentage: a single collapsed number is exactly the
-   * collapse §5 forbids, and a bar is that number drawn.
+   * Coverage metrics are refused as a percentage: a single collapsed number is exactly the
+   * collapse to avoid, and a bar is that number drawn.
    */
   it("collapses nothing into a percentage or a bar", () => {
     open({

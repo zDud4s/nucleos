@@ -673,8 +673,7 @@ function previewTurnClasses(days: number, projectId: string | null): NonNullable
 
 /**
  * Metric 9: the slow turns no rule explains, within the window. A project view keeps the `nucleos`
- * seeds under its own id. Projects only, never a session id, a worktree, a prompt or a path (spec
- * analytics-devtime §8).
+ * seeds under its own id. Projects only, never a session id, a worktree, a prompt or a path.
  */
 function previewUnexplained(days: number, projectId: string | null): NonNullable<DevtimeOverview["unexplained"]> {
   const at = (daysAgo: number, hour: number) => {
@@ -710,7 +709,7 @@ function previewUnexplained(days: number, projectId: string | null): NonNullable
 
 /**
  * Metric 7, scaled by the window: programs only, never a path, an argument, a
- * worktree or a session (spec analytics-devtime §8).
+ * worktree or a session.
  */
 function previewToolFailures(days: number): NonNullable<DevtimeOverview["tool_failures"]> {
   const scale = (value: number) => Math.max(0, Math.round(value * days / 30));
@@ -745,7 +744,7 @@ function previewToolFailures(days: number): NonNullable<DevtimeOverview["tool_fa
 
 /**
  * Metric 10, scaled by the window: agent types, roles and counts only, never a
- * session, an agent id, a worktree, a prompt or a path (spec analytics-devtime §8). Totals are the rows'
+ * session, an agent id, a worktree, a prompt or a path. Totals are the rows'
  * sums; a rate with no denominator is `null`.
  */
 function previewAgents(days: number): NonNullable<DevtimeOverview["agents"]> {

@@ -128,7 +128,7 @@ function open(overrides: Partial<ModeGithubState> = {}): ModeGithubState {
 
 describe("what runs on its own", () => {
   /**
-   * §5.2: what is outside the ceiling is drawn as a fact, not a control. `declarable: false` is a
+   * What is outside the ceiling is drawn as a fact, not a control. `declarable: false` is a
    * fact about the build (no route, file or owner can change it), so the row carries the
    * operation's name and nothing anybody can press.
    *
@@ -466,7 +466,7 @@ describe("what the queue may do on its own", () => {
 
 describe("what the worktrees may run", () => {
   /**
-   * §5.3 asks for the precedence *on the page* and not only in the code, and the reason is that the
+   * The precedence has to be *on the page* and not only in the code, and the reason is that the
    * two lists are not mirror images: somebody reading them as two ends of one switch writes an
    * `allow` expecting it to lift a refusal.
    */
@@ -696,7 +696,7 @@ describe("what the worktrees may run", () => {
    * (the write chain in `classifier::classify` has no allow side), so a control would be a
    * request the page knows will fail.
    *
-   * Asserted as ABSENT, not disabled, for §5.2's reason above: a write rule has one verdict.
+   * Asserted as ABSENT, not disabled, for the reason above: a write rule has one verdict.
    */
   it("does not offer to flip a rule about a tool, the way it does for a command", async () => {
     open({
@@ -1081,7 +1081,7 @@ describe("the remote", () => {
   });
 
   /**
-   * §5.1: explained, not blank (an empty panel is indistinguishable from a repository without
+   * Explained, not blank (an empty panel is indistinguishable from a repository without
    * PRs). The five states are distinct, none an error: a switched-off project has its root
    * cleared, a checkout can be moved, only `active` insists on a repository, a local-only project
    * is a project, and GitLab is not answered here. Collapsing them would leave one sentence for
@@ -1113,7 +1113,7 @@ describe("the remote", () => {
   });
 
   /**
-   * No token stored — §5.1 names this case by hand, and it is a 403 nothing else can produce.
+   * No token stored — a case named by hand, and it is a 403 nothing else can produce.
    *
    * The daemon's own sentence says *where* the credential goes, so the page's advice is added to
    * it and never replaces it.
@@ -1138,7 +1138,7 @@ describe("the remote", () => {
   });
 
   /**
-   * `gh` not found — §5.1's other named case, and the 503 it arrives as covers two faults.
+   * `gh` not found — the other named case, and the 503 it arrives as covers two faults.
    *
    * A switched-off pillar and a missing CLI are both 503, told apart only in words. So the page
    * shows the daemon's sentence and adds advice naming both places to look, rather than sniffing
@@ -1203,7 +1203,7 @@ describe("the remote", () => {
   });
 
   /**
-   * A repository with nothing to list says so, which is the sentence §5.1 is built out of.
+   * A repository with nothing to list says so, which is the sentence the empty state is built out of.
    *
    * A legitimately empty panel must not be drawn as an empty panel, or nothing separates it from a
    * read that silently failed.
@@ -1248,7 +1248,7 @@ describe("the remote", () => {
 
 describe("the page as a whole", () => {
   /**
-   * §5.1 applied to the three sections that decide authority. A guard written as
+   * The explained-not-blank rule applied to the three sections that decide authority. A guard written as
    * `data === undefined` cannot tell "still loading" from "refused"; with `retry: false` (the
    * house default) the loading line would be permanent. `try_github_ops` and `try_land_targets`
    * return a `Result` precisely so the refusal can be said out loud.

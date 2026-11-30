@@ -23,36 +23,36 @@ import { GiveStamp } from "./GiveStamp";
  * The triager: what a model thought was worth the owner's eyes, and what it decided was not.
  *
  * The third axis. `JunctionPanel` says what can be known without anybody looking, `StampsPanel`
- * what the owner said, and this what a **model** thought; §5 refuses to flatten the three.
+ * what the owner said, and this what a **model** thought; the three are never flattened into one.
  *
- * **This panel owns two of §5.1's four derived states** (*à espera*, *silenciado*) **and draws
+ * **This panel owns two of the four derived states** (*à espera*, *silenciado*) **and draws
  * neither of the other two**, which `JunctionPanel` already draws.
  *
- * **Nothing here is drawn in a colour (§6.1).** A silence is a claim about the **triager**, never
+ * **Nothing here is drawn in a colour.** A silence is a claim about the **triager**, never
  * the code, so it has no positive visual weight; every pile is announced by its own heading and
  * sentence.
  *
- * **A silence buys exactly one thing: not being in §5.3's `J`.** It does not leave `K` (§5.1:
- * nobody looked, not green), and the panel says so in words where a shrinking queue could be
+ * **A silence buys exactly one thing: not being in the `J` count.** It does not leave `K` (nobody
+ * looked, not green), and the panel says so in words where a shrinking queue could be
  * mistaken for progress.
  *
- * **The reason and the model are on the row, never behind a hover.** §6.2: a triager that
- * silences wrongly is a bug that is only fixable if visible, and §13 rates it a real residual
+ * **The reason and the model are on the row, never behind a hover.** A triager that
+ * silences wrongly is a bug that is only fixable if visible, and it is a real residual
  * risk whose only mitigation is this pile staying visible.
  *
- * **No percentage, no bar, no score** (§12). Every number below keeps the words that say which
+ * **No percentage, no bar, no score.** Every number below keeps the words that say which
  * fact it is.
  */
 
 export interface TriagePanelProps {
   projectId: string;
-  /** The decisions, already in §10's order — the núcleo sorts before it answers. */
+  /** The decisions, already in recency order — the núcleo sorts before it answers. */
   junction: Junction;
   /** What the triager said, keyed by `decision_id` **as a string**, because JSON keys are strings. */
   triage: Record<string, Held>;
-  /** §5.3's `K` and `J`, tallied by the núcleo and never recomputed here. */
+  /** The `K` and `J` counts, tallied by the núcleo and never recomputed here. */
   counts: TriageCounts;
-  /** §10's ordering, and how far the walk that produced it could see. */
+  /** The recency ordering, and how far the walk that produced it could see. */
   recency: Recency;
   /**
    * When the triager last answered anything here, or `null` if it never has.
@@ -246,7 +246,7 @@ function Run({ projectId }: { projectId: string }) {
  *
  * **Every count gets a sentence, and `left_over` gets one whether or not anything was left over.**
  * The batch is capped and normally saturated; a run that truncated silently reads as *covered
- * everything* (§1's failure), so the cap sentence is unconditional.
+ * everything*, so the cap sentence is unconditional.
  *
  * **`unreadable` and `unanswered` never share a line**: an unparseable answer needs the question
  * rewritten, a failed run needs the machine looked at.
@@ -335,7 +335,7 @@ function Failed({ error }: { error: unknown }) {
 }
 
 /**
- * §10's ordering, and the honest sentence about how far it can see.
+ * The recency ordering, and the honest sentence about how far it can see.
  *
  * Order is by recency of the anchor code's last change, a fact of git. One walk of the log makes
  * that cheap and the window makes it approximate: everything older than the window ties, and so
@@ -363,17 +363,17 @@ function Ordering({ window }: { window: number | null }) {
 }
 
 /**
- * §5.1's *à espera*: the decisions a model thought deserve the owner's eyes.
+ * *À espera*: the decisions a model thought deserve the owner's eyes.
  *
- * **The only pile on this panel carrying the verdict control.** §5.3 takes a flagged decision out
- * of `K`, so `StampsPanel` stops drawing it, and a flag with nowhere to answer it would be a nag.
+ * **The only pile on this panel carrying the verdict control.** A flagged decision leaves
+ * `K`, so `StampsPanel` stops drawing it, and a flag with nowhere to answer it would be a nag.
  * The silenced pile deliberately has none: those rows are still in the debt and `StampsPanel`
  * still draws them, and two stamping controls for one decision on one screen is the confusion
  * this mode removes.
  *
  * **The way out is a stamp and never a dismissal.** A flag stays until its anchor code moves; the
- * answer is §5.2's *a meio, e eu sei*, which converts a *não sabia* into a *sabia*. A dismiss
- * button would keep the *não sabia* and make it quiet, and a fourth verdict would widen §5.2.
+ * answer is the *a meio, e eu sei* verdict, which converts a *não sabia* into a *sabia*. A dismiss
+ * button would keep the *não sabia* and make it quiet, and a fourth verdict would widen the set.
  */
 function Flagged({
   projectId,
@@ -406,10 +406,10 @@ function Flagged({
 }
 
 /**
- * §5.1's *silenciado*: what a model decided is not worth the owner's time.
+ * *Silenciado*: what a model decided is not worth the owner's time.
  *
- * **Not a verdict, not a colour, and not progress.** §6.1: this may not share a green with a
- * stamp. §13 rates a triager silencing what it should show a real residual risk, mitigated only by
+ * **Not a verdict, not a colour, and not progress.** This may not share a green with a
+ * stamp. A triager silencing what it should show is a real residual risk, mitigated only by
  * this staying readable, so the reason and the model are on every row.
  */
 function Silenced({ rows, recency }: { rows: Judged[]; recency: Recency }) {
@@ -433,9 +433,9 @@ function Silenced({ rows, recency }: { rows: Judged[]; recency: Recency }) {
 }
 
 /**
- * §5.3's `K`, said where a reader is most likely to mistake a shrinking queue for progress.
+ * The `K` count, said where a reader is most likely to mistake a shrinking queue for progress.
  *
- * **`unseen` and never `untriaged`.** A silence does not leave `K` (§5.1: nobody looked, not
+ * **`unseen` and never `untriaged`.** A silence does not leave `K` (nobody looked, not
  * green), so it is still debt. Printing `untriaged` would show the debt collapsing to zero over a
  * backlog nobody has read.
  *
@@ -491,15 +491,15 @@ function Debt({ counts }: { counts: TriageCounts }) {
 }
 
 /**
- * §6.2's pile, minus what the map itself is still holding.
+ * The full pile of silencings, minus what the map itself is still holding.
  *
  * **Two doors onto one table, and neither may look like the other.** `GET /map` answers *what is
  * true now* and drops a judgement whose decision was stamped, whose code moved, or which was
  * retired. This one answers *what the triager did* and drops none, because each of those makes a
  * silencing worth **more** (a stamp is evidence the silence was premature).
  *
- * Its own query, so a map that failed to read a project's folder does not take §6.2's *sempre
- * acessível* down with it.
+ * Its own query, so a map that failed to read a project's folder does not take the *sempre
+ * acessível* promise down with it.
  */
 function Record({
   query,
@@ -604,7 +604,7 @@ function Record({
 }
 
 /**
- * One pile, cut into the bands §10's ordering actually produces.
+ * One pile, cut into the bands the recency ordering actually produces.
  *
  * **A tie has to render as a tie.** Many decisions share one timestamp, and a flat ranked list
  * would imply an ordering that is not there, so what is drawn is bands of equal recency.
@@ -728,7 +728,7 @@ function BandSentence({ age, count, window }: { age: Age; count: number; window:
  * The heading and the document slug sit above the sentence the model pulled out, because *line 3
  * of that document* is how the owner refers to a decision. Never a summary.
  *
- * **The reason is text on the row and never a `title`, a tooltip or a disclosure** (§6.2): a
+ * **The reason is text on the row and never a `title`, a tooltip or a disclosure**: a
  * triager bug is only fixable if visible without three hundred clicks.
  */
 function Line({ pair, children }: { pair: Judged; children?: ReactNode }) {
@@ -765,7 +765,7 @@ function Line({ pair, children }: { pair: Judged; children?: ReactNode }) {
  * **A reason opening `nucleos:` was written by this daemon**: the record of an answer nobody could
  * parse, flagged rather than dropped. `map_triage.model` names the brain that **answered**, so
  * printing the sentence under that name unqualified would present a machine's failure note as a
- * model's opinion (§6.2's attribution, inverted).
+ * model's opinion.
  *
  * **The test lives in the núcleo and is spelled once**, on the payload that can carry the mark
  * (flags only; the silenced pile is always `false`). Do not re-spell `map_triage::DAEMON_MARK` as

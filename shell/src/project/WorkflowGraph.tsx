@@ -17,7 +17,7 @@ import { Button, ErrorNote, Quiet, RefusalNote, Switch, Well } from "../ui";
 /**
  * The canvas, its inspector, and the guard that stands between an overlay and an eject.
  *
- * **Two different edits, and telling them apart is the whole of §6.2 and §6.3.** Which model runs a
+ * **Two different edits, and telling them apart is the whole point.** Which model runs a
  * node, which tool, and whether it runs here at all are the *overlay*: this project's to change,
  * with no copy taken. Changing what the node says (its instructions file) changes the bundle, and
  * that is where the three exits belong.
@@ -28,7 +28,7 @@ import { Button, ErrorNote, Quiet, RefusalNote, Switch, Well } from "../ui";
 export interface WorkflowGraphProps {
   projectId: string;
   name: string;
-  /** Where the bundle is on this machine, for §6.3's second exit. `null` when it is not here. */
+  /** Where the bundle is on this machine, for the second exit. `null` when it is not here. */
   originPath: string | null;
   ejected: boolean;
 }
@@ -193,7 +193,7 @@ function GraphMissing({ error }: { error: unknown }) {
 /**
  * Overrides applying to nothing.
  *
- * §12 asks for `switched off here` ≠ `not in the bundle`. The first is dotted on the canvas; the
+ * `switched off here` ≠ `not in the bundle`. The first is dotted on the canvas; the
  * second cannot be drawn, so it is said here, the only place somebody learns that an updated
  * bundle dropped a node they had configured.
  *
@@ -521,7 +521,7 @@ function ModelField({
 }
 
 /**
- * §6.3, inline in the inspector and never a modal.
+ * Inline in the inspector and never a modal.
  *
  * Three exits, and the middle one is the point: **most of the time what somebody wants is to
  * improve the workflow, not to diverge from it.** Offering both side by side makes ejecting a
@@ -583,7 +583,7 @@ function EditGuard({
 /* ------------------------------------------------------------ miniature -- */
 
 /**
- * §4.5's miniature: the installed workflow as a chain, with the running node lit.
+ * The miniature: the installed workflow as a chain, with the running node lit.
  *
  * The same data as the canvas, as a glance. Reads left to right in the order the canvas lays out,
  * so the two cannot teach different shapes for one workflow.

@@ -59,7 +59,7 @@ registerPrefetcher("/web", (qc) =>
  * archive already has, and `SearchOutcome` reads it as that rather than as
  * an error.
  *
- * No address bar here (design §6.16): this tab is the archive, not a
+ * No address bar here: this tab is the archive, not a
  * browser — driving a real one is `pages/Browser.tsx`. The one field at the
  * top reads an address into the archive; it never navigates anywhere.
  */

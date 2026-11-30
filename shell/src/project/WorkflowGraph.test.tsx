@@ -113,7 +113,7 @@ describe("the workflow canvas", () => {
   });
 
   /**
-   * §6.4: the node says what it is without anybody reading a field. The accessible name carries the
+   * The node says what it is without anybody reading a field. The accessible name carries the
    * same distinction the colour does, which is what keeps the vocabulary readable to somebody who
    * cannot see the colour at all.
    */
@@ -124,8 +124,8 @@ describe("the workflow canvas", () => {
   });
 
   /**
-   * §6.2: a node switched off here stays in the graph, marked. Hiding it would make the picture lie
-   * about what the workflow is — and §12 needs it to stay distinguishable from a node the bundle
+   * A node switched off here stays in the graph, marked. Hiding it would make the picture lie
+   * about what the workflow is — and it has to stay distinguishable from a node the bundle
    * does not have, which cannot be drawn at all.
    */
   it("keeps a node this project switched off in the picture, marked", async () => {
@@ -293,7 +293,7 @@ describe("the workflow canvas", () => {
   });
 
   /**
-   * §6.3, and only for the edit it is actually about: changing what a node SAYS is changing the
+   * Only for the edit it is actually about: changing what a node SAYS is changing the
    * bundle. Three exits, inline, and the middle one is the point — most of the time what somebody
    * wants is to improve the workflow rather than diverge from it.
    */
@@ -322,7 +322,7 @@ describe("the workflow canvas", () => {
   });
 
   /**
-   * §12: `switched off here` ≠ `not in the bundle`. The second cannot be drawn, so it is said — and
+   * `switched off here` ≠ `not in the bundle`. The second cannot be drawn, so it is said — and
    * this is the only moment somebody learns a bundle they updated dropped the node they configured.
    */
   it("says which overrides apply to nothing", async () => {
@@ -344,7 +344,7 @@ describe("the workflow canvas", () => {
 
 describe("the workflow miniature", () => {
   /**
-   * §4.5: the chain in the Estado mode reads in the same order the canvas lays out, so the two
+   * The chain in the Estado mode reads in the same order the canvas lays out, so the two
    * cannot teach different shapes for one workflow.
    */
   it("draws the installed workflow as a chain in the state mode", async () => {

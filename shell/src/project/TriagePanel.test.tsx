@@ -105,7 +105,7 @@ function junction(decisions: Anchored[]): Junction {
 }
 
 /**
- * §5.3's `K` and `J`, **tallied from the judgements the fixture actually holds** and never handed
+ * The `K` and `J` counts, **tallied from the judgements the fixture actually holds** and never handed
  * in.
  *
  * This mirrors `map_triage::reconcile`: every decision nobody has stamped falls in exactly one of
@@ -138,7 +138,7 @@ interface Open {
   rows?: Row[];
   /** Which window the walk saw, and where each decision fell in it. */
   recency?: Recency;
-  /** §6.2's pile, as its own route answers it. */
+  /** The full pile of silencings, as its own route answers it. */
   pile?: Silencing[];
   /**
    * The uncapped size of that pile. Defaults to what was handed in: every fixture writes fewer
@@ -203,8 +203,8 @@ const moved = (at: number): Age => ({ state: "moved", at });
 
 describe("what the triager thought, and what it never gets to decide", () => {
   /**
-   * §5.1 names four derived states and this panel owns two of them. They are told apart on screen
-   * and (§6.1) *silenciado* may never read as done. The other two are drawn by `JunctionPanel`.
+   * There are four derived states and this panel owns two of them. They are told apart on screen
+   * and *silenciado* may never read as done. The other two are drawn by `JunctionPanel`.
    */
   it("draws flagged and silenced apart, and never draws a silence as done", () => {
     open({
@@ -237,8 +237,8 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * §6.2: the pile is readable with each silencing's reason and model; a triager bug is only
-   * fixable if visible (§13). A reason behind a hover is a bug report nobody reads.
+   * The pile is readable with each silencing's reason and model; a triager bug is only
+   * fixable if visible. A reason behind a hover is a bug report nobody reads.
    */
   it("puts the reason and the model on the row, with nothing to click", () => {
     const { container } = open({
@@ -260,7 +260,7 @@ describe("what the triager thought, and what it never gets to decide", () => {
   /**
    * A reason opening `nucleos:` was written by this daemon, not a model: the record of an answer
    * nobody could parse. `map_triage.model` names the brain that **answered**, so presenting the
-   * sentence under that name unqualified would attribute a failure note to the model (§6.2).
+   * sentence under that name unqualified would attribute a failure note to the model.
    */
   it("says when the daemon wrote a reason, and never attributes it to the model", () => {
     open({
@@ -306,7 +306,7 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * §10 offers this ordering as a fact of git, so say how far git looked: anchors last moved a
+   * The ordering is offered as a fact of git, so say how far git looked: anchors last moved a
    * thousand commits ago and anchors that never moved sort the same.
    */
   it("says how far back the ordering can see", () => {
@@ -320,7 +320,7 @@ describe("what the triager thought, and what it never gets to decide", () => {
 
   /**
    * Many decisions share one timestamp, and a flat ranked list would imply an ordering that is not
-   * there. The cause is §8: while citations are ambiguous an anchor set is every module citing that
+   * there. The cause: while citations are ambiguous an anchor set is every module citing that
    * section *number* across all documents, so the newest of many files is always recent.
    */
   it("draws a tie in recency as a tie", () => {
@@ -364,7 +364,7 @@ describe("what the triager thought, and what it never gets to decide", () => {
 
   /**
    * `left_over` is the field the report exists for. The batch is capped and normally saturated, so
-   * a run that truncated silently would read as *covered everything* (§1's failure).
+   * a run that truncated silently would read as *covered everything*.
    */
   it("states what the run left over, whether or not anything was left over", async () => {
     open({ answer: report({ in_scope: 40, judged: 20, left_over: 17 }) });
@@ -395,8 +395,8 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * **The line the triage feature turns on.** §5.1: a silence is still debt nobody has given a
-   * verdict on, and §5.3 authorises exactly one departure from `K`, about the flagged.
+   * **The line the triage feature turns on.** A silence is still debt nobody has given a
+   * verdict on, and there is exactly one departure from `K`, about the flagged.
    *
    * The two fixtures differ **only** in whether the triager silenced, and the printed number may
    * not move. A panel printing `untriaged` instead of `unseen` fails here and looks correct on
@@ -440,7 +440,7 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * §12 refuses coverage as a percentage outright; a bar or a ring is the same collapse with no
+   * Coverage as a percentage is refused outright; a bar or a ring is the same collapse with no
    * digits.
    */
   it("shows no percentage, no bar and no score", async () => {
@@ -494,7 +494,7 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * §6.2 asks for the reason of **every** silencing, and the map's own `triage` deliberately drops
+   * The reason of **every** silencing is wanted, and the map's own `triage` deliberately drops
    * three kinds: decision stamped since, code moved since, decision retired. Each is worth
    * **more** afterwards, so the pile has its own route and the panel reads it.
    */
@@ -536,7 +536,7 @@ describe("what the triager thought, and what it never gets to decide", () => {
   });
 
   /**
-   * §5.2 has three verdicts and no fourth. A flag the owner decided is noise leaves through *a
+   * There are three verdicts and no fourth. A flag the owner decided is noise leaves through *a
    * meio, e eu sei* with a note; a dismiss button would keep the *não sabia* and make it quiet.
    */
   it("offers the stamp as the way out of a flag, and no dismiss", () => {

@@ -19,25 +19,25 @@ import { GiveStamp } from "./GiveStamp";
  *
  * The other axis. `JunctionPanel` says what can be known without anybody looking; this says what the
  * owner looked at and whether it is still true. The two never merge into a state, a colour or a
- * figure (§5).
+ * figure.
  *
- * **No percentage, no bar, no score** (§12). A single figure that looks like an answer and was
- * never checked against anything is false confidence. The four numbers of §5.3 are four different
+ * **No percentage, no bar, no score.** A single figure that looks like an answer and was
+ * never checked against anything is false confidence. The four header numbers are four different
  * facts, and dividing any pair would throw away which.
  *
  * **The piles are ordered by what the owner can do about them**, most actionable first, and the
  * debt is last and uncapped in its count.
  *
  * **One of the two surfaces in this mode with buttons** (the other is `TriagePanel`): stamping is
- * the owner's act (§6). `TriagePanel` draws the rows §5.3 takes OUT of this panel's debt because
+ * the owner's act. `TriagePanel` draws the rows taken OUT of this panel's debt because
  * the triager put them in front of the owner. Both use the three-verdict control from
- * `GiveStamp.tsx`, because §5.2 has three verdicts.
+ * `GiveStamp.tsx`, because there are three verdicts.
  * **Every row carries them, including piles where nothing asks to be stamped**: `map_store::stamp`
- * appends and §9.2 makes the current state the last row, so a verdict is always revisable, and
+ * appends and the current state is the last row, so a verdict is always revisable, and
  * a row without the control would leave a mis-click with no way back.
  *
  * **Nothing here is drawn in a colour.** Every pile is one standing, announced by its heading and
- * sentence. It also keeps §6.1's promise: a triager's *silenciado* is a claim about the triager,
+ * sentence. It also keeps the promise that a triager's *silenciado* is a claim about the triager,
  * not the code, and there is no green here for it to share.
  */
 
@@ -47,17 +47,17 @@ export interface StampsPanelProps {
   junction: Junction;
   /** Where each stands, keyed by `decision_id` **as a string**, because JSON keys are strings. */
   standings: Record<string, Standing>;
-  /** §5.3's header, tallied by the núcleo, and never recomputed here. */
+  /** The header counts, tallied by the núcleo, and never recomputed here. */
   stamps: StampCounts;
   /**
    * What the triager said about each decision, keyed by `decision_id` **as a string**.
    *
    * Read here for exactly one thing: which of the never-stamped rows have been flagged, so this
-   * panel stops drawing them. They are §5.3's `J`, shown on the triage panel.
+   * panel stops drawing them. They are the `J` count, shown on the triage panel.
    */
   triage: Record<string, Held>;
   /**
-   * §5.3's `K nunca vistas` and `J à tua espera`, which are no longer `stamps.never` and
+   * The `K nunca vistas` and `J à tua espera`, which are no longer `stamps.never` and
    * `stamps.lapsed`.
    *
    * **The header would be wrong without this.** `J` is `lapsed + flagged` and `K` is
@@ -261,7 +261,7 @@ export function StampsPanel({
  * *unreadable* at once; this one line replaces 350 rows saying it.
  *
  * **Says *read it again*, because this is transient.** A project with no git repository at all
- * does not arrive here: that is §11's permanent case, and pile four says so.
+ * does not arrive here: that is the permanent case, and pile four says so.
  */
 function GitSilent() {
   return (
@@ -273,7 +273,7 @@ function GitSilent() {
 }
 
 /**
- * §11 and §4: nothing has been approved, so there is nothing to stamp.
+ * Nothing has been approved, so there is nothing to stamp.
  *
  * A row of zeros would read as a measurement, and nothing has been measured. The header above
  * still prints its four zeros (the núcleo's tally of an empty set); this says what that means.
@@ -287,7 +287,7 @@ function NothingApproved() {
 }
 
 /**
- * §10, on the day the map first opens: ~350 lines and not one of them stamped.
+ * On the day the map first opens: ~350 lines and not one of them stamped.
  *
  * Written so it cannot be read as a call to migrate: the backlog blocks nothing, so the sentence
  * says what is true and asks for nothing.
@@ -301,13 +301,13 @@ function DayOne({ never }: { never: number }) {
 }
 
 /**
- * The stamps that stopped being true, and the diff §7 promises.
+ * The stamps that stopped being true, and the diff shown on the row.
  *
  * First, because it is the only pile where the answer is a click. The paths are on the row so the
  * owner can see what moved.
  *
  * **"On your desk" and not "waiting on you".** The panel above on this screen already uses
- * "Waiting on you" for §4's unapproved pile; two near-identical headings with different meanings
+ * "Waiting on you" for the unapproved pile; two near-identical headings with different meanings
  * is the confusion this mode removes. Triager-flagged decisions are counted in this number but are
  * not stamps coming back, so nothing here may say "again".
  */
@@ -320,7 +320,7 @@ function OnYourDesk({
   projectId: string;
   rows: Stood<Extract<Standing, { state: "lapsed" }>>[];
   total: number;
-  /** The other half of §5.3's `J`, which this panel does not draw. */
+  /** The other half of the `J` count, which this panel does not draw. */
   flagged: number;
 }) {
   const { shown, hidden } = capped(rows);
@@ -413,7 +413,7 @@ function Moved({ label, paths }: { label: string; paths: string[] }) {
 }
 
 /**
- * §5.2's amber, and the note that is the whole of it.
+ * The amber verdict, and the note that is the whole of it.
  *
  * The note is text on the row, not a `title`, tooltip or disclosure: the value of this verdict is
  * converting a *didn't know* into a *knew*, and a note nobody reads is amber with extra steps.
@@ -453,16 +453,16 @@ function PartWay({
 /**
  * The decisions the owner abandoned, grouped by the document that has not caught up.
  *
- * §5.2: withdrawing is a statement, not a forgetting. This pile is the marked-for-updating half:
+ * Withdrawing is a statement, not a forgetting. This pile is the marked-for-updating half:
  * without it, withdrawing and deleting the line are the same gesture and the document goes on
  * lying unseen.
  *
  * **Grouped by `spec_slug` rather than listed flat**, because the work these rows imply is per
  * document.
  *
- * **It carries the controls even though nothing here asks to be stamped**: §7.1 says a withdrawal
- * never expires, but without the controls a mis-click has no way back. The store appends and §9.2
- * makes the current state the last row, so a later verdict supersedes this one.
+ * **It carries the controls even though nothing here asks to be stamped**: a withdrawal
+ * never expires, but without the controls a mis-click has no way back. The store appends and
+ * the current state is the last row, so a later verdict supersedes this one.
  */
 function Withdrawn({
   projectId,
@@ -516,8 +516,8 @@ function Withdrawn({
 /**
  * The greens that will never come back to ask, and the three different reasons they will not.
  *
- * §7 requires such a stamp be shown rather than enjoyed: a verdict nothing can falsify is §1's
- * false confidence.
+ * Such a stamp must be shown rather than enjoyed: a verdict nothing can falsify is false
+ * confidence.
  *
  * **Three groups and never one number, because the three cures differ and one of them is
  * *nothing*.** `untracked` names both of its causes and picks neither: git answers *no entry for
@@ -525,7 +525,7 @@ function Withdrawn({
  * them apart, so pointing at `.gitignore` would be a guess.
  *
  * **The controls are here too**, though the repairs (a citation, a git command, nothing) are not
- * verdicts: §6 gives the verdict to the owner alone, and there is nowhere else in this mode to
+ * verdicts: the verdict is the owner's alone, and there is nowhere else in this mode to
  * change one's mind.
  */
 function NeverExpires({
@@ -607,7 +607,7 @@ function Silence({
 /**
  * The greens whose anchor was matched by section number alone, and the ones that were not.
  *
- * §8: a `§` in a file is a number and nothing else; which document it points at is written down
+ * A `§` in a file is a number and nothing else; which document it points at is written down
  * nowhere. A green over such an anchor **does** expire (so it is not one of the silences above),
  * but against a guess, and it can be tripped by a file never about this decision.
  *
@@ -667,9 +667,9 @@ function Guessed({
 }
 
 /**
- * §10's debt: the lines nobody has given a verdict on.
+ * The debt: the lines nobody has given a verdict on.
  *
- * Last, and counted in full. It is meant to be large and uncomfortable, and blocks nothing (§10):
+ * Last, and counted in full. It is meant to be large and uncomfortable, and blocks nothing:
  * a pile to attack when the owner feels like it. The rows are capped because 350 of them is the
  * thousand-line plan again.
  */

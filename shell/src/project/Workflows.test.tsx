@@ -132,7 +132,7 @@ describe("the workflows mode", () => {
   });
 
   /**
-   * §6.3's guard: three exits, inline, and the middle one is the point.
+   * The guard: three exits, inline, and the middle one is the point.
    *
    * Most of the time what somebody wants is to improve the workflow rather than diverge from it.
    * Offering both side by side makes ejecting deliberate, and the panel is inline because a modal
@@ -216,7 +216,7 @@ describe("the workflows mode", () => {
   /**
    * The new machine: the pin travelled and the bundle did not.
    *
-   * §6.1's first named weakness. The page shows the origin the pin recorded, because being told
+   * The first named weakness. The page shows the origin the pin recorded, because being told
    * what is missing makes the state fixable rather than a mystery.
    */
   it("names where a missing bundle came from instead of showing nothing", async () => {

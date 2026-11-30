@@ -251,7 +251,7 @@ describe("the notifications view", () => {
       const base = daemon.apiFetch.getMockImplementation()!;
       daemon.apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
         if (path === "/channels") return channels();
-        // Channel mode (chunk 10) reads the channel's own policy; an empty one is enough here.
+        // Channel mode reads the channel's own policy; an empty one is enough here.
         if (path.startsWith("/notifications/policy?channel=")) {
           const empty = { families: [], kinds: [] };
           return { channel: "telegram", primary: true, default: empty, overrides: empty, resolved: empty };

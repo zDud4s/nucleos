@@ -308,7 +308,7 @@ describe("the project workspace", () => {
   });
 
   /**
-   * §12, from the top of the page. A reading nobody has taken must not be able
+   * From the top of the page. A reading nobody has taken must not be able
    * to impersonate a reading that came back fine — so the empty readings say so
    * in words, and the calm sentence claims nothing about them.
    */
@@ -563,7 +563,7 @@ describe("the project workspace", () => {
     expect(daemon.apiFetch.mock.calls.map(([path]) => String(path))).toContain(
       "/projects/nucleos/analytics?days=30",
     );
-    // A project's view has no quota (§9.8).
+    // A project's view has no quota.
     expect(screen.queryByRole("region", { name: "Quota" })).toBeNull();
   });
 

@@ -70,7 +70,7 @@ async function ask(spec: string, brain: "cloud" | "local") {
 describe("choosing what gets read, and by whom", () => {
   /**
    * By name and never by typing one. The owner is not expected to remember
-   * `2026-08-24-mapa-do-projeto-design`, and a text box would make a typo indistinguishable from a
+   * a spec's slug, and a text box would make a typo indistinguishable from a
    * document that is not there.
    */
   it("offers this project's specs by name, and offers both brains", async () => {

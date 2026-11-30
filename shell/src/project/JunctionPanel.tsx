@@ -8,9 +8,9 @@ import { Inset, SectionTitle, Tip } from "../ui";
  * The junction: the nodes that do not match.
  *
  * Leads with what nothing in the project claims, the only answer this map is **certain** about
- * (§5.1's *declared, with no code*).
+ * (*declared, with no code*).
  *
- * **The asymmetry is the design.** No citation says which document its `§` belongs to (§8), so
+ * **The asymmetry is the design.** No citation says which document its `§` belongs to, so
  * every *positive* join is a guess and comes back `ambiguous`; negatives are unaffected. So the
  * mismatches lead, and no ambiguous line is ever drawn as a confirmation.
  *
@@ -18,18 +18,18 @@ import { Inset, SectionTitle, Tip } from "../ui";
  * read here would put two answers to one question on one screen, free to disagree.
  *
  * **One control only.** Nothing here accepts or writes; a verdict is the owner's alone on its own
- * surface. The single button (§14, {@link OrphanCheck}) asks git a question on the rows of
+ * surface. The single button ({@link OrphanCheck}) asks git a question on the rows of
  * *declared, with no code*, because a deleted `§` comment lands a decision there looking like one
  * nobody implemented. It is asked per row and never on render, so opening this issues no request.
  *
- * **No percentage, no single score, no bar** (§12): a collapsed number manufactures false
+ * **No percentage, no single score, no bar**: a collapsed number manufactures false
  * confidence.
  */
 
 export interface JunctionPanelProps {
   junction: Junction;
   /**
-   * Whose history §14's guard asks about. Threaded down rather than read from a route: a second
+   * Whose history the orphan guard asks about. Threaded down rather than read from a route: a second
    * source for the project id would be a second answer to which project is on screen.
    */
   projectId: string;
@@ -115,7 +115,7 @@ export function JunctionPanel({ junction, projectId, modules }: JunctionPanelPro
 }
 
 /**
- * §11: a project with no specs, answered in words.
+ * A project with no specs, answered in words.
  *
  * Says what would make an intention layer exist rather than drawing an empty screen.
  *
@@ -136,7 +136,7 @@ function NoIntention() {
 }
 
 /**
- * §5.1's *declared, with no code*, and the headline of this panel.
+ * *Declared, with no code*, and the headline of this panel.
  *
  * **The one thing here the map is certain about.** Positive joins are guesses about which
  * document a bare `§` meant; if nothing names a section at all, nothing claims it under any
@@ -187,7 +187,7 @@ function Silent({ rows, projectId }: { rows: Anchored[]; projectId: string }) {
 }
 
 /**
- * Decisions whose code somebody wrote down, and whose `§` comment is gone (§14).
+ * Decisions whose code somebody wrote down, and whose `§` comment is gone.
  *
  * **This pile is the point of `map_anchors`.** Without it these rows sit in *declared, with no
  * code*, indistinguishable from a decision nobody implemented, though here an anchor was deleted.
@@ -257,14 +257,14 @@ function Unnumbered({ rows }: { rows: Anchored[] }) {
 }
 
 /**
- * §5.1's *code nobody asked for*: the pile that grows inside a plan nobody read to the end.
+ * *Code nobody asked for*: the pile that grows inside a plan nobody read to the end.
  *
  * Read off `unclaimed` and never off `declares`: a file holding a bare `§` with no number
  * gestures at a section it never names, and a module whose sibling test names what it proves is
  * claimed by that test.
  *
  * Drawn even when no decision has been approved, because this number is derived from the code
- * alone (§11 refuses the blank screen).
+ * alone, so it never shows a blank screen.
  */
 function Unclaimed({ paths, uncited }: { paths: string[]; uncited: number | null }) {
   if (paths.length === 0) {
@@ -316,7 +316,7 @@ function Unclaimed({ paths, uncited }: { paths: string[]; uncited: number | null
 /**
  * The joins that are only plausible, in two kinds that never share a sentence.
  *
- * §8: a `§` in a file is a number and nothing else, so a section named by code is a *candidate*
+ * A `§` in a file is a number and nothing else, so a section named by code is a *candidate*
  * for a decision, not a match.
  *
  * The other kind is a different doubt: the section is named only by files in a language this map
@@ -393,8 +393,8 @@ function Plausible({
 /**
  * What this panel cannot see, said rather than left to be assumed.
  *
- * §5.1 names four derived states and two of them mean *the triager looked*. A panel drawing
- * four would answer the triager's question and the junction's with one voice, which §5 forbids,
+ * There are four derived states and two of them mean *the triager looked*. A panel drawing
+ * four would answer the triager's question and the junction's with one voice, which must not happen,
  * so this panel draws two and points at the one that owns the other two.
  *
  * The second paragraph is read off the payload rather than asserted: `declared` is the only
@@ -462,7 +462,7 @@ function Line({
   /**
    * Whatever the pile this row belongs to hangs off it. A slot rather than a flag, so this does
    * not grow a branch per pile. `Unnumbered` deliberately passes nothing: its rows carry no
-   * section number, so §14's question cannot be put about them.
+   * section number, so the orphan question cannot be put about them.
    */
   children?: React.ReactNode;
 }) {

@@ -55,7 +55,7 @@ function anchored(overrides: Partial<Anchored> = {}): Anchored {
 interface Row {
   row: Anchored;
   standing: Standing;
-  /** Only ever set on a `never` row — triage describes nothing else (§10). */
+  /** Only ever set on a `never` row — triage describes nothing else. */
   judged?: Held["judgement"];
 }
 
@@ -95,7 +95,7 @@ function junction(decisions: Anchored[]): Junction {
 }
 
 /**
- * §5.3's header, **tallied from the standings the fixture actually holds** and never handed in.
+ * The header, **tallied from the standings the fixture actually holds** and never handed in.
  *
  * This mirrors `map_stamp::counts`, which the núcleo asserts reconciles —
  * `settled + partial + never + lapsed + withdrawn === decisions`, and `unwatched` is exactly the
@@ -125,7 +125,7 @@ function tally(standings: Record<string, Standing>): StampCounts {
 }
 
 /**
- * §5.3's `K` and `J` as `map_triage::reconcile` builds them, and never as a fixture's opinion.
+ * The `K` and `J` counts as `map_triage::reconcile` builds them, and never as a fixture's opinion.
  *
  * Every `never` decision falls in exactly one of `flagged`, `silenced` and `untriaged` in one pass;
  * `unseen` is the last two added up and `waiting` is `lapsed + flagged`. A free-form tally could let
@@ -175,9 +175,9 @@ function open(rows: Row[], options: { gitWouldNotAnswer?: boolean; refusal?: unk
 
 describe("the owner's verdict, and what became of it", () => {
   /**
-   * §5.3, and the whole of it: four numbers, in that order, in one sentence.
+   * The whole of the header: four numbers, in that order, in one sentence.
    *
-   * The `%` assertion is not decoration: §12 refuses coverage as a percentage. A bar or a ring is
+   * The `%` assertion is not decoration: coverage as a percentage is refused. A bar or a ring is
    * the same collapse with no digits, so those are checked too.
    */
   it("shows the four numbers of §5.3 and never a percentage", () => {
@@ -211,7 +211,7 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §5.3: `J` is `lapsed + flagged` and `K` is `never − flagged`. Counting a flagged decision in
+   * `J` is `lapsed + flagged` and `K` is `never − flagged`. Counting a flagged decision in
    * both would break the header's reconciliation.
    */
   it("counts a flagged decision on the desk and not in the debt", () => {
@@ -241,7 +241,7 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * **The line the triage feature turns on.** §5.1: a silence is not green, so it never leaves
+   * **The line the triage feature turns on.** A silence is not green, so it never leaves
    * `K` and the pile still draws it; otherwise a triager could drive the debt figure to zero.
    */
   it("does not shrink the debt when the triager silences, and still draws what it silenced", () => {
@@ -261,7 +261,7 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * A green that will never come back to ask is §1's false confidence, so the count is printed and
+   * A green that will never come back to ask is false confidence, so the count is printed and
    * the three reasons kept apart: a citation, a `.gitignore` line **or** a `git add` (nothing can
    * tell which), and nothing at all because it is not a defect.
    */
@@ -294,7 +294,7 @@ describe("the owner's verdict, and what became of it", () => {
       ),
     ).toBeTruthy();
 
-    // §11's case is not a fault and may not be worded as one.
+    // A project with no git repository is not a fault and may not be worded as one.
     expect(screen.getByText(/there is nothing to repair/)).toBeTruthy();
     // `untracked` has two causes and the map cannot tell them apart, so it may not send anybody
     // to one of them.
@@ -302,7 +302,7 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §8: a `§` in a file is a number and nothing else. A green over such an anchor does expire,
+   * A `§` in a file is a number and nothing else. A green over such an anchor does expire,
    * but against a guess, and it can be tripped by a file never about this decision.
    */
   it("separates a guessed anchor from a certain one, and says a guessed one may expire for an unrelated file", () => {
@@ -325,7 +325,7 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §5.2 makes the note the entire value of amber, so it is asserted to be text on the row and
+   * The note is the entire value of amber, so it is asserted to be text on the row and
    * **not** a `title`.
    */
   it("makes the amber note visible on the row rather than behind a hover", () => {
@@ -347,7 +347,7 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §7: the re-stamp judgement needs the paths, with the three kinds kept apart; a file that
+   * The re-stamp judgement needs the paths, with the three kinds kept apart; a file that
    * appeared asks a different question from one that changed.
    */
   it("names which files moved under a lapsed stamp", () => {
@@ -399,7 +399,7 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §5.2: withdrawing is a statement, not a forgetting, so the document that still claims the line
+   * Withdrawing is a statement, not a forgetting, so the document that still claims the line
    * has to be on screen beside it.
    */
   it("keeps a withdrawal visible and says which document still claims it", () => {
@@ -467,7 +467,7 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §10, day one: ~350 lines and not one stamp. §5.3 says the number is debt and meant to be
+   * Day one: ~350 lines and not one stamp. The number is debt and meant to be
    * uncomfortable, so the sentence says nothing is stamped and no more.
    */
   it("says plainly that nothing is stamped, on a project on day one", () => {
@@ -502,7 +502,7 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * `503` is git being busy, not the owner being wrong. §7.1: only the *está como quero* verdict
+   * `503` is git being busy, not the owner being wrong. Only the *está como quero* verdict
    * needs its anchor known, and a second attempt works. Copy reading as a failure would blame the
    * person who pressed the button.
    */
@@ -520,7 +520,7 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * §9.2 makes the current state the last row written, so a verdict is always revisable and the
+   * The current state is the last row written, so a verdict is always revisable and the
    * panel must offer *Mudei de ideias* on every row, or a mis-click looks permanent.
    */
   it("lets a verdict be revised, a withdrawal included", () => {
@@ -538,8 +538,8 @@ describe("the owner's verdict, and what became of it", () => {
   });
 
   /**
-   * The same, for a green whose anchor cannot move: nothing there asks to be re-stamped, but §6
-   * gives the verdict to the owner and the gesture may not be withheld.
+   * The same, for a green whose anchor cannot move: nothing there asks to be re-stamped, but
+   * the verdict is the owner's and the gesture may not be withheld.
    */
   it("lets a green with nothing to watch be re-stamped", () => {
     const row = anchored({ decision_id: 13, section: "§11 Projetos sem specs" });

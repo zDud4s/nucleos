@@ -254,7 +254,7 @@ describe("the number on a door", () => {
     await screen.findByText("2 files in 2 sides.");
     expect(screen.getByRole("button", { name: /^Junction/ }).textContent).toContain("12");
     // Two different questions and two different numbers: what is on your desk, and what a model
-    // asked for your eyes on. One chip carrying both would be the flattening §5 refuses.
+    // asked for your eyes on. One chip carrying both would be the flattening the design refuses.
     expect(screen.getByRole("button", { name: /^Stamps/ }).textContent).toContain("5");
     expect(screen.getByRole("button", { name: /^Triage/ }).textContent).toContain("3");
   });

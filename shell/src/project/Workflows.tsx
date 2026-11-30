@@ -52,14 +52,14 @@ import { useFocusOnMount, useInlinePanel, WorkflowChain, WorkflowGraph } from ".
 /**
  * The library, the pin, and how far the two have drifted apart.
  *
- * §6.1's model on one page: a bundle lives once in `~/.nucleos/workflows/`, a project keeps a pin
+ * The model on one page: a bundle lives once in `~/.nucleos/workflows/`, a project keeps a pin
  * naming one, and ejecting takes a copy that stops receiving updates. The canvas is drawn under the
  * workflow it pictures, and the question this page answers first is *which workflow is installed in
  * this project and is it out of date?*
  *
  * **Drift is stated, never implied.** The daemon serves both hashes when they disagree, so the page
  * says what was pinned and what is there now rather than asserting a difference nobody can check.
- * §6.1 names the freeze-in-silence as the weakness of this whole model; a line saying how long a
+ * The design names the freeze-in-silence as the weakness of this whole model; a line saying how long a
  * copy has been on its own is the smallest honest answer, and it keeps counting while the page is
  * open (`useNow`).
  */
@@ -379,7 +379,7 @@ function InstalledRow({
     kind: "update" | "follow" | "replace";
   } | null>(null);
 
-  // Where the origin actually IS on this machine, not the pin's `origin` coordinate. §6.3's second
+  // Where the origin actually IS on this machine, not the pin's `origin` coordinate. The second
   // exit needs the path, and there is nothing to open when the library lacks it (the `missing` case).
   const originPath =
     library.data?.find((bundle) => bundle.name === row.name && bundle.version === row.version)
@@ -682,13 +682,13 @@ function mutateWithConsent<V extends { consentDigest?: string }>(
 }
 
 /**
- * §6.3's guard, inline and never a modal.
+ * The guard, inline and never a modal.
  *
  * Three exits, and the middle one is the point: **most of the time what somebody wants is to
  * improve the workflow, not to diverge from it.** Offering both side by side makes ejecting a
  * deliberate choice, and the sentence says what is given up: future updates.
  *
- * Inline because §3.2 of the 2026-08-17 frontend spec forbids a modal for a question about
+ * Inline because the frontend design forbids a modal for a question about
  * something on the page. It takes focus on arrival and Escape closes it, handing focus back to
  * `eject` (see `useInlinePanel`).
  *
@@ -955,7 +955,7 @@ function LibraryRow({
 /**
  * The Estado mode's panel: what is installed, and whether anything about it needs looking at.
  *
- * Not the whole surface above. §4.5 asks for the installed workflow as a chain with the running
+ * Not the whole surface above. The design wants the installed workflow as a chain with the running
  * node lit; the chain needs the graph, so the answerable half is shown plus a line on what is
  * missing and why.
  */
