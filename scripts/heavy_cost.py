@@ -1022,7 +1022,9 @@ def dynamic_probe() -> dict | None:
         return None
 
 
-DEFAULT_SUITE_CAP = 3
+# Seen 2026-11-30 01:10: 9 full suites queued up to 55 min behind cap 3 with CPU at 20% and 28 GB
+# free. RAM admission (dynamic_fit) and the pressure guard still bound a 4th suite.
+DEFAULT_SUITE_CAP = 4
 
 
 def is_suite_class(cls) -> bool:
@@ -1038,7 +1040,7 @@ def is_suite_class(cls) -> bool:
 
 
 def suite_cap() -> int:
-    """Max concurrent full suites held (NUCLEOS_HEAVY_SUITE_CAP, default 3; 0 = off). Garbage or
+    """Max concurrent full suites held (NUCLEOS_HEAVY_SUITE_CAP, default 4; 0 = off). Garbage or
     negative takes the default."""
     try:
         v = int(os.environ.get("NUCLEOS_HEAVY_SUITE_CAP", ""))
