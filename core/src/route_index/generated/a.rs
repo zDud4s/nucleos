@@ -158,6 +158,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "update_agent",
     },
     RouteEntry {
+        method: "PUT",
+        path: "/agents/{id}/area",
+        purpose: "Put agent area.",
+        body: Body::Shapeless("AreaBody"),
+        handler: "put_agent_area",
+    },
+    RouteEntry {
         method: "GET",
         path: "/analytics",
         purpose: "Get analytics.",
@@ -261,6 +268,27 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Revoke api token.",
         body: Body::None,
         handler: "revoke_api_token",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/areas",
+        purpose: "List areas route.",
+        body: Body::None,
+        handler: "list_areas_route",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/areas",
+        purpose: "Create area route.",
+        body: Body::Shapeless("CreateAreaBody"),
+        handler: "create_area_route",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/areas/{slug}",
+        purpose: "Get area route.",
+        body: Body::None,
+        handler: "get_area_route",
     },
     RouteEntry {
         method: "POST",

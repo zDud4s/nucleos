@@ -220,6 +220,8 @@ pub(super) struct ApproveBody {
     pub(super) seat: Option<String>,
     /// Only a `refinement` approval reads it: `agent:<id>`, `team:<id>` or `project:<id>`.
     pub(super) scope: Option<String>,
+    /// Only a recruitment reads it: an existing area slug that overrides the proposed one.
+    pub(super) area: Option<String>,
 }
 
 pub(super) async fn post_proposal_approve(
@@ -234,6 +236,7 @@ pub(super) async fn post_proposal_approve(
             hire: body.hire,
             seat: body.seat,
             scope: body.scope,
+            area: body.area,
         },
         None => crate::proposals::ApproveInput::default(),
     };

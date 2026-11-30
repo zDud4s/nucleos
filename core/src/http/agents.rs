@@ -59,38 +59,86 @@ pub(super) struct AgentView {
     #[serde(flatten)]
     agent: agent::Agent,
     tool_policy: &'static str,
+    /// The agent's area slug; `From<Agent>` leaves it `None` and `with_area` fills it.
+    area: Option<String>,
 }
 
 impl From<agent::Agent> for AgentView {
     fn from(agent: agent::Agent) -> Self {
         let tool_policy = agent.tool_policy();
-        Self { agent, tool_policy }
+        Self {
+            agent,
+            tool_policy,
+            area: None,
+        }
+    }
+}
+
+impl AgentView {
+    fn with_area(mut self, area: Option<String>) -> Self {
+        self.area = area;
+        self
+    }
+}
+
+/// The agent as the API answers it, with its area read from the registry.
+async fn view_with_area(pool: &sqlx::SqlitePool, agent: agent::Agent) -> AgentView {
+    let area = match crate::area::area_of(pool, &agent.id).await {
+        Ok(area) => area,
+        Err(error) => {
+            tracing::warn!(agent_id = %agent.id, %error, "reading the agent's area failed");
+            None
+        }
+    };
+    AgentView::from(agent).with_area(area)
+}
+
+/// Puts a just-created or just-edited user agent into an area by its speciality, best effort: a
+/// failure leaves it area-less, as the startup sweep would have found it.
+async fn classify_new(pool: &sqlx::SqlitePool, id: &str) {
+    if let Err(error) = crate::area::classify::classify_user_agent(pool, id).await {
+        tracing::warn!(agent_id = %id, %error, "classifying the agent's area failed");
     }
 }
 
 pub(super) async fn list_agents(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<AgentView>>, StatusCode> {
-    agent::list(&state.pool)
+    let agents = agent::list(&state.pool).await.map_err(|error| {
+        tracing::warn!(%error, "listing agents failed");
+        agent_status(&error)
+    })?;
+    let mut areas = crate::area::areas_of_all(&state.pool)
         .await
-        .map(|agents| Json(agents.into_iter().map(AgentView::from).collect()))
-        .map_err(|error| {
-            tracing::warn!(%error, "listing agents failed");
-            agent_status(&error)
-        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "reading the agents' areas failed");
+            Default::default()
+        });
+    Ok(Json(
+        agents
+            .into_iter()
+            .map(|agent| {
+                let area = areas.remove(&agent.id);
+                AgentView::from(agent).with_area(area)
+            })
+            .collect(),
+    ))
 }
 
 pub(super) async fn create_agent(
     State(state): State<AppState>,
     Json(request): Json<agent::AgentRequest>,
 ) -> Result<Json<AgentView>, StatusCode> {
-    agent::create(&state.pool, request)
-        .await
-        .map(|created| Json(created.into()))
-        .map_err(|error| {
+    match agent::create(&state.pool, request).await {
+        Ok(created) => {
+            classify_new(&state.pool, &created.id).await;
+            Ok(Json(view_with_area(&state.pool, created).await))
+        }
+        Err(error) => {
             tracing::warn!(%error, "creating agent failed");
-            agent_status(&error)
-        })
+            Err(agent_status(&error))
+        }
+    }
 }
 
 pub(super) async fn get_agent(
@@ -98,7 +146,7 @@ pub(super) async fn get_agent(
     Path(id): Path<String>,
 ) -> Result<Json<AgentView>, StatusCode> {
     match agent::get(&state.pool, &id).await {
-        Ok(Some(found)) => Ok(Json(found.into())),
+        Ok(Some(found)) => Ok(Json(view_with_area(&state.pool, found).await)),
         Ok(None) => Err(StatusCode::NOT_FOUND),
         Err(error) => {
             tracing::warn!(agent_id = %id, %error, "reading agent failed");
@@ -112,13 +160,16 @@ pub(super) async fn update_agent(
     Path(id): Path<String>,
     Json(request): Json<agent::AgentRequest>,
 ) -> Result<Json<AgentView>, StatusCode> {
-    agent::update(&state.pool, &id, request)
-        .await
-        .map(|updated| Json(updated.into()))
-        .map_err(|error| {
+    match agent::update(&state.pool, &id, request).await {
+        Ok(updated) => {
+            classify_new(&state.pool, &updated.id).await;
+            Ok(Json(view_with_area(&state.pool, updated).await))
+        }
+        Err(error) => {
             tracing::warn!(agent_id = %id, %error, "updating agent failed");
-            agent_status(&error)
-        })
+            Err(agent_status(&error))
+        }
+    }
 }
 
 pub(super) async fn delete_agent(
@@ -420,6 +471,8 @@ pub(super) async fn preview_loadout(
         &crate::loadout::LoadoutInput {
             agent: Some(&body.agent_id),
             team,
+            // The area block is rendered by `area::block`, not by the generic brief.
+            area: None,
             project: body
                 .project_id
                 .as_deref()

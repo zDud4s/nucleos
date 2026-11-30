@@ -1,7 +1,8 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { READINESS_MIN_AGREE_PERCENT, READINESS_MIN_REVIEWED, RESOLVE_MIN_REVIEWED } from "../data/autopilot";
-import { previewPipeline, judgeResolveFixture, JUDGE_RESOLUTIONS, JUDGE_RESOLVE_STATUS, FEED, FEED_SEEN, FEED_TIMELINE, JUDGE_STATUS, JUDGE_VERDICTS, NOTES_GRAPH, CHANNELS, CHANNEL_IDENTITIES, CHANNEL_NOTIFY_POLICY, NOW, OWNER_NOTES, PAIRING_CODE, PAIRING_STATUS, answer, PROJECTS, SCOREBOARD, THEMES, VCS_REQUESTS } from "./daemon";
+import { AGENTS, AREA_LIST, previewPipeline, judgeResolveFixture, JUDGE_RESOLUTIONS, JUDGE_RESOLVE_STATUS, FEED, FEED_SEEN, FEED_TIMELINE, JUDGE_STATUS, JUDGE_VERDICTS, NOTES_GRAPH, CHANNELS, CHANNEL_IDENTITIES, CHANNEL_NOTIFY_POLICY, NOW, OWNER_NOTES, PAIRING_CODE, PAIRING_STATUS, answer, PROJECTS, SCOREBOARD, THEMES, VCS_REQUESTS } from "./daemon";
+import type { AreaView } from "../data/areas";
 import type { ThemeDetail, ThemeRow } from "../data/themes";
 import type { RelatedNote, TargetNote, WeeklyReview } from "../data/owner-notes";
 import { sidecarKeyOf } from "../data/system";
@@ -24,6 +25,23 @@ import { feedGravityOf, feedLaneOf } from "../ui";
  * a legitimate state — so the claim has to be made here, out loud.
  */
 describe("the preview fixtures", () => {
+  it("answers the areas routes with the typed fixtures", () => {
+    expect(AREA_LIST).toHaveLength(3);
+    expect(answer("/areas")).toBe(AREA_LIST);
+    const view = answer("/areas/coding") as AreaView;
+    const tagged = view.rows.find((row) => row.evidence !== null && row.evidence !== "");
+    expect(JSON.parse(tagged?.evidence ?? "[]")).toEqual([{ t: "run", id: 812 }]);
+    const counts = Object.fromEntries(AREA_LIST.map((a) => [a.slug, a.agents]));
+    const owned: Record<string, number> = {};
+    for (const a of AGENTS) if (a.area) owned[a.area] = (owned[a.area] ?? 0) + 1;
+    expect(counts).toEqual({ coding: owned.coding ?? 0, review: owned.review ?? 0, research: owned.research ?? 0 });
+    expect(view.rows.some((row) => row.trial)).toBe(true);
+    expect(view.rows.some((row) => !row.trial)).toBe(true);
+    expect(view.rows.filter((row) => row.trial && row.exam?.gain != null)).toHaveLength(1);
+    expect(answer("/agents/controller/area", { method: "PUT", body: "{}" })).toBeUndefined();
+    expect(answer("/areas/nope")).toBeNull();
+  });
+
   it("the pipeline answer fills every block, every window, with one project red in the global view", () => {
     for (const raw of ["7", "30", "90", null]) {
       const days = raw === null ? 30 : Number(raw);

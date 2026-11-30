@@ -35,7 +35,14 @@ async function openAgent(rows: Agent[], path: string, opts: Parameters<typeof ag
   const shared = daemonFetch(daemonState());
   const agents = agentsFetch(rows, opts);
   daemon.apiFetch.mockImplementation(async (route: string, init?: RequestInit) => {
-    if (route === "/agents" || route.startsWith("/agents/") || route === "/teams" || route.startsWith("/knowledge")) {
+    if (
+      route === "/agents" ||
+      route.startsWith("/agents/") ||
+      route === "/teams" ||
+      route === "/areas" ||
+      route.startsWith("/areas/") ||
+      route.startsWith("/knowledge")
+    ) {
       return agents(route, init);
     }
     return await shared(route, init);
@@ -68,6 +75,22 @@ describe("AgentDetail - the route", () => {
     expect(await screen.findByText("Not found")).toBeDefined();
     expect(screen.getByRole("link", { name: "← Agents" })).toBeDefined();
     expect(screen.queryByLabelText("Name")).toBeNull();
+  });
+});
+
+describe("AgentDetail - the area", () => {
+  it("the agent page has an Area field that follows the daemon", async () => {
+    const areas = [
+      { slug: "coding", display_name: "Coding", permanent: 0, trial: 0, agents: 0, study_in_flight: false, last_study_at: null },
+    ];
+    await openAgent([agent()], "/agents/copywriter", { areas });
+
+    const box = (await screen.findByRole("combobox", { name: "Area" })) as HTMLSelectElement;
+    await screen.findByRole("option", { name: "Coding" });
+    expect(box.value).toBe("");
+    fireEvent.change(box, { target: { value: "coding" } });
+
+    await waitFor(() => expect((screen.getByRole("combobox", { name: "Area" }) as HTMLSelectElement).value).toBe("coding"));
   });
 });
 

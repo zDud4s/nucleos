@@ -152,4 +152,17 @@ describe("scopeKey", () => {
     const obs = known({ scope_kind: "observation", scope_id: "api:chat:5", status: "observed" });
     expect(scopeKey(obs)).toBe("observations");
   });
+
+  it("an area row has its own scope key, distinct from a project with the same id", () => {
+    const area = known({ scope_kind: "area", scope_id: "coding" });
+    expect(scopeKey(area)).toBe("area:coding");
+    expect(scopeKey(area)).not.toBe(scopeKey(known({ scope_kind: "project", scope_id: "coding" })));
+  });
+
+  it("an area row passes scope all and its own area scope, not a project's", () => {
+    const items = toItems([], [known({ scope_kind: "area", scope_id: "coding" })]);
+    expect(filterItems(items, ALL)).toHaveLength(1);
+    expect(filterItems(items, { ...ALL, scope: "area:coding" })).toHaveLength(1);
+    expect(filterItems(items, { ...ALL, scope: "coding" })).toHaveLength(0);
+  });
 });
