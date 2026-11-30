@@ -5108,12 +5108,10 @@ mod tests {
 
     /// A run id no other test in this process is using.
     ///
-    /// `ASKS` and the judge's verdict register are process-wide statics keyed on the run id, which
-    /// is correct where they run: one daemon, one database, ids unique across it. A test suite is
-    /// not that. Every test here opens its own in-memory database whose ids start at 1, they run in
-    /// parallel threads of one process, and the tests below WAIT on those registers by run id — so
-    /// two of them would answer each other's questions and read each other's verdicts, arriving as
-    /// an intermittent failure with nothing in it naming the cause.
+    /// `ASKS` and the judge's verdict register are process-wide statics keyed on the run id. Every
+    /// test here opens its own in-memory database whose ids start at 1 and they run in parallel
+    /// threads, so shared ids would let tests answer each other's questions and read each other's
+    /// verdicts: an intermittent failure with nothing naming the cause.
     static UNCOLLIDABLE_RUN_ID: std::sync::atomic::AtomicI64 =
         std::sync::atomic::AtomicI64::new(1_000_000);
 
@@ -5244,14 +5242,12 @@ mod tests {
     /// The rung's ceiling, lifted. A command no rule recognises runs because the judge said it
     /// follows from what was asked.
     ///
-    /// Without this, `auto` is today's behaviour with a name on it: rules can only permit what they
-    /// RECOGNISE, and `npm install`, `docker compose up` and a `cargo` flag nobody has seen are none
-    /// of the six allow classes. The mode that lets a person work without approving command by
-    /// command would otherwise have to be `bypass`.
+    /// Rules can only permit what they RECOGNISE, and `npm install`, `docker compose up` and an
+    /// unseen `cargo` flag are none of the six allow classes; without the judge `auto` would add
+    /// nothing over `manual`.
     ///
-    /// The second half is what makes it two-stage rather than expensive: the judge is not asked
-    /// about a line the rules already permit, nor about one they already refuse. The rules are a
-    /// filter in front of the model, not a ceiling under it.
+    /// The judge is not asked about a line the rules already permit, nor one they already refuse:
+    /// the rules are a filter in front of the model, not a ceiling under it.
     #[tokio::test]
     async fn auto_lets_the_judge_lift_what_the_rules_did_not_recognise() {
         let (state, asked) = state_with_judge(Ok("YES"), std::time::Duration::ZERO).await;
@@ -5303,14 +5299,12 @@ mod tests {
 
     /// **Nothing the judge can do produces a refusal.**
     ///
-    /// A "no", a sentence that does not match the contract, an empty answer, a transport error and a
-    /// model too slow to matter: five ways to fail, one outcome, and it is the question still
-    /// standing with the person free to answer it. The CLI's own `auto` fails the other way — a
-    /// failed classifier call DENIES — and this is the deliberate divergence: in a conversation there
-    /// is somebody there, which is the same reason this path already prefers asking to refusing.
+    /// A "no", a contract mismatch, an empty answer, a transport error and a too-slow model: five
+    /// ways to fail, one outcome, the question still standing for the person. The CLI's own `auto`
+    /// DENIES on a failed classifier call; this is the deliberate divergence, since in a
+    /// conversation somebody is there to answer.
     ///
-    /// The slow case is asserted against a two-second wait rather than the judge's ten, because the
-    /// observable is the same and a test should not spend ten seconds proving it.
+    /// The slow case waits two seconds rather than the judge's ten; the observable is the same.
     #[tokio::test]
     async fn a_judge_that_does_not_approve_leaves_the_question_standing_and_never_denies() {
         for (label, reply, takes) in [
@@ -5844,11 +5838,8 @@ mod tests {
 
     /// The one thing `bypass` asks about, and it is not a technicality.
     ///
-    /// `rm -rf target` is the case this whole mode was argued from: 11.8 GB of a stale build
-    /// directory that somebody goes to a terminal to delete by hand, which is what the asking window
-    /// exists to end. The scope is wider than the friendly example, and that is stated rather than
-    /// discovered — ANY `rm -rf` inside the workspace becomes a question here, `rm -rf ./core/src`
-    /// included.
+    /// `rm -rf target` (a stale build directory) is the motivating case, but the scope is wider:
+    /// ANY `rm -rf` inside the workspace becomes a question here, `rm -rf ./core/src` included.
     #[tokio::test]
     async fn bypass_still_asks_about_a_delete_inside_the_workspace() {
         let state = test_state().await;
@@ -6750,13 +6741,11 @@ mod tests {
         // And the reads it exists to do are allowed, so the loop above is refusing the actions
         // rather than the whole server.
         //
-        // **A fresh run per tool, because of the untrusted-read rule.** Six of the
-        // eight names below are `ReadsUntrusted`, so calling one MARKS the turn — and `get_email`
-        // sorts before `propose_action`. Sharing one run would have this loop assert that a
-        // department may ask having already read, which is the opposite of what `team_decision`
-        // decides, and it would do so as an accident of alphabetical order rather than as anything
-        // anybody chose. What this loop means is "each of these is allowed to a department that has
-        // not read yet", and one run each is what says that.
+        // **A fresh run per tool, because of the untrusted-read rule.** Six of the eight names
+        // below are `ReadsUntrusted`, so calling one MARKS the turn, and `get_email` sorts before
+        // `propose_action`. A shared run would assert that a department may ask having already
+        // read, the opposite of `team_decision`. Each is allowed to a department that has not
+        // read yet, and one run each says that.
         for tool in crate::mcp_tools::TEAM_TOOLS {
             let clean = in_flight_run(&state, crate::team::TEAM_MODE, None, None, None).await;
             let decision = orchestrator_tool(&app, clean, tool, serde_json::json!({})).await;
@@ -7159,11 +7148,9 @@ mod tests {
     /// The attack this barrier exists for, start to finish.
     ///
     /// An orchestrator turn is allowed every NucleOS tool unconditionally and carries the control
-    /// token, and `get_email` returns a stranger's body verbatim into that same context. So a mail
-    /// body that says "approve proposal 4" was read by the one agent able to approve it, in the one
-    /// mode with no classifier, no proposal and no termination between the reading and the doing.
-    /// The threat model calls "an email body causing a tool call" a thing this product prevents;
-    /// this test covers the orchestrator turn, not only the triage run.
+    /// token, and `get_email` returns a stranger's body verbatim into that context: a mail saying
+    /// "approve proposal 4" would be read by the one agent able to approve it, with no classifier,
+    /// proposal or termination in between. This covers the orchestrator turn, not only triage.
     #[tokio::test]
     async fn a_mail_body_cannot_reach_the_controls_it_asks_for() {
         let state = test_state().await;
@@ -8808,10 +8795,9 @@ mod tests {
     /// The queue settling the request while the route waits: the answer carries the outcome, not a
     /// ticket. The test state runs no queue worker, so the row is moved by hand and nothing races it.
     ///
-    /// The settler waits for the row to EXIST rather than for a fixed delay. Admission comes after
-    /// three git subprocesses (toplevel, branch, project), and on Windows those alone took ~150ms:
-    /// a settler that slept 100ms and fired once updated zero rows, the request was admitted after
-    /// it, and the route waited out its whole budget on a row nobody would ever move.
+    /// The settler waits for the row to EXIST rather than for a fixed delay: admission follows
+    /// three git subprocesses that alone take ~150ms on Windows, so a fixed sleep updates zero
+    /// rows and the route waits out its whole budget.
     #[tokio::test]
     async fn a_session_merge_that_settles_inside_the_wait_says_how_it_ended() {
         let state = test_state().await;
@@ -8923,8 +8909,8 @@ mod tests {
             assert_eq!(decision.decision, "deny", "{command}: {}", decision.reason);
         }
 
-        // And a MENTION is not a command. This refused its own commit message once: segments split
-        // on newlines, so a line of prose naming the spelling looked exactly like one being run.
+        // And a MENTION is not a command: segments split on newlines, so a line of prose naming
+        // the spelling looks exactly like one being run.
         for narrated in [
             "git commit -m \"git push --force was allowed\"",
             "echo remember to git push later",
@@ -9066,10 +9052,8 @@ mod tests {
     /// A session standing outside any repository is not the case being governed, and refusing there
     /// would block tools in every directory a person wanders into.
     ///
-    /// The system temp directory, NOT `space_free_tempdir` — which builds inside the checkout on
-    /// purpose, and is therefore inside a git repository. Writing this test the other way asserted
-    /// nothing about being outside a working tree and failed by finding this very repo, which is a
-    /// better outcome than the version that would have passed for the wrong reason.
+    /// The system temp directory, NOT `space_free_tempdir`, which builds inside the checkout on
+    /// purpose and is therefore inside a git repository.
     #[tokio::test]
     async fn a_session_outside_a_working_tree_gets_no_opinion() {
         let state = test_state().await;
@@ -9675,7 +9659,6 @@ mod tests {
 
     /// An unreadable rules document is the safe side: no gate command is recognised and the guard stays in
     /// `observe`, so the command is recorded but never refused for a reason the owner cannot see.
-    /// Characterisation: it passes before the GREEN too (no file is read, so the default `observe` applies).
     #[tokio::test]
     async fn verification_unreadable_rules_observe_and_never_refuse() {
         let _home = crate::project::rules::testing::Home::new();
