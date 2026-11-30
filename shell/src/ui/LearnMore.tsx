@@ -30,7 +30,9 @@ export function LearnMore({ page }: LearnMoreProps) {
   const url = docsUrl(page, resolveTheme());
   if (!inTauri()) {
     return (
-      <a className="ui-learn-more" href={url} target="_blank" rel="noopener noreferrer">
+      <a
+        className="ui-button ui-button-link ui-learn-more"
+        href={url} target="_blank" rel="noopener noreferrer">
         Learn more
       </a>
     );

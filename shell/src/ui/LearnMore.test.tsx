@@ -66,6 +66,13 @@ describe("LearnMore", () => {
     expect(link.getAttribute("href")).toBe("/docs/use/x/?theme=dark");
   });
 
+  it("wears the same link classes as the desktop button", async () => {
+    bundled('{"docs":1}');
+    render(<LearnMore page="use/x/" />);
+    const link = await screen.findByText("Learn more");
+    expect(link.className).toBe("ui-button ui-button-link ui-learn-more");
+  });
+
   it("carries the light theme when the shell is light", async () => {
     localStorage.setItem("nucleos.theme", "light");
     bundled('{"docs":1}');

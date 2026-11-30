@@ -2,10 +2,11 @@
 //! the frontend assets by `shell/scripts/stage-docs.mjs`).
 //!
 //! The docs can never sit in an iframe (the shell CSP says `frame-ancestors 'none'`) and must not
-//! replace the main window, so "Learn more" asks for a window of their own. That window holds **no
-//! capability file**: no `capabilities/*.json` names the label below, so the page has no IPC at
-//! all, and `open_docs` itself is an app command, which this app (no ACL manifest of its own, see
-//! `lib.rs`) needs no permission for.
+//! replace the main window, so "Learn more" asks for a window of their own. That window gets **no
+//! IPC**, by two mechanisms: no `capabilities/*.json` names the label below (so plugin commands
+//! are denied), and, because this app has no ACL manifest of its own (see `lib.rs`) and Tauri does
+//! not ACL-check app commands, the invoke handler in `lib.rs` rejects every call whose webview is
+//! this one (`ipc_allowed_for`).
 
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
@@ -16,6 +17,11 @@ pub const LABEL: &str = "docs";
 const WIDTH: f64 = 1000.0;
 const HEIGHT: f64 = 800.0;
 
+/// Whether the webview labelled `label` may call app commands: every one but the docs window.
+pub fn ipc_allowed_for(label: &str) -> bool {
+    label != LABEL
+}
+
 /// Whether `url` is a path into the bundled docs: it starts with `/docs/` and cannot climb out of
 /// it or name another origin. The shell sends `/docs/<page>?theme=<theme>`.
 fn docs_path_ok(url: &str) -> bool {
@@ -24,6 +30,7 @@ fn docs_path_ok(url: &str) -> bool {
         && !url.contains("//")
         && !url.contains(':')
         && !url.contains('\\')
+        && !url.contains('%')
         && !url.chars().any(char::is_control)
 }
 
@@ -84,10 +91,19 @@ mod tests {
             "/docs",
             "/docs//evil.example/",
             "/docs/a:b",
+            "/docs/%2e%2e/x",
+            "/docs/a%2Fb",
             "",
         ] {
             assert!(!docs_path_ok(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_the_docs_webview_is_denied_ipc() {
+        assert!(!ipc_allowed_for(LABEL));
+        assert!(ipc_allowed_for("main"));
+        assert!(ipc_allowed_for("quick-capture"));
     }
 
     /// The docs window gets no IPC: no capability may be scoped to it, by name or by glob.

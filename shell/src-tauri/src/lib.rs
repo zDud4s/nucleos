@@ -273,7 +273,7 @@ pub fn run() {
                 _ => {}
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(docs_guarded(tauri::generate_handler![
             get_daemon_token,
             machines::machine_pair,
             machines::machine_fetch,
@@ -304,10 +304,24 @@ pub fn run() {
             browser_bind::browser_tab_bind,
             browser_bind::browser_tab_unbind,
             browser_bind::browser_owner_cdp,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(on_run_event);
+}
+
+/// Wraps the app's invoke handler so the docs window can call no command: Tauri does not ACL-check
+/// app commands when the app has no manifest, so the refusal is made here.
+fn docs_guarded<R: tauri::Runtime>(
+    handler: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if !docs_window::ipc_allowed_for(invoke.message.webview_ref().label()) {
+            invoke.resolver.reject("the docs window has no IPC");
+            return true;
+        }
+        handler(invoke)
+    }
 }
 
 /// The dock icon: macOS reports a click on it as Reopen, and before this a hidden window stayed hidden.
