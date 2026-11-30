@@ -107,6 +107,9 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     # `sandbox::win` (phase 3a): `CreateDesktopW` is gated on it too, for its `DEVMODEW` parameter.
     "Win32_Graphics_Gdi",
+    # `sandbox::win::accounts` (phase 3a-install): `NetUserAdd`/`NetUserDel`/`NetUserSetInfo` create
+    # and remove the pool's local accounts.
+    "Win32_NetworkManagement_NetManagement",
     # `sandbox::win` (phase 3a): the private desktop's DACL and the unit's security descriptors.
     "Win32_Security",
     "Win32_Security_Authorization",

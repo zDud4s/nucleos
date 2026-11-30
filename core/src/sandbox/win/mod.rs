@@ -3,6 +3,9 @@
 //! Declared from `sandbox.rs` behind `#[cfg(windows)]`.
 #![allow(dead_code)]
 
+pub mod accounts;
 pub mod desktop;
+pub mod install;
 pub mod job;
 pub mod launch;
+pub mod registry;
