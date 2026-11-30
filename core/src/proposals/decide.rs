@@ -99,6 +99,8 @@ pub struct ApproveInput {
     pub seat: Option<String>,
     /// Only a `refinement` approval reads it: `agent:<id>`, `team:<id>` or `project:<id>`.
     pub scope: Option<String>,
+    /// Only a recruitment reads it: an existing area slug that overrides the proposed one.
+    pub area: Option<String>,
 }
 
 /// Approves proposal `id`.
@@ -119,7 +121,7 @@ pub async fn approve(state: &AppState, id: i64, input: ApproveInput) -> Result<V
         "calendar-event" => approve_calendar_event(state, id).await,
         "github-action" => approve_github_action(state, id).await,
         "fleet-exclusion" => approve_fleet_exclusion(state, id).await,
-        "agent-recruit" => approve_agent_recruit(state, id, input.hire).await,
+        "agent-recruit" => approve_agent_recruit(state, id, input.hire, input.area).await,
         "team-action" => approve_team_action(state, id).await,
         "browser-wheel" => approve_browser_wheel(state.clone(), id, input.seat).await,
         _ => approve_action_approval(state, id, &proposal).await,
@@ -658,16 +660,18 @@ async fn approve_agent_recruit(
     state: &AppState,
     id: i64,
     edited: Option<crate::agent::AgentRequest>,
+    area: Option<String>,
 ) -> Result<Value, DecideError> {
     // The only kind that grows the house rather than releasing something: approving writes an
     // `agents` row and a `team_members` row in one transaction with the decision. Uncancellable so
     // a dropped request cannot leave an agent hired into a team nobody agreed to.
     use crate::team::HireError;
     let state = state.clone();
-    let hired =
-        uncancellable(async move { crate::team::approve_recruit(&state.pool, id, edited).await })
-            .await
-            .map_err(|_| DecideError::Internal("the approval task did not finish".to_owned()))?;
+    let hired = uncancellable(async move {
+        crate::team::approve_recruit_in_area(&state.pool, id, edited, area.as_deref()).await
+    })
+    .await
+    .map_err(|_| DecideError::Internal("the approval task did not finish".to_owned()))?;
     match hired {
         Ok(agent_id) => Ok(json!({ "agent_id": agent_id })),
         Err(HireError::NotFound) => Err(DecideError::NotFound),

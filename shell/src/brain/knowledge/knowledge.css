@@ -306,3 +306,66 @@
 .learned-waiting {
   font-size: var(--text-xs);
 }
+
+/* The Brain's per-area library: the chooser bar and the figures of a row. */
+.areas-view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.areas-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.areas-studying,
+.areas-last-study {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.areas-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.areas-value {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.areas-value dt {
+  color: var(--text-faint);
+}
+
+.areas-value dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.areas-evidence {
+  margin: var(--space-1) 0 0;
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.areas-create {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.areas-actions {
+  display: flex;
+  gap: 4px;
+}

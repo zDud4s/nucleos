@@ -1,5 +1,6 @@
 import { ApiRefusal } from "../data/client";
 import type { Agent, Employer } from "../data/agents";
+import type { AreaSummary } from "../data/areas";
 import { knowledgeAnswer } from "../brain/knowledge/test-helpers";
 import type { Known } from "../data/knowledge";
 
@@ -38,6 +39,7 @@ export function agentsFetch(
   rows: Agent[],
   opts: {
     teams?: Employer[];
+    areas?: AreaSummary[];
     knowledge?: Known[];
     onCreate?: (body: Record<string, unknown>) => unknown;
     onUpdate?: (id: string, body: Record<string, unknown>) => unknown;
@@ -55,6 +57,14 @@ export function agentsFetch(
   */
   return async (path, init) => {
     if (path === "/teams") return (opts.teams ?? []).map((row) => ({ ...row }));
+    if (path === "/areas") return (opts.areas ?? []).map((row) => ({ ...row }));
+    const areaMatch = /^\/agents\/([^/]+)\/area$/.exec(path);
+    if (areaMatch !== null && init?.method === "PUT") {
+      const row = rows.find((candidate) => candidate.id === decodeURIComponent(areaMatch[1]));
+      if (row === undefined) throw new ApiRefusal(404, "not_found", "");
+      row.area = (JSON.parse(init.body as string) as { area: string | null }).area;
+      return undefined;
+    }
     const listed = knowledgeAnswer(path, opts.knowledge ?? []);
     if (listed !== undefined) return listed.map((row) => ({ ...row }));
 

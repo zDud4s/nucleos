@@ -1,0 +1,296 @@
+//! Areas: the registry of fields of work an agent can belong to, and the principles learnt per
+//! area (scope `area:<slug>` in `knowledge`). This module is the registry API; the study, exam and
+//! prompt-block parts live in submodules.
+
+use std::collections::HashMap;
+
+use sqlx::SqlitePool;
+
+pub mod admission;
+pub mod agent_run;
+pub mod block;
+pub mod classify;
+pub mod exam;
+pub mod study;
+pub mod study_trigger;
+pub mod views;
+
+/// Exam gain of the knowledge row aliased `k`: mean(score `with`) - mean(score `without`) of its
+/// newest round that has both conditions; NULL when it has none (callers COALESCE to 0). Shared by
+/// `block` and the views; interpolated into SQL, so it must stay a constant.
+pub(crate) const GAIN_SQL: &str = "(SELECT AVG(CASE WHEN r.condition = 'with' THEN r.score END)
+        - AVG(CASE WHEN r.condition = 'without' THEN r.score END)
+   FROM area_exam_results r
+   WHERE r.knowledge_id = k.id
+     AND r.round = (SELECT MAX(w.round) FROM area_exam_results w
+                    WHERE w.knowledge_id = k.id AND w.condition = 'with'
+                      AND w.round IN (SELECT x.round FROM area_exam_results x
+                                      WHERE x.knowledge_id = k.id AND x.condition = 'without')))";
+
+/// Permanent principles shown in full in an agent's prompt block.
+pub const AREA_TOP_N: usize = 8;
+/// Character budget of the permanent part of the block.
+pub const AREA_TOP_CHARS: usize = 2000;
+/// Each principle's body is cut to this many characters in the block.
+pub const AREA_PRINCIPLE_CHARS: usize = 280;
+/// Trial lines always in the prompt (own cap, outside `AREA_TOP_CHARS`).
+pub const AREA_TRIAL_LINES: usize = 3;
+/// Max trial rows in flight per area (R7.1).
+pub const AREA_TRIAL_CAP: i64 = 3;
+/// `AreaCandidate.source` of a row written from the seed material.
+pub const SEED_SOURCE: &str = "seed";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AreaRow {
+    pub slug: String,
+    pub display_name: String,
+    pub last_study_at: Option<String>,
+    pub study_in_flight: bool,
+    pub created_at: String,
+}
+
+type AreaTuple = (String, String, Option<String>, i64, String);
+
+fn area_row(t: AreaTuple) -> AreaRow {
+    AreaRow {
+        slug: t.0,
+        display_name: t.1,
+        last_study_at: t.2,
+        study_in_flight: t.3 != 0,
+        created_at: t.4,
+    }
+}
+
+/// The agent's area, `None` for an unknown agent, a NULL area, or a slug with no `areas` row.
+pub async fn area_of(pool: &SqlitePool, agent_id: &str) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT r.slug FROM agents a JOIN areas r ON r.slug = a.area WHERE a.id = ?",
+    )
+    .bind(agent_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn list_areas(pool: &SqlitePool) -> sqlx::Result<Vec<AreaRow>> {
+    let rows = sqlx::query_as::<_, AreaTuple>(
+        "SELECT slug, display_name, last_study_at, study_in_flight, created_at
+         FROM areas ORDER BY slug",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(area_row).collect())
+}
+
+pub async fn get_area(pool: &SqlitePool, slug: &str) -> sqlx::Result<Option<AreaRow>> {
+    Ok(sqlx::query_as::<_, AreaTuple>(
+        "SELECT slug, display_name, last_study_at, study_in_flight, created_at
+         FROM areas WHERE slug = ?",
+    )
+    .bind(slug)
+    .fetch_optional(pool)
+    .await?
+    .map(area_row))
+}
+
+/// Inserts the area if absent. Returns true when it was created.
+pub async fn ensure_area(pool: &SqlitePool, slug: &str, display_name: &str) -> sqlx::Result<bool> {
+    let mut connection = pool.acquire().await?;
+    ensure_area_in(&mut connection, slug, display_name).await
+}
+
+/// `ensure_area` on a caller's connection, so a transaction can create the area and use it atomically.
+pub async fn ensure_area_in(
+    connection: &mut sqlx::SqliteConnection,
+    slug: &str,
+    display_name: &str,
+) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "INSERT OR IGNORE INTO areas (slug, display_name, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(slug)
+    .bind(display_name)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(connection)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Lowercase `[a-z0-9-]`, 2..=40 characters; `None` when nothing usable is left.
+pub fn normalise_slug(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in raw.trim().to_lowercase().chars() {
+        let c = if c == ' ' || c == '_' { '-' } else { c };
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if c == '-' && !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let slug = out.trim_matches('-');
+    (2..=40)
+        .contains(&slug.chars().count())
+        .then(|| slug.to_string())
+}
+
+/// The similarity at which two area names count as the same area: the embedding model's
+/// "same" threshold, the one the knowledge dedup uses.
+pub fn dedup_threshold(model: &str) -> f32 {
+    crate::embed::Thresholds::for_model(model).sim_same
+}
+
+/// The embedding gate of R1.4 with the installed embedder.
+pub async fn nearest_existing_area(
+    pool: &SqlitePool,
+    candidate: &str,
+) -> sqlx::Result<Option<String>> {
+    let embedder = crate::embed::installed();
+    nearest_existing_area_with(pool, embedder.as_deref(), candidate).await
+}
+
+/// `Ok(Some(slug))` when an existing area's `"{display_name} ({slug})"` embeds at or above the
+/// dedup threshold of the candidate. No embedder or an embed error fails open to `Ok(None)`.
+pub async fn nearest_existing_area_with(
+    pool: &SqlitePool,
+    embedder: Option<&dyn crate::embed::Embedder>,
+    candidate: &str,
+) -> sqlx::Result<Option<String>> {
+    let Some(embedder) = embedder else {
+        return Ok(None);
+    };
+    let areas = list_areas(pool).await?;
+    if areas.is_empty() {
+        return Ok(None);
+    }
+    let mut texts = vec![candidate.to_string()];
+    texts.extend(
+        areas
+            .iter()
+            .map(|a| format!("{} ({})", a.display_name, a.slug)),
+    );
+    let vectors = match embedder.embed_many(&texts).await {
+        Ok(v) if v.len() == texts.len() => v,
+        Ok(_) => {
+            tracing::warn!("area dedup: embedder returned the wrong number of vectors");
+            return Ok(None);
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "area dedup: embedding failed, the slug is taken as new");
+            return Ok(None);
+        }
+    };
+    let threshold = dedup_threshold(embedder.model());
+    let mut best: Option<(f32, &str)> = None;
+    for (area, vector) in areas.iter().zip(&vectors[1..]) {
+        let Some(sim) = crate::embed::cosine(&vectors[0], vector) else {
+            continue;
+        };
+        if sim >= threshold && best.is_none_or(|(b, _)| sim > b) {
+            best = Some((sim, area.slug.as_str()));
+        }
+    }
+    Ok(best.map(|(_, slug)| slug.to_string()))
+}
+
+#[derive(Debug)]
+pub enum SetAreaError {
+    NoSuchAgent,
+    NoSuchArea,
+    Db(sqlx::Error),
+}
+
+impl From<sqlx::Error> for SetAreaError {
+    fn from(e: sqlx::Error) -> Self {
+        SetAreaError::Db(e)
+    }
+}
+
+/// Sets (or, with `None`, clears) an agent's area. `Some` needs an existing area and agent.
+pub async fn set_agent_area(
+    pool: &SqlitePool,
+    agent_id: &str,
+    slug: Option<&str>,
+) -> Result<(), SetAreaError> {
+    if let Some(slug) = slug
+        && get_area(pool, slug).await?.is_none()
+    {
+        return Err(SetAreaError::NoSuchArea);
+    }
+    let done = sqlx::query("UPDATE agents SET area = ? WHERE id = ?")
+        .bind(slug)
+        .bind(agent_id)
+        .execute(pool)
+        .await?;
+    if done.rows_affected() == 0 {
+        return Err(SetAreaError::NoSuchAgent);
+    }
+    Ok(())
+}
+
+/// Agents whose `area` is `slug`, ids only.
+pub async fn agents_in_area(pool: &SqlitePool, slug: &str) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar("SELECT id FROM agents WHERE area = ? ORDER BY id")
+        .bind(slug)
+        .fetch_all(pool)
+        .await
+}
+
+/// Count of active, trial=0 rows in scope `area:<slug>`.
+pub async fn permanent_count(pool: &SqlitePool, slug: &str) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge
+         WHERE scope_kind = 'area' AND scope_id = ? AND status = 'active' AND trial = 0",
+    )
+    .bind(slug)
+    .fetch_one(pool)
+    .await
+}
+
+/// Active trial=1 rows in scope `area:<slug>`.
+pub async fn trial_rows(pool: &SqlitePool, slug: &str) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge
+         WHERE scope_kind = 'area' AND scope_id = ? AND status = 'active' AND trial = 1",
+    )
+    .bind(slug)
+    .fetch_one(pool)
+    .await
+}
+
+/// The area a shipped package's agents start in.
+pub fn package_area(package_name: &str) -> Option<&'static str> {
+    match package_name {
+        "coder" => Some("coding"),
+        "reviewer" => Some("review"),
+        "researcher" => Some("research"),
+        _ => None,
+    }
+}
+
+/// Gives a freshly installed package agent its area, only while it has none.
+pub async fn set_package_area(
+    pool: &SqlitePool,
+    agent_id: &str,
+    package_name: &str,
+) -> sqlx::Result<()> {
+    let Some(area) = package_area(package_name) else {
+        return Ok(());
+    };
+    sqlx::query("UPDATE agents SET area = ? WHERE id = ? AND area IS NULL")
+        .bind(area)
+        .bind(agent_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Agent id -> area, for every agent that has one.
+pub async fn areas_of_all(pool: &SqlitePool) -> sqlx::Result<HashMap<String, String>> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, area FROM agents WHERE area IS NOT NULL")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests;

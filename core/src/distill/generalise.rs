@@ -202,7 +202,7 @@ paths it concerns). Write only what the rows share; never invent. Never quote th
 answer when the rows only look alike.";
 
 /// The JSON schema of the answer: at most one lesson.
-fn lesson_format() -> serde_json::Value {
+pub(super) fn lesson_format() -> serde_json::Value {
     serde_json::json!({
         "type": "array",
         "maxItems": 1,

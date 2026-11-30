@@ -655,7 +655,7 @@ mod tests {
             assert!(CAUSES.contains(&cause), "{wire} is not in CAUSES");
             assert!(TREE_CAUSES.contains(&cause), "{wire} is not in TREE_CAUSES");
         }
-        assert_eq!(CAUSES.len(), 13);
+        assert_eq!(CAUSES.len(), 14);
         assert_eq!(TREE_CAUSES.len(), 5);
     }
 

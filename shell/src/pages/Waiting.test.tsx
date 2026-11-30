@@ -216,6 +216,8 @@ function waitingFetch(state: WaitingWorld): (path: string, init?: RequestInit) =
         return state.teamActions;
       case "/proposals/recruits":
         return state.recruits;
+      case "/areas":
+        return [{ slug: "coding", display_name: "Coding", permanent: 0, trial: 0, agents: 1, study_in_flight: false, last_study_at: null }];
       case "/team-actions":
         return state.openActions;
       case "/contacts/merges":
@@ -1134,6 +1136,65 @@ describe("Waiting - the sections that are not there", () => {
       expect(daemon.apiFetch).toHaveBeenCalledWith("/proposals/301/approve", {
         method: "POST",
         body: JSON.stringify({ hire: { ...proposed, engine: "codex" } }),
+      });
+    });
+  });
+
+  it("shows the proposed area of a recruit, tagged New when approving creates it", async () => {
+    const world = waitingWorld({
+      recruits: [
+        proposal({
+          id: 302,
+          tool_name: null,
+          tool_input: JSON.stringify({ ...agentRequest(), area: "billing", area_is_new: true }),
+        }),
+        proposal({
+          id: 303,
+          tool_name: null,
+          tool_input: JSON.stringify({ ...agentRequest(), area: "coding", area_is_new: false }),
+        }),
+      ],
+    });
+    daemon.apiFetch.mockImplementation(waitingFetch(world));
+
+    await renderWaiting();
+
+    const list = await screen.findByRole("list", { name: "Recruitment" });
+    const areas = await within(list).findAllByTestId("recruit-area");
+    expect(areas).toHaveLength(2);
+    expect(within(areas[0]).getByText(/billing/)).toBeDefined();
+    expect(within(areas[0]).getByText("New")).toBeDefined();
+    expect(within(areas[1]).getByText(/coding/)).toBeDefined();
+    expect(within(areas[1]).queryByText("New")).toBeNull();
+  });
+
+  it("hires into another existing area only when the owner picks one", async () => {
+    const proposed = { ...agentRequest(), area: "billing", area_is_new: true };
+    const world = waitingWorld({
+      recruits: [proposal({ id: 304, tool_name: null, tool_input: JSON.stringify(proposed) })],
+    });
+    world.approveAnswer = { agent_id: "ag-10" };
+    daemon.apiFetch.mockImplementation(waitingFetch(world));
+
+    await renderWaiting();
+
+    const list = await screen.findByRole("list", { name: "Recruitment" });
+    const select = within(list).getByLabelText("Area") as HTMLSelectElement;
+    expect(select.value).toBe("billing");
+    await waitFor(() => expect(within(list).getByRole("option", { name: "coding" })).toBeDefined());
+    fireEvent.change(select, { target: { value: "coding" } });
+    expect(within(list).queryByText("New")).toBeNull();
+
+    fireEvent.click(within(list).getByRole("button", { name: "Hire" }));
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    fireEvent.click(
+      within(list).getByRole("button", { name: "Hire and add them to the roster" }),
+    );
+
+    await waitFor(() => {
+      expect(daemon.apiFetch).toHaveBeenCalledWith("/proposals/304/approve", {
+        method: "POST",
+        body: JSON.stringify({ hire: agentRequest(), area: "coding" }),
       });
     });
   });
