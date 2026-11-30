@@ -5,43 +5,34 @@ use super::*;
 
 /// How many past exchanges a local turn is shown.
 ///
-/// Small, and bounded again by characters below, because every one of these is re-sent on every
-/// round of the tool loop — so a generous history is multiplied by `MAX_TOOL_ROUNDS` before it
-/// reaches the shared `local_num_ctx()` window. Six is enough for "and the second one?" and for the follow-up after that.
+/// Small, because every exchange is re-sent on every round of the tool loop, so it is multiplied
+/// by `MAX_TOOL_ROUNDS` before it reaches the shared `local_num_ctx()` window.
 pub(super) const HISTORY_TURNS: i64 = 6;
 
 /// The character budget for replayed history, counted newest-first.
 ///
-/// A ceiling on turns alone is not a ceiling: one pasted stack trace answered by a long reply is a
-/// single exchange and thousands of characters. What overflows the window is length, so length is
-/// what is bounded.
+/// Turns alone are no ceiling: one pasted stack trace and a long reply is a single exchange of
+/// thousands of characters.
 pub(super) const HISTORY_CHARS: usize = 6_000;
 
 /// The conversation so far, in front of the message that follows it.
 ///
-/// Written as plainly as it can be, because it is read by a model that has NO memory of any of it
-/// and must not mistake a replayed question for the one being asked now. The last line says which
-/// is which.
+/// Read by a model with NO memory of any of it, so it must not mistake a replayed question for the
+/// one being asked now; the last line says which is which.
 ///
-/// `you:` and `núcleo:` rather than `user`/`assistant`: the CLI has its own idea of those roles and
-/// this text is a user message, not a transcript it should adopt. Naming them after the roles would
-/// invite the model to continue the transcript rather than answer the question.
+/// `you:` and `núcleo:` rather than `user`/`assistant`: this text is a user message, and role names
+/// would invite the model to continue the transcript instead of answering.
 ///
-/// The opening line used to be "This conversation has just begun a new context, so you do not
-/// remember what is below", and changing it is not cosmetic. A model told it has forgotten answers
-/// like someone who has forgotten — it hedges, it re-asks what was settled, it treats the replay as
-/// hearsay. The person on the other side reads that as a different assistant, which is the whole of
-/// the complaint this change answers. What is true is narrower and worth saying instead: this is the
-/// conversation, here is the part of it that fits, carry on.
+/// The opening line must not tell the model it has forgotten: it would hedge and treat the replay
+/// as hearsay. It says instead that this is the conversation, the part that fits, to carry on.
 pub(super) fn replayed(history: &[(String, String)], prompt: &str) -> String {
     replayed_after(None, history, prompt)
 }
 
 /// [`replayed`] with a summary of the exchanges that came before `history`, when there is one.
 ///
-/// The summary sits first because it is older than everything after it, and is introduced as the
-/// conversation's own memory rather than as a document about it, for the reason the doc comment
-/// above gives: a model that believes it is reading hearsay answers like someone who has forgotten.
+/// The summary sits first because it is older, and is introduced as the conversation's own memory
+/// rather than as a document about it.
 pub(super) fn replayed_after(
     summary: Option<&str>,
     history: &[(String, String)],
@@ -91,13 +82,9 @@ núcleo: ",
 
 /// The tail an editor session was picked up with, as exchanges, or empty.
 ///
-/// Read from the chat rather than from the transcript: the file can be tens of megabytes and the
-/// turn path must not go near it. It was taken once, at pick-up, when the file was already being
-/// read to measure the session — and storing it means the compaction is a row somebody can read
-/// afterwards, which is the whole of `handoff.rs`'s argument against rewriting history invisibly.
-///
-/// A failure to read or parse it is empty, not an error. A turn answering without its predecessor's
-/// tail is worse than one answering with it, and better than one that refuses.
+/// Read from the chat, not the transcript: the file can be tens of megabytes and the turn path
+/// must not touch it. A failure to read or parse it is empty, not an error: answering without the
+/// predecessor's tail beats refusing.
 pub async fn handed_over(pool: &SqlitePool, chat_id: &str) -> Vec<(String, String)> {
     let stored = match crate::chats::handover_of(pool, chat_id).await {
         Ok(Some(stored)) => stored,
@@ -118,20 +105,16 @@ pub async fn handed_over(pool: &SqlitePool, chat_id: &str) -> Vec<(String, Strin
 
 /// The exchanges a local turn may be shown, oldest first.
 ///
-/// The `id >` clause is the same barrier `get_session` applies to the CLI path, stated for a path
-/// that has no session to refuse. `hooks.rs` stops a turn acting after it has read third-party
-/// text; without this, a local turn would be handed that text as history — and a local turn can
-/// call `create_run`. So a conversation resumes only from the point after anything read mail, which
-/// is exactly what "a chat that has read mail is spread across several sessions" already means on
-/// the other path.
+/// The `id >` clause is the barrier `get_session` applies to the CLI path. `hooks.rs` stops a turn
+/// acting after it has read third-party text; without this, a local turn (which can call
+/// `create_run`) would be handed that text as history. So a conversation resumes only from after
+/// anything that read mail.
 ///
-/// Only `completed` turns, and only ones with a reply: a failed turn's row has no answer, and
-/// replaying a question that was never answered invites the model to answer it now, out of order.
+/// Only `completed` turns with a reply: replaying a never-answered question invites the model to
+/// answer it now, out of order.
 ///
-/// Two floors, and the later one wins — `max` of the untrusted-read barrier above and the chat's
-/// own `cleared_after_run_id` (0114). They are separate because they mean different things: one is
-/// a safety property this daemon imposes, the other is somebody asking to start again, and either
-/// alone must still hold when the other is absent.
+/// Two floors, the later wins: the untrusted-read barrier (a safety property) and the chat's
+/// `cleared_after_run_id` (a request to start again). Either must hold without the other.
 pub async fn recent_exchanges(
     pool: &SqlitePool,
     chat_id: &str,
@@ -141,8 +124,7 @@ pub async fn recent_exchanges(
 
 /// How many exchanges older than the verbatim tail are read in order to be summarised.
 ///
-/// Bounded because a summary of an unbounded past is an unbounded prompt; forty is several hours of
-/// ordinary work, and what lies beyond it was already out of reach of the verbatim tail.
+/// Bounded because a summary of an unbounded past is an unbounded prompt.
 const ROLLED_UP_TURNS: i64 = 40;
 
 /// The most characters of one old exchange side shown to the summariser, so that one pasted log
@@ -171,11 +153,9 @@ const ROLLED_UP_STANDING: &str = "You compress the older part of a conversation 
 
 /// The conversation as two lists, both oldest first: `(older, tail)`.
 ///
-/// `tail` is exactly what [`recent_exchanges`] has always returned — the newest [`HISTORY_TURNS`]
-/// that fit [`HISTORY_CHARS`]. `older` is up to [`ROLLED_UP_TURNS`] exchanges that did not make it
-/// into the tail, whether for being past the sixth or for not fitting the budget. Both come from
-/// one query and so under one barrier: the floors described on `recent_exchanges` apply to `older`
-/// unchanged, which is what makes it safe to hand to a summariser — nothing in it was written after
+/// `tail` is the newest [`HISTORY_TURNS`] exchanges that fit [`HISTORY_CHARS`]; `older` is up to
+/// [`ROLLED_UP_TURNS`] that did not make the tail. Both come from one query under one barrier (see
+/// `recent_exchanges`), so `older` is safe to hand to a summariser: nothing in it was written after
 /// a turn read a stranger's words.
 pub async fn history_window(
     pool: &SqlitePool,
@@ -279,14 +259,12 @@ pub(super) fn rolled_up_prompt(older: &[(String, String)]) -> Option<String> {
 
 /// A summary of the exchanges that no longer fit verbatim, or `None`.
 ///
-/// `None` is the answer to every way this can go wrong — nothing to summarise, the model refusing
-/// or failing, an empty answer, a timeout — and it means the caller replays the verbatim tail
-/// alone, which is what a rotation did before this existed. A summary is an improvement on that and
-/// never a requirement of it, so no failure here is allowed to reach the turn.
+/// `None` covers every failure (nothing to summarise, refusal, empty answer, timeout) and means the
+/// caller replays the verbatim tail alone: a summary is never required, so no failure reaches the
+/// turn.
 ///
-/// Goes through the daemon's own runner, so wherever this conversation's own turns already go: no
-/// new destination for the owner's words is introduced. The run is not recorded as a `runs` row,
-/// like the other one-shot callers (`distill`, `map`).
+/// Goes through the daemon's own runner, so no new destination for the owner's words is introduced.
+/// The run is not recorded as a `runs` row, like the other one-shot callers (`distill`, `map`).
 pub async fn rolled_up(
     runner: &dyn crate::execution::runner::CommandRunner,
     older: &[(String, String)],
