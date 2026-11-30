@@ -588,7 +588,8 @@ tests:
     }
 
     /// The live case (2026-11-04): a tree branch whose only change was this file ran the whole
-    /// core suite as its gate. With filters on (a tree branch's gate) it runs its module alone.
+    /// core suite as its gate. With filters on (a tree branch's gate) the core group runs its module
+    /// alone; the hooks group claims all of `core/`, so it runs beside it.
     #[test]
     fn the_repository_s_map_narrows_a_model_adapter_change_to_its_module() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -602,8 +603,8 @@ tests:
         let changed = ["core/src/models/openai_compatible.rs"];
         let selection = select(&map, &paths(&changed), &all_fillable(&changed), true);
         assert!(!selection.full);
-        assert_eq!(selection.units.len(), 1, "{:?}", selection.units);
-        assert_eq!(selection.units[0].group, "core");
+        let groups: Vec<&str> = selection.units.iter().map(|u| u.group.as_str()).collect();
+        assert_eq!(groups, ["core", "hooks"], "{:?}", selection.units);
         assert_eq!(
             selection.units[0].argv.last().map(String::as_str),
             Some("test(/^models::/)"),
