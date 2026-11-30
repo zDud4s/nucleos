@@ -41,21 +41,18 @@ const LEAF_READING_RULES: &str = "Before adding a module, Grep core/MODULE_MAP.m
 /// What an orchestrator, root included, reads.
 pub(super) const ORCHESTRATOR_READING_RULES: &str = "Before adding a module, Grep core/MODULE_MAP.md for the module or file you need and never read it whole (it is large); never open core/AGENTS.md. Of dispatch.md read only the \"One controller per node\" section; you do not need the rest of it.";
 
-/// What a leaf is told when it writes tests the gate must see red (spec S4).
+/// What a leaf is told when it writes tests the gate must see red.
 const RED_EXPECTED_RULE: &str = "If you write tests that the gate must see red (the RED half of RED/GREEN), close with `red_expected: [<test names>]` in your report: the gate of that commit must be red on exactly those tests, which counts as success and spends no fix. You never run the tests yourself.";
 
-/// What every node, root included, is told about problems outside its owned paths (spec
-/// 2026-11-06, tickets globais). Appended once by `node_prompt` and by `root_prompt`.
+/// What every node, root included, is told about problems outside its owned paths. Appended once
+/// by `node_prompt` and by `root_prompt`.
 pub(super) const TICKET_RULES: &str = "Problems outside your owned paths are not yours to fix. Report them with mcp__nucleos__task_report (key, title, paths), do the part of your work that does not depend on the fix, and do not wait in-run (a headless run has nobody to wake it). A prerequisite on an unlanded sibling uses the `waits-for:` first line of `## Blocked reason` (see Autonomy); otherwise, if you cannot continue without the fix, close the node `blocked` and name the ticket key on a later line of `## Blocked reason`. If you truly need a path you do not own, ask your parent with node_update widen_paths; if a sibling owns it you are refused: report a ticket and it goes to that sibling. Shared files (core/AGENTS.md, ask_daemon.py, core/migrations/) you may edit. A repeated migration number or an unresolved conflict at land is a ticket, not yours to renumber or resolve twice. When a ticket is offered to you and it is independent of your work, claim it and start a branch (a leaf) for it with tree_branch_start, then carry on. The daemon launches a new tree for a ticket nobody claims; it never starts a leaf for one you hold.";
 
-/// What every node is told about cargo and formatting: the one leaf cargo rule (contract E4),
-/// verbatim.
+/// What every node is told about cargo and formatting: the one leaf cargo rule, verbatim.
 pub(super) const FORMAT_RULES: &str = "A leaf runs only `cargo fmt -p <crate>` and `python scripts/check_invariants.py` before closing, via `python scripts/heavy.py --agent leaf-<node id> ...`, failing open; never `cargo check`, `test`, `build`, `clippy` or `--workspace`. The rest is the gate's. With `autonomy.leaf_self_check: true` it may add one `cargo check -p <crate> --tests`.";
 
-/// Built-in tools a leaf never calls, so its CLI starts without their schemas (~8k tokens of the
-/// first request). Its prompt and `wf-leaf` allow only Bash, Read, Edit, Write, Glob, Grep and the
-/// node tools: shell work goes through Bash (`python scripts/heavy.py`), a leaf opens no branch
-/// (no `Agent`), and nobody wakes a headless run (no `ScheduleWakeup`, no `Workflow`).
+/// Built-in tools a leaf never calls, so its CLI starts without their schemas. Its prompt and
+/// `wf-leaf` allow only Bash, Read, Edit, Write, Glob, Grep and the node tools.
 const LEAF_SCHEMA_DIET: [&str; 4] = ["PowerShell", "Workflow", "ScheduleWakeup", "Agent"];
 
 /// The schema diet of this node's run (`RunRequest::schema_diet`, a hint and not a denial, so an
@@ -206,10 +203,8 @@ pub enum NodeRunError {
     Create(CreateRunError),
     /// No `work_nodes` row has this id.
     NodeNotFound(String),
-    /// The key is reserved but holds no run id: another call is creating the run right now, or an
-    /// earlier call died (or `create_run_inner` failed) after reserving it. `launch` itself does not
-    /// recover such a reservation: `store::launch_recovering` clears a key whose reservation its own
-    /// failing call made, and `store::resume_all` clears the rest at boot.
+    /// The key is reserved but holds no run id: another call is creating the run, or an earlier
+    /// call died after reserving it. `store::launch_recovering` and `store::resume_all` clear it.
     Unresolved {
         node_id: String,
         key: String,
@@ -410,10 +405,8 @@ pub(super) fn launch_route(
     let choice = resolve_choice(launch_override, project, kind)
         .map_err(|error| NodeRunError::Engine(error.to_string()))?;
     let mut route = crate::execution::runs::NodeLaunchRoute::from_choice(choice);
-    // A node writes its handoff and its files, so a pin must say `workspace-write`. Left at
-    // `None`, an engine whose sandbox is the barrier runs in the user's `sandbox_mode` or its own
-    // read-only default and the leaf has no way to edit anything (ticket #431). The field is Codex
-    // only on the wire; the other engines ignore it, so no engine is named here.
+    // A node writes its handoff and its files, so a pin must say `workspace-write`: left at `None`,
+    // an engine whose sandbox is the barrier runs read-only and the leaf cannot edit anything.
     if let Some(pin) = route.pin.as_mut()
         && pin.sandbox.is_none()
     {
@@ -426,9 +419,8 @@ pub(super) fn launch_route(
 }
 
 /// A tree root must write `.nucleos-root-report.md` in its worktree before `node_close`, so an
-/// unpinned root the router moves to Codex resolves to `workspace-write` too (ticket #432: a root
-/// left on Codex's own default ran read-only and could not). A pinned root already got its sandbox
-/// from `launch_route`; only the unpinned case needs the profile.
+/// unpinned root the router moves to Codex resolves to `workspace-write` too. A pinned root already
+/// got its sandbox from `launch_route`; only the unpinned case needs the profile.
 fn make_root_writable(route: &mut crate::execution::runs::NodeLaunchRoute) {
     if route.pin.is_none() {
         route.codex_profile = Some(crate::models::route_advice::CodexProfile {
@@ -450,7 +442,7 @@ async fn previous_runner(pool: &SqlitePool, node_id: &str) -> Result<Option<Stri
     .await
 }
 
-/// A resumed node keeps its engine (D12): the session belongs to the engine that ran it, so a pin
+/// A resumed node keeps its engine: the session belongs to the engine that ran it, so a pin
 /// that now names another runner than the previous run's is refused. `Auto` never refuses.
 pub(super) fn refuse_engine_change(
     previous_runner: Option<&str>,
@@ -567,11 +559,9 @@ async fn tree_launch_context(
 /// connection held); the run is created; the run id becomes the stored result and the node's
 /// `run_id` and `session_id` are linked. A replay returns the stored id and touches nothing.
 ///
-/// Known limit, deliberately not recovered here: a caller that finds the key reserved with an empty
-/// result gets `NodeRunError::Unresolved`, and that reservation stays after a crash between the
-/// reservation and the run id being stored, or after `create_run_inner` fails. This function alone
-/// leaves the key spent. `store::launch_recovering` clears a key whose reservation its own failing
-/// call made, and `store::resume_all` clears the remaining empty reservations at boot.
+/// Not recovered here: a key left reserved with an empty result (a crash before the run id is
+/// stored, or `create_run_inner` failing) answers `NodeRunError::Unresolved`.
+/// `store::launch_recovering` and `store::resume_all` clear it.
 pub async fn launch(
     state: &AppState,
     node_id: &str,
@@ -622,12 +612,11 @@ pub async fn launch_resuming(
             });
     }
 
-    // A node normally inherits its worktree cwd. Keep legacy cwd-less shadow launches unchanged:
-    // without a worktree there is neither a box nor a handoff location for the node protocol.
+    // Without a worktree there is neither a box nor a handoff location for the node protocol.
     let mut node_kind = String::new();
     let prompt = match cwd.as_ref() {
         Some(_) => {
-            // A missing row yields empty ids, as it did before the root id was read.
+            // A missing row yields empty ids.
             let (tree_job_id, root_id, kind): (Option<String>, Option<String>, String) =
                 sqlx::query_as("SELECT tree_job_id, root_id, kind FROM work_nodes WHERE id = ?")
                     .bind(node_id)
@@ -944,7 +933,7 @@ mod tests {
             auto.codex_profile.map(|profile| profile.sandbox),
             Some("workspace-write")
         );
-        // A pinned leaf is writable too (ticket #431).
+        // A pinned leaf is writable too.
         let leaf = launch_route(Some(&all), &RoleMap::default(), "leaf").unwrap();
         assert_eq!(
             leaf.pin.and_then(|pin| pin.sandbox),
@@ -1241,7 +1230,7 @@ mod tests {
         assert_eq!(node_row(&pool, "node-1").await, before);
     }
 
-    /// The parent's reading of R3, not a sentence of the spec: the top branch node of a live job
+    /// The top branch node of a live job
     /// closes only when its branch is `merged` or `dropped`, so a dead run behind it is no reason to
     /// fail it. `parked` is among the states kept, although `model::TERMINAL_STATES` lists it. The
     /// leaf proves the exemption belongs to the branch node and not to the whole job.
@@ -1277,7 +1266,7 @@ mod tests {
         }
     }
 
-    /// The parent's reading of R3, as above. `model::JOB_TERMINAL_STATE` documents a parked job as
+    /// `model::JOB_TERMINAL_STATE` documents a parked job as
     /// still live, so its top branch node is held like an open job's.
     #[tokio::test]
     async fn reconcile_leaves_the_top_branch_node_of_a_parked_job_with_a_dead_run() {
@@ -1320,7 +1309,7 @@ mod tests {
         assert_failed_naming_run(&pool, "leaf", DEAD_RUN).await;
     }
 
-    /// The other side of the parent's reading of R3: once the branch is `merged` or `dropped` the
+    /// Once the branch is `merged` or `dropped` the
     /// exemption is over, and a dead run fails the node as it would any other.
     #[tokio::test]
     async fn reconcile_fails_the_top_branch_node_once_its_branch_is_merged_or_dropped() {
@@ -1433,7 +1422,7 @@ mod tests {
         assert_eq!(node_row(&state.pool, "node-1").await.3, linked.3);
     }
 
-    /// R10: each node is a run of its own, with a session of its own.
+    /// Each node is a run of its own, with a session of its own.
     #[tokio::test]
     async fn launch_of_another_node_with_another_key_gives_a_distinct_run_and_session() {
         let state = launch_state().await;
@@ -1465,10 +1454,8 @@ mod tests {
     }
 
     /// A node relaunched twice through the real `launch` (a new key each time) overwrites
-    /// `work_nodes.run_id` three times; the tree must still be charged for all three runs. Live
-    /// proof: runs 6, 7, 8 cost 0.12, 0.10, 0.11 and the tree showed 0.11. Fails today: the view
-    /// `tree_run_costs` and `ledger::tree_cost` join only the node's current run, so `runs` is 1 and
-    /// the total 0.11.
+    /// `work_nodes.run_id` three times; the tree must still be charged for all three runs, not only
+    /// the node's current one (`tree_run_costs`, `ledger::tree_cost`).
     #[tokio::test]
     async fn a_node_relaunched_twice_costs_the_tree_all_three_runs() {
         let state = launch_state().await;
@@ -1499,8 +1486,7 @@ mod tests {
     }
 
     /// A replayed launch (same key) makes no second run, so it adds no second charge; and a run
-    /// counted in one tree is never counted in another, relaunches included. Fails today on
-    /// tree one (1 run costing 0.3 instead of 2 costing 0.8); tree two already holds.
+    /// counted in one tree is never counted in another, relaunches included.
     #[tokio::test]
     async fn relaunch_costs_stay_in_their_own_tree() {
         let state = launch_state().await;
@@ -1701,9 +1687,8 @@ mod tests {
         assert!(prompt.contains("Implement the parser."), "{prompt}");
     }
 
-    /// `node_prompt` takes the tree job's id as its third argument,
-    /// `node_prompt(node_id, root_id, tree_job_id, kind, task, report_file)`. The branch routes key on
-    /// the job id, not on the node uuid.
+    /// `node_prompt(node_id, root_id, tree_job_id, kind, task, report_file)` takes the tree job's id:
+    /// the branch routes key on the job id, not on the node uuid.
     #[test]
     fn a_node_prompt_names_its_tree_job_id() {
         let prompt = node_prompt(
@@ -1744,7 +1729,7 @@ mod tests {
         assert!(prompt.contains(".nucleos-report.md"), "{prompt}");
     }
 
-    /// RED: `node_prompt` must name the root of the tree in the report it asks for, as
+    /// `node_prompt` must name the root of the tree in the report it asks for, as
     /// `Root ID: <root_id>`, so the node does not have to look it up in `node_tree`.
     #[test]
     fn a_node_prompt_names_its_root_id() {
@@ -1765,9 +1750,8 @@ mod tests {
         );
     }
 
-    /// RED: `node_prompt` must spell out the report format the daemon validates on `node_close`.
-    /// Each literal below is a header or section the report validator reads (report.rs:19-26,
-    /// 67-70, 101-106, 130-134, 136-151, 161, 171-173); the prompt does not carry them yet.
+    /// `node_prompt` must spell out the report format the daemon validates on `node_close`: each
+    /// literal below is a header or section the report validator reads.
     #[test]
     fn a_node_prompt_gives_the_report_format() {
         let prompt = node_prompt(

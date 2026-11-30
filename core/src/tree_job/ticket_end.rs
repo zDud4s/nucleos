@@ -1,4 +1,4 @@
-//! The end of a ticket's tree (spec 2026-11-21-tickets-despacho-design, section 5).
+//! The end of a ticket's tree.
 //!
 //! The launcher (`task_claims::launch`) starts a tree `ticket-<id>-<attempt>` on `fix/ticket-<id>`
 //! for a ticket nobody took. Three ends reach back to that ticket:

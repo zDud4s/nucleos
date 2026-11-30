@@ -1,7 +1,6 @@
 //! Bounded retries of the tree driver: what it does when a gate keeps measuring nothing, a landing
 //! keeps failing or waits on a resolver nobody runs, and a green branch waits on a base that will
-//! not merge. Each of these used to repeat on every tick without end and without a word; here each
-//! has an allowance persisted in the manifest, and past it the owner is asked once.
+//! not merge. Each has an allowance persisted in the manifest, and past it the owner is asked once.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -88,7 +87,7 @@ pub(super) fn branch_ceiling_secs(extra: &BTreeMap<String, Value>, base_secs: u6
 }
 
 /// How long a gate may wait in total on infrastructure before it leaves the retry rung of the
-/// ladder (autonomy-trees spec A1); a gate has no agent to diagnose it, so the next rung is the park.
+/// ladder; a gate has no agent to diagnose it, so the next rung is the park.
 pub(super) const GATE_LOAD_CAP_SECS: i64 = ladder::LOAD_CAP_SECS;
 
 /// Whether an error says a process can never be spawned the way it was asked to be, however often
@@ -119,11 +118,11 @@ pub(super) fn is_load_reason(reason: &str) -> bool {
         "spawn failure",
         "sccache",
         "infrastructure failure",
-        // `crate::verify`'s not-measured reasons for heavy.py exit 75 / 76 (spec G2).
+        // `crate::verify`'s not-measured reasons for heavy.py exit 75 / 76.
         "broker gave up its queue wait",
         "broker killed a stalled command",
-        // The verify queue's own storage and verdict plumbing (autonomy-trees spec A1): the code
-        // was not measured, so the gate is neither attempted nor counted.
+        // The verify queue's own storage and verdict plumbing: the code was not measured,
+        // so the gate is neither attempted nor counted.
         "database is locked",
         "queue exhausted",
         "queue is exhausted",
@@ -190,7 +189,7 @@ pub(super) fn is_broker_unmeasured(reason: &str) -> bool {
 /// Whether the findings of a gate recorded as red say the machine, not the code, ended it: a
 /// broker that gave up (exit 75) or killed a stalled command (exit 76), a pool timeout, or cargo
 /// failing with no diagnostic. A finding that names a compiler error, a panic or a failed test is
-/// the branch's own and never infrastructure, whatever else the output says (spec G2).
+/// the branch's own and never infrastructure, whatever else the output says.
 pub(super) fn is_infra_findings(findings: &str) -> bool {
     if infrastructure_failure(findings).is_some() {
         return true;
@@ -726,7 +725,7 @@ fn overdue(since: &str, grace: Duration) -> bool {
 /// [`RESOLVER_GRACE`] the request is claimed (so a late resolver never spends on it), the
 /// allowance is spent and the owner is asked. A landing still pending (a resolution running)
 /// clears the stamp, so the grace starts again once it ends. A job that ends here landed writes the
-/// `Estado:` line of its specs from what `settle_land` recorded (F6 option (a)).
+/// `Estado:` line of its specs from what `settle_land` recorded.
 pub(super) async fn after_settle(
     state: &AppState,
     job: &mut TreeJob,
@@ -858,7 +857,7 @@ pub(super) async fn note_blocked_base(
     }
 }
 
-// ----- deterministic parks the driver settles itself (owner decision 2026-11-13) -----
+// ----- deterministic parks the driver settles itself -----
 //
 // A park whose cause is one of the four below is answered with origin `driver` through
 // `auto_resolve::resolve_decision`, which honours `autonomy.tree_decides_itself` in `speed.yaml`,

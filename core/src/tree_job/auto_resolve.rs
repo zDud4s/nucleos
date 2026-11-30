@@ -1,4 +1,4 @@
-//! A tree that answers its own decisions (owner decision 2026-11-13): a question determined by the
+//! A tree that answers its own decisions: a question determined by the
 //! state of the tree and the original mandate is answered by the tree's own orchestrator, and only a
 //! closed list of kinds ([`DecisionKind::is_owner_only`]) still goes to the owner.
 //!

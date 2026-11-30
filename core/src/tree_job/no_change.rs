@@ -18,7 +18,7 @@ pub(super) const NO_CHANGE_KEY: &str = "no_change";
 /// the merge base with the branch it merges into (`nesting::merge_target`) to its tip, so no commit
 /// and commits that cancel out both read as no change. The worktree is checkpointed first: an
 /// implement node leaves its work uncommitted. `Err` when git cannot tell (no such branch, a parent
-/// that merges nowhere), and the caller then keeps today's path.
+/// that merges nowhere), and the caller then carries on as for a change.
 async fn no_change_reason(job: &TreeJob, name: &str) -> Result<Option<String>, String> {
     let branch = job.manifest.branches.get(name).ok_or("branch vanished")?;
     if let Some(worktree) = &branch.worktree {
@@ -48,7 +48,7 @@ pub(super) const FEED_KIND: &str = "work_tree_auto_resolve";
 /// has over its merge target, `merged_in` says whether a merge commit of the target took its tip,
 /// `cherry` is the `git cherry <target> <branch>` text (`-` = a patch the target holds, `+` = one it
 /// lacks) and `diff_empty` whether the net diff to the target is empty. The answer is the drop
-/// reason, or `None` to keep today's path.
+/// reason, or `None` when it is not.
 pub(super) fn present_on_base(
     ahead: u64,
     merged_in: bool,
@@ -240,7 +240,6 @@ async fn park_no_change(
     Ok(())
 }
 
-// `mod.rs` is a shared file this node does not own, so the new test file is wired in from here.
 #[cfg(test)]
 #[path = "no_change_auto_tests.rs"]
 mod no_change_auto_tests;
