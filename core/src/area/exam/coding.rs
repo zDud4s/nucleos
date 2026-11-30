@@ -12,6 +12,12 @@ use crate::governance::autopilot::HOOK_INTERPRETER;
 
 /// The hard timeout of one whole harness run (all tests of one task).
 pub const CODING_TASK_TIMEOUT_SECS: u64 = 60;
+/// Time budget the harness keeps for itself, strictly below the outer timeout. Past it the harness
+/// stops running tests, counts the rest as failed and still prints its result line, so a looping
+/// solution scores low instead of timing out the whole run into a permanent Infra.
+pub const HARNESS_BUDGET_SECS: u64 = 50;
+/// Timeout of one test inside the harness.
+const PER_TEST_TIMEOUT_SECS: u64 = 5;
 
 /// The outcome of scoring one task: a score, or an infrastructure failure that is not a score.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,27 +66,49 @@ impl CodeExec for SandboxPython {
 }
 
 /// Runs each test as `python -I solution.py` with the input on stdin (the door has no stdin).
-const HARNESS: &str = r#"import json, subprocess, sys
+/// It reads the tests into memory and deletes `tests.json` and itself before the first candidate run,
+/// so the candidate cannot read the expected answers from its working directory. A deadline keeps the
+/// whole run under the outer timeout: tests not reached count as failed.
+const HARNESS: &str = r#"import json, os, subprocess, sys, time
 
 with open("tests.json", "r", encoding="utf-8") as f:
     tests = json.load(f)
+for name in ("tests.json", "harness.py"):
+    try:
+        os.remove(name)
+    except OSError:
+        pass
+deadline = time.monotonic() + __BUDGET__
 passed = 0
 for t in tests:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        break
     try:
         r = subprocess.run(
             [sys.executable, "-I", "solution.py"],
             input=t["input"],
             capture_output=True,
             text=True,
-            timeout=5,
+            errors="replace",
+            timeout=min(__PER_TEST__, remaining),
         )
         if r.stdout.strip() == t["expected"].strip():
             passed += 1
     except Exception:
         pass
-sys.stdout.write("\n" + json.dumps({"passed": passed, "total": len(tests)}) + "\n")
+sys.stdout.write("
+" + json.dumps({"passed": passed, "total": len(tests)}) + "
+")
 sys.stdout.flush()
 "#;
+
+/// The harness source with its time budget filled in.
+pub(crate) fn harness_source() -> String {
+    HARNESS
+        .replace("__BUDGET__", &HARNESS_BUDGET_SECS.to_string())
+        .replace("__PER_TEST__", &PER_TEST_TIMEOUT_SECS.to_string())
+}
 
 /// The first fenced code block of `output`, language tag optional; the body keeps its final newline.
 pub fn extract_code(output: &str) -> Option<String> {
@@ -140,7 +168,7 @@ pub async fn score_coding(key: &serde_json::Value, output: &str, exec: &dyn Code
     };
     let written = std::fs::write(dir.0.join("solution.py"), code)
         .and_then(|()| std::fs::write(dir.0.join("tests.json"), tests.to_string()))
-        .and_then(|()| std::fs::write(dir.0.join("harness.py"), HARNESS));
+        .and_then(|()| std::fs::write(dir.0.join("harness.py"), harness_source()));
     if let Err(e) = written {
         return Scored::Infra(format!("cannot write the exam files: {e}"));
     }

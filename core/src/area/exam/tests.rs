@@ -134,6 +134,24 @@ fn the_harness_is_started_with_the_platform_interpreter() {
     assert_eq!(&argv[1..], ["-I", "harness.py"]);
 }
 
+#[test]
+fn the_harness_deletes_the_tests_before_running_the_candidate() {
+    let src = harness_source();
+    let delete = src.find("os.remove(name)").expect("deletes the test file");
+    let run = src.find("subprocess.run").expect("runs the candidate");
+    assert!(delete < run, "tests.json is removed before the first candidate run");
+    assert!(src.contains("\"tests.json\", \"harness.py\""));
+    assert!(!src.contains("__"), "every placeholder is filled");
+}
+
+#[test]
+fn the_harness_budget_fits_inside_the_outer_timeout() {
+    assert!(HARNESS_BUDGET_SECS + 5 <= CODING_TASK_TIMEOUT_SECS);
+    let src = harness_source();
+    assert!(src.contains(&format!("time.monotonic() + {HARNESS_BUDGET_SECS}")));
+    assert!(src.contains("min(5, remaining)"));
+}
+
 #[tokio::test]
 async fn a_missing_code_block_scores_zero_without_running_anything() {
     let key = json!({"tests":[{"input":"1","expected":"1"}],"language":"python"});
@@ -180,6 +198,20 @@ async fn real_python_passes_a_correct_solution_when_available() {
     let out = "```python\nn=int(input())\nprint(n*2)\n```";
     match score_coding(&key, out, &SandboxPython).await {
         Scored::Score(s) => assert_eq!(s, 1.0),
+        Scored::Infra(_) => {}
+    }
+}
+
+#[tokio::test]
+async fn real_python_candidate_cannot_read_the_expected_answers() {
+    // Skips (Infra) when no interpreter is on PATH or the door cannot drive the child.
+    let key = json!({"tests":[{"input":"1","expected":"SECRET"}],"language":"python"});
+    let out = "```python
+import os
+print(open('tests.json').read() if os.path.exists('tests.json') else 'nope')
+```";
+    match score_coding(&key, out, &SandboxPython).await {
+        Scored::Score(s) => assert_eq!(s, 0.0),
         Scored::Infra(_) => {}
     }
 }
