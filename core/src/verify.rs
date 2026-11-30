@@ -34,6 +34,7 @@ pub mod supersede;
 mod caller;
 mod ended_run;
 mod evidence;
+mod exit_status;
 mod finish_retry;
 mod handlers;
 mod live;
