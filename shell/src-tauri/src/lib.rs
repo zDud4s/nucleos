@@ -7,10 +7,10 @@ mod browser;
 mod browser_agent;
 mod browser_bind;
 pub mod daemon;
-/// The window that shows the bundled documentation site. It holds no capability.
-pub mod docs_window;
 /// The OS calls that carry those decisions out, and nothing else. Holds no rules.
 pub mod dictation;
+/// The window that shows the bundled documentation site. It holds no capability.
+pub mod docs_window;
 /// What a drop onto the window means, and the only paths this process will read because of one.
 pub mod drop;
 mod machines;

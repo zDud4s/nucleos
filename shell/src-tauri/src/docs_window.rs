@@ -143,7 +143,9 @@ mod tests {
     fn navigation_stays_inside_the_docs_of_the_app_origin() {
         assert!(docs_nav_allowed(&u("https://tauri.localhost/docs/use/x/")));
         assert!(docs_nav_allowed(&u("http://tauri.localhost/docs/")));
-        assert!(docs_nav_allowed(&u("tauri://localhost/docs/use/x/?theme=dark#a")));
+        assert!(docs_nav_allowed(&u(
+            "tauri://localhost/docs/use/x/?theme=dark#a"
+        )));
         for bad in [
             "https://tauri.localhost/",
             "https://tauri.localhost/index.html",
