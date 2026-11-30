@@ -1,4 +1,4 @@
-//! The short per-project top-leaks summary (spec §6.3): the one the
+//! The short per-project top-leaks summary: the one the
 //! `/projects/{id}/analytics/devtime/summary` route answers, an app chat appends to its system
 //! prompt and the SessionStart hook hands the agent.
 
@@ -9,13 +9,13 @@ use crate::config::{DevtimeActionsConfig, DevtimeConfig, DevtimeRulesConfig};
 
 /// Findings read to build the summary, heaviest first: what falls past the cap is the lightest tail.
 const SUMMARY_SCAN: i64 = 200;
-/// Rules in the short summary (spec §6.3 asks for a short one).
+/// Rules in the short summary.
 const SUMMARY_RULES: usize = 3;
 /// The window of the summary: the last week.
 const SUMMARY_DAYS: i64 = 7;
 
 /// One rule's row of the per-project summary: how many cases, how sure the rule is, the lever and
-/// one example to open. No minutes: `cost_ms` is a sort weight and is never summed (spec §6.7).
+/// one example to open. No minutes: `cost_ms` is a sort weight and is never summed.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LeakSummary {
     pub rule_id: String,

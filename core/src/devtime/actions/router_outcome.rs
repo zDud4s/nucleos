@@ -1,4 +1,4 @@
-//! Verified per-attempt outcomes for the llm-router (spec section 7.1).
+//! Verified per-attempt outcomes for the llm-router.
 //!
 //! An attempt's `verified` mark is `passed`, `failed` or `not_measured`. Only the first two are
 //! facts the router can learn from; `not_measured` is never sent. A report goes out only for a run
