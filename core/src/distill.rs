@@ -1260,6 +1260,10 @@ pub async fn tick(pool: &SqlitePool, asked: Extractor<'_>, embedder: Option<&dyn
     if let Err(error) = crate::knowledge::sweep_observations(pool, Utc::now()).await {
         tracing::warn!(%error, "distillation: could not sweep the observations");
     }
+    // Idempotent and a cheap read: the guards keep a study from being queued twice or retried at once.
+    if let Err(error) = crate::area::study_trigger::tick(pool, Utc::now()).await {
+        tracing::warn!(%error, "distillation: could not check the areas for study");
+    }
     let drained = loop {
         let row = match claim_next(pool, Utc::now()).await {
             Ok(Some(row)) => row,
@@ -3717,6 +3721,36 @@ mod tests {
                 .await
                 .unwrap();
         assert!(sealed.is_none());
+    }
+
+    #[tokio::test]
+    async fn tick_in_distill_queues_the_study() {
+        let pool = test_pool().await;
+        for i in 0..6 {
+            let title = format!("coding principle {i}");
+            sqlx::query(
+                "INSERT INTO knowledge
+                   (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
+                    trial, created_at, activated_at)
+                 VALUES ('procedural', 'area', 'coding', 'study', 'memory', ?, 'body', ?,
+                         'active', 0, ?, ?)",
+            )
+            .bind(&title)
+            .bind(crate::knowledge::title_fingerprint(&title))
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let runner = fake_failing();
+        tick(&pool, Extractor::Cli(&runner), None).await;
+        let queued: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM area_study_queue WHERE area = 'coding'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(queued, 1);
     }
 
     // ---- chat batches (spec 2026-10-22, B8/B10/B14) ----
