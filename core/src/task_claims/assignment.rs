@@ -206,10 +206,32 @@ pub(in crate::task_claims) async fn reserved_tree(
     conn: &mut SqliteConnection,
     task_id: i64,
 ) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar("SELECT id FROM tree_jobs WHERE id LIKE ? AND state != 'finished' LIMIT 1")
-        .bind(format!("ticket-{task_id}-%"))
-        .fetch_optional(conn)
-        .await
+    // A conflict ticket of a branch that a ticket's tree carries (`fix/ticket-N`) is covered by the
+    // tree of N: it must not get a tree of its own while that one is live.
+    let key: Option<String> = sqlx::query_scalar("SELECT task_key FROM task_claims WHERE id = ?")
+        .bind(task_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let mut owners = vec![task_id];
+    if let Some(parent) = key
+        .as_deref()
+        .and_then(crate::task_claims::machine::conflict_source)
+        .and_then(crate::task_claims::machine::branch_ticket)
+    {
+        owners.push(parent);
+    }
+    for owner in owners {
+        let tree: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM tree_jobs WHERE id LIKE ? AND state != 'finished' LIMIT 1",
+        )
+        .bind(format!("ticket-{owner}-%"))
+        .fetch_optional(&mut *conn)
+        .await?;
+        if tree.is_some() {
+            return Ok(tree);
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the claimer is a node of the tree: its run (or, for a `job` holder, one of the job's runs)

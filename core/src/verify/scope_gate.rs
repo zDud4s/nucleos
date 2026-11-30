@@ -59,6 +59,14 @@ fn time_ceiling_hit(ticket: &Ticket) -> Option<(u64, usize)> {
     Some((secs, units))
 }
 
+/// The units of `ticket` the heavy broker never measured (`runs::STATUS_INFRA`).
+fn infra_units(ticket: &Ticket) -> impl Iterator<Item = &verify_plan::UnitReport> {
+    ticket
+        .units
+        .iter()
+        .filter(|unit| unit.status == super::runs::STATUS_INFRA)
+}
+
 /// Translates a ticket into the outcome an item gate records. A failed ticket carries the tail of
 /// each failed unit, so the retry prompt still receives the end of the output as it does today.
 pub fn scope_outcome(ticket: &Ticket) -> ScopeVerdict {
@@ -108,6 +116,20 @@ pub fn scope_outcome(ticket: &Ticket) -> ScopeVerdict {
             let (secs, units) = time_ceiling_hit(ticket).unwrap_or((0, 0));
             ScopeVerdict::Measured(GateOutcome::Errored {
                 reason: time_ceiling_reason(secs, units),
+            })
+        }
+        // A unit the heavy broker never measured (exit 75/76): the machine, not the code. The reason
+        // opens with the words the tree driver reads as load, so it waits and re-gates.
+        Some("errored") if infra_units(ticket).next().is_some() => {
+            let names: Vec<String> = infra_units(ticket)
+                .map(|unit| unit.group.clone().unwrap_or_else(|| unit.argv.join(" ")))
+                .collect();
+            ScopeVerdict::Measured(GateOutcome::Errored {
+                reason: format!(
+                    "{}: the heavy broker did not measure {} (queue timeout or stall); nothing was measured",
+                    super::runs::INFRA_MARKER,
+                    names.join(", ")
+                ),
             })
         }
         Some("superseded") => ScopeVerdict::Measured(GateOutcome::Errored {

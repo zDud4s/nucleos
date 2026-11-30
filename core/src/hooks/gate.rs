@@ -194,6 +194,23 @@ pub async fn node_gate(
         cfg!(windows),
     )
     .to_owned();
+    // Codex wraps the line in `pwsh -NoProfile -Command '<code>'`; the classifier judges the code.
+    let mut tool_input = request.tool_input.clone();
+    if tool_name == "PowerShell" {
+        let inner = tool_input
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(|cmd| {
+                crate::engines::adapters::engine_facts::unwrapped_shell_command(
+                    &engine,
+                    cmd,
+                    cfg!(windows),
+                )
+            });
+        if let Some(inner) = inner {
+            tool_input["command"] = Value::String(inner);
+        }
+    }
     // Codex's `apply_patch` is a write of the files its headers name: each one is judged as the
     // `Write` or `Edit` it amounts to, so the owned-file guards apply to it as they do to Claude's
     // tools. The first answer that is not `allow` wins.
@@ -208,7 +225,7 @@ pub async fn node_gate(
                 (tool.to_owned(), serde_json::json!({"file_path": path}))
             })
             .collect(),
-        None => vec![(tool_name, request.tool_input.clone())],
+        None => vec![(tool_name, tool_input)],
     };
     // The key decides the run inside `pretooluse_decision`; the body's claim is dropped there.
     let mut answer = None;
@@ -571,6 +588,38 @@ mod tests {
             "{}",
             answer.decision.reason
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_codex_pwsh_wrapped_read_is_allowed_on_a_windows_host() {
+        let state = test_state().await;
+        let leaf = in_flight_run(&state).await;
+        node_for_run(&state, leaf, "leaf", r#"["a/**"]"#).await;
+        let answer = gate_answer_with_input(
+            &state,
+            leaf,
+            "Bash",
+            json!({"command": r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command 'rg -n "LaunchRoute|from_choice" core/src/execution/runs/launch_route.rs'"#}),
+        )
+        .await;
+        assert_eq!(answer.decision.decision, "allow", "{}", answer.decision.reason);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_codex_pwsh_wrapped_destructive_command_is_not_allowed() {
+        let state = test_state().await;
+        let leaf = in_flight_run(&state).await;
+        node_for_run(&state, leaf, "leaf", r#"["a/**"]"#).await;
+        let answer = gate_answer_with_input(
+            &state,
+            leaf,
+            "Bash",
+            json!({"command": r#"pwsh -NoProfile -Command 'Remove-Item -Recurse C:\'"#}),
+        )
+        .await;
+        assert_ne!(answer.decision.decision, "allow", "{}", answer.decision.reason);
     }
 
     #[tokio::test]

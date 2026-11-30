@@ -144,7 +144,7 @@ pub(super) fn node_prompt_with_spec(
     format!(
         "{HEADLESS_PREAMBLE}
 
-You are the agent for NucleOS tree node {node_id}.{job_line} {size_rule} Finish by writing a handoff file and calling node_close. {report_where}
+You are the agent for NucleOS tree node {node_id}.{job_line} {size_rule} Finish by writing a handoff file and calling `node_close({{id: \"{node_id}\", status, summary, handoff_path: \"<the report file you wrote>\"}})`. {report_where}
 
 {DONE_RULES}
 
@@ -409,7 +409,17 @@ pub(super) fn launch_route(
 ) -> Result<crate::execution::runs::NodeLaunchRoute, NodeRunError> {
     let choice = resolve_choice(launch_override, project, kind)
         .map_err(|error| NodeRunError::Engine(error.to_string()))?;
-    Ok(crate::execution::runs::NodeLaunchRoute::from_choice(choice))
+    let mut route = crate::execution::runs::NodeLaunchRoute::from_choice(choice);
+    // A node writes its handoff and its files, so a pin must say `workspace-write`. Left at
+    // `None`, an engine whose sandbox is the barrier runs in the user's `sandbox_mode` or its own
+    // read-only default and the leaf has no way to edit anything (ticket #431). The field is Codex
+    // only on the wire; the other engines ignore it, so no engine is named here.
+    if let Some(pin) = route.pin.as_mut()
+        && pin.sandbox.is_none()
+    {
+        pin.sandbox = Some("workspace-write");
+    }
+    Ok(route)
 }
 
 /// The runner of the node's latest run that recorded one (`runs.runner`); a run refused before it
@@ -882,6 +892,7 @@ mod tests {
         let launch = launch_route(Some(&leaf_map("codex")), &RoleMap::default(), "leaf").unwrap();
         let pin = launch.pin.expect("the leaf is pinned");
         assert_eq!(pin.runner, RunnerKind::Codex);
+        assert_eq!(pin.sandbox, Some("workspace-write"));
         // Another role of the same launch is not touched by a leaf pin.
         let root = launch_route(Some(&leaf_map("codex")), &RoleMap::default(), "root").unwrap();
         assert!(root.pin.is_none());

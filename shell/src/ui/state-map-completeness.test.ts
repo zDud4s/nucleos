@@ -213,6 +213,8 @@ function writtenFeedKinds(): { kinds: Set<string>; files: number; unresolved: st
         if (/fn\s+$/.test(body.slice(Math.max(0, match.index! - 8), match.index!))) continue;
         // `entries::append` writes a central context entry (memory/decision), not a feed line.
         if (body.slice(Math.max(0, match.index! - 9), match.index!) === "entries::") continue;
+        // `crate::tree_journal::append` (work_nodes.rs) journals tree events, not feed lines.
+        if (body.slice(Math.max(0, match.index! - 14), match.index!) === "tree_journal::") continue;
         const argument = argumentAt(body, open, writer.position);
         if (argument === null) continue;
         if (argument.startsWith('"')) {
