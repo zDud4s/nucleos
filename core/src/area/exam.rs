@@ -79,13 +79,21 @@ pub fn key_is_mechanical(kind: TaskKind, key: &serde_json::Value) -> bool {
                         non_blank(s.get("id"))
                             && s.get("match")
                                 .and_then(|v| v.as_str())
-                                .is_some_and(|m| regex::Regex::new(m).is_ok())
+                                .is_some_and(|m| {
+                                    // A pattern matching "" would score every output as found.
+                                    regex::Regex::new(m).is_ok_and(|re| !re.is_match(""))
+                                })
                     })
             })
         }
         TaskKind::Research => {
             obj.get("answers").and_then(|v| v.as_array()).is_some_and(|answers| {
-                !answers.is_empty() && answers.iter().all(|a| non_blank(Some(a)))
+                // Under 3 normalised characters would match almost any output.
+                !answers.is_empty()
+                    && answers.iter().all(|a| {
+                        non_blank(Some(a))
+                            && a.as_str().is_some_and(|s| normalise(s).chars().count() >= 3)
+                    })
             }) && non_blank(obj.get("quote"))
         }
     }

@@ -26,6 +26,30 @@ async fn add_task_rejects_every_malformed_key() {
 }
 
 #[tokio::test]
+async fn add_task_refuses_a_review_pattern_that_matches_the_empty_string() {
+    let pool = crate::testdb::fresh_pool().await;
+    let t = NewTask {
+        kind: TaskKind::Review,
+        prompt: "p".into(),
+        answer_key: json!({"seeded": [{"id": "d1", "match": "(?i)x*"}]}),
+        source_ref: None,
+    };
+    assert_eq!(add_task(&pool, "review", &t).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn add_task_refuses_a_research_answer_shorter_than_three_characters() {
+    let pool = crate::testdb::fresh_pool().await;
+    let t = NewTask {
+        kind: TaskKind::Research,
+        prompt: "p".into(),
+        answer_key: json!({"answers": ["1998", " a  "], "quote": "q"}),
+        source_ref: None,
+    };
+    assert_eq!(add_task(&pool, "research", &t).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn add_task_stores_a_valid_key_and_live_tasks_hides_retired() {
     let pool = crate::testdb::fresh_pool().await;
     let t = NewTask {
