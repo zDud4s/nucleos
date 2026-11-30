@@ -217,7 +217,10 @@ mod tests {
             handoff_path(state, "root-1", "node-2").parent(),
             Some(handoff_dir(state, "root-1").as_path())
         );
-        assert_eq!(handoff_dir(state, "root-1"), state.join("nodes").join("root-1"));
+        assert_eq!(
+            handoff_dir(state, "root-1"),
+            state.join("nodes").join("root-1")
+        );
     }
 
     #[test]

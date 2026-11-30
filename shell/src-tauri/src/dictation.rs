@@ -6,11 +6,11 @@
 //!
 //! The microphone and the HTTP call are deliberately NOT here. `cpal` cannot currently be built
 //! alongside Tauri (it compiles against `windows-core` 0.61 while `tauri` 2.11 requires 0.62, and its
-//! `#[implement]` macros resolve to the wrong one), so capture happens in the webview — and once the
-//! samples exist there they cannot affordably be handed over, because Tauri's IPC serialises arguments
-//! as JSON. So the webview captures, encodes and POSTs, and calls `voice_paste` with the transcript.
-//! That division turned out to be the better shape anyway: the browser owns device permission, and
-//! this process keeps everything that has to reach into another application.
+//! `#[implement]` macros resolve to the wrong one), so capture happens in the webview. The samples
+//! cross to this process as the raw body of one IPC call (`voice_capture::voice_submit`), which Tauri
+//! carries as bytes and not as JSON, and `voice_capture` frames, posts and delivers them through the
+//! functions here. `voice_paste` stays for a webview that did its own POST. The browser owns device
+//! permission, and this process keeps everything that has to reach into another application.
 
 use std::sync::Mutex;
 
@@ -686,11 +686,13 @@ pub fn voice_hotkey(
             inner.kind = if memo { Kind::Memo } else { Kind::Dictation };
             let kind = inner.kind;
             drop(inner);
+            crate::voice_capture::sync_tray(&app, next);
             app.emit(START_EVENT, kind).map_err(|e| e.to_string())?;
             Ok("recording")
         }
         HotkeyAction::StopAndTranscribe => {
             drop(inner);
+            crate::voice_capture::sync_tray(&app, next);
             app.emit(STOP_EVENT, ()).map_err(|e| e.to_string())?;
             Ok("transcribing")
         }
@@ -723,7 +725,18 @@ fn may_paste(phase: Phase) -> bool {
 /// window, wait for the chord, borrow the clipboard, paste, and give the clipboard back only if it is
 /// still ours to give.
 #[tauri::command]
-pub fn voice_paste(state: State<'_, Dictation>, text: String) -> Result<Delivery, String> {
+pub fn voice_paste(
+    app: AppHandle,
+    state: State<'_, Dictation>,
+    text: String,
+) -> Result<Delivery, String> {
+    let delivery = finish_paste(&state, &text);
+    crate::voice_capture::sync_tray(&app, Phase::Idle);
+    delivery
+}
+
+/// The body of `voice_paste`, shared with `voice_submit`, which delivers what it transcribed itself.
+pub(crate) fn finish_paste(state: &Dictation, text: &str) -> Result<Delivery, String> {
     let recorded_into = {
         let mut inner = state.inner.lock().map_err(|_| poisoned())?;
         // Only a dictation that has been recorded and is being transcribed has anything to paste.
@@ -736,7 +749,25 @@ pub fn voice_paste(state: State<'_, Dictation>, text: String) -> Result<Delivery
         inner.phase = Phase::Idle;
         inner.recorded_into.take()
     };
-    Ok(deliver(&text, recorded_into))
+    Ok(deliver(text, recorded_into))
+}
+
+/// Starts a submission: only a recording that has been stopped may be sent, and the kind it was
+/// started as is the shell's to say, not the caller's.
+pub(crate) fn begin_submit(state: &Dictation) -> Result<Kind, String> {
+    let inner = state.inner.lock().map_err(|_| poisoned())?;
+    if !may_paste(inner.phase) {
+        return Err("no recording is waiting to be transcribed".to_string());
+    }
+    Ok(inner.kind)
+}
+
+/// Back to idle with nothing promised to any window.
+pub(crate) fn abandon_now(state: &Dictation) {
+    if let Ok(mut inner) = state.inner.lock() {
+        inner.phase = Phase::Idle;
+        inner.recorded_into = None;
+    }
 }
 
 /// Puts the shell back to idle when the webview could not finish — a refused capture, an unreachable
@@ -745,10 +776,13 @@ pub fn voice_paste(state: State<'_, Dictation>, text: String) -> Result<Delivery
 /// Without this the phase stays `Transcribing`, which absorbs every later press: the feature would
 /// simply stop responding, with nothing on screen saying why.
 #[tauri::command]
-pub fn voice_abandon(state: State<'_, Dictation>) -> Result<(), String> {
-    let mut inner = state.inner.lock().map_err(|_| poisoned())?;
-    inner.phase = Phase::Idle;
-    inner.recorded_into = None;
+pub fn voice_abandon(app: AppHandle, state: State<'_, Dictation>) -> Result<(), String> {
+    {
+        let mut inner = state.inner.lock().map_err(|_| poisoned())?;
+        inner.phase = Phase::Idle;
+        inner.recorded_into = None;
+    }
+    crate::voice_capture::sync_tray(&app, Phase::Idle);
     Ok(())
 }
 
@@ -873,6 +907,7 @@ fn register_hotkeys(
     let _ = app.global_shortcut().unregister_all();
 
     let mut refused = Vec::new();
+    let mut failures = Vec::new();
     for (chord, chord_kind) in [
         (dictation, Chord::Dictation),
         (memo, Chord::Memo),
@@ -915,10 +950,17 @@ fn register_hotkeys(
                     }
                 }
             });
-        if registered.is_err() {
+        if let Err(error) = registered {
             refused.push(chord.to_string());
+            failures.push(crate::voice_capture::HotkeyFailure {
+                role: chord_kind.role(),
+                chord: chord.to_string(),
+                reason: error.to_string(),
+            });
         }
     }
+    // Reported even when empty, so a banner from an earlier failed attempt clears.
+    crate::voice_capture::report_failures(app, failures);
     refused
 }
 
@@ -934,6 +976,18 @@ enum Chord {
     Memo,
     Conversation,
     Capture,
+}
+
+impl Chord {
+    /// The name the webview sees in a registration failure.
+    fn role(self) -> &'static str {
+        match self {
+            Self::Dictation => "dictation",
+            Self::Memo => "memo",
+            Self::Conversation => "conversation",
+            Self::Capture => "capture",
+        }
+    }
 }
 
 #[cfg(test)]
