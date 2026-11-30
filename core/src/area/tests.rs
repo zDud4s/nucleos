@@ -453,8 +453,11 @@ async fn thirty_long_principles_are_capped_by_the_budget_with_an_index_for_the_r
         assert!(line.split_once(": ").unwrap().1.chars().count() <= AREA_PRINCIPLE_CHARS);
     }
     assert!(permanent_part(&block.text).chars().count() <= AREA_TOP_CHARS);
-    assert_eq!(block.text.matches("\n- p").count(), 30);
-    assert!(block.text.contains("p30") && block.text.contains("p09"));
+    // Shown bodies plus the capped title index (AREA_INDEX_TITLES = 20); the tail is dropped and
+    // no promise of a full-text lookup is made.
+    assert_eq!(block.text.matches("\n- p").count(), shown + 20);
+    assert!(block.text.contains("p09") && !block.text.contains("p30"));
+    assert!(!block.text.contains("Ask for the full text"));
     // The first line is a highest-gain row (p01..p08), not a high green-rate one.
     let first = block.text.lines().nth(1).unwrap();
     assert!(
@@ -481,7 +484,8 @@ async fn short_principles_stop_at_the_top_eight() {
     }
     let block = build_block(&pool, "coding", "anything").await.unwrap();
     assert_eq!(block.shown_ids.len(), AREA_TOP_N);
-    assert_eq!(block.text.matches("\n- p").count(), 30);
+    // 8 bodies plus the title index capped at 20 (AREA_INDEX_TITLES), not all 22 remaining.
+    assert_eq!(block.text.matches("\n- p").count(), AREA_TOP_N + 20);
     assert_eq!(block.text.matches(": short body").count(), AREA_TOP_N);
 }
 

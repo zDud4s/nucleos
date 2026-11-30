@@ -7,6 +7,10 @@ use super::{
     AREA_PRINCIPLE_CHARS, AREA_TOP_CHARS, AREA_TOP_N, AREA_TRIAL_LINES, GAIN_SQL, area_of, get_area,
 };
 
+/// Most titles listed in the titles-only index. Team agents have no tool to recall a full text,
+/// so the index is a pointer for the reader and is kept short.
+const AREA_INDEX_TITLES: usize = 20;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AreaBlock {
     /// Empty when the area has no rows.
@@ -100,11 +104,11 @@ pub async fn build_block(
     let rest = &permanent[taken..];
     if !rest.is_empty() {
         text.push_str("\n\nMore principles (titles only):");
-        for row in rest {
+        // Same order as the bodies above (gain, then recency), so the cap keeps the best ones.
+        for row in rest.iter().take(AREA_INDEX_TITLES) {
             text.push_str("\n- ");
             text.push_str(&row.title);
         }
-        text.push_str("\nAsk for the full text of one by title if the work needs it.");
     }
     Ok(AreaBlock { text, shown_ids })
 }
