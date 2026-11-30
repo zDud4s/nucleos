@@ -3,6 +3,7 @@ import type { DeclarableGitOp, DeclarableOp, Landing, ShellRule } from "../data/
 import type { ProjectRepo, ReadOutcome } from "../data/project-github";
 import type { TestsMapView } from "../data/project-tests-map";
 import type { Agent } from "../data/agents";
+import type { AreaRowView, AreaSummary, AreaView } from "../data/areas";
 import type { Detected } from "../data/detect";
 import type { Known } from "../data/knowledge";
 import type { ThemeDetail, ThemeMember, ThemeRow, ThemeState } from "../data/themes";
@@ -1549,6 +1550,7 @@ export const AGENTS: Agent[] = [
     speciality: "Runs the books: reconciles the ledger and decides what is worth chasing.",
     prompt: "You are the controller. Reconcile first, judge second, and never guess at a figure.",
     model: "claude-opus-5",
+    area: "coding",
     updated_at: ago(3 * DAY),
   }),
   /* Renamed after it was created, which is the permanent state of the id and the
@@ -1558,6 +1560,7 @@ export const AGENTS: Agent[] = [
     name: "Senior Auditor",
     speciality: "Checks the controller's work and says so plainly when it does not add up.",
     prompt: "You audit. Assume the number is wrong until the second source agrees with it.",
+    area: "review",
     updated_at: ago(11 * DAY),
   }),
   agent({
@@ -3854,6 +3857,102 @@ const LOADOUT_PREVIEW = {
 
 export const KNOWLEDGE: Known[] = [...PROJECT_KNOWLEDGE, ...SCOPED_KNOWLEDGE];
 
+function areaRow(over: Partial<AreaRowView> & Pick<AreaRowView, "id" | "title" | "body">): AreaRowView {
+  return {
+    trial: false,
+    source: "study",
+    evidence: null,
+    trial_started_at: null,
+    shown_count: 0,
+    outcome_count: 0,
+    green_count: 0,
+    exam: null,
+    ...over,
+  };
+}
+
+export const AREA_LIST: AreaSummary[] = [
+  { slug: "coding", display_name: "Coding", permanent: 3, trial: 2, agents: 2, study_in_flight: false, last_study_at: ago(2 * DAY) },
+  { slug: "review", display_name: "Review", permanent: 2, trial: 1, agents: 1, study_in_flight: true, last_study_at: ago(5 * DAY) },
+  { slug: "research", display_name: "Research", permanent: 1, trial: 0, agents: 1, study_in_flight: false, last_study_at: null },
+];
+
+export const AREA_VIEWS: Record<string, AreaView> = {
+  coding: {
+    slug: "coding",
+    display_name: "Coding",
+    study_in_flight: false,
+    last_study_at: ago(2 * DAY),
+    rows: [
+      areaRow({
+        id: 9101,
+        title: "Run the narrowest test first",
+        body: "Start with the single failing test before the suite.",
+        trial: true,
+        trial_started_at: ago(3 * DAY),
+        shown_count: 6,
+        outcome_count: 4,
+        green_count: 3,
+        exam: { rounds: 1, gain: 0.4 },
+      }),
+      areaRow({
+        id: 9102,
+        title: "Read the caller before changing a signature",
+        body: "List every caller first, then edit.",
+        trial: true,
+        trial_started_at: ago(1 * DAY),
+        shown_count: 1,
+        exam: { rounds: 0, gain: null },
+      }),
+      areaRow({
+        id: 9103,
+        title: "Keep a diff small",
+        body: "One concern per commit.",
+        source: "seed",
+        shown_count: 40,
+        outcome_count: 31,
+        green_count: 27,
+      }),
+      areaRow({
+        id: 9104,
+        title: "Name the failing assertion in the commit",
+        body: "State which check was red and why.",
+        source: "distiller",
+        evidence: JSON.stringify([{ tag: "run", text: "Run 812 went green after the rename" }]),
+        shown_count: 18,
+        outcome_count: 12,
+        green_count: 10,
+      }),
+      areaRow({
+        id: 9105,
+        title: "Prefer a typed builder to a literal",
+        body: "A builder fails the build when the type drifts.",
+        shown_count: 22,
+        outcome_count: 15,
+        green_count: 12,
+      }),
+    ],
+  },
+  review: {
+    slug: "review",
+    display_name: "Review",
+    study_in_flight: true,
+    last_study_at: ago(5 * DAY),
+    rows: [
+      areaRow({ id: 9201, title: "Check the boundary, not the middle", body: "Edge values catch most defects.", trial: true, trial_started_at: ago(2 * DAY), exam: { rounds: 0, gain: null } }),
+      areaRow({ id: 9202, title: "Ask for the failing case", body: "A claim of a bug comes with a reproduction.", shown_count: 9 }),
+      areaRow({ id: 9203, title: "Read the test before the code", body: "The test states the intent.", source: "seed", shown_count: 12 }),
+    ],
+  },
+  research: {
+    slug: "research",
+    display_name: "Research",
+    study_in_flight: false,
+    last_study_at: null,
+    rows: [areaRow({ id: 9301, title: "Cite the source", body: "Every figure names where it came from.", source: "seed" })],
+  },
+};
+
 /*
   The themes the Brain groups notes and knowledge under: two accepted (one carrying its synthesis,
   as the núcleo shows it only for an accepted theme), two proposed and waiting for a decision.
@@ -4783,6 +4882,11 @@ export function answer(path: string, init?: RequestInit): unknown {
     );
   }
   if (path === "/knowledge") return KNOWLEDGE;
+  if (path === "/areas" && init?.method === undefined) return AREA_LIST;
+  const areaSlug = /^\/areas\/([^/]+)$/.exec(path);
+  if (areaSlug !== null && init?.method === undefined) return AREA_VIEWS[decodeURIComponent(areaSlug[1])] ?? null;
+  // Stateless write like every other here: the owner's choice answers, changes nothing.
+  if (/^\/agents\/[^/]+\/area$/.test(path) && init?.method === "PUT") return undefined;
   if (splitQuery(path)[0] === "/themes" && init?.method === undefined) {
     const state = splitQuery(path)[1].get("state");
     return THEMES.filter((t) => state === null || t.state === state).map(themeRow);
