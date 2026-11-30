@@ -37,6 +37,7 @@ pub mod handoff_park;
 mod handoff_recover;
 pub mod heartbeat;
 pub mod http;
+pub mod journal_facts;
 mod ladder;
 mod land_conflict;
 pub mod landing;

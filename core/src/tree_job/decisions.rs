@@ -326,6 +326,7 @@ pub async fn park(
     .await?;
     tx.commit().await?;
     journal_asked(pool, &decision).await;
+    super::journal_facts::park(pool, node_id, &decision.id, question).await;
     Ok(decision)
 }
 
@@ -719,6 +720,11 @@ pub async fn answer_widening(
     }
     tx.commit().await?;
     journal_answered(pool, &decision, origin, text).await;
+    if resumed.is_some()
+        && let Some(node_id) = decision.node_id.as_deref()
+    {
+        super::journal_facts::unpark(pool, node_id, &decision.id, origin, text).await;
+    }
     if let Some(paths) = widened.as_deref()
         && let Some(node_id) = decision.node_id.as_deref()
     {
@@ -835,6 +841,13 @@ pub async fn answer_dropping(
     }
     tx.commit().await?;
     journal_answered(pool, &decision, origin, text).await;
+    super::journal_facts::abandon_node(
+        pool,
+        &node_id,
+        text,
+        serde_json::json!({ "decision_id": decision_id, "origin": origin, "dropped": true }),
+    )
+    .await;
     // An earlier park of the same node may still be open: a dropped branch leaves none.
     super::obsolete::close_node_decisions_logged(pool, &tree_id, &node_id, "branch dropped").await;
     if finished {
@@ -1957,6 +1970,37 @@ mod tests {
             .expect("the answer is journaled");
         assert!(answered.text.contains(ANSWER), "{:?}", answered.text);
         assert!(asked.seq < answered.seq);
+    }
+
+    #[tokio::test]
+    async fn park_then_unpark_keeps_the_reason_in_the_journal() {
+        use crate::tree_journal::{Kind, list_tree};
+        let pool = crate::testdb::fresh_pool().await;
+        seed_one_branch(&pool, "building").await;
+
+        let parked = park(&pool, TREE, NODE, QUESTION).await.unwrap();
+        answer(&pool, &parked.id, ANSWER, CHANNEL).await.unwrap();
+
+        // The branch is back at work, yet the journal still says why it was parked.
+        assert_eq!(branch_of(&pool, BRANCH).await.state, "building");
+        let entries = list_tree(&pool, TREE).await.unwrap();
+        let park_entry = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::Park)
+            .expect("the park is journaled");
+        assert!(park_entry.text.contains(QUESTION), "{:?}", park_entry.text);
+        let reason = park_entry
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.get("reason"))
+            .and_then(Value::as_str)
+            .expect("the park keeps its reason");
+        assert!(reason.contains(QUESTION), "{reason:?}");
+        let unpark_entry = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::Unpark)
+            .expect("the unpark is journaled");
+        assert!(park_entry.seq < unpark_entry.seq);
     }
 
     #[tokio::test]

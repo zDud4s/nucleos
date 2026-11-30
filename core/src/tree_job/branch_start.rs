@@ -1124,6 +1124,9 @@ async fn start_branch(
     )
     .await
     .map_err(run_refusal)?;
+    if !replayed {
+        super::journal_facts::branch_started(&state.pool, &id, &name, &node_id, &goal).await;
+    }
 
     Ok(Json(with_shape(
         json!({
