@@ -550,9 +550,10 @@ pub async fn record_area_trial(
     c: &AreaCandidate<'_>,
 ) -> sqlx::Result<i64> {
     debug_assert!(
-        c.evidence
-            .and_then(|e| serde_json::from_str::<Vec<serde_json::Value>>(e).ok())
-            .is_none_or(|items| items.len() <= EVIDENCE_CAP),
+        c.evidence.is_none_or(|e| {
+            serde_json::from_str::<Vec<serde_json::Value>>(e)
+                .is_ok_and(|items| items.len() <= EVIDENCE_CAP)
+        }),
         "the caller caps the evidence"
     );
     let (scope_kind, scope_id) = Scope::Area(c.area.to_owned()).columns();
