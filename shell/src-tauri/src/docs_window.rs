@@ -23,7 +23,7 @@ fn docs_path_ok(url: &str) -> bool {
         && !url.contains("..")
         && !url.contains("//")
         && !url.contains(':')
-        && !url.contains('\')
+        && !url.contains('\\')
         && !url.chars().any(char::is_control)
 }
 
