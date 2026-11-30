@@ -17,6 +17,83 @@ pub trait AgentText: Send + Sync {
     async fn run(&self, package: &str, task: &str, contract: &str) -> Result<String, AgentRunError>;
 }
 
+/// How long a run may take before the driver gives up on it.
+const RUN_WAIT_SECS: u64 = 1800;
+/// Pause between two looks at a run's status.
+const POLL_SECS: u64 = 2;
+
+/// The real driver: launches an installed package agent as a run and waits for its reply.
+///
+/// Every run uses `mode`, "shadow" by default: plan-only, no worktree and no edits, and its tool
+/// policy is unrestricted, so the researcher can read the web and the reviewer needs nothing.
+pub struct RunsAgentText {
+    pub state: crate::state::AppState,
+    pub mode: &'static str,
+}
+
+impl RunsAgentText {
+    pub fn new(state: crate::state::AppState) -> Self {
+        Self {
+            state,
+            mode: "shadow",
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentText for RunsAgentText {
+    async fn run(&self, package: &str, task: &str, contract: &str) -> Result<String, AgentRunError> {
+        use crate::agents::launch::{Pins, resolve_agent_launch};
+        use crate::execution::runs::{CreateRunError, create_run_inner};
+
+        let prefix = format!("{package}@");
+        let agents = crate::agent::list(&self.state.pool)
+            .await
+            .map_err(|e| AgentRunError::Failed(format!("the agent catalogue cannot be read: {e}")))?;
+        // Several versions may be installed: the greatest `package_ref` string wins.
+        let agent = agents
+            .into_iter()
+            .filter(|a| a.package_ref.as_deref().is_some_and(|r| r.starts_with(&prefix)))
+            .max_by(|a, b| a.package_ref.cmp(&b.package_ref))
+            .ok_or_else(|| AgentRunError::Failed(format!("no {package} agent installed")))?;
+        let launch = resolve_agent_launch(&self.state, &agent, Pins::default(), task, "", Some(contract))
+            .await
+            .map_err(|e| AgentRunError::Failed(e.to_string()))?;
+        let run_id = match create_run_inner(&self.state, launch.prompt, None, None, self.mode, false)
+            .await
+        {
+            Ok(id) => id,
+            Err(CreateRunError::AccountLimit(message)) => return Err(AgentRunError::Deferred(message)),
+            Err(other) => return Err(AgentRunError::Failed(other.to_string())),
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(RUN_WAIT_SECS);
+        loop {
+            let row: Option<(String, Option<String>)> =
+                sqlx::query_as("SELECT status, stdout FROM runs WHERE id = ?")
+                    .bind(run_id)
+                    .fetch_optional(&self.state.pool)
+                    .await
+                    .map_err(|e| AgentRunError::Failed(e.to_string()))?;
+            let Some((status, stdout)) = row else {
+                return Err(AgentRunError::Failed(format!("run {run_id} vanished")));
+            };
+            if !crate::execution::concurrency::LIVE_RUN_STATUSES.contains(&status.as_str()) {
+                if status != "completed" {
+                    return Err(AgentRunError::Failed(format!("run {run_id} ended {status}")));
+                }
+                return crate::execution::runner::extract_reply(&stdout.unwrap_or_default())
+                    .filter(|reply| !reply.trim().is_empty())
+                    .ok_or_else(|| AgentRunError::Failed(format!("run {run_id} left no reply")));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(AgentRunError::Failed(format!("run {run_id} timed out")));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(dead_code)]
 pub mod fake {

@@ -234,3 +234,133 @@ async fn a_row_of_another_area_never_blocks_this_one() {
         .unwrap();
     assert_eq!(v, Verdict::Admit);
 }
+
+use crate::area::agent_run::AgentRunError;
+use crate::area::agent_run::fake::FakeAgentText;
+
+fn three() -> Vec<Candidate> {
+    vec![cand("One", GOOD_BODY), cand("Two", GOOD_BODY), cand("Three", GOOD_BODY)]
+}
+
+fn fenced(json: &str) -> String {
+    format!("My assessment follows.\n```json\n{json}\n```\n")
+}
+
+fn unavailable_all(n: usize) -> Vec<Verdict> {
+    vec![Verdict::Reject(RejectReason::JudgeRejected(JUDGE_UNAVAILABLE.to_owned())); n]
+}
+
+#[tokio::test]
+async fn one_reviewer_run_judges_the_whole_batch_in_order() {
+    let reply = fenced(
+        r#"{"verdicts":[{"i":0,"accept":true,"reason":"ok"},{"i":1,"accept":false,"reason":"vague"},{"i":2,"accept":true,"reason":"ok"}]}"#,
+    );
+    let fake = FakeAgentText::new().reply("reviewer", &reply);
+    let out = admit_batch_with(&fake, "coding", three()).await;
+    assert_eq!(
+        out,
+        vec![
+            Verdict::Admit,
+            Verdict::Reject(RejectReason::JudgeRejected("vague".to_owned())),
+            Verdict::Admit
+        ]
+    );
+    let calls = fake.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "reviewer");
+    assert!(calls[0].1.contains("Three"), "the task lists every candidate");
+}
+
+#[tokio::test]
+async fn a_missing_verdict_rejects_only_that_item() {
+    let reply = fenced(r#"{"verdicts":[{"i":0,"accept":true},{"i":2,"accept":"yes"}]}"#);
+    let fake = FakeAgentText::new().reply("reviewer", &reply);
+    let out = admit_batch_with(&fake, "coding", three()).await;
+    assert_eq!(out[0], Verdict::Admit);
+    for v in &out[1..] {
+        assert!(
+            matches!(v, Verdict::Reject(RejectReason::JudgeRejected(r)) if r.starts_with("judge omitted")),
+            "{v:?}"
+        );
+    }
+}
+
+#[test]
+fn an_index_beyond_the_batch_is_ignored() {
+    let out = parse_verdicts(r#"{"verdicts":[{"i":0,"accept":true},{"i":9,"accept":true}]}"#, 1);
+    assert_eq!(out, vec![Verdict::Admit]);
+}
+
+#[test]
+fn the_last_fenced_block_wins_and_a_bare_object_is_a_fallback() {
+    let reply = "```json\n{\"verdicts\":[{\"i\":0,\"accept\":false,\"reason\":\"first\"}]}\n```\nOn reflection:\n```json\n{\"verdicts\":[{\"i\":0,\"accept\":true}]}\n```";
+    assert_eq!(parse_verdicts(reply, 1), vec![Verdict::Admit]);
+    let bare = "Verdict: {\"verdicts\":[{\"i\":0,\"accept\":true}]} done";
+    assert_eq!(parse_verdicts(bare, 1), vec![Verdict::Admit]);
+}
+
+#[tokio::test]
+async fn an_unparseable_reply_fails_closed_for_every_item() {
+    let fake = FakeAgentText::new().reply("reviewer", "I think they are all fine.");
+    let out = admit_batch_with(&fake, "coding", three()).await;
+    assert_eq!(out, unavailable_all(3));
+    let broken = FakeAgentText::new().reply("reviewer", "```json\n{\"verdicts\": [\n```");
+    assert_eq!(admit_batch_with(&broken, "coding", three()).await, unavailable_all(3));
+}
+
+#[tokio::test]
+async fn a_driver_error_or_deferral_fails_closed() {
+    for error in [
+        AgentRunError::Failed("boom".to_owned()),
+        AgentRunError::Deferred("limit".to_owned()),
+    ] {
+        let fake = FakeAgentText::new().error("reviewer", error);
+        assert_eq!(admit_batch_with(&fake, "coding", three()).await, unavailable_all(3));
+    }
+}
+
+#[tokio::test]
+async fn an_empty_batch_runs_nothing() {
+    let fake = FakeAgentText::new();
+    assert!(admit_batch_with(&fake, "coding", vec![]).await.is_empty());
+    assert_eq!(fake.calls.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn the_judge_is_never_the_researcher() {
+    let fake = FakeAgentText::new().reply("reviewer", "no json").reply("reviewer", "no json");
+    admit_batch_with(&fake, "coding", three()).await;
+    admit_batch_with(&fake, "coding", three()).await;
+    let calls = fake.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|call| call.0 == "reviewer"));
+}
+
+#[tokio::test]
+async fn log_rejection_writes_a_rejected_row_and_an_event_and_tombstones_it() {
+    let pool = crate::testdb::fresh_pool().await;
+    let c = cand("Validate at the boundary", GOOD_BODY);
+    log_rejection(&pool, "coding", &c, &RejectReason::JudgeRejected("vague".to_owned()))
+        .await
+        .unwrap();
+    let (id, status, source, ended): (i64, String, String, Option<String>) = sqlx::query_as(
+        "SELECT id, status, source, ended_at FROM knowledge
+         WHERE scope_kind = 'area' AND scope_id = 'coding'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((status.as_str(), source.as_str()), ("rejected", "admission"));
+    assert!(ended.is_some());
+    let (from, to, note): (Option<String>, String, String) = sqlx::query_as(
+        "SELECT from_status, to_status, note FROM knowledge_events WHERE knowledge_id = ?",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((from, to.as_str()), (None, "rejected"));
+    assert_eq!(note, "admission: judge: vague");
+    let again = precheck_with(&pool, None, "coding", &c).await.unwrap();
+    assert_eq!(again, Verdict::Reject(RejectReason::Tombstoned(id)));
+}

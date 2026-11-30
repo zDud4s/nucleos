@@ -263,5 +263,189 @@ fn is_negative(text: &str) -> bool {
             .any(|word| matches!(word.as_str(), "never" | "avoid" | "don't" | "forbid"))
 }
 
+/// The reason of a verdict that is an outage, not a judgement: the caller must not log it as a
+/// rejection (a `rejected` row is a permanent tombstone) so the item can be judged again later.
+pub const JUDGE_UNAVAILABLE: &str = "judge unavailable";
+
+/// The package the judge runs as. Never the researcher: the author is not consulted.
+const JUDGE_PACKAGE: &str = "reviewer";
+
+pub const JUDGE_CONTRACT: &str = "End your reply with exactly ONE fenced block of this shape, \
+and nothing after it:\n\
+```json\n\
+{\"verdicts\":[{\"i\":0,\"accept\":true,\"reason\":\"one short sentence\"}]}\n\
+```\n\
+`i` is the 0-based number of the candidate in the list; give one verdict per candidate; \
+`accept` is true or false.";
+
+/// The task for the judge: the criteria and the numbered candidates.
+pub fn judge_task(area: &str, batch: &[Candidate]) -> String {
+    let mut task = format!(
+        "You are the independent judge of candidate principles for the `{area}` area. The author \
+         of the candidates is not consulted and you must not assume good faith. Accept a candidate \
+         only if ALL hold: it is actionable and checkable (a reader can tell whether a piece of \
+         work follows it); it is general (true across projects of this area, not tied to one \
+         project, file or incident); it does not duplicate or contradict a principle the area \
+         already holds; and its source, when cited, is plausible. Reject anything vague, \
+         unverifiable or merely decorative, with a short reason.\n\nCandidates:\n"
+    );
+    for (i, c) in batch.iter().enumerate() {
+        task.push_str(&format!("\n{i}. Title: {}\n   Body: {}\n", c.title, c.body));
+        match c.source_cite.as_deref() {
+            Some(cite) if !cite.trim().is_empty() => {
+                task.push_str(&format!("   Source: {cite}\n"));
+            }
+            _ => task.push_str("   Source: (none cited)\n"),
+        }
+    }
+    task
+}
+
+fn unavailable(n: usize) -> Vec<Verdict> {
+    (0..n)
+        .map(|_| Verdict::Reject(RejectReason::JudgeRejected(JUDGE_UNAVAILABLE.to_owned())))
+        .collect()
+}
+
+/// The JSON object of a reply: the LAST fenced json block, else the first `{` to the last `}`.
+fn verdict_object(reply: &str) -> Option<serde_json::Value> {
+    let fenced = reply.rfind("```json").and_then(|at| {
+        let rest = &reply[at + "```json".len()..];
+        let end = rest.find("```")?;
+        Some(rest[..end].trim().to_owned())
+    });
+    let spanned = reply
+        .find('{')
+        .zip(reply.rfind('}'))
+        .filter(|(a, b)| a < b)
+        .map(|(a, b)| reply[a..=b].to_owned());
+    [fenced, spanned]
+        .into_iter()
+        .flatten()
+        .filter_map(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .find(|value| value.get("verdicts").is_some_and(|v| v.is_array()))
+}
+
+/// Reads the judge's reply into one verdict per candidate. Pure and fail closed: an unparseable
+/// reply rejects every item as unavailable; a missing, malformed or out-of-range verdict rejects
+/// only its own item.
+pub fn parse_verdicts(reply: &str, n: usize) -> Vec<Verdict> {
+    let Some(object) = verdict_object(reply) else {
+        return unavailable(n);
+    };
+    let mut slots: Vec<Option<Verdict>> = vec![None; n];
+    for entry in object["verdicts"].as_array().into_iter().flatten() {
+        let Some(i) = entry.get("i").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Some(accept) = entry.get("accept").and_then(|v| v.as_bool()) else {
+            continue;
+        };
+        let Some(slot) = usize::try_from(i).ok().and_then(|i| slots.get_mut(i)) else {
+            continue;
+        };
+        if slot.is_some() {
+            continue;
+        }
+        *slot = Some(if accept {
+            Verdict::Admit
+        } else {
+            let reason = entry
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .unwrap_or("judge rejected");
+            Verdict::Reject(RejectReason::JudgeRejected(reason.to_owned()))
+        });
+    }
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(i, slot)| {
+            slot.unwrap_or_else(|| {
+                Verdict::Reject(RejectReason::JudgeRejected(format!("judge omitted item {i}")))
+            })
+        })
+        .collect()
+}
+
+/// One independent `reviewer` run judges the whole batch. Fails closed: any driver error or an
+/// unparseable reply leaves every item `JudgeRejected(JUDGE_UNAVAILABLE)`, which callers must not
+/// log as a rejection. An empty batch runs nothing.
+pub async fn admit_batch_with(
+    driver: &dyn super::agent_run::AgentText,
+    area: &str,
+    batch: Vec<Candidate>,
+) -> Vec<Verdict> {
+    if batch.is_empty() {
+        return vec![];
+    }
+    let task = judge_task(area, &batch);
+    match driver.run(JUDGE_PACKAGE, &task, JUDGE_CONTRACT).await {
+        Ok(reply) => parse_verdicts(&reply, batch.len()),
+        Err(_) => unavailable(batch.len()),
+    }
+}
+
+pub async fn admit_batch(
+    state: &crate::state::AppState,
+    area: &str,
+    batch: Vec<Candidate>,
+) -> sqlx::Result<Vec<Verdict>> {
+    let driver = super::agent_run::RunsAgentText::new(state.clone());
+    Ok(admit_batch_with(&driver, area, batch).await)
+}
+
+/// A short human text for a reason, used in the rejection's event note.
+fn reason_text(why: &RejectReason) -> String {
+    match why {
+        RejectReason::NotActionable => "not actionable".to_owned(),
+        RejectReason::NotGeneral => "not general".to_owned(),
+        RejectReason::Duplicate(id) => format!("duplicate of #{id}"),
+        RejectReason::Contradiction(id) => format!("contradicts #{id}"),
+        RejectReason::TooLong => "too long".to_owned(),
+        RejectReason::JudgeRejected(why) => format!("judge: {why}"),
+        RejectReason::Tombstoned(id) => format!("tombstoned by #{id}"),
+    }
+}
+
+/// Records a rejected candidate: a `rejected` row that doubles as a tombstone, so a re-proposal of
+/// the same text is `Tombstoned`, and a `knowledge_events` row saying why.
+pub async fn log_rejection(
+    pool: &SqlitePool,
+    area: &str,
+    c: &Candidate,
+    why: &RejectReason,
+) -> sqlx::Result<()> {
+    let now = Utc::now().to_rfc3339();
+    let mut tx = pool.begin().await?;
+    let id = sqlx::query(
+        "INSERT INTO knowledge
+           (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
+            created_at, ended_at)
+         VALUES ('procedural', 'area', ?, 'admission', 'memory', ?, ?, ?, 'rejected', ?, ?)",
+    )
+    .bind(area)
+    .bind(&c.title)
+    .bind(&c.body)
+    .bind(title_fingerprint(&c.title))
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .last_insert_rowid();
+    sqlx::query(
+        "INSERT INTO knowledge_events (knowledge_id, from_status, to_status, note, at)
+         VALUES (?, NULL, 'rejected', ?, ?)",
+    )
+    .bind(id)
+    .bind(format!("admission: {}", reason_text(why)))
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
 #[cfg(test)]
 mod tests;
