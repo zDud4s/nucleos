@@ -65,7 +65,7 @@ class Bypass(unittest.TestCase):
         (self.state / "held").mkdir(parents=True)
         (self.state / "queue").mkdir(parents=True)
 
-    def hold(self, n=3, cls=SUITE, **extra):
+    def hold(self, n=4, cls=SUITE, **extra):
         for i in range(n):
             f = self.state / "held" / f"h{i}"
             f.write_text(json.dumps({"pid": self.holder.pid, "weight": 1, "cls": cls,
@@ -129,7 +129,7 @@ class Bypass(unittest.TestCase):
 
     def test_earlier_bypass_waiter_keeps_priority(self) -> None:
         hc = self.heavy._cost_mod()
-        held = [(Path(f"h{i}"), {"pid": 1, "weight": 1, "cls": SUITE}) for i in range(3)]
+        held = [(Path(f"h{i}"), {"pid": 1, "weight": 1, "cls": SUITE}) for i in range(4)]
         for _, r in held:
             r["admitted_at"] = 1.0
 
@@ -147,7 +147,7 @@ class Bypass(unittest.TestCase):
 
     def test_bypass_head_reasons(self) -> None:
         hc = self.heavy._cost_mod()
-        held = [(Path(f"h{i}"), {"pid": 1, "weight": 1, "cls": SUITE}) for i in range(3)]
+        held = [(Path(f"h{i}"), {"pid": 1, "weight": 1, "cls": SUITE}) for i in range(4)]
         head = [(Path("1-1-77"), {"pid": 77, "weight": 1, "cls": SUITE})]
         pid, why = self.heavy._bypass_head(hc, head, held, probe(), None, 999.0)
         self.assertEqual((pid, why), (77, []))

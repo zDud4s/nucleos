@@ -139,7 +139,7 @@ class SustainedDisk(Base):
 
     def test_suite_cap_still_applies_when_disk_ok(self):
         cls = "cargo|nextest|nucleos-base+nucleos-core|a|c"
-        ok, adm = hc.dynamic_fit(3, ROOMY, 999.0, 12, True, head_cls=cls, suites_held=3,
+        ok, adm = hc.dynamic_fit(4, ROOMY, 999.0, 12, True, head_cls=cls, suites_held=4,
                                  disk={"busy_pct": 10, "hist": self.hist(10, 10, 10, 10)})
         self.assertFalse(ok)
         self.assertEqual(adm["rule"], "suite_cap")

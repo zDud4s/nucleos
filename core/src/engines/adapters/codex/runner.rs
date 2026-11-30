@@ -257,15 +257,23 @@ pub fn codex_cli_args(
     // On native Windows, Codex writes nothing under `workspace-write` unless `windows.sandbox` names
     // a Windows sandbox; with it unset the turn ran read-only and every apply_patch was rejected.
     fn windows_sandbox_override(mode: &str, windows_host: bool) -> Option<String> {
-        (windows_host && mode == "workspace-write").then(|| "windows.sandbox=\"unelevated\"".to_string())
+        (windows_host && mode == "workspace-write")
+            .then(|| "windows.sandbox=\"unelevated\"".to_string())
     }
     // Use `-c`, not `-s`, because `codex exec resume` has no `-s` flag.
     // It beats `sandbox_mode` in the user's `~/.codex/config.toml`, which exec's default does not.
     // An `McpOnly` turn pins read-only itself when the runner pins nothing, so a no-project chat
     // never inherits the user's sandbox config.
+    // A tree-node / worktree run (a daemon MCP config plus a project cwd, or a resume of one) must
+    // write its report file, so with nothing pinned it gets `workspace-write` instead of falling
+    // back to the user's config or exec's read-only default.
     let sandbox_mode = staged
         .sandbox_mode
-        .or((request.tool_policy == ToolPolicy::McpOnly).then_some("read-only"));
+        .or((request.tool_policy == ToolPolicy::McpOnly).then_some("read-only"))
+        .or((request.tool_policy != ToolPolicy::McpOnly
+            && request.mcp_config.is_some()
+            && (request.cwd.is_some() || request.resume_session_id.is_some()))
+        .then_some("workspace-write"));
     if let Some(mode) = sandbox_mode {
         args.extend([
             "-c".to_string(),
@@ -1211,6 +1219,46 @@ mod tests {
             "{args:?}"
         );
         assert!(args.iter().any(|a| a == "T1"), "{args:?}");
+    }
+
+    #[test]
+    fn an_unpinned_tree_node_run_gets_workspace_write_fresh_and_resumed() {
+        let pinned = |args: &[String]| {
+            args.iter()
+                .any(|a| a == r#"sandbox_mode="workspace-write""#)
+        };
+        let mut request = request_with(ToolPolicy::Unrestricted, Vec::new());
+        request.cwd = Some(PathBuf::from("work"));
+        request.mcp_config = Some(PathBuf::from("mcp.json"));
+        let fresh = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(pinned(&fresh), "{fresh:?}");
+        request.resume_session_id = Some("T1".to_string());
+        let resumed = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(pinned(&resumed), "{resumed:?}");
+        // No MCP box: nothing is pinned. A pinned sandbox and a chat turn keep their own word.
+        request.mcp_config = None;
+        let bare = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(
+            !bare.iter().any(|a| a.starts_with("sandbox_mode=")),
+            "{bare:?}"
+        );
+        request.mcp_config = Some(PathBuf::from("mcp.json"));
+        let staged = CodexStaged {
+            sandbox_mode: Some("read-only"),
+            ..CodexStaged::default()
+        };
+        let own = codex_cli_args(&request, "m", &staged).unwrap();
+        assert!(
+            own.iter().any(|a| a == r#"sandbox_mode="read-only""#),
+            "{own:?}"
+        );
+        assert!(!pinned(&own), "{own:?}");
+        request.tool_policy = ToolPolicy::McpOnly;
+        let chat = codex_cli_args(&request, "m", &CodexStaged::default()).unwrap();
+        assert!(
+            chat.iter().any(|a| a == r#"sandbox_mode="read-only""#),
+            "{chat:?}"
+        );
     }
 
     #[test]

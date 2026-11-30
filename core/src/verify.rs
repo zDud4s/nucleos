@@ -9,8 +9,10 @@
 
 pub mod batch;
 pub mod bisect;
+pub mod broker;
 pub mod cancel;
 pub mod exec;
+pub mod exit_status;
 pub mod failures;
 pub mod fingerprint;
 pub mod flake;

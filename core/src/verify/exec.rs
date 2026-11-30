@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,10 +20,24 @@ use crate::config::VerifyConfig;
 use crate::execution::admission::{AdmissionBook, VerifyGrant};
 use crate::gate::ArgvOutcome;
 use crate::tests_map::{self, MapState};
+#[cfg(test)]
+use crate::verify::broker::broker_queue_wait_secs;
+use crate::verify::broker::{MAX_QUEUE_TIMEOUT_REQUEUES, unit_argv, unit_broker_wait};
+#[cfg(test)]
+use crate::verify::exit_status::{
+    BROKER_QUEUE_TIMEOUT_EXIT, BROKER_SPAWN_FAILED_EXIT, BROKER_STALLED_EXIT, is_infra_exit_code,
+};
+use crate::verify::exit_status::{
+    infra_reason, infra_tail, is_broker_queue_timeout, status_of, tail_of,
+};
 use crate::verify::runs::{self as verify_runs, Claimed, Request, State, Submitted};
 use crate::verify::{live, resolve};
 use crate::verify_sched::{self, Candidate};
 use crate::warm;
+
+mod orphan_reaper;
+mod warm_sweep;
+use warm_sweep::{Sweeping, sweep_once};
 
 /// A project's warm-state ceiling when its stored rules set none.
 pub const DEFAULT_PROJECT_DISK_CAP_GB: u64 = 30;
@@ -56,180 +70,6 @@ pub fn weight_of(argv: &[String], capacity: i64) -> i64 {
     let name = lower.strip_suffix(".exe").unwrap_or(lower.as_str());
     let weight = if name == "cargo" { 2 } else { 1 };
     weight.min(capacity.max(1))
-}
-
-/// The argv that actually runs: the machine's broker, then the unit.
-fn final_argv(prefix: &[String], argv: &[String]) -> Vec<String> {
-    prefix.iter().chain(argv.iter()).cloned().collect()
-}
-
-/// The broker a cargo unit runs behind when the machine configured no `broker_prefix`: the
-/// worktree's own `scripts/heavy.py`. WHY: a test unit reaches the broker through `gates.sh`, but a
-/// bare `cargo clippy`/`cargo check` unit has no such script, so with an empty prefix it ran outside
-/// the broker's admission (RAM, cores, target slots) and never showed in `heavy.py status`
-/// (seen live 2026-11-28). `None` when argv is not cargo or the worktree ships no broker (fail open).
-fn default_broker_prefix(argv: &[String], worktree: &Path, unit: i64) -> Option<Vec<String>> {
-    if weight_of(argv, i64::MAX) != 2 || !worktree.join("scripts").join("heavy.py").is_file() {
-        return None;
-    }
-    // WHY `--wait-max`: `--agent` caps the queue wait at 540 s (`AGENT_WAIT_MAX_S`), sized for an
-    // agent tool call limited to 600 s. A daemon unit has no such limit; seen 2026-11-29: 15 clippy
-    // units timed out in a burst without ever running. `--agent` stays, it labels the job.
-    Some(
-        ["python", "scripts/heavy.py", "--agent"]
-            .iter()
-            .map(|word| (*word).to_owned())
-            .chain([
-                format!("verify-unit-{unit}"),
-                "--wait-max".to_owned(),
-                "3600".to_owned(),
-                "--".to_owned(),
-            ])
-            .collect(),
-    )
-}
-
-/// The argv that runs a unit and whether it runs behind a broker: the configured prefix, else the
-/// default one for a cargo unit ([`default_broker_prefix`]), so every cargo unit goes through it.
-fn unit_argv(
-    prefix: &[String],
-    argv: &[String],
-    worktree: &Path,
-    unit: i64,
-) -> (Vec<String>, bool) {
-    if prefix.is_empty()
-        && let Some(default) = default_broker_prefix(argv, worktree, unit)
-    {
-        return (final_argv(&default, argv), true);
-    }
-    (final_argv(prefix, argv), !prefix.is_empty())
-}
-
-/// The exit code `scripts/heavy.py` returns when it could not even start the wrapped program.
-/// Keep in step with `EXIT_SPAWN_FAILED` in `scripts/heavy.py`.
-pub const BROKER_SPAWN_FAILED_EXIT: i32 = 71;
-/// The line prefix `scripts/heavy.py` prints before that exit code. Keep in step with
-/// `SPAWN_FAILED_MARKER` in `scripts/heavy.py`.
-const BROKER_SPAWN_FAILED_MARKER: &str = "heavy: spawn failed: ";
-
-/// The exit code `scripts/heavy.py` returns when its queue wait ran out before it admitted the
-/// command. Keep in step with `EXIT_QUEUE_TIMEOUT` in `scripts/heavy.py`.
-pub const BROKER_QUEUE_TIMEOUT_EXIT: i32 = 75;
-
-/// The exit code `scripts/heavy.py` returns when a wrapped command's process tree stopped using CPU
-/// for too long and was killed. Keep in step with `EXIT_STALLED` in `scripts/heavy.py`.
-pub const BROKER_STALLED_EXIT: i32 = 76;
-
-/// True when `code` is a broker verdict about the machine (queue timeout 75, stall 76), not about the
-/// code under test. Only meaningful for a unit that runs behind the broker.
-pub(crate) fn is_broker_infra_exit(code: i32) -> bool {
-    code == BROKER_QUEUE_TIMEOUT_EXIT || code == BROKER_STALLED_EXIT
-}
-
-/// The tail of a unit recorded as [`verify_runs::STATUS_INFRA`]: it opens with the words the tree
-/// driver reads as load, then the output.
-fn infra_tail(code: Option<i64>, output: &str) -> String {
-    let head = format!(
-        "{}: the heavy broker ended the unit with exit {} (queue timeout or stall); nothing was measured",
-        verify_runs::INFRA_MARKER,
-        code.map_or_else(|| "?".to_owned(), |code| code.to_string())
-    );
-    if output.is_empty() {
-        head
-    } else {
-        format!("{head}\n{output}")
-    }
-}
-
-/// True when `outcome` is the broker giving up its queue wait (exit 75). No marker is required:
-/// `heavy.py` reaches exit 75 on several paths, each with its own stderr text.
-fn is_broker_queue_timeout(outcome: &ArgvOutcome) -> bool {
-    !outcome.timed_out
-        && outcome.error.is_none()
-        && outcome.exit_code == Some(BROKER_QUEUE_TIMEOUT_EXIT)
-}
-
-/// How a finished process maps onto a row's status and exit code. `via_broker` says the argv
-/// ran behind the heavy-command broker prefix.
-fn status_of(outcome: &ArgvOutcome, via_broker: bool) -> (&'static str, Option<i64>) {
-    if outcome.timed_out || outcome.error.is_some() || infra_reason(outcome).is_some() {
-        return (
-            verify_runs::STATUS_ERRORED,
-            outcome.exit_code.map(i64::from),
-        );
-    }
-    match outcome.exit_code {
-        Some(0) => (verify_runs::STATUS_PASSED, Some(0)),
-        // A broker that could not start the command measured nothing, so the unit is errored.
-        // 127 alone stays failed: a wrapped program can exit 127 itself (e.g. a missing tool
-        // inside the gate script).
-        Some(code)
-            if via_broker
-                && code == BROKER_SPAWN_FAILED_EXIT
-                && outcome.tail.contains(BROKER_SPAWN_FAILED_MARKER) =>
-        {
-            (verify_runs::STATUS_ERRORED, Some(i64::from(code)))
-        }
-        // The broker's queue timeout (75) or stall (76), after the requeues ran out: the machine
-        // did not measure the unit. Never `failed`: that would be replayed into every later gate.
-        // Without a broker, 75 or 76 is the program's own exit code and stays failed; so it does
-        // behind a gate script that exits 75 itself, unless the tail carries the broker's own
-        // `heavy:` line (the marker `verify/store.rs` `prior_run` also reads).
-        Some(code)
-            if via_broker && is_broker_infra_exit(code) && outcome.tail.contains("heavy:") =>
-        {
-            (verify_runs::STATUS_INFRA, Some(i64::from(code)))
-        }
-        Some(code) => (verify_runs::STATUS_FAILED, Some(i64::from(code))),
-        None => (verify_runs::STATUS_ERRORED, None),
-    }
-}
-
-/// Windows exit codes of a process that could not be created or initialised
-/// (STATUS_DLL_INIT_FAILED_LOGOFF, STATUS_DLL_INIT_FAILED, DBG_TERMINATE_PROCESS): the machine
-/// failed, not the code under test.
-const INFRA_EXIT_CODES: [u32; 3] = [0xC000_026B, 0xC000_0142, 0x4001_0004];
-
-/// True when `code` is one of [`INFRA_EXIT_CODES`], in its unsigned or its signed `i32` form.
-pub(crate) fn is_infra_exit_code(code: i32) -> bool {
-    INFRA_EXIT_CODES.contains(&u32::from_ne_bytes(code.to_ne_bytes()))
-}
-
-/// Why an outcome is an infrastructure failure rather than a verdict on the code: the unit timeout,
-/// or a process-creation / DLL-init exit code. `None` for everything else.
-pub(crate) fn infra_reason(outcome: &ArgvOutcome) -> Option<String> {
-    if outcome.timed_out {
-        return Some(format!(
-            "unit timeout after {}s",
-            outcome.duration.as_secs()
-        ));
-    }
-    match outcome.exit_code {
-        Some(code) if is_infra_exit_code(code) => Some(format!(
-            "process-creation/DLL-init exit code {:#010X}",
-            u32::from_ne_bytes(code.to_ne_bytes())
-        )),
-        _ => None,
-    }
-}
-
-/// The tail recorded for an outcome: why it errored, if it did, then the output.
-fn tail_of(outcome: &ArgvOutcome) -> String {
-    let head = if outcome.timed_out {
-        Some(format!("timed out after {}s", outcome.duration.as_secs()))
-    } else if let Some(error) = outcome.error.clone() {
-        Some(error)
-    } else {
-        infra_reason(outcome).map(|reason| format!("infra error: {reason}"))
-    };
-    match head {
-        Some(head) if outcome.tail.is_empty() => head,
-        // A row keeps only the last characters of its tail, so a timeout is also said at the end:
-        // the gate reads it there to tell a time ceiling from a crash (`TIME_CEILING_MARKER`).
-        Some(head) if outcome.timed_out => format!("{head}\n{}\n[{head}]", outcome.tail),
-        Some(head) => format!("{head}\n{}", outcome.tail),
-        None => outcome.tail.clone(),
-    }
 }
 
 fn now_ms() -> i64 {
@@ -306,62 +146,6 @@ pub struct Executor {
 fn broker_ceiling_for(cores: usize) -> usize {
     cores.saturating_mul(2).max(1)
 }
-
-/// How long a broker may keep a unit queued before it admits it, in seconds. The unit timeout is
-/// wall clock around the whole broker process and `scripts/heavy.py` prints no reliable line when
-/// it admits the child (only a "waited ... for a free cargo target slot" note on one path), so the
-/// clock cannot start at admission. Instead the broker's own maximum queue wait is added on top of
-/// the timeout, so time spent queued never kills a unit. `heavy.py` waits `AGENT_WAIT_MAX_S`
-/// (540) with `--agent` and `CALLER_WAIT_MAX_S` (3600) without; an explicit positive `--wait-max N`
-/// or `--wait-max=N` in the prefix wins over both. `NUCLEOS_HEAVY_WAIT_MAX` is unknowable here, so a
-/// prefix without `--agent` gets the larger one.
-fn broker_queue_wait_secs(prefix: &[String]) -> u64 {
-    let explicit = prefix.iter().enumerate().find_map(|(i, word)| {
-        let value = match word.strip_prefix("--wait-max=") {
-            Some(value) => value,
-            None if word == "--wait-max" => prefix.get(i + 1)?,
-            None => return None,
-        };
-        value
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite() && *n > 0.0)
-    });
-    if let Some(secs) = explicit {
-        return secs.ceil() as u64;
-    }
-    if prefix.iter().any(|word| word == "--agent") {
-        540
-    } else {
-        3600
-    }
-}
-
-/// True when `argv` runs the repository's gate script. `scripts/gates.sh` hands every cargo, go and
-/// npm step to `scripts/heavy.py` itself (`heavy_run`, `hold-worktree`), so such a unit is behind the
-/// broker without any prefix.
-fn runs_gates_script(argv: &[String]) -> bool {
-    argv.iter()
-        .any(|word| word.replace('\\', "/").ends_with("scripts/gates.sh"))
-}
-
-/// How long a broker may keep this unit queued, in seconds; `None` when the unit does not run
-/// behind a broker. Decided from the same facts [`unit_argv`] uses, per unit: the configured prefix,
-/// else the default one for a cargo unit, else the gate script (which calls `heavy.py` without
-/// `--agent`, hence the long wait).
-fn unit_broker_wait(prefix: &[String], argv: &[String], worktree: &Path, unit: i64) -> Option<u64> {
-    if !prefix.is_empty() {
-        return Some(broker_queue_wait_secs(prefix));
-    }
-    if let Some(default) = default_broker_prefix(argv, worktree, unit) {
-        return Some(broker_queue_wait_secs(&default));
-    }
-    runs_gates_script(argv).then(|| broker_queue_wait_secs(&[]))
-}
-
-/// How many times in a row a unit whose broker gave up its queue wait (exit 75) goes back to the
-/// queue before it is failed as before, so a program that itself exits 75 cannot loop forever.
-pub const MAX_QUEUE_TIMEOUT_REQUEUES: u32 = 5;
 
 /// Holds a unit's weight and warm dirs; gives them back on drop, whatever path ended the unit.
 struct Reservation {
@@ -778,101 +562,6 @@ impl Executor {
         started
     }
 
-    /// Ends every `running` row no task of this executor owns (its task panicked or was lost, or a
-    /// restart left it): back to the queue, or `errored` (never `failed`) once it has been
-    /// interrupted `MAX_INTERRUPTIONS` times. Returns how many rows it touched.
-    async fn reap_orphans(&self) -> sqlx::Result<u64> {
-        // Rows first, then the live set: a row seen `running` was claimed after its id entered
-        // `live`, and leaves it only once terminal, so nothing healthy is reaped.
-        let running: Vec<(i64, Option<String>, i64)> = sqlx::query_as(
-            "SELECT id, started_at, timeout_ms FROM verify_runs WHERE status = 'running'",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        let orphans: Vec<(i64, Option<String>, i64)> = {
-            let state = self.lock();
-            running
-                .into_iter()
-                .filter(|(id, _, _)| !state.live.contains(id))
-                .collect()
-        };
-        let now_at = chrono::Utc::now();
-        let now = now_at.to_rfc3339();
-        let mut touched = 0;
-        for (id, started_at, timeout_ms) in orphans {
-            // A unit that is not live and whose own timeout plus the hard deadline (twice the
-            // grace, to be sure) is long past already ran to its end; its result was lost, so it
-            // cannot be run again as if it were interrupted: it is `errored`, never requeued.
-            let timeout_ms = if timeout_ms > 0 {
-                u64::try_from(timeout_ms).unwrap_or(u64::MAX)
-            } else {
-                self.limits.unit_timeout_seconds().saturating_mul(1000)
-            };
-            let started = started_at
-                .as_deref()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| t.with_timezone(&chrono::Utc));
-            if let Some(started) = started {
-                let budget = Duration::from_millis(timeout_ms)
-                    .saturating_add(HARD_DEADLINE_GRACE.saturating_mul(2));
-                let elapsed = (now_at - started).to_std().unwrap_or_default();
-                if elapsed > budget {
-                    touched += sqlx::query(
-                        "UPDATE verify_runs SET status = 'errored', finished_at = ?, \
-                         duration_ms = ?, output_tail = ?, interruptions = interruptions + 1 \
-                         WHERE id = ? AND status = 'running'",
-                    )
-                    .bind(&now)
-                    .bind(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
-                    .bind("orphaned: still running long past its timeout; the result was lost")
-                    .bind(id)
-                    .execute(&self.writes())
-                    .await?
-                    .rows_affected();
-                    continue;
-                }
-            }
-            let given_up = sqlx::query(
-                "UPDATE verify_runs SET status = 'errored', finished_at = ?, output_tail = ?, \
-                 interruptions = interruptions + 1 \
-                 WHERE id = ? AND status = 'running' AND interruptions + 1 >= ?",
-            )
-            .bind(&now)
-            .bind("orphaned: no process or task owned this unit")
-            .bind(id)
-            .bind(verify_runs::MAX_INTERRUPTIONS)
-            .execute(&self.writes())
-            .await?
-            .rows_affected();
-            // Back to the queue, not to the machine: the unit waits its turn under the global cap.
-            let requeued = sqlx::query(
-                "UPDATE verify_runs SET status = 'queued', started_at = NULL, \
-                 interruptions = interruptions + 1 WHERE id = ? AND status = 'running'",
-            )
-            .bind(id)
-            .execute(&self.writes())
-            .await?
-            .rows_affected();
-            if given_up > 0 {
-                tracing::warn!(
-                    id,
-                    "verify executor: orphaned unit given up (interrupted too often)"
-                );
-            }
-            if requeued > 0 {
-                tracing::warn!(
-                    id,
-                    "verify executor: orphaned unit requeued; it waits its turn under the cap"
-                );
-            }
-            touched += given_up + requeued;
-        }
-        if touched > 0 {
-            self.wake.notify_one();
-        }
-        Ok(touched)
-    }
-
     /// The env a unit's warm state contributes. Empty when there is no machine root, no project,
     /// no valid map or no `warm:`; a `prepare` error is logged and the unit runs without it.
     async fn warm_env(&self, claimed: &Claimed) -> Vec<(String, String)> {
@@ -1151,84 +840,6 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
     drop(reservation);
 }
 
-/// The caps the sweep enforces: the machine's, and each project's from its stored rules (the
-/// settings snapshot). The projects are enumerated under `warm_home`; `_machine_root` is kept in the
-/// signature but no longer read, since the caps are not files any more.
-fn sweep_caps(warm_home: &Path, _machine_root: &Path, config: &VerifyConfig) -> warm::Caps {
-    let mut project_bytes = HashMap::new();
-    if let Ok(entries) = std::fs::read_dir(warm_home.join("warm")) {
-        for entry in entries.flatten() {
-            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let Some(project) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let cap = crate::project::rules::autopilot(&project)
-                .ok()
-                .and_then(|rules| rules.verify_disk_cap_gb)
-                .unwrap_or(DEFAULT_PROJECT_DISK_CAP_GB);
-            project_bytes.insert(project, cap.saturating_mul(GIB));
-        }
-    }
-    warm::Caps {
-        machine_bytes: config.disk_cap_gb.saturating_mul(GIB),
-        project_bytes,
-        default_project_bytes: DEFAULT_PROJECT_DISK_CAP_GB.saturating_mul(GIB),
-    }
-}
-
-/// Marks a sweep as running; clears the mark when dropped, a panic included.
-struct Sweeping(Arc<Executor>);
-
-impl Sweeping {
-    /// `None` while another sweep is still running.
-    fn start(executor: &Arc<Executor>) -> Option<Self> {
-        executor
-            .sweeping
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| Self(Arc::clone(executor)))
-    }
-}
-
-impl Drop for Sweeping {
-    fn drop(&mut self) {
-        self.0.sweeping.store(false, Ordering::Release);
-    }
-}
-
-/// One warm-state sweep, off the async threads. `_running` is released when it ends.
-async fn sweep_once(executor: Arc<Executor>, _running: Sweeping) {
-    let (Some(home), Some(machine_root)) =
-        (executor.warm_home.clone(), executor.machine_root.clone())
-    else {
-        return;
-    };
-    let config = executor.config.clone();
-    let guard = Arc::clone(&executor);
-    let result = tokio::task::spawn_blocking(move || {
-        let caps = sweep_caps(&home, &machine_root, &config);
-        warm::sweep(
-            &home,
-            &caps,
-            &|dir| guard.try_reserve_removal(dir),
-            &|dir| guard.release_removal(dir),
-        )
-    })
-    .await;
-    match result {
-        Ok(removed) if !removed.is_empty() => {
-            tracing::info!(
-                count = removed.len(),
-                "verify executor: warm sweep removed dirs"
-            );
-        }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "verify executor: warm sweep panicked"),
-    }
-}
-
 impl Executor {
     /// One orphan-reaper pass, logging its outcome.
     async fn reap_and_log(&self) {
@@ -1281,8 +892,10 @@ pub async fn run_executor(executor: Arc<Executor>) {
 
 #[cfg(test)]
 mod tests {
+    use super::warm_sweep::sweep_caps;
     use super::*;
     use crate::execution::admission::{AdmissionBook, Poll};
+    use crate::verify::broker::final_argv;
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
@@ -1691,6 +1304,18 @@ mod tests {
         assert_eq!(
             status_of(&spawn_failed_outcome(Some(BROKER_SPAWN_FAILED_EXIT)), false),
             (verify_runs::STATUS_FAILED, Some(71))
+        );
+    }
+
+    #[test]
+    fn exit_75_without_a_broker_stays_failed() {
+        // Through a broker 75 is `infra` (see the test below); without one it is the program's own.
+        assert_eq!(
+            status_of(
+                &outcome(Some(BROKER_QUEUE_TIMEOUT_EXIT), false, None),
+                false
+            ),
+            (verify_runs::STATUS_FAILED, Some(75))
         );
     }
 
