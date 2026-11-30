@@ -587,9 +587,8 @@ async fn drive_spec(
                         &spec.id,
                         SpecStatus::InProgress,
                         Some(&format!(
-                            "infrastructure: waiting on tree {tree_id} failed {} times in a row \
-                             ({reason}); parked, retried on the next pass",
-                            INFRA_WAIT_ATTEMPTS
+                            "infrastructure: waiting on tree {tree_id} failed \
+                             {INFRA_WAIT_ATTEMPTS} times ({reason}); parked, retried next pass"
                         )),
                     )
                     .await?;

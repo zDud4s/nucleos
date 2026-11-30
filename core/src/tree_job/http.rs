@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::execution::admission::{AdmissionBook, default_capacity, installed};
 use crate::execution::runs::CreateRunError;
 use crate::state::AppState;
-use crate::tree_job::budget::{Admission, check_admission, layer_cost_gb};
+use crate::tree_job::budget::{Admission, check_admission, global_leaf_gate, layer_cost_gb};
 use crate::tree_job::docs_paths::is_allowed_docs_path;
 use crate::tree_job::engine::{apply_transition, overlapping_branch};
 use crate::tree_job::model::{
@@ -917,8 +917,7 @@ async fn post_branch(
         project_live,
         global_cap(&job.manifest.project_root),
     );
-    let admission =
-        super::budget::global_leaf_gate(&state.pool, &job.manifest, &name, &layer, admission).await;
+    let admission = global_leaf_gate(&state.pool, &job.manifest, &name, &layer, admission).await;
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
         let waitable = admission.waitable;
