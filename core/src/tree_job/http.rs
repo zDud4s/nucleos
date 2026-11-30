@@ -151,7 +151,7 @@ fn now() -> String {
 
 // ----- budget -----
 
-fn live_code_branches(manifest: &Manifest) -> impl Iterator<Item = &Branch> {
+pub(super) fn live_code_branches(manifest: &Manifest) -> impl Iterator<Item = &Branch> {
     manifest
         .branches
         .values()
@@ -917,6 +917,8 @@ async fn post_branch(
         project_live,
         global_cap(&job.manifest.project_root),
     );
+    let admission =
+        super::budget::global_leaf_gate(&state.pool, &job.manifest, &name, &layer, admission).await;
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
         let waitable = admission.waitable;
@@ -963,6 +965,8 @@ pub(super) async fn current_admission(
             .map_err(|error| format!("could not read the free disk space: {error}"))?
     };
     let sizes = live_sizes_gb(manifest).await;
+    // The global leaf limit is not checked here: the replayed start goes through the add route,
+    // which refuses it, so the record waits either way.
     Ok(branch_admission(
         &admission_book(),
         manifest,

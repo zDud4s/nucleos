@@ -32,7 +32,7 @@ use crate::execution::vcs::drain_once;
 fn speed(max_depth: i64) -> String {
     format!(
         "tree:\n  base_branch: master\n  floor_gb: 0\n  max_live_branches: 12\n  \
-         max_live_branches_global: 12\nnodes:\n  \
+         max_live_branches_global: 12\n  max_live_leaves: 12\nnodes:\n  \
          max_depth: {max_depth}\n  leaf_budget: 120000\n"
     )
 }
