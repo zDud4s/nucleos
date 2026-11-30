@@ -45,6 +45,9 @@ nodes:
 tree:
   floor_gb: 15
   max_live_branches: 4
+  # Live leaves allowed across ALL of the project's trees (default 4). A leaf over it waits like one
+  # over max_live_branches; automatic launches defer; the owner's tree_launch counts but is never refused.
+  max_live_leaves: 4
   seed_gb_per_layer: 8
   lock_wait_minutes: 10
   stale_minutes: 30
