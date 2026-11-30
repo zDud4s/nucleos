@@ -2722,7 +2722,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn docs_run_powershell_quoted_semicolon_fails_closed() {
+    async fn docs_run_powershell_quoted_semicolon_is_literal() {
         let state = test_state().await;
         let run_id = seed_tree_branch_run(&state, "docs", &["<state_dir>/notes/**"]).await;
 
@@ -2734,10 +2734,9 @@ mod tests {
         )
         .await;
 
-        // The PowerShell reader splits inside quotes on purpose (`blind_walk`), so this reads as a
-        // `git add`. A rare false refusal is the safe side for a run in the main checkout.
-        assert_eq!(decision.decision, "deny");
-        assert!(decision.reason.contains("docs"), "{}", decision.reason);
+        // The PowerShell reader is quote-aware (`blind_walk`): the quoted `;` is literal text in
+        // an `rg` pattern, so this is one read-only command and no `git add` is read.
+        assert_eq!(decision.decision, "allow");
     }
 
     #[tokio::test]
