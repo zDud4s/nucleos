@@ -241,7 +241,9 @@ pub(super) async fn specialist_prompt(
     mission: &str,
     item: &TeamItem,
 ) -> String {
-    specialist_prompt_with_area(state, run, mission, item).await.0
+    specialist_prompt_with_area(state, run, mission, item)
+        .await
+        .0
 }
 
 /// `specialist_prompt` plus the ids of the area principles whose text it carries, so the launch can
@@ -263,9 +265,12 @@ pub(super) async fn specialist_prompt_with_area(
     let own = if block.text.is_empty() {
         own
     } else {
-        format!("{own}
+        format!(
+            "{own}
 
-{}", block.text)
+{}",
+            block.text
+        )
     };
     let prompt = format!(
         "{own}\n\n\

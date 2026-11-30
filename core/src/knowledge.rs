@@ -3539,10 +3539,7 @@ mod tests {
             let brief = select(&known, &with, &Budget::default());
             assert!(shown(&brief, 1));
             // An out-of-chain row stays in the trace (admitted, `s_scope` 0) but is never shown.
-            assert!(
-                !shown(&brief, 2),
-                "another area's row is never a candidate"
-            );
+            assert!(!shown(&brief, 2), "another area's row is never a candidate");
             assert_eq!(scope_signal(&brief, 2), 0.0);
             let none = select(&known, &linked(Some("a"), None), &Budget::default());
             assert!(none.trace.is_empty() || none.trace.iter().all(|s| !s.shown));
@@ -3562,7 +3559,10 @@ mod tests {
                 .into_iter()
                 .map(|(k, _)| k)
                 .collect();
-            assert_eq!(kinds, ["machine", "area", "project", "team", "agent", "job"]);
+            assert_eq!(
+                kinds,
+                ["machine", "area", "project", "team", "agent", "job"]
+            );
         }
 
         #[test]

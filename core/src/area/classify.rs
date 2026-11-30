@@ -19,13 +19,16 @@ const KEYWORDS: &[(&str, &[&str])] = &[
             "refactor",
         ],
     ),
-    (
-        "review",
-        &["review", "audit", "critic", "qa", "proofread"],
-    ),
+    ("review", &["review", "audit", "critic", "qa", "proofread"]),
     (
         "research",
-        &["research", "investigat", "survey", "literature", "fact-check"],
+        &[
+            "research",
+            "investigat",
+            "survey",
+            "literature",
+            "fact-check",
+        ],
     ),
 ];
 
@@ -53,11 +56,10 @@ fn starts_a_word(text: &str, keyword: &str) -> bool {
 /// an existing `areas` row is written, and an area the owner already set is never touched, so a
 /// second run sets nothing.
 pub async fn classify_user_agents(pool: &SqlitePool) -> sqlx::Result<usize> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, speciality FROM agents WHERE source = 'user' AND area IS NULL",
-    )
-    .fetch_all(pool)
-    .await?;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, speciality FROM agents WHERE source = 'user' AND area IS NULL")
+            .fetch_all(pool)
+            .await?;
     let mut set = 0;
     for (id, speciality) in rows {
         let Some(area) = classify_speciality(&speciality) else {

@@ -122,7 +122,9 @@ pub fn normalise_slug(raw: &str) -> Option<String> {
         }
     }
     let slug = out.trim_matches('-');
-    (2..=40).contains(&slug.chars().count()).then(|| slug.to_string())
+    (2..=40)
+        .contains(&slug.chars().count())
+        .then(|| slug.to_string())
 }
 
 /// The similarity at which two area names count as the same area: the embedding model's

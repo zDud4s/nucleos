@@ -18,10 +18,7 @@ async fn migration_seeds_three_areas_and_the_new_tables() {
         "SELECT COUNT(*) FROM area_exam_tasks",
         "SELECT COUNT(*) FROM area_exam_results",
     ] {
-        let n: i64 = sqlx::query_scalar(sql)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let n: i64 = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
         assert_eq!(n, 0);
     }
     sqlx::query("SELECT area FROM agents LIMIT 1")
@@ -48,10 +45,11 @@ async fn two_team_end_rows_for_different_team_runs_both_insert() {
         .await
         .unwrap();
     }
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM distill_queue WHERE cause = 'team_run_ended'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let n: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM distill_queue WHERE cause = 'team_run_ended'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(n, 2, "the unique key must include team_run_id");
     // The same team run twice is still one row.
     sqlx::query(
@@ -61,10 +59,11 @@ async fn two_team_end_rows_for_different_team_runs_both_insert() {
     .execute(&pool)
     .await
     .unwrap();
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM distill_queue WHERE cause = 'team_run_ended'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let n: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM distill_queue WHERE cause = 'team_run_ended'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(n, 2);
 }
 
@@ -175,7 +174,10 @@ async fn area_of_is_none_for_null_unknown_agent_and_deleted_area() {
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(area_of(&pool, "a").await.unwrap().as_deref(), Some("coding"));
+    assert_eq!(
+        area_of(&pool, "a").await.unwrap().as_deref(),
+        Some("coding")
+    );
 }
 
 #[tokio::test]
@@ -184,14 +186,27 @@ async fn ensure_area_creates_once() {
     assert!(ensure_area(&pool, "legal", "Legal").await.unwrap());
     assert!(!ensure_area(&pool, "legal", "Legal").await.unwrap());
     assert_eq!(list_areas(&pool).await.unwrap().len(), 4);
-    assert_eq!(get_area(&pool, "legal").await.unwrap().unwrap().display_name, "Legal");
+    assert_eq!(
+        get_area(&pool, "legal")
+            .await
+            .unwrap()
+            .unwrap()
+            .display_name,
+        "Legal"
+    );
     assert_eq!(get_area(&pool, "nope").await.unwrap(), None);
 }
 
 #[test]
 fn slugs_are_normalised() {
-    assert_eq!(normalise_slug(" Legal Review ").as_deref(), Some("legal-review"));
-    assert_eq!(normalise_slug("data_science").as_deref(), Some("data-science"));
+    assert_eq!(
+        normalise_slug(" Legal Review ").as_deref(),
+        Some("legal-review")
+    );
+    assert_eq!(
+        normalise_slug("data_science").as_deref(),
+        Some("data-science")
+    );
     assert_eq!(normalise_slug("x"), None);
     assert_eq!(normalise_slug(&"a".repeat(41)), None);
 }
@@ -201,11 +216,24 @@ async fn programming_resolves_to_coding_and_a_distinct_slug_stays_new() {
     let pool = pool().await;
     let e = Stub;
     assert_eq!(
-        nearest_existing_area_with(&pool, Some(&e), "programming").await.unwrap().as_deref(),
+        nearest_existing_area_with(&pool, Some(&e), "programming")
+            .await
+            .unwrap()
+            .as_deref(),
         Some("coding")
     );
-    assert_eq!(nearest_existing_area_with(&pool, Some(&e), "legal").await.unwrap(), None);
-    assert_eq!(nearest_existing_area_with(&pool, None, "programming").await.unwrap(), None);
+    assert_eq!(
+        nearest_existing_area_with(&pool, Some(&e), "legal")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        nearest_existing_area_with(&pool, None, "programming")
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -221,9 +249,19 @@ async fn set_agent_area_checks_both_ends() {
         Err(SetAreaError::NoSuchArea)
     ));
     set_agent_area(&pool, "a", Some("coding")).await.unwrap();
-    assert_eq!(area_of(&pool, "a").await.unwrap().as_deref(), Some("coding"));
+    assert_eq!(
+        area_of(&pool, "a").await.unwrap().as_deref(),
+        Some("coding")
+    );
     assert_eq!(agents_in_area(&pool, "coding").await.unwrap(), ["a"]);
-    assert_eq!(areas_of_all(&pool).await.unwrap().get("a").map(String::as_str), Some("coding"));
+    assert_eq!(
+        areas_of_all(&pool)
+            .await
+            .unwrap()
+            .get("a")
+            .map(String::as_str),
+        Some("coding")
+    );
     set_agent_area(&pool, "a", None).await.unwrap();
     assert_eq!(area_of(&pool, "a").await.unwrap(), None);
 }
@@ -245,10 +283,16 @@ async fn a_package_install_sets_the_area_only_when_unset() {
     let pool = pool().await;
     insert_agent(&pool, "a", "package").await;
     set_package_area(&pool, "a", "coder").await.unwrap();
-    assert_eq!(area_of(&pool, "a").await.unwrap().as_deref(), Some("coding"));
+    assert_eq!(
+        area_of(&pool, "a").await.unwrap().as_deref(),
+        Some("coding")
+    );
     set_agent_area(&pool, "a", Some("review")).await.unwrap();
     set_package_area(&pool, "a", "coder").await.unwrap();
-    assert_eq!(area_of(&pool, "a").await.unwrap().as_deref(), Some("review"));
+    assert_eq!(
+        area_of(&pool, "a").await.unwrap().as_deref(),
+        Some("review")
+    );
     insert_agent(&pool, "b", "package").await;
     set_package_area(&pool, "b", "mystery").await.unwrap();
     assert_eq!(area_of(&pool, "b").await.unwrap(), None);
@@ -375,7 +419,15 @@ async fn thirty_long_principles_are_capped_by_the_budget_with_an_index_for_the_r
     let pool = pool().await;
     let body = "é".repeat(600);
     for i in 1..=30 {
-        let id = seed_area_row(&pool, "coding", &format!("p{i:02}"), &body, false, "2026-11-30T00:00:00+00:00").await;
+        let id = seed_area_row(
+            &pool,
+            "coding",
+            &format!("p{i:02}"),
+            &body,
+            false,
+            "2026-11-30T00:00:00+00:00",
+        )
+        .await;
         // Gain favours p01..p08; green rate is set in the opposite order to prove it is ignored.
         exam(&pool, id, if i <= 8 { 0.9 } else { 0.5 }, 0.4).await;
         sqlx::query("UPDATE knowledge SET green_count = ?, outcome_count = ? WHERE id = ?")
@@ -389,8 +441,15 @@ async fn thirty_long_principles_are_capped_by_the_budget_with_an_index_for_the_r
     let block = build_block(&pool, "coding", "anything").await.unwrap();
     // 280-char principles: the 2000-char budget fits fewer than AREA_TOP_N of them.
     let shown = block.shown_ids.len();
-    assert!(shown > 0 && shown < AREA_TOP_N, "the budget did not bind: {shown}");
-    for line in block.text.lines().filter(|l| l.starts_with("- p") && l.contains(": ")) {
+    assert!(
+        shown > 0 && shown < AREA_TOP_N,
+        "the budget did not bind: {shown}"
+    );
+    for line in block
+        .text
+        .lines()
+        .filter(|l| l.starts_with("- p") && l.contains(": "))
+    {
         assert!(line.split_once(": ").unwrap().1.chars().count() <= AREA_PRINCIPLE_CHARS);
     }
     assert!(permanent_part(&block.text).chars().count() <= AREA_TOP_CHARS);
@@ -410,7 +469,15 @@ async fn thirty_long_principles_are_capped_by_the_budget_with_an_index_for_the_r
 async fn short_principles_stop_at_the_top_eight() {
     let pool = pool().await;
     for i in 1..=30 {
-        seed_area_row(&pool, "coding", &format!("p{i:02}"), "short body", false, "2026-11-30T00:00:00+00:00").await;
+        seed_area_row(
+            &pool,
+            "coding",
+            &format!("p{i:02}"),
+            "short body",
+            false,
+            "2026-11-30T00:00:00+00:00",
+        )
+        .await;
     }
     let block = build_block(&pool, "coding", "anything").await.unwrap();
     assert_eq!(block.shown_ids.len(), AREA_TOP_N);
@@ -421,10 +488,42 @@ async fn short_principles_stop_at_the_top_eight() {
 #[tokio::test]
 async fn permanent_rows_are_ordered_by_exam_gain_then_recency_not_green_rate() {
     let pool = pool().await;
-    let a = seed_area_row(&pool, "coding", "a", "ba", false, "2026-11-01T00:00:00+00:00").await;
-    let b = seed_area_row(&pool, "coding", "b", "bb", false, "2026-11-02T00:00:00+00:00").await;
-    let c = seed_area_row(&pool, "coding", "c", "bc", false, "2026-11-20T00:00:00+00:00").await;
-    let d = seed_area_row(&pool, "coding", "d", "bd", false, "2026-11-10T00:00:00+00:00").await;
+    let a = seed_area_row(
+        &pool,
+        "coding",
+        "a",
+        "ba",
+        false,
+        "2026-11-01T00:00:00+00:00",
+    )
+    .await;
+    let b = seed_area_row(
+        &pool,
+        "coding",
+        "b",
+        "bb",
+        false,
+        "2026-11-02T00:00:00+00:00",
+    )
+    .await;
+    let c = seed_area_row(
+        &pool,
+        "coding",
+        "c",
+        "bc",
+        false,
+        "2026-11-20T00:00:00+00:00",
+    )
+    .await;
+    let d = seed_area_row(
+        &pool,
+        "coding",
+        "d",
+        "bd",
+        false,
+        "2026-11-10T00:00:00+00:00",
+    )
+    .await;
     exam(&pool, a, 0.8, 0.2).await;
     exam(&pool, b, 0.6, 0.4).await;
     sqlx::query("UPDATE knowledge SET green_count = 10, outcome_count = 10 WHERE id = ?")
@@ -440,12 +539,30 @@ async fn permanent_rows_are_ordered_by_exam_gain_then_recency_not_green_rate() {
 async fn trial_lines_are_at_most_three_on_their_own_cap_and_marked() {
     let pool = pool().await;
     for i in 1..=8 {
-        seed_area_row(&pool, "coding", &format!("p{i:02}"), "short", false, "2026-11-30T00:00:00+00:00").await;
+        seed_area_row(
+            &pool,
+            "coding",
+            &format!("p{i:02}"),
+            "short",
+            false,
+            "2026-11-30T00:00:00+00:00",
+        )
+        .await;
     }
     let mut trial = Vec::new();
     for day in 1..=5 {
         let at = format!("2026-11-0{day}T00:00:00+00:00");
-        trial.push(seed_area_row(&pool, "coding", &format!("t{day}"), "on probation", true, &at).await);
+        trial.push(
+            seed_area_row(
+                &pool,
+                "coding",
+                &format!("t{day}"),
+                "on probation",
+                true,
+                &at,
+            )
+            .await,
+        );
     }
     let block = build_block(&pool, "coding", "x").await.unwrap();
     assert_eq!(block.shown_ids.len(), AREA_TOP_N + AREA_TRIAL_LINES);
@@ -465,7 +582,15 @@ fn truncation_never_splits_a_codepoint() {
 async fn shown_ids_are_recorded_as_run_knowledge_rows_exactly() {
     let pool = pool().await;
     for i in 1..=12 {
-        seed_area_row(&pool, "coding", &format!("p{i:02}"), "short", false, "2026-11-30T00:00:00+00:00").await;
+        seed_area_row(
+            &pool,
+            "coding",
+            &format!("p{i:02}"),
+            "short",
+            false,
+            "2026-11-30T00:00:00+00:00",
+        )
+        .await;
     }
     let run_id = sqlx::query(
         "INSERT INTO runs (prompt, status, mode, created_at) VALUES ('p', 'running', 'worktree', 't')",
@@ -487,7 +612,11 @@ async fn shown_ids_are_recorded_as_run_knowledge_rows_exactly() {
     let mut want = block.shown_ids.clone();
     want.sort_unstable();
     assert_eq!(got, want);
-    assert_eq!(want.len(), AREA_TOP_N, "the index-only titles must have no row");
+    assert_eq!(
+        want.len(),
+        AREA_TOP_N,
+        "the index-only titles must have no row"
+    );
 }
 
 #[tokio::test]
@@ -501,7 +630,15 @@ async fn a_failing_read_gives_the_empty_block_not_an_error() {
 #[tokio::test]
 async fn no_area_or_an_unknown_one_gives_the_empty_block() {
     let pool = pool().await;
-    seed_area_row(&pool, "coding", "p", "body", false, "2026-11-30T00:00:00+00:00").await;
+    seed_area_row(
+        &pool,
+        "coding",
+        "p",
+        "body",
+        false,
+        "2026-11-30T00:00:00+00:00",
+    )
+    .await;
     insert_agent(&pool, "none", "user").await;
     insert_agent(&pool, "ghost", "user").await;
     insert_agent(&pool, "empty", "user").await;

@@ -2618,7 +2618,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_specialist_with_no_area_gets_exactly_todays_prompt_and_one_with_an_area_gets_the_block() {
+    async fn a_specialist_with_no_area_gets_exactly_todays_prompt_and_one_with_an_area_gets_the_block()
+     {
         let (state, _root) = state_with_root().await;
         marketing(&state).await;
         let id = start(&state, "marketing", "write the launch post", None)
@@ -2658,7 +2659,9 @@ mod tests {
             specialist_prompt_with_area(&state, &run, "sell the thing", &item).await;
         assert_eq!(ids.len(), 2);
         let block_at = with_area.find("Craft principles for your area").unwrap();
-        let dept_at = with_area.find("You are working inside a department").unwrap();
+        let dept_at = with_area
+            .find("You are working inside a department")
+            .unwrap();
         assert!(block_at < dept_at, "{with_area}");
 
         sqlx::query("DELETE FROM knowledge")
@@ -2936,7 +2939,10 @@ mod tests {
         let hired = approve_recruit(&state.pool, first, None).await.unwrap();
         assert_eq!(area_count(&state, "legal-drafting").await, 1);
         assert_eq!(
-            crate::area::area_of(&state.pool, &hired).await.unwrap().as_deref(),
+            crate::area::area_of(&state.pool, &hired)
+                .await
+                .unwrap()
+                .as_deref(),
             Some("legal-drafting")
         );
 
@@ -2967,7 +2973,10 @@ mod tests {
         let hired = approve_recruit(&state.pool, second, None).await.unwrap();
         assert_eq!(area_count(&state, "legal-drafting").await, 1);
         assert_eq!(
-            crate::area::area_of(&state.pool, &hired).await.unwrap().as_deref(),
+            crate::area::area_of(&state.pool, &hired)
+                .await
+                .unwrap()
+                .as_deref(),
             Some("legal-drafting")
         );
     }
@@ -2979,7 +2988,10 @@ mod tests {
         let id = file_recruit(&state, &a_lawyer()).await.unwrap();
         let hired = approve_recruit(&state.pool, id, None).await.unwrap();
         assert_eq!(
-            crate::area::area_of(&state.pool, &hired).await.unwrap().as_deref(),
+            crate::area::area_of(&state.pool, &hired)
+                .await
+                .unwrap()
+                .as_deref(),
             Some("coding")
         );
         assert_eq!(
