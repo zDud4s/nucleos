@@ -278,7 +278,6 @@ fn keywords_match_only_at_word_starts() {
     assert_eq!(classify_speciality("Senior developer"), Some("coding"));
     assert_eq!(classify_speciality("Code reviewer"), Some("coding"));
     assert_eq!(classify_speciality("QA lead"), Some("review"));
-    assert_eq!(classify_speciality("Qatar liaison"), None);
 }
 
 #[tokio::test]

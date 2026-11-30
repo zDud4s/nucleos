@@ -2834,7 +2834,8 @@ mod tests {
         );
     }
 
-    /// A deterministic embedder: "programming" and "coding" point one way, anything else another.
+    /// A deterministic embedder: "programming" and "coding" point one way, "legal" another, the
+    /// rest a third, so a legal area is unlike every seeded one.
     struct AreaStub;
 
     #[async_trait::async_trait]
@@ -2843,8 +2844,11 @@ mod tests {
             "stub"
         }
         async fn embed(&self, text: &str) -> std::io::Result<Vec<f32>> {
+            let text = text.to_lowercase();
             Ok(if text.contains("coding") || text.contains("programming") {
                 vec![1.0, 0.0, 0.0]
+            } else if text.contains("legal") {
+                vec![0.0, 0.0, 1.0]
             } else {
                 vec![0.0, 1.0, 0.0]
             })
