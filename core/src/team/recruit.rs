@@ -355,6 +355,18 @@ pub async fn approve_recruit(
     proposal_id: i64,
     edited: Option<crate::agent::AgentRequest>,
 ) -> Result<String, HireError> {
+    approve_recruit_in_area(pool, proposal_id, edited, None).await
+}
+
+/// [`approve_recruit`] with the owner's choice of area (spec R1.4). `area_override`, when present,
+/// replaces the proposed area and must name an area that already exists: the proposed new area is
+/// then not created. Absent, the proposal's own area applies, including creating it when new.
+pub async fn approve_recruit_in_area(
+    pool: &sqlx::SqlitePool,
+    proposal_id: i64,
+    edited: Option<crate::agent::AgentRequest>,
+    area_override: Option<&str>,
+) -> Result<String, HireError> {
     let proposal = crate::proposals::get(pool, proposal_id)
         .await?
         .ok_or(HireError::NotFound)?;
@@ -405,10 +417,22 @@ pub async fn approve_recruit(
         ));
     }
     // Absent on a proposal filed before areas existed: the agent then has no area.
-    let area = payload
-        .get("area")
-        .and_then(|value| value.as_str())
-        .and_then(crate::area::normalise_slug);
+    let area = match area_override {
+        Some(raw) => {
+            let chosen = crate::area::normalise_slug(raw)
+                .ok_or_else(|| HireError::Refused(format!("`{raw}` is not a valid area")))?;
+            if crate::area::get_area(pool, &chosen).await?.is_none() {
+                return Err(HireError::Refused(format!(
+                    "`{chosen}` is not an existing area"
+                )));
+            }
+            Some(chosen)
+        }
+        None => payload
+            .get("area")
+            .and_then(|value| value.as_str())
+            .and_then(crate::area::normalise_slug),
+    };
     let mut transaction = pool.begin().await?;
     // The decision first, and guarded: an approval that lost a race writes nothing here and the
     // rest of the transaction never runs, so nobody is hired twice.

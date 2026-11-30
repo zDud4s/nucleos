@@ -3070,6 +3070,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_area_override_assigns_the_existing_area_and_skips_the_proposed_new_one() {
+        let (state, _root) = state_with_root().await;
+        let request = RecruitRequest {
+            area: "legal-drafting".to_owned(),
+            ..a_lawyer()
+        };
+        let id = file_recruit(&state, &request).await.unwrap();
+        let hired = approve_recruit_in_area(&state.pool, id, None, Some("coding"))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::area::area_of(&state.pool, &hired)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("coding")
+        );
+        assert_eq!(area_count(&state, "legal-drafting").await, 0);
+        assert_eq!(study_rows(&state, "legal-drafting").await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_area_override_is_refused_and_leaves_the_proposal_pending() {
+        let (state, _root) = state_with_root().await;
+        let id = file_recruit(&state, &a_lawyer()).await.unwrap();
+        let result = approve_recruit_in_area(&state.pool, id, None, Some("no-such-area")).await;
+        assert!(matches!(result, Err(HireError::Refused(_))), "{result:?}");
+        assert_eq!(area_count(&state, "no-such-area").await, 0);
+        assert_eq!(
+            crate::proposals::get(&state.pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
+    }
+
+    #[tokio::test]
     async fn a_rejected_proposal_leaves_no_area() {
         let (state, _root) = state_with_root().await;
         let request = RecruitRequest {
