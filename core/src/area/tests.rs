@@ -253,3 +253,58 @@ async fn a_package_install_sets_the_area_only_when_unset() {
     set_package_area(&pool, "b", "mystery").await.unwrap();
     assert_eq!(area_of(&pool, "b").await.unwrap(), None);
 }
+
+use super::classify::{classify_speciality, classify_user_agents};
+
+#[test]
+fn speciality_keywords_pick_an_area() {
+    assert_eq!(classify_speciality("programador Rust"), Some("coding"));
+    assert_eq!(
+        classify_speciality("reads contracts and flags what binds us"),
+        None
+    );
+    // First match wins: coding is ahead of review in the table.
+    assert_eq!(classify_speciality("code reviewer"), Some("coding"));
+    assert_eq!(
+        classify_speciality("independent audit of claims"),
+        Some("review")
+    );
+}
+
+#[tokio::test]
+async fn classification_runs_once_and_never_touches_set_areas() {
+    let pool = pool().await;
+    for (id, speciality, area) in [
+        ("rustacean", "rust developer", None),
+        ("lawyer", "reads contracts", None),
+        ("owner-set", "rust developer", Some("review")),
+    ] {
+        insert_agent(&pool, id, "user").await;
+        sqlx::query("UPDATE agents SET speciality = ?, area = ? WHERE id = ?")
+            .bind(speciality)
+            .bind(area)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    insert_agent(&pool, "pkg", "package").await;
+    sqlx::query("UPDATE agents SET speciality = 'rust developer' WHERE id = 'pkg'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(classify_user_agents(&pool).await.unwrap(), 1);
+    assert_eq!(classify_user_agents(&pool).await.unwrap(), 0);
+
+    assert_eq!(
+        area_of(&pool, "rustacean").await.unwrap().as_deref(),
+        Some("coding")
+    );
+    assert_eq!(area_of(&pool, "lawyer").await.unwrap(), None);
+    assert_eq!(
+        area_of(&pool, "owner-set").await.unwrap().as_deref(),
+        Some("review")
+    );
+    assert_eq!(area_of(&pool, "pkg").await.unwrap(), None);
+}

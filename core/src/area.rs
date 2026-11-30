@@ -6,6 +6,8 @@ use std::collections::HashMap;
 
 use sqlx::SqlitePool;
 
+pub mod classify;
+
 /// Permanent principles shown in full in an agent's prompt block.
 pub const AREA_TOP_N: usize = 8;
 /// Character budget of the permanent part of the block.
