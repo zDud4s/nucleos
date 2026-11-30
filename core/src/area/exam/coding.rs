@@ -30,6 +30,10 @@ pub enum Scored {
 pub trait CodeExec: Send + Sync {
     /// Runs `harness.py` in `dir` (files already written); returns the raw tail text or an infra error.
     async fn run(&self, dir: &Path, timeout: Duration) -> Result<String, String>;
+
+    /// Whether a run can succeed at all here. When false a round holding a coding task waits
+    /// before any agent run, instead of spending the agent runs and then scoring `Infra`.
+    fn available(&self) -> bool;
 }
 
 /// Runs the harness through the sandbox door, one process per task result.
@@ -41,6 +45,15 @@ pub(crate) fn harness_argv() -> Vec<String> {
 
 #[async_trait::async_trait]
 impl CodeExec for SandboxPython {
+    /// False when the door refuses runs, or when an armed sandbox is on Windows, where the gate
+    /// runner cannot yet drive a sandboxed child (`gate::start` answers `Unsupported`). Reads one
+    /// small config file at most; spawns nothing.
+    fn available(&self) -> bool {
+        let status = crate::sandbox::status_with(crate::sandbox::switch_dir().as_deref());
+        let windows_armed = cfg!(windows) && status == crate::sandbox::SandboxStatus::Armed;
+        !status.refuses_runs() && !windows_armed
+    }
+
     async fn run(&self, dir: &Path, timeout: Duration) -> Result<String, String> {
         let outcome = crate::sandbox::gate::run_argv(
             crate::sandbox::RunMode::RunGate,

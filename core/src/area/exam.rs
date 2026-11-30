@@ -205,17 +205,49 @@ pub struct ExamReport {
 /// One process-wide pass at a time: a second caller waits, then finds the round already done.
 static EXAM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The least time between two exam attempts on one row. The study loop ticks every few minutes; an
+/// attempt that ends in an infrastructure failure writes no rows and would otherwise re-run the
+/// missing agent runs on every tick, and a finished round would be followed by the next at once.
+pub const EXAM_RETRY_MIN_HOURS: i64 = 24;
+
+/// When each row was last attempted; a row may be attempted again only after the minimum gap.
+#[derive(Default)]
+pub struct AttemptClock {
+    last: std::sync::Mutex<std::collections::HashMap<i64, std::time::Instant>>,
+}
+
+impl AttemptClock {
+    /// True, and records `now` as the attempt, when `id` was never attempted or its last attempt
+    /// is at least [`EXAM_RETRY_MIN_HOURS`] old. False leaves the record untouched.
+    pub fn try_take(&self, id: i64, now: std::time::Instant) -> bool {
+        let gap = std::time::Duration::from_secs(EXAM_RETRY_MIN_HOURS as u64 * 3600);
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if last.get(&id).is_some_and(|at| now.saturating_duration_since(*at) < gap) {
+            return false;
+        }
+        last.insert(id, now);
+        true
+    }
+}
+
+/// The daemon's attempt record, shared by every `run_due` call of the process.
+static ATTEMPTS: std::sync::LazyLock<AttemptClock> = std::sync::LazyLock::new(AttemptClock::default);
+
 /// Runs the due exam rounds of the daemon with the real agent runner and the sandboxed interpreter.
 pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport> {
-    run_due_with(&state.pool, &RunExamRunner { state }, &SandboxPython, chrono::Utc::now()).await
+    let due = |id: i64| ATTEMPTS.try_take(id, std::time::Instant::now());
+    run_due_with(&state.pool, &RunExamRunner { state }, &SandboxPython, chrono::Utc::now(), &due).await
 }
 
 /// One round per in-flight trial row of every area, then the verdict of each finished round.
+/// `due(knowledge_id)` says whether the row may be attempted now; it is asked once per row, just
+/// before the round, so the attempt is recorded whatever the outcome.
 pub async fn run_due_with(
     pool: &SqlitePool,
     runner: &dyn ExamRunner,
     exec: &dyn CodeExec,
     now: chrono::DateTime<chrono::Utc>,
+    due: &dyn Fn(i64) -> bool,
 ) -> sqlx::Result<ExamReport> {
     let _guard = EXAM_LOCK.lock().await;
     let mut report = ExamReport::default();
@@ -223,6 +255,9 @@ pub async fn run_due_with(
         let slug = area.slug;
         for id in in_flight(pool, &slug).await? {
             if !has_something_to_examine(pool, &slug, id).await? {
+                continue;
+            }
+            if !due(id) {
                 continue;
             }
             match run_round(pool, runner, exec, &slug, id).await? {

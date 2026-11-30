@@ -227,6 +227,21 @@ pub async fn run_round(
     }
     tasks.sort_unstable();
 
+    // A coding task cannot be scored where the sandboxed run is unavailable: wait before any agent
+    // run is spent, not after (an Infra outcome would re-run the missing pairs on every attempt).
+    if !exec.available() {
+        for task_id in &tasks {
+            let kind: Option<String> =
+                sqlx::query_scalar("SELECT kind FROM area_exam_tasks WHERE id = ?")
+                    .bind(task_id)
+                    .fetch_optional(pool)
+                    .await?;
+            if kind.as_deref().and_then(TaskKind::parse) == Some(TaskKind::Coding) {
+                return Ok(RoundOutcome::Waiting);
+            }
+        }
+    }
+
     for task_id in tasks {
         let row: Option<(String, String, String)> =
             sqlx::query_as("SELECT kind, prompt, answer_key FROM area_exam_tasks WHERE id = ?")

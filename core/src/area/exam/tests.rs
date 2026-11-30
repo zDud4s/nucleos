@@ -91,17 +91,22 @@ fn coding_pure_score_is_zero_never_a_judge() {
 struct FakeExec {
     reply: Option<Result<String, String>>,
     seen: std::sync::Mutex<Option<std::path::PathBuf>>,
+    unavailable: bool,
 }
 
 impl FakeExec {
     fn panicking() -> Self {
-        Self { reply: None, seen: Default::default() }
+        Self { reply: None, seen: Default::default(), unavailable: false }
     }
     fn replying(text: &str) -> Self {
-        Self { reply: Some(Ok(text.to_string())), seen: Default::default() }
+        Self { reply: Some(Ok(text.to_string())), seen: Default::default(), unavailable: false }
     }
     fn failing(why: &str) -> Self {
-        Self { reply: Some(Err(why.to_string())), seen: Default::default() }
+        Self { reply: Some(Err(why.to_string())), seen: Default::default(), unavailable: false }
+    }
+    /// An exec whose sandboxed run is unavailable on this platform; `run` must never be reached.
+    fn unavailable() -> Self {
+        Self { unavailable: true, ..Self::panicking() }
     }
     fn recording_dir() -> Self {
         Self::replying("{\"passed\":1,\"total\":1}")
@@ -116,6 +121,9 @@ impl CodeExec for FakeExec {
     async fn run(&self, dir: &std::path::Path, _timeout: std::time::Duration) -> Result<String, String> {
         *self.seen.lock().unwrap() = Some(dir.to_path_buf());
         self.reply.clone().expect("run() must not be called")
+    }
+    fn available(&self) -> bool {
+        !self.unavailable
     }
 }
 
@@ -622,7 +630,7 @@ async fn run_due_promotes_a_row_that_wins_two_rounds_and_expires_one_that_never_
     let runner = ScriptedRunner::correct_only_with_principle_of(&[winner]); // the loser's principle changes nothing
     let now = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
     for _ in 0..2 {
-        run_due_with(&pool, &runner, &FakeExec::panicking(), now).await.unwrap();
+        run_due_with(&pool, &runner, &FakeExec::panicking(), now, &|_| true).await.unwrap();
     }
     assert_eq!(row_state(&pool, winner).await, ("active".to_string(), 0)); // (status, trial)
     assert_eq!(row_status(&pool, loser).await, "expired");
@@ -639,7 +647,7 @@ async fn run_due_promotes_a_row_that_wins_two_rounds_and_expires_one_that_never_
 async fn run_due_runs_at_most_one_round_per_row_per_call_and_only_for_the_in_flight_rows() {
     let (pool, rows) = setup_n_trial_rows_with_tasks(4, 10).await; // 4 rows: 4th waits
     let runner = ScriptedRunner::recording();
-    let report = run_due_with(&pool, &runner, &FakeExec::panicking(), Utc::now()).await.unwrap();
+    let report = run_due_with(&pool, &runner, &FakeExec::panicking(), Utc::now(), &|_| true).await.unwrap();
     assert_eq!(report.rounds_run, 3);
     assert!(runner.seen().iter().all(|(p, _)| p.is_none_or(|id| id != rows[3])));
 }
@@ -648,7 +656,7 @@ async fn run_due_runs_at_most_one_round_per_row_per_call_and_only_for_the_in_fli
 async fn run_due_with_no_exam_possible_changes_nothing() {
     let (pool, k) = setup_area_with_tasks(2).await; // < EXAM_K tasks
     let report =
-        run_due_with(&pool, &ScriptedRunner::panicking(), &FakeExec::panicking(), Utc::now()).await.unwrap();
+        run_due_with(&pool, &ScriptedRunner::panicking(), &FakeExec::panicking(), Utc::now(), &|_| true).await.unwrap();
     assert_eq!((report.rounds_run, report.promoted, report.expired), (0, 0, 0));
     assert_eq!(row_state(&pool, k).await, ("active".to_string(), 1));
 }
@@ -657,13 +665,13 @@ async fn run_due_with_no_exam_possible_changes_nothing() {
 async fn run_due_is_idempotent_per_round() {
     let (pool, k) = setup_area_with_tasks(10).await;
     let r = ScriptedRunner::answering_correctly_only_with_principle();
-    run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now()).await.unwrap();
+    run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now(), &|_| true).await.unwrap();
     let before = r.calls();
     // a second concurrent call must not duplicate the round
     let exec = FakeExec::panicking();
     let (a, b) = tokio::join!(
-        run_due_with(&pool, &r, &exec, Utc::now()),
-        run_due_with(&pool, &r, &exec, Utc::now())
+        run_due_with(&pool, &r, &exec, Utc::now(), &|_| true),
+        run_due_with(&pool, &r, &exec, Utc::now(), &|_| true)
     );
     a.unwrap();
     b.unwrap();
@@ -754,7 +762,7 @@ async fn a_round_of_identical_scores_does_not_promote_or_expire_and_retires_noth
     // every task scores 0.0 in both conditions: a wrong key set. One round is uninformative.
     let (pool, k) = setup_area_with_tasks(5).await;
     let r = ScriptedRunner::always("wrong answer");
-    run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now()).await.unwrap();
+    run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now(), &|_| true).await.unwrap();
     assert_eq!(row_state(&pool, k).await, ("active".to_string(), 1));
     assert_eq!(live_tasks(&pool, "research").await.unwrap().len(), 5, "two results per task is too few");
 }
@@ -764,11 +772,11 @@ async fn broken_keys_across_rounds_retire_all_tasks_and_the_row_still_waits_aliv
     let (pool, k) = setup_area_with_tasks(5).await;
     let r = ScriptedRunner::always("wrong answer");
     for _ in 0..3 {
-        run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now()).await.unwrap();
+        run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now(), &|_| true).await.unwrap();
     }
     assert!(live_tasks(&pool, "research").await.unwrap().is_empty(), "all five 0/0 tasks retired once flat");
     assert_eq!(row_state(&pool, k).await, ("active".to_string(), 1), "no exam -> the trial waits, neither promoted nor expired");
-    let again = run_due_with(&pool, &ScriptedRunner::panicking(), &FakeExec::panicking(), Utc::now())
+    let again = run_due_with(&pool, &ScriptedRunner::panicking(), &FakeExec::panicking(), Utc::now(), &|_| true)
         .await
         .unwrap();
     assert_eq!(again.rounds_run, 0);
@@ -783,4 +791,39 @@ async fn a_malformed_coding_key_that_slipped_in_scores_infra_and_never_writes_a_
     assert!(matches!(out, RoundOutcome::Infra(_)));
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM area_exam_results").fetch_one(&pool).await.unwrap();
     assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn an_unavailable_exec_with_coding_tasks_waits_before_any_agent_run() {
+    let (pool, k) = setup_area_with_raw_coding_task(r#"{"tests":[{"input":"1","expected":"1"}],"language":"python"}"#).await;
+    let runner = ScriptedRunner::always("```python\nprint(1)\n```");
+    let out = run_round(&pool, &runner, &FakeExec::unavailable(), "coding", k).await.unwrap();
+    assert!(matches!(out, RoundOutcome::Waiting));
+    assert_eq!(runner.calls(), 0);
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM area_exam_results").fetch_one(&pool).await.unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn a_row_that_is_not_due_is_skipped_and_a_due_row_runs() {
+    let (pool, rows) = setup_n_trial_rows_with_tasks(2, 10).await;
+    let runner = ScriptedRunner::recording();
+    let not_due = rows[0];
+    let report = run_due_with(&pool, &runner, &FakeExec::panicking(), Utc::now(), &|id| id != not_due)
+        .await
+        .unwrap();
+    assert_eq!(report.rounds_run, 1);
+    assert!(runner.seen().iter().all(|(p, _)| p.is_none_or(|id| id != not_due)));
+    assert_eq!(runner.calls(), 2 * EXAM_K, "only the due row spent agent runs");
+}
+
+#[test]
+fn the_attempt_clock_allows_one_attempt_per_row_per_day() {
+    let clock = AttemptClock::default();
+    let t0 = std::time::Instant::now();
+    let hours = |h: i64| std::time::Duration::from_secs(h as u64 * 3600);
+    assert!(clock.try_take(7, t0));
+    assert!(!clock.try_take(7, t0 + hours(EXAM_RETRY_MIN_HOURS - 1)));
+    assert!(clock.try_take(8, t0), "another row is independent");
+    assert!(clock.try_take(7, t0 + hours(EXAM_RETRY_MIN_HOURS)));
 }
