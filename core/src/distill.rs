@@ -763,6 +763,103 @@ async fn tombstoned_in(
     Ok(true)
 }
 
+/// Whether a retired row of `scope` blocks the lesson titled `text`: the fingerprint half of
+/// [`tombstoned_in_scope_with`], read now. `Ok(Some(id))` is the blocking row.
+// The exam chunk is its first non-test caller.
+#[allow(dead_code)]
+pub(crate) async fn tombstoned_in_scope(
+    pool: &SqlitePool,
+    scope: &crate::knowledge::Scope,
+    text: &str,
+) -> sqlx::Result<Option<i64>> {
+    tombstoned_in_scope_with(pool, scope, text, "", None, Utc::now()).await
+}
+
+/// `tombstoned_in` for any scope, read-only (no skip event): a `reverted`, `rejected` or
+/// `superseded` row with the fingerprint of `title`, or with an embedding at `sim_same` of
+/// `text_of(title, body)`; an `expired` row blocks only while it ended less than
+/// `TRIAL_COOLOFF_DAYS` before `now`. Without an embedder (or when it fails) only the fingerprint
+/// half runs.
+pub(crate) async fn tombstoned_in_scope_with(
+    pool: &SqlitePool,
+    scope: &crate::knowledge::Scope,
+    title: &str,
+    body: &str,
+    embedder: Option<&dyn Embedder>,
+    now: DateTime<Utc>,
+) -> sqlx::Result<Option<i64>> {
+    let (scope_kind, scope_id) = scope.columns();
+    let scope_id = scope_id.as_deref();
+    let cutoff = (now - chrono::Duration::days(crate::knowledge::TRIAL_COOLOFF_DAYS)).to_rfc3339();
+    if let Some(fingerprint) = crate::knowledge::title_fingerprint(title) {
+        let hit: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM knowledge
+              WHERE scope_kind = ? AND scope_id IS ? AND fingerprint = ?
+                AND (status IN ('reverted', 'rejected', 'superseded')
+                     OR (status = 'expired' AND ended_at > ?))
+              ORDER BY id DESC LIMIT 1",
+        )
+        .bind(scope_kind)
+        .bind(scope_id)
+        .bind(&fingerprint)
+        .bind(&cutoff)
+        .fetch_optional(pool)
+        .await?;
+        if hit.is_some() {
+            return Ok(hit);
+        }
+    }
+    let Some(embedder) = embedder else {
+        return Ok(None);
+    };
+    let Ok(vector) = embedder.embed(&crate::embed::text_of(title, body)).await else {
+        return Ok(None);
+    };
+    let model = embedder.model();
+    let sim_same = crate::embed::Thresholds::for_model(model).sim_same;
+    let mut conn = pool.acquire().await?;
+    if let Some((id, similarity)) = crate::embed::nearest_in_scope(
+        &mut conn,
+        scope_kind,
+        scope_id,
+        &["reverted", "rejected", "superseded"],
+        model,
+        &vector,
+        &[],
+    )
+    .await?
+        && similarity >= sim_same
+    {
+        return Ok(Some(id));
+    }
+    // Expired rows past the cool-off must not compete: an older neighbour would hide a newer one.
+    let stale: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM knowledge
+          WHERE scope_kind = ? AND scope_id IS ? AND status = 'expired'
+            AND (ended_at IS NULL OR ended_at <= ?)",
+    )
+    .bind(scope_kind)
+    .bind(scope_id)
+    .bind(&cutoff)
+    .fetch_all(&mut *conn)
+    .await?;
+    if let Some((id, similarity)) = crate::embed::nearest_in_scope(
+        &mut conn,
+        scope_kind,
+        scope_id,
+        &["expired"],
+        model,
+        &vector,
+        &stale,
+    )
+    .await?
+        && similarity >= sim_same
+    {
+        return Ok(Some(id));
+    }
+    Ok(None)
+}
+
 /// `write_one_item` with the clock the tombstone cool-off reads supplied by the caller.
 async fn write_one_item_at(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -2397,6 +2494,38 @@ mod tests {
         .await
         .unwrap()
         .last_insert_rowid()
+    }
+
+    #[tokio::test]
+    async fn a_reverted_area_row_blocks_only_its_own_area() {
+        use crate::knowledge::Scope;
+        let pool = test_pool().await;
+        sqlx::query(
+            "INSERT INTO knowledge
+               (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status,
+                created_at, ended_at)
+             VALUES ('procedural', 'area', 'coding', 'study', 'memory', 'Use LF endings', 'b', ?,
+                     'reverted', '2026-01-01T00:00:00+00:00', '2026-01-02T00:00:00+00:00')",
+        )
+        .bind(crate::knowledge::title_fingerprint("Use LF endings").unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let coding = Scope::Area("coding".to_owned());
+        let review = Scope::Area("review".to_owned());
+        assert!(
+            super::tombstoned_in_scope(&pool, &coding, "use lf endings.")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            super::tombstoned_in_scope(&pool, &review, "Use LF endings")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     const SCRIPTS_RULE: &str =

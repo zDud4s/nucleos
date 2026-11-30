@@ -6,6 +6,8 @@ use std::collections::HashMap;
 
 use sqlx::SqlitePool;
 
+pub mod admission;
+pub mod agent_run;
 pub mod block;
 pub mod classify;
 pub mod views;

@@ -216,7 +216,7 @@ impl Scope {
     }
 
     /// The two columns as they are written.
-    fn columns(&self) -> (&'static str, Option<String>) {
+    pub(crate) fn columns(&self) -> (&'static str, Option<String>) {
         match self {
             Scope::Machine => ("machine", None),
             Scope::Area(id) => ("area", Some(id.clone())),
