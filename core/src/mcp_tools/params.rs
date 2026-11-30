@@ -775,6 +775,17 @@ pub(super) struct NodeUpdateParams {
     pub(super) widen_paths: Option<Vec<String>>,
     /// Files this node should start from (paths); replaces the stored list.
     pub(super) pointers: Option<Vec<String>>,
+    /// One line for the tree's journal. Optional; a node may write at most 50.
+    pub(super) log: Option<NodeLogParam>,
+}
+
+/// One journal line a node writes with `node_update`.
+#[derive(serde::Deserialize, serde::Serialize, rmcp::schemars::JsonSchema)]
+pub(super) struct NodeLogParam {
+    /// One of "tentei" (I tried), "falhou" (it failed), "decidi" (I decided) or "nota" (a note).
+    pub(super) kind: String,
+    /// The line itself, at most 300 characters. A longer text is refused, never shortened.
+    pub(super) text: String,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
@@ -787,6 +798,13 @@ pub(super) struct NodeCloseParams {
     pub(super) summary: String,
     /// A path to the handoff file. It must exist.
     pub(super) handoff_path: String,
+    /// What this work is for, in one sentence of at most 300 characters. Required in every status.
+    pub(super) para_que_serve: String,
+    /// What you did, in one sentence of at most 300 characters. Required in every status.
+    pub(super) o_que_fez: String,
+    /// What changes for the owner, in one sentence of at most 300 characters. Required in every
+    /// status.
+    pub(super) o_que_muda_para_ti: String,
 }
 
 #[derive(serde::Deserialize, rmcp::schemars::JsonSchema)]
