@@ -105,11 +105,11 @@ pub fn dev_home() -> PathBuf {
 }
 
 /// Where `scripts/heavy.py` keeps its state: `NUCLEOS_HEAVY_DIR`, else `<home>/.nucleos/heavy`.
-/// Mirrors heavy.py; it only names the directory. `None` when neither is known.
+/// Mirrors heavy.py's `state_dir` (Python's `Path.home()`: `USERPROFILE` on Windows, `HOME`
+/// elsewhere); it only names the directory. `None` when neither is known.
 pub fn heavy_state_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from);
+    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = std::env::var_os(home_var).map(PathBuf::from);
     heavy_state_dir_from(std::env::var_os("NUCLEOS_HEAVY_DIR"), home)
 }
 
@@ -125,14 +125,31 @@ pub fn heavy_state_dir_from(
         .map(|home| home.join(".nucleos").join("heavy"))
 }
 
+/// Where heavy.py keeps its cargo target pools (`.cargo-target-pool-<k>`): `NUCLEOS_HEAVY_TD_ROOT`,
+/// else the dev home. Mirrors heavy.py's `_td_root`.
+pub fn heavy_td_root() -> PathBuf {
+    std::env::var_os("NUCLEOS_HEAVY_TD_ROOT")
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(dev_home)
+}
+
 /// The extra writable directories a tree leaf run needs to run its self-check through
-/// `scripts/heavy.py`: heavy's state dir, the run's `--filter-run` full-log dir and the dev home
-/// (cargo target pools and scratch). Narrow on purpose: nothing else. Missing inputs are skipped.
+/// `scripts/heavy.py`, and nothing else:
+/// - heavy's state dir,
+/// - the run's `--filter-run` full-log dir,
+/// - each `.cargo-target-pool-*` directory that already exists under `td_root` (each is the
+///   `CARGO_TARGET_DIR` heavy hands to cargo), and
+/// - `<dev>/scratch`, when `dev` exists (heavy's stall dumps and one-off logs).
+///
+/// Deliberately NOT the dev home: it also holds `run\` (the staged daemon `nucleos-core.exe`, which
+/// a leaf could otherwise replace), `archive\` and `cargo-target\`. Missing inputs are skipped.
 pub fn leaf_self_check_dirs(
     heavy: Option<PathBuf>,
     data_dir: Option<&Path>,
     run_id: i64,
-    dev: PathBuf,
+    dev: &Path,
+    td_root: &Path,
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     dirs.extend(heavy);
@@ -141,7 +158,24 @@ pub fn leaf_self_check_dirs(
             data_dir, run_id,
         ));
     }
-    dirs.push(dev);
+    let mut pools: Vec<PathBuf> = std::fs::read_dir(td_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".cargo-target-pool-")
+                && entry.path().is_dir()
+        })
+        .map(|entry| entry.path())
+        .collect();
+    pools.sort();
+    dirs.extend(pools);
+    if dev.is_dir() {
+        dirs.push(dev.join("scratch"));
+    }
     dirs
 }
 
@@ -1234,27 +1268,51 @@ mod self_check_dirs_tests {
     }
 
     #[test]
-    fn a_tree_leaf_gets_exactly_heavy_log_and_dev_dirs() {
+    fn a_tree_leaf_gets_exactly_heavy_log_pool_and_scratch_dirs() {
+        let dev = tempfile::tempdir().unwrap();
+        for sub in ["run", "archive", ".cargo-target-pool-0", ".cargo-target-pool-1"] {
+            std::fs::create_dir(dev.path().join(sub)).unwrap();
+        }
+        // A file that merely looks like a pool, and an unrelated dir, are not granted.
+        std::fs::write(dev.path().join(".cargo-target-pool-2"), b"x").unwrap();
+        std::fs::create_dir(dev.path().join("cargo-target")).unwrap();
         let dirs = leaf_self_check_dirs(
             Some(PathBuf::from("/h")),
             Some(Path::new("/data")),
             7,
-            PathBuf::from("/dev"),
+            dev.path(),
+            dev.path(),
         );
         assert_eq!(
             dirs,
             vec![
                 PathBuf::from("/h"),
                 Path::new("/data").join("run-output").join("7"),
-                PathBuf::from("/dev"),
+                dev.path().join(".cargo-target-pool-0"),
+                dev.path().join(".cargo-target-pool-1"),
+                dev.path().join("scratch"),
             ]
         );
+        assert!(!dirs.iter().any(|dir| dir == dev.path()
+            || dir.ends_with("run")
+            || dir.ends_with("archive")
+            || dir.ends_with("cargo-target")));
     }
 
     #[test]
-    fn unknown_heavy_or_data_dirs_are_skipped() {
-        let dirs = leaf_self_check_dirs(None, None, 7, PathBuf::from("/dev"));
-        assert_eq!(dirs, vec![PathBuf::from("/dev")]);
+    fn pools_come_from_a_separate_td_root_and_scratch_needs_an_existing_dev_home() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::create_dir(td.path().join(".cargo-target-pool-3")).unwrap();
+        let missing_dev = td.path().join("no-dev-home");
+        let dirs = leaf_self_check_dirs(None, None, 7, &missing_dev, td.path());
+        assert_eq!(dirs, vec![td.path().join(".cargo-target-pool-3")]);
+        assert!(!missing_dev.exists(), "nothing here creates the dev home");
+    }
+
+    #[test]
+    fn unknown_heavy_or_data_dirs_and_a_missing_dev_home_yield_nothing() {
+        let gone = Path::new("/nonexistent-dev-home-for-test");
+        assert!(leaf_self_check_dirs(None, None, 7, gone, gone).is_empty());
     }
 }
 

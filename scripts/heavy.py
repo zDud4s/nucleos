@@ -269,6 +269,24 @@ def _path_present(path: Path) -> bool:
         return True
 
 
+def _dir_writable(directory: Path) -> bool:
+    """True when a file can be created in `directory`. A read-only sandbox answers no; a writable
+    dir whose `.mutex` mkdir is denied (a pending delete, an ACL on that one path) answers yes."""
+    probe = directory / f".write-probe-{os.getpid()}-{time.time_ns()}"
+    try:
+        fd = os.open(str(probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    except OSError:
+        return False
+    try:
+        os.close(fd)
+    finally:
+        try:
+            os.unlink(str(probe))
+        except OSError:
+            pass
+    return True
+
+
 class Mutex:
     """`mkdir $DIR/.mutex` plus an `owner` file. Stale when the owner is dead (or unreadable
     for over 5 s; age alone never condemns a live owner), or when the owner is this very process and it does not hold it; a stale one is
@@ -383,7 +401,10 @@ class Mutex:
                     self.n_perm += 1
                     # Denied while nothing is there: the dir is unwritable, not contended.
                     perm_streak = 0 if _path_present(self.path) else perm_streak + 1
-                    if perm_streak >= MUTEX_UNWRITABLE_AFTER:
+                    # The streak alone could be a denied path in a writable dir, which is
+                    # contention: also require that the dir itself refuses a file.
+                    if perm_streak >= MUTEX_UNWRITABLE_AFTER and not _dir_writable(
+                            self.path.parent):
                         sys.stderr.write(
                             f"heavy: state dir {self.path.parent} is not writable; "
                             "running unbrokered\n")

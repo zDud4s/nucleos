@@ -73,6 +73,7 @@ async fn create_run_inner_with_mcp_box(
             resume_session_id: None,
             schema_diet: Vec::new(),
             tree_root_id: None,
+            tree_leaf: false,
             launch: None,
             phase: None,
         },
@@ -213,11 +214,13 @@ pub async fn create_tree_node_run_resuming(
     resume_session_id: Option<String>,
     schema_diet: Vec<String>,
     root_id: Option<String>,
+    leaf: bool,
 ) -> Result<i64, CreateRunError> {
     let mut run = NewRun::provisioned(prompt, project_id, project_root, Provisioning::Tree(tree));
     run.resume_session_id = resume_session_id;
     run.schema_diet = schema_diet;
     run.tree_root_id = root_id;
+    run.tree_leaf = leaf;
     create_run_with_policy(state, run, None, true).await
 }
 
@@ -419,6 +422,9 @@ pub(super) struct NewRun<'a> {
     /// only written after this run has been spawned, so the spawn cannot find the node by run id.
     /// `None` falls back to that lookup.
     pub(super) tree_root_id: Option<String>,
+    /// The run is a tree LEAF (not an orchestrator or root): only a leaf self-checks, so only it is
+    /// granted the self-check directories.
+    pub(super) tree_leaf: bool,
     /// The engine route a standalone run was asked for (`POST /runs` with a `phase` or `engine`).
     /// A provisioned run's own launch wins over it; `None` routes as before.
     pub(super) launch: Option<NodeLaunchRoute>,
@@ -462,6 +468,7 @@ impl NewRun<'static> {
             resume_session_id: None,
             schema_diet: Vec::new(),
             tree_root_id: None,
+            tree_leaf: false,
             launch: None,
             phase: None,
         }
@@ -502,6 +509,7 @@ pub async fn create_no_tools_run(
             resume_session_id: None,
             schema_diet: Vec::new(),
             tree_root_id: None,
+            tree_leaf: false,
             launch: None,
             phase: None,
         },
@@ -542,6 +550,7 @@ async fn create_run_with_policy(
         resume_session_id,
         schema_diet,
         tree_root_id,
+        tree_leaf,
         launch: requested_launch,
         phase,
     } = run;
@@ -1273,18 +1282,28 @@ async fn create_run_with_policy(
     } else {
         None
     };
-    // A tree leaf also self-checks through `scripts/heavy.py`, which writes heavy's state dir, the
-    // run's full-log dir and the dev home; a sandboxed Codex run can only write what is listed.
-    let self_check_dirs = if tree.is_some() {
+    // A tree LEAF also self-checks through the heavy broker script, which writes heavy's state dir,
+    // the run's full-log dir, the cargo target pools and the dev home's `scratch`; a sandboxed Codex
+    // run can only write what is listed. Orchestrators and roots do not self-check, so they get
+    // none. The engine is only known here when the node pins one: a node pinned to Claude (which
+    // runs outside the Codex sandbox) is skipped, an unpinned one may still be routed to Codex
+    // later and so keeps the grant.
+    let pinned_to_claude = launch
+        .and_then(|launch| launch.pin.as_ref())
+        .is_some_and(|pin| pin.runner != crate::models::route_advice::RunnerKind::Codex);
+    let self_check_dirs = if tree.is_some() && tree_leaf && !pinned_to_claude {
         let data_dir = crate::daemon_client::data_dir();
+        let dev = crate::tree_job::open::dev_home();
         let dirs = crate::tree_job::open::leaf_self_check_dirs(
             crate::tree_job::open::heavy_state_dir(),
             data_dir.as_deref(),
             id,
-            crate::tree_job::open::dev_home(),
+            &dev,
+            &crate::tree_job::open::heavy_td_root(),
         );
         for dir in &dirs {
-            // Best effort: a directory that cannot be made simply stays unwritable.
+            // Best effort: a directory that cannot be made simply stays unwritable. The dev home
+            // itself is never made (`scratch` is only listed when it exists).
             let _ = std::fs::create_dir_all(dir);
         }
         dirs
