@@ -525,6 +525,76 @@ pub async fn record_distilled_trial(
     Ok(id)
 }
 
+/// A principle candidate for an area, already admitted by the caller.
+pub struct AreaCandidate<'a> {
+    pub area: &'a str,
+    pub kind: Kind,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub source: &'a str,
+    pub fingerprint: &'a str,
+    /// An already-capped JSON array of evidence items.
+    pub evidence: Option<&'a str>,
+    pub distill_cause: Option<&'a str>,
+    /// Procedural when absent.
+    pub layer: Option<Layer>,
+}
+
+/// Record a candidate principle in an area's scope: active from the start, on trial.
+///
+/// Like `record_distilled_trial` but the scope is `area:<slug>` and the source comes from the
+/// candidate. It checks neither admission nor the trial cap: that is the caller's job. Nothing is
+/// committed here.
+pub async fn record_area_trial(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    c: &AreaCandidate<'_>,
+) -> sqlx::Result<i64> {
+    debug_assert!(
+        c.evidence
+            .and_then(|e| serde_json::from_str::<Vec<serde_json::Value>>(e).ok())
+            .is_none_or(|items| items.len() <= EVIDENCE_CAP),
+        "the caller caps the evidence"
+    );
+    let (scope_kind, scope_id) = Scope::Area(c.area.to_owned()).columns();
+    let layer = c.layer.unwrap_or(Layer::Procedural);
+    let now = chrono::Utc::now().to_rfc3339();
+
+    let id = sqlx::query(
+        "INSERT INTO knowledge
+           (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, evidence,
+            distill_cause, status, trial, trial_started_at, created_at, activated_at,
+            observations)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, 1)",
+    )
+    .bind(layer.as_str())
+    .bind(scope_kind)
+    .bind(scope_id.as_deref())
+    .bind(c.source)
+    .bind(c.kind.as_str())
+    .bind(c.title)
+    .bind(c.body)
+    .bind(c.fingerprint)
+    .bind(c.evidence)
+    .bind(c.distill_cause)
+    .bind(&now)
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut **tx)
+    .await?
+    .last_insert_rowid();
+
+    sqlx::query(
+        "INSERT INTO knowledge_events (knowledge_id, from_status, to_status, note, at)
+         VALUES (?, NULL, 'active', 'created', ?)",
+    )
+    .bind(id)
+    .bind(&now)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(id)
+}
+
 /// The note of an event that says a lesson was not inserted because a retired one blocks it.
 pub const NOTE_TOMBSTONE_SKIP: &str = "skipped: tombstone";
 
@@ -1084,5 +1154,103 @@ mod rework_core_tests {
                 .await
                 .unwrap();
         assert_eq!(observations, Some(1));
+    }
+
+    fn area_candidate<'a>(area: &'a str, title: &'a str, source: &'a str) -> AreaCandidate<'a> {
+        AreaCandidate {
+            area,
+            kind: Kind::Memory,
+            title,
+            body: "A body.",
+            source,
+            fingerprint: "title:x",
+            evidence: None,
+            distill_cause: None,
+            layer: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn record_area_trial_writes_an_active_trial_row_in_the_area_scope() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut tx = pool.begin().await.unwrap();
+        let id = record_area_trial(
+            &mut tx,
+            &area_candidate("coding", "Validate input", "study"),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let row: (String, Option<String>, String, String, i64, Option<String>, Option<i64>, String, Option<i64>) =
+            sqlx::query_as(
+                "SELECT scope_kind, scope_id, source, status, trial, trial_started_at,
+                        expires_after_runs, layer, observations
+                 FROM knowledge WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(row.0, "area");
+        assert_eq!(row.1.as_deref(), Some("coding"));
+        assert_eq!(row.2, "study");
+        assert_eq!(row.3, "active");
+        assert_eq!(row.4, 1);
+        assert!(row.5.is_some());
+        assert_eq!(row.6, None);
+        assert_eq!(row.7, "procedural");
+        assert_eq!(row.8, Some(1));
+
+        let events: Vec<(Option<String>, String, Option<String>)> = sqlx::query_as(
+            "SELECT from_status, to_status, note FROM knowledge_events WHERE knowledge_id = ?",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            events,
+            vec![(None, "active".to_owned(), Some("created".to_owned()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn record_area_trial_defaults_layer_to_procedural_and_honours_an_explicit_one() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut tx = pool.begin().await.unwrap();
+        let default_id = record_area_trial(&mut tx, &area_candidate("coding", "One", "study"))
+            .await
+            .unwrap();
+        let mut explicit = area_candidate("coding", "Two", "study");
+        explicit.layer = Some(Layer::Semantic);
+        let explicit_id = record_area_trial(&mut tx, &explicit).await.unwrap();
+        tx.commit().await.unwrap();
+
+        for (id, want) in [(default_id, "procedural"), (explicit_id, "semantic")] {
+            let layer: String = sqlx::query_scalar("SELECT layer FROM knowledge WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(layer, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn record_area_trial_commits_nothing_when_the_transaction_rolls_back() {
+        let pool = crate::testdb::fresh_pool().await;
+        let mut tx = pool.begin().await.unwrap();
+        record_area_trial(&mut tx, &area_candidate("coding", "Gone", "study"))
+            .await
+            .unwrap();
+        drop(tx);
+
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM knowledge WHERE scope_kind = 'area'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
     }
 }
