@@ -161,7 +161,7 @@ describe("choosing what gets read, and by whom", () => {
   });
 
   /**
-   * §11: a project with no specs is not broken, and an empty picker with no sentence under it is
+   * A project with no specs is not broken, and an empty picker with no sentence under it is
    * indistinguishable from one that failed to load.
    */
   it("says a project keeps no specs rather than showing an empty picker", async () => {
@@ -172,11 +172,8 @@ describe("choosing what gets read, and by whom", () => {
   });
 
   /**
-   * The single most important property of this feature, said in words.
-   *
    * The núcleo refuses `local` on a machine with no local model rather than going to the cloud, and
-   * a generic "something went wrong" here would hide exactly that — leaving the owner to conclude
-   * the feature is broken when what happened is that a promise was kept.
+   * a generic "something went wrong" here would hide exactly that.
    */
   it("says this machine has no local model, rather than failing generically", async () => {
     openExtractor({ refusal: { status: 503, code: "unavailable", detail: "Service Unavailable" } });
@@ -184,8 +181,7 @@ describe("choosing what gets read, and by whom", () => {
     fireEvent.click(screen.getByRole("button", { name: "local" }));
 
     // Nothing on the surface says this yet. Asserted before the press so that what follows can only
-    // have come from the refusal — an earlier version of this test passed against a generic 503,
-    // because the sentence describing the local brain happened to use the same words.
+    // have come from the refusal, not from the sentence describing the local brain.
     expect(screen.queryByText(/no local model configured/)).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: new RegExp(`read ${MAP}`) }));

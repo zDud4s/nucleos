@@ -2,11 +2,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { screen, within } from "@testing-library/react";
 
-// The harness pulls the app's router and client in with it. This surface fetches nothing when it
-// opens — it is handed a `Junction` and draws it — and the one request it can make, §14's guard on
-// a row of *declared, with no code*, only leaves on a press. So this line is for the import graph
-// and not for the component: no test here answers a request, and `OrphanCheck.test.tsx` is where the one
-// that does lives.
+// The harness pulls the app's router and client in with it. This surface fetches nothing on open;
+// its one request (§14's guard) leaves only on a press and is tested in `OrphanCheck.test.tsx`.
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 import type { Anchor, Anchored, Junction } from "../data/project-map";
@@ -185,10 +182,9 @@ describe("the nodes that do not match", () => {
   });
 
   /**
-   * The contradiction the critique photographed: the sides above said "nothing here cites a
-   * section" (from `cites`) while this pile, empty, said every module names one (from `unclaimed`).
-   * `unclaimed` is by definition the modules with empty `cites`, so the two can be checked against
-   * each other — and a disagreement must read as a fault in the reading, never as a reassurance.
+   * The sides above say "nothing here cites a section" (from `cites`) while this empty pile can say
+   * every module names one (from `unclaimed`). `unclaimed` is by definition the modules with empty
+   * `cites`, so a disagreement must read as a fault in the reading, never as a reassurance.
    */
   it("refuses to reassure when its empty pile disagrees with the modules' own citations", () => {
     const uncited = { reader: "rust" as const, declares: false, cites: [], spec: null, tested: false };
@@ -224,9 +220,8 @@ describe("the nodes that do not match", () => {
   });
 
   /**
-   * **A silent truncation is the same defect this feature exists to cure.** The list is capped
-   * because a hundred paths is the thousand-line plan again; the number that is not on screen is
-   * therefore said out loud, and the total stays where it was.
+   * A silent truncation is a defect: the list is capped, so the number not on screen is said out
+   * loud and the total stays where it was.
    */
   it("says how many it did not show when the list is capped", () => {
     const many = Array.from({ length: 30 }, (_, at) => `core/src/m${String(at).padStart(2, "0")}.rs`);
@@ -274,10 +269,8 @@ describe("the nodes that do not match", () => {
 
   /**
    * §5.1 has four derived states and this panel draws two. *À espera* and *silenciado* both mean a
-   * triager looked, and since slice 5 one exists — on its own panel. A panel drawing all four would
-   * be answering the triager's question and the junction's with one voice, which is the flattening
-   * §5 forbids; and it would be the second place on one screen saying the same thing, which is the
-   * confusion this mode removes.
+   * triager looked, and that lives on its own panel; drawing all four would flatten the triager's
+   * question and the junction's into one voice (§5 forbids) and say the same thing twice.
    */
   it("says which derived states it cannot draw, and why", () => {
     open({ decisions: [anchored()] });
@@ -290,11 +283,9 @@ describe("the nodes that do not match", () => {
   /**
    * §14: a decision whose code somebody wrote down does not sit in *declared, with no code*.
    *
-   * **The two rows are identical to the junction — both `silent`, both with no modules — and
-   * they are not the same fact.** One is work still to do. The other is an anchor a rewrite
-   * deleted, and the files are known. Drawing them alike is exactly the confusion this feature
-   * exists to end, so the test asserts the SEPARATION rather than the presence: the recorded
-   * row must be out of the first pile as well as in the second.
+   * **The two rows are identical to the junction (both `silent`, no modules) but not the same
+   * fact:** one is work still to do, the other an anchor a rewrite deleted. The test asserts the
+   * SEPARATION: the recorded row must be out of the first pile as well as in the second.
    */
   it("keeps a decision whose comment was deleted out of the code-less pile", () => {
     open({
@@ -323,9 +314,8 @@ describe("the nodes that do not match", () => {
   /**
    * An EMPTY record stays in the code-less pile, and that is not an oversight.
    *
-   * *Somebody wrote down that none are* is a stronger version of *nothing names this*, not a
-   * different claim — there is no file to go and look at, so a pile whose whole purpose is to
-   * hand over a file would be the wrong home for it.
+   * *Somebody wrote down that none are* is a stronger *nothing names this*; there is no file to
+   * hand over, so the other pile would be the wrong home.
    */
   it("leaves a decision somebody said has no code where it was", () => {
     open({
@@ -342,22 +332,12 @@ describe("the nodes that do not match", () => {
     expect(within(codeless).queryAllByRole("listitem")).toHaveLength(1);
   });
   /**
-   * **The absence is still the assertion, and it is now one absence rather than two.**
+   * No verdict word: a verdict is the owner's alone, on its own panel.
    *
-   * No verdict word: a verdict is the owner's alone, the surface that carries one is its own panel,
-   * and a line here that implied one would be manufacturing the confidence this mode exists to take
-   * apart. That half is unchanged.
-   *
-   * **The other half used to be `queryAllByRole("button")` with a length of zero, and §14 ended it.**
-   * The argument behind that number was about ACCEPTING — *a second place to press would be a second
-   * way to accept without reading* — and it survives whole: nothing here accepts anything and nothing
-   * here writes. What §14 adds is a button that asks git *was this ever named?*, on the rows of
-   * *declared, with no code* and on no others, and it is the opposite of a way to accept without
-   * reading. So the assertion becomes the shape it was always about: exactly one control per silent
-   * row, no control anywhere else, and no verdict word on the panel.
-   *
-   * Written as a count tied to the silent rows rather than as *some buttons exist*, because the
-   * failure to catch is a later slice quietly hanging a second control off the ambiguous piles.
+   * Exactly one control per silent row (§14's button asking git *was this ever named?*), no
+   * control anywhere else, since nothing here accepts or writes. Written as a count tied to the
+   * silent rows rather than *some buttons exist*, to catch a later slice quietly hanging a second
+   * control off the ambiguous piles.
    */
   it("implies no verdict, and its only control asks rather than accepts", () => {
     open({
