@@ -104,6 +104,47 @@ pub fn dev_home() -> PathBuf {
     base.join("nucleos-dev")
 }
 
+/// Where `scripts/heavy.py` keeps its state: `NUCLEOS_HEAVY_DIR`, else `<home>/.nucleos/heavy`.
+/// Mirrors heavy.py; it only names the directory. `None` when neither is known.
+pub fn heavy_state_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    heavy_state_dir_from(std::env::var_os("NUCLEOS_HEAVY_DIR"), home)
+}
+
+/// `heavy_state_dir` with its two inputs injected, so tests need not touch the environment.
+pub fn heavy_state_dir_from(
+    override_dir: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(dir) = override_dir.filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    home.filter(|home| !home.as_os_str().is_empty())
+        .map(|home| home.join(".nucleos").join("heavy"))
+}
+
+/// The extra writable directories a tree leaf run needs to run its self-check through
+/// `scripts/heavy.py`: heavy's state dir, the run's `--filter-run` full-log dir and the dev home
+/// (cargo target pools and scratch). Narrow on purpose: nothing else. Missing inputs are skipped.
+pub fn leaf_self_check_dirs(
+    heavy: Option<PathBuf>,
+    data_dir: Option<&Path>,
+    run_id: i64,
+    dev: PathBuf,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    dirs.extend(heavy);
+    if let Some(data_dir) = data_dir {
+        dirs.push(crate::execution::output_filter::run_log_dir(
+            data_dir, run_id,
+        ));
+    }
+    dirs.push(dev);
+    dirs
+}
+
 /// `check_id` of `tree_state.py`, tightened for git: letters, digits, `.`, `_` and `-`, starting
 /// with a letter or digit, and no `..`, trailing `.` or `.lock`, which a git ref refuses.
 fn valid_name(value: &str) -> bool {
@@ -1165,6 +1206,55 @@ pub(super) mod testing {
         fn drop(&mut self) {
             REAL_DISK.with(|real| real.set(false));
         }
+    }
+}
+
+#[cfg(test)]
+mod self_check_dirs_tests {
+    use super::*;
+
+    #[test]
+    fn heavy_state_dir_prefers_the_env_override() {
+        let dir = heavy_state_dir_from(Some("/x/heavy".into()), Some(PathBuf::from("/home/u")));
+        assert_eq!(dir, Some(PathBuf::from("/x/heavy")));
+    }
+
+    #[test]
+    fn heavy_state_dir_defaults_under_home_and_ignores_an_empty_override() {
+        let expected = PathBuf::from("/home/u").join(".nucleos").join("heavy");
+        assert_eq!(
+            heavy_state_dir_from(None, Some(PathBuf::from("/home/u"))),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            heavy_state_dir_from(Some("".into()), Some(PathBuf::from("/home/u"))),
+            Some(expected)
+        );
+        assert_eq!(heavy_state_dir_from(None, None), None);
+    }
+
+    #[test]
+    fn a_tree_leaf_gets_exactly_heavy_log_and_dev_dirs() {
+        let dirs = leaf_self_check_dirs(
+            Some(PathBuf::from("/h")),
+            Some(Path::new("/data")),
+            7,
+            PathBuf::from("/dev"),
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/h"),
+                Path::new("/data").join("run-output").join("7"),
+                PathBuf::from("/dev"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_heavy_or_data_dirs_are_skipped() {
+        let dirs = leaf_self_check_dirs(None, None, 7, PathBuf::from("/dev"));
+        assert_eq!(dirs, vec![PathBuf::from("/dev")]);
     }
 }
 
