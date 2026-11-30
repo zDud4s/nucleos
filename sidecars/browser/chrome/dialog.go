@@ -14,39 +14,25 @@ import (
 
 // This file answers the questions a page puts to a person, because there is no person here.
 //
-// # Why it has to exist at all
+// # Why it has to exist
 //
-// `alert`, `confirm`, `prompt` and `beforeunload` do not merely draw something — they BLOCK the
-// renderer until the dialog is answered. Chromium normally answers it itself, but not while a CDP
-// client has the Page domain enabled: then the dialog is handed to that client and the page waits.
-// This driver enables Page on every target (driver.go), so the answer is ours to give and there was
-// nothing here to give it.
-//
-// MEASURED against the pinned build, 2026-08-20: a click on a button calling confirm() never
-// returned. Twenty-three seconds, then the act's own context expired, and every later call on that
-// session was gone the same way. That is the worst failure in this whole pillar — not a wrong
-// reading, which the agent can doubt, and not a refusal, which it can act on, but a session that
-// stops answering. An alert on a cookie notice is enough to cause it.
+// `alert`, `confirm`, `prompt` and `beforeunload` BLOCK the renderer until answered. Chromium
+// answers them itself, but not while a CDP client has the Page domain enabled (this driver enables
+// it on every target): then the page waits on us. A click on a confirm() button otherwise never
+// returns and every later call on the session dies the same way.
 //
 // # Why the answer is no
 //
-// Dismissing rather than accepting, for everything except one case. The question is on a surface the
-// adversary controls (§6.0), and "Delete everything?" is a perfectly ordinary confirm: accepting is
-// a DECISION taken on a person's behalf, dismissing is declining to take one. The fence refuses the
-// resulting POST either way, but a page that acts on its own answer locally — a client-side list, an
-// IndexedDB store, a draft — is not covered by the fence at all.
-//
-// beforeunload is the exception, and it is accepted. It asks "leave this page?" after the agent has
-// already said `goto` or `back`, so dismissing it would silently cancel the act the agent asked for
-// and report success. There is nothing destructive on the other side of that one: the destruction it
-// warns about is losing what was typed into the page being left.
+// Dismiss everything except beforeunload. Accepting a "Delete everything?" confirm is a DECISION
+// taken on a person's behalf (§6.0: the question is on a surface the adversary controls), and a page
+// that acts on its own answer locally (client-side list, IndexedDB, draft) is not covered by the
+// fence. beforeunload is accepted: it fires after the agent said `goto` or `back`, so dismissing it
+// would silently cancel the act, and what it warns about is only losing typed input.
 //
 // # Why the agent is told
 //
-// A dialog answered silently is the page doing less than it meant to, which is the same shape as a
-// CSP violation and gets the same treatment: it goes on the reading. An agent that clicked Delete,
-// was asked to confirm, and had the confirmation declined would otherwise read a page where nothing
-// happened and conclude the button is broken.
+// A silently answered dialog is the page doing less than it meant to, like a CSP violation, so it
+// goes on the reading; otherwise a declined confirmation looks like a broken button.
 const (
 	// dialogsRemembered caps how many of a document's questions a reading carries. A page can open
 	// them in a loop, and an unbounded list would be the agent's context spent on one hostile page.
