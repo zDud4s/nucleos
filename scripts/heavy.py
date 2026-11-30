@@ -1133,6 +1133,67 @@ def _bypass_head(hc, order: list, held_ents: list, pr: dict | None, dk: dict | N
         return None, ["head_unknown"]
 
 
+def head_reserve_s() -> float:
+    """NUCLEOS_HEAVY_HEAD_RESERVE_S, default 600: how long the queue head waits before it holds a
+    reservation (see _head_reserved). Unlike _env_float, 0 is a value (it turns the reservation
+    off); a negative or unparsable one falls back to the default."""
+    try:
+        v = float(os.environ.get("NUCLEOS_HEAVY_HEAD_RESERVE_S", ""))
+        return v if v >= 0 else 600.0
+    except ValueError:
+        return 600.0
+
+
+def _head_waited_s(order: list, now: float | None = None) -> float:
+    """Seconds the queue head has waited, from the arrival stamp in its entry name (0.0 when it
+    has none). Never raises."""
+    try:
+        ns = _epoch_ns(order[0][0])
+        return max(0.0, (time.time() if now is None else now) - ns / 1e9) if ns else 0.0
+    except Exception:
+        return 0.0
+
+
+def _head_reserved(hc, order: list, rec: dict, held_ents: list, pr: dict | None, ceiling: int,
+                   static_fit: bool, now: float | None = None) -> bool:
+    """Whether the head's reservation refuses `rec`, a waiter about to go ahead of it. A head
+    that waited NUCLEOS_HEAVY_HEAD_RESERVE_S or longer must still fit in full (its predicted RAM
+    and cores, a job slot) once `rec` is admitted: without this, smaller jobs kept eating the
+    room a big head was waiting for (it waited 30-45 min with RAM free, 2026-11-30). The suite cap
+    and the disk are lifted for the head (that is why a bypass exists), the settle window is not
+    asked (the bypasser's own admission would trip it). Refused on any error: the strict order."""
+    try:
+        limit = head_reserve_s()
+        if limit <= 0 or _head_waited_s(order, now) < limit:
+            return False
+        head = order[0][1]
+        recs = [r for _, r in held_ents]
+        byp_mem = rec.get("pred_mem_mb")
+        byp_cores = rec.get("pred_cores")
+        byp_mem = float(byp_mem) if isinstance(byp_mem, (int, float)) else 0.0
+        byp_cores = float(byp_cores) if isinstance(byp_cores, (int, float)) else 0.0
+        ok, adm = hc.dynamic_fit(
+            len(recs) + 1, pr, float("inf"), ceiling, static_fit, disk=None,
+            held_pred_cores=hc.held_pred_cores(held_ents) + byp_cores,
+            head_cls=head.get("cls"), suites_held=0,
+            reserved_mb=hc.held_reserved_mb(held_ents) + byp_mem,
+            head_pred_mem_mb=head.get("pred_mem_mb"), head_pred_cores=head.get("pred_cores"))
+        if not ok:
+            return True
+        # dynamic_fit asks the head for MIN_IDLE cores only; the reservation wants all of them.
+        need = head.get("pred_cores")
+        idle = adm.get("idle_eff")
+        if isinstance(need, (int, float)) and isinstance(idle, (int, float)):
+            lg = pr.get("logical") if isinstance(pr, dict) else None
+            if isinstance(lg, (int, float)):
+                need = min(float(need), float(lg))
+            if idle < need:
+                return True
+        return False
+    except Exception:
+        return True
+
+
 def _note_wait_why(directory: Path, qfile: Path, rec: dict, why: list) -> bool:
     """Write the refusal reasons into this waiter's own queue entry (`wait_why`), so status can
     say why it waits. Call under the Mutex, which every grant also holds: the entry cannot be
@@ -1304,7 +1365,7 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                     if shadow is not None:
                         shadow.observe(held_recs, static_fit)
                     fit = static_fit
-                    bp, blocked, why_now = None, False, None
+                    bp, blocked, why_now, res_adm = None, False, None, None
                     if dyn and not probed:
                         # Just reached the head: no fresh probe yet, decide on the next poll.
                         fit = False
@@ -1333,8 +1394,18 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                     # An earlier non-suite waiter fits: it goes first.
                                     bp, blocked = None, True
                                     why_now = ["behind_earlier_bypass"]
+                                elif _head_reserved(hc, order, rec, held_ents, pr,
+                                                    hc.dynamic_max_jobs(pr), static_fit):
+                                    # The head waited long enough to hold a reservation and
+                                    # this waiter would eat into it: recorded as a denial.
+                                    resv = bp
+                                    bp, blocked = None, True
+                                    why_now = ["behind_head", "head_reserve"]
+                                    res_adm = {"mode": "dynamic", "rule": "head_reserve",
+                                               "held_n": len(held_recs),
+                                               "why": ["head_reserve"], "reserved_for": resv}
                             if blocked:
-                                fit, adm = False, None
+                                fit, adm = False, res_adm
                             else:
                                 held_pred = hc.held_pred_cores(held_ents)
                                 fit, adm = hc.dynamic_fit(
@@ -1348,6 +1419,10 @@ def acquire_token(directory: Path, rec: dict, wait_cap: float,
                                     suspended=hc.any_suspended(held_ents))
                                 if bp is not None and isinstance(adm, dict):
                                     adm["bypass_of"] = bp  # the head this admission went ahead of
+                                if (not fit and position == 1 and isinstance(adm, dict)
+                                        and 0 < head_reserve_s() <= _head_waited_s(order)):
+                                    # This head holds a reservation: say so in its denial.
+                                    adm["head_reserve_s"] = round(_head_waited_s(order))
                         except Exception:
                             fit, adm = (False, None) if bypass_pos else (static_fit, None)
                         # Why the head is waiting, for the 30 s stderr line below.
