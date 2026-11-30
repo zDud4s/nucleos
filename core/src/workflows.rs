@@ -665,7 +665,7 @@ pub enum Refused {
     NoGraph,
     /// It has one and it does not parse, in [`crate::workflows::graph`]'s own words.
     InvalidGraph(String),
-    /// `<name>/<version>` is already in the library. Versions are immutable (§7.1), so there is no
+    /// `<name>/<version>` is already in the library. Versions are immutable, so there is no
     /// way to publish over one — not even with the same bytes.
     AlreadyPublished,
     /// The project pins that workflow but holds no copy of its own, so there is nothing of the
