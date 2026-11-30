@@ -211,7 +211,13 @@ fn an_isolated_error_yields_nothing() {
     assert!(repeats(&[occ("r1", "a1", "coding", "F", OccurrenceKind::Failure)]).is_empty());
 }
 
-async fn set_item_run(pool: &SqlitePool, team_run_id: &str, ordinal: i64, status: &str, stderr: &str) {
+async fn set_item_run(
+    pool: &SqlitePool,
+    team_run_id: &str,
+    ordinal: i64,
+    status: &str,
+    stderr: &str,
+) {
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO runs (prompt, status, created_at, stdout, stderr)
          VALUES ('p', ?, '2026-11-20T00:00:00+00:00', '', ?) RETURNING id",
@@ -232,13 +238,21 @@ async fn set_item_run(pool: &SqlitePool, team_run_id: &str, ordinal: i64, status
     .unwrap();
 }
 
-async fn reject_action(pool: &SqlitePool, team_run_id: &str, ordinal: Option<i64>, kind: &str, n: i64) {
+async fn reject_action(
+    pool: &SqlitePool,
+    team_run_id: &str,
+    ordinal: Option<i64>,
+    kind: &str,
+    n: i64,
+) {
     seed_action(pool, team_run_id, ordinal, kind, n).await;
-    sqlx::query("UPDATE team_actions SET state = 'failed', error = 'rejected' WHERE proposal_id = ?")
-        .bind(n)
-        .execute(pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE team_actions SET state = 'failed', error = 'rejected' WHERE proposal_id = ?",
+    )
+    .bind(n)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn finish_at(pool: &SqlitePool, team_run_id: &str, at: chrono::DateTime<chrono::Utc>) {
@@ -278,8 +292,14 @@ async fn gather_reads_failed_items_and_refusals_but_not_cancelled_runs_or_direct
 
     let got = gather_occurrences(&pool, now).await.unwrap();
     assert_eq!(got.len(), 2, "{got:?}");
-    assert!(got.iter().all(|o| o.area == "coding" && o.team_run_id == "r1"));
-    let refusal = got.iter().find(|o| o.kind == OccurrenceKind::Refusal).unwrap();
+    assert!(
+        got.iter()
+            .all(|o| o.area == "coding" && o.team_run_id == "r1")
+    );
+    let refusal = got
+        .iter()
+        .find(|o| o.kind == OccurrenceKind::Refusal)
+        .unwrap();
     assert_eq!(
         refusal.fingerprint,
         crate::knowledge::failure_signature(&refusal_text("send_email"))

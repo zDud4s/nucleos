@@ -119,8 +119,9 @@ pub async fn gather_occurrences(
     let cutoff = (now - chrono::Duration::days(TEAM_WINDOW_DAYS)).to_rfc3339();
     let mut out = Vec::new();
 
-    let failed: Vec<(String, String, String, i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT i.team_run_id, i.agent_id, a.area, r.id, r.stdout, r.stderr
+    let failed: Vec<(String, String, String, i64, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT i.team_run_id, i.agent_id, a.area, r.id, r.stdout, r.stderr
            FROM team_items i
            JOIN runs r ON r.id = i.run_id
            JOIN agents a ON a.id = i.agent_id
@@ -128,10 +129,10 @@ pub async fn gather_occurrences(
           WHERE i.state = 'failed' AND r.status = 'failed' AND a.area IS NOT NULL
             AND t.finished_at >= ?
           ORDER BY i.team_run_id, i.ordinal",
-    )
-    .bind(&cutoff)
-    .fetch_all(pool)
-    .await?;
+        )
+        .bind(&cutoff)
+        .fetch_all(pool)
+        .await?;
     for (team_run_id, agent_id, area, run_id, stdout, stderr) in failed {
         let reply = stdout
             .as_deref()
