@@ -4648,16 +4648,15 @@ mod tests {
             "allow",
             "vcs-local",
         );
-        // The same line under PowerShell keeps the old answer, and that is what makes the sentence
-        // above — "only lines a POSIX shell will run" — an assertion rather than a claim.
+        // PowerShell's reading is quote-aware too (ticket #453): a quoted `&&` is literal there.
         assert_classification(
             classify(
                 "PowerShell",
                 &json!({"command": "git commit -m \"fixes a && b\""}),
                 Some(Path::new(r"C:\work\repo")),
             ),
-            "pending_approval",
-            "unrecognized",
+            "allow",
+            "vcs-local",
         );
     }
 
