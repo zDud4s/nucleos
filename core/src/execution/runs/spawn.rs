@@ -301,6 +301,28 @@ pub(super) fn spawn_run(
     max_turns: Option<i64>,
 ) {
     let pool = state.pool.clone();
+    // A conflict resolution gets six tools, not the whole built-in surface. Asked of the
+    // database rather than passed in because the claim names this run id, and a resumed or
+    // handoff successor takes the claim over: every run that continues a resolution is
+    // restricted, with no new argument on the five places that start runs. Started here, beside
+    // the other set-up awaits, and joined only where the denials are used: awaiting the read in
+    // line would delay the runner's first session write that callers poll for. A failed read
+    // leaves the run as unrestricted as it was before this existed.
+    let resolution_lookup = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            match sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(SELECT 1 FROM vcs_requests WHERE resolution_run_id = ?)",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            {
+                Ok(1) => crate::resolver::resolver_denied_tools(),
+                _ => Vec::new(),
+            }
+        })
+    };
     let feed_project_id = project_id.clone();
     let handoff_state = state.clone();
     let run_messages = state.run_messages.clone();
@@ -407,6 +429,10 @@ pub(super) fn spawn_run(
         let mut attempt: u32 = 1;
         // The launch env before the account added its own: a re-pick starts from this, so a
         // switch never carries the exhausted account's credentials along.
+        // Joined later, after the steering sender is registered: a caller that steers right after
+        // creating a run must find that sender, and this read must not move its registration.
+        let mut resolution_lookup = Some(resolution_lookup);
+        let mut resolution_denials: Vec<String> = Vec::new();
         let mut account = account;
         let base_env = {
             let held = account.as_ref().map_or(0, |held| held.env_len);
@@ -509,6 +535,7 @@ pub(super) fn spawn_run(
                 max_budget_usd: None,
                 agents: Vec::new(),
                 append_system_prompt: None,
+                // Filled in below, once the steering sender is registered.
                 denied_tools: Vec::new(),
                 schema_diet: job_mcp
                     .as_ref()
@@ -536,6 +563,10 @@ pub(super) fn spawn_run(
                 run_messages.lock().unwrap().insert(id, messages_tx);
                 request.messages = Some(messages_rx);
             }
+            if let Some(lookup) = resolution_lookup.take() {
+                resolution_denials = lookup.await.unwrap_or_default();
+            }
+            request.denied_tools = resolution_denials.clone();
             // Armed before the runner holds the sender, so no request can precede its watch. A
             // fresh channel per attempt, for the reason the two above give: a oneshot fires once.
             request.request_tx = watch_model_request(&pool, id, runner.as_ref()).await;

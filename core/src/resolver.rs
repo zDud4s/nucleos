@@ -13,9 +13,14 @@
 
 mod discards;
 mod finished;
+mod gate_infra;
 mod gate_retry;
 mod inherited;
+mod merge_scope;
 mod moot;
+mod parent_red;
+mod prefmt;
+mod prompt;
 mod refusal_store;
 mod skips;
 
@@ -27,6 +32,10 @@ use finished::{
 };
 use gate_retry::{GateRequest, GateRunner, MAX_ERRORED_RELEASES, Refusals, Retry};
 use moot::settle_moot;
+use prompt::resolution_prompt;
+
+/// The built-in tools a conflict-resolution run is denied (everything but the six it needs).
+pub(crate) use prompt::denied_tools as resolver_denied_tools;
 use std::ops::ControlFlow;
 
 /// The one-off startup pass of the tickets-despacho migration (S13), best-effort and idempotent: it
@@ -214,8 +223,8 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
     // an attempt), up to `MAX_ERRORED_RELEASES` per request; past that they are left for
     // `land_finished`, which re-runs the gate and then refuses.
     let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_owned());
-    let errored: Vec<i64> = sqlx::query_scalar(
-        "SELECT c.id FROM vcs_requests AS c
+    let errored_rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT c.id, r.gate_output FROM vcs_requests AS c
            JOIN runs AS r ON r.id = c.resolution_run_id
           WHERE r.status = 'completed' AND r.gate_status = 'errored'
             AND c.id IN (SELECT value FROM json_each(?))",
@@ -224,6 +233,17 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
     .fetch_all(pool)
     .await
     .unwrap_or_default();
+    // An infrastructure error (the machine was busy, not the merge wrong) is never released: the
+    // resolution stays attached and `land_finished` re-runs only its gate (`gate_infra`), so no new
+    // agent is launched and no attempt is spent or given back.
+    let infra: Vec<i64> = errored_rows
+        .iter()
+        .filter(|(_, output)| gate_infra::is_infra_reason(output.as_deref()))
+        .map(|(id, _)| *id)
+        .collect();
+    let errored: Vec<i64> = (errored_rows.into_iter().map(|(id, _)| id))
+        .filter(|id| !infra.contains(id))
+        .collect();
     let mut spent = Vec::new();
     for id in &errored {
         if gate_retry::errored_releases(pool, *id).await >= MAX_ERRORED_RELEASES {
@@ -234,7 +254,10 @@ async fn release_unfinished(pool: &sqlx::SqlitePool) -> u64 {
         .into_iter()
         .filter(|id| !spent.contains(id))
         .collect();
-    let ids: Vec<i64> = ids.into_iter().filter(|id| !spent.contains(id)).collect();
+    let ids: Vec<i64> = ids
+        .into_iter()
+        .filter(|id| !spent.contains(id) && !infra.contains(id))
+        .collect();
     if ids.is_empty() {
         return 0;
     }
@@ -821,9 +844,11 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
             }
         };
 
+    let facts = prompt::gather(&candidate.project_root, source.as_str(), target.as_str()).await;
     let prompt = resolution_prompt(
         source.as_str(),
         target.as_str(),
+        &facts,
         candidate.output_tail.as_deref(),
     );
     let attempts_before = candidate.resolution_attempts;
@@ -972,68 +997,6 @@ async fn ensure_attempt_spent(pool: &sqlx::SqlitePool, id: i64, before: i64) {
 
 /// How many times `ensure_attempt_spent` tries its write before giving up.
 const COUNT_WRITE_TRIES: u32 = 5;
-
-/// PURE: what the resolving agent is told.
-///
-/// **It describes a worktree that is already conflicted**, because it is — the daemon stages the
-/// merge before the agent exists. So the instructions are "resolve and commit", never "merge", and
-/// that is not a wording preference: a `git merge` from inside a session goes to the queue, and the
-/// queue is what refused this merge for conflicting. An agent told to merge would circle.
-///
-/// The prohibitions are the ones that produce a green result nobody read. `-X ours` and its family
-/// resolve every conflict instantly and correctly-looking, and half the work is gone; the reason
-/// they are named individually is that "resolve it properly" does not stop an agent that is out of
-/// ideas from reaching for one.
-fn resolution_prompt(source: &str, target: &str, output_tail: Option<&str>) -> String {
-    let mut prompt = format!(
-        "You are resolving a merge conflict that the version-control queue met and could not carry.\n\
-         \n\
-         The conflict is ALREADY STAGED in this worktree. The tree was created on {target} and \
-         {source} was merged into it half-way, so the conflicting files have git's markers in them \
-         right now and MERGE_HEAD is set. `git status` lists them.\n\
-         \n\
-         What to do:\n\
-         \n\
-         1. Resolve every conflicted file. Read both sides and keep what each of them was doing — a \
-         resolution's whole job is that neither side's work is lost.\n\
-         2. `git add` what you resolved and `git commit`. Committing on top of what is staged \
-         produces the merge commit by itself; you do not have to do anything special to get it.\n\
-         3. Stop. You do not land anything: once this run has finished, the daemon hands your merge \
-         commit to the queue itself, and the queue decides when it is published.\n\
-         \n\
-         Rules that are not negotiable:\n\
-         \n\
-         - Never `-X ours`, `-X theirs`, `git checkout --ours`, `git checkout --theirs`, or anything \
-         else that picks a side without you having read it. A green result that chose a side on its \
-         own is the failure this run exists to prevent, not a way out of it.\n\
-         - Do not rebase, squash, amend the merge away, or reset. The commit must keep BOTH parents. \
-         A tip with one parent is refused before anything is published, without its content being \
-         read at all — because a flattened resolution is exactly what looks perfect.\n\
-         - Do not merge, push, pull, or delete branches. Those go to the queue, and the queue is what \
-         asked you for this.\n\
-         - Never assign PATH, RUSTUP_HOME or CARGO_HOME, and do not go looking for tools. `cargo` and \
-         `git` are already on PATH; an assignment to one of those variables is held for a person to \
-         approve, and a resolution that stops there is one nobody gets the benefit of.\n\
-         - Resolve conflict markers with the Edit tool (or Write), never with a shell heredoc, \
-         `sed -i` or a script: a file edit is not a shell command and needs nobody's approval.\n\
-         - Run ONE simple shell command at a time. No `&&` chains, no `;` between commands, no pipes, no `$(...)` — the classifier \
-         holds compound shell, and nobody is awake to approve it: it is refused, and a resolution \
-         that stops there is one nobody gets the benefit of. This costs you a few extra calls and \
-         saves the whole run.\n\
-         - Before you commit, run `python scripts/check_invariants.py` as the final check, and fix \
-         what it reports.\n\
-         \n\
-         If the two sides genuinely cannot be reconciled — contradictory intent, not merely awkward \
-         — stop and say so instead of committing a guess. Leaving it for a person is a correct \
-         ending for this run.\n"
-    );
-    if let Some(tail) = output_tail.map(str::trim).filter(|tail| !tail.is_empty()) {
-        prompt.push_str(&format!(
-            "\nGit's own account of the conflict, from when the queue met it:\n\n{tail}\n"
-        ));
-    }
-    prompt
-}
 
 /// Whether the branch a worktree is asking to land was produced by a conflict resolver.
 ///
@@ -1229,7 +1192,8 @@ async fn land_finished(pool: &sqlx::SqlitePool, refused: &mut Refusals) {
 /// A resolution whose run's gate `failed` or `errored` gets the gate re-run once at its head (`gate_retry`): the
 /// re-run is spawned, so this tick does not wait for it, and the next one reads its outcome. Green
 /// on the retry goes on to the queue like a `passed` run; red again, or a retry that could not run,
-/// is announced with what failed.
+/// is announced with what failed. An `errored` gate that names infrastructure (`gate_infra`) is
+/// re-run on its own with backoff, up to `MAX_GATE_INFRA_RETRIES`, and then escalated by reason.
 async fn land_finished_with(
     pool: &sqlx::SqlitePool,
     refused: &mut Refusals,
@@ -1340,10 +1304,38 @@ async fn land_finished_with(
                 continue;
             }
         }
+        // A formatting-only red must never fail a resolution (once per head).
+        prefmt::before_gate(row.id, &head, &row.worktree_path, &row.gate_status).await;
         // `completed` says the agent stopped, not that the project's gate passed; the queue's land
         // builds nothing, so a resolution that broke the tests would be published unseen.
         match row.gate_status.as_deref() {
             None | Some("passed") => {}
+            // An infrastructure error (`gate_infra`) is not the one retry below: only the gate is
+            // re-run, with backoff and a bound, and no attempt is spent.
+            Some(gate) if gate_infra::is_infra_gate(gate, row.gate_output.as_deref()) => {
+                let request = GateRequest {
+                    pool: pool.clone(),
+                    project_id: row.project_id.clone(),
+                    run_id: row.run_id,
+                    worktree: std::path::PathBuf::from(&row.worktree_path),
+                };
+                let key = (row.id, head.clone());
+                let reason = row.gate_output.as_deref().unwrap_or_default();
+                let named = (&row.project_id[..], &row.branch[..], short_head(&head));
+                match refused
+                    .infra
+                    .next(key, request, gate_runner, reason, named)
+                    .await
+                {
+                    gate_infra::Next::Wait => continue,
+                    gate_infra::Next::Land => {}
+                    gate_infra::Next::Refuse(summary) => {
+                        refused.insert(pool, (row.id, head)).await;
+                        announce_once(pool, &summary).await;
+                        continue;
+                    }
+                }
+            }
             Some(gate) => {
                 // A red gate and an `errored` one are both re-run once at this head. `errored` is
                 // infrastructure (a pool timeout under load) and says nothing about the merge;
@@ -2157,7 +2149,12 @@ mod tests {
     /// of ideas from reaching for one.
     #[test]
     fn the_prompt_names_the_ways_a_resolution_can_look_right_and_still_be_wrong() {
-        let prompt = resolution_prompt("feat/x", "master", Some("CONFLICT (content): seed.txt"));
+        let prompt = resolution_prompt(
+            "feat/x",
+            "master",
+            &prompt::Facts::default(),
+            Some("CONFLICT (content): seed.txt"),
+        );
 
         for forbidden in ["-X ours", "-X theirs", "--ours", "--theirs"] {
             assert!(
@@ -2192,7 +2189,7 @@ mod tests {
     /// is as compound as a chain, and a prompt that names only some forms invites the others.
     #[test]
     fn the_prompt_forbids_every_form_of_shell_chaining() {
-        let prompt = resolution_prompt("feat/x", "master", None);
+        let prompt = resolution_prompt("feat/x", "master", &prompt::Facts::default(), None);
 
         for (form, what) in [
             ("`;`", "a semicolon between commands"),
@@ -2213,7 +2210,7 @@ mod tests {
     #[test]
     fn the_prompt_never_asks_the_agent_to_land_or_touch_path() {
         for output in [Some("CONFLICT (content): seed.txt"), None] {
-            let prompt = resolution_prompt("feat/x", "master", output);
+            let prompt = resolution_prompt("feat/x", "master", &prompt::Facts::default(), output);
             assert!(
                 !prompt.contains("--land"),
                 "the agent is not the one who lands: {prompt}"
@@ -2996,6 +2993,123 @@ mod tests {
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// Marks run 7's gate as errored on infrastructure, the way the scope gate words it.
+    async fn infra_errored_gate(pool: &sqlx::SqlitePool) {
+        sqlx::query("UPDATE runs SET gate_status = 'errored', gate_output = ? WHERE id = 7")
+            .bind("scope verification did not finish in time (3 of 9 units still queued)")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Lets every gate-only retry backoff lapse, so the next tick may re-run the gate.
+    async fn lapse_infra_backoff(pool: &sqlx::SqlitePool) {
+        sqlx::query(
+            "UPDATE backoff_state SET next_allowed_at = '2000-01-01T00:00:00+00:00' \
+             WHERE key LIKE 'gate-infra/%'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// An infrastructure error on a resolution run never releases it: no new agent, no attempt
+    /// spent, and no errored release noted.
+    #[tokio::test]
+    async fn an_infra_errored_run_is_not_released() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-infra-keep-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        infra_errored_gate(&pool).await;
+        sqlx::query(
+            "UPDATE vcs_requests SET resolution_run_id = 7, resolution_attempts = ? WHERE id = ?",
+        )
+        .bind(MAX_RESOLUTION_ATTEMPTS - 1)
+        .bind(scenario.request)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(release_unfinished(&pool).await, 0);
+        assert_eq!(
+            attempts_of(&pool, scenario.request).await,
+            MAX_RESOLUTION_ATTEMPTS - 1
+        );
+        assert_eq!(
+            gate_retry::errored_releases(&pool, scenario.request).await,
+            0
+        );
+    }
+
+    /// Only the gate is re-run, and a green re-run hands the resolution to the queue.
+    #[tokio::test]
+    async fn an_infra_errored_gate_is_rerun_alone_and_lands_when_green() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-infra-green-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        infra_errored_gate(&pool).await;
+        let spent = attempts_of(&pool, scenario.request).await;
+        let (runner, runs) = fake_gate(vec![true]);
+
+        let mut refused = Default::default();
+        for _ in 0..3 {
+            tick(&pool, &mut refused, &runner).await;
+        }
+
+        assert_eq!(admitted_resolutions(&pool, &scenario).await.len(), 1);
+        assert!(resolution_failed_summaries(&pool).await.is_empty());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(attempts_of(&pool, scenario.request).await, spent);
+    }
+
+    /// Gate-only retries are bounded: past `MAX_GATE_INFRA_RETRIES` the request is escalated once,
+    /// with the infrastructure reason, and the gate is not run again.
+    #[tokio::test]
+    async fn infra_gate_retries_are_bounded_and_escalate_with_the_reason() {
+        let pool = test_pool().await;
+        let scenario = resolution_scenario(
+            &pool,
+            "nucleos-resolver-infra-cap-",
+            "completed",
+            Progress::Committed,
+        )
+        .await;
+        infra_errored_gate(&pool).await;
+        let spent = attempts_of(&pool, scenario.request).await;
+        let (runner, runs) = errored_gate();
+
+        let mut refused = Default::default();
+        for _ in 0..(gate_infra::MAX_GATE_INFRA_RETRIES * 3 + 4) {
+            lapse_infra_backoff(&pool).await;
+            tick(&pool, &mut refused, &runner).await;
+        }
+
+        assert!(admitted_resolutions(&pool, &scenario).await.is_empty());
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            gate_infra::MAX_GATE_INFRA_RETRIES as usize
+        );
+        let summaries = resolution_failed_summaries(&pool).await;
+        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert!(summaries[0].contains("infrastructure"), "{}", summaries[0]);
+        assert!(
+            summaries[0].contains("did not finish in time"),
+            "{}",
+            summaries[0]
+        );
+        assert_eq!(attempts_of(&pool, scenario.request).await, spent);
+    }
+
     /// A resolution run that ended without a merge the queue could land used to vanish: not handed
     /// over, and not announced either, so the escalation sat `resolving` with nobody told. It is
     /// announced, once, however many ticks look at it afterwards.
@@ -3337,7 +3451,7 @@ mod tests {
     /// worth resolving — the conflict is in the branches, not in what git said about it.
     #[test]
     fn a_conflict_whose_output_has_aged_out_still_gets_a_prompt() {
-        let prompt = resolution_prompt("feat/x", "master", None);
+        let prompt = resolution_prompt("feat/x", "master", &prompt::Facts::default(), None);
         assert!(prompt.contains("ALREADY STAGED"));
         assert!(!prompt.contains("Git's own account"));
     }
