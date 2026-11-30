@@ -119,6 +119,9 @@ pub(super) fn is_load_reason(reason: &str) -> bool {
         "spawn failure",
         "sccache",
         "infrastructure failure",
+        // `crate::verify`'s not-measured reasons for heavy.py exit 75 / 76 (spec G2).
+        "broker gave up its queue wait",
+        "broker killed a stalled command",
         // The verify queue's own storage and verdict plumbing (autonomy-trees spec A1): the code
         // was not measured, so the gate is neither attempted nor counted.
         "database is locked",
@@ -182,6 +185,91 @@ pub(super) fn infra_delay(retries: i64) -> Option<Duration> {
 /// (`verify::scope_gate::scope_outcome` on an `infra` unit), as opposed to load in general.
 pub(super) fn is_broker_unmeasured(reason: &str) -> bool {
     reason.starts_with(crate::verify::runs::INFRA_MARKER) && reason.contains("heavy broker")
+}
+
+/// Whether the findings of a gate recorded as red say the machine, not the code, ended it: a
+/// broker that gave up (exit 75) or killed a stalled command (exit 76), a pool timeout, or cargo
+/// failing with no diagnostic. A finding that names a compiler error, a panic or a failed test is
+/// the branch's own and never infrastructure, whatever else the output says (spec G2).
+pub(super) fn is_infra_findings(findings: &str) -> bool {
+    if infrastructure_failure(findings).is_some() {
+        return true;
+    }
+    let diagnosed = findings.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("error[") || line.contains("panicked at") || line.contains("FAILED")
+    });
+    if diagnosed {
+        return false;
+    }
+    let lower = findings.to_ascii_lowercase();
+    [
+        "pool timed out",
+        "broker gave up its queue wait",
+        "broker killed a stalled command",
+        "(exit 75)",
+        "(exit 76)",
+        "infrastructure failure",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// What the driver does with a red branch whose findings may be infrastructure.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum InfraRed {
+    /// A real red: the fix ladder applies as before.
+    Real,
+    /// Infrastructure, still inside its allowance: no fix, no rescue; gate again after the backoff
+    /// that is now stamped on the branch.
+    Retry,
+    /// Infrastructure that persisted past the cap: park with this explicit reason.
+    Park(String),
+}
+
+/// Decides a red branch's findings. The allowance is the gate's own load wait (`GATE_LOAD_WAITS`
+/// with its backoff and the 6 h cap of the ladder), so an infra red and an infra-starved gate share
+/// one counter and neither spends a fix, the rescue or a gate attempt.
+pub(super) fn infra_red_step(
+    branch: &str,
+    extra: &mut BTreeMap<String, Value>,
+    findings: &str,
+) -> InfraRed {
+    if !is_infra_findings(findings) {
+        return InfraRed::Real;
+    }
+    let get = |extra: &BTreeMap<String, Value>, key: &str| {
+        extra.get(key).and_then(Value::as_i64).unwrap_or(0)
+    };
+    let waits = get(extra, GATE_LOAD_WAITS);
+    let waited = get(extra, GATE_LOAD_WAITED_SECS);
+    match load_step(waits, waited) {
+        LoadStep::Wait(delay) => {
+            let until = Utc::now()
+                + chrono::Duration::from_std(delay)
+                    .unwrap_or_else(|_| chrono::Duration::minutes(10));
+            extra.insert(GATE_LOAD_WAITS.to_owned(), json!(waits + 1));
+            extra.insert(
+                GATE_LOAD_WAITED_SECS.to_owned(),
+                json!(waited + i64::try_from(delay.as_secs()).unwrap_or(0)),
+            );
+            extra.insert(
+                GATE_BACKOFF_UNTIL.to_owned(),
+                json!(until.to_rfc3339_opts(SecondsFormat::Secs, false)),
+            );
+            extra.insert(GATE_LOAD_REASON.to_owned(), json!(findings));
+            InfraRed::Retry
+        }
+        LoadStep::CapReached => {
+            clear_load_wait(extra);
+            InfraRed::Park(format!(
+                "Infrastructure, not the code: the gate of branch {branch} was not measured \
+                 ({waits} repeats over {} min, no fix or rescue spent). The machine kept ending \
+                 it (broker queue wait, stalled command or pool timeout); last findings:\n{findings}",
+                waited / 60
+            ))
+        }
+    }
 }
 
 fn clear_load_wait(extra: &mut BTreeMap<String, Value>) {
@@ -438,7 +526,15 @@ pub(super) async fn apply_gate_answer(
             }
         }
         answer => {
-            clear_load_wait(&mut held.extra);
+            // An infrastructure red keeps its repeat count: `infra_red_step` (the red step) caps it,
+            // and wiping it here would let the same red repeat for ever.
+            let infra_red = matches!(
+                &answer,
+                Ok(GateVerdict::Red { summary }) if is_infra_findings(summary)
+            );
+            if !infra_red {
+                clear_load_wait(&mut held.extra);
+            }
             held.extra.remove(GATE_FAILURES);
             apply_gate_verdict(held, &scope).map_err(|e| e.to_string())?;
             let entry = held.gates.last_mut().and_then(Value::as_object_mut);
@@ -923,6 +1019,71 @@ mod auto_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BROKER_RED: &str = "the broker gave up its queue wait (exit 75)";
+
+    #[test]
+    fn broker_and_pool_findings_are_infrastructure() {
+        assert!(is_infra_findings(BROKER_RED));
+        assert!(is_infra_findings(
+            "the broker killed a stalled command (exit 76)"
+        ));
+        assert!(is_infra_findings(
+            "pool timed out while waiting for an open connection"
+        ));
+    }
+
+    #[test]
+    fn a_diagnosed_failure_is_never_infrastructure() {
+        assert!(!is_infra_findings("error[E0308]: mismatched types"));
+        assert!(!is_infra_findings(
+            "test a::b ... FAILED\nthe broker gave up its queue wait (exit 75)"
+        ));
+        assert!(!is_infra_findings("thread 'x' panicked at src/lib.rs:1"));
+        assert!(!is_infra_findings("failure: boom"));
+    }
+
+    #[test]
+    fn an_infra_red_retries_with_a_backoff_and_counts_the_wait() {
+        let mut extra = BTreeMap::new();
+
+        let step = infra_red_step("api", &mut extra, BROKER_RED);
+
+        assert_eq!(step, InfraRed::Retry);
+        assert_eq!(extra.get(GATE_LOAD_WAITS), Some(&json!(1)));
+        assert!(gate_backing_off(&extra));
+        assert!(extra.contains_key(GATE_LOAD_WAITED_SECS));
+    }
+
+    #[test]
+    fn an_infra_red_past_the_cap_parks_with_an_infrastructure_reason() {
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            GATE_LOAD_WAITED_SECS.to_owned(),
+            json!(GATE_LOAD_CAP_SECS - 1),
+        );
+        extra.insert(GATE_LOAD_WAITS.to_owned(), json!(40));
+
+        let step = infra_red_step("api", &mut extra, BROKER_RED);
+
+        let InfraRed::Park(question) = step else {
+            panic!("expected a park, got {step:?}");
+        };
+        assert!(question.starts_with("Infrastructure"), "{question}");
+        assert!(question.contains(BROKER_RED), "{question}");
+        assert!(!extra.contains_key(GATE_LOAD_WAITS));
+        assert!(!extra.contains_key(GATE_LOAD_WAITED_SECS));
+    }
+
+    #[test]
+    fn a_real_red_leaves_the_counters_alone() {
+        let mut extra = BTreeMap::new();
+
+        let step = infra_red_step("api", &mut extra, "error[E0308]: mismatched types");
+
+        assert_eq!(step, InfraRed::Real);
+        assert!(extra.is_empty());
+    }
 
     /// A waiting landing whose grace is long over is not asked about while the resolver is held:
     /// the kill switch stops the resolver from starting anything, so "nobody picked it up" would
