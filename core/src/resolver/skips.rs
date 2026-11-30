@@ -1,4 +1,4 @@
-//! Rows the resolver loop passes over: for a while (ticket #316), or for one pass (ticket #392).
+//! Rows the resolver loop passes over: for a while, or for one pass.
 //!
 //! `next_conflict_except` is `ORDER BY id LIMIT 1`, and `launch_once` starts at most one resolution a
 //! pass. A head row that is refused WITHOUT spending an attempt therefore stays the head for ever

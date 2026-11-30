@@ -64,11 +64,9 @@ impl From<sqlx::Error> for ProposeError {
 /// difference is deliberate: a rejected event is nothing, but a rejected LESSON is a record worth
 /// keeping — it is how somebody later sees what the agent kept trying to learn and was told no to.
 ///
-/// **The three new columns are derived here and not asked for**, by exactly the translation
-/// `0143_knowledge.sql` applies to the rows that came before: the layer from the kind, the scope
-/// from the project id, and the source from whether a run is behind the request. It is what keeps
-/// this phase a move rather than a change — the door writes what it wrote. Deriving the scope from
-/// the run instead of from the caller is a later decision, with its own reasons.
+/// **The layer, scope and source columns are derived here and not asked for**, by exactly the
+/// translation `0143_knowledge.sql` applies to older rows: the layer from the kind, the scope from
+/// the project id, and the source from whether a run is behind the request.
 pub async fn propose(
     pool: &SqlitePool,
     declaration: Declaration<'_>,
@@ -390,7 +388,7 @@ mod reopen_tests {
 }
 
 /// How many runs a distilled episode may go unconfirmed before it expires - the consolidator's
-/// trial, spec `destilador` section 3.
+/// trial.
 pub const DISTILLED_TRIAL_RUNS: i64 = 50;
 
 /// A trial lesson needs at least this many measured outcomes before it is judged on its record.
@@ -694,7 +692,7 @@ pub async fn note_near_duplicate_in(
 }
 
 /// The note of an event that says a distilled learning quoted the owner's text, so it was proposed
-/// rather than recorded (`<state_dir>/specs/2026-10-07-fronteira-prompts-design.md` section 4.3).
+/// rather than recorded.
 pub const NOTE_QUOTED_OWNER_TEXT: &str = "quoted_owner_text";
 
 /// Say, in a same-status event, that `knowledge_id` quoted the owner's text.
@@ -707,7 +705,7 @@ pub async fn note_quoted_owner_text_in(
 
 /// Arm a proposed episode for the trial `record_distilled` gives a recorded one, without the
 /// confirmation that starts it: the expiry sweep needs `active` and a `last_confirmed_at`, so the
-/// row waits untouched, and `approve` starts the trial (spec section 4.4).
+/// row waits untouched, and `approve` starts the trial.
 pub async fn arm_trial_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     knowledge_id: i64,

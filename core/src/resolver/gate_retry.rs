@@ -1,8 +1,8 @@
 //! The resolver's one retry of a gate that failed on a finished resolution.
 //!
-//! A conflict resolution whose run `completed` with a committed merge but a `failed` gate used to be
-//! refused for good (`land_finished`). Two such refusals on 2026-11-14 were not about the conflict at
-//! all (a flaky test, a badly formatted file elsewhere) and still needed a person. So the gate is run
+//! A conflict resolution whose run `completed` with a committed merge but a `failed` gate must not be
+//! refused for good (`land_finished`) when the red was not about the conflict at
+//! all (a flaky test, a badly formatted file elsewhere). So the gate is run
 //! ONCE more on the resolution's worktree at the head the first one measured; only a second red is a
 //! refusal.
 //!
