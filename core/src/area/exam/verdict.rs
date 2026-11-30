@@ -3,7 +3,7 @@
 
 use sqlx::SqlitePool;
 
-use super::{EXAM_K, EXAM_MARGIN, EXAM_MAX_ROUNDS, EXAM_MAX_UNINFORMATIVE, EXAM_ROUNDS, live_tasks};
+use super::{EXAM_K, EXAM_MARGIN, EXAM_MAX_ROUNDS, EXAM_MAX_UNINFORMATIVE, EXAM_ROUNDS, NON_DISCRIMINATING_MIN_RESULTS, live_tasks, retire_task};
 
 /// The newest finished round of a row, and how many rounds it has finished.
 #[derive(Debug, Clone, PartialEq)]
@@ -117,7 +117,24 @@ pub(super) async fn has_something_to_examine(
     Ok(live_tasks(pool, area).await?.iter().any(|id| !seen.contains(id)))
 }
 
-/// Retires the tasks of the area that no longer discriminate (D4). Filled in by the next task.
-pub async fn retire_flat_tasks(_pool: &SqlitePool, _area: &str) -> sqlx::Result<usize> {
-    Ok(0)
+/// Retires the tasks of the area that no longer discriminate (D4): every score of the task is
+/// identical over at least `NON_DISCRIMINATING_MIN_RESULTS` results. All zero means nobody ever
+/// passes it (`broken_key`); anything else is `non_discriminating`. Returns how many it retired.
+pub async fn retire_flat_tasks(pool: &SqlitePool, area: &str) -> sqlx::Result<usize> {
+    let flat: Vec<(i64, f64)> = sqlx::query_as(
+        "SELECT t.id, MAX(r.score)
+         FROM area_exam_tasks t JOIN area_exam_results r ON r.task_id = t.id
+         WHERE t.area = ? AND t.retired_at IS NULL
+         GROUP BY t.id
+         HAVING COUNT(*) >= ? AND MIN(r.score) = MAX(r.score)",
+    )
+    .bind(area)
+    .bind(NON_DISCRIMINATING_MIN_RESULTS)
+    .fetch_all(pool)
+    .await?;
+    for (id, score) in &flat {
+        let reason = if *score == 0.0 { "broken_key" } else { "non_discriminating" };
+        retire_task(pool, *id, reason).await?;
+    }
+    Ok(flat.len())
 }

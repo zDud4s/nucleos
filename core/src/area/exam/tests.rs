@@ -304,6 +304,8 @@ enum Script {
     Panic,
     CorrectOnlyWithPrinciple,
     FailOnNthCall(usize),
+    /// Every call answers this text, whatever the task and the condition.
+    Always(String),
 }
 
 /// A scripted [`ExamRunner`]: "question i" is answered "answer i" only when the principle is present.
@@ -318,6 +320,9 @@ struct ScriptedRunner {
 impl ScriptedRunner {
     fn new(script: Script) -> Self {
         Self { script, calls: Default::default(), seen: Default::default(), last_with: Default::default() }
+    }
+    fn always(text: &str) -> Self {
+        Self::new(Script::Always(text.to_string()))
     }
     fn panicking() -> Self {
         Self::new(Script::Panic)
@@ -354,6 +359,7 @@ impl ExamRunner for ScriptedRunner {
         self.seen.lock().unwrap().push((principle.map(|p| p.id), task_prompt.to_string()));
         let text = match self.script {
             Script::Panic => panic!("no agent run was expected"),
+            Script::Always(ref text) => text.clone(),
             Script::FailOnNthCall(n) if nth == n => return Err("the run broke".into()),
             Script::OnlyFor(ref winners) => {
                 let index: i64 = task_prompt.trim_start_matches("question ").parse().unwrap();
@@ -668,4 +674,113 @@ async fn run_due_is_idempotent_per_round() {
         .unwrap();
     assert_eq!(rows, 10, "round 2 exists exactly once");
     assert!(r.calls() >= before);
+}
+
+/// Results of `scores` for one row on one task: alternating with / without, two per round.
+async fn seed_task_scores(pool: &sqlx::SqlitePool, knowledge_id: i64, task: i64, scores: &[f64]) {
+    for (i, score) in scores.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, run_id, created_at)
+             VALUES (?, ?, ?, ?, ?, NULL, 't')",
+        )
+        .bind(knowledge_id)
+        .bind(task)
+        .bind((i / 2 + 1) as i64)
+        .bind(if i % 2 == 0 { "with" } else { "without" })
+        .bind(score)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn retired_reason(pool: &sqlx::SqlitePool, task: i64) -> Option<String> {
+    sqlx::query_scalar("SELECT retired_reason FROM area_exam_tasks WHERE id = ?")
+        .bind(task)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A `coding` area with a subject, a trial row and five coding tasks whose key is malformed,
+/// inserted raw so `add_task` never sees them.
+async fn setup_area_with_raw_coding_task(key: &str) -> (sqlx::SqlitePool, i64) {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_agent(&pool, "coder", Some("coding"), "package").await;
+    for i in 0..5 {
+        sqlx::query(
+            "INSERT INTO area_exam_tasks (area, kind, prompt, answer_key, created_at)
+             VALUES ('coding', 'coding', ?, ?, 't')",
+        )
+        .bind(format!("write f{i}"))
+        .bind(key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let k = trial_row(&pool, "coding", "Test first").await;
+    (pool, k)
+}
+
+#[tokio::test]
+async fn a_task_whose_scores_are_all_equal_over_four_results_is_retired_as_non_discriminating() {
+    let (pool, k) = setup_area_with_tasks(5).await;
+    let t = live_tasks(&pool, "research").await.unwrap()[0];
+    seed_task_scores(&pool, k, t, &[1.0, 1.0, 1.0, 1.0]).await;
+    assert_eq!(retire_flat_tasks(&pool, "research").await.unwrap(), 1);
+    assert_eq!(retired_reason(&pool, t).await.as_deref(), Some("non_discriminating"));
+}
+
+#[tokio::test]
+async fn a_task_nobody_ever_passes_is_retired_as_a_broken_key() {
+    let (pool, k) = setup_area_with_tasks(5).await;
+    let t = live_tasks(&pool, "research").await.unwrap()[0];
+    seed_task_scores(&pool, k, t, &[0.0, 0.0, 0.0, 0.0]).await;
+    retire_flat_tasks(&pool, "research").await.unwrap();
+    assert_eq!(retired_reason(&pool, t).await.as_deref(), Some("broken_key"));
+}
+
+#[tokio::test]
+async fn a_discriminating_task_and_a_task_with_too_few_results_are_kept() {
+    let (pool, k) = setup_area_with_tasks(5).await;
+    let ids = live_tasks(&pool, "research").await.unwrap();
+    seed_task_scores(&pool, k, ids[0], &[1.0, 0.0, 1.0, 0.0]).await;
+    seed_task_scores(&pool, k, ids[1], &[1.0, 1.0]).await;
+    assert_eq!(retire_flat_tasks(&pool, "research").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_round_of_identical_scores_does_not_promote_or_expire_and_retires_nothing_yet() {
+    // every task scores 0.0 in both conditions: a wrong key set. One round is uninformative.
+    let (pool, k) = setup_area_with_tasks(5).await;
+    let r = ScriptedRunner::always("wrong answer");
+    run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now()).await.unwrap();
+    assert_eq!(row_state(&pool, k).await, ("active".to_string(), 1));
+    assert_eq!(live_tasks(&pool, "research").await.unwrap().len(), 5, "two results per task is too few");
+}
+
+#[tokio::test]
+async fn broken_keys_across_rounds_retire_all_tasks_and_the_row_still_waits_alive() {
+    let (pool, k) = setup_area_with_tasks(5).await;
+    let r = ScriptedRunner::always("wrong answer");
+    for _ in 0..3 {
+        run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now()).await.unwrap();
+    }
+    assert!(live_tasks(&pool, "research").await.unwrap().is_empty(), "all five 0/0 tasks retired once flat");
+    assert_eq!(row_state(&pool, k).await, ("active".to_string(), 1), "no exam -> the trial waits, neither promoted nor expired");
+    let again = run_due_with(&pool, &ScriptedRunner::panicking(), &FakeExec::panicking(), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(again.rounds_run, 0);
+}
+
+#[tokio::test]
+async fn a_malformed_coding_key_that_slipped_in_scores_infra_and_never_writes_a_result() {
+    let (pool, k) = setup_area_with_raw_coding_task(r#"{"tests":"nope"}"#).await;
+    let out = run_round(&pool, &ScriptedRunner::always("```python\nprint(1)\n```"), &SandboxPython, "coding", k)
+        .await
+        .unwrap();
+    assert!(matches!(out, RoundOutcome::Infra(_)));
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM area_exam_results").fetch_one(&pool).await.unwrap();
+    assert_eq!(n, 0);
 }
