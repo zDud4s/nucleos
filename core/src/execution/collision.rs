@@ -1,24 +1,14 @@
-//! §spec trabalho-noturno-e-jobs-paralelos
-//!
 //! Two live worktrees of one project touching the same files.
 //!
-//! It lives apart from `concurrency.rs` because it answers a different question. That one says *how
-//! much work fits*, and the answer is an invariant held by a primary key; this one says *what that
-//! work is touching*, and the answer is a best-effort warning with three states. Putting them
-//! together would give a reader the impression that collision is as hard as a slot, and it is not.
-//!
-//! **Two sources, never merged.** The declared one (`job_nodes.files`) is intent and arrives in
-//! time for you to stop; the observed one is fact and arrives after execution has started. A
-//! warning that only comes once both worktrees have written to the same file comes late — hence
-//! both — and an intention presented as fact would be a lie — hence separate.
+//! Apart from `concurrency.rs`: that is an invariant on how much work fits, this is a best-effort
+//! warning with three states. Two sources, never merged: the declared one (`job_nodes.files`) is
+//! intent and arrives in time to stop; the observed one is fact and arrives after work has started.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The pair `worktrees` and `project_slots` use to name an owner.
 ///
-/// `kind` is a `String` and not an `Owner`: this leaves over JSON to an interface that only wants
-/// to know which tab to link to, and a serialised `enum` would force the other side to know the
-/// internal shape.
+/// `kind` is a `String`, not an `Owner`, so the JSON consumer need not know the internal enum.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct OwnerRef {
     pub kind: String,
@@ -33,11 +23,8 @@ pub struct Overlap {
     pub paths: Vec<String>,
 }
 
-/// The three states, and the third exists so the second is never said in vain.
-///
-/// It follows `gate.rs`, which distinguishes *failed* from *never measured*. Saying `clean` without
-/// having measured is the one way this screen can do active damage: somebody lets two jobs run,
-/// trusting a warning nobody ever computed.
+/// The three states, and the third exists so the second is never said in vain: `clean` must never
+/// be said without having measured, as in `gate.rs`'s failed versus never measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -77,12 +64,8 @@ impl Collisions {
 
 /// PURE: every pair of trees sharing at least one path.
 ///
-/// Stable order — the sets arrive ordered by owner and the paths by name — because this feeds a
-/// screen that repaints every 3 seconds, and an order that dances makes warnings jump around with
-/// nothing having changed.
-///
-/// Quadratic in the number of trees, and that is acceptable because the number has a ceiling: the
-/// per-project one is 2 by default. Measure before raising it much.
+/// Stable order, since the screen repaints every 3 seconds. Quadratic in the number of trees,
+/// which the per-project ceiling (2 by default) keeps small.
 pub fn overlaps(sets: &[(OwnerRef, BTreeSet<String>)]) -> Vec<Overlap> {
     let mut found = Vec::new();
     for (index, (a, left)) in sets.iter().enumerate() {
@@ -102,13 +85,8 @@ pub fn overlaps(sets: &[(OwnerRef, BTreeSet<String>)]) -> Vec<Overlap> {
 
 /// PURE: the predicted warning, minus what the observed one already says.
 ///
-/// When both sources name the same path it is **one** event, not two: a `Running` item declares
-/// what it is going to write and has already written part of it, and the stronger source wins. What
-/// is left to the predicted one are the paths not yet touched, which is the only thing it knows how
-/// to say better.
-///
-/// The subtraction is **per pair**. A path shared between 1 and 2 says nothing about what 1 and 3
-/// are going to do, and subtracting per path would erase warnings nobody confirmed.
+/// A path both sources name is one event, and the stronger (observed) source wins. The subtraction
+/// is per PAIR: a path shared by 1 and 2 says nothing about 1 and 3.
 pub fn only_predicted(declared: Vec<Overlap>, observed: &[Overlap]) -> Vec<Overlap> {
     declared
         .into_iter()
@@ -126,31 +104,13 @@ pub fn only_predicted(declared: Vec<Overlap>, observed: &[Overlap]) -> Vec<Overl
 
 /// How many worktrees one tick measures.
 ///
-/// The house ceiling bounds SLOTS, not `worktrees` rows — a tree pinned by an approval can outlive
-/// its slot — so this number is not redundant. It says so when it truncates: a silent ceiling reads
-/// as "I measured everything", which is precisely what this module cannot say without it being
-/// true.
-///
-/// **It truncates by starvation, not by deferral.** The order is stable, so the tree that does not
-/// fit is not measured on the next tick — it is not measured at all, and its project stays
-/// `not_measured` for as long as that holds. It is the safe side, and it is not what a reader
-/// assumes on seeing a per-pass ceiling.
-///
-/// Which is why the budget is **shared between projects** rather than spent in order. It used to be
-/// spent in `ORDER BY owner_kind`, which sorts `'item'` before `'job'` before `'run'` — so once one
-/// team's job filled the pass with item trees, a project running nothing but standalone runs was
-/// not measured on this tick, nor on the next, nor ever while that held, and read `not_measured`
-/// for reasons that had nothing to do with it. `fair_share` takes one tree from each project in
-/// turn instead: a project goes short only when there are more projects than the cap, never because
-/// of the shape of a neighbour's work.
+/// The house ceiling bounds slots, not `worktrees` rows. It truncates by starvation, not deferral:
+/// the stable order means a tree that does not fit is never measured, and its project reads
+/// `not_measured`. The budget is shared between projects via `fair_share`.
 const MEASURE_CAP: usize = 16;
 
-/// How long a tick gives the whole pass.
-///
-/// The tick is 30 seconds and drives jobs after this. A third is enough slack for half a dozen
-/// `git status` calls, and the deadline protects the tick from a hung git — which
-/// `inspect::run_git` cannot kill while it writes nothing (a limitation inherited from
-/// `inspect::diff`).
+/// How long a tick gives the whole pass: a third of the 30 second tick, so a hung git cannot stall
+/// the tick that drives jobs.
 const MEASURE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(sqlx::FromRow)]
@@ -167,13 +127,7 @@ struct LiveTree {
 
 /// PURE: the trees one pass takes, at most `cap`, dealt one per project in turn.
 ///
-/// The input arrives grouped by project (`ORDER BY project_id, …`) and each project's queue keeps
-/// that order, so what a project loses to the cap is its tail and not an arbitrary subset — the
-/// same stability the ordering was there to give.
-///
-/// A single project with more trees than the cap still loses the tail, and there is nothing to
-/// share it with. What this removes is the case where the loser is decided by somebody else's
-/// worktrees.
+/// Each project's queue keeps its order, so it loses its tail to the cap, never an arbitrary subset.
 fn fair_share(trees: Vec<LiveTree>, cap: usize) -> Vec<LiveTree> {
     let mut by_project: BTreeMap<String, VecDeque<LiveTree>> = BTreeMap::new();
     for tree in trees {
@@ -205,19 +159,16 @@ fn fair_share(trees: Vec<LiveTree>, cap: usize) -> Vec<LiveTree> {
 
 /// The longest a stored measurement is trusted without looking again.
 ///
-/// The fingerprint below is cheap and therefore blind to some edits: modifying or creating a file
-/// inside a subdirectory touches neither the index nor the worktree root directory's mtime, so an
-/// unchanged fingerprint does not prove an unchanged tree. This ceiling is what bounds that
-/// staleness — the trade-off accepted for not running two `git` processes per tree on every 30
-/// second tick for trees nobody has touched in weeks.
+/// The fingerprint is cheap and blind to edits in a subdirectory, so this ceiling bounds that
+/// staleness.
 const REMEASURE_AFTER: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 use std::time::Instant;
 
 /// A cheap summary of "has this worktree changed since I last measured it".
 ///
-/// The path is part of it so a recycled `(owner_kind, owner_id)` pointing at another checkout can
-/// never be mistaken for the one that was measured.
+/// The path is part of it so a recycled `(owner_kind, owner_id)` is never mistaken for the tree
+/// that was measured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Fingerprint {
     path: String,
@@ -272,10 +223,8 @@ fn fingerprint(worktree: &std::path::Path, base_sha: &str) -> Option<Fingerprint
     })
 }
 
-/// PURE: whether a tree has to be measured again.
-///
-/// Yes when there is nothing remembered, when the fingerprint could not be taken, when it differs
-/// from the remembered one, or when the memory is older than `REMEASURE_AFTER`.
+/// PURE: whether a tree has to be measured again: nothing remembered, no fingerprint, a changed
+/// one, or a memory older than `REMEASURE_AFTER`.
 fn needs_measure(
     prev: Option<&(Fingerprint, Instant)>,
     now_fp: Option<&Fingerprint>,
@@ -291,12 +240,9 @@ fn needs_measure(
 
 /// Measures every live worktree and stores the result. Called by the job tick.
 ///
-/// A tree whose fingerprint is unchanged since its last successful measurement (and younger than
-/// `REMEASURE_AFTER`) keeps its stored row and spawns no `git`.
-///
-/// Nothing here propagates an error: a measurement is a warning, and a warning that could not be
-/// computed must not stop the tick that drives the work. What was not measured is left without a
-/// row, and the read turns that into `not_measured`.
+/// A tree with an unchanged fingerprint keeps its row and spawns no `git`. Nothing propagates an
+/// error, since a warning must not stop the tick; an unmeasured tree has no row and reads
+/// `not_measured`.
 pub async fn measure(pool: &sqlx::SqlitePool) {
     let trees: Vec<LiveTree> = match sqlx::query_as(
         "SELECT w.owner_kind, w.owner_id, w.project_id, w.path, w.base_sha,
@@ -419,16 +365,9 @@ pub async fn measure(pool: &sqlx::SqlitePool) {
 
     if tokio::time::timeout(MEASURE_BUDGET, drain).await.is_err() {
         // The ones never drained keep their previous answer, which is the last true thing observed
-        // about those trees and stands until the next pass replaces it. The tick waits no longer
-        // than this.
-        //
-        // Dropping the future releases the remaining `JoinHandle`s, which DETACHES them — it does
-        // not cancel them. A `git` hung without writing anything stays stuck inside
-        // `inspect::run_git`'s `read_to_end` (the deadline there only applies after EOF), and the
-        // stable order above relaunches it every 30 seconds. `MEASURE_CAP` bounds a pass, not the
-        // passage of time, and the threads pile up in the blocking pool shared with `http.rs` and
-        // `health.rs`. If this ever hurts, this comment is what points at the cause; the fix is to
-        // give `run_git` a deadline that covers the read too.
+        // about those trees until the next pass. The tick waits no longer than this. Dropping the
+        // future DETACHES the remaining `JoinHandle`s rather than cancelling them, so a git hung
+        // inside `inspect::run_git` keeps its blocking thread and is relaunched every tick.
         tracing::warn!("the collision measuring pass ran out of time");
     }
 }
@@ -478,7 +417,7 @@ pub async fn forget(pool: &sqlx::SqlitePool, owner_kind: &str, owner_id: i64) ->
 /// **The declared source's `Clean` is about JOB worktrees, not about the whole project.** A project
 /// with one job (which declared files) and one live run reads `declared: clean`, even though the
 /// run was never consulted — because a run has no items and so declares nothing, leaving no
-/// declaration of its to collide with. §3.3 licenses this; it is worth saying, because the word
+/// declaration of its to collide with. This is intended, but worth saying because the word
 /// `clean` in that table speaks of "every live worktree" and here it is only the ones that can
 /// declare.
 pub async fn for_project(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Result<Collisions> {
@@ -492,13 +431,8 @@ pub async fn for_project(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Res
         declared: Source {
             // `not_measured` on the declared source means one thing only: no live worktree of this
             // project declared any files. That includes every project whose slots are runs, which
-            // have no items. It does not contaminate the observed source.
-            //
-            // `Clean` here subsumes a case the word does not say well: when ALL the predicted paths
-            // have been confirmed by the observed source, `only_predicted` empties the list and
-            // this source reads `clean` beside an observed one reading `collide`. The intersection
-            // was not empty — it changed source. That is the design (the stronger one wins) and not
-            // a mistake; a fourth state just for it would be one more word on the card.
+            // have no items. It does not contaminate the observed source. `clean` here also covers
+            // every predicted path being confirmed by the observed source, which wins.
             state: source_state(&declared, anybody_declared),
             overlaps: declared,
         },
@@ -511,20 +445,9 @@ pub async fn for_project(pool: &sqlx::SqlitePool, project_id: &str) -> sqlx::Res
 
 /// PURE: drops the pairs that are one piece of work seen twice rather than two racing.
 ///
-/// An item's tree and its job's tree are not two units of concurrent work; they are one unit at two
-/// moments. `changed_paths` measures `base..HEAD`, so the moment an item's branch merges, the paths
-/// it wrote appear on the job's tree as well as on its own, and the pair collides — every merged
-/// item, always, for as long as both trees live. Left in, a team's job would paint the screen red
-/// with its own progress and the warnings worth reading would be lost among them.
-///
-/// **What it costs, said out loud.** A sibling still writing that file is a real warning, and this
-/// removes one of the two ways to see it: `(item:2, job:5)`, where item 1's work reached the job's
-/// branch. The other way is `(item:1, item:2)` — the two checkouts, compared directly — which says
-/// the same thing more precisely and is what this makes visible in the first place. The pair is
-/// only lost when item 1's tree is already gone, and the GC keeps it for 72 hours.
-///
-/// Observed only. The predicted source names an item OR its job and never both, so it has no pair
-/// of this shape to lose.
+/// `changed_paths` measures `base..HEAD`, so once an item's branch merges its paths appear on the
+/// job's tree too, and every merged item would collide with its own job. The pair `(item, item)`
+/// still shows a real clash. Observed only: the predicted source names an item OR its job.
 fn between_strangers(found: Vec<Overlap>, family: &BTreeMap<i64, i64>) -> Vec<Overlap> {
     let same_family = |item: &OwnerRef, job: &OwnerRef| {
         item.kind == "item" && job.kind == "job" && family.get(&item.id) == Some(&job.id)
@@ -537,10 +460,8 @@ fn between_strangers(found: Vec<Overlap>, family: &BTreeMap<i64, i64>) -> Vec<Ov
         .collect()
 }
 
-/// Which job each live item tree belongs to.
-///
-/// Read through `worktrees` and not through `jobs`, so it is bounded by the trees that can appear
-/// in an overlap rather than by every item the project has ever had.
+/// Which job each live item tree belongs to, read through `worktrees` so it is bounded by the live
+/// trees rather than every item ever.
 async fn item_families(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -571,16 +492,9 @@ fn source_state(found: &[Overlap], complete: bool) -> State {
 
 /// The observed sets, and whether they are complete.
 ///
-/// Complete means: **every** live worktree of the project has a row, that row is later than the
-/// birth of the tree it claims to describe, and its JSON parses. Each of those failures is a way of
-/// not having measured, and none of them is `clean`. Age is not one of them: see
-/// `a_measurement_taken_long_ago_still_counts`.
-///
-/// **One worktree poisons the whole project, and old ones have no cure.** A tree created before
-/// migration `0062` has `base_sha = NULL`, is never measured, and therefore never has a row — which
-/// puts its project into `not_measured` for as long as it lives. That is the correct behaviour
-/// (where it branched from is unknown and unrecoverable after the fact), and this is where the
-/// consequence shows up.
+/// Complete means every live worktree has a row later than the tree's birth, and its JSON parses;
+/// each failure is a way of not having measured, never `clean`. Age is not one. One unmeasurable
+/// tree (such as one with `base_sha = NULL`) puts its whole project into `not_measured`.
 async fn observed_sets(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -634,32 +548,13 @@ async fn observed_sets(
 
 /// The predicted sets, and whether anybody predicted anything.
 ///
-/// Joined at read time and copied nowhere: `job_nodes.files` is already in SQLite, and holding it
-/// here would give it a staleness window it does not have.
+/// Joined at read time, found through `'job'` worktrees (a run declares nothing; NULL `files` is
+/// the ordinary case). In a team-directed job the owner is the ITEM, so sibling items of one job
+/// can collide; otherwise it is the JOB. Found through the job's tree so an item that has not
+/// started, when its declaration is worth most, still counts.
 ///
-/// Found through `'job'` worktrees: a run has no items, so it declares nothing. `files` is nullable
-/// and NULL is the ordinary case — a planner that names no files did not name an empty set of them.
-///
-/// **The job's tree is how the items are found; it is not who declares.** In a job a team directs,
-/// each item is its own unit of work in a checkout of its own, and collapsing the siblings into one
-/// owner — which is what this did, and all it could do while there was one checkout — makes the one
-/// collision that matters most invisible: two items of the same job about to write the same file.
-/// So the owner is the ITEM there, and stays the JOB where there is no team and the work really
-/// does all land in one tree.
-///
-/// **It is found through the job's tree and not through the item's, and that is the point.** An
-/// item that has not started has no checkout, and that is exactly when its declaration is worth
-/// something — *"intent … arrives in time for you to stop"*. Requiring a tree would leave the
-/// source with nothing to say until it had nothing left to warn about.
-///
-/// **A negative list, and not `IN ('pending','running')`.** `item_state_from` (`job.rs:438`) has no
-/// arm for `"pending"` — `Pending` is the *fallback*, with the reason written down: *"An
-/// unrecognised item status is treated as still to do rather than as done… erring the other way
-/// silently skips work the job was created to perform"*. A positive list would invert that default:
-/// a new status the core reads as `Pending` would fall outside the predicted set, shrinking the
-/// intersection and turning a real `Collide` into a `Clean` — the outcome this module exists never
-/// to produce. Written as the negation of the explicit arms, an unknown status counts, exactly as
-/// it does there.
+/// A negative list rather than `IN ('pending','running')`, so an unknown status counts as
+/// `Pending` as `item_state_from` does; a positive list could turn a real `Collide` into `Clean`.
 async fn declared_sets(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -701,24 +596,11 @@ async fn declared_sets(
 
 /// The states that **leave** the predicted set; whatever is left goes in.
 ///
-/// Mirrors the explicit arms of `item_state_from` minus `"running"`. Kept apart from the function
-/// because it is what the drift guard compares, and written by hand because sqlx refuses SQL built
-/// at runtime — the same trade `LIVE_JOBS_SQL` and `ORPHANED_SLOTS_SQL` make, with the same guard.
-///
-/// **The four states of a parallel item all leave, for two different reasons.** `orphaned` is
-/// terminal and would otherwise declare for ever, on work nobody will ever do. `merging`,
-/// `conflicted` and `reverted` leave for the reason `implemented` does, which is not that the item
-/// will never write again — `conflicted` and `reverted` both go round again — but that it already
-/// HAS: each of them owns a live checkout with its work in it, so the observed source is measuring
-/// that work directly and is the better of the two answers. Leaving them in would shrink to nothing
-/// under `only_predicted` anyway, after saying the same thing twice on the way.
-///
-/// Removing a state from the predicted set is the unsafe direction — a path that leaves the
-/// intersection turns a `Collide` into a `Clean` — and what makes it safe here is precisely that
-/// these three have trees. `orphaned` never gets one and never writes, so there is nothing to lose.
-/// `superseded` leaves for the same reason: a later round took its work over, and it never runs
-/// again. `revert_failed` is terminal too: a red gate whose branch could not be put back stops the
-/// job, so the item never writes again.
+/// Mirrors the explicit arms of `item_state_from` minus `"running"`, written by hand because sqlx
+/// refuses runtime SQL; a drift guard compares them. `merging`, `conflicted` and `reverted` leave
+/// because they own a live checkout the observed source measures directly; `orphaned`,
+/// `superseded` and `revert_failed` never write again. Dropping a state is the unsafe direction
+/// (a `Collide` could become `Clean`), safe only for these.
 const DECLARED_SETS_SQL: &str = "SELECT worktrees.owner_id, job_nodes.id, jobs.team_id,
             job_nodes.files
      FROM worktrees
@@ -1025,19 +907,6 @@ mod tests {
     }
 
     /// An old measurement still counts: age alone does not disqualify one.
-    ///
-    /// There used to be a five-minute shelf life here, and it was this plan's addition rather than
-    /// anything the spec asked for. It was vetoed, because what it actually bought was worse than
-    /// what it cost. A measurement is only ever taken of a LIVE worktree, and a live worktree that
-    /// has stopped being measured is one the daemon stopped measuring — the daemon being down, or
-    /// the pass overrunning its budget. In both of those the last measurement is still the last
-    /// true thing anybody observed about that tree, and discarding it replaces a true answer with
-    /// no answer. Meanwhile the cost was concrete: stop the daemon, and five minutes later the
-    /// whole fleet reads `not measured` even though nothing is running and nothing can collide.
-    ///
-    /// What still disqualifies a measurement is the check below it: one taken BEFORE the tree was
-    /// born describes a different tree that happened to reuse the id. That rule is about identity,
-    /// not freshness, and it stays.
     #[tokio::test]
     async fn a_measurement_taken_long_ago_still_counts() {
         let db = crate::storage::TempDb::new().await;
@@ -1088,8 +957,8 @@ mod tests {
         db.close().await;
     }
 
-    /// A tree with `removed_at` contributes nothing on the READ side — the twin of the Task 8 test,
-    /// which only proves the write side. Without this half, a row that survived `forget` would let
+    /// A tree with `removed_at` contributes nothing on the READ side — the twin of the test that
+    /// proves the write side. Without this half, a row that survived `forget` would let
     /// a tree no longer on disk carry on colliding with one that is.
     #[tokio::test]
     async fn a_removed_worktree_contributes_nothing_even_if_its_measurement_survives() {
@@ -1216,12 +1085,6 @@ mod tests {
     }
 
     /// Two items of one team's job, both about to write the same file.
-    ///
-    /// **The collision this screen exists for, and the one it could not see.** While a job's items
-    /// were collapsed into `job:<id>`, their declarations were unioned before anything was crossed,
-    /// and `overlaps` only compares distinct owners — so the sibling pair had nowhere to appear. It
-    /// is also the pair with the shortest fuse: unlike two jobs, these two are going to merge into
-    /// the same branch within minutes of each other.
     #[tokio::test]
     async fn two_items_of_one_team_declaring_one_file_collide_as_siblings() {
         let db = crate::storage::TempDb::new().await;
@@ -1320,13 +1183,6 @@ mod tests {
 
     /// A path two siblings declared and both already wrote is ONE warning, on the observed source —
     /// and the one they have not written yet is still the predicted source's to say.
-    ///
-    /// **It is the naming that makes the subtraction land**, and the two declared paths are how
-    /// this test can tell. While the predicted source said `job:1` and the observed one said
-    /// `item:…`, `only_predicted` had no pair to match — it subtracts per pair, deliberately —
-    /// so `written.rs` came out on both sources, for the same two checkouts, as two warnings about
-    /// one event. Asserting only that the predicted source is empty would not catch that: a
-    /// predicted source with nothing in it at all passes that assertion for the opposite reason.
     #[tokio::test]
     async fn one_path_two_siblings_wrote_is_subtracted_and_the_other_is_not() {
         let db = crate::storage::TempDb::new().await;
@@ -1361,11 +1217,6 @@ mod tests {
 
     /// An item's tree beside its own job's tree is one piece of work at two moments, not two
     /// pieces racing.
-    ///
-    /// `changed_paths` measures `base..HEAD`, so the instant an item's branch merges, every path it
-    /// wrote is on the job's tree as well as on its own. Left alone, a team's job would report a
-    /// collision against itself for every item it successfully landed — a screen painted red by its
-    /// own progress, which is the one way a warning stops being read.
     #[tokio::test]
     async fn an_item_beside_its_own_job_is_one_piece_of_work_and_not_a_collision() {
         let db = crate::storage::TempDb::new().await;
@@ -1441,13 +1292,7 @@ mod tests {
     }
 
     /// The budget is dealt one tree per project in turn, and a project is never starved by the
-    /// shape of a neighbour's work.
-    ///
-    /// The order used to be `owner_kind, owner_id` across the whole fleet, and `'item'` sorts before
-    /// `'job'` before `'run'`. One team's job with enough item trees took the entire pass, and a
-    /// project running nothing but standalone runs read `not_measured` — not this tick, but every
-    /// tick, for as long as that held. The truncation is by starvation and not by deferral, which
-    /// is what makes the difference permanent rather than a delay.
+    /// shape of a neighbour's work, such as one job's item trees filling the pass.
     #[test]
     fn the_measuring_budget_is_dealt_one_tree_per_project_in_turn() {
         let trees = vec![
@@ -1500,13 +1345,11 @@ mod tests {
 
     /// A state an item can take that this SQL does not know is a predicted path lost in silence —
     /// and a lost path reads as `clean`. The guard walks the explicit arms of `item_state_from` and
-    /// demands each be named, minus `running`, the one that stays in.
-    ///
-    /// Written as a literal list and not by reflection because Rust has no reflection over `match`.
-    /// What it catches is the asymmetric edit: somebody adds a state to `job.rs` and not here.
+    /// demands each be named, minus `running`, the one that stays in. It catches the asymmetric
+    /// edit: a state added to `job.rs` and not here.
     #[test]
     fn the_predicted_set_names_every_state_that_has_finished_writing() {
-        // The explicit arms of `item_state_from` (`job.rs:890`), minus `running`, which stays in
+        // The explicit arms of `item_state_from`, minus `running`, which stays in
         // the predicted set because it is still writing.
         let finished = [
             "implemented",
@@ -1568,18 +1411,8 @@ mod tests {
     }
 
     /// The whole loop, on real repositories: two live trees, each genuinely edited, measured by the
-    /// real pass, and read back as a collision that names the one file they share.
-    ///
-    /// The two tests around it each cover half and neither covers the join. `measure` is exercised
-    /// against one repository, so it never sees two; the arithmetic is exercised against SEEDED
-    /// measurements, so it never sees `changed_paths`. Everything between them — two trees measured
-    /// in one pass, their path sets crossing, the intersection surviving into the readout — was
-    /// only ever going to be checked by hand, and checking it by hand costs two autonomous agents
-    /// and a person watching a screen for thirty seconds.
-    ///
-    /// `only-a.rs` is what makes this an intersection rather than a union: it is touched, it is
-    /// measured, and it must NOT appear. Without it the assertion would pass on a bug that reported
-    /// every path either tree touched.
+    /// real pass, and read back as a collision that names the one file they share. `only-a.rs` must
+    /// NOT appear, which is what makes this an intersection rather than a union.
     #[tokio::test]
     async fn two_real_trees_editing_one_file_collide_over_exactly_that_file() {
         let db = crate::storage::TempDb::new().await;

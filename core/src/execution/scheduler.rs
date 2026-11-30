@@ -1,4 +1,3 @@
-//! §spec trabalho-noturno-e-jobs-paralelos
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -20,7 +19,7 @@ use fire::*;
 const TICK: Duration = Duration::from_secs(30);
 /// A rule cannot create more than one run per minute, even if it uses second-level cron syntax.
 const MIN_INTERVAL: chrono::Duration = chrono::Duration::minutes(1);
-/// Phase 1 limits each project rule to 24 runs per daemon day.
+/// Each project rule is limited to 24 runs per daemon day.
 pub const DAILY_CAP: u32 = 24;
 /// How late a due window must be before its run counts as a catch-up. Normal scheduling lands within
 /// one `TICK`; this far behind means the daemon or the machine was genuinely unavailable, not merely
@@ -60,11 +59,6 @@ fn humanize_lateness(late: chrono::Duration) -> String {
 }
 
 /// The preamble a catch-up run carries ahead of its rule's own prompt.
-///
-/// Two separate warnings, because they answer different risks: being late says the surrounding work
-/// may have moved on, while a moved HEAD says the plan itself may no longer apply. The run is always
-/// plan-only, so the worst case is a proposal worth rejecting rather than a bad commit — but the
-/// model still needs to be told, or it will confidently execute a stale plan as if it were fresh.
 pub fn catch_up_preamble(late: chrono::Duration, head_moved: bool) -> String {
     let mut preamble = format!(
         "This is a CATCH-UP run: its scheduled window was missed and it is starting {} late, \
@@ -84,17 +78,13 @@ pub fn catch_up_preamble(late: chrono::Duration, head_moved: bool) -> String {
 
 /// PURE: the zone a rule's cron is read in.
 ///
-/// Absent means UTC, which is what every rule written before the field meant, so adding it moves
-/// nothing. An unknown name is an error rather than a fallback to UTC: silently reading
-/// `Europe/Lisbon` as UTC would fire the rule an hour off and look like it worked.
+/// Absent means UTC. An unknown name is an error, not a fallback to UTC, which would fire the rule
+/// an hour off unnoticed.
 pub fn rule_timezone(rule: &ScheduleRule) -> Result<Tz, String> {
     timezone_named(rule.timezone.as_deref())
 }
 
 /// The same question asked of a loose string, for a rule that is not a `ScheduleRule` yet.
-///
-/// Split out rather than copied, because a second answer to "is this a zone" would be a second
-/// answer to whether a rule fires at 08:00 or at 09:00.
 pub fn timezone_named(name: Option<&str>) -> Result<Tz, String> {
     match name {
         None => Ok(Tz::UTC),
@@ -107,8 +97,7 @@ pub fn timezone_named(name: Option<&str>) -> Result<Tz, String> {
 /// PURE: the instant a one-shot rule fires at, `None` when the rule has no `at:`.
 ///
 /// ISO 8601 with an offset is taken as written; a naive `YYYY-MM-DDTHH:MM[:SS]` is read in the
-/// rule's own zone (UTC when absent). An error is returned, not guessed around, so the arming
-/// check can announce it once.
+/// rule's own zone. An unreadable value is returned as an error, not guessed around.
 pub fn at_instant(rule: &ScheduleRule) -> Option<Result<DateTime<Utc>, String>> {
     let at = rule.at.as_deref()?;
     let at = at.trim();
@@ -134,14 +123,9 @@ pub fn at_instant(rule: &ScheduleRule) -> Option<Result<DateTime<Utc>, String>> 
 
 /// PURE: when a rule fires next after `since`, or why it never will.
 ///
-/// The same parse, the same zone handling and the same anchor as `due_rules` — deliberately, because
-/// this exists to be SHOWN, and a screen that computed "next at 08:00" by a second route would
-/// eventually disagree with the tick that actually fires it.
-///
-/// The error side is the point as much as the success side. An invalid cron or an unknown timezone
-/// makes `due_rules` skip the rule and log at debug, which repeats 2,880 times a day and is
-/// therefore invisible: the rule simply never runs, and nothing anywhere says so. Returned here, it
-/// becomes something a person can read.
+/// Same parse, zone and anchor as `due_rules`, so a screen showing it cannot disagree with the
+/// tick. An invalid cron or unknown timezone makes `due_rules` skip the rule silently; here it is
+/// returned as a readable error.
 pub fn next_fire(rule: &ScheduleRule, since: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
     if let Some(at) = at_instant(rule) {
         let at = at?;
@@ -157,12 +141,8 @@ pub fn next_fire(rule: &ScheduleRule, since: DateTime<Utc>) -> Result<DateTime<U
 }
 
 /// [`next_fire`] over loose fields, for the same reason [`timezone_named`] exists: a rule can be
-/// checked before there is a rule.
-///
-/// "Is this cron readable" and "does this zone exist" are two of the three ways a rule never fires;
-/// the third is a cron that parses and has no next occurrence (`0 0 30 2 *` — the thirtieth of
-/// February), which only a search for the next one can tell you. All three arrive here as an error
-/// a person can read.
+/// checked before there is a rule. A cron that parses but has no next occurrence (`0 0 30 2 *`)
+/// is an error too.
 pub fn next_occurrence(
     cron: &str,
     timezone: Option<&str>,
@@ -711,9 +691,7 @@ pub async fn scheduler_tick(state: &AppState, now: DateTime<Utc>) {
             // preamble checked it once and then iterates every project and every due rule, and one
             // tick can spend minutes in `git worktree add` — so a switch thrown during that fan-out
             // did not stop the rules that had not been reached yet. "Stop" that keeps starting work
-            // for another minute is not a stop.
-            //
-            // Fails closed, like the preamble: an unreadable switch stops the tick.
+            // for another minute is not a stop. Fails closed: an unreadable switch stops the tick.
             if crate::governance::autopilot::kill_switch_engaged(&state.pool)
                 .await
                 .unwrap_or(true)
@@ -731,21 +709,10 @@ pub async fn scheduler_tick(state: &AppState, now: DateTime<Utc>) {
             // work: a crash in between left the rule still due, so the next start ran the same
             // prompt again, and a persistent write failure re-fired it every tick while the run
             // itself kept succeeding. For an autonomous run that is not a retry — it is the same
-            // mutation applied twice.
-            //
-            // The trade is deliberate and the safe direction: if the run then fails to start, this
-            // window is spent and the rule waits for its next one. A missed window is visible and
-            // recoverable; a duplicated commit is neither.
-            //
-            // The sha rides along with the timestamp because both describe the state the NEXT
-            // window is scheduled from, so a later catch-up would otherwise compare against a HEAD
-            // from the wrong moment.
-            //
-            // The daily allowance is spent in the same statement, for the same reason: two writes
-            // would leave a window where the run has been claimed and not counted, and a daemon
-            // that dies there would come back with the allowance intact. `fires_date` carries the
-            // day the count belongs to, so a stale count from yesterday resets rather than
-            // accumulating — there is no midnight sweep to miss.
+            // mutation applied twice. If the run then fails to start, this window is spent and the
+            // rule waits for its next one: a missed window is recoverable, a duplicated commit is
+            // not. The sha and the daily allowance are written in the same statement, so a daemon
+            // dying midway cannot leave a claimed window uncounted; `fires_date` resets a stale count.
             let previous_fired_at = last_fired_raw.get(rule.name.as_str()).copied();
             let claim = sqlx::query(
                 "UPDATE scheduler_state
@@ -804,18 +771,9 @@ pub async fn scheduler_tick(state: &AppState, now: DateTime<Utc>) {
             }
 
             // A rule with a `graph:` block starts a job instead of a run — but only when the run it
-            // would otherwise start is a real one.
-            //
-            // Not in shadow. Shadow runs are `--permission-mode plan` (`runs.rs` derives
-            // `plan_only` from the mode), so the plan node could not write the `plan.json` that
-            // §5.2 of the design takes the queue from, and every shadow job would fail at its first
-            // node, deterministically. §6.5 wanted the implement nodes' classifier samples and
-            // flagged its own dependency on plan-only mode; this is that dependency coming back
-            // false. A `graph:` rule in shadow therefore behaves exactly as it does today.
-            //
-            // Not on a catch-up either: a catch-up is demoted to plan-only precisely because its
-            // assumptions are as old as the window it missed, and a job is the largest thing this
-            // daemon can start.
+            // would otherwise start is a real one. Not in shadow: shadow runs are plan-only, so the
+            // plan node could not write `plan.json` and every shadow job would fail at its first
+            // node. Not on a catch-up either, which is demoted to plan-only.
             if let (Mode::Active, false, Some(graph)) =
                 (project_mode, catch_up, rule.graph.as_ref())
             {
@@ -853,12 +811,8 @@ pub async fn scheduler_tick(state: &AppState, now: DateTime<Utc>) {
                     // the window stays spent anyway — unlike `NoRoom`, retrying next tick would
                     // fail identically for as long as the file and the catalogue disagree, which
                     // is every tick until somebody edits one of them. Waiting for this rule's next
-                    // window is the right noise level for a misconfiguration.
-                    //
-                    // Said out loud, because it is the only place it CAN be said. There is no job
-                    // row for `fail_early` to retire and no feed entry for anybody to read, so a
-                    // rule that silently never fires again is the exact shape of failure a team is
-                    // supposed to make visible.
+                    // window is the right noise level for a misconfiguration. Logged here because
+                    // no job row or feed entry exists to say it.
                     crate::execution::job::JobStart::NoTeam(reason) => tracing::warn!(
                         project_id = %project_id,
                         rule_name = %rule.name,
@@ -915,18 +869,10 @@ pub async fn scheduler_tick(state: &AppState, now: DateTime<Utc>) {
                 // unique violation that means another worktree run holds the project, and the
                 // argument check ahead of it — so no row exists and nothing ran. Those give the
                 // window back, which is what makes a busy project retry on the next tick rather
-                // than silently skip its schedule.
-                //
-                // Every other error is kept spent, because past the INSERT the row exists and this
-                // cannot tell how far provisioning got. Re-firing on a maybe is the duplicate this
-                // whole ordering exists to prevent.
-                //
-                // Released with a compare-and-set on the value just written, so a concurrent tick
-                // that has already claimed the next window is not clobbered.
-                //
-                // A disk below the floor is the same trade: refused before any tree, a condition
-                // that passes. The log line's `%error` is the refusal's own sentence, so it says
-                // the disk rather than a slot.
+                // than silently skip its schedule. Every other error keeps the window spent: past
+                // the INSERT the row exists, and re-firing on a maybe is the duplicate to prevent.
+                // Released with a compare-and-set on the value just written; a disk below the
+                // floor is released the same way.
                 Err(
                     error @ (CreateRunError::Busy
                     | CreateRunError::NoRoomOnDisk(_)
@@ -1138,10 +1084,8 @@ mod tests {
     }
 
     /// Shadow runs are `--permission-mode plan`, so the plan node could not write the `plan.json`
-    /// the queue is read from, and every shadow job would fail at its first node — deterministically,
-    /// on every project in shadow. §6.5 of the design wanted the implement nodes' classifier samples
-    /// and flagged its own dependency on plan-only mode; this is that dependency coming back false.
-    /// A `graph:` rule in shadow therefore behaves exactly as it does today.
+    /// the queue is read from, and every shadow job would fail at its first node. A `graph:` rule
+    /// in shadow therefore fires one ordinary run.
     #[tokio::test]
     async fn a_graph_rule_in_shadow_still_fires_one_ordinary_run() {
         let project = tempfile::tempdir().expect("create shadow project");
@@ -1196,8 +1140,7 @@ mod tests {
         let old = timestamp("2026-07-18T10:00:00Z").to_rfc3339();
         seed_project(&state, project.path(), "active", &old).await;
         write_graph_schedule(&state);
-        // A ceiling of one, which is what this used to get from `one_live_job_per_project`. The
-        // seeded job then has to hold the slot as well as the row: `insert_job` alone claims
+        // A ceiling of one. The seeded job then has to hold the slot as well as the row: `insert_job` alone claims
         // nothing, because claiming is `start`'s job and this is seeding, not starting.
         sqlx::query("UPDATE autopilot_global SET max_concurrent_slots = 1")
             .execute(&state.pool)
@@ -1411,13 +1354,7 @@ mod tests {
     /// `budget_usd` since the column existed, but a job fired by a SCHEDULE could not be given one —
     /// `start_job` hard-coded `None` — and the overnight run with nobody watching is exactly the
     /// case where a job that goes wrong spends the whole house allowance before anyone sees it.
-    ///
-    /// Asserted on the stored ROW and not on the request struct, because the row is what
-    /// `job::brakes` reads on every node: a number that reached `StartRequest` and stopped there
-    /// would brake nothing, and a test that watched the struct would call that a pass.
-    ///
-    /// Re-executed in a child process like its two neighbours: `NUCLEOS_WORKTREE_ROOT` is
-    /// process-wide, and a real `git worktree add` runs here.
+    /// Asserted on the stored ROW, which `job::brakes` reads on every node, not on the request struct.
     #[tokio::test(flavor = "current_thread")]
     async fn a_scheduled_job_carries_the_budget_its_rule_asked_for() {
         if std::env::var_os(ACTIVE_TEST_CHILD_ENV).is_none() {
@@ -1519,10 +1456,8 @@ mod tests {
         .unwrap();
     }
 
-    /// The runaway guard used to be a `HashMap` the scheduler loop held, so it emptied every time
-    /// the daemon started — and the supervisor relaunches the daemon on failure, within its restart
-    /// budget. A crashing daemon is the one situation this cap is named for, and it was the
-    /// situation that rearmed it. `scheduler_tick` is called directly here, which is exactly what a
+    /// The runaway guard lives in the database, so it survives a daemon restart, which the
+    /// supervisor does on failure. `scheduler_tick` is called directly here, which is exactly what a
     /// restart looks like: no loop state survives between the calls.
     #[tokio::test]
     async fn the_daily_cap_survives_a_daemon_restart() {
@@ -2487,9 +2422,7 @@ mod tests {
         );
     }
 
-    /// "Busy" used to mean the attention brake: a run in flight in this project deferred it. That
-    /// question moved to `concurrency.rs` (spec §7.3), which can say "two" where attention could
-    /// only ever say "one", so busy now means the slots are taken.
+    /// Busy means the slots are taken.
     #[tokio::test]
     async fn tick_defers_when_no_slot_is_free() {
         let project = tempfile::tempdir().expect("create active project");
