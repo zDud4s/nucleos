@@ -72,6 +72,7 @@ async fn create_run_inner_with_mcp_box(
             account_choice: None,
             resume_session_id: None,
             schema_diet: Vec::new(),
+            tree_root_id: None,
             launch: None,
             phase: None,
         },
@@ -202,6 +203,7 @@ pub async fn create_tree_node_run(
 
 /// [`create_tree_node_run`] that continues `resume_session_id` headless (`-p --resume`) instead of
 /// starting a session of its own. The caller has already decided the session fits.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_tree_node_run_resuming(
     state: &AppState,
     prompt: String,
@@ -210,10 +212,12 @@ pub async fn create_tree_node_run_resuming(
     tree: TreeWorktree,
     resume_session_id: Option<String>,
     schema_diet: Vec<String>,
+    root_id: Option<String>,
 ) -> Result<i64, CreateRunError> {
     let mut run = NewRun::provisioned(prompt, project_id, project_root, Provisioning::Tree(tree));
     run.resume_session_id = resume_session_id;
     run.schema_diet = schema_diet;
+    run.tree_root_id = root_id;
     create_run_with_policy(state, run, None, true).await
 }
 
@@ -411,6 +415,10 @@ pub(super) struct NewRun<'a> {
     /// permission (`RunRequest::schema_diet`). Empty for every run but a tree leaf, which drops the
     /// schemas it never calls.
     pub(super) schema_diet: Vec<String>,
+    /// The tree root a tree node run belongs to. Carried here because the node's `run_id` column is
+    /// only written after this run has been spawned, so the spawn cannot find the node by run id.
+    /// `None` falls back to that lookup.
+    pub(super) tree_root_id: Option<String>,
     /// The engine route a standalone run was asked for (`POST /runs` with a `phase` or `engine`).
     /// A provisioned run's own launch wins over it; `None` routes as before.
     pub(super) launch: Option<NodeLaunchRoute>,
@@ -453,6 +461,7 @@ impl NewRun<'static> {
             account_choice: None,
             resume_session_id: None,
             schema_diet: Vec::new(),
+            tree_root_id: None,
             launch: None,
             phase: None,
         }
@@ -492,6 +501,7 @@ pub async fn create_no_tools_run(
             account_choice: None,
             resume_session_id: None,
             schema_diet: Vec::new(),
+            tree_root_id: None,
             launch: None,
             phase: None,
         },
@@ -531,6 +541,7 @@ async fn create_run_with_policy(
         account_choice,
         resume_session_id,
         schema_diet,
+        tree_root_id,
         launch: requested_launch,
         phase,
     } = run;
@@ -1231,8 +1242,44 @@ async fn create_run_with_policy(
             None => mcp,
         })
     };
+    // A tree node writes its handoff under `<state_dir>/nodes/<root_id>`, outside its worktree, so
+    // that directory is added to the launch (Codex also makes it a writable root). The root id was
+    // carried in; without one, the node row bound to this run is the fallback.
+    let handoff_dir = if tree.is_some() {
+        let root_id = match tree_root_id {
+            Some(root_id) => Some(root_id),
+            None => sqlx::query_scalar::<_, Option<String>>(
+                "SELECT root_id FROM work_nodes WHERE run_id = ? LIMIT 1",
+            )
+            .bind(id.to_string())
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten(),
+        };
+        root_id
+            .filter(|root_id| !root_id.is_empty())
+            .zip(
+                state
+                    .machine_config_root
+                    .as_deref()
+                    .zip(project_id.as_deref())
+                    .and_then(|(root, project)| crate::project::state::dir(root, project)),
+            )
+            .map(|(root_id, state_dir)| {
+                crate::conductor::context::handoff_dir(&state_dir, &root_id)
+            })
+    } else {
+        None
+    };
     let job_mcp = job_mcp.map(|mut mcp| {
         mcp.schema_diet = schema_diet;
+        if let Some(dir) = handoff_dir
+            && !mcp.add_dirs.contains(&dir)
+        {
+            mcp.add_dirs.push(dir);
+        }
         mcp
     });
     spawn_run(
