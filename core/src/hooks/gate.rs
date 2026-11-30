@@ -234,10 +234,8 @@ pub async fn node_gate(
     }
     let mut answer = answer.expect("a gate call always judges at least one tool call");
     if answer.decision.decision == "deny" {
-        answer.decision.reason = crate::engines::adapters::engine_facts::engine_reason(
-            &engine,
-            &answer.decision.reason,
-        );
+        answer.decision.reason =
+            crate::engines::adapters::engine_facts::engine_reason(&engine, &answer.decision.reason);
     }
     Json(engine_answer(&engine, answer))
 }
@@ -568,7 +566,11 @@ mod tests {
             json!({"command": "Get-Content -Raw '.agents/skills/executor/SKILL.md'"}),
         )
         .await;
-        assert_eq!(answer.decision.decision, "allow", "{}", answer.decision.reason);
+        assert_eq!(
+            answer.decision.decision, "allow",
+            "{}",
+            answer.decision.reason
+        );
     }
 
     #[tokio::test]
