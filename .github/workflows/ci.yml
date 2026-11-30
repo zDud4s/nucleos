@@ -200,12 +200,19 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: shell/package-lock.json
+          cache-dependency-path: |
+            shell/package-lock.json
+            site/package-lock.json
 
       # `gates.sh shell` refuses to run without node_modules rather than installing them, because
       # locally that state means "you have not set this up", not "install it for me".
       - name: Install shell dependencies
         working-directory: shell
+        run: npm ci
+
+      # `gates.sh shell` also builds and tests the docs site and refuses without its node_modules.
+      - name: Install site dependencies
+        working-directory: site
         run: npm ci
 
       # `tauri::generate_context!()` embeds shell/dist at COMPILE time, and dist is gitignored — no

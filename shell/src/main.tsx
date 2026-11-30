@@ -13,6 +13,7 @@ import { NotchWindow } from "./app/NotchWindow";
 import { windowKind } from "./app/notch-mode";
 import { adoptStyleNonce } from "./lib/style-nonce";
 import { startTheme } from "./app/theme";
+import { startDocsProbe } from "./app/docs-link";
 
 /**
  * Import order is the cascade order, fixed here rather than by stylesheets importing one
@@ -36,6 +37,9 @@ adoptStyleNonce();
 
 // Every window, before its first render, so the first paint is already in the chosen theme.
 startTheme();
+
+// Cached before any popup opens, so a "Learn more" link is never added to an open one.
+startDocsProbe();
 
 const queryClient = createAppQueryClient();
 const root = ReactDOM.createRoot(document.getElementById("root") as HTMLElement);
