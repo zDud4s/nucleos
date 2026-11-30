@@ -76,6 +76,11 @@ const REVIEW: WeeklyReview = {
   waiting_proposals: 1,
 };
 
+const AREA_LIST = [
+  { slug: "coding", display_name: "Coding", permanent: 0, trial: 0, agents: 1, study_in_flight: false, last_study_at: null },
+  { slug: "review", display_name: "Review", permanent: 0, trial: 0, agents: 1, study_in_flight: false, last_study_at: null },
+];
+
 interface Served {
   listed?: OwnerNote[];
   matched?: OwnerNote[];
@@ -100,6 +105,20 @@ function daemonWith({ listed = [], matched = [], graph = GRAPH, review = REVIEW,
     }
     if (path === "/knowledge") return knowledge ? Promise.reject(knowledge) : Promise.resolve([]);
     if (path === "/projects") return Promise.resolve([]);
+    if (path === "/areas") return Promise.resolve([AREA_LIST[0], AREA_LIST[1]]);
+    const area = /^\/areas\/([a-z-]+)$/.exec(path);
+    if (area) {
+      const found = AREA_LIST.find((a) => a.slug === area[1]);
+      if (found) {
+        return Promise.resolve({
+          slug: found.slug,
+          display_name: found.display_name,
+          study_in_flight: false,
+          last_study_at: null,
+          rows: [],
+        });
+      }
+    }
     return Promise.reject(new Error(`unexpected ${path}`));
   };
 }
@@ -343,5 +362,45 @@ describe("Brain", () => {
     expect(screen.getByText("showing 1 of 3")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Old idea worth a second look" }));
     expect(await screen.findByRole("complementary", { name: "Selected" })).toBeTruthy();
+  });
+
+  it("the Areas view is reached from the View switch and writes the address", async () => {
+    daemon.apiFetch.mockImplementation(daemonWith());
+    const { router } = await renderWithRouter(<Brain />, { initialPath: "/brain" });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Areas" }));
+    await waitFor(() => expect(router.state.location.search).toEqual({ view: "areas" }));
+    await waitFor(() => expect(daemon.apiFetch.mock.calls.map((call) => call[0])).toContain("/areas"));
+  });
+
+  it("?view=areas&area=review opens that area", async () => {
+    daemon.apiFetch.mockImplementation(daemonWith());
+    await renderWithRouter(<Brain />, { initialPath: "/brain?view=areas&area=review" });
+
+    await waitFor(() => expect(daemon.apiFetch.mock.calls.map((call) => call[0])).toContain("/areas/review"));
+    expect(daemon.apiFetch.mock.calls.map((call) => call[0])).not.toContain("/areas/coding");
+  });
+
+  it("remembers the Areas view like the others", async () => {
+    daemon.apiFetch.mockImplementation(daemonWith());
+    const first = await renderWithRouter(<Brain />, { initialPath: "/brain" });
+    fireEvent.click(await screen.findByRole("button", { name: "Areas" }));
+    await waitFor(() => expect(window.localStorage.getItem("brain.view")).toBe("areas"));
+    first.unmount();
+
+    const second = await renderWithRouter(<Brain />, { initialPath: "/brain" });
+    await waitFor(() => expect(second.router.state.location.search).toEqual({ view: "areas" }));
+  });
+
+  it("the Areas view carries no capture box", async () => {
+    daemon.apiFetch.mockImplementation(daemonWith());
+    await renderWithRouter(<Brain />, { initialPath: "/brain?view=areas" });
+    await waitFor(() => expect(daemon.apiFetch.mock.calls.map((call) => call[0])).toContain("/areas"));
+    expect(screen.queryByRole("textbox", { name: /capture|note/i })).toBeNull();
+  });
+
+  it("area is dropped unless the view is areas", () => {
+    expect(validateBrainSearch({ view: "areas", area: "review" })).toEqual({ view: "areas", area: "review" });
+    expect(validateBrainSearch({ view: "graph", area: "review" })).toEqual({ view: "graph" });
   });
 });
