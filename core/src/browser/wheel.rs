@@ -1702,11 +1702,7 @@ mod tests {
             .expect("the window opens with an agent");
 
         let row = &opened.session;
-        assert_eq!(
-            row.mode,
-            mode::AGENT,
-            "the agent starts at the wheel"
-        );
+        assert_eq!(row.mode, mode::AGENT, "the agent starts at the wheel");
         assert!(row.visible, "a window the person can see, with the panel");
         assert_eq!(
             row.profile_kind, "ephemeral",

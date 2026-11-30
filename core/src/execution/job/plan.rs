@@ -240,7 +240,7 @@ impl Graph {
     }
 
     /// The roster as a sentence for a prompt, one member per line (a list to choose FROM). An empty roster
-/// gets a different sentence: nobody to answer with is the owner's problem, not the director's.
+    /// gets a different sentence: nobody to answer with is the owner's problem, not the director's.
     pub(super) fn introduce(&self) -> String {
         if self.roster.is_empty() {
             // Reachable only if the team's every agent has been deleted, which `foreign_keys` makes

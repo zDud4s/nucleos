@@ -1,4 +1,3 @@
-
 //! The checkpoint run inside the sandbox.
 
 use super::head_sha;
