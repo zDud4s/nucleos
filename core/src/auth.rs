@@ -691,6 +691,8 @@ const REMOTE_ALLOWED_SEGMENTS: &[&str] = &[
 /// list, so a new route family stays closed to devices until someone adds it here on purpose.
 const REMOTE_ADMIN_SEGMENTS: &[&str] = &[
     "agents",
+    // An area's principles and exam: the owner's own knowledge, like `knowledge` and `teams`.
+    "areas",
     "assistant",
     // Admin-only on a paired device: no route is read-only or run-creating, and a future GET must
     // not open it to lower levels by accident.
