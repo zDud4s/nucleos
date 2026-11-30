@@ -750,6 +750,15 @@ async fn post_abandon(
     store::update(&state.pool, &job)
         .await
         .map_err(store_refusal)?;
+    super::journal_facts::abandon(
+        &state.pool,
+        &id,
+        &job.manifest.feature_branch,
+        Some(&job.root_node_id),
+        &reason,
+        json!({ "reason": reason, "forced": force, "dropped_branches": dropped }),
+    )
+    .await;
     super::obsolete::close_tree_logged(&state.pool, &id, &super::obsolete::tree_end_reason(&job))
         .await;
     // An abandoned `fix/ticket-N` tree gives ticket N back to the launcher.
