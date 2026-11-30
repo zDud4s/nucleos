@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::execution::admission::{AdmissionBook, default_capacity, installed};
 use crate::execution::runs::CreateRunError;
 use crate::state::AppState;
-use crate::tree_job::budget::{Admission, check_admission, layer_cost_gb};
+use crate::tree_job::budget::{Admission, check_admission, global_leaf_gate, layer_cost_gb};
 use crate::tree_job::docs_paths::is_allowed_docs_path;
 use crate::tree_job::engine::{apply_transition, overlapping_branch};
 use crate::tree_job::model::{
@@ -151,7 +151,7 @@ fn now() -> String {
 
 // ----- budget -----
 
-fn live_code_branches(manifest: &Manifest) -> impl Iterator<Item = &Branch> {
+pub(super) fn live_code_branches(manifest: &Manifest) -> impl Iterator<Item = &Branch> {
     manifest
         .branches
         .values()
@@ -917,11 +917,11 @@ async fn post_branch(
         project_live,
         global_cap(&job.manifest.project_root),
     );
+    let admission = global_leaf_gate(&state.pool, &job.manifest, &name, &layer, admission).await;
     if !admission.admit {
         let error = format!("branch not admitted: {}", admission.reasons.join("; "));
-        let waitable = admission.waitable;
         let mut refusal =
-            json!({"error": error, "reasons": admission.reasons, "waitable": waitable});
+            json!({"error": error, "reasons": admission.reasons, "waitable": admission.waitable});
         if admission.disk_only {
             // `branch_start` reads this to remember the start for the driver to retry.
             refusal["disk_only"] = json!(true);
@@ -963,6 +963,8 @@ pub(super) async fn current_admission(
             .map_err(|error| format!("could not read the free disk space: {error}"))?
     };
     let sizes = live_sizes_gb(manifest).await;
+    // The global leaf limit is not checked here: the replayed start goes through the add route,
+    // which refuses it, so the record waits either way.
     Ok(branch_admission(
         &admission_book(),
         manifest,
