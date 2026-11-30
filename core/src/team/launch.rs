@@ -165,8 +165,7 @@ pub(super) async fn launch_director(
     }
 
     // The marker is written BEFORE the spawn and cleared by the ingestion, which is what makes it a
-    // marker and not a derived condition — the lesson migration 0051 bought, where a derived
-    // `replanning` cost one wasted node per round.
+    // marker and not a derived condition (a derived `replanning` costs one wasted node per round).
     sqlx::query(
         "UPDATE team_runs SET director_node = ?, director_run_id = ?, updated_at = ? WHERE id = ?",
     )
@@ -249,10 +248,9 @@ pub(super) async fn launch_specialist(
 /// Resolves and records what one team node is given: the knowledge block, the tools and the trace
 /// of what it was shown. Returns the run's tools and the block to append to its prompt.
 ///
-/// Spec 2026-10-08 section 6: a department agent reads the machine's knowledge, its team's and its
-/// own, and no project's. The block is appended to the prompt because `state.runner` may be Codex.
-/// Since R3 a team agent leaves a trace of what it was shown (this supersedes D15 for
-/// departments), so a later outcome can credit the rows that were in front of it.
+/// A department agent reads the machine's knowledge, its team's and its own, and no project's. The
+/// block is appended to the prompt because `state.runner` may be Codex. A team agent leaves a trace
+/// of what it was shown, so a later outcome can credit the rows that were in front of it.
 ///
 /// Shared by both engines, and that is the point: the local loop's `LocalToolBox` is derived from
 /// the same `run_loadout` row the Claude path's Team box is served from, so the two cannot disagree
@@ -329,13 +327,13 @@ pub(super) async fn spawn_agent(
     let with_tools = agent.tool_policy() == "mcp_only";
     let pool = state.pool.clone();
 
-    // Spec 2026-10-08 section 6: see `resolve_node_loadout`. Resolved before the engine is known,
+    // See `resolve_node_loadout`. Resolved before the engine is known,
     // because the engine decides how the prompt is run and never what the node is shown, so every
     // engine holds the same tools.
     let (run_tools, block) =
         resolve_node_loadout(state, run, agent, run_id, with_tools, &prompt).await;
 
-    // Spec 2026-10-20 sections 6 and 8: the effective engine launches. `resolve_agent_launch` reads
+    // The effective engine launches. `resolve_agent_launch` reads
     // the pin from the agent's own row (a team pins nothing of its own) and, with none, says which
     // runners the router may choose from; it does no HTTP.
     let launch = match crate::agents::launch::resolve_agent_launch(
@@ -531,7 +529,7 @@ pub(super) async fn spawn_agent(
         };
 
     // The model the row pins, else the one the agent names beside no engine (which the router may
-    // still replace under `apply`). Spec 2026-10-20 section 6: a model alone pins no engine.
+    // still replace under `apply`). A model alone pins no engine.
     let pinned_model = launch
         .pin
         .as_ref()
@@ -628,7 +626,7 @@ pub(super) async fn spawn_agent(
             )
         };
         let mut outcome = run_once(request).await;
-        // Spec 2026-10-20 section 7: a package agent's answer that does not fit its output shape is
+        // A package agent's answer that does not fit its output shape is
         // asked for ONCE more, on the same engine and model, with the validator's report appended.
         let mut unshaped = None;
         if let Some(shape) = &shape
@@ -799,8 +797,7 @@ struct Seat {
     router: Option<std::sync::Arc<crate::models::route_advice::Router>>,
 }
 
-/// Spec 2026-10-20 section 8: the effective engine launches, where a `codex` member used to run on
-/// the daemon's own runner. A pinned engine is used as pinned; with none, the router chooses among
+/// The effective engine launches (a `codex` member must not run on the daemon's own runner). A pinned engine is used as pinned; with none, the router chooses among
 /// `runners`. Without a router there is nothing to choose with and the daemon's runner launches, as
 /// it always did. May rewrite `request.model` and `request.effort` (see the two seat routers).
 async fn pick_seat(
@@ -924,11 +921,8 @@ async fn stop_if_the_run_ended(state: &AppState, team_run_id: &str, run_id: i64)
 /// an invented list would be an answer, and a false one.
 ///
 /// Separate from the branch that calls it because what it does with a turn is the part that can
-/// be wrong, independently of who answered. This used to say the surrounding task could not be
-/// exercised at all without a live Ollama, and that was true for exactly as long as the local
-/// path built its own `OllamaChat` against `OLLAMA_BASE_URL`: it asks the factory now, so a test
-/// can hand it a chat pointed anywhere and `a_local_team_member_is_served_by_the_configured_engine`
-/// does.
+/// be wrong, independently of who answered. It asks the chat factory, so a test can hand it a chat
+/// pointed anywhere (`a_local_team_member_is_served_by_the_configured_engine`).
 pub(super) async fn record_local_turn(
     pool: &sqlx::SqlitePool,
     run_id: i64,

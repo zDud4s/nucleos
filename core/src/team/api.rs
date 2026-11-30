@@ -209,8 +209,8 @@ pub async fn delete_team_run(
         )));
     }
 
-    // One transaction for every row, and the folder only AFTER it commits: the folder used to go
-    // first, so a failing statement left a run whose files were gone and whose rows were not.
+    // One transaction for every row, and the folder only AFTER it commits: a failing statement
+    // must not leave a run whose files are gone and whose rows are not.
     let mut transaction = state
         .pool
         .begin()
