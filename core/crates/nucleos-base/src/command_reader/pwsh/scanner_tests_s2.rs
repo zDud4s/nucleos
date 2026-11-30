@@ -1,4 +1,4 @@
-//! S2 RED: pipelines, chains, separators, redirections. Values fixed against the pwsh 7 parser.
+//! Pipelines, chains, separators, redirections. Values fixed against the pwsh 7 parser.
 
 use super::scanner_tests_common::{err, ok};
 

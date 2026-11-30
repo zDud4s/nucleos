@@ -32,7 +32,7 @@ pub use crate::trust::Requester;
 pub enum Profile {
     /// The project's persistent profile — the one with the logins in it.
     Project,
-    /// A throwaway, discarded when the session ends (spec §5.1).
+    /// A throwaway, discarded when the session ends.
     Ephemeral,
 }
 
@@ -264,7 +264,7 @@ mod tests {
         )
     }
 
-    // ---- reach (spec §6.0b) ------------------------------------------------
+    // ---- reach ------------------------------------------------------------
 
     /// A pillar is refused for being a pillar, and the refusal says it is not recoverable. Telling
     /// the person "nobody is present" here would send them to open a window that changes nothing.
@@ -306,7 +306,7 @@ mod tests {
         assert_eq!(decision.rule, RULE_REACH_UNDESIGNED);
     }
 
-    // ---- profile choice (spec §5.3) ---------------------------------------
+    // ---- profile choice ---------------------------------------------------
 
     #[test]
     fn a_listed_origin_runs_in_the_project_profile() {
@@ -352,7 +352,7 @@ mod tests {
         assert_eq!(decision.rule, RULE_OFF_LIST);
     }
 
-    // ---- the host semantics that eat allowlists (spec §5.3) ---------------
+    // ---- the host semantics that eat allowlists ---------------------------
 
     /// The difference from `trust.rs`, and the reason this module has its own matcher. A subdomain
     /// is a DIFFERENT principal here: one XSS on any subdomain would otherwise reach the session.
@@ -499,7 +499,7 @@ mod tests {
         }
     }
 
-    // ---- the SSO chain (spec §5.3a) ---------------------------------------
+    // ---- the SSO chain ----------------------------------------------------
 
     #[test]
     fn a_login_chain_is_granted_as_a_set_in_order_without_duplicates() {
