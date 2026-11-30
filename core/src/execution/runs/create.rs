@@ -24,6 +24,35 @@ pub struct JobNode {
     pub launch: NodeLaunchRoute,
 }
 
+/// The machine-level inputs of a tree leaf's self-check directories.
+pub(super) struct SelfCheckInputs {
+    pub(super) heavy: Option<std::path::PathBuf>,
+    pub(super) data_dir: Option<std::path::PathBuf>,
+    pub(super) dev: std::path::PathBuf,
+    pub(super) td_root: std::path::PathBuf,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's injected inputs, so it need not mutate the process-wide environment (which other
+    /// tests read, e.g. `NUCLEOS_DEV_HOME` for their git fixture directories).
+    pub(super) static SELF_CHECK_INPUTS_OVERRIDE: std::cell::RefCell<Option<SelfCheckInputs>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn self_check_inputs() -> SelfCheckInputs {
+    #[cfg(test)]
+    if let Some(inputs) = SELF_CHECK_INPUTS_OVERRIDE.with(|slot| slot.borrow_mut().take()) {
+        return inputs;
+    }
+    SelfCheckInputs {
+        heavy: crate::tree_job::open::heavy_state_dir(),
+        data_dir: crate::daemon_client::data_dir(),
+        dev: crate::tree_job::open::dev_home(),
+        td_root: crate::tree_job::open::heavy_td_root(),
+    }
+}
+
 pub async fn create_run_inner(
     state: &AppState,
     prompt: String,
@@ -1292,14 +1321,13 @@ async fn create_run_with_policy(
         .and_then(|launch| launch.pin.as_ref())
         .is_some_and(|pin| pin.runner != crate::models::route_advice::RunnerKind::Codex);
     let self_check_dirs = if tree.is_some() && tree_leaf && !pinned_to_claude {
-        let data_dir = crate::daemon_client::data_dir();
-        let dev = crate::tree_job::open::dev_home();
+        let inputs = self_check_inputs();
         let dirs = crate::tree_job::open::leaf_self_check_dirs(
-            crate::tree_job::open::heavy_state_dir(),
-            data_dir.as_deref(),
+            inputs.heavy,
+            inputs.data_dir.as_deref(),
             id,
-            &dev,
-            &crate::tree_job::open::heavy_td_root(),
+            &inputs.dev,
+            &inputs.td_root,
         );
         for dir in &dirs {
             // Best effort: a directory that cannot be made simply stays unwritable. The dev home

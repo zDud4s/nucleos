@@ -1709,46 +1709,17 @@ pub mod tests {
         assert_eq!(args[only_at + 1], "record,verify,verify_status");
     }
 
-    /// Points the dev-home and heavy-state environment at controlled directories for one test and
-    /// puts back what stood before. The caller holds `test_env_lock`.
-    struct SelfCheckEnv {
-        saved: Vec<(&'static str, Option<OsString>)>,
-    }
-
-    impl SelfCheckEnv {
-        const VARS: [&'static str; 4] = [
-            "NUCLEOS_DEV_HOME",
-            "NUCLEOS_HEAVY_TD_ROOT",
-            "NUCLEOS_HEAVY_DIR",
-            "NUCLEOS_DATA_DIR",
-        ];
-
-        fn set(dev: &FsPath, heavy: &FsPath, data: &FsPath) -> Self {
-            let saved = Self::VARS
-                .iter()
-                .map(|name| (*name, std::env::var_os(name)))
-                .collect();
-            unsafe {
-                std::env::set_var("NUCLEOS_DEV_HOME", dev);
-                std::env::remove_var("NUCLEOS_HEAVY_TD_ROOT");
-                std::env::set_var("NUCLEOS_HEAVY_DIR", heavy);
-                std::env::set_var("NUCLEOS_DATA_DIR", data);
-            }
-            Self { saved }
-        }
-    }
-
-    impl Drop for SelfCheckEnv {
-        fn drop(&mut self) {
-            for (name, previous) in &self.saved {
-                unsafe {
-                    match previous {
-                        Some(value) => std::env::set_var(name, value),
-                        None => std::env::remove_var(name),
-                    }
-                }
-            }
-        }
+    /// Injects the self-check inputs for the next run created on this thread (the
+    /// `current_thread` tests run it there), without touching the process-wide environment.
+    fn set_self_check_inputs(dev: &FsPath, heavy: &FsPath, data: &FsPath) {
+        super::create::SELF_CHECK_INPUTS_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = Some(super::create::SelfCheckInputs {
+                heavy: Some(heavy.to_path_buf()),
+                data_dir: Some(data.to_path_buf()),
+                dev: dev.to_path_buf(),
+                td_root: dev.to_path_buf(),
+            });
+        });
     }
 
     /// Runs one tree node of `kind` through `create_tree_node_run_resuming` and returns the add
@@ -1817,7 +1788,7 @@ pub mod tests {
         }
         let heavy = dev.path().join("heavy-state");
         let data = dev.path().join("data");
-        let _self_check_env = SelfCheckEnv::set(dev.path(), &heavy, &data);
+        set_self_check_inputs(dev.path(), &heavy, &data);
 
         let (add_dirs, handoff) = tree_node_add_dirs("leaf", true).await;
         let expected = vec![
@@ -1849,7 +1820,7 @@ pub mod tests {
         let _env_lock = crate::execution::worktree::test_env_lock();
         let dev = space_free_tempdir("nucleos-runs-dev-home-");
         std::fs::create_dir(dev.path().join(".cargo-target-pool-0")).unwrap();
-        let _self_check_env = SelfCheckEnv::set(
+        set_self_check_inputs(
             dev.path(),
             &dev.path().join("heavy-state"),
             &dev.path().join("data"),
