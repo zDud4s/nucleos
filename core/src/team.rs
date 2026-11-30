@@ -2627,6 +2627,7 @@ mod tests {
             tool_policy: None,
             why: "the launch has a distribution agreement nobody here can read".to_owned(),
             suggest_only: false,
+            area: "coding".to_owned(),
         }
     }
 
@@ -2791,6 +2792,160 @@ mod tests {
             );
             assert!(sent.try_recv().is_err(), "the adviser was asked");
         }
+    }
+
+    /// A marketing department mid-run: the scope and the director's node header.
+    async fn director_of_marketing(state: &AppState) -> (Scope, axum::http::HeaderMap) {
+        marketing(state).await;
+        let run_id = start(state, "marketing", "prepare the launch", None)
+            .await
+            .unwrap();
+        let (director_run, _) = director_and_specialist(state, &run_id).await;
+        (Scope::TeamRun(run_id), as_node(director_run))
+    }
+
+    /// Files a recruit as the director of a fresh marketing run and hands back its proposal id.
+    async fn file_recruit(state: &AppState, request: &RecruitRequest) -> Result<i64, RecruitError> {
+        let (scope, headers) = director_of_marketing(state).await;
+        propose_teammate(state, &scope, &headers, request)
+            .await
+            .map(|filed| filed.proposal_id)
+    }
+
+    async fn area_count(state: &AppState, slug: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM areas WHERE slug = ?")
+            .bind(slug)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_recruit_without_an_area_is_refused() {
+        let (state, _root) = state_with_root().await;
+        let request = RecruitRequest {
+            area: String::new(),
+            ..a_lawyer()
+        };
+        let result = file_recruit(&state, &request).await;
+        assert!(
+            matches!(&result, Err(RecruitError::Invalid(why)) if why.contains("coding")),
+            "got {result:?}"
+        );
+    }
+
+    /// A deterministic embedder: "programming" and "coding" point one way, anything else another.
+    struct AreaStub;
+
+    #[async_trait::async_trait]
+    impl crate::embed::Embedder for AreaStub {
+        fn model(&self) -> &str {
+            "stub"
+        }
+        async fn embed(&self, text: &str) -> std::io::Result<Vec<f32>> {
+            Ok(if text.contains("coding") || text.contains("programming") {
+                vec![1.0, 0.0, 0.0]
+            } else {
+                vec![0.0, 1.0, 0.0]
+            })
+        }
+    }
+
+    /// The embedder is passed in rather than installed: `embed::install` is process-global and
+    /// would leak into every other test.
+    #[tokio::test]
+    async fn a_near_duplicate_area_resolves_to_the_existing_one() {
+        let pool = crate::testdb::fresh_pool().await;
+        let stub = AreaStub;
+        let (slug, is_new) = recruit::resolve_area_with(&pool, Some(&stub), "programming")
+            .await
+            .unwrap();
+        assert_eq!((slug.as_str(), is_new), ("coding", false));
+        let (slug, is_new) = recruit::resolve_area_with(&pool, Some(&stub), "Legal Drafting")
+            .await
+            .unwrap();
+        assert_eq!((slug.as_str(), is_new), ("legal-drafting", true));
+    }
+
+    #[tokio::test]
+    async fn a_new_area_is_created_once_on_approval_and_not_on_proposal() {
+        let (state, _root) = state_with_root().await;
+        let request = RecruitRequest {
+            area: "legal-drafting".to_owned(),
+            ..a_lawyer()
+        };
+        let first = file_recruit(&state, &request).await.unwrap();
+        assert_eq!(area_count(&state, "legal-drafting").await, 0);
+
+        let hired = approve_recruit(&state.pool, first, None).await.unwrap();
+        assert_eq!(area_count(&state, "legal-drafting").await, 1);
+        assert_eq!(
+            crate::area::area_of(&state.pool, &hired).await.unwrap().as_deref(),
+            Some("legal-drafting")
+        );
+
+        // A second agent in the same area: still one row, and the area already exists.
+        let second_request = RecruitRequest {
+            name: "Tax adviser".to_owned(),
+            area: "legal-drafting".to_owned(),
+            ..a_lawyer()
+        };
+        let (scope, headers) = {
+            // The same run: the director files a second recruit.
+            let run_id: String = sqlx::query_scalar("SELECT id FROM team_runs LIMIT 1")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+            let director: i64 =
+                sqlx::query_scalar("SELECT director_run_id FROM team_runs WHERE id = ?")
+                    .bind(&run_id)
+                    .fetch_one(&state.pool)
+                    .await
+                    .unwrap();
+            (Scope::TeamRun(run_id), as_node(director))
+        };
+        let second = propose_teammate(&state, &scope, &headers, &second_request)
+            .await
+            .unwrap()
+            .proposal_id;
+        let hired = approve_recruit(&state.pool, second, None).await.unwrap();
+        assert_eq!(area_count(&state, "legal-drafting").await, 1);
+        assert_eq!(
+            crate::area::area_of(&state.pool, &hired).await.unwrap().as_deref(),
+            Some("legal-drafting")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_existing_area_recruit_sets_agents_area_and_creates_nothing() {
+        let (state, _root) = state_with_root().await;
+        let before = crate::area::list_areas(&state.pool).await.unwrap().len();
+        let id = file_recruit(&state, &a_lawyer()).await.unwrap();
+        let hired = approve_recruit(&state.pool, id, None).await.unwrap();
+        assert_eq!(
+            crate::area::area_of(&state.pool, &hired).await.unwrap().as_deref(),
+            Some("coding")
+        );
+        assert_eq!(
+            crate::area::list_areas(&state.pool).await.unwrap().len(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_proposal_leaves_no_area() {
+        let (state, _root) = state_with_root().await;
+        let request = RecruitRequest {
+            area: "legal-drafting".to_owned(),
+            ..a_lawyer()
+        };
+        let id = file_recruit(&state, &request).await.unwrap();
+        assert!(
+            crate::proposals::transition(&state.pool, id, "rejected", "not hired")
+                .await
+                .unwrap()
+        );
+        assert_eq!(area_count(&state, "legal-drafting").await, 0);
     }
 
     /// **The test that proves the director check works without inventing a scope.**

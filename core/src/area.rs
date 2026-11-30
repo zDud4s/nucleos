@@ -75,13 +75,23 @@ pub async fn get_area(pool: &SqlitePool, slug: &str) -> sqlx::Result<Option<Area
 
 /// Inserts the area if absent. Returns true when it was created.
 pub async fn ensure_area(pool: &SqlitePool, slug: &str, display_name: &str) -> sqlx::Result<bool> {
+    let mut connection = pool.acquire().await?;
+    ensure_area_in(&mut connection, slug, display_name).await
+}
+
+/// `ensure_area` on a caller's connection, so a transaction can create the area and use it atomically.
+pub async fn ensure_area_in(
+    connection: &mut sqlx::SqliteConnection,
+    slug: &str,
+    display_name: &str,
+) -> sqlx::Result<bool> {
     let done = sqlx::query(
         "INSERT OR IGNORE INTO areas (slug, display_name, created_at) VALUES (?, ?, ?)",
     )
     .bind(slug)
     .bind(display_name)
     .bind(chrono::Utc::now().to_rfc3339())
-    .execute(pool)
+    .execute(connection)
     .await?;
     Ok(done.rows_affected() == 1)
 }
