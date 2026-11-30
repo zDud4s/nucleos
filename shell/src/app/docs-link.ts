@@ -6,6 +6,7 @@
  */
 
 let cached: Promise<boolean> | null = null;
+let known: boolean | null = null;
 
 /**
  * Whether the docs are bundled. One fetch per page load; true only for an OK response that parses
@@ -13,21 +14,39 @@ let cached: Promise<boolean> | null = null;
  * false. Never throws.
  */
 export function docsAvailable(): Promise<boolean> {
-  cached ??= fetch("/docs/bundled.json")
-    .then(async (response) => {
-      if (!response.ok) return false;
-      const marker: unknown = JSON.parse(await response.text());
-      return (
-        typeof marker === "object" && marker !== null && (marker as { docs?: unknown }).docs === 1
-      );
-    })
-    .catch(() => false);
+  if (cached === null) {
+    const probe: Promise<boolean> = fetch("/docs/bundled.json")
+      .then(async (response) => {
+        if (!response.ok) return false;
+        const marker: unknown = JSON.parse(await response.text());
+        return (
+          typeof marker === "object" && marker !== null && (marker as { docs?: unknown }).docs === 1
+        );
+      })
+      .catch(() => false)
+      .then((answer) => {
+        if (cached === probe) known = answer;
+        return answer;
+      });
+    cached = probe;
+  }
   return cached;
+}
+
+/** The settled answer, or null while the probe is unfinished (or never started). Synchronous. */
+export function docsKnown(): boolean | null {
+  return known;
+}
+
+/** Kick the probe off at startup so the answer is cached before any popup opens. */
+export function startDocsProbe(): void {
+  void docsAvailable();
 }
 
 /** Forget the cached answer. For tests. */
 export function resetDocsAvailable(): void {
   cached = null;
+  known = null;
 }
 
 /**

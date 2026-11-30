@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { docsAvailable, docsUrl } from "../app/docs-link";
+import { docsAvailable, docsKnown, docsUrl } from "../app/docs-link";
 import { inTauri } from "../app/desktop-toast";
 import { resolveTheme } from "../app/theme";
 
@@ -15,7 +15,8 @@ export interface LearnMoreProps {
  * because the docs can never be framed and must not replace the main window.
  */
 export function LearnMore({ page }: LearnMoreProps) {
-  const [available, setAvailable] = useState(false);
+  // Seeded from the cache so a settled probe renders the link on the first pass.
+  const [available, setAvailable] = useState(() => docsKnown() === true);
   useEffect(() => {
     let live = true;
     void docsAvailable().then((ok) => {

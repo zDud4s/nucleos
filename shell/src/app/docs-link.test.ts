@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { docsAvailable, docsUrl, resetDocsAvailable } from "./docs-link";
+import {
+  docsAvailable,
+  docsKnown,
+  docsUrl,
+  resetDocsAvailable,
+  startDocsProbe,
+} from "./docs-link";
 
 function reply(body: string, ok = true) {
   return Promise.resolve({ ok, text: () => Promise.resolve(body) } as Response);
@@ -38,6 +44,31 @@ describe("docsAvailable", () => {
   it("is false when the fetch throws", async () => {
     vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("offline"))));
     expect(await docsAvailable()).toBe(false);
+  });
+
+  it("docsKnown is null until the probe settles, then the answer", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => reply('{"docs":1}')));
+    expect(docsKnown()).toBeNull();
+    startDocsProbe();
+    expect(docsKnown()).toBeNull();
+    await docsAvailable();
+    expect(docsKnown()).toBe(true);
+  });
+
+  it("docsKnown is false after a failed probe", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("offline"))));
+    startDocsProbe();
+    await docsAvailable();
+    expect(docsKnown()).toBe(false);
+  });
+
+  it("startDocsProbe fetches once however often it is called", async () => {
+    const fetchMock = vi.fn(() => reply('{"docs":1}'));
+    vi.stubGlobal("fetch", fetchMock);
+    startDocsProbe();
+    startDocsProbe();
+    await docsAvailable();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("fetches once per page load", async () => {

@@ -4,7 +4,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
-import { resetDocsAvailable } from "../app/docs-link";
+import { docsAvailable, resetDocsAvailable } from "../app/docs-link";
 import { LearnMore } from "./LearnMore";
 import { Tip } from "./Tip";
 import { Term } from "./Term";
@@ -99,26 +99,27 @@ describe("LearnMore", () => {
 describe("docs prop", () => {
   it("Tip shows the link only with docs", async () => {
     bundled('{"docs":1}');
+    await docsAvailable();
     const { rerender } = render(
       <Tip tip="why" persist>
         word
       </Tip>,
     );
-    await new Promise((r) => setTimeout(r, 0));
     expect(screen.queryByText("Learn more")).toBeNull();
     rerender(
       <Tip tip="why" persist docs="use/x/">
         word
       </Tip>,
     );
-    expect(await screen.findByText("Learn more")).toBeTruthy();
+    expect(screen.getByText("Learn more")).toBeTruthy();
   });
 
   it("Term forwards docs", async () => {
     bundled('{"docs":1}');
+    await docsAvailable();
     render(<Term term="gate" docs="use/x/" />);
     fireEvent.focus(screen.getByText("gate"));
-    expect(await screen.findByText("Learn more")).toBeTruthy();
+    expect(screen.getByText("Learn more")).toBeTruthy();
   });
 
   it("Disclosure shows the link in its region only with docs", async () => {

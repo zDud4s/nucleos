@@ -9,9 +9,12 @@ import {
 } from "react";
 import { Kbd } from "./Kbd";
 import { LearnMore } from "./LearnMore";
+import { docsKnown } from "../app/docs-link";
 
 /** How long the pointer must rest on a trigger before a hover tip opens. */
 const HOVER_OPEN_DELAY_MS = 700;
+/** How long a tip with a link stays after the pointer leaves, so it can reach the link. */
+const HOVER_CLOSE_DELAY_MS = 150;
 
 /** What a render-prop trigger is handed, so it can wire its own control to the tip. */
 export interface TipState {
@@ -66,8 +69,15 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
   const [pinned, setPinned] = useState(false);
   const open = hover || focus || pinned;
 
+  // Decided from the startup probe while closed and frozen while open, so a probe that settles
+  // late never grows a popup the user is already reading.
+  const linkRef = useRef(false);
+  if (!open) linkRef.current = docs !== undefined && docsKnown() === true;
+  const hasLink = linkRef.current;
+
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pressed = useRef(false);
+  const refocusing = useRef(false);
   const clearHoverTimer = () => {
     if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
     hoverTimer.current = null;
@@ -87,11 +97,19 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
   useEffect(() => {
     if (!open) return;
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") close();
+      if (event.key !== "Escape") return;
+      close();
+      // A popover with a link may have focus inside it, which is about to unmount.
+      const trigger = root?.firstElementChild;
+      if (hasLink && trigger instanceof HTMLElement && document.activeElement !== trigger) {
+        refocusing.current = true; // the refocus must not reopen it
+        trigger.focus();
+        refocusing.current = false;
+      }
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [open, close]);
+  }, [open, close, hasLink, root]);
   useEffect(() => {
     if (!pinned) return;
     const onPress = (event: Event) => {
@@ -107,6 +125,11 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
     if (event.key === "Escape" && open) close();
   };
 
+  // A popover with a link is not a description: it is controlled by, not described to, the trigger.
+  const triggerAria = hasLink
+    ? { "aria-controls": tipId }
+    : { "aria-describedby": tipId };
+
   let trigger: ReactNode;
   if (typeof children === "function") {
     trigger = children({ tipId, open, pinned, toggle });
@@ -116,7 +139,7 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
         type="button"
         className="ui-tip-mark"
         aria-label={name}
-        aria-describedby={tipId}
+        {...triggerAria}
         onClick={toggle}
       />
     );
@@ -126,8 +149,8 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
         className="ui-tip-text"
         role="button"
         tabIndex={0}
-        aria-expanded={pinned}
-        aria-describedby={tipId}
+        aria-expanded={hasLink ? open : pinned}
+        {...triggerAria}
         onClick={toggle}
         onKeyDown={(event) => {
           // Enter and Space pin the tip like a click does, as a native button would.
@@ -154,9 +177,17 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
         }, HOVER_OPEN_DELAY_MS);
       }}
       onMouseLeave={() => {
-        // Leaving cancels a pending open and closes an open one at once, with no linger.
+        // Leaving cancels a pending open. A plain tip closes at once; one with a link lingers
+        // briefly so the pointer can cross onto it.
         clearHoverTimer();
-        setHover(false);
+        if (!hasLink) {
+          setHover(false);
+          return;
+        }
+        hoverTimer.current = setTimeout(() => {
+          hoverTimer.current = null;
+          setHover(false);
+        }, HOVER_CLOSE_DELAY_MS);
       }}
       onPointerDown={(event) => {
         // A mouse press focuses the trigger; that focus must not keep the tip up after the
@@ -164,14 +195,18 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
         if (event.pointerType !== "touch") pressed.current = true;
       }}
       onFocus={() => {
+        if (refocusing.current) return;
         if (pressed.current) {
           pressed.current = false;
           return;
         }
         setFocus(true);
       }}
-      onBlur={() => {
+      onBlur={(event) => {
         pressed.current = false;
+        // Focus moving within the root (trigger to link) is not leaving.
+        const next = event.relatedTarget;
+        if (next instanceof Node && event.currentTarget.contains(next)) return;
         setFocus(false);
       }}
       onKeyDown={(event) => {
@@ -180,7 +215,13 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
       }}
     >
       {trigger}
-      <span className="ui-tip-pop" id={tipId} role="tooltip" hidden={!open}>
+      <span
+        className="ui-tip-pop"
+        id={tipId}
+        role={hasLink ? "dialog" : "tooltip"}
+        aria-label={hasLink ? "Details" : undefined}
+        hidden={!open}
+      >
         {open || persist === true ? <span className="ui-tip-box">
             {tip}
             {shortcut === undefined ? null : (
@@ -189,7 +230,7 @@ export function Tip({ tip, children, name, shortcut, persist, className, docs }:
                 {typeof shortcut === "string" ? <Kbd>{shortcut}</Kbd> : <Kbd keys={shortcut} />}
               </>
             )}
-            {docs === undefined ? null : (
+            {docs === undefined || !hasLink ? null : (
               <>
                 {" "}
                 <LearnMore page={docs} />
