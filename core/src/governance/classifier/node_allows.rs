@@ -126,7 +126,34 @@ pub(super) fn runs_own_script(segment: &str, cwd: Option<&Path>) -> bool {
     };
     is_python(&program)
         && (is_own_script(&script, cwd, "heavy.py")
-            || is_own_script(&script, cwd, "check_invariants.py"))
+            || is_own_script(&script, cwd, "check_invariants.py")
+            || is_tree_script_absent_from_main_checkout(&script, cwd))
+}
+
+/// Whether `script` lies under the worktree's `scripts/` but the same relative path does not exist
+/// under the main checkout's `scripts/`: a script the leaf could have written itself, which
+/// confinement must not wave through for pointing inside the workspace. A leaf cannot write to the
+/// main checkout, so a script present there is the project's own. An unresolved main checkout
+/// fails safe (the script counts as absent).
+fn is_tree_script_absent_from_main_checkout(script: &str, cwd: &Path) -> bool {
+    let Some(tree) = cwd.ancestors().find(|a| a.join(".git").exists()) else {
+        return false;
+    };
+    let dir = fold_for_containment(&normalize_path(
+        &format!("{}/scripts/", tree.to_string_lossy()),
+        None,
+    ));
+    let resolved = normalize_path(script, Some(cwd));
+    if !fold_for_containment(&resolved).starts_with(&dir) {
+        return false;
+    }
+    let Some(relative) = resolved.get(dir.len()..).filter(|r| !r.is_empty()) else {
+        return true;
+    };
+    match main_checkout_of(cwd) {
+        Some(main) => !Path::new(&main).join("scripts").join(relative).is_file(),
+        None => true,
+    }
 }
 
 /// Whether `segment` is a `git fetch` (after an optional `-C <dir>`), whatever its arguments.
@@ -918,5 +945,45 @@ mod tests {
         assert!(!python_body_stays_inside("open(\"C:/x\")"));
         assert!(!python_body_stays_inside("open('~/x')"));
         assert!(!python_body_stays_inside(""));
+    }
+
+    /// The Windows spelling of a leaf's self-check, behind the run wrapper Codex is told to type:
+    /// the gate unwraps the wrapper, then the inner line is judged as the whole line.
+    #[test]
+    fn a_leaf_runs_fmt_and_the_invariant_checker_through_the_filter_wrapper() {
+        use crate::engines::adapters::engine_facts::unwrapped_filter_run;
+        let (dir, tree) = fixture("filter-wrapper");
+        let exe = Path::new(r"C:\nucleos-dev\run\nucleos-core.exe");
+        let root = Path::new(r"C:\Users\x\AppData\Local\nucleos\run-output");
+        let log = r"C:\Users\x\AppData\Local\nucleos\run-output\7";
+        let judged = |inner: &str| {
+            let verdict = super::super::classify(
+                "PowerShell",
+                &json!({ "command": inner }),
+                Some(&tree),
+                &crate::integrations::github::Policy::empty(),
+                &crate::project::policy::ShellRules::default(),
+                Unrecognized::TreeNode,
+            );
+            (verdict.decision.decision, verdict.action_class)
+        };
+        for inner in [
+            r"python scripts\heavy.py --agent leaf-x cargo fmt -p nucleos-core",
+            r"python scripts\check_invariants.py",
+        ] {
+            let line = format!(
+                r#"& 'C:\nucleos-dev\run\nucleos-core.exe' --filter-run --log '{log}' -- {inner}"#
+            );
+            let unwrapped = unwrapped_filter_run(&line, exe, root);
+            assert_eq!(unwrapped.as_deref(), Some(inner), "{line}");
+            let (decision, class) = judged(inner);
+            assert_eq!(decision, "allow", "{inner} -> {class}");
+        }
+        // Control: the unwrap hands the inner line back, it does not vouch for it.
+        let (decision, class) = judged(r"python scripts\heavy.py cargo publish");
+        assert_ne!(decision, "allow", "{class}");
+        let (decision, class) = judged(r"python scripts\evil.py");
+        assert_ne!(decision, "allow", "{class}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -839,6 +839,7 @@ pub async fn create_run(
                 account_choice,
                 resume_session_id: None,
                 schema_diet: Vec::new(),
+                tree_root_id: None,
                 launch,
                 phase: req.phase.clone(),
             },
