@@ -39,19 +39,26 @@ pub trait CodeExec: Send + Sync {
 /// Runs the harness through the sandbox door, one process per task result.
 pub struct SandboxPython;
 
-pub(crate) fn harness_argv() -> Vec<String> {
+/// Whether a run under `status` is actually contained: armed, and not on Windows, where the
+/// contained spawn path is not wired yet.
+fn contained(status: &crate::sandbox::SandboxStatus, windows: bool) -> bool {
+    *status == crate::sandbox::SandboxStatus::Armed && !windows
+}
+
+pub(crate) fn harness_argv()-> Vec<String> {
     vec![HOOK_INTERPRETER.to_string(), "-I".to_string(), "harness.py".to_string()]
 }
 
 #[async_trait::async_trait]
 impl CodeExec for SandboxPython {
-    /// False when the door refuses runs, or when an armed sandbox is on Windows, where the gate
-    /// runner cannot yet drive a sandboxed child (`gate::start` answers `Unsupported`). Reads one
-    /// small config file at most; spawns nothing.
+    /// Fails safe: true only when the sandbox is armed and the platform can drive a contained
+    /// child. With `NoBackend` or `Off` the gate spawns a plain child with no containment, so
+    /// model-written code would run as the owner with the daemon's environment; on Windows an
+    /// armed sandbox still cannot (`gate::start` answers `Unsupported`). Reads one small config
+    /// file at most; spawns nothing.
     fn available(&self) -> bool {
         let status = crate::sandbox::status_with(crate::sandbox::switch_dir().as_deref());
-        let windows_armed = cfg!(windows) && status == crate::sandbox::SandboxStatus::Armed;
-        !status.refuses_runs() && !windows_armed
+        contained(&status, cfg!(windows))
     }
 
     async fn run(&self, dir: &Path, timeout: Duration) -> Result<String, String> {
@@ -206,7 +213,20 @@ pub async fn score_task(
 
 #[cfg(test)]
 mod harness_tests {
-    use super::harness_source;
+    use super::{contained, harness_source};
+    use crate::sandbox::SandboxStatus;
+
+    /// Without an armed backend the gate runs the child uncontained, so no coding exam may run.
+    #[test]
+    fn coding_exams_need_an_armed_sandbox() {
+        for windows in [false, true] {
+            assert!(!contained(&SandboxStatus::NoBackend, windows));
+            assert!(!contained(&SandboxStatus::Off, windows));
+            assert!(!contained(&SandboxStatus::Refused { reason: "x".into() }, windows));
+        }
+        assert!(!contained(&SandboxStatus::Armed, true));
+        assert!(contained(&SandboxStatus::Armed, false));
+    }
 
     /// A line break inside a Python string literal is a SyntaxError that turns every coding task into Infra.
     #[test]
