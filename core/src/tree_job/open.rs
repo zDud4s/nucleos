@@ -2200,7 +2200,11 @@ mod tests {
         checkout.assert_nothing_made();
         assert_still_queued(&pool, BRANCH).await;
 
-        // The cap alone was what refused it.
+        // The cap alone was what refused it: the project-wide leaf limit is raised too, as five
+        // live leaves would otherwise meet it.
+        let dir = checkout.repo.join(".nucleos/workflow");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("speed.yaml"), "tree:\n  max_live_leaves: 12\n").unwrap();
         let wider = OpenConfig {
             max_live_branches: 5,
             ..checkout.config()
