@@ -60,8 +60,9 @@ pub struct CreateRunRequest {
     pub parent_run_id: Option<i64>,
 }
 
-/// The phases that must not change the project: `plan`, `review` and `rescue`.
-const READ_ONLY_PHASES: [&str; 3] = ["plan", "review", "rescue"];
+/// The phases that must not change the project: `plan` and `review`. `rescue` is not one: it writes
+/// its own handoff (and may edit), and a read-only Codex sandbox left it unable to do either.
+const READ_ONLY_PHASES: [&str; 2] = ["plan", "review"];
 
 /// The launch route a `POST /runs` with a `phase` and/or an `engine` asks for; `None` when it asks for
 /// neither (the run routes as before).
