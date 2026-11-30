@@ -1569,6 +1569,7 @@ export const AGENTS: Agent[] = [
     speciality: "Goes and finds the thing nobody has bothered to look up yet.",
     prompt: "You research. Cite where each claim came from, or do not make it.",
     model: "claude-sonnet-5",
+    area: "research",
     updated_at: ago(21 * DAY),
   }),
   /* No tools at all — a policy that decides what the agent can do, and reads as
@@ -3872,7 +3873,7 @@ function areaRow(over: Partial<AreaRowView> & Pick<AreaRowView, "id" | "title" |
 }
 
 export const AREA_LIST: AreaSummary[] = [
-  { slug: "coding", display_name: "Coding", permanent: 3, trial: 2, agents: 2, study_in_flight: false, last_study_at: ago(2 * DAY) },
+  { slug: "coding", display_name: "Coding", permanent: 3, trial: 2, agents: 1, study_in_flight: false, last_study_at: ago(2 * DAY) },
   { slug: "review", display_name: "Review", permanent: 2, trial: 1, agents: 1, study_in_flight: true, last_study_at: ago(5 * DAY) },
   { slug: "research", display_name: "Research", permanent: 1, trial: 0, agents: 1, study_in_flight: false, last_study_at: null },
 ];
@@ -3918,7 +3919,7 @@ export const AREA_VIEWS: Record<string, AreaView> = {
         title: "Name the failing assertion in the commit",
         body: "State which check was red and why.",
         source: "distiller",
-        evidence: JSON.stringify([{ tag: "run", text: "Run 812 went green after the rename" }]),
+        evidence: JSON.stringify([{ t: "run", id: 812 }]),
         shown_count: 18,
         outcome_count: 12,
         green_count: 10,
