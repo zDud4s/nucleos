@@ -1044,6 +1044,11 @@ pub(super) async fn run_subcommand() -> bool {
         codex_mcp_install();
         return true;
     }
+    // `--install-sandbox`, `--uninstall-sandbox`, `--sandbox-gc`: elevated owner commands; they exit with
+    // their own code (3 while a daemon answers) and never fall through to the daemon.
+    if let Some(code) = sandbox_cli::dispatch(&std::env::args().collect::<Vec<_>>()).await {
+        std::process::exit(code);
+    }
     false
 }
 

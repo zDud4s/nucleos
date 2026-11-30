@@ -33,7 +33,7 @@ mod guard;
 pub mod real_run;
 pub mod repo;
 #[cfg(windows)]
-mod win;
+pub(crate) mod win;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
