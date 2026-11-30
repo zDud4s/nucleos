@@ -144,20 +144,14 @@ export { useExclusionRequests } from "./fleet";
 /**
  * §1 — the sessions where an agent has asked for the wheel.
  *
- * Moved to `data/browser.ts` — Browser data, and now read from two pages —
- * and re-exported here under the idiom this file already uses for
- * `useContactMerges`, so nothing below has to change which door it imports
- * these through.
+ * Lives in `data/browser.ts` (read from two pages), re-exported here.
  */
 export { useWheelRequests, isWheelRequest, type BrowserSession, type WheelRequest } from "./browser";
 
 /**
  * §5 — the pairs the núcleo thinks are one person, and the shapes they carry.
  *
- * Moved to `data/contacts.ts` — Contacts data, and now read from two pages —
- * and re-exported here under the idiom this file already uses for
- * `useProposals` and `useExclusionRequests`, so nothing below has to change
- * which door it imports these through.
+ * Lives in `data/contacts.ts` (read from two pages), re-exported here.
  */
 export { useContactMerges, type MergeSide, type MergeSuggestion } from "./contacts";
 
@@ -234,9 +228,8 @@ export function sumWaitingCount(read: WaitingCountRead): number | undefined {
 /**
  * The one shared "waiting on you" number, as a single read.
  *
- * It used to mount the seven decision lists and take their lengths — seven polls from every
- * page, each shipping a whole list for a number. `GET /waiting/count` counts the same lists the
- * same way on the daemon (`countWaitingDecisions` stays the owner of the arithmetic for the
+ * `GET /waiting/count` counts the seven decision lists on the daemon, so no page polls whole
+ * lists for a number (`countWaitingDecisions` stays the owner of the arithmetic for the
  * Waiting page, which draws the lists anyway). A partial count is still more useful than a
  * blank when one list fails.
  */
@@ -392,7 +385,7 @@ export function useRejectProposal() {
 }
 
 /**
- * Refuse only the action (spec B D12): the run continues in the same conversation without it.
+ * Refuse only the action: the run continues in the same conversation without it.
  *
  * Nothing is granted and nothing is queued: a declined push never reaches the git queue. The
  * same action asked again in this task is refused without asking anybody. A job's node answers
