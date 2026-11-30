@@ -117,6 +117,9 @@ pub fn refusal_text(kind: &str) -> String {
     format!("error: owner rejected a team action of kind {kind}")
 }
 
+/// One failed team item: (team_run_id, agent_id, area, run_id, stdout, stderr).
+type FailedItemRow = (String, String, String, i64, Option<String>, Option<String>);
+
 /// Failed specialist items (runs.status = 'failed' only) and refused actions (state 'failed', error
 /// 'rejected', ordinal set) of agents with an area, for every team run finished within the window.
 pub async fn gather_occurrences(
@@ -126,7 +129,7 @@ pub async fn gather_occurrences(
     let cutoff = (now - chrono::Duration::days(TEAM_WINDOW_DAYS)).to_rfc3339();
     let mut out = Vec::new();
 
-    let failed: Vec<(String, String, String, i64, Option<String>, Option<String>)> =
+    let failed: Vec<FailedItemRow> =
         sqlx::query_as(
             "SELECT i.team_run_id, i.agent_id, a.area, r.id, r.stdout, r.stderr
            FROM team_items i

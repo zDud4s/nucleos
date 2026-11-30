@@ -184,7 +184,7 @@ pub async fn nearest_existing_area_with(
         let Some(sim) = crate::embed::cosine(&vectors[0], vector) else {
             continue;
         };
-        if sim >= threshold && best.map_or(true, |(b, _)| sim > b) {
+        if sim >= threshold && best.is_none_or(|(b, _)| sim > b) {
             best = Some((sim, area.slug.as_str()));
         }
     }
@@ -210,10 +210,10 @@ pub async fn set_agent_area(
     agent_id: &str,
     slug: Option<&str>,
 ) -> Result<(), SetAreaError> {
-    if let Some(slug) = slug {
-        if get_area(pool, slug).await?.is_none() {
-            return Err(SetAreaError::NoSuchArea);
-        }
+    if let Some(slug) = slug
+        && get_area(pool, slug).await?.is_none()
+    {
+        return Err(SetAreaError::NoSuchArea);
     }
     let done = sqlx::query("UPDATE agents SET area = ? WHERE id = ?")
         .bind(slug)

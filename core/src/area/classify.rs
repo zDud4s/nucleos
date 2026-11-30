@@ -48,7 +48,7 @@ fn starts_a_word(text: &str, keyword: &str) -> bool {
         text[..at]
             .chars()
             .next_back()
-            .map_or(true, |c| !c.is_alphanumeric())
+            .is_none_or(|c| !c.is_alphanumeric())
     })
 }
 
