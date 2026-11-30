@@ -2,19 +2,18 @@
 //!
 //! Which profile a browsing session runs in, and whether it may run at all.
 //!
-//! Pure: no I/O, no database, no Chrome. The same split `trust.rs` has from the modules that call
-//! it, and for the same reason — this is the security decision of the browser pillar, so it is a
-//! table of cases rather than a branch buried in a handler.
+//! Pure: no I/O, no database, no Chrome. The same split `trust.rs` has, for the same reason — this
+//! is the security decision of the browser pillar, so it is a table of cases rather than a branch
+//! buried in a handler.
 //!
 //! # Two decisions, not one
 //!
-//! 1. **May this reach the browser at all?** (spec §6.0b) The v1 serves the assistant. An autonomous
-//!    pillar is refused structurally, and an assistant turn with nobody in front of it is refused
-//!    situationally. Those are different refusals with different remedies, and collapsing them into
-//!    one would send someone to fix the wrong thing.
-//! 2. **Where does it happen?** (spec §5.3) The agent chooses WHAT to look at; this module chooses
-//!    WHERE. A host the project has logged into runs in the project profile; anything else is handed
-//!    to a throwaway. Landing somewhere off the list is not an error — it is a downgrade.
+//! 1. **May this reach the browser at all?** Only the assistant is served. An autonomous pillar is
+//!    refused structurally, and an assistant turn with nobody in front of it is refused
+//!    situationally. Different remedies, so they must not be collapsed.
+//! 2. **Where does it happen?** The agent chooses WHAT to look at; this module chooses WHERE. A host
+//!    the project has logged into runs in the project profile; anything else is handed to a
+//!    throwaway. Landing somewhere off the list is not an error — it is a downgrade.
 //!
 //! # Why this is stricter than `trust.rs`, on purpose
 //!
@@ -22,7 +21,7 @@
 //! be read as written. This module decides what runs inside a profile holding live login cookies,
 //! and there a subdomain is a different principal: `evil.jira.example.com` is registrable by whoever
 //! controls the zone, and one XSS on any subdomain would otherwise reach the session. So here the
-//! match is on the **whole origin** — scheme, host and port, exactly (spec §5.3). No wildcards.
+//! match is on the **whole origin** — scheme, host and port, exactly. No wildcards.
 
 use url::Url;
 
@@ -55,10 +54,9 @@ pub enum Surface {
     Assistant,
     /// A pillar, a scheduled run, a repo trigger. Not an assistant surface at all.
     ///
-    /// Never constructed in production, and that IS the design (spec §6.0b): the v1 serves the
-    /// assistant, and the autonomous path is left as a seam rather than a road. The variant exists
-    /// so the refusal is a case in the table with a test on it, instead of an absence somebody later
-    /// fills in with a default. The pillar that builds that path is the one that deletes this line.
+    /// Never constructed in production, and that IS the design: the autonomous path is a seam rather
+    /// than a road. The variant exists so the refusal is a case in the table with a test on it,
+    /// instead of an absence somebody later fills in with a default.
     #[allow(dead_code)]
     Autonomous,
 }
@@ -70,25 +68,22 @@ pub enum Outcome {
     Open(Profile),
     /// Do not open one.
     ///
-    /// `recoverable` says whether the person can do something about it right now. Opening the shell
-    /// fixes [`RULE_NO_ONE_PRESENT`]; nothing the person does today fixes [`RULE_REACH_UNDESIGNED`],
-    /// because that path is not built. A refusal that does not say which of the two it is invites
-    /// the wrong remedy.
+    /// `recoverable` says whether the person can do something about it right now: opening the shell
+    /// fixes [`RULE_NO_ONE_PRESENT`]; nothing fixes [`RULE_REACH_UNDESIGNED`].
     Refused { recoverable: bool },
 }
 
 /// The verdict and the rule that produced it.
 ///
-/// The rule travels with the verdict for the reason it does in `trust.rs` and `priority.rs`:
-/// "refused" alone cannot be audited, and the interesting question is always which condition failed.
+/// The rule travels with the verdict, as in `trust.rs` and `priority.rs`: "refused" alone cannot be
+/// audited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Decision {
     pub outcome: Outcome,
     pub rule: &'static str,
 }
 
-/// Not an assistant surface. **Not recoverable** — the autonomous path is designed as a seam and
-/// not built (spec §6.0b). The pillar that builds it is the one that removes this rule.
+/// Not an assistant surface. **Not recoverable** — the autonomous path is a seam and not built.
 pub const RULE_REACH_UNDESIGNED: &str = "reach-undesigned";
 /// An assistant turn, but nobody in the foreground to take the wheel. **Recoverable:** the person
 /// opens the shell.
@@ -109,10 +104,9 @@ pub const RULE_REDIRECTED_OUT: &str = "redirected-out-ephemeral";
 /// redirected.
 ///
 /// `surface` and `requester` are two questions, not one. `requester` is derived from
-/// `attention::owner_is_present` and therefore cannot tell a pillar apart from an assistant turn
-/// whose owner has the shell closed — an assistant turn arriving over Telegram at midnight looks
-/// exactly like a cron job. Asking the surface separately is what stops that person being told
-/// "autonomous reach is not designed" when the reach is designed and what is missing is them.
+/// `attention::owner_is_present` and cannot tell a pillar from an assistant turn whose owner has
+/// the shell closed (e.g. over Telegram at midnight); the surface is what keeps that person from
+/// being told "autonomous reach is not designed".
 pub fn decide(
     requested: &str,
     final_url: &str,
@@ -120,9 +114,8 @@ pub fn decide(
     requester: Requester,
     project_sites: &[String],
 ) -> Decision {
-    // Structure before situation, and both before the url. The order is the same argument
-    // `trust.rs` makes at its line 91: report the FIRST thing that was wrong, so the reported
-    // reason is the one worth acting on.
+    // Structure before situation, and both before the url, as in `trust.rs`: report the FIRST thing
+    // that was wrong, so the reported reason is the one worth acting on.
     if surface != Surface::Assistant {
         return Decision {
             outcome: Outcome::Refused { recoverable: false },
@@ -144,7 +137,7 @@ pub fn decide(
         };
     };
 
-    // Off the list is a DOWNGRADE, not a refusal (spec §5.4): the url is handed to a throwaway,
+    // Off the list is a DOWNGRADE, not a refusal: the url is handed to a throwaway,
     // where a stranger's page runs with no login to steal.
     if !listed(&requested_origin, project_sites) {
         return Decision {
@@ -172,15 +165,13 @@ pub fn decide(
 
 /// The origin of a url — `scheme://host[:port]` — normalised, or `None` if it is not one we admit.
 ///
-/// `https` only (spec §5.3). Plain `http` inside a profile that holds live session cookies means
-/// anyone on the path can read and rewrite the page the agent is about to act on, so it is refused
-/// here rather than downgraded. The cost is real and worth naming: an internal tool served over
-/// `http` cannot be a project site, and has to be reached by hand.
+/// `https` only. Plain `http` inside a profile that holds live session cookies means anyone on the
+/// path can read and rewrite the page the agent is about to act on, so it is refused here rather
+/// than downgraded. An internal tool served over `http` cannot be a project site.
 ///
-/// `Url::host_str` does the work rather than any amount of string handling, because the shapes that
-/// break a hand-rolled extractor are the shapes an attacker reaches for: `https://jira.example@evil.com/`
-/// has host `evil.com`. It also gives IDN hosts back in punycode, which is what makes the homograph
-/// case fall out for free instead of needing to be spotted.
+/// `Url::host_str` does the work rather than string handling, because the shapes that break a
+/// hand-rolled extractor are the ones an attacker reaches for: `https://jira.example@evil.com/`
+/// has host `evil.com`. It also gives IDN hosts back in punycode, which exposes homographs.
 pub fn origin_of(raw: &str) -> Option<String> {
     let parsed = Url::parse(raw).ok()?;
     if parsed.scheme() != "https" {
@@ -193,7 +184,7 @@ pub fn origin_of(raw: &str) -> Option<String> {
     if host.is_empty() {
         return None;
     }
-    // The port is part of the identity (spec §5.3): a different port is a different service, even
+    // The port is part of the identity: a different port is a different service, even
     // on the same machine. `Url::port_or_known_default` fills in 443 so that `https://x` and
     // `https://x:443` are the same origin, which they are.
     let port = parsed.port_or_known_default()?;
@@ -234,13 +225,12 @@ fn normalise_entry(entry: &str) -> Option<String> {
 }
 
 /// The origins a human login traversed, in order, deduplicated — the set granted as one when the
-/// person comes back (spec §5.3a).
+/// person comes back.
 ///
-/// Real logins are not one host. Signing in to a Microsoft-backed tool walks through
+/// Real logins are not one host: signing in to a Microsoft-backed tool walks through
 /// `login.microsoftonline.com` and `login.live.com` before landing, and granting only the
-/// destination leaves every subsequent login broken in a way that looks like the allowlist is
-/// simply wrong. Granting the chain is the honest alternative, and it is granted **at return** —
-/// once, for the whole set — so a login abandoned halfway grants nothing.
+/// destination breaks every later login. The chain is granted **at return**, once, for the whole
+/// set, so a login abandoned halfway grants nothing.
 pub fn granted_origins(chain: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for step in chain {
