@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, screen, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { AreasView, splitRows } from "./AreasView";
 import { renderWithRouter } from "../../test/harness";
 import type { AreaRowView, AreaSummary } from "../../data/areas";
+import { ApiRefusal } from "../../data/client";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -156,5 +157,91 @@ describe("AreasView", () => {
     await renderWithRouter(<AreasView />);
 
     expect(await screen.findByText("No areas yet")).toBeDefined();
+  });
+
+  describe("row actions", () => {
+    const TRIAL = areaRow({ id: 7, title: "Trial seven", trial: true, trial_started_at: "2026-11-01T00:00:00Z" });
+    const PERM = areaRow({ id: 8, title: "Permanent eight" });
+
+    function writes() {
+      return daemon.apiFetch.mock.calls.filter((call) => call[1]?.method === "POST");
+    }
+
+    it("Remove on a trial row retires the trial", async () => {
+      serve([areaSummary()], [TRIAL, PERM]);
+      await renderWithRouter(<AreasView />);
+      await screen.findByText("Trial seven");
+      const base = daemon.apiFetch.getMockImplementation()!;
+      // Hold the refetch back so only the optimistic hide can remove the row.
+      daemon.apiFetch.mockImplementation(async (path: string, init?: { method?: string }) => {
+        if (init?.method === "POST") return undefined;
+        if (writes().length > 0) return new Promise(() => {});
+        return base(path);
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove Trial seven" }));
+
+      expect(screen.queryByText("Trial seven")).toBeNull();
+      await waitFor(() =>
+        expect(daemon.apiFetch).toHaveBeenCalledWith("/knowledge/7/retire-trial", { method: "POST" }),
+      );
+    });
+
+    it("Remove on a permanent row reverts with the owner note", async () => {
+      serve([areaSummary()], [TRIAL, PERM]);
+      await renderWithRouter(<AreasView />);
+      await screen.findByText("Permanent eight");
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove Permanent eight" }));
+
+      await waitFor(() =>
+        expect(daemon.apiFetch).toHaveBeenCalledWith("/knowledge/8/revert", {
+          method: "POST",
+          body: '{"note":"removed by the owner"}',
+        }),
+      );
+    });
+
+    it("Keep appears on trial rows only and confirms the trial", async () => {
+      serve([areaSummary()], [TRIAL, PERM]);
+      await renderWithRouter(<AreasView />);
+      await screen.findByText("Trial seven");
+
+      expect(screen.queryByRole("button", { name: "Keep Permanent eight" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Keep Trial seven" }));
+
+      await waitFor(() =>
+        expect(daemon.apiFetch).toHaveBeenCalledWith("/knowledge/7/confirm-trial", { method: "POST" }),
+      );
+    });
+
+    it("a refused removal brings the row back and says why", async () => {
+      serve([areaSummary()], [TRIAL, PERM]);
+      await renderWithRouter(<AreasView />);
+      await screen.findByText("Trial seven");
+      const base = daemon.apiFetch.getMockImplementation()!;
+      daemon.apiFetch.mockImplementation(async (path: string, init?: { method?: string }) => {
+        if (init?.method === "POST") throw new ApiRefusal(409, "conflict", "");
+        return base(path);
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove Trial seven" }));
+
+      expect(await screen.findByText("Trial seven")).toBeDefined();
+      expect(await screen.findByRole("status")).toBeDefined();
+    });
+
+    it("button labels start with a capital", async () => {
+      serve([areaSummary()], [TRIAL, PERM]);
+      const { container } = await renderWithRouter(<AreasView />);
+      await screen.findByText("Trial seven");
+
+      const buttons = Array.from(container.querySelectorAll("button"));
+      expect(buttons.length).toBeGreaterThan(0);
+      // An icon-only button (the Tip trigger) has no visible text: its accessible name counts.
+      for (const button of buttons) {
+        expect(button.textContent || button.getAttribute("aria-label") || "").toMatch(/^[A-Z]/);
+      }
+    });
   });
 });

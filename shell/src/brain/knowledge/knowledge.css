@@ -357,3 +357,8 @@
   font-size: var(--text-xs);
   color: var(--text-muted);
 }
+
+.areas-actions {
+  display: flex;
+  gap: 4px;
+}

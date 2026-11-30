@@ -1,6 +1,15 @@
-import { useMemo, type ReactNode } from "react";
-import { gainLabel, useArea, useAreas, type AreaRowView, type AreaSummary } from "../../data/areas";
-import { ErrorNote, Quiet, Rows, Row, SectionHead, Segmented, Skeleton, Disclosure, Tip, relativeText } from "../../ui";
+import { useMemo, useState, type ReactNode } from "react";
+import {
+  gainLabel,
+  useArea,
+  useAreas,
+  useKeepAreaRow,
+  useRemoveAreaRow,
+  type AreaRowView,
+  type AreaSummary,
+} from "../../data/areas";
+import { DecisionRefusal } from "./WaitingPanel";
+import { Button, ErrorNote, Quiet, Rows, Row, SectionHead, Segmented, Skeleton, Disclosure, Tip, relativeText } from "../../ui";
 import "./knowledge.css";
 
 export interface AreasViewProps {
@@ -36,11 +45,48 @@ function lastStudyTitle(at: string | null): string {
   return at === null ? "Not studied yet" : `Last studied ${relativeText(Date.parse(at), Date.now())}`;
 }
 
+/** What a row's actions can do, and what happened to the last attempt on each row. */
+interface RowControls {
+  busy: boolean;
+  refusals: ReadonlyMap<number, unknown>;
+  remove(row: AreaRowView): void;
+  keep(row: AreaRowView): void;
+}
+
 export function AreasView({ slug, onSlug }: AreasViewProps) {
+  const removeRow = useRemoveAreaRow();
+  const keepRow = useKeepAreaRow();
+  // Rows hidden at once on Remove; a refusal puts them back. The mutations live here,
+  // not in the row, because a hidden row unmounts and per-call callbacks die with it.
+  const [removed, setRemoved] = useState<ReadonlySet<number>>(new Set());
+  const [refusals, setRefusals] = useState<ReadonlyMap<number, unknown>>(new Map());
+  const controls: RowControls = {
+    busy: removeRow.isPending || keepRow.isPending,
+    refusals,
+    remove(row) {
+      setRefusals((prev) => without(prev, row.id));
+      setRemoved((prev) => new Set(prev).add(row.id));
+      removeRow.mutate(row, {
+        onError: (error) => {
+          setRemoved((prev) => withoutId(prev, row.id));
+          setRefusals((prev) => new Map(prev).set(row.id, error));
+        },
+      });
+    },
+    keep(row) {
+      setRefusals((prev) => without(prev, row.id));
+      keepRow.mutate(row.id, {
+        onError: (error) => setRefusals((prev) => new Map(prev).set(row.id, error)),
+      });
+    },
+  };
   const areas = useAreas();
   const chosen = slug ?? areas.data?.[0]?.slug ?? null;
   const area = useArea(chosen);
-  const split = useMemo(() => splitRows(area.data?.rows ?? []), [area.data]);
+  const split = useMemo(
+    () => splitRows((area.data?.rows ?? []).filter((row) => !removed.has(row.id))),
+    [area.data, removed],
+  );
 
   if (areas.isError) {
     return <ErrorNote onRetry={() => void areas.refetch()}>The areas could not be loaded</ErrorNote>;
@@ -56,8 +102,8 @@ export function AreasView({ slug, onSlug }: AreasViewProps) {
   } else {
     body = (
       <>
-        <RowGroup label="On trial" tip={TRIAL_TIP} rows={split.trial} />
-        <RowGroup label="Permanent" rows={split.permanent} />
+        <RowGroup label="On trial" tip={TRIAL_TIP} rows={split.trial} controls={controls} />
+        <RowGroup label="Permanent" rows={split.permanent} controls={controls} />
       </>
     );
   }
@@ -93,14 +139,24 @@ export function AreasView({ slug, onSlug }: AreasViewProps) {
   );
 }
 
-function RowGroup({ label, tip, rows }: { label: string; tip?: string; rows: AreaRowView[] }) {
+function RowGroup({
+  label,
+  tip,
+  rows,
+  controls,
+}: {
+  label: string;
+  tip?: string;
+  rows: AreaRowView[];
+  controls: RowControls;
+}) {
   return (
     <section className="learned-group" aria-label={label}>
       <SectionHead title={label} tip={tip === undefined ? undefined : <Tip tip={tip} name={`About ${label}`} />} count={rows.length} />
       {rows.length === 0 ? null : (
         <Rows label={label}>
           {rows.map((row) => (
-            <AreaRow key={row.id} row={row} />
+            <AreaRow key={row.id} row={row} controls={controls} />
           ))}
         </Rows>
       )}
@@ -108,7 +164,7 @@ function RowGroup({ label, tip, rows }: { label: string; tip?: string; rows: Are
   );
 }
 
-export function AreaRow({ row }: { row: AreaRowView }) {
+export function AreaRow({ row, controls }: { row: AreaRowView; controls?: RowControls }) {
   return (
     <Row className="learned-row">
       <div className="learned-head">
@@ -120,6 +176,7 @@ export function AreaRow({ row }: { row: AreaRowView }) {
         <Value name="outcome" value={row.outcome_count} />
         {row.trial && <Value name="Gain" value={gainLabel(row.exam)} />}
       </dl>
+      {controls !== undefined && <RowActions row={row} controls={controls} />}
       <Disclosure label="Details">
         <p className="learned-body">{row.body}</p>
         <span className="learned-source">Source: {row.source}</span>
@@ -127,6 +184,48 @@ export function AreaRow({ row }: { row: AreaRowView }) {
       </Disclosure>
     </Row>
   );
+}
+
+/** "Remove" always; "Keep" only on a trial row. A refused attempt says why under the buttons. */
+function RowActions({ row, controls }: { row: AreaRowView; controls: RowControls }) {
+  const refusal = controls.refusals.get(row.id);
+  return (
+    <>
+      <div className="areas-actions">
+        <Button
+          variant="quiet"
+          aria-label={`Remove ${row.title}`}
+          disabled={controls.busy}
+          onClick={() => controls.remove(row)}
+        >
+          Remove
+        </Button>
+        {row.trial && (
+          <Button
+            variant="quiet"
+            aria-label={`Keep ${row.title}`}
+            disabled={controls.busy}
+            onClick={() => controls.keep(row)}
+          >
+            Keep
+          </Button>
+        )}
+      </div>
+      {refusal !== undefined && <DecisionRefusal error={refusal} />}
+    </>
+  );
+}
+
+function without<V>(map: ReadonlyMap<number, V>, id: number): ReadonlyMap<number, V> {
+  const next = new Map(map);
+  next.delete(id);
+  return next;
+}
+
+function withoutId(set: ReadonlySet<number>, id: number): ReadonlySet<number> {
+  const next = new Set(set);
+  next.delete(id);
+  return next;
 }
 
 function Value({ name, value }: { name: string; value: string | number }) {
