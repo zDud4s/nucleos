@@ -4,9 +4,8 @@ use super::*;
 
 /// A tool-free Ollama boundary for local triage.
 ///
-/// This is deliberately a separate `CommandRunner` rather than a mode on `ClaudeCliRunner`: the
-/// chat endpoint has no tool or session protocol, and pretending otherwise would make ignored CLI
-/// controls look enforced. The retained client also reuses connections across local batches.
+/// A separate `CommandRunner`, not a mode on `ClaudeCliRunner`: the chat endpoint has no tool or
+/// session protocol, so CLI controls would look enforced while being ignored.
 pub struct OllamaRunner {
     pub(super) client: reqwest::Client,
     pub(super) base_url: String,
@@ -32,9 +31,8 @@ impl OllamaRunner {
 
 /// Returns the reason an answer cannot safely enter the content-verdict path.
 ///
-/// Ollama's grammar guarantees JSON shape at sampling time, not useful content. A measured 4B
-/// model returned `[]` deterministically for real receipt mail; treating that as success increments
-/// per-message content failures and can permanently file valid mail as `failed`.
+/// Ollama's grammar guarantees JSON shape, not useful content: a small model can return `[]` for
+/// real mail, which would otherwise count as success and file valid mail as `failed`.
 pub(super) fn unusable_local_answer(answer: &str) -> Option<String> {
     let value: serde_json::Value = match serde_json::from_str(answer) {
         Ok(value) => value,
@@ -64,15 +62,8 @@ pub(super) fn unusable_local_answer(answer: &str) -> Option<String> {
 
 /// POSTs one prompt to Ollama's chat endpoint and returns the model's text.
 ///
-/// Lifted out of `OllamaRunner::run_prompt` so a second local-model consumer — the voice pillar's
-/// cleanup pass — reaches the same loopback endpoint without standing up a second HTTP client and a
-/// second copy of this error handling.
-///
-/// Two parameters exist because Ollama's payload shape forces them, not for generality's sake:
-/// `format` carries a sampling grammar for callers that need one and is OMITTED from the body when
-/// `None`, because a grammar is what makes triage's JSON valid by construction and plain-text
-/// cleanup must not be constrained by one. `think` is a top-level sibling of `options` rather than a
-/// key inside it, so a caller cannot fold it into `options` and have it take effect.
+/// `format` (a sampling grammar) is OMITTED from the body when `None`, so plain-text callers are
+/// not constrained. `think` is a top-level sibling of `options`, not a key inside it.
 pub async fn ollama_chat(
     client: &reqwest::Client,
     base_url: &str,
@@ -103,13 +94,8 @@ pub async fn ollama_chat(
 
 /// One exchange with the chat endpoint, returning the assistant message whole.
 ///
-/// `ollama_chat` above answers "what did the model say"; this answers "what did the model do",
-/// which for a turn with tools is a different question — the reply that matters may carry no text
-/// at all and only a `tool_calls` array. Returning the message object rather than its content is
-/// what lets a caller tell those apart instead of reading an empty string as an empty answer.
-///
-/// `tools`, like `format`, is OMITTED from the body when `None` rather than sent as null: a model
-/// served a `tools` key it was not meant to see may answer with a tool call nobody can execute.
+/// The message object, not its content, so a reply that is only a `tool_calls` array is not read
+/// as an empty answer. `tools` is OMITTED from the body when `None`, not sent as null.
 #[expect(
     clippy::too_many_arguments,
     reason = "the parameters are the fields of Ollama's /api/chat body, one each. A struct would \
@@ -148,10 +134,8 @@ pub async fn ollama_message(
     // well succeed; a refusal to connect is about the endpoint and every request after it will fail
     // the same way. `pii_shadow`'s sweep reads exactly that distinction to decide between moving
     // past one field and abandoning the pass.
-    // One classification, applied to every await that can expire, rather than to the first one. The
-    // client's timeout covers the body read as well as the request, and a timeout surfacing there
-    // used to be reported as `Other` — which this function's own contract, three lines up, says
-    // means the endpoint is gone. The caller would have abandoned its pass over a slow answer.
+    // Applied to every await that can expire: the client's timeout covers the body read too, and a
+    // timeout there must not surface as `Other`, which means the endpoint is gone.
     fn classify(error: reqwest::Error) -> std::io::Error {
         if error.is_timeout() {
             std::io::Error::new(std::io::ErrorKind::TimedOut, error)
@@ -195,10 +179,8 @@ pub async fn ollama_message(
 
 /// The loopback chat endpoint, as the one exchange `local_agent`'s loop needs.
 ///
-/// Separate from `OllamaRunner` rather than a method on it, because they are different shapes and
-/// the difference matters: a `CommandRunner` answers a prompt and is forbidden tools, while this
-/// carries a conversation and exists to offer them. Folding the second into the first would put a
-/// tool-bearing path behind a type whose whole documented promise is `ToolPolicy::None`.
+/// Separate from `OllamaRunner`, whose documented promise is `ToolPolicy::None`; this one carries a
+/// conversation and offers tools.
 pub struct OllamaChat {
     pub(super) client: reqwest::Client,
     pub(super) base_url: String,
@@ -207,20 +189,16 @@ pub struct OllamaChat {
 
 /// Ceiling on one exchange with the local model.
 ///
-/// A turn is up to `MAX_TOOL_ROUNDS` of these, so this is per round rather than per turn — the turn
-/// itself is bounded again by the caller. Generous because a cold model loads from disk on the
-/// first request, and a first message that times out while Ollama is still starting looks exactly
-/// like a broken bot.
+/// Per round, not per turn (a turn is up to `MAX_TOOL_ROUNDS` of these). Generous because a cold
+/// model loads from disk on the first request.
 pub const OLLAMA_EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl OllamaChat {
     /// Builds from a client the caller already owns, and is the only constructor: every
     /// `OllamaChat` in the daemon comes from `assistants::Assistants::local_chat`, so every one of
     /// them shares the ONE `reqwest::Client` the local route was built with in
-    /// `assistants::ConfiguredAssistants::new` — which is also where the reason that client has a
-    /// timeout now lives. There was a `new` beside this that built its own; its last caller was
-    /// `team.rs`, and a second constructor is a second way for a reader to reach Ollama without
-    /// asking the factory which engine is configured.
+    /// `assistants::ConfiguredAssistants::new`, and none reaches Ollama without asking the factory
+    /// which engine is configured.
     pub fn with_client(client: reqwest::Client, base_url: String, model: String) -> Self {
         Self {
             client,
@@ -305,10 +283,7 @@ impl CommandRunner for OllamaRunner {
                 .insert("maxItems".to_string(), serde_json::json!(message_count));
         }
 
-        // The extracted call, against master's request-struct signature: `prompt` is now
-        // `request.prompt`, and the body this builds is pinned by
-        // `ollama_request_body_carries_ctx_grammar_and_think` so the wire format could not drift
-        // while being moved out of here.
+        // The body this builds is pinned by `ollama_request_body_carries_ctx_grammar_and_think`.
         // Batch work: yields the GPU to interactive calls. A preempted batch surfaces as an
         // `Interrupted` io error, like any other transient failure of the run.
         let answer = crate::models::local_gate::background(ollama_chat(
