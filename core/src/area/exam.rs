@@ -250,7 +250,7 @@ pub async fn run_due_with(
     runner: &dyn ExamRunner,
     exec: &dyn CodeExec,
     now: chrono::DateTime<chrono::Utc>,
-    due: &dyn Fn(i64) -> bool,
+    due: &(dyn Fn(i64) -> bool + Sync),
 ) -> sqlx::Result<ExamReport> {
     let _guard = EXAM_LOCK.lock().await;
     let mut report = ExamReport::default();
