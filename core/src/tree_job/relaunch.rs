@@ -224,6 +224,18 @@ pub(super) async fn run_is_live(pool: &SqlitePool, run_id: &str) -> Result<bool,
     Ok(status.is_some_and(|status| LIVE_RUN_STATUSES.contains(&status.as_str())))
 }
 
+/// True when the run's row says it ended in a terminal state other than `interrupted`.
+async fn run_ended_for_good(pool: &SqlitePool, run_id: &str) -> Result<bool, sqlx::Error> {
+    let Ok(run_number) = run_id.parse::<i64>() else {
+        return Ok(false);
+    };
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?")
+        .bind(run_number)
+        .fetch_optional(pool)
+        .await?;
+    Ok(status.is_some_and(|status| status != "interrupted"))
+}
+
 async fn start_again(
     state: &AppState,
     launch: &StoredLaunch,
@@ -261,8 +273,16 @@ const CONTINUE_PROMPT: &str = "The daemon restarted while you were working, whic
     over, and check the worktree for what you already did.";
 
 /// The relaunches that continue the previous run's session when it fits (spec F3): fix, rescue and
-/// wrap. Died, watchdog, transient and quota relaunches follow a failed run and start cold.
+/// wrap. Died, watchdog, transient and quota relaunches follow a failed run and start cold, except
+/// a died relaunch of an interrupted run (see [`resumes_interrupted`]).
 const CONTINUING_PREFIXES: [&str; 3] = [FIX_PREFIX, RESCUE_PREFIX, WRAP_PREFIX];
+
+/// Whether a suffix-less relaunch under `key` continues an interrupted run: the boot's `resume-`
+/// key, and `died-` too, because the sweep's first tick runs alongside the boot relaunch and the one
+/// that wins names the key. [`resumable_session`] still starts a failed run cold.
+fn resumes_interrupted(key: &str) -> bool {
+    key.starts_with(RESUME_PREFIX) || key.starts_with(DIED_PREFIX)
+}
 
 /// What a continued fix, rescue or wrap session is told before the relaunch's own sentence.
 const SESSION_KEPT_PROMPT: &str = "Your session is continued as it was: the node packet and \
@@ -324,12 +344,13 @@ async fn resumable_session(
 }
 
 /// Whether a session written by `runner` can be continued by the launch path that serves resumed
-/// tree runs: the engine must declare `resume`, and it must be the runner that path starts (the
-/// default one, which a run with no recorded runner also ran on). `codex` declares `resume` too, but
-/// `create_tree_node_run_resuming` starts the default runner, which cannot read its session ids.
+/// tree runs: the engine must declare `resume` and the launch path must be able to hold the run to
+/// that engine (`node_run::keep_engine`), since an id only the engine that wrote it can read. A run
+/// with no recorded runner ran on the default one.
 fn session_resumes_here(runner: Option<&str>) -> bool {
     let engine = runner.unwrap_or(crate::engines::CLAUDE);
-    engine == crate::engines::CLAUDE && crate::agents::capabilities::can_resume(engine)
+    crate::engines::adapters::engine_facts::node_resume_supported(engine)
+        && crate::agents::capabilities::can_resume(engine)
 }
 
 async fn cached_job<'a>(
@@ -490,6 +511,11 @@ pub async fn relaunch_resumed(state: &AppState, resumed: &store::Resumed) -> Rel
             if status != "running" || run_is_live(pool, &run_id).await.unwrap_or(true) {
                 continue;
             }
+            // A run that ended on its own (completed, failed, cancelled) is not in flight: only
+            // one the restart cut short (`interrupted`) is started again.
+            if run_ended_for_good(pool, &run_id).await.unwrap_or(true) {
+                continue;
+            }
             if let Some(reason) = budget_refusal(pool, &node).await {
                 // The boot does not spend past the tree's limit: the owner is asked once.
                 let question = refusal_question(&node, &reason);
@@ -546,13 +572,13 @@ pub(super) async fn relaunch_node(
                 Some(suffix) => format!("{}{suffix}", launch.prompt),
                 None => launch.prompt.clone(),
             };
-            // The boot's relaunch of an interrupted node (`resume-<dead run>`, no suffix) continues
-            // its session, and so do the fix, rescue and wrap relaunches of a run that finished or
-            // was interrupted (spec F3): the session already holds the node packet, so it is given
-            // only the relaunch's own sentence. Both need the transcript below half the leaf
-            // budget, so a run that died at its context ceiling (or a failed one) starts cold.
+            // The relaunch of an interrupted node (`resume-` or `died-<dead run>`, no suffix)
+            // continues its session, and so do the fix, rescue and wrap relaunches of a run that
+            // finished or was interrupted (spec F3): the session already holds the node packet, so
+            // it is given only the relaunch's own sentence. Both need the transcript below half the
+            // leaf budget, so a run that died at its context ceiling (or a failed one) starts cold.
             let resume = match prompt_suffix {
-                None if key.starts_with(RESUME_PREFIX) => {
+                None if resumes_interrupted(key) => {
                     resumable_session(state, &launch, dead_run, &["interrupted"])
                         .await
                         .map(|session| (session, CONTINUE_PROMPT.to_owned()))
@@ -1160,10 +1186,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_default_runners_sessions_resume_here() {
+    fn only_resumable_engines_sessions_resume_here() {
         assert!(session_resumes_here(None));
         assert!(session_resumes_here(Some("claude")));
-        assert!(!session_resumes_here(Some("codex")));
+        assert!(session_resumes_here(Some("codex")));
         assert!(!session_resumes_here(Some("agy")));
     }
 
@@ -1293,8 +1319,24 @@ mod tests {
         }
     }
 
+    /// The sweep may beat the boot to an interrupted node, so its key resumes too.
+    #[test]
+    fn a_died_relaunch_resumes_an_interrupted_run_like_the_boot_does() {
+        assert!(resumes_interrupted("resume-1"));
+        assert!(resumes_interrupted("died-1"));
+        for key in [
+            "watchdog-1",
+            "transient-1",
+            "quota-1",
+            "finalfix-1",
+            "initial",
+        ] {
+            assert!(!resumes_interrupted(key), "{key}");
+        }
+    }
+
     #[tokio::test]
-    async fn an_interrupted_run_of_another_runner_restarts_cold() {
+    async fn an_interrupted_codex_run_resumes_and_an_agy_run_restarts_cold() {
         let (state, _runner) = crate::execution::runs::testkit::test_state_with_runner(
             Some(Duration::from_secs(60)),
             Duration::from_secs(600),
@@ -1311,8 +1353,10 @@ mod tests {
         }
 
         assert_eq!(
-            resumable_session(&state, &worktree_launch(), "87", &["interrupted"]).await,
-            None
+            resumable_session(&state, &worktree_launch(), "87", &["interrupted"])
+                .await
+                .as_deref(),
+            Some("sess-abc")
         );
         assert_eq!(
             resumable_session(&state, &worktree_launch(), "88", &["interrupted"]).await,

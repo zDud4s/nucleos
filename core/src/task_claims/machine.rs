@@ -207,11 +207,46 @@ pub async fn open_conflict_tickets(
         ];
         parts.extend(group.states.iter().map(String::as_str));
         let sig = report_gate::sig_of(&parts);
+        let title = format!("merge {source} into {target} conflicts and the resolver gave up");
+        // A merge into `fix/ticket-N` is the fix of ticket N failing to land. A ticket of its own
+        // would launch a tree whose merge can conflict the same way: a cascade. It becomes one
+        // report on ticket N instead, and with no live ticket N it opens nothing.
+        if let Some(fixed) = fix_branch_ticket(&target) {
+            let mut conn = pool.acquire().await?;
+            let row = store::row_by_id(&mut conn, fixed).await?;
+            drop(conn);
+            let live = match row {
+                Some(row) if row.project_id == project_id => {
+                    store::live_by_key(pool, &project_id, &row.key, now).await?
+                }
+                _ => None,
+            };
+            let Some(parent) = live else {
+                tracing::warn!(%source, %target, "tasks: a conflict into a fix branch with no live ticket, none opened");
+                continue;
+            };
+            if report_exists(pool, parent.id, &title).await? {
+                continue;
+            }
+            open_machine_ticket_reporting(
+                pool,
+                &project_id,
+                parent.key,
+                parent.title,
+                title,
+                parent.detail,
+                Vec::new(),
+                now,
+            )
+            .await?;
+            reported += 1;
+            continue;
+        }
         open_machine_ticket(
             pool,
             &project_id,
             key,
-            format!("merge {source} into {target} conflicts and the resolver gave up"),
+            title,
             json!({ "request_ids": group.request_ids, "attempts": group.attempts, "sig": sig }),
             Vec::new(),
             now,
@@ -249,6 +284,22 @@ pub async fn open_landing_conflict(
     )
     .await?;
     Ok(true)
+}
+
+/// `N` of a `fix/ticket-N` branch: the ticket that branch carries the fix of.
+fn fix_branch_ticket(target: &str) -> Option<i64> {
+    target.strip_prefix("fix/ticket-")?.parse().ok()
+}
+
+/// Whether ticket `task_id` already carries a report with exactly this text.
+async fn report_exists(pool: &SqlitePool, task_id: i64, text: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM task_claim_reports WHERE task_id = ? AND detail = ?)",
+    )
+    .bind(task_id)
+    .bind(text)
+    .fetch_one(pool)
+    .await
 }
 
 /// Closes `conflict:<source>-><target>` after a merge of exactly those branches succeeded.
@@ -836,6 +887,56 @@ mod tests {
             .unwrap();
         let later = live_conflict(&pool, "feat/x", "master").await.unwrap();
         assert_eq!(later.report_count, 2);
+    }
+
+    #[test]
+    fn fix_branch_ticket_reads_the_ticket_number() {
+        assert_eq!(fix_branch_ticket("fix/ticket-172"), Some(172));
+        assert_eq!(fix_branch_ticket("fix/ticket-x"), None);
+        assert_eq!(fix_branch_ticket("master"), None);
+    }
+
+    #[tokio::test]
+    async fn a_conflict_into_a_fix_branch_reports_on_that_ticket_and_opens_none() {
+        let pool = crate::testdb::fresh_pool().await;
+        let parent = open_machine_ticket(
+            &pool,
+            "proj",
+            conflict_key("feat/a", "master").unwrap(),
+            "parent".to_owned(),
+            json!({}),
+            Vec::new(),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let target = format!("fix/ticket-{}", parent.id);
+        escalated(&pool, "tree/ticket-1-2/x", &target, MAX).await;
+        // Past the report gate's gap after the parent's own daemon report.
+        let later = Utc::now() + Duration::minutes(11);
+        let first = open_conflict_tickets(&pool, MAX, later).await.unwrap();
+        let second = open_conflict_tickets(&pool, MAX, later).await.unwrap();
+        assert_eq!((first, second), (1, 0));
+        assert_eq!(ticket_count(&pool).await, 1, "no fix-for-fix ticket");
+        let reports: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM task_claim_reports WHERE task_id = ?")
+                .bind(parent.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            reports, 2,
+            "the parent's own report plus one conflict report"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conflict_into_a_fix_branch_with_no_live_ticket_opens_nothing() {
+        let pool = crate::testdb::fresh_pool().await;
+        escalated(&pool, "tree/ticket-9-1/x", "fix/ticket-9999", MAX).await;
+        let opened = open_conflict_tickets(&pool, MAX, Utc::now()).await.unwrap();
+        assert_eq!(opened, 0);
+        assert_eq!(ticket_count(&pool).await, 0);
     }
 
     #[tokio::test]

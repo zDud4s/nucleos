@@ -918,15 +918,18 @@ def report_outcome(payload: dict) -> None:
         body = json.dumps(
             {
                 "run_id": run_id,
+                "engine": "claude",
                 "tool_name": payload.get("tool_name", ""),
                 "tool_input": payload.get("tool_input", {}),
                 "tool_response": payload.get("tool_response", {}),
                 "event": payload.get("hook_event_name", ""),
                 "tool_use_id": payload.get("tool_use_id"),
+                "cwd": payload.get("cwd"),
+                "session_id": payload.get("session_id"),
             }
         ).encode()
         request = urllib.request.Request(
-            f"{daemon_url}/hooks/posttooluse",
+            f"{daemon_url}/hooks/node-gate-post",
             data=body,
             headers={
                 "Authorization": f"Bearer {token}",
@@ -2875,13 +2878,16 @@ def main() -> None:
     body = json.dumps(
         {
             "run_id": run_id,
+            "engine": "claude",
             "tool_name": payload.get("tool_name", ""),
             "tool_input": payload.get("tool_input", {}),
+            "cwd": payload.get("cwd"),
+            "session_id": payload.get("session_id"),
             **agent_fields(payload),
         }
     ).encode()
     request = urllib.request.Request(
-        f"{daemon_url}/hooks/pretooluse-decision",
+        f"{daemon_url}/hooks/node-gate",
         data=body,
         headers={
             "Authorization": f"Bearer {token}",

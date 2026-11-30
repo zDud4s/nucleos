@@ -311,6 +311,27 @@ pub fn diff_since(root: &Path, base: &str, rel: &str) -> Result<String, InspectE
     diff_with(root, &[base, "--", rel])
 }
 
+/// What `to` holds that `from` does not: `git diff from...to`, over the same hardened `diff_with`.
+///
+/// Both are branch names the daemon recorded, validated all the same: a revision that may begin
+/// with `-` is an option to git, and one holding `..` or whitespace would turn this range into
+/// another one. The trailing `--` makes git read the range as a revision and never as a path.
+pub fn diff_range(root: &Path, from: &str, to: &str) -> Result<String, InspectError> {
+    let safe = |name: &str| {
+        !name.is_empty()
+            && !name.starts_with('-')
+            && !name.contains("..")
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+    };
+    if !safe(from) || !safe(to) {
+        return Err(InspectError::UnsafePath);
+    }
+    let range = format!("{from}...{to}");
+    diff_with(root, &[&range, "--"])
+}
+
 fn diff_with(root: &Path, extra: &[&str]) -> Result<String, InspectError> {
     use std::io::Read;
 
@@ -518,7 +539,7 @@ pub struct Branches {
     ///
     /// **A heuristic for this panel, and no longer `land.rs`'s own answer.** Before
     /// `core/src/land.rs` existed this WAS where a landing's target came from, and the two were the
-    /// same read; the design at `.ai/specs/2026-08-27-dono-da-arvore-principal-design.md` killed
+    /// same read; the design at `<state_dir>/specs/2026-08-27-dono-da-arvore-principal-design.md` killed
     /// that read precisely because a checkout parked on the wrong branch silently redirected every
     /// landing. `land::integration_branch` now answers from `autopilot_state.integration_branch`,
     /// declared once per project rather than read off a worktree. This function is synchronous and

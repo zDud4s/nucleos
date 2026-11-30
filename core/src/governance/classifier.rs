@@ -152,6 +152,11 @@ const TREE_AGENT_TOOLS: &[&str] = &[
     "mcp__nucleos__tree_status",
     "mcp__nucleos__task_claim",
     "mcp__nucleos__spec_backlog",
+    // A tree node queues a merge of its own branch and reads the ticket back. The route behind
+    // them (`auth::vcs_tree_run_admits`) admits only a merge of the run's own worktree branch and
+    // the run's own tickets; anything else is a 403 there.
+    "mcp__nucleos__vcs_request",
+    "mcp__nucleos__vcs_ticket",
     "Monitor",
 ];
 
@@ -7849,6 +7854,28 @@ mod tests {
                 classify(tool, &json!({}), Some(Path::new("C:/work/repo"))),
                 "pending_approval",
                 "unrecognized-tool",
+            );
+        }
+    }
+
+    #[test]
+    fn a_tree_nodes_vcs_tools_are_allowed_by_exact_name_only() {
+        for tool in ["mcp__nucleos__vcs_request", "mcp__nucleos__vcs_ticket"] {
+            let result = classify(tool, &json!({}), Some(Path::new("C:/work/repo")));
+            assert_eq!(result.decision.decision, "allow", "{tool}");
+            assert_ne!(result.action_class, "unrecognized-tool", "{tool}");
+        }
+        for tool in [
+            "mcp__nucleos__vcs_request_all",
+            "mcp__nucleos__vcs_tickets",
+            "mcp__other__vcs_request",
+        ] {
+            assert_eq!(
+                classify(tool, &json!({}), Some(Path::new("C:/work/repo")))
+                    .decision
+                    .decision,
+                "pending_approval",
+                "{tool}"
             );
         }
     }

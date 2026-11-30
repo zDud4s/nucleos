@@ -178,6 +178,9 @@ mod tests {
             steerable: false,
             permission_mode: None,
             account_choice: None,
+            phase: None,
+            engine: None,
+            parent_run_id: None,
         }
     }
 

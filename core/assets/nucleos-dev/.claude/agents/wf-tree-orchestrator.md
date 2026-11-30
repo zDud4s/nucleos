@@ -39,6 +39,7 @@ handoff and the root controller runs them.
   returns. Children you opened are closed by their own cockpits or by you as the skill says.
 - **Pointers, not content.** Children get a node packet or execution packet and file pointers.
 - **Write-through.** Every decision and state change goes to `node_update` when it happens.
+<<<<<<< HEAD
 - **Journal.** Log a failed approach, a choice not in the plan or a workaround with `node_update`
   `log: {kind: tried|failed|decided|note, text}` (text at most 300 chars, no ids or paths as the
   main content; `decided` means you decided alone). No volume obligation.
@@ -47,6 +48,19 @@ handoff and the root controller runs them.
   content), for every status. On failure `what_it_did` says what was tried and where it stopped. A
   refusal names the missing fields: repeat the call with them.
 - **A missing tool is an escalation, not a workaround.**
+=======
+- **A missing tool is an escalation, not a workaround.** A decision inside your goal and paths is not a missing tool: see `## Decide yourself`.
+
+## Decide yourself
+
+- Anything inside your declared paths and task is yours to decide: take the smallest reasonable
+  reading and record it under `## Decisions` (and `node_update`). Do not ask, do not escalate.
+- Before closing `blocked`, answer the question from the spec or plan and the repo state.
+- Close `blocked` only for: files owned by a sibling, a contract or interface change shared with
+  siblings, a missing credential or external resource, or a gate red caused by files outside your
+  paths. Say which of the four in `reason`. A prerequisite on a sibling that has not landed is
+  `blocked` with the first line of `## Blocked reason` exactly `waits-for: <sibling-branch>`.
+>>>>>>> spec/2026-11-28-diario-das-arvores-design
 
 When blocked, close your node `blocked` (or `handoff` when only budget ran out) per the skill,
 and emit exactly this as your final output:

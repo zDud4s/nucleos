@@ -126,6 +126,9 @@ const PROJECT_SCOPED: &[&str] = &[
     "run_presets",
     "runs",
     "scheduler_state",
+    // Pending and past wakes of the sessions that launched the project's trees (migration 0353): working
+    // history, so forgetting the project takes them.
+    "session_wakes",
     // The daily rollup of a project's shadow decisions and the actions its owner already reviewed
     // (migration 0291): the project's history once the raw rows are pruned, so it goes with it.
     "shadow_decision_days",
@@ -210,6 +213,9 @@ const VIA_PARENT: &[(&str, &str, &str)] = &[
     ("task_claim_events", "task_id", "task_claims"),
     // The reports filed on a task (migration 0286): same ownership as its event log.
     ("task_claim_reports", "task_id", "task_claims"),
+    // The append-only facts journal of a tree job (migration 0356): owned by the project through its
+    // tree job only, like the claim logs above.
+    ("tree_journal", "tree_job_id", "tree_jobs"),
 ];
 
 /// What a project has on record, in the nouns somebody would recognise.

@@ -22,6 +22,8 @@ export interface FleetNode {
   done_omitted: number;
   project: string | null;
   run_id: number | null;
+  /** The engine's own session/thread id; absent for a run that never got one. */
+  engine_session_id?: string | null;
   capabilities: Capabilities;
 }
 export interface NodeMetrics {

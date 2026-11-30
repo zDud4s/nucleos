@@ -21,6 +21,9 @@ exec </dev/null
 
 failures=""
 skipped=""
+# Steps the broker never admitted (heavy.py exit 75: the queue wait ran out and the command did not
+# run). Not failures: with no real red the gate exits 75 so the daemon requeues the unit.
+unadmitted=""
 
 # Every step's output is streamed exactly as it always was AND kept, so that a red step's own last
 # lines can be repeated under its name in the closing summary. The daemon hands the node that must
@@ -72,7 +75,9 @@ run() {
   shift 2
   [ -n "$captures" ] && capture="$captures/step"
   printf '\n=== %s ===\n' "$label"
-  if [ -n "$failures" ] && [ "${NUCLEOS_GATE_KEEP_GOING:-0}" != 1 ]; then
+  # A step the broker never admitted stops the gate even under KEEP_GOING: the machine is saturated,
+  # so every later heavy step would wait out its own queue timeout too. Exit 75 early instead.
+  if [ -n "$unadmitted" ] || { [ -n "$failures" ] && [ "${NUCLEOS_GATE_KEEP_GOING:-0}" != 1 ]; }; then
     printf 'skip %s\n' "$label"
     skipped="$skipped  $label"$'\n'
     return 0
@@ -108,6 +113,9 @@ run() {
     if grep -q 'heavy: PARTIAL pass' "$capture" 2>/dev/null; then
       printf 'note %s: PARTIAL pass, only the previously failing tests re-ran (NUCLEOS_HEAVY_FULL=1 forces a full run)\n' "$label"
     fi
+  elif [ "$status" -eq 75 ]; then
+    printf 'NOT RUN %s (broker queue timeout)\n' "$label"
+    unadmitted="$unadmitted  $label"$'\n'
   else
     printf 'FAIL %s\n' "$label"
     failures="$failures  $label"$'\n'"$(kept_lines "$capture")"$'\n'
@@ -187,8 +195,15 @@ print_summary() {
   if [ -n "$failures" ]; then
     printf '\ngates FAILED:\n%s' "$failures" >&2
     # After the evidence, so it stays inside the daemon's 4096-byte tail with it.
+    [ -n "$unadmitted" ] && printf '\nnot run (broker queue timeout):\n%s' "$unadmitted" >&2
     [ -n "$skipped" ] && printf '\nnot run, after the first red step:\n%s' "$skipped" >&2
     return 1
+  fi
+  if [ -n "$unadmitted" ]; then
+    # No real red, but part of the gate never ran: 75 tells the verify executor to requeue the unit.
+    printf '\ngates NOT RUN (broker queue timeout, exit 75):\n%s' "$unadmitted" >&2
+    [ -n "$skipped" ] && printf '\nnot run, after the queue timeout:\n%s' "$skipped" >&2
+    return 75
   fi
   printf '\nall gates green.\n'
 }
@@ -546,6 +561,15 @@ if [ "$target" = core ] || [ "$target" = all ]; then
   # filter names the module, so a new guard wired there is picked up with no edit here, and an
   # empty match makes nextest exit non-zero ("no tests to run"): the pre-step cannot pass vacuously.
   # Without nextest (CI, a fresh machine) the gate is what it was, plus the same pre-step.
+  #
+  # Windows: test processes use <dev home>\scratch\test-tmp (Defender-excluded), not %TEMP%. TMPDIR is
+  # for Git's MSYS tools. Same dir as `space_free_tempdir` (core/src/execution/git_exec.rs).
+  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*)
+    test_tmp="${NUCLEOS_DEV_HOME:-C:/nucleos-dev}/scratch/test-tmp"
+    if mkdir -p "$test_tmp" 2>/dev/null && test_tmp="$(cd "$test_tmp" && pwd -W 2>/dev/null)" && [ -n "$test_tmp" ]; then
+      export TEMP="$test_tmp" TMP="$test_tmp" TMPDIR="$test_tmp" NUCLEOS_TEST_TMP_SET=1
+    fi ;;
+  esac
   if cargo nextest --version >/dev/null 2>&1; then
     gate_threads nextest
     if [ "${NUCLEOS_GATE_NO_FAIL_FAST:-}" = 1 ]; then gate_ff=--no-fail-fast; else gate_ff=--max-fail=1; fi
@@ -789,4 +813,5 @@ if [ "$target" = broker ]; then
   fi
 fi
 
-print_summary || exit 1
+print_summary
+exit "$?"
