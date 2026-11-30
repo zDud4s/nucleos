@@ -107,6 +107,7 @@ export { StepLine, type StepLineProps, type StepPoint, type StepSeries } from ".
 export { Teach, type TeachProps } from "./Teach";
 export { Tip, type TipProps, type TipState } from "./Tip";
 export { Term, type TermProps } from "./Term";
+export { LearnMore, type LearnMoreProps } from "./LearnMore";
 export { Well, type WellProps } from "./Well";
 export { Who, type WhoProps } from "./Who";
 export { readState, type StateDomain, type StateReading } from "./state-map";

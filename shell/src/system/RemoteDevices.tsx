@@ -88,6 +88,7 @@ export function RemoteDevices() {
       tip={
         <Tip
           name="About pairing a device"
+          docs="use/remote-access/"
           tip={`Pair a browser on another device. Create a code here, then enter it on that device. The ${level === "owner" ? "Owner" : level} level ${LEVEL_HINT[level]}`}
         />
       }
