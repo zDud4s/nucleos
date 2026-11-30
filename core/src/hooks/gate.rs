@@ -600,7 +600,7 @@ mod tests {
             &state,
             leaf,
             "Bash",
-            json!({"command": r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command 'rg -n "LaunchRoute|from_choice" core/src/execution/runs/launch_route.rs'"#}),
+            json!({"command": r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command 'Get-Content -Raw core/src/execution/runs/launch_route.rs'"#}),
         )
         .await;
         assert_eq!(
