@@ -61,10 +61,10 @@ if mb="$(git merge-base HEAD "$base" 2>/dev/null)" && [ -n "$mb" ]; then
       # nucleos.tests.yaml (`tests.groups`) is the source of truth for this path -> target list;
       # keep this case in step with it. First match wins, so a path in two groups uses add twice.
       core/hooks/*|core/assets/nucleos-dev/scripts/*) add core "$p"; add hooks "$p" ;;
-      # comment_history.py (in `hooks`) scans core, sidecars and shell sources, so any of them selects it.
       # Two manifest sources of the docs site live under core/: the site's build and its link check
       # read them, so they gate shell as well.
       core/MODULE_MAP.md|core/AGENTS.md) add core "$p"; add shell "$p"; add hooks "$p" ;;
+      # comment_history.py (in `hooks`) scans core, sidecars and shell sources, so any of them selects it.
       core/*) add core "$p"; add hooks "$p" ;;
       Cargo.toml|Cargo.lock|rust-toolchain.toml|.config/*|.nucleos/flows.yaml) add core "$p" ;;
       sidecars/*) add sidecars "$p"; add hooks "$p" ;;

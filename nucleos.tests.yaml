@@ -41,6 +41,7 @@ tests:
         - core/
         - sidecars/
         - shell/
+        - site/
         - docs/use/
         - docs/develop/
         - docs/index.md

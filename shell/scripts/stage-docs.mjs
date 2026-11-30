@@ -6,14 +6,20 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-export function stageDocs({ siteDist, outDir }) {
+export function stageDocs({ siteDist, outDir, copy = cpSync }) {
   const target = resolve(outDir, "docs");
   // A stale copy must never outlive the site it came from, nor keep a marker.
   rmSync(target, { recursive: true, force: true });
   if (!existsSync(resolve(siteDist, "index.html"))) return false;
-  mkdirSync(target, { recursive: true });
-  cpSync(siteDist, target, { recursive: true });
-  writeFileSync(resolve(target, "bundled.json"), JSON.stringify({ docs: 1 }));
+  try {
+    mkdirSync(target, { recursive: true });
+    copy(siteDist, target, { recursive: true });
+    writeFileSync(resolve(target, "bundled.json"), JSON.stringify({ docs: 1 }));
+  } catch (e) {
+    // A half-copied tree must not ship as if it were the docs.
+    rmSync(target, { recursive: true, force: true });
+    throw e;
+  }
   return true;
 }
 

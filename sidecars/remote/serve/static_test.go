@@ -141,7 +141,8 @@ func TestStaticServesDirectoryIndexBeforeSpaFallback(t *testing.T) {
 
 	// A path with doubled slashes must never turn into a redirect to another host.
 	resp = g2Do(t, gw, "GET", "//docs", "", nil)
-	if loc := resp.Header.Get("Location"); strings.HasPrefix(loc, "//") {
-		t.Errorf("//docs: Location = %q, an open redirect", loc)
+	// The mux cleans it to a same-host path (307), never a scheme-relative one.
+	if resp.StatusCode != 307 || resp.Header.Get("Location") != "/docs" {
+		t.Errorf("//docs: status = %d Location = %q, want 307 to %q", resp.StatusCode, resp.Header.Get("Location"), "/docs")
 	}
 }

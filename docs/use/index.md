@@ -1,10 +1,10 @@
 ---
 title: Use
-description: Install and run NucleOS, reach it remotely, and check platform support.
+description: What NucleOS is, how to reach it remotely, and which platforms it supports.
 ---
 
 NucleOS is a desktop app: you write a spec, and it runs coding agents against it, verifies the
-work and lands it on your branch. The pieces are a Rust daemon (`core/`), Go sidecars
+work and lands it. The pieces are a Rust daemon (`core/`), Go sidecars
 (`sidecars/`) and a Tauri/React shell (`shell/`).
 
 - [Overview](../../README.md) — what NucleOS does and how to get started.

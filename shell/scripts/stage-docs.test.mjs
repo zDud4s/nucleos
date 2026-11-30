@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stageDocs } from "./stage-docs.mjs";
@@ -30,15 +30,13 @@ test("copies the site and writes the marker", () => {
 });
 
 test("a second run leaves no stale file", () => {
-  const { root, siteDist, outDir } = fixture();
+  const { siteDist, outDir } = fixture();
   stageDocs({ siteDist, outDir });
-  const { rmSync } = await_fs();
   rmSync(join(siteDist, "x"), { recursive: true });
   writeFileSync(join(siteDist, "y.html"), "Y");
   stageDocs({ siteDist, outDir });
   assert.ok(!existsSync(join(outDir, "docs", "x")));
   assert.ok(existsSync(join(outDir, "docs", "y.html")));
-  assert.ok(root);
 });
 
 test("missing site build returns false and writes nothing", () => {
@@ -54,7 +52,12 @@ test("a stale docs dir is not left behind with no site build", () => {
   assert.ok(!existsSync(join(outDir, "docs", "bundled.json")));
 });
 
-import * as fs from "node:fs";
-function await_fs() {
-  return fs;
-}
+test("a copy that fails midway leaves no partial docs dir", () => {
+  const { siteDist, outDir } = fixture();
+  const copy = (_from, to) => {
+    writeFileSync(join(to, "index.html"), "PARTIAL");
+    throw new Error("disk full");
+  };
+  assert.throws(() => stageDocs({ siteDist, outDir, copy }), /disk full/);
+  assert.ok(!existsSync(join(outDir, "docs")));
+});
