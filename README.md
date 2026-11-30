@@ -56,7 +56,7 @@ irreversible calls reach you — in the app, on Telegram, or in your terminal.
    actions held for approval go to the app, Telegram or your terminal. Everything else keeps going.
    Answering wakes the tree where it stopped.
 
-<p align="center"><img src=".github/readme/waiting.png" width="800" alt="The Waiting page: one action approval held for the owner, an agent asking to add the S3 SDK before the storage choice is made, with the command, why it was held and the Approve and Decline buttons."></p>
+<p align="center"><img src=".github/readme/waiting.png" width="800" alt="The Waiting page: one action approval held for the owner, an agent asking to add a cloud-storage SDK before the storage choice is made, with the command, why it was held and the Approve and Decline buttons."></p>
 
 <p align="center"><img src=".github/readme/home.png" width="800" alt="The Home view: one decision waiting, all subsystems healthy, spend well under budget and a short feed of recent activity."></p>
 
