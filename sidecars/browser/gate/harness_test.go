@@ -696,7 +696,7 @@ func newSite(t *testing.T) *site {
 	mux.HandleFunc("/blob", func(w http.ResponseWriter, r *http.Request) {
 		s.note(r)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		// The blob document tries to reach the network from inside itself. Spec §6.2 says a blob: is
+		// The blob document tries to reach the network from inside itself. A blob: is
 		// CONTAINED and not closed — it navigates, and the parent's CSP is what stops anything
 		// leaving it. This page is that claim, executable.
 		// Inside a load handler: an earlier version appended to document.body from a script in the
