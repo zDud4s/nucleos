@@ -108,8 +108,8 @@ fn a_read_only_phase_run_gets_the_read_only_role() {
     for phase in ["plan", "review", "rescue"] {
         assert_eq!(pin_sandbox(phase, "codex"), Some("read-only"), "{phase}");
     }
-    // A write-capable phase keeps what its pin implies.
-    assert_eq!(pin_sandbox("execute", "codex"), None);
+    // A write-capable phase names the write sandbox rather than the user's own Codex config.
+    assert_eq!(pin_sandbox("execute", "codex"), Some("workspace-write"));
 }
 
 #[test]

@@ -108,6 +108,31 @@ const BROKER_SPAWN_FAILED_MARKER: &str = "heavy: spawn failed: ";
 /// command. Keep in step with `EXIT_QUEUE_TIMEOUT` in `scripts/heavy.py`.
 pub const BROKER_QUEUE_TIMEOUT_EXIT: i32 = 75;
 
+/// The exit code `scripts/heavy.py` returns when a wrapped command's process tree stopped using CPU
+/// for too long and was killed. Keep in step with `EXIT_STALLED` in `scripts/heavy.py`.
+pub const BROKER_STALLED_EXIT: i32 = 76;
+
+/// True when `code` is a broker verdict about the machine (queue timeout 75, stall 76), not about the
+/// code under test. Only meaningful for a unit that runs behind the broker.
+pub(crate) fn is_broker_infra_exit(code: i32) -> bool {
+    code == BROKER_QUEUE_TIMEOUT_EXIT || code == BROKER_STALLED_EXIT
+}
+
+/// The tail of a unit recorded as [`verify_runs::STATUS_INFRA`]: it opens with the words the tree
+/// driver reads as load, then the output.
+fn infra_tail(code: Option<i64>, output: &str) -> String {
+    let head = format!(
+        "{}: the heavy broker ended the unit with exit {} (queue timeout or stall); nothing was measured",
+        verify_runs::INFRA_MARKER,
+        code.map_or_else(|| "?".to_owned(), |code| code.to_string())
+    );
+    if output.is_empty() {
+        head
+    } else {
+        format!("{head}\n{output}")
+    }
+}
+
 /// True when `outcome` is the broker giving up its queue wait (exit 75). No marker is required:
 /// `heavy.py` reaches exit 75 on several paths, each with its own stderr text.
 fn is_broker_queue_timeout(outcome: &ArgvOutcome) -> bool {
@@ -137,13 +162,16 @@ fn status_of(outcome: &ArgvOutcome, via_broker: bool) -> (&'static str, Option<i
         {
             (verify_runs::STATUS_ERRORED, Some(i64::from(code)))
         }
-        // Ticket #416: the broker giving up its queue wait ran nothing, so the unit is errored.
-        // `failed` would be cached by `prior_run`, and every later run at the same fingerprint
-        // would answer "already ended failed" without compiling anything.
-        Some(BROKER_QUEUE_TIMEOUT_EXIT) if via_broker => (
-            verify_runs::STATUS_ERRORED,
-            Some(i64::from(BROKER_QUEUE_TIMEOUT_EXIT)),
-        ),
+        // The broker's queue timeout (75) or stall (76), after the requeues ran out: the machine
+        // did not measure the unit. Never `failed`: that would be replayed into every later gate.
+        // Without a broker, 75 or 76 is the program's own exit code and stays failed; so it does
+        // behind a gate script that exits 75 itself, unless the tail carries the broker's own
+        // `heavy:` line (the marker `verify/store.rs` `prior_run` also reads).
+        Some(code)
+            if via_broker && is_broker_infra_exit(code) && outcome.tail.contains("heavy:") =>
+        {
+            (verify_runs::STATUS_INFRA, Some(i64::from(code)))
+        }
         Some(code) => (verify_runs::STATUS_FAILED, Some(i64::from(code))),
         None => (verify_runs::STATUS_ERRORED, None),
     }
@@ -1055,8 +1083,14 @@ async fn run_unit(executor: Arc<Executor>, claimed: Claimed, mut reservation: Re
             ),
         }
     }
-    let (status, exit_code) = status_of(&outcome, via_broker);
-    let tail = tail_of(&outcome);
+    // A gate script (`scripts/gates.sh`) hands its steps to the broker itself, so `broker_wait` says
+    // "behind a broker" for it too, where `via_broker` (a prefix) does not.
+    let (status, exit_code) = status_of(&outcome, via_broker || broker_wait.is_some());
+    let tail = if status == verify_runs::STATUS_INFRA {
+        infra_tail(exit_code, &tail_of(&outcome))
+    } else {
+        tail_of(&outcome)
+    };
     tracing::info!(
         id = claimed.id,
         status,
@@ -1638,12 +1672,8 @@ mod tests {
     }
 
     #[test]
-    fn exit_75_is_errored_through_a_broker_and_failed_without_one() {
-        // Ticket #416: a queue timeout measured nothing, so it must not be cached as failed.
-        assert_eq!(
-            status_of(&outcome(Some(BROKER_QUEUE_TIMEOUT_EXIT), false, None), true),
-            (verify_runs::STATUS_ERRORED, Some(75))
-        );
+    fn exit_75_without_a_broker_stays_failed() {
+        // Through a broker 75 is `infra` (see the test below); without one it is the program's own.
         assert_eq!(
             status_of(
                 &outcome(Some(BROKER_QUEUE_TIMEOUT_EXIT), false, None),
@@ -1659,6 +1689,62 @@ mod tests {
         assert_eq!(
             status_of(&spawn_failed_outcome(Some(127)), true),
             (verify_runs::STATUS_FAILED, Some(127))
+        );
+    }
+
+    #[test]
+    fn a_broker_queue_timeout_or_stall_is_infra_never_failed() {
+        for code in [BROKER_QUEUE_TIMEOUT_EXIT, BROKER_STALLED_EXIT] {
+            let broker_said = ArgvOutcome {
+                tail: "heavy: QUEUE TIMEOUT\n".into(),
+                ..outcome(Some(code), false, None)
+            };
+            assert_eq!(
+                status_of(&broker_said, true),
+                (verify_runs::STATUS_INFRA, Some(i64::from(code))),
+                "exit {code} behind the broker measured nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn a_child_exiting_75_without_the_broker_line_stays_failed() {
+        for code in [BROKER_QUEUE_TIMEOUT_EXIT, BROKER_STALLED_EXIT] {
+            assert_eq!(
+                status_of(&outcome(Some(code), false, None), true),
+                (verify_runs::STATUS_FAILED, Some(i64::from(code))),
+                "exit {code} from the gate script itself"
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_test_failure_stays_failed_behind_the_broker() {
+        // Anti-goal: only the broker's own exits are "unmeasured"; a red is still a red.
+        for code in [1, 2, 101, 127] {
+            assert_eq!(
+                status_of(&outcome(Some(code), false, None), true),
+                (verify_runs::STATUS_FAILED, Some(i64::from(code))),
+                "exit {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn exit_75_without_a_broker_is_the_programs_own_failure() {
+        assert_eq!(
+            status_of(&outcome(Some(75), false, None), false),
+            (verify_runs::STATUS_FAILED, Some(75))
+        );
+    }
+
+    #[test]
+    fn an_infra_tail_opens_with_the_marker_the_driver_reads_as_load() {
+        let tail = infra_tail(Some(75), "heavy: QUEUE TIMEOUT");
+        assert!(tail.starts_with(verify_runs::INFRA_MARKER), "{tail}");
+        assert!(
+            tail.contains("exit 75") && tail.contains("QUEUE TIMEOUT"),
+            "{tail}"
         );
     }
 
@@ -1914,7 +2000,12 @@ mod tests {
     async fn broker_queue_timeout_requeues_are_bounded() {
         let root = tempfile::tempdir().unwrap();
         let wt = tempfile::tempdir().unwrap();
-        let ex = brokered_executor("exit 75", root.path(), None).await;
+        let ex = brokered_executor(
+            "printf 'heavy: QUEUE TIMEOUT (exit 75, infra, retryable)\\n'; exit 75",
+            root.path(),
+            None,
+        )
+        .await;
         let id = ex
             .submit(request(wt.path(), &["git", "--version"], None, 0))
             .await
@@ -1931,6 +2022,17 @@ mod tests {
         assert_ne!(state.status, verify_runs::STATUS_QUEUED);
         assert_ne!(state.status, verify_runs::STATUS_PASSED);
         assert_eq!(state.interruptions, 0);
+        // It ends unmeasured (infra), never as a red that a later gate would replay.
+        assert_eq!(state.status, verify_runs::STATUS_INFRA);
+        assert_eq!(state.exit_code, Some(75));
+        assert!(
+            state
+                .output_tail
+                .as_deref()
+                .is_some_and(|tail| tail.starts_with(verify_runs::INFRA_MARKER)),
+            "{:?}",
+            state.output_tail
+        );
     }
 
     #[tokio::test]

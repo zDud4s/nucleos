@@ -262,10 +262,12 @@ impl Classification {
             .iter()
             .map(|entry| entry.class.clone())
             .collect();
-        let clean = ticket
-            .units
-            .iter()
-            .all(|unit| !matches!(unit.status.as_str(), "errored" | "unknown" | "superseded"));
+        let clean = ticket.units.iter().all(|unit| {
+            !matches!(
+                unit.status.as_str(),
+                "errored" | "infra" | "unknown" | "superseded"
+            )
+        });
         if clean && only_inherited(&classes) {
             ticket.verdict = Some("inherited".to_owned());
             let ids: Vec<String> = inherited.iter().map(|id| format!("#{id}")).collect();
@@ -643,10 +645,12 @@ pub async fn inherited_red(
 fn failed_test_ids(ticket: &Ticket) -> Option<BTreeSet<String>> {
     if !ticket.done
         || ticket.verdict.as_deref() != Some("failed")
-        || ticket
-            .units
-            .iter()
-            .any(|unit| matches!(unit.status.as_str(), "errored" | "unknown" | "superseded"))
+        || ticket.units.iter().any(|unit| {
+            matches!(
+                unit.status.as_str(),
+                "errored" | "infra" | "unknown" | "superseded"
+            )
+        })
     {
         return None;
     }
@@ -666,9 +670,12 @@ async fn master_red_note(pool: &SqlitePool, ticket: &Ticket, now: DateTime<Utc>)
     let units = &ticket.units;
     if !ticket.done
         || ticket.verdict.as_deref() != Some("failed")
-        || units
-            .iter()
-            .any(|unit| matches!(unit.status.as_str(), "errored" | "unknown" | "superseded"))
+        || units.iter().any(|unit| {
+            matches!(
+                unit.status.as_str(),
+                "errored" | "infra" | "unknown" | "superseded"
+            )
+        })
     {
         return None;
     }

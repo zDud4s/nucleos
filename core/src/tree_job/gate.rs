@@ -338,7 +338,32 @@ impl VerifyIo<'_> {
     }
 }
 
+/// The base a leaf's gate diffs from, given `git merge-base HEAD <feature branch>` and the leaf's
+/// `HEAD`: the merge base when it is a commit id and differs from `HEAD`. A merge base equal to
+/// `HEAD` means the leaf has no work of its own over the feature branch (or stands on it), and an
+/// empty diff would run nothing, so that case keeps the default resolution.
+pub(super) fn leaf_base(merge_base: &str, head: &str) -> Option<String> {
+    let merge_base = merge_base.trim();
+    let well_formed =
+        (7..=40).contains(&merge_base.len()) && merge_base.chars().all(|c| c.is_ascii_hexdigit());
+    (well_formed && merge_base != head.trim()).then(|| merge_base.to_owned())
+}
+
 impl VerifyIo<'_> {
+    /// The fork point of this leaf from its tree's feature branch, for `base`; `None` on any doubt.
+    async fn parent_base(&self) -> Option<String> {
+        let job = store::load(self.pool, self.job_id).await.ok()??;
+        let feature = job.manifest.feature_branch;
+        // The name reaches git's argv: never let it read as an option.
+        if feature.starts_with('-') {
+            return None;
+        }
+        let found = super::driver::git(self.worktree, &["merge-base", "HEAD", &feature])
+            .await
+            .ok()?;
+        leaf_base(&found, self.head)
+    }
+
     /// The files the branch changed against its tree's feature branch (repo-relative, `/`-separated);
     /// `None` when git cannot say, so the red stays the branch's own.
     async fn branch_diff(&self) -> Option<std::collections::BTreeSet<String>> {
@@ -476,7 +501,12 @@ impl GateIo for VerifyIo<'_> {
             scope: ScopeArg::Scope,
             worktree: Some(self.worktree.to_owned()),
             files: None,
-            base: None,
+            // The leaf's own diff: against the fork point from its tree's feature branch, not
+            // against master, so the work of sibling leaves already merged does not widen the
+            // selection. `None` (today's resolution) when git cannot say. Only a leaf's gate is
+            // built here; the root's final gate and the land into master never pass through
+            // `VerifyIo` and keep their whole-group `gate_scope`.
+            base: self.parent_base().await,
             wait: false,
             cover: false,
             task_id: None,
@@ -637,7 +667,7 @@ pub(super) fn describe_ticket(key: &str, ticket: &Ticket) -> serde_json::Value {
         .units
         .iter()
         .rev()
-        .find(|unit| matches!(unit.status.as_str(), "failed" | "errored"));
+        .find(|unit| matches!(unit.status.as_str(), "failed" | "errored" | "infra"));
     let tail = failing
         .and_then(|unit| unit.output_tail.as_deref())
         .map(|text| {
@@ -852,5 +882,30 @@ mod stale_tests {
     fn a_forgotten_ticket_is_not_stale() {
         // A red verdict forgets its ticket (`remember(None)`); it must still be applied.
         assert!(!is_stale(None, "aaa"));
+    }
+}
+
+#[cfg(test)]
+mod leaf_base_tests {
+    use super::leaf_base;
+
+    const FORK: &str = "0123456789abcdef0123456789abcdef01234567";
+    const HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_leaf_with_work_of_its_own_diffs_from_its_fork_point() {
+        assert_eq!(leaf_base(&format!("{FORK}\n"), HEAD).as_deref(), Some(FORK));
+    }
+
+    #[test]
+    fn a_merge_base_equal_to_head_keeps_the_default_resolution() {
+        assert_eq!(leaf_base(HEAD, HEAD), None);
+    }
+
+    #[test]
+    fn anything_that_is_not_a_commit_id_keeps_the_default_resolution() {
+        for bad in ["", "   ", "main", "--upload-pack=x", "abc", "zzzzzzzz"] {
+            assert_eq!(leaf_base(bad, HEAD), None, "{bad:?}");
+        }
     }
 }
