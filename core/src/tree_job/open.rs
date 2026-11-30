@@ -1270,7 +1270,12 @@ mod self_check_dirs_tests {
     #[test]
     fn a_tree_leaf_gets_exactly_heavy_log_pool_and_scratch_dirs() {
         let dev = tempfile::tempdir().unwrap();
-        for sub in ["run", "archive", ".cargo-target-pool-0", ".cargo-target-pool-1"] {
+        for sub in [
+            "run",
+            "archive",
+            ".cargo-target-pool-0",
+            ".cargo-target-pool-1",
+        ] {
             std::fs::create_dir(dev.path().join(sub)).unwrap();
         }
         // A file that merely looks like a pool, and an unrelated dir, are not granted.
