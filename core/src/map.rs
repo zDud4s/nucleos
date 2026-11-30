@@ -1,26 +1,9 @@
-//! §spec mapa-do-projeto
 //!
 //! The structure layer of a project's map: what modules exist, and what they import.
 //!
 //! **Pure, and that is what makes it callable from anywhere.** It takes a path and returns
 //! data; it does not know what SQL is and does not know what HTTP is. The extraction slice
 //! will need to call this from somewhere else entirely, and a module that only knows how to
-//! read a tree can be called from there without being moved.
-//!
-//! **Nothing here is persisted.** The derivation runs on every read — decision 1 of the spec.
-//! A stored map is a portrait, and `docs/funcionalidades.md` already demonstrated what
-//! happens to those: it was three weeks old and already wrong about four modules.
-//!
-//! This slice reads Rust and TypeScript. Go, which the sidecars are written in, is not read —
-//! and Go files therefore come back in [`Structure::unread`] rather than vanishing. A map that
-//! pretends `sidecars/` does not exist is lying about the architecture; one that says "I
-//! cannot read this" is not.
-//!
-//! Not reading a language is still not an excuse to lose what it said out loud. A file nobody
-//! here can interpret may still name a `§`, and [`Structure::foreign`] carries those sections
-//! without promoting the file to a module — because *I cannot read this, and it claims §9* and
-//! *nothing in this repository claims §9* are opposite answers, and only one of them is true of
-//! the 77 Go files that name a section.
 
 pub mod anchor;
 pub mod flows;
@@ -74,19 +57,6 @@ pub fn reader_for(path: &str) -> Option<Reader> {
 ///
 /// Catches `use crate::x` and also a bare `crate::x::y(...)` in the middle of an expression,
 /// because `http.rs` calls dozens of modules by full path without ever writing `use` for them
-/// — and without this every route would be drawn with no edge to the module it serves, which
-/// is half the graph missing.
-///
-/// **Deliberately not a parser.** A `crate::` inside a string literal still counts as an edge.
-/// The error a real parser would avoid does not justify pulling `syn` into this slice.
-///
-/// Comments are the exception, and they are cut. The original reasoning was that an extra edge
-/// would only ever appear "between two modules that already mention each other by name", which is
-/// cheap and visible. Measured against rust-analyzer's own index of the crate, that reasoning is
-/// wrong: 26 of the 598 edges between core files do not exist, and 21 of them come from a
-/// `[`crate::x`]` rustdoc link between modules with no other relationship at all. The better this
-/// crate is documented, the more dependencies the map invented — which is the opposite of what a
-/// map for checking your assumptions is for.
 pub fn rust_imports(source: &str) -> BTreeSet<String> {
     rust_paths(source)
         .into_iter()
@@ -96,12 +66,6 @@ pub fn rust_imports(source: &str) -> BTreeSet<String> {
 
 /// Every `crate::` path a Rust file names, as its segments: `crate::verify::batch::run(x)` is
 /// `["verify", "batch", "run"]`, and `use crate::verify::{batch, store}` is two paths.
-///
-/// Which segments are modules and which one is an item cannot be told from the text, so this
-/// keeps them all and [`structure`] answers it against the files on disk. The first segment
-/// alone used to be the answer, which was right while every module sat at the crate's root and
-/// stops being right the moment one lives in a folder: `verify/store.rs` and `map/store.rs`
-/// would both be `store`, and one of them would get the other's edges.
 pub fn rust_paths(source: &str) -> BTreeSet<Vec<String>> {
     let mut found = BTreeSet::new();
     let source = &without_comments(source);
@@ -150,11 +114,6 @@ fn path_segments(text: &str) -> (Vec<String>, &str) {
 ///
 /// It has to know what a string is, or a `//` inside a URL literal would swallow the rest of its
 /// line and lose the real imports after it — trading one wrong answer for another. Raw strings are
-/// copied whole for the same reason, and block comments nest, because in Rust they do.
-///
-/// A `'"'` character literal would still open a string here and eat until the next quote. That is
-/// the one case left, it is not in this crate, and it is cheaper to say so than to teach this
-/// function the difference between a character literal and a lifetime.
 fn without_comments(source: &str) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len());
@@ -256,15 +215,6 @@ fn leading_ident(text: &str) -> Option<String> {
 ///
 /// Only **relative** specifiers count. `@tanstack/react-query` is a dependency, not a module
 /// of this project, and drawing it would fill the map with nodes nobody here wrote.
-///
-/// The extension is deliberately left unresolved: `./client` could be `client.ts` or
-/// `client.tsx`, and only something that has already walked the tree knows which. That
-/// decision belongs to [`structure`], where the file list exists.
-///
-/// `path` is the module's path from the project root, joined with `/` on every platform, which
-/// is the form [`structure`] hands over. Given a backslash path this finds no folder at all and
-/// quietly resolves every import as if the file sat at the root — so the normalisation belongs
-/// to the caller that walked the filesystem, and is not repeated here.
 pub fn ts_imports(path: &str, source: &str) -> BTreeSet<String> {
     let folder = path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
     let mut found = BTreeSet::new();
@@ -296,12 +246,6 @@ pub fn ts_imports(path: &str, source: &str) -> BTreeSet<String> {
 
 /// A relative specifier joined to the folder of whoever wrote it, or nothing when it names no
 /// file of this project.
-///
-/// Nothing comes back in two ways, and only one of them is a climb. `../../..` from `a/b` runs
-/// out of folder to pop, which is what stops a path outside the project from becoming a node
-/// that could never match a file. But `..` from `a` lands exactly on the root, and a folder is
-/// not a module either — that one ends with nothing left to name rather than with an underflow,
-/// and is just as correctly not a node.
 fn join_relative(folder: &str, target: &str) -> Option<String> {
     let mut parts: Vec<&str> = if folder.is_empty() {
         Vec::new()
@@ -327,18 +271,6 @@ fn join_relative(folder: &str, target: &str) -> Option<String> {
 /// Whether the file says which decision it belongs to.
 ///
 /// Today this is only *"it cites something"* — the citation carries no document identity, so
-/// **which** decision is unknowable. That ambiguity is §8 of the spec and belongs to slice 6.
-/// It is still worth measuring now: the difference between *declares something* and *declares
-/// nothing at all* already separates the ~87 files that claim a purpose from the ~108 that
-/// do not, and that split is the whole first slice.
-///
-/// **A `§spec` header counts as the gesture, and that is the right answer rather than a leak.**
-/// The marker [`crate::map::join::declaration`] reads is built on the same sign this searches for,
-/// so a file that declares its document without citing a numbered section anywhere comes back
-/// `declares: true, cites: []` — the shape this doc's neighbour on [`Module::cites`] already
-/// describes for a bare `§`, and the honest one: a file saying *my sections belong to that
-/// document* has gestured at a section even if it never numbered one. Nothing in this tree is in
-/// that state, since a header is only worth writing above citations.
 pub fn cites_section(source: &str) -> bool {
     source.contains('§')
 }
@@ -347,12 +279,6 @@ pub fn cites_section(source: &str) -> bool {
 ///
 /// It looks for `#[cfg(test)]` and nothing else — not `#[test]`, not `mod tests`, not a
 /// `tests/` directory beside the crate. That is not a shortcut but the actual convention here,
-/// and looking for the other three would find files that do not exist.
-///
-/// Like everything else in this module it is a string search, so a `#[cfg(test)]` quoted inside
-/// a string or shown in a doc-comment example counts. The cost is one module wrongly marked as
-/// proved, in a file that is already talking about test configuration — visible to anyone who
-/// opens it, and cheaper than the parser that would avoid it.
 pub fn rust_has_tests(source: &str) -> bool {
     source.contains("#[cfg(test)]")
 }
@@ -361,12 +287,6 @@ pub fn rust_has_tests(source: &str) -> bool {
 ///
 /// This repo puts the test beside the file — `Meter.tsx` / `Meter.test.tsx`. Returning the
 /// path rather than a boolean leaves the "does it exist?" question to the caller that already
-/// holds the file list, so this stays a pure string operation with nothing to stub.
-///
-/// Handed a path that is already a test, this answers `Meter.test.test` — a file that cannot
-/// exist. That is not guarded here, because the caller walking the tree has a better answer
-/// than a guard would: a test is proof *about* a module and is not a module itself, so it never
-/// reaches this function at all.
 pub fn ts_test_sibling(path: &str) -> String {
     let stem = path
         .strip_suffix(".tsx")
@@ -379,7 +299,6 @@ pub fn ts_test_sibling(path: &str) -> String {
 ///
 /// `target/` alone is 11.7 GB on this machine and nothing inside it was written by anybody. Every
 /// dot-folder is out anyway (the walk skips any name starting with `.`); the ones named here are
-/// only the ones worth naming.
 const SKIP: &[&str] = &[
     ".git",
     ".claude",
@@ -395,19 +314,6 @@ const SKIP: &[&str] = &[
 ///
 /// **An allowlist and not "whatever landed in `unread`"**, and the difference is the whole
 /// safety of it. `unread` is every file this map could not interpret, which in this tree includes
-/// a `.woff2`, an `.onnx` and an `.icns` — all three of which match `§` as a raw byte pattern
-/// without containing a citation, or text, at all. `read_to_string` fails on them and
-/// `unwrap_or_default()` would swallow that failure into an empty string, so a denylist would be
-/// correct here by luck rather than by design. Naming the extensions makes the binaries
-/// unreachable instead of merely harmless.
-///
-/// **`.md` is absent on purpose, and must stay absent.** A design spec cites its own sections
-/// constantly — a heading *is* a citation — so reading specs for citations would report every
-/// decision as claimed by the very document that decided it. That is not a performance choice; it
-/// is the difference between a map and a mirror. Specs inside a dot-folder are already out of the
-/// walk, so what this actually keeps out today is `AGENTS.md`, `THREAT_MODEL.md` and their kin:
-/// prose *about* the code, citing sections it discusses rather than implements. Both readings say
-/// the same thing — a document that talks about a section is not code that implements one.
 const FOREIGN: &[&str] = &[
     ".go", ".sql", ".css", ".sh", ".py", ".toml", ".yaml", ".yml", ".js", ".mjs", ".cjs", ".jsx",
 ];
@@ -420,11 +326,6 @@ fn foreign_source(path: &str) -> bool {
 /// Whether this map reads a § out of this path at all.
 ///
 /// **One predicate for the two callers that have to agree, and they are a walk apart.**
-/// [`citing_files`] applies it to the working tree; [`crate::map::orphan`] applies it to paths git
-/// prints out of the history, where no file exists to read. Spelling the rule twice would let the
-/// guard report a loss in a file the structure layer never looked at — a claim about a language
-/// this map does not scan, arriving under the one word (`Lost`) that is supposed to mean
-/// something definite.
 pub fn scanned(path: &str) -> bool {
     reader_for(path).is_some() || foreign_source(path)
 }
@@ -439,67 +340,11 @@ pub struct Module {
     pub declares: bool,
     /// The sections this module names, at full resolution — **including the ones only its test
     /// names**.
-    ///
-    /// **Deliberately alongside `declares` and not instead of it**, and the two can disagree on
-    /// purpose. `declares` is *this file gestures at a section*; `cites` is *these are the sections
-    /// it names*. A file holding a bare `§` with no number is `declares: true, cites: []` — and that
-    /// difference is a fact worth being able to count, not a bug to normalize away. Since the test
-    /// sibling is folded in, the disagreement also runs the other way: a module that cites nothing
-    /// itself but whose test names `§9.2` is `declares: false, cites: [9.2]`. `declares` stays the
-    /// file's own gesture, because it is what the §5.1 *code nobody asked for* count is built on
-    /// and quietly widening that count would change a shipped number without saying so.
-    ///
-    /// **A test's citation is its module's claim, and the symmetry is the reason.** A Rust module
-    /// keeps its tests in the same file, so a `§` inside `#[cfg(test)]` has always landed here for
-    /// free; the convention for TypeScript puts them in a sibling, so without reading it the same
-    /// declaration would answer differently in the two languages. That is not a property of the
-    /// decision being declared — it is a property of where each language happens to keep its
-    /// tests, and a map that reports it as a difference about the code is wrong about the code.
-    /// Whoever later reads the sibling read as a special case for TypeScript and removes it should
-    /// know it is the opposite: it is what stops one.
-    ///
-    /// **And a file-level anchor declaration reopens that asymmetry on a new axis, which is stated
-    /// here because the reader alone cannot close it.** [`crate::map::join::declaration`] is a
-    /// property of the `&str` it is read from, so a `§spec` header governs its own file and no
-    /// other. A Rust module gets the right answer for free — its tests are in the same file, under
-    /// the same header — while a TypeScript module's sibling test is a *different* file, and its
-    /// citations fold in still bare however carefully the module declared. The symmetry this field
-    /// exists to keep would then hold for the section numbers and break for the documents.
-    ///
-    /// The fix is not code and must not become code: the sweep that writes the headers writes one
-    /// into `Fleet.test.tsx` too, since a test file is a file and the marker costs it one comment
-    /// line. Passing the module's declaration down into the sibling's read would mean a second
-    /// entry point taking a default, which is the second mechanism [`crate::map::join::citations`]
-    /// refuses to grow. **Measured, so the size of the gap is known rather than feared:** modules
-    /// here name 76 distinct sections and test files 14, of which exactly one — `§9.2` in
-    /// `shell/src/pages/Fleet.test.tsx` — is named by no module at all. The other 13 arrive twice,
-    /// and [`crate::map::join::evidence`] takes the strongest of a file's rows, so the module's own
-    /// declared citation wins and the bare copy costs nothing.
-    ///
-    /// The alternative — crediting the citation to the test file as a node of its own — is the one
-    /// [`about_a_module`] already refuses, and for a reason that has not changed: it would double
-    /// the shell's node count with nodes that permanently declare nothing and are permanently
-    /// untested, which is noise inside the single number this map exists to report.
-    ///
-    /// **Small today and stated as a number, because an adjective would age worse.** Across this
-    /// tree modules name 76 distinct sections and test files name 14, of which exactly one — `§9.2`
-    /// in `shell/src/pages/Fleet.test.tsx` — is named by no module at all. One section is a thin
-    /// reason to write code; the gap growing silently every time somebody tests what they named,
-    /// with nothing that would ever announce it, is not.
     pub cites: Vec<Citation>,
-    /// The document this file declares with a `§spec` header, or `None`.
     ///
     /// **Read from this file's own source and never folded from a sibling**, unlike
     /// [`Module::cites`] right above — and the paragraph there says why the two differ. A citation
     /// is a claim about a decision and belongs to the module whether its test or its body writes
-    /// it; a declaration is a claim about *this file*, so a test that declares and a module that
-    /// does not is a fact worth being able to see rather than one to average away.
-    ///
-    /// **This exists because the answer had nowhere to go.** The header decides which decision a
-    /// bare `§7` anchors, so it is already the difference between a confirmed row and a guess —
-    /// and it was legible only to the parser. Nothing on the owner's screen could say how much of
-    /// a project had said which document it implements, which is the one number that tells them
-    /// whether the map's confirmations mean anything yet.
     pub spec: Option<String>,
     /// Something tests it.
     pub tested: bool,
@@ -517,12 +362,9 @@ pub struct Import {
 pub struct Foreign {
     pub path: String,
     pub cites: Vec<Citation>,
-    /// The document this file declares, exactly as [`Module::spec`] carries it.
     ///
     /// **Foreign files declare too, and 68 of this repository's do.** A Go file's header is read
     /// by the same substring search as any other — that is [`crate::map::join::declaration`]'s
-    /// second property — and dropping it here would make the sidecars look undeclared on a screen
-    /// that is counting exactly that.
     pub spec: Option<String>,
 }
 
@@ -536,10 +378,6 @@ pub struct Structure {
     /// Sections named by files no reader here understands. **Not modules**: nothing here can say
     /// what a Go file imports or whether anything tests it, and calling one a module would be the
     /// collapse this map refuses everywhere else.
-    ///
-    /// Kept at all because without them the junction's *declared, with no code* is a lie. 77 Go
-    /// files in `sidecars/` name a `§`, and a decision one of them implements would otherwise be
-    /// reported as unclaimed — a confident wrong answer about a whole language.
     pub foreign: Vec<Foreign>,
 }
 
@@ -547,14 +385,6 @@ pub struct Structure {
 ///
 /// `Meter.test.tsx` is how `Meter.tsx` proves it runs, and a `.d.ts` declares types somebody
 /// else implements. Neither is a feature. Drawing them would double the shell's node count with
-/// nodes that permanently declare nothing and are permanently untested — which is precisely the
-/// pile §5.1 counts, so the noise would land inside the one number that matters.
-///
-/// Deliberately separate from [`reader_for`], which also refuses a `.d.ts`. That refusal means
-/// *nobody here reads this*, and `structure` turns it into `unread`. These files are not unread:
-/// nothing failed to read them. Two questions that happen to overlap on one extension are still
-/// two questions, and collapsing them would make the map say "I cannot read this" about a file
-/// it understands perfectly well.
 fn about_a_module(path: &str) -> bool {
     path.ends_with(".d.ts") || path.ends_with(".test.ts") || path.ends_with(".test.tsx")
 }
@@ -568,8 +398,6 @@ fn top_folder(path: &str) -> &str {
 ///
 /// `core/src/verify/batch.rs` is (`core/src/`, `[verify, batch]`) and `verify/mod.rs` is
 /// `[verify]`. A crate root (`lib.rs`, `main.rs`) is no module path at all, because nothing
-/// writes `crate::lib`. A file under no `src/` — a build script, a loose tool — is rooted at its
-/// own folder, which is all `crate::` could mean from there.
 fn rust_module_of(path: &str) -> (&str, Vec<&str>) {
     let cut = if path.starts_with("src/") {
         Some(0)
@@ -598,8 +426,6 @@ fn rust_module_of(path: &str) -> (&str, Vec<&str>) {
 ///
 /// Two passes, and it has to be two: an import can only be resolved once the file list is
 /// known. Resolving while walking would make the answer depend on the order the filesystem
-/// happened to hand back its entries, which is a graph that changes shape between reads for
-/// no reason anybody could see.
 pub fn structure(root: &Path) -> std::io::Result<Structure> {
     let mut files: Vec<String> = Vec::new();
     collect(root, root, &mut files)?;
@@ -618,7 +444,6 @@ pub fn structure(root: &Path) -> std::io::Result<Structure> {
         let Some(reader) = reader_for(path) else {
             // `unread` counts every file nobody read, exactly as it did before this list existed,
             // and `foreign` is an extra reading of a subset — never a filter on it. Moving a Go
-            // file out of `unread` because its sections were recovered would shrink the count §11
             // reports, which is the one number that says what this map cannot see.
             unread.push(path.clone());
             if foreign_source(path) {
@@ -648,11 +473,6 @@ pub fn structure(root: &Path) -> std::io::Result<Structure> {
                 // The sibling's sections are this module's claim — see `Module::cites`. A Rust
                 // module gets this free because its tests share its file; doing it here is what
                 // keeps the two languages answering the same question.
-                //
-                // Merged as sets and collected once, so `§4` named by both files is one row and
-                // the order is the section order rather than the order the walk happened to
-                // reach the two files in. `files` is sorted for exactly that reason, and reading
-                // a second file per module must not be the thing that reintroduces the wobble.
                 if let Some(proof) = &proof {
                     let proved_by = std::fs::read_to_string(root.join(proof)).unwrap_or_default();
                     cites.extend(citations(&proved_by));
@@ -665,7 +485,6 @@ pub fn structure(root: &Path) -> std::io::Result<Structure> {
             reader,
             declares: cites_section(&source),
             cites: cites.into_iter().collect(),
-            // `&source` and not the sibling test's — see `Module::spec`. `cites` above folds the
             // two on purpose and this must not, so the read is deliberately of a different string.
             spec: declared_document(&source),
             tested,
@@ -677,8 +496,6 @@ pub fn structure(root: &Path) -> std::io::Result<Structure> {
     // `src/verify/batch.rs`, and `crate::storage` is `src/storage.rs`. Keyed by that root and
     // never by the file's stem alone, because a stem repeats the moment modules live in folders
     // (`verify/store.rs`, `map/store.rs`) and in every crate there is (`main.rs`) — and a flat
-    // index would quietly hand one file's edges to the other, which is the one failure this
-    // module refuses everywhere else: a dropped edge is visible and a wrong one is not.
     let mut by_module: BTreeMap<(&str, Vec<&str>), &str> = BTreeMap::new();
     // The second chance, for a re-export: `nucleos-core` names `crate::storage`, which its
     // `lib.rs` re-exports from `nucleos-base`, so no `storage.rs` exists in its own `src/`. A
@@ -770,39 +587,10 @@ pub fn structure(root: &Path) -> std::io::Result<Structure> {
 ///
 /// Three groups, and the two a sweep over the modules alone loses in silence are the second and
 /// the third:
-///
-/// 1. **The modules** — whatever [`reader_for`] names.
-/// 2. **Their test siblings.** `Fleet.test.tsx` is [`about_a_module`], so [`structure`] never
-///    makes it a module — and folds its citations into `Fleet.tsx`'s [`Module::cites`] all the
-///    same, which is what keeps the two languages answering one question. But a declaration is
-///    read out of the file it was written in, so a header on `Fleet.tsx` governs nothing the
-///    sibling wrote: sweep the modules alone and every TypeScript module comes out
-///    half-declared, with nothing on screen saying why. That is the asymmetry `Module::cites`
-///    exists to prevent, reopened one level up. [`reader_for`] says yes to a `.test.tsx` — it is
-///    [`structure`] that subtracts them — so they arrive here for free, and this paragraph is
-///    here to say that the subtraction must not be copied.
-/// 3. **The foreign files** — [`Structure::foreign`], whose citations reach the junction exactly
-///    as a module's do. 77 Go files under `sidecars/` name a `§`, and a header is worth as much
-///    on one of those as anywhere else.
-///
-/// A `.d.ts` is in none of the three, which is the second group's argument in reverse: nothing
-/// folds its citations anywhere, so a header written on one would govern nothing.
-///
-/// **A file naming no `§` at all is left out**, by [`cites_section`]'s test rather than by a
-/// second one, so this list and [`Module::declares`] cannot drift apart about what counts as
-/// naming a section. A file that cannot be read is left out too, and reads here as naming
-/// nothing — the same answer [`structure`] gives it, where an unreadable file becomes an empty
-/// source rather than a failed walk.
-///
-/// **Paths and not sources**, so the caller reads each file when it gets to it. A list of 211
-/// file bodies held at once to save a second `read_to_string` is memory spent on a walk that
-/// happens once per sweep.
 // Not reached from `main` yet, and the two halves of that are in two different tasks: the
 // sweep that walks this list is the harness in `map_anchor`'s tests, and the applier that
 // acts on what it proposes is the next commit. Scoped to the non-test build exactly as
 // `map_anchor`'s own crate-level suppression is, so the lint stays live under `cfg(test)`,
-// where the test below exercises every branch of it. The instruction, not a description:
-// DELETE THESE TWO LINES with the change that gives this a production caller.
 pub fn citing_files(root: &Path) -> std::io::Result<Vec<String>> {
     let mut files: Vec<String> = Vec::new();
     collect(root, root, &mut files)?;
@@ -849,7 +637,6 @@ mod tests {
     ///
     /// Keyed by process as well as by name, the way `transcribe.rs` already keys its temp
     /// paths. This deletes before it creates, so two suites running at once on one machine
-    /// would delete each other's fixtures mid-test and fail for a reason neither contains.
     fn scratch(name: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("nucleos-map-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -879,7 +666,6 @@ mod tests {
     #[test]
     fn a_language_this_cannot_read_is_reported_and_never_guessed_at() {
         // The sidecars are Go and this slice does not read Go. Returning `None` is what puts
-        // them in `unread` rather than making them disappear from the map — §11.
         assert_eq!(reader_for("sidecars/echo/main.go"), None);
         assert_eq!(reader_for("README.md"), None);
     }
@@ -930,8 +716,6 @@ use crate::{budget, health};
         // everywhere. Counted as an import it invents a dependency whose only existence is the
         // sentence it appears in. The cost was assumed to be "one extra edge between two modules
         // that already mention each other by name"; measured against rust-analyzer's own index of
-        // the crate, 26 of the 598 edges between core files do not exist, and 21 of those are a
-        // link exactly like the ones below — between modules with no other relationship at all.
         let source = r#"
 //! The junction lives here. [`crate::map::anchor`] is what proposes the rest.
 
@@ -1021,7 +805,6 @@ import type { GraphNode } from "../data/workflow-graph";
     #[test]
     fn a_file_that_cites_nothing_is_the_pile_that_nobody_asked_for() {
         // This is not a defect of the file. It is the `code nobody asked for` category of
-        // §5.1, and it is half the reason the map exists at all.
         assert!(!cites_section("use crate::storage;\n\npub fn thing() {}"));
     }
 
@@ -1317,7 +1100,6 @@ fn f() { crate::verify::flaky::rerun(); }
     fn a_declaration_file_is_neither_a_module_nor_unread() {
         // `reader_for` already refuses it, but refusing it there would land it in `unread` —
         // and nothing failed to read it. Saying "I cannot read this" about a file this reader
-        // understands perfectly well is the one thing §11 exists to prevent.
         let root = scratch("declaration");
         write(
             &root,
@@ -1338,11 +1120,9 @@ fn f() { crate::verify::flaky::rerun(); }
         write(
             &root,
             "core/src/a.rs",
-            // `§7,` and not `§7 is`: a lowercase word after the number is a slug
             // *candidate* whatever it means in English, so `is` would come back as
             // `Some("is")`. That is `map_join`'s decision and not a defect — it hands the
             // join every candidate rather than the ones it liked the look of — but it is
-            // not what this test is about.
             "//! §6.4 workspace-de-projeto — four kinds\n/// and §7, the other one\n",
         );
 
@@ -1436,7 +1216,6 @@ fn f() { crate::verify::flaky::rerun(); }
 
     #[test]
     fn a_file_reports_the_document_it_declares_and_never_its_sibling_s() {
-        // The header decides which decision a bare `§7` anchors, so it is already the difference
         // between a confirmed row and a guess. It was legible only to the parser, and a screen
         // that cannot say how much of a project has declared cannot say what its confirmations
         // are worth.
@@ -1453,7 +1232,6 @@ fn f() { crate::verify::flaky::rerun(); }
             "// §spec pilar-de-web\n// §9 here\npackage main\n",
         );
         // The module declares nothing and its sibling test declares: `cites` folds the two and
-        // `spec` must not. A test file is a file, and the sweep writes a header into it for
         // itself — passing the module's down would be the second entry point taking a default
         // that `map_join::citations` refuses to grow.
         write(
@@ -1630,7 +1408,6 @@ mod tests {
     fn a_test_file_is_credited_to_its_module_and_appears_in_no_list_itself() {
         // Being credited is not being drawn. The citation moves to the module; the file stays
         // absent from every list this map returns — a node for it would permanently declare
-        // nothing and be permanently untested, landing noise inside the §5.1 count.
         let root = scratch("credited-nowhere");
         write(
             &root,
@@ -1672,23 +1449,14 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// The document the `§spec` fixtures below declare, and **this repository does not have it.**
     ///
-    /// `citations` is deliberately not a parser, so a `§spec` line written inside a string literal
     /// here would be read as a declaration of *this file* when the map walks this tree — and this
     /// file carries citations of its own. A real slug would hand them all that document and move
     /// the junction's counts on the one commit whose safety argument is that they cannot move.
-    ///
-    /// **Which is why the fixtures interpolate this constant instead of spelling the marker out**:
-    /// the source text then never holds a whole declaration. The fictional slug is the second
-    /// defence and the durable one, since the next fixture written as a plain literal loses the
-    /// first without anything saying so. Named so that anyone who meets it on a real map reads
-    /// what it is instead of going looking for the document.
     const FIXTURE_SLUG: &str = "documento-de-fixture";
 
     #[test]
     fn a_module_that_declares_its_spec_hands_the_slug_to_every_bare_citation() {
-        // §8's *quem declara a âncora é o código*, read off a file by the real walk rather than by
         // calling the lexer directly. The declaration has to survive `structure`'s read for the
         // junction ever to see it, and a unit test of `citations` alone passes just as happily
         // with that wiring absent.
@@ -1741,14 +1509,6 @@ mod tests {
         // **The asymmetry `Module::cites` warns about, pinned so that it can only change on
         // purpose.** A declaration is a property of the text it was read from, so a Rust module
         // covers its own `#[cfg(test)]` for free and a TypeScript module does not cover a sibling
-        // in another file. The sibling's `§9.2` folds in as this module's claim — that part is
-        // unchanged and is what stops the two languages answering differently — and it folds in
-        // bare.
-        //
-        // The fix belongs to the sweep that writes the headers, which writes one into the test
-        // file too: a test file is a file, and the marker costs it one comment line. Teaching
-        // `structure` to pass the module's declaration down instead would mean a second entry
-        // point into `citations` taking a default, and one question would have two answers.
         let root = scratch("declared-sibling");
         write(
             &root,
@@ -1785,11 +1545,6 @@ mod tests {
     fn the_files_a_sweep_asks_about_are_not_the_modules_it_draws() {
         // The list a disambiguating sweep has to walk is wider than `modules` in two directions,
         // and both are easy to miss because `structure` is the obvious thing to iterate over.
-        //
-        // The fixtures below name only sections this file already cites, deliberately: a `§` in a
-        // literal here is a citation of THIS module — `citations` is not a parser — so a fixture
-        // inventing a new number would put this file into the anchor set of every document that
-        // has one, and move a junction count from a test.
         let root = scratch("citing");
         write(
             &root,

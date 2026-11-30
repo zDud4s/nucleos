@@ -1,30 +1,10 @@
-//! §spec atlas-layers-uml 2c
-//!
 //! A project's key flows, DECLARED in `.nucleos/flows.yaml` and VERIFIED here — never inferred.
 //!
 //! Inferring a call chain without a parser is fragile, so the owner writes the chain as ordered
 //! anchors (`participant`, `path`, `fn`) and this module only checks that each anchor still holds:
 //! the function exists in its file, and its caller still names it. A diagram that drifted from the
-//! code says so (`stale`, `broken_step`) instead of lying.
-//!
-//! **The body rule.** A call is looked for in the caller's *body*, taken from the same scanner
-//! that finds the items ([`items::items`] for where a function starts, [`items::body_of`] for where
-//! it ends), over the source masked by [`items::mask`]. Reusing that scanner means this module and
-//! the item list can never disagree about where a function is, and masking stops a name inside a
-//! comment or a string literal from counting as a call. A declaration with no brace body (a
-//! TypeScript arrow with an expression body) runs to the start of the next item's line, or to the
-//! end of the file.
-//!
-//! **Two optional extensions to a step**, because a linear list of direct calls cannot say the
-//! rest. `via` absent is a direct call; `via: "<METHOD> /path"` is an HTTP hop, checked against the
-//! caller's RAW text (the mask blanks string literals, and a route lives in one); `via: "async
-//! ..."` is a queue hop, checked for existence only. `from` is the index of the calling step when
-//! it is not the previous one — without it a flow could not express a return.
-//!
-//! **Stated limits.** A call is matched by NAME, not by resolution, so a trait-object call
-//! (`executor.execute(`) matches any same-named method and can read as verified for a call that
-//! goes elsewhere. Go has no reader here, so a Go step says `no reader for this language` — honest,
-//! not a crash.
+//! code says so (`stale`, `broken_step`). A call is looked for in the caller's masked body and
+//! matched by NAME, so a trait-object call can read as verified for a call that goes elsewhere.
 
 use std::path::Path;
 
@@ -652,8 +632,7 @@ mod tests {
     ///
     /// The same assertion `map::seam` and `core/tests/module_map.rs` make, for the same measured
     /// reason: with a shared target directory a binary compiled in another worktree gets reused,
-    /// and a ground-truth test that silently reads another checkout's files is worse than one that
-    /// refuses to run.
+    /// and a test that silently reads another checkout's files must refuse to run instead.
     fn repository() -> std::path::PathBuf {
         let built_in = Path::new(env!("CARGO_MANIFEST_DIR"));
         let running_in = std::env::current_dir().expect("the working directory should be readable");

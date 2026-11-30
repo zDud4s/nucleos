@@ -1,59 +1,13 @@
-//! §spec mapa-do-projeto
-//!
 //! What a single file declares, and which of those declarations use each other.
 //!
-//! **The step below the file, and the reason the ladder needed one.** The map draws the project as
-//! a matrix of communities and a community as a graph of files. A file is where that stops, and a
-//! file is not where the question stops: *está como eu queria?* is answered by looking at the thing
-//! that was built, and the thing that was built is a function with a name.
+//! The step below the file: the map draws the project as communities of files, and this reads one
+//! file as a graph of named items. Deliberately not a parser (as [`crate::map::rust_imports`] is
+//! not one): every limit the scan has is named in [`Items::missed`] and drawn beside the picture.
 //!
-//! **The instrument is the layered drawing, and this time the measurement says so rather than
-//! ruling it out.** One level up the argument ran the other way: the núcleo is 5.9 dependencies a
-//! file, node-link drawings stop reading near 2.5, and that is why the project as a whole is a
-//! matrix. Inside a file the same measurement comes back **0.90 references an item at the median
-//! and 1.65 at the 90th percentile — and of 272 files, not one is over the 2.6 the drawing
-//! refuses at**. What forces a matrix upstairs is absent downstairs, so the picture that could not
-//! be drawn for the project draws cleanly for the file.
-//!
-//! Measured over this repository, 2026-08-30:
-//!
-//! | | |
-//! |---|---:|
-//! | files read | 272 |
-//! | items | 5622 |
-//! | references between them | 7188 |
-//! | items a file, median / p90 / max | 13 / 45 / 385 |
-//! | files drawable under both thresholds | **243 of 272** |
-//! | files refused, all of them on size alone | 29 |
-//! | items carrying a doc comment | 3833 |
-//! | items reachable from outside their file | 2335 |
-//!
-//! The 29 refusals are `http.rs` and its kind, and they refuse for the reason the level above
-//! refuses: 385 boxes is not a picture. They come back with the numbers that decided it, which is
-//! the one thing a drawing that cannot be drawn can still honestly say.
-//!
-//! **Deliberately not a parser, exactly as [`crate::map::rust_imports`] is not one.** That
-//! decision is argued in full there and the argument has not changed: pulling `syn` in would buy
-//! precision this screen cannot spend, and would buy nothing at all for TypeScript, which would
-//! still need a second parser with a second set of failures. What *is* new here is that the scan
-//! has to survive being wrong in a visible way rather than an invisible one, so every limit this
-//! reader has is named in [`Items::missed`] and drawn on the screen beside the picture.
-//!
-//! **What this reader still does not see, said rather than discovered later.** A destructuring
-//! declaration — `const { theme } = config` — names things this finds no name for, and a
-//! multi-name one — `const a = 1, b = 2` — is read as `a` alone. A class field holding an arrow,
-//! `handle = (e) => {}`, is not a method here. None of these is counted into [`Items::missed`],
-//! which is the honest shape of the gap: that count covers what the scan knowingly walked past,
-//! and not what it never recognised at all. They are written down here so the next reader finds
-//! them stated rather than measuring them again.
-//!
-//! **The mask preserves positions, and that is the one thing this module does that its neighbour
-//! does not.** `project_map::without_comments` collapses a comment to a single space because it
-//! only ever asks *does this text contain `crate::`*. Here every answer is a location — which line
-//! an item starts on, which span its body covers — so a mask that shortened the text would report
-//! item positions that drift further from the truth the better a file is documented. This one
-//! replaces a masked character with a space and a masked newline with a newline, so the copy is
-//! the same length as the original and a char index means the same thing in both.
+//! The mask ([`mask`]) preserves positions: a masked character becomes a space and a newline stays
+//! a newline, so a char index and a line number mean the same in the masked copy and the original.
+//! Not seen and not counted in `missed`: destructuring declarations, `const a = 1, b = 2` (read as
+//! `a` alone), and class fields holding an arrow.
 
 use crate::map::{Reader, reader_for};
 use serde::Serialize;
@@ -68,8 +22,7 @@ use typescript::ts_items;
 ///
 /// **Coarser than either language's own grammar, on purpose.** Rust separates `struct`, `enum`,
 /// `union` and `type`; TypeScript separates `interface` and `type`. On a drawing they are one
-/// shape — *this names a shape of data* — and four legends nobody reads is worse than one word
-/// that is true.
+/// shape: this names a shape of data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemKind {
@@ -94,8 +47,7 @@ pub struct Item {
     ///
     /// **Qualified because bare names collide and the collision is silent.** A file with two
     /// `impl` blocks that both define `new` has two different functions called `new`, and a graph
-    /// keyed on the bare name would draw one box with both of their edges — a wrong answer that
-    /// looks exactly like a right one, which is the single failure this map exists to refuse.
+    /// keyed on the bare name would draw one box with both of their edges.
     pub id: String,
     /// What a box is labelled with: the bare name, without its container.
     pub name: String,
@@ -106,8 +58,7 @@ pub struct Item {
     ///
     /// **One flag and not the full lattice.** Rust has `pub`, `pub`, `pub(super)` and
     /// `pub(in path)`; the question this screen asks is *can anything outside this file reach it*,
-    /// and all four answer yes. A drawing that distinguished them would be reporting a fact about
-    /// Rust rather than a fact about the project.
+    /// and all four answer yes.
     pub exported: bool,
     /// A doc comment sits immediately above it — `///`, `//!`, `/** */`, attributes skipped.
     ///
@@ -137,11 +88,9 @@ pub struct Items {
     pub references: Vec<Reference>,
     /// What this reader knows it did not catch, in the reader's words.
     ///
-    /// **On the wire and on the screen, because a level that hides its own blind spots is the
-    /// §16.5 rule broken one floor down.** *Descer um nível pode esconder detalhe; nunca pode
-    /// esconder uma costura.* A file whose picture is four boxes when it defines forty things has
-    /// told the owner something false about their own code, and the only thing standing between
-    /// this drawing and that is a sentence saying which forty it could not see.
+    /// **On the wire and on the screen, because a level that hides its own blind spots tells the
+    /// owner something false about their code.** A file drawn as four boxes when it defines forty
+    /// must say which forty it could not see.
     pub missed: Vec<String>,
     /// Struct fields and enum variants of the shapes above (Rust only; empty for TypeScript).
     /// `owner` is the id of a [`Item`] in `items`.
@@ -155,7 +104,7 @@ pub struct Items {
 ///
 /// **One file, and never a walk.** The level above already knows which files exist; asking this to
 /// find them too would be a second answer to a question [`crate::map::structure`] has
-/// already answered, free to disagree with it about a project whose folder moved in between.
+/// already answered.
 pub fn items(path: &str, source: &str) -> Items {
     let reader = reader_for(path);
     let (found, missed) = match reader {
@@ -194,17 +143,9 @@ pub fn items(path: &str, source: &str) -> Items {
 ///
 /// A masked character becomes a space and a masked newline stays a newline, so the result has the
 /// same length and the same line breaks as the input. That is what lets the scan report a line
-/// number by counting newlines in the masked copy and have it be true of the real file.
-///
-/// It has to know what a string is for [`crate::map`]'s reason — a `//` inside a URL
-/// literal would otherwise swallow the rest of its line — and it blanks the *contents* of strings
-/// as well, which that function does not, because here a `fn` inside a string literal would become
-/// a box on somebody's screen.
-///
-/// Raw strings are handled, block comments nest, and template literals are strings. The one case
-/// left is a `'"'` character literal, which opens a string here and closes it at the next quote:
-/// the same gap [`crate::map`] declares, in the same words, and for the same reason it is
-/// cheaper to say so than to teach this the difference between a character literal and a lifetime.
+/// number by counting newlines in the masked copy. It blanks string contents too, so a `fn` inside
+/// a literal is not an item. Raw strings and nested block comments are handled; a `'"'` character
+/// literal opens a string and closes it at the next quote (a known gap).
 pub fn mask(source: &str, rust: bool) -> Vec<char> {
     let chars: Vec<char> = source.chars().collect();
     let mut out: Vec<char> = Vec::with_capacity(chars.len());
@@ -251,16 +192,8 @@ pub fn mask(source: &str, rust: bool) -> Vec<char> {
         if here == '"' || here == '\'' || here == '`' {
             let quote = here;
             // A Rust lifetime — `'a` — is not a string, and treating it as one would blank the
-            // rest of the file from the first generic parameter onwards.
-            //
-            // **Only in Rust, and the asymmetry is the whole point.** TypeScript has no
-            // lifetimes and does have 'single quoted strings', which open with a letter
-            // exactly as a lifetime does. Asking this question of a TypeScript file answered
-            // *lifetime* for every such string, left its contents unmasked, and turned a
-            // `function` inside one into a box on somebody's screen — a declaration that does
-            // not exist, drawn as confidently as one that does. Measured when it was fixed:
-            // **61 of this repository's 5587 declarations were never declared at all**, and
-            // every one of them came from a single-quoted string.
+            // rest of the file from the first generic parameter onwards. Rust only: TypeScript
+            // has no lifetimes, and 'single quoted strings' would be mistaken for one.
             if rust && quote == '\'' && is_lifetime(&chars, i) {
                 out.push(here);
                 i += 1;
@@ -271,9 +204,8 @@ pub fn mask(source: &str, rust: bool) -> Vec<char> {
             // defence against JSX.** `<h1>What's new</h1>` is prose, not a string, and reading it
             // as one blanked the rest of the file — every later declaration gone, `missed` empty,
             // nothing to notice it by. Silent loss is the one answer this module may not give. So a
-            // `'` or `"` that reaches the end of its line never opened a string, and the text is
-            // put back exactly as it was. A backtick is left alone: a template literal spans lines
-            // on purpose, and so does a Rust string.
+            // `'` or `"` that reaches the end of its line never opened a string and is put back
+            // as it was; a backtick is left alone, since template literals span lines.
             let bounded = !rust && quote != '`';
             let opened_out = out.len();
             let opened_at = i;
@@ -401,22 +333,8 @@ fn word_start(chars: &[char], at: usize) -> bool {
 /// Whether the declaration at `at` has a doc comment immediately above it.
 ///
 /// Reads the **original** source and not the mask, because the mask has by construction erased the
-/// thing this is looking for. Attribute lines are skipped — `#[derive(...)]` between a doc comment
-/// and its item is normal and does not detach it — and so are plain `//` lines, which the language
-/// ignores entirely. A blank line is not skipped, because in both languages a blank line is exactly
-/// what detaches a comment from what follows it.
-///
-/// **An attribute that rustfmt wrapped is still one attribute**, and its continuation lines start
-/// with none of the markers above. Walking up counts the brackets it has closed and not yet
-/// reopened, so a `)]` on its own line carries the walk past `Clone,` and `Debug,` to the `#[derive(`
-/// that owns them. Without that, every long `#[derive(...)]` or `#[serde(...)]` in this repository
-/// reported its item as undocumented — understating the one number this level leads with.
-///
-/// **A plain `//` above a declaration is not documentation, and that is a deliberate line rather
-/// than an oversight.** `///` is what the language itself prints and what somebody outside the file
-/// can read; a note to whoever edits the body next is a different thing serving a different reader.
-/// Counting both would make this number mean *somebody wrote something near here*, which nobody
-/// needs.
+/// thing this is looking for. Attribute lines (including rustfmt-wrapped ones) and plain `//`
+/// lines are skipped; a blank line detaches the comment. A plain `//` is not documentation.
 fn documented_above(source: &[char], at: usize) -> bool {
     let mut line_end = start_of_line(source, at);
     // How many brackets the lines walked so far have closed without reopening: above zero, we are
@@ -496,19 +414,12 @@ struct Found {
 ///
 /// The self type and never the trait: a method of `impl Display for Foo` belongs to `Foo`, and
 /// filing it under `Display` would scatter one type's methods across as many containers as it
-/// implements traits. Generics are dropped and the last path segment wins, so `impl<T>
-/// crate::a::Foo<T>` is `Foo`.
-///
-/// **`None` is a refusal and the caller must report it, not swallow it.** A self type this cannot
-/// name — `impl Trait for (A, B)`, or for `[u8; 4]` — used to drop the whole block along with
-/// every method in it, and say nothing. Silence about a block of code is the one answer this
-/// module is not allowed to give.
+/// implements traits. Generics are dropped and the last path segment wins. `None` means a self
+/// type this cannot name (`impl Trait for (A, B)`) and the caller must report it, not swallow it.
 fn impl_target(header: &str) -> Option<String> {
     // `impl<T: Clone> Holder<T>` opens with the parameter list rather than the type, and taking
-    // the text before the first `<` would then take nothing at all.
-    //
-    // The `>` of a `->` inside that list is not a closing bracket. `impl<F: Fn(u8) -> u8>
-    // Runner<F>` cut there, and the container came out as `u8`.
+    // the text before the first `<` would then take nothing at all. The `>` of a `->` inside
+    // that list is not a closing bracket.
     let header = header.trim_start();
     let header = if header.starts_with('<') {
         let mut depth = 0i32;
@@ -569,9 +480,8 @@ fn impl_target(header: &str) -> Option<String> {
 ///
 /// Stops at a `;` outside every bracket, which is what a `struct Foo;`, a `const X: u8 = 1;` and a
 /// trait method with no default all end with. Brackets are counted so that a `{` inside a
-/// parameter's default or a `where` clause's bound is not mistaken for the body.
-///
-/// Public for [`crate::map::flows`], which needs the same body this scanner finds.
+/// parameter's default or a `where` bound is not mistaken for the body. Public for
+/// [`crate::map::flows`].
 pub fn body_of(masked: &[char], from: usize) -> Option<(usize, usize)> {
     let mut i = from;
     let (mut paren, mut angle, mut square) = (0i32, 0i32, 0i32);
@@ -674,16 +584,15 @@ const RUST_KEYWORDS: &[(&str, ItemKind)] = &[
 /// Words that may stand between an item's keyword and its name.
 ///
 /// **`const fn zero()` is a function called `zero` and not a constant called `fn`**, which is what
-/// taking the very next word gave. The phantom was bad on its own and worse downstream: an item
-/// named `fn` collects an edge from every body in the file that contains the word.
+/// taking the very next word gave, and a phantom item named `fn` would collect an edge from every
+/// body containing the word.
 const RUST_MODIFIERS: &[&str] = &["mut", "unsafe", "async", "extern", "default"];
 
 /// The name a Rust declaration actually gives, and the kind it settles on.
 ///
 /// Walks the modifiers and the second keyword — `pub const fn`, `static mut`, `pub async unsafe
 /// fn` — and lets the LAST keyword decide the kind, because that is the one that says what is
-/// being declared. `extern "C" fn` puts a string in the way, and the mask left its quotes in
-/// place, so a quote is stepped over rather than read.
+/// being declared. A quote (as in `extern "C" fn`) is stepped over rather than read.
 fn rust_declared(
     masked: &[char],
     mut at: usize,
@@ -717,10 +626,8 @@ fn rust_declared(
 /// What a Rust file declares, at the top level and one level inside every `impl` and `trait`.
 ///
 /// **Two levels and not every level, which is a choice about the reader rather than about Rust.**
-/// A function defined inside another function is a detail of that function's implementation; it
-/// has no caller outside it, and drawing it would put a box on the screen whose only possible edge
-/// is the one it is already inside. The count of what was skipped that way is reported rather than
-/// dropped, because *four boxes for a forty-item file* is exactly the lie this level must not tell.
+/// A function nested in another function has no caller outside it; the count skipped that way is
+/// reported in `missed`, not dropped.
 fn rust_items(source: &str) -> (Vec<Found>, Vec<String>) {
     let original: Vec<char> = source.chars().collect();
     let masked = mask(source, true);
@@ -912,12 +819,8 @@ fn nested_fns(masked: &[char], open: usize, close: usize) -> usize {
 /// Sort what was found, drop the duplicates, and say what was left out.
 ///
 /// **Sorted by line and never by name**, because the order a file declares things in is a fact
-/// about the file, and it is the order the owner will read the list in when they go looking for
-/// the box they just clicked.
-///
-/// A duplicate id is possible and is not an error: two `impl` blocks for one type can each define
-/// `fmt`, and Rust allows it when they implement different traits. The first wins, and the loss is
-/// reported rather than silently merged.
+/// about the file. A duplicate id (two `impl` blocks each defining `fmt`) is not an error: the
+/// first wins and the loss is reported in `missed`.
 fn finish(
     mut found: Vec<Found>,
     skipped: usize,
@@ -954,18 +857,10 @@ fn finish(
 /// Which declarations name which others, inside the one file that holds them all.
 ///
 /// **A name inside a body, and nothing cleverer.** This is the same trade
-/// [`crate::map::rust_imports`] makes one level up, and it fails the same way: a local
-/// variable that happens to share a name with a function of this file draws an edge that is not
-/// there. What buys that back is the scope — both ends are in the same file, so an invented edge
-/// joins two things the reader can see at once and check, rather than two modules they cannot.
-///
-/// **A method is reached through `self`, `Self` or its type, and never by its bare name.** Inside
-/// `Foo::a`, a bare `b` is whatever `b` is at the top level; `self.b()` is `Foo::b`. Without that
-/// distinction every type with a method called `new` would collect an edge from every function
-/// that constructs anything at all.
-///
-/// A declaration never references itself. Recursion is real and is a property of one box, not a
-/// line from a box to itself — and a self-loop is the one edge a layered drawing cannot place.
+/// [`crate::map::rust_imports`] makes one level up, and it fails the same way: a local variable
+/// sharing a name with a function of this file draws an edge that is not there. A method is
+/// reached through `self`, `Self` or its type, never by its bare name, and a declaration never
+/// references itself.
 fn references(source: &str, found: &[Found], rust: bool) -> Vec<Reference> {
     let masked = mask(source, rust);
     let mut by_name: std::collections::BTreeMap<&str, Vec<&Item>> =
@@ -1040,7 +935,7 @@ fn qualifier(masked: &[char], at: usize, container: Option<&str>) -> Option<Stri
 ///
 /// A qualified name matches only a member of that container; an unqualified one matches only a
 /// top-level declaration. That is the rule that keeps `Foo::new` and `Bar::new` apart, and it is
-/// why an unqualified `new` matches neither of them rather than guessing.
+/// why an unqualified `new` matches neither.
 fn resolve<'a>(
     by_name: &std::collections::BTreeMap<&str, Vec<&'a Item>>,
     name: &str,

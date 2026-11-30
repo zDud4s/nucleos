@@ -1,61 +1,12 @@
-// §spec mapa-do-projeto
 //! The seam between the núcleo and the shell, read from both sides.
 //!
-//! **§16.4 gives L0 the question *where is the boundary?*, and until this existed the map answered
-//! it with an absence.** The three sides of this product share no source file: nothing in `core/`
-//! imports anything in `shell/`, and nothing could — a Rust file cannot import a TypeScript module
-//! and the import resolver refuses to look outside a folder. Drawn as boxes with no line between
-//! them that reads as independence, which is not what was measured. The boundary is real, it is
-//! HTTP, and this module is the map learning to read it.
+//! The sides of this product share no source file: nothing in `core/` imports anything in
+//! `shell/`, so drawn as boxes they show no line between them. The boundary is HTTP, and this
+//! module reads it: the routes the daemon registers against the paths the shell calls.
 //!
-//! Two lists, taken from opposite ends and compared:
-//!
-//! | Measured over this repository, 2026-08-30 | |
-//! |---|---:|
-//! | routes the daemon registers | **208** |
-//! | call sites in the shell | 229 |
-//! | calls that match a served route | 223 |
-//! | calls whose path is partly built at run time | 4 |
-//! | **calls matching no route at all** | **0** |
-//! | call sites handing in a path from elsewhere | 2 |
-//! | served routes no screen calls | 24 |
-//!
-//! **Zero is the answer worth having, and it is only worth having because it can change.** A shell
-//! calling `GET /projects/{id}/mapp` compiles, ships, and fails at run time in front of whoever
-//! opened that screen. Nothing in this repository checked it before now.
-//!
-//! **This is a scan and not a parser**, for [`crate::map::rust_imports`]'s reason, and its
-//! blind spots are counted rather than hidden. Three of them earned their place by producing a
-//! confidently wrong answer during construction:
-//!
-//! - **Test routers are not the boundary.** `auth.rs` registers 66 routes and every one is a
-//!   fixture inside `#[cfg(test)] mod tests`; `hooks.rs` and `runs.rs` have their own. Scanning
-//!   every `.route(` in every file said this daemon serves `/secret`. So a `#[cfg(test)] mod`
-//!   block is skipped whole, and after that every route found is in `http.rs` or its `http/`
-//!   children — 208 of them then, which is exactly what the router registered outside its tests.
-//! - **A comment is not code.** `auth.rs` explains itself with `` `.route("/files", …)` `` inside a
-//!   doc comment, and a text search reported that as a served route. The scan runs over
-//!   [`crate::map::items::mask`], which blanks comments and string *contents* while leaving every
-//!   character where it was — so a hit is real code, and the literal is read back out of the
-//!   untouched source at the same index.
-//! - **A hole glued to a segment is not a whole segment.** `` `/email/queue${query}` `` reads as
-//!   `/email/queue{}`, and matching that against `/email/{id}` segment by segment succeeds — the
-//!   instrument reporting, with confidence, that a screen listing the mail queue was fetching one
-//!   message. A call with a partial segment now matches nothing directly: it is reported as
-//!   *computed*, with every route it could be, and the reader decides.
-//!
-//! **A project with only one of the two halves is told so rather than accused.** A backend that is
-//! not axum registers nothing this scan recognises, and comparing calls against an empty list would
-//! paint every request in the shell red — a screen of findings about a project that works. §11 makes
-//! the same concession to a project with no specs.
-//!
-//! **The one blind spot that cannot be closed cheaply is stated instead.** Two call sites hand
-//! `apiFetch` a path built elsewhere — `useRuns` binds it one line above, and `useWorkflowChange`
-//! takes it from its caller — so the four workflow routes only those callers reach are reported as
-//! *nothing calls this*. Widening the rule to any string literal starting with `/` was
-//! tried and measured: it collected 453 literals and called 118 of them unmatched, nearly all of
-//! them the app's own router paths (`/fleet`, `/waiting`, `/chats/{}`). That is a worse answer
-//! wearing more numbers, so the narrow rule stands and [`Seam::opaque`] carries the cost of it.
+//! A scan, not a parser; its blind spots are counted ([`Seam::opaque`]). Test routers
+//! (`#[cfg(test)] mod`) and comments are not the boundary, and a call with a partial path segment
+//! is reported as *computed* rather than matched. A project with only one half is told so.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -83,11 +34,8 @@ pub struct Call {
 
 /// A call whose path is partly assembled at run time.
 ///
-/// **Reported apart from a match and apart from a miss, because it is neither.**
-/// `` `/email/queue${query}` `` is a path this scan cannot finish reading: what the expression
-/// appends may be a query string, another segment, or nothing. Folding it into the matches would
-/// claim a route was reached that may not be; folding it into the misses would report a bug in
-/// working code. So it carries its candidates and says which they are.
+/// **Reported apart from a match and apart from a miss, because it is neither.** It carries its
+/// candidate routes and the reader decides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Computed {
     pub path: String,
@@ -102,8 +50,7 @@ pub struct Computed {
 pub struct Seam {
     /// Every route path the daemon registers outside its own tests, sorted and deduplicated.
     ///
-    /// **This is the literal answer to §16.4's question.** The boundary is not a folder and not a
-    /// convention: it is this list.
+    /// The boundary is not a folder and not a convention: it is this list.
     pub served: Vec<String>,
     /// Call sites found, including the ones that could not be read.
     pub calls: usize,
@@ -129,7 +76,7 @@ pub struct Seam {
 /// Read both ends of the boundary and compare them.
 ///
 /// Takes the modules [`crate::map::structure`] already found rather than walking the tree
-/// again — one definition of *which files are this project*, for §16.3's fourth reason.
+/// again, so there is one definition of which files are this project.
 pub fn seam(root: &Path, modules: &[Module]) -> std::io::Result<Seam> {
     let mut served: BTreeSet<String> = BTreeSet::new();
     let mut calls: Vec<(String, Site)> = Vec::new();
@@ -165,9 +112,8 @@ pub fn seam(root: &Path, modules: &[Module]) -> std::io::Result<Seam> {
     // **Nothing to compare against is not the same as nothing matching**, and this repository is a
     // bad place to notice the difference because it always has both halves. A project whose backend
     // is not axum registers no route here, and every call the shell makes would come back as a
-    // route nobody serves — a screen of red about a project that is working perfectly. §11 makes
-    // the same concession to a project with no specs: say what could not be read, rather than
-    // report the absence of an input as a finding about the code.
+    // route nobody serves. Say what could not be read rather than report a missing input as a
+    // finding about the code.
     if served.is_empty() {
         return Ok(Seam {
             served: Vec::new(),
@@ -293,8 +239,7 @@ pub struct Requests {
 ///
 /// **The four names are the whole of the shell's side of the boundary**, and that is a property of
 /// `data/client.ts` rather than an assumption: `DAEMON_URL` is joined to a path in exactly one
-/// place, and these are the four exported wrappers over it. A fifth wrapper would go unread here,
-/// which is the same class of gap as the one [`Seam::opaque`] counts.
+/// place, and these are the four exported wrappers over it.
 pub fn requests(source: &str) -> Requests {
     let chars: Vec<char> = source.chars().collect();
     let masked = mask(source, false);
@@ -341,10 +286,9 @@ pub fn requests(source: &str) -> Requests {
             // `apiFetch<T>(path: string, init?: RequestInit)` is where these functions are
             // DECLARED, not a place one is called, and the three declarations in `data/client.ts`
             // were being counted as call sites nobody could read. That inflated the one number
-            // whose whole job is to say how much the *nothing calls this* list is worth — a wrong
-            // answer inside the field that exists to admit ignorance. A first argument that is a
-            // name followed by a colon is a parameter list; a call passing a variable is a name
-            // followed by `,` or `)`, and stays counted.
+            // whose whole job is to say how much the *nothing calls this* list is worth. A first
+            // argument that is a name followed by `:` is a parameter list; a call passing a
+            // variable is a name followed by `,` or `)`, and stays counted.
             if declares_its_parameters(&masked, i) {
                 continue;
             }
@@ -406,8 +350,7 @@ fn declares_its_parameters(masked: &[char], from: usize) -> bool {
 ///
 /// Read from the real characters and not the masked copy on purpose: the mask blanks a string's
 /// contents, which is precisely the text wanted here. Brace depth carries the expression, so a
-/// nested object literal survives; a backtick *inside* the expression does not, and that call comes
-/// back as opaque rather than as a wrong path.
+/// nested object literal survives; a backtick inside it does not, and that call comes back opaque.
 fn template(chars: &[char], open: usize) -> Option<String> {
     let mut out = String::new();
     let mut i = open + 1;
@@ -442,8 +385,6 @@ fn template(chars: &[char], open: usize) -> Option<String> {
 ///
 /// Only a `mod`, because that is the shape the exclusion is sound for: an attribute on a single
 /// item has no block to measure, and hunting for the next brace would swallow the rest of the file.
-/// A route registered inside a `#[cfg(test)] fn` would still be counted, and this repository has
-/// none.
 fn test_blocks(masked: &[char]) -> Vec<(usize, usize)> {
     let needle: Vec<char> = "#[cfg(test)]".chars().collect();
     let mut spans = Vec::new();
@@ -491,8 +432,7 @@ fn segments(path: &str) -> Vec<String> {
 /// Whether a call's segments could be this route's.
 ///
 /// A `{}` on either side stands for one whole segment and nothing else. **Never for part of one**:
-/// letting `queue{}` match `{}` is what had this module reporting that the mail queue screen
-/// fetched a single message.
+/// letting `queue{}` match `{}` would report that the mail queue screen fetched a single message.
 fn fits(asked: &[String], route: &[String]) -> bool {
     asked.len() == route.len()
         && asked.iter().zip(route).all(|(a, b)| {
@@ -537,8 +477,6 @@ mod tests {
     ///
     /// The same assertion `core/tests/module_map.rs` makes and for the same measured reason: with a
     /// shared target directory a binary compiled in another worktree gets reused here, and a
-    /// ground-truth test that silently reads another checkout's files is worse than one that
-    /// refuses to run.
     fn repository() -> std::path::PathBuf {
         let built_in = Path::new(env!("CARGO_MANIFEST_DIR"));
         let running_in = std::env::current_dir().expect("the working directory should be readable");
@@ -560,12 +498,8 @@ mod tests {
     /// **The gate this module exists to be**, run against the repository it ships in.
     ///
     /// A screen calling a route the daemon does not serve compiles, ships, and fails in front of
-    /// whoever opened it. Nothing here checked that before this test.
-    ///
-    /// **The two size assertions are not padding.** A scan that silently found nothing would report
-    /// zero unmatched calls and pass, which is this feature's own failure mode — the instrument
-    /// built to catch a confident wrong answer giving one. So the counts are asserted first, and
-    /// only then the emptiness.
+    /// whoever opened it. The size assertions come first because a scan that silently found
+    /// nothing would report zero unmatched calls and pass.
     #[test]
     fn no_screen_in_this_repository_asks_for_a_route_the_daemon_does_not_serve() {
         let root = repository();
