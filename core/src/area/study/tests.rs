@@ -497,3 +497,202 @@ async fn a_judge_outage_logs_no_rejection_and_fails_the_ingest() {
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM knowledge").await, 0);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 1);
 }
+
+// ---- run_next_study_with: the whole study, with guaranteed cleanup ----
+
+use crate::area::agent_run::AgentRunError;
+
+fn researcher_reply() -> String {
+    let principles: Vec<serde_json::Value> = three()
+        .into_iter()
+        .map(|p| {
+            serde_json::json!({"title": p.title, "body": p.body, "source": p.source, "claim": p.claim})
+        })
+        .collect();
+    let tasks: Vec<serde_json::Value> = ["first task", "second task"]
+        .iter()
+        .map(|prompt| {
+            serde_json::json!({
+                "kind": "research",
+                "prompt": prompt,
+                "answer_key": {"answers": ["x"], "quote": "q"},
+            })
+        })
+        .collect();
+    format!(
+        "Here is the study.\n```json\n{}\n```",
+        serde_json::json!({"principles": principles, "tasks": tasks})
+    )
+}
+
+const ACCEPT_ALL: &str = r#"```json
+{"verdicts":[{"i":0,"accept":true},{"i":1,"accept":true},{"i":2,"accept":true}]}
+```"#;
+
+async fn queued_area(pool: &SqlitePool, slug: &str) {
+    area(pool, slug).await;
+    assert!(enqueue_study(pool, slug, "new_area").await.unwrap());
+}
+
+async fn run(pool: &SqlitePool, driver: FakeAgentText) -> (bool, Arc<FakeAgentText>) {
+    let driver = Arc::new(driver);
+    let ran = run_next_study_with(pool, driver.clone(), None).await.unwrap();
+    (ran, driver)
+}
+
+#[tokio::test]
+async fn a_study_end_to_end_leaves_trial_rows_tasks_and_a_done_queue_row() {
+    let pool = crate::testdb::fresh_pool().await;
+    queued_area(&pool, "security").await;
+    let (ran, driver) = run(
+        &pool,
+        FakeAgentText::new()
+            .reply("researcher", &researcher_reply())
+            .reply("reviewer", ACCEPT_ALL),
+    )
+    .await;
+    assert!(ran);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM knowledge
+             WHERE scope_kind = 'area' AND scope_id = 'security' AND trial = 1 AND source = 'study'"
+        )
+        .await,
+        3
+    );
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 2);
+    assert_eq!(row_state(&pool, "security").await.0, "done");
+    let (in_flight, _, last_study) = flag(&pool, "security").await;
+    assert_eq!(in_flight, 0);
+    assert!(last_study.is_some());
+    let calls = driver.calls.lock().unwrap();
+    let order: Vec<&str> = calls.iter().map(|c| c.0.as_str()).collect();
+    assert_eq!(order, ["researcher", "reviewer"]);
+}
+
+#[tokio::test]
+async fn run_next_study_returns_false_when_nothing_is_queued() {
+    let pool = crate::testdb::fresh_pool().await;
+    area(&pool, "security").await;
+    let (ran, driver) = run(&pool, FakeAgentText::panicking()).await;
+    assert!(!ran);
+    assert!(driver.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_driver_error_fails_the_study_and_clears_the_flag() {
+    let pool = crate::testdb::fresh_pool().await;
+    queued_area(&pool, "security").await;
+    let (ran, _) = run(
+        &pool,
+        FakeAgentText::new().error("researcher", AgentRunError::Failed("the run crashed".to_owned())),
+    )
+    .await;
+    assert!(ran);
+    assert_eq!(flag(&pool, "security").await.0, 0);
+    let (state, error) = row_state(&pool, "security").await;
+    assert_eq!(state, "failed");
+    assert!(error.unwrap().contains("the run crashed"));
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM knowledge").await, 0);
+    assert!(enqueue_study(&pool, "security", "new_area").await.unwrap());
+}
+
+#[tokio::test]
+async fn an_unparseable_reply_fails_the_study_and_writes_nothing() {
+    let pool = crate::testdb::fresh_pool().await;
+    queued_area(&pool, "security").await;
+    let (ran, driver) = run(&pool, FakeAgentText::new().reply("researcher", "no block, sorry")).await;
+    assert!(ran);
+    assert_eq!(row_state(&pool, "security").await.0, "failed");
+    assert_eq!(flag(&pool, "security").await.0, 0);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM knowledge").await, 0);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 0);
+    assert_eq!(driver.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_panicking_driver_still_clears_the_flag_and_fails_the_row() {
+    let pool = crate::testdb::fresh_pool().await;
+    queued_area(&pool, "security").await;
+    let (ran, _) = run(&pool, FakeAgentText::panicking()).await;
+    assert!(ran);
+    let (state, error) = row_state(&pool, "security").await;
+    assert_eq!(state, "failed");
+    assert!(error.is_some());
+    assert_eq!(flag(&pool, "security").await.0, 0);
+}
+
+#[tokio::test]
+async fn an_account_limit_requeues_instead_of_failing() {
+    let pool = crate::testdb::fresh_pool().await;
+    queued_area(&pool, "security").await;
+    let (ran, _) = run(
+        &pool,
+        FakeAgentText::new().error("researcher", AgentRunError::Deferred("limit".to_owned())),
+    )
+    .await;
+    assert!(ran);
+    assert_eq!(row_state(&pool, "security").await.0, "queued");
+    assert_eq!(flag(&pool, "security").await.0, 0);
+}
+
+#[tokio::test]
+async fn a_failed_study_can_be_retried_and_then_succeeds() {
+    let pool = crate::testdb::fresh_pool().await;
+    queued_area(&pool, "security").await;
+    run(
+        &pool,
+        FakeAgentText::new().error("researcher", AgentRunError::Failed("boom".to_owned())),
+    )
+    .await;
+    assert_eq!(row_state(&pool, "security").await.0, "failed");
+    assert!(enqueue_study(&pool, "security", "new_area").await.unwrap());
+    let (ran, _) = run(
+        &pool,
+        FakeAgentText::new()
+            .reply("researcher", &researcher_reply())
+            .reply("reviewer", ACCEPT_ALL),
+    )
+    .await;
+    assert!(ran);
+    assert_eq!(row_state(&pool, "security").await.0, "done");
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM knowledge WHERE scope_kind = 'area' AND trial = 1").await,
+        3
+    );
+}
+
+#[tokio::test]
+async fn a_judge_outage_after_a_good_study_fails_it_keeps_the_tasks_and_a_retry_succeeds() {
+    let pool = crate::testdb::fresh_pool().await;
+    queued_area(&pool, "security").await;
+    run(
+        &pool,
+        FakeAgentText::new()
+            .reply("researcher", &researcher_reply())
+            .error("reviewer", AgentRunError::Failed("down".to_owned())),
+    )
+    .await;
+    let (state, error) = row_state(&pool, "security").await;
+    assert_eq!(state, "failed");
+    assert_eq!(error.as_deref(), Some(crate::area::admission::JUDGE_UNAVAILABLE));
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM knowledge").await, 0);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 2);
+    assert_eq!(flag(&pool, "security").await.0, 0);
+
+    assert!(enqueue_study(&pool, "security", "new_area").await.unwrap());
+    run(
+        &pool,
+        FakeAgentText::new()
+            .reply("researcher", &researcher_reply())
+            .reply("reviewer", ACCEPT_ALL),
+    )
+    .await;
+    assert_eq!(row_state(&pool, "security").await.0, "done");
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM knowledge WHERE scope_kind = 'area' AND trial = 1").await,
+        3
+    );
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 2);
+}

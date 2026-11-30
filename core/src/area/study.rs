@@ -9,11 +9,16 @@ mod ingest;
 mod parse;
 mod prompt;
 
-#[allow(unused_imports)] // consumed by the study loop (chunk 02, task 6)
+use std::sync::Arc;
+
+use super::agent_run::{AgentRunError, AgentText, RunsAgentText};
+use crate::embed::Embedder;
+use crate::state::AppState;
+
 pub use ingest::{IngestReport, ingest};
-#[allow(unused_imports)]
+#[allow(unused_imports)] // the item types are part of the module's surface
 pub use parse::{ParseError, StudyOutput, StudyPrinciple, StudyTask, parse_output};
-#[allow(unused_imports)]
+#[allow(unused_imports)] // the caps are part of the module's surface
 pub use prompt::{MAX_PRINCIPLES, MAX_TASKS, STUDY_CONTRACT, STUDY_TARGET, study_task};
 
 /// A study still `running` after this long belongs to a daemon that died: `reset_stale` fails it.
@@ -23,7 +28,6 @@ const REASONS: [&str; 3] = ["new_area", "few_permanent", "stale"];
 const ERROR_CHARS: usize = 500;
 
 /// How a claimed study ended.
-#[allow(dead_code)] // consumed by the study loop (chunk 02, task 6)
 pub(crate) enum Finish {
     Done,
     Failed(String),
@@ -32,7 +36,6 @@ pub(crate) enum Finish {
 }
 
 /// A queue row this process now owns.
-#[allow(dead_code)] // consumed by the study loop (chunk 02, task 6)
 pub(crate) struct Claimed {
     pub(crate) id: i64,
     pub(crate) area: String,
@@ -105,7 +108,6 @@ pub async fn recover_on_start(pool: &SqlitePool) -> sqlx::Result<usize> {
 
 /// Takes the oldest queued row whose area is not already being studied and marks both the row and
 /// the area as running, in one transaction.
-#[allow(dead_code)] // called by the study loop (chunk 02, task 6)
 pub(crate) async fn claim_next(
     pool: &SqlitePool,
     now: DateTime<Utc>,
@@ -148,7 +150,6 @@ pub(crate) async fn claim_next(
 }
 
 /// Ends a claimed study and frees its area, in one transaction.
-#[allow(dead_code)] // called by the study loop (chunk 02, task 6)
 pub(crate) async fn finish(
     pool: &SqlitePool,
     claimed: &Claimed,
@@ -208,6 +209,113 @@ pub(crate) async fn finish(
         .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// How often the study loop looks at the queue.
+pub const STUDY_POLL_SECS: u64 = 60;
+
+/// Claims the oldest queued study and runs it. `Ok(true)` when one was claimed and ended one way or
+/// another (done, failed or requeued), `Ok(false)` when nothing was queued.
+pub async fn run_next_study(state: &AppState) -> sqlx::Result<bool> {
+    run_next_study_with(
+        &state.pool,
+        Arc::new(RunsAgentText::new(state.clone())),
+        crate::embed::installed(),
+    )
+    .await
+}
+
+pub async fn run_next_study_with(
+    pool: &SqlitePool,
+    driver: Arc<dyn AgentText>,
+    embedder: Option<Arc<dyn Embedder>>,
+) -> sqlx::Result<bool> {
+    let Some(claimed) = claim_next(pool, Utc::now()).await? else {
+        return Ok(false);
+    };
+    // The body runs in its own task: a panic comes back as a `JoinError` here instead of unwinding
+    // past the cleanup below, so the row is always ended and the in-flight flag always cleared.
+    let body_pool = pool.clone();
+    let (area, display_name) = (claimed.area.clone(), claimed.display_name.clone());
+    let joined = tokio::spawn(async move {
+        study_body(&body_pool, driver.as_ref(), embedder.as_deref(), &area, &display_name).await
+    })
+    .await;
+    let outcome = match joined {
+        Ok(outcome) => outcome,
+        Err(error) => Finish::Failed(format!("the study task died: {error}")),
+    };
+    if let Err(error) = finish(pool, &claimed, outcome, Utc::now()).await {
+        // One more try; if the database is down the stale reset frees the row within the hour.
+        tracing::warn!(area = %claimed.area, "could not end the study, retrying: {error}");
+        finish(
+            pool,
+            &claimed,
+            Finish::Failed(format!("could not record the end: {error}")),
+            Utc::now(),
+        )
+        .await?;
+    }
+    Ok(true)
+}
+
+/// The study itself: task, researcher run, parse, ingest. Never panics on its own and never touches
+/// the queue; the caller maps the outcome.
+async fn study_body(
+    pool: &SqlitePool,
+    driver: &dyn AgentText,
+    embedder: Option<&dyn Embedder>,
+    area: &str,
+    display_name: &str,
+) -> Finish {
+    // Permanent principles first, then trial ones: the researcher deepens instead of repeating.
+    let titles: Vec<String> = match sqlx::query_scalar(
+        "SELECT title FROM knowledge
+         WHERE scope_kind = 'area' AND scope_id = ? AND status = 'active'
+         ORDER BY trial ASC, id ASC",
+    )
+    .bind(area)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(titles) => titles,
+        Err(error) => return Finish::Failed(error.to_string()),
+    };
+    let task = study_task(area, display_name, &titles);
+    let reply = match driver.run("researcher", &task, STUDY_CONTRACT).await {
+        Ok(reply) => reply,
+        Err(AgentRunError::Deferred(_)) => return Finish::Requeue,
+        Err(AgentRunError::Failed(message)) => return Finish::Failed(message),
+    };
+    let output = match parse_output(&reply) {
+        Ok(output) => output,
+        Err(error) => return Finish::Failed(format!("the study reply is unusable: {error:?}")),
+    };
+    match ingest(pool, driver, embedder, area, output).await {
+        Ok(_) => Finish::Done,
+        Err(message) => Finish::Failed(message),
+    }
+}
+
+/// Recovers what a dead daemon left running, then studies one queued area per tick. Cloud runs, so
+/// no local-gate wrapper.
+pub async fn run_study_loop(state: AppState) {
+    match recover_on_start(&state.pool).await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!("failed {count} study run(s) left running by the last daemon"),
+        Err(error) => tracing::warn!("could not recover the study queue: {error}"),
+    }
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(STUDY_POLL_SECS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if let Err(error) = reset_stale(&state.pool, Utc::now()).await {
+            tracing::warn!("could not reset stale studies: {error}");
+        }
+        if let Err(error) = run_next_study(&state).await {
+            tracing::warn!("the study loop could not run a study: {error}");
+        }
+    }
 }
 
 #[cfg(test)]

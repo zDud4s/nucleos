@@ -1103,6 +1103,8 @@ async fn daemon_main() -> std::process::ExitCode {
         owner_notes::embeddings::run_loop(state.clone()),
     ));
     tokio::spawn(owner_notes::review::run_weekly_loop(state.clone()));
+    // The area studies: one queued research pass per tick, its principles judged and written as trials.
+    tokio::spawn(area::study::run_study_loop(state.clone()));
     // A node's sender: pushes the outbox to its central; does nothing unless the role is `node`.
     tokio::spawn(central::sender::run_loop(state.clone()));
     // Its own loop: the cadence is file I/O over the transcripts directory, independent of runs.
