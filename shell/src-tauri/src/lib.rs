@@ -20,6 +20,7 @@ pub mod quick_capture;
 /// calls into it, and a private module of not-yet-wired functions would be dead code under the
 /// `-D warnings` clippy gate that `scripts/gates.sh` now runs over this package.
 pub mod voice;
+pub mod voice_capture;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -138,6 +139,7 @@ pub fn run() {
         // read `GET /voice/config` — and a daemon that is not up yet simply means no hotkey yet.
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(dictation::Dictation::default())
+        .manage(voice_capture::HotkeyReport::default())
         .manage(drop::Allowed::default())
         .manage(browser::Browser::default())
         .setup(|app| {
@@ -170,7 +172,8 @@ pub fn run() {
                 MenuItem::with_id(app, "kill", "Engage kill switch", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &kill_item, &quit_item])?;
-            let _tray = TrayIconBuilder::new()
+            // With an id, so the voice phase can find it and swap the icon while recording.
+            let _tray = TrayIconBuilder::with_id(voice_capture::TRAY_ID)
                 .icon(app.default_window_icon().unwrap().clone())
                 .menu(&menu)
                 // A left click shows the window; the menu is on the right button. Linux ignores this
@@ -285,6 +288,8 @@ pub fn run() {
             dictation::voice_abandon,
             dictation::voice_register_hotkeys,
             dictation::voice_hotkeys_unavailable,
+            voice_capture::voice_submit,
+            voice_capture::voice_hotkey_failures,
             drop::read_dropped,
             notch::notch_fit,
             notch::notch_mode,
