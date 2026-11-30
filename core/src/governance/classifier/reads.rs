@@ -60,9 +60,9 @@ pub(super) fn reads_from_inside_the_workspace(
 /// given is what is written. Each cmdlet then takes only the parameters named below; an unknown
 /// one, or a prefix of a known one (`-f`, which PowerShell would resolve), is refused.
 ///
-/// A `|` inside a closed quoted pattern is text, not a pipeline: the PowerShell reading
-/// (`command_reader::blind_walk`) does not cut there, so `Select-String 'a|b' f` is a plain read.
-/// A quote left open falls back to the quote-blind cut, which keeps asking.
+/// A `|` inside a quoted pattern is literal: `command_reader::blind_walk` is quote-aware and does
+/// not cut the line there, so `Select-String 'a|b' f` is admitted. A quote left open leaves the rest
+/// of the line one piece that still holds its separators, which the caller refuses.
 ///
 /// Read off the normalized command, which is right for PowerShell: its cmdlet and parameter names
 /// are case-insensitive, and the paths it reads are on a case-insensitive file system.
@@ -323,6 +323,196 @@ pub(super) fn with_known_variables(segment: &str, variables: &[String]) -> Strin
     }
     out.push_str(rest);
     out
+}
+
+/// PURE: the lowercased name `segment` assigns (`$name = ...`), if it is an assignment at all.
+pub(super) fn powershell_assigned_name(segment: &str) -> Option<String> {
+    split_assignment(segment).map(|(name, _)| name)
+}
+
+/// What a PowerShell variable assigned earlier on the line holds, as far as the classifier models it.
+#[derive(Clone, Debug)]
+pub(super) enum PsVar {
+    /// `$p = '<literal>'`: the text of a single-quoted literal with nothing to evaluate in it.
+    Literal(String),
+    /// `$lines = <read>`: the output of a read the classifier allows. Only ever read back.
+    Data,
+}
+
+/// PURE: `$name = <rhs>` as one PowerShell statement, the name lowercased. A name that starts with a
+/// digit, a `$name:scope` form and `==` are not an assignment.
+fn split_assignment(segment: &str) -> Option<(String, &str)> {
+    let rest = segment.trim().strip_prefix('$')?;
+    let name_end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let (name, rest) = rest.split_at(name_end);
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let rhs = rest.trim_start().strip_prefix('=')?;
+    if rhs.starts_with('=') {
+        return None;
+    }
+    Some((name.to_ascii_lowercase(), rhs.trim()))
+}
+
+/// PURE: the text of a single-quoted literal that holds nothing PowerShell could evaluate or a
+/// reader could mistake: no inner quote, `$`, backtick or line break.
+fn plain_single_quoted(rhs: &str) -> Option<&str> {
+    single_quoted(rhs).filter(|inner| !inner.contains(['$', '`', '\n', '\r']))
+}
+
+/// PURE: `segment` with each `$name` of a known `Literal` variable replaced by its single-quoted
+/// text, so the rest of the classifier judges the path that will really be read. Only outside
+/// quotes (inside `"..."` the value would change the string's meaning, inside `'...'` it is not a
+/// variable at all) and only where the name stands alone: `$p[0]`, `$p.x`, `$p:x` and `$p(` stay.
+fn with_known_literals(segment: &str, vars: &[(String, PsVar)]) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let (mut single, mut double) = (false, false);
+    let mut rest = segment;
+    while let Some(c) = rest.chars().next() {
+        match c {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '$' if !single && !double => {
+                let after = &rest[1..];
+                let end = after
+                    .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                    .unwrap_or(after.len());
+                let name = after[..end].to_ascii_lowercase();
+                let stands_alone = !after[end..].starts_with(['[', '.', ':', '(']);
+                if end > 0
+                    && stands_alone
+                    && let Some((_, PsVar::Literal(text))) =
+                        vars.iter().rev().find(|(known, _)| *known == name)
+                {
+                    out.push('\'');
+                    out.push_str(text);
+                    out.push('\'');
+                    rest = &after[end..];
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// PURE: whether `segment` is a known read variable alone, indexed or not: `$lines`, `$lines[3]`
+/// or `$lines[10..40]` with plain integers.
+fn is_a_data_use(segment: &str, vars: &[(String, PsVar)]) -> bool {
+    let Some(rest) = segment.trim().strip_prefix('$') else {
+        return false;
+    };
+    let name_end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let (name, index) = rest.split_at(name_end);
+    let name = name.to_ascii_lowercase();
+    let holds_data = matches!(
+        vars.iter().rev().find(|(known, _)| *known == name),
+        Some((_, PsVar::Data))
+    );
+    let index_is_plain = match index.strip_prefix('[').and_then(|i| i.strip_suffix(']')) {
+        None => index.is_empty(),
+        Some(inner) => match inner.split_once("..") {
+            Some((from, to)) => is_a_number(from) && is_a_number(to),
+            None => is_a_number(inner),
+        },
+    };
+    !name.is_empty() && holds_data && index_is_plain
+}
+
+/// PURE: how the segment loop treats one PowerShell segment, given the variables the line assigned
+/// before it (`vars` is extended here).
+///
+/// - `None`: the segment only defines a literal (`$p = 'core/a.rs'`), nothing to judge.
+/// - `Some(text)`: the text to judge in its place, with no variable the classifier models left in
+///   it. `$lines = Get-Content $p` becomes the read `Get-Content '<literal>'`, and is recorded as
+///   data ONLY when that read passes `reads_in_powershell`; a use of such a variable (`$lines`,
+///   `$lines[3]`, `$lines[1..9]`) becomes a bare string literal, which is a read.
+///
+/// Anything else keeps its `$`, and with it today's refusal. `raw` is the segment as written (the
+/// literal is checked on it); `masked` is what the rest of the classifier reads.
+pub(super) fn powershell_read_variables(
+    raw: &str,
+    masked: &str,
+    vars: &mut Vec<(String, PsVar)>,
+) -> Option<String> {
+    if let Some((name, rhs)) = split_assignment(raw) {
+        // Root cause of the stale literal: a reassignment left the old entry in `vars`. Any
+        // reassignment of a name drops its old entry (after the right-hand side was read with it).
+        let reserved = is_reserved_powershell_variable(&name);
+        if !reserved && let Some(literal) = plain_single_quoted(rhs) {
+            vars.retain(|(known, _)| *known != name);
+            vars.push((name, PsVar::Literal(literal.to_owned())));
+            return None;
+        }
+        if !reserved
+            && let Some((_, masked_rhs)) = split_assignment(masked)
+            && !masked_rhs.starts_with(['\'', '"'])
+        {
+            let read = with_known_literals(masked_rhs, vars);
+            if reads_in_powershell(&normalize_command(&read)) {
+                vars.retain(|(known, _)| *known != name);
+                vars.push((name, PsVar::Data));
+                return Some(read);
+            }
+        }
+        vars.retain(|(known, _)| *known != name);
+    } else if is_a_data_use(masked, vars) {
+        return Some("'---'".to_owned());
+    }
+    Some(with_known_literals(masked, vars))
+}
+
+/// PURE: `name` (lowercased) is an automatic or preference variable, or an `env:`-style drive name:
+/// assigning it changes how PowerShell runs the rest of the line, so it is never a literal or data.
+fn is_reserved_powershell_variable(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains(':')
+        || name.ends_with("preference")
+        || matches!(
+            name.as_str(),
+            "home"
+                | "pwd"
+                | "pshome"
+                | "profile"
+                | "psdefaultparametervalues"
+                | "executioncontext"
+                | "host"
+                | "env"
+                | "args"
+                | "input"
+                | "_"
+                | "psscriptroot"
+                | "pscommandpath"
+                | "myinvocation"
+                | "psboundparameters"
+                | "this"
+                | "true"
+                | "false"
+                | "null"
+                | "ofs"
+                | "psitem"
+                | "matches"
+                | "lastexitcode"
+                | "psnativecommandargumentpassing"
+                | "psstyle"
+                | "error"
+                | "psversiontable"
+                | "pssessionoption"
+                | "shellid"
+                | "stacktrace"
+                | "event"
+                | "maximumhistorycount"
+                | "psculture"
+                | "psuiculture"
+        )
 }
 
 fn is_a_number(word: &str) -> bool {
@@ -690,6 +880,120 @@ mod tests {
                 r#"Set-Location C:\Windows; git status --short; "---""#,
             ),
             "pending_approval"
+        );
+    }
+
+    /// The script a Codex leaf ran: a literal path kept in a variable, the file read into another,
+    /// then indexed and searched.
+    #[test]
+    fn a_powershell_script_reading_a_literal_path_through_variables_is_allowed() {
+        assert_allowed(
+            "PowerShell",
+            &[
+                r"$p='core\src\a.rs'; $lines=Get-Content -LiteralPath $p; $lines[180..235]; Select-String -LiteralPath $p -Pattern 'fn x' -Context 2,2",
+                "$p = 'core/src/a.rs'; Get-Content -LiteralPath $p -TotalCount 20",
+            ],
+        );
+    }
+
+    #[test]
+    fn an_index_into_a_read_variable_is_a_read() {
+        assert_allowed(
+            "PowerShell",
+            &[
+                "$lines = Get-Content core/src/a.rs; $lines[3]",
+                "$lines = Get-Content core/src/a.rs; $lines[10..40]",
+                "$lines = Get-Content core/src/a.rs; $lines",
+            ],
+        );
+    }
+
+    /// Controls: anything but a single-quoted literal or a read on the right of `=` keeps today's
+    /// refusal, and so does a variable nothing in the line assigned. These pass before the change.
+    #[test]
+    fn a_variable_that_holds_anything_but_a_literal_or_a_read_is_still_refused() {
+        assert_not_allowed(
+            "PowerShell",
+            &[
+                "$p=(whoami); Get-Content $p",
+                "$p=$env:X; Get-Content -LiteralPath $p",
+                "$x=Remove-Item y; $x",
+                "$l[0]",
+                "$lines | iex",
+                "$lines = Get-Content a.rs; $lines | iex",
+                "$p = 'a`nb'; Get-Content $p",
+                "$p = \"core/a.rs\"; Get-Content $p",
+                "$lines = Get-Content a.rs; $lines[(whoami)]",
+            ],
+        );
+    }
+
+    /// An automatic or preference variable is never a plain scratch name: assigning it a literal
+    /// changes how the rest of the line runs, so the line is not a read.
+    #[test]
+    fn assigning_a_literal_to_an_automatic_or_preference_variable_is_refused() {
+        assert_not_allowed(
+            "PowerShell",
+            &[
+                r"$HOME='C:\x'; Get-Content 'a.rs'",
+                r"$PWD='C:\x'; Get-Content 'a.rs'",
+                r"$PSHOME='C:\x'; Get-Content 'a.rs'",
+                r"$PROFILE='C:\x'; Get-Content 'a.rs'",
+                "$ErrorActionPreference='SilentlyContinue'; Get-Content 'a.rs'",
+                "$PSDefaultParameterValues='x'; Get-Content 'a.rs'",
+                "$ExecutionContext='x'; Get-Content 'a.rs'",
+                "$Host='x'; Get-Content 'a.rs'",
+                "$env='x'; Get-Content 'a.rs'",
+                "$env:PATH='x'; Get-Content 'a.rs'",
+                "$args='x'; Get-Content 'a.rs'",
+                "$input='x'; Get-Content 'a.rs'",
+                "$_='x'; Get-Content 'a.rs'",
+                "$PSScriptRoot='x'; Get-Content 'a.rs'",
+            ],
+        );
+    }
+
+    /// `$p` holds a literal, then a git result: a later `$p` is the git result, never the stale
+    /// literal `'a'`.
+    #[test]
+    fn a_literal_variable_reassigned_from_git_is_not_read_as_the_stale_literal() {
+        // A git-held variable read with `Get-Content` is an allowed local read; what matters is
+        // that the stale literal changes nothing: the verdict equals the one without the literal.
+        for read in ["Get-Content $p", "Get-Content -LiteralPath $p"] {
+            let with_stale = format!("$p='a'; $p = git merge-base HEAD master; {read}");
+            let without = format!("$p = git merge-base HEAD master; {read}");
+            assert_eq!(
+                decided("PowerShell", &with_stale),
+                decided("PowerShell", &without),
+                "the stale literal changed the verdict of: {with_stale}"
+            );
+        }
+    }
+
+    /// `$b` holds a git result, then something else: a later `$b` is that something else, never the
+    /// stale `HEAD` the git assignment would have stood for.
+    #[test]
+    fn a_git_variable_reassigned_to_something_unmodeled_is_not_read_as_the_git_value() {
+        assert_not_allowed(
+            "PowerShell",
+            &["$b = git rev-parse HEAD; $b = Get-Date; git diff $b"],
+        );
+        // `$b = Get-Content a.rs` is a modeled read (data), not a revision: the verdict must equal
+        // the one without the earlier git assignment, where `$b` is no revision either.
+        let with_stale = "$b = git rev-parse HEAD; $b = Get-Content a.rs; git diff $b";
+        let without = "$b = Get-Content a.rs; git diff $b";
+        assert_eq!(
+            decided("PowerShell", with_stale),
+            decided("PowerShell", without),
+            "the stale git value changed the verdict of: {with_stale}"
+        );
+    }
+
+    #[test]
+    fn assigning_psnativecommandargumentpassing_is_refused() {
+        assert_not_allowed(
+            "PowerShell",
+            &["$PSNativeCommandArgumentPassing='Legacy'; Get-Content 'a.rs'"],
         );
     }
 }

@@ -429,6 +429,7 @@ const SAFE_COMMAND_PREFIXES: &[&str] = &[
     "find",
     "rg",
     "grep",
+    "findstr",
     "head",
     "tail",
     "wc",
@@ -1122,7 +1123,7 @@ fn classify_shell_command(
                 return classification(
                     "pending_approval",
                     "unrecognized",
-                    &unreadable_line_reason(reason),
+                    &powershell_line_reason(reason, shell),
                 )
                 .with_culprit(command, format!("line can't be parsed: {reason}"));
             }
@@ -1142,6 +1143,9 @@ fn classify_shell_command(
     // PowerShell only: the names `$b = git merge-base ...` assigned earlier on this line, see
     // `reads::powershell_git_assignment`.
     let mut variables: Vec<String> = Vec::new();
+    // PowerShell only: the literals and reads assigned earlier on this line, see
+    // `reads::powershell_read_variables`.
+    let mut ps_variables: Vec<(String, reads::PsVar)> = Vec::new();
     for (raw_segment, segment) in segments
         .iter()
         .map(|s| (s, crate::command_reader::escapes_masked(s, shell)))
@@ -1149,9 +1153,23 @@ fn classify_shell_command(
         let segment = segment.to_string();
         let segment = if shell == crate::command_reader::Shell::PowerShell {
             if let Some(name) = reads::powershell_git_assignment(&segment) {
+                // The name now holds a git result, never an earlier literal or read.
+                ps_variables.retain(|(known, _)| *known != name);
                 variables.push(name);
                 continue;
             }
+            // Root cause: a later non-git assignment left the name in `variables`, so
+            // `with_known_variables` rewrote it (even its own left-hand side) to `HEAD`. Any other
+            // assignment to the name drops it, so neither the target nor the right-hand side reads
+            // as the git value.
+            if let Some(name) = reads::powershell_assigned_name(raw_segment) {
+                variables.retain(|known| *known != name);
+            }
+            let Some(segment) =
+                reads::powershell_read_variables(raw_segment, &segment, &mut ps_variables)
+            else {
+                continue;
+            };
             reads::with_known_variables(&segment, &variables)
         } else {
             segment
@@ -1429,6 +1447,16 @@ fn unreadable_line_reason(reason: &str) -> String {
         ALT_SHELL
     };
     format!("this shell line cannot be read as a sequence of commands: {reason}. {alternative}")
+}
+
+/// `unreadable_line_reason`, except that a lone `&` under PowerShell is told what to write instead:
+/// PowerShell has no `&` separator (it is the call operator), so the backgrounding advice is wrong
+/// there. The verdict is the caller's and does not change.
+fn powershell_line_reason(reason: &str, shell: crate::command_reader::Shell) -> String {
+    if shell == crate::command_reader::Shell::PowerShell && reason.contains("a lone `&`") {
+        return "this shell line cannot be read as a sequence of commands: PowerShell has no `&` separator. Allowed instead: separate commands with `;`, one simple command per piece.".to_owned();
+    }
+    unreadable_line_reason(reason)
 }
 
 /// The refusal for a command no rule recognizes, with what to do instead.
@@ -4390,6 +4418,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn findstr_with_literal_arguments_is_a_read() {
+        let cwd = Some(Path::new(r"C:\work\repo"));
+        for command in [
+            r#"findstr /n /c:"x" core\src\a.rs"#,
+            r"findstr /s /i foo core\src\*.rs",
+        ] {
+            assert_eq!(
+                classify("PowerShell", &json!({"command": command}), cwd)
+                    .decision
+                    .decision,
+                "allow",
+                "{command}"
+            );
+        }
+        // Control: the shape guards still refuse a redirect and a substitution.
+        for command in [
+            r#"findstr /n /c:"x" core\src\a.rs > out.txt"#,
+            r"findstr x $(whoami)",
+        ] {
+            assert_ne!(
+                classify("PowerShell", &json!({"command": command}), cwd)
+                    .decision
+                    .decision,
+                "allow",
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lone_ampersand_under_powershell_says_to_use_a_semicolon() {
+        let cwd = Some(Path::new(r"C:\work\repo"));
+        let verdict = classify(
+            "PowerShell",
+            &json!({"command": "git status & git log -1"}),
+            cwd,
+        );
+        // The verdict is unchanged; only the reason is clearer.
+        assert_eq!(verdict.decision.decision, "pending_approval");
+        assert!(
+            verdict.reason.contains("no `&` separator") && verdict.reason.contains("`;`"),
+            "{}",
+            verdict.reason
+        );
+        // Under Bash a lone `&` really backgrounds, and keeps saying so.
+        let bash = classify("Bash", &json!({"command": "git status & git log -1"}), cwd);
+        assert_eq!(bash.decision.decision, "pending_approval");
+        assert!(!bash.reason.contains("no `&` separator"), "{}", bash.reason);
+    }
+
     /// The forms that are not a sequence, so there is no second piece to hand back and read.
     #[test]
     fn a_line_that_is_not_a_sequence_is_still_refused_whole() {
@@ -4648,16 +4727,15 @@ mod tests {
             "allow",
             "vcs-local",
         );
-        // The same line under PowerShell keeps the old answer, and that is what makes the sentence
-        // above — "only lines a POSIX shell will run" — an assertion rather than a claim.
+        // PowerShell's reading is quote-aware too (ticket #453): a quoted `&&` is literal there.
         assert_classification(
             classify(
                 "PowerShell",
                 &json!({"command": "git commit -m \"fixes a && b\""}),
                 Some(Path::new(r"C:\work\repo")),
             ),
-            "pending_approval",
-            "unrecognized",
+            "allow",
+            "vcs-local",
         );
     }
 
