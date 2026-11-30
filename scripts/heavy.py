@@ -248,6 +248,45 @@ class MutexBusy(TimeoutError):
     """The mutex stayed held by a live owner: contention, not a broker bug."""
 
 
+class MutexUnwritable(Exception):
+    """The state dir refuses `mkdir .mutex` and nothing is there (read-only sandbox): not
+    contention. Deliberately not a TimeoutError, so callers fail open instead of reporting busy."""
+
+
+# Consecutive PermissionErrors with no mutex path before the dir counts as unwritable. A pending
+# delete (Windows) clears within a few polls; a read-only dir never does.
+MUTEX_UNWRITABLE_AFTER = 5
+
+
+def _path_present(path: Path) -> bool:
+    """True unless the path is definitely absent (a pending delete answers access-denied)."""
+    try:
+        os.stat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+def _dir_writable(directory: Path) -> bool:
+    """True when a file can be created in `directory`. A read-only sandbox answers no; a writable
+    dir whose `.mutex` mkdir is denied (a pending delete, an ACL on that one path) answers yes."""
+    probe = directory / f".write-probe-{os.getpid()}-{time.time_ns()}"
+    try:
+        fd = os.open(str(probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    except OSError:
+        return False
+    try:
+        os.close(fd)
+    finally:
+        try:
+            os.unlink(str(probe))
+        except OSError:
+            pass
+    return True
+
+
 class Mutex:
     """`mkdir $DIR/.mutex` plus an `owner` file. Stale when the owner is dead (or unreadable
     for over 5 s; age alone never condemns a live owner), or when the owner is this very process and it does not hold it; a stale one is
@@ -350,6 +389,7 @@ class Mutex:
         hard_cap = t0 + self.timeout * MUTEX_WAIT_CAP_X
         min_attempts = max(1, int(self.timeout / MUTEX_POLL_S * MUTEX_MIN_ATTEMPTS_FRAC))
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        perm_streak = 0
         while True:
             try:
                 self.path.mkdir()
@@ -359,8 +399,19 @@ class Mutex:
                 # with "access denied", not "exists".
                 if isinstance(exc, PermissionError):
                     self.n_perm += 1
+                    # Denied while nothing is there: the dir is unwritable, not contended.
+                    perm_streak = 0 if _path_present(self.path) else perm_streak + 1
+                    # The streak alone could be a denied path in a writable dir, which is
+                    # contention: also require that the dir itself refuses a file.
+                    if perm_streak >= MUTEX_UNWRITABLE_AFTER and not _dir_writable(
+                            self.path.parent):
+                        sys.stderr.write(
+                            f"heavy: state dir {self.path.parent} is not writable; "
+                            "running unbrokered\n")
+                        raise MutexUnwritable(f"cannot create {self.path}") from exc
                 else:
                     self.n_exists += 1
+                    perm_streak = 0
                 if self._stale() and self._break_stale():
                     continue
                 now = time.time()
