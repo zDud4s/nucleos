@@ -16,9 +16,8 @@ import (
 // This file exists because a fake browser answers everything.
 //
 // cdptest replies to any method it has no handler for, which is what makes the unit tests fast and
-// is also how a call that does not exist in real Chrome passes them. It happened: the sweep of spec
-// §5.8 was written against `ServiceWorker.enable` on the BROWSER session, the fake said yes, and the
-// first run of this group answered `'ServiceWorker.enable' wasn't found (-32601)`.
+// is also how a call that does not exist in real Chrome passes them (e.g. `ServiceWorker.enable` on
+// the BROWSER session answers `'ServiceWorker.enable' wasn't found (-32601)` in real Chrome).
 //
 // So the availability of every domain the fence hangs on is measured here, against the real browser,
 // on the session the fence actually uses. A method that moves is then a named failure rather than a

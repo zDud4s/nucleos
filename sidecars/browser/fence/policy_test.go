@@ -43,7 +43,7 @@ func TestAProjectProfileNeedsAUsableList(t *testing.T) {
 	}
 }
 
-// TestDecide is spec §6.2 and §5.4 as a table.
+// TestDecide is the fence rule as a table.
 //
 // Every refusal asserts WHICH consequence, not merely that one happened. The agent is shown the
 // reason, and a fence that reported everything as "blocked" would leave it with no move except to
@@ -76,15 +76,14 @@ func TestDecide(t *testing.T) {
 		{
 			// A search box, a filter, a pager. Indistinguishable from the row above it and from a
 			// link, which is the point: the fence judges the method and the origin, and a GET form
-			// has the same two as a GET anything. It was refused for years by `form-action 'none'`
-			// in the CSP rather than by anything here, and see csp.go for why that stopped.
+			// has the same two as a GET anything. See csp.go for why the CSP does not refuse it.
 			name:    "a GET form submission is a GET",
 			policy:  listed,
 			request: Request{Method: "GET", URL: "https://example.org/search?q=invoices", ResourceType: "Document"},
 		},
 		{
-			// The rule that actually bounds a form, and now the ONLY one: with the CSP loosened this
-			// is what stops a same-origin POST, alone and therefore deterministically.
+			// The rule that actually bounds a form, and the ONLY one: with the CSP loosened this is
+			// what stops a same-origin POST, alone and therefore deterministically.
 			name:    "a POST that would produce a document is a form submission",
 			policy:  listed,
 			request: Request{Method: "POST", URL: "https://example.org/save", ResourceType: "Document"},
@@ -158,8 +157,8 @@ func TestDecide(t *testing.T) {
 		{
 			name:   "loopback applies to sub-resources too, unlike the site allowlist",
 			policy: listed,
-			// Spec §5.5 says sub-resources are unrestricted, and that cannot be read literally here:
-			// the whole reason agent mode passes loopback through the proxy is so the fence sees it.
+			// Sub-resources are otherwise unrestricted, but that cannot hold here: the whole reason
+			// agent mode passes loopback through the proxy is so the fence sees it.
 			request: Request{Method: "GET", URL: "http://[::1]:8795/x.js", ResourceType: "Script"},
 			want:    browser.ConsequenceLoopback,
 		},
@@ -259,7 +258,7 @@ func TestDecide(t *testing.T) {
 			request: Request{Method: "GET", URL: "https://EXAMPLE.org/page", ResourceType: "Document"},
 		},
 
-		// ---- the write rule (spec §6.2, extended) ----------------------------------------------
+		// ---- the write rule --------------------------------------------------------------------
 		//
 		// Five conditions, and the table has one row per WAY OF FAILING as well as the row where all
 		// five hold. A rule that is only tested in its allowing direction is a rule whose refusals
@@ -386,7 +385,7 @@ func TestDecide(t *testing.T) {
 }
 
 // TestARefusalDoesNotEchoTheUrlBack. The url is attacker-controlled text on its way into the agent's
-// context (spec §6.5), and a path is somewhere to write a sentence.
+// context, and a path is somewhere to write a sentence.
 func TestARefusalDoesNotEchoTheUrlBack(t *testing.T) {
 	verdict := Decide(project("https://example.org"), Request{
 		Method:       "GET",

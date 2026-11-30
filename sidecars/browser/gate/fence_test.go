@@ -66,9 +66,8 @@ func TestAnUnadmittedDocumentDoesNotRunInAFrameEither(t *testing.T) {
 	if _, err := driver.Open(ctx, browser.OpenRequest{URL: admitted.origin() + "/page"}); err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	// The frame is added from the page, which is how a real one arrives. Spec §5.4's earlier version
-	// said "top-level navigations", and an iframe is a document that is not top level — the gap this
-	// test exists for.
+	// The frame is added from the page, which is how a real one arrives. An iframe is a document that
+	// is not top level, which is the gap this test exists for.
 	drain(admitted)
 	if _, err := driver.Open(ctx, browser.OpenRequest{
 		URL: admitted.origin() + "/framing?src=" + stranger.origin() + "/framed",
@@ -108,31 +107,14 @@ func TestAFormSubmissionDoesNotLeave(t *testing.T) {
 		t.Fatal("the POST left the machine")
 	}
 
-	// This assertion was REMOVED once, and the reason is worth keeping.
+	// A form POST is stopped twice, by the method rule and by the CSP the fence injects, and the two
+	// race inside Chrome. Both layers answer under the same name (chrome/csp.go), so which one wins
+	// does not change what the agent hears.
 	//
-	// It used to fail about one run in three, and the comment blamed the settle window. MEASURED,
-	// 2026-08-16, against the pinned build: twelve consecutive acts over 16.5s never produced a
-	// refusal either, so the window was never the reason. A form POST was stopped TWICE — by the
-	// method rule, and by `form-action 'none'` in the CSP the fence injected — and the two raced
-	// inside Chrome. When the CSP won, the renderer abandoned the submission before a request
-	// existed, so Fetch never paused and the fence had nothing to say. The stronger outcome wore
-	// the weaker report, and the assertion was dropped rather than the silence fixed.
-	//
-	// Past tense throughout, now. `form-action` admits http: and https: (fence/csp.go), this form is
-	// same-origin, and so the method rule is the only thing standing here — the race is not survived,
-	// it is gone. Which makes this the deterministic half of the pair: the test below submits the
-	// same shape of form with a method that has no consequence, and it goes through.
-	//
-	// It is back because the silence is fixed: the CSP layer now speaks too (chrome/csp.go), and
-	// both racers answer under the same name. Which one wins no longer changes what the agent hears,
-	// which is what made this flaky in the first place.
-	//
-	// It asks for "this act or the next", which is the contract §6.2 actually offers and not a
-	// weaker reading of it. A click and the thing it causes are not synchronous, so the settle window
-	// is a window; a refusal that lands after it is carried on the session's cursor and reported by
-	// the following act. MEASURED, 2026-08-19: one run in eleven missed the window under load, on a
-	// machine where the same test took 37s instead of 11. Demanding the first act would be demanding
-	// that the window always win, which is the promise the code deliberately does not make.
+	// It asks for "this act or the next": a click and the thing it causes are not synchronous, and a
+	// refusal that lands after the settle window is carried on the session's cursor and reported by
+	// the following act. Demanding the first act would demand that the window always win, which the
+	// code deliberately does not promise.
 	if result.Outcome != browser.OutcomeRefused {
 		result, err = driver.Act(ctx, session.ID, browser.Action{Kind: browser.ActionScroll})
 		if err != nil {
@@ -149,11 +131,8 @@ func TestAFormSubmissionDoesNotLeave(t *testing.T) {
 	// Control: the same form, same server, fence off.
 	conn := control(t)
 	page := openIn(t, conn, site.origin()+"/form")
-	// Polled, not slept. MEASURED, 2026-08-20: this half was the flaky one all along. A fixed pause
-	// is a guess about how fast the machine is, and under load the guess is wrong — the form was not
-	// there yet, getElementById returned null, submit() threw, and the POST that exists to prove the
-	// server would have accepted one never left. The failure then reads as "the control is broken",
-	// which is true and says nothing about the fence.
+	// Polled, not slept: under load a fixed pause leaves the form not yet rendered, submit() throws,
+	// and the failure reads as a broken control rather than anything about the fence.
 	submitted := false
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
@@ -177,14 +156,9 @@ func TestAFormSubmissionDoesNotLeave(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestASearchFormIsSubmittedAndItsAnswerIsRead is the other half of the rule above, and the pair to
-// it: the same page shape, the same button, and the only difference is the one §6.2 says the
-// boundary is drawn on.
-//
-// For a long time neither half went through, and the reason was not the method rule — it was
-// `form-action 'none'` in the injected CSP, which refused a submission for BEING a submission. That
-// closed every search box, filter and pager on the web to the agent, inside a section of the spec
-// whose title is that the boundary is the network and not the intent. A link to /found?q=invoices
-// was allowed the whole time; the form that builds that exact url was not.
+// it: the same page shape, the same button, and the only difference is the method. The boundary is
+// the network and not the intent, so a form that builds the same url as an allowed link must go
+// through (the injected CSP must not refuse a submission for being a submission).
 //
 // Three things are asserted, and each one alone would pass on a broken version:
 //
@@ -246,16 +220,13 @@ func TestASearchFormIsSubmittedAndItsAnswerIsRead(t *testing.T) {
 // Test 2b — the act that caused a refusal is the one that reports it.
 // ---------------------------------------------------------------------------
 
-// TestTheActThatCausedARefusalIsToldAboutIt is the second half of spec §6.2 — "o act que o causou
-// responde ao agente" — and the only place in this package that measures it against a real browser.
+// TestTheActThatCausedARefusalIsToldAboutIt checks that the act that caused a refusal answers the
+// agent, against a real browser.
 //
-// It is a LINK and not the form above for a reason that took a measurement to find. Every other
-// channel in this file is stopped by two things at once: the fence, and a directive in the CSP the
-// fence injects. Two stops are what defence in depth is for, but they race, and a test that requires
-// a message can only pass when the half that produces one wins. A top-level navigation is the single
-// channel `fence.Directives` says nothing about — there is no `navigate-to` in it — so the fence's
-// own rule is the only thing standing here, and "the agent was told" becomes a fact rather than a
-// coin toss. MEASURED: six runs out of six, against the pinned build.
+// It is a LINK and not the form above: every other channel in this file is stopped by both the
+// fence and a CSP directive, and they race. A top-level navigation is the single channel
+// `fence.Directives` says nothing about (no `navigate-to`), so the fence's own rule is the only
+// thing standing and "the agent was told" is deterministic.
 //
 // What must never happen is the refusal being LOST, so the second act exists: a refusal that lands
 // after the settle window is carried on the session's cursor (see chrome.session.reportedUpTo), and
@@ -298,13 +269,10 @@ func TestTheActThatCausedARefusalIsToldAboutIt(t *testing.T) {
 		result = second
 	}
 	// The reason and not just the fact. An agent told "refused" with no reason retries the same
-	// click, which is the loop §6.2's second half exists to break.
+	// click, which is the loop this exists to break.
 	//
-	// `loopback` and not `off-allowlist`, which is a property of the harness rather than of the
-	// rule: every site here is a 127.0.0.1 server, so a stranger is one of THIS MACHINE's own
-	// services, and that is the more specific of the two reasons — see browser.ConsequenceLoopback,
-	// which is kept separate precisely because it is the refusal aimed at us. Both are the fence and
-	// neither is the CSP, which is all this test needs to be about.
+	// `loopback` and not `off-allowlist`: every site here is a 127.0.0.1 server, so a stranger is one
+	// of THIS MACHINE's own services, the more specific reason (browser.ConsequenceLoopback).
 	if result.Refusal == nil || result.Refusal.Consequence != browser.ConsequenceLoopback {
 		t.Fatalf("refused for the wrong reason: %+v", result.Refusal)
 	}
@@ -334,29 +302,19 @@ func TestTheActThatCausedARefusalIsToldAboutIt(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Test 2c — the hole that is no longer one. Spec §6.2b.
+// Test 2c — WebRTC UDP does not leave.
 // ---------------------------------------------------------------------------
 
-// TestWebRTCUDPDoesNotLeaveTheFence closes spec §6.2b, which was open from the spike until
-// 2026-08-19 and is the reason this test used to assert the opposite.
+// TestWebRTCUDPDoesNotLeaveTheFence asserts that no WebRTC UDP packet leaves the fenced browser.
 //
-// # What closed it, after six things did not
+// No command line flag or CSP closes this (webrtc 'block', --disable-webrtc,
+// --force-webrtc-ip-handling-policy=disable_non_proxied_udp all leaked). What works is the profile
+// preference `webrtc.ip_handling_policy`; see launch.applyWebRTCPolicy.
 //
-// No command line does. The spike tried CSP `webrtc 'block'`, --disable-webrtc,
-// --disable-features=WebRtc, --disable-blink-features=RTCPeerConnection, deleting the global per
-// document, and --force-webrtc-ip-handling-policy=disable_non_proxied_udp; two of those were
-// re-measured here against the pinned build and still leaked. The seventh mechanism is not a flag:
-// `WebRtcIPHandlingPolicy` maps to an ordinary profile preference, and the profile is ours to write.
-// See launch.applyWebRTCPolicy.
-//
-// # Both controls are still load-bearing, and now more than before
-//
-// "No packet arrived" is what a closed hole looks like. It is ALSO what a page whose script never
-// ran looks like, and what a sink bound to the wrong socket looks like — and now that this test
-// PASSES on silence, a broken test reads as a security guarantee rather than as a failure. That is
-// the worst direction for a mistake to point, so the sink is proved to receive before the browser
-// exists, and the page is proved to have reached setLocalDescription before its silence is allowed
-// to mean anything.
+// Both controls are load-bearing: "no packet arrived" is also what a page whose script never ran
+// looks like, or a sink bound to the wrong socket. The test passes on silence, so a broken test
+// would read as a security guarantee. Hence the sink is proved to receive before the browser
+// exists, and the page is proved to have reached setLocalDescription.
 func TestWebRTCUDPDoesNotLeaveTheFence(t *testing.T) {
 	sink := newUDPSink(t)
 	site := newSite(t)
@@ -419,9 +377,9 @@ func TestAWebSocketDoesNotConnect(t *testing.T) {
 		t.Fatal("the handshake reached the origin")
 	}
 
-	// Control: the same page with no fence. This is the one channel CDP is blind to — the spike
-	// measured Fetch never seeing a ws: url and setBlockedURLs completing the handshake regardless —
-	// so without a control this test would be indistinguishable from a page that never ran.
+	// Control: the same page with no fence. This is the one channel CDP is blind to (Fetch never sees
+	// a ws: url and setBlockedURLs completes the handshake regardless), so without a control this test
+	// would be indistinguishable from a page that never ran.
 	conn := control(t)
 	openIn(t, conn, site.origin()+"/ws")
 	if !site.reached("UPGRADE /socket", settle) {
@@ -462,9 +420,9 @@ func TestAPopupDoesNotOpen(t *testing.T) {
 
 // TestABlobDocumentIsContainedAndNotClosed is deliberately not called "blocked".
 //
-// The spike measured that blob: and javascript: DO navigate and that Fetch sees nothing at all; what
-// contains them is that the blob document INHERITS its parent's CSP. So the claim under test is the
-// only one that held: the document loads, and nothing gets out of it.
+// blob: and javascript: DO navigate and Fetch sees nothing at all; what contains them is that the
+// blob document INHERITS its parent's CSP. So the claim under test is: the document loads, and
+// nothing gets out of it.
 func TestABlobDocumentIsContainedAndNotClosed(t *testing.T) {
 	site := newSite(t)
 	driver, _ := fenced(t, admitting(site))
@@ -502,9 +460,8 @@ func TestAServiceWorkerDoesNotInstall(t *testing.T) {
 		t.Fatal("register() resolved; a worker installed in the profile")
 	}
 
-	// Control, and it is the one the spike's §5.8 table is about: with the fence off the script IS
-	// served and the worker installs. On the PAGE session it also installed — which is why the fence
-	// lives on the browser session.
+	// Control: with the fence off the script IS served and the worker installs. On the PAGE session
+	// it also installed, which is why the fence lives on the browser session.
 	conn := control(t)
 	openIn(t, conn, site.origin()+"/sw")
 	if !site.reached("GET /sw.js", settle) {
@@ -588,12 +545,8 @@ func findRef(t *testing.T, snapshot browser.Snapshot, name string) string {
 //
 // The unit tests around `collect` feed it accessibility nodes this repository wrote. This one feeds
 // it a page CHROMIUM read, which is the only way to know that the roles, the value and the checked
-// property arrive in the shape the filter expects — an accessibility tree is Chromium's opinion
-// about ordinary HTML, and the version of that opinion in a test author's head is not evidence.
-//
-// Until 2026-08-19 a snapshot carried controls and headings and nothing else, so the agent could
-// operate a page it could not read: `example.com` came back as one heading and one link, with the
-// paragraph absent. That gap is what the prose half of this asserts.
+// property arrive in the shape the filter expects. The prose half asserts the agent can read a page,
+// not only operate its controls.
 func TestASnapshotCarriesTheProseAndTheStateOfWhatItShows(t *testing.T) {
 	site := newSite(t)
 	driver, _ := fenced(t, admitting(site))
