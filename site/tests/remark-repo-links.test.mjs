@@ -67,8 +67,9 @@ test("raw <img> html is stripped and raw <a href> is rewritten", () => {
 });
 
 test("slugs are set for manifest, use and develop sources", () => {
-  assert.equal(run("README.md", []).file.data.astro.frontmatter.slug, "/");
-  assert.equal(run("THREAT_MODEL.md", []).file.data.astro.frontmatter.slug, "use/threat-model");
+  assert.equal(run("README.md", []).file.data.astro.frontmatter.slug, "use/overview");
+  assert.equal(run("docs/index.md", []).file.data.astro.frontmatter.slug, "/");
+  assert.equal(run("THREAT_MODEL.md", []).file.data.astro.frontmatter.slug, "develop/threat-model");
   assert.equal(run("docs/use/install.md", []).file.data.astro.frontmatter.slug, "use/install");
   assert.equal(run("docs/develop/index.md", []).file.data.astro.frontmatter.slug, "develop");
 });

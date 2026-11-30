@@ -6,6 +6,8 @@ import { DOCS_BASE, REPO_BRANCH, REPO_URL, entries, idFor, slugFor } from "./man
 const bySource = new Map(entries.map((e) => [e.source, e]));
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
+// Pages authored under docs/: the landing page and the Use / Develop sections.
+const DOCS_PAGE = /^docs\/(index\.md|(use|develop)\/.+\.md)$/;
 const EXTERNAL = /^([a-z][a-z0-9+.-]*:|#|\/)/i;
 
 function plainText(node) {
@@ -44,7 +46,7 @@ function resolveLink(url, fromSource) {
   if (resolved.startsWith("..") || resolved === "") return null;
 
   const hit = bySource.get(resolved);
-  const inDocsFolder = /^docs\/(use|develop)\/.+\.md$/.test(resolved);
+  const inDocsFolder = DOCS_PAGE.test(resolved);
   if (hit || inDocsFolder) {
     const slug = slugFor(hit ? hit.id : idFor(resolved));
     const slash = slug === "/" ? "" : `${slug}/`;
@@ -96,7 +98,7 @@ export default function remarkRepoLinks() {
 
     // starlight-links-validator derives a page's identity from its path under
     // src/content/docs; files read in place from the repo root need the slug stated.
-    const isDocsFolder = /^docs\/(use|develop)\/.+\.md$/.test(source);
+    const isDocsFolder = DOCS_PAGE.test(source);
     const frontmatter = file.data?.astro?.frontmatter;
     if (frontmatter && (self || isDocsFolder)) frontmatter.slug = slugFor(idFor(source));
 

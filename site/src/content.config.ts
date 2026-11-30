@@ -7,7 +7,7 @@ const byId = new Map(entries.map((e) => [e.id, e]));
 
 const inner = glob({
   base: "..",
-  pattern: ["docs/use/**/*.md", "docs/develop/**/*.md", ...entries.map((e) => e.source)],
+  pattern: ["docs/index.md", "docs/use/**/*.md", "docs/develop/**/*.md", ...entries.map((e) => e.source)],
   generateId: ({ entry }) => idFor(entry),
 });
 
