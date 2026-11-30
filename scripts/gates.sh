@@ -639,10 +639,17 @@ if [ "$target" = shell ] || [ "$target" = all ]; then
     # The docs site (site/) is built and tested here, so a broken site is red. It stays inside
     # `shell`: a tree that never touches the shell and has no site/node_modules is unaffected.
     run "shell: stage docs" shell node --test scripts/stage-docs.test.mjs
+    # A run worktree gets shell/node_modules through a junction but nothing provides site's, so
+    # install them here when missing; only a failed install is red.
+    site_deps_ok=1
     if [ ! -d site/node_modules ]; then
-      echo "site/node_modules missing — run (cd site && npm ci) first" >&2
-      failures="$failures  site: deps not installed"$'\n'
-    else
+      echo "site/node_modules missing — running npm ci in site/" >&2
+      if ! (cd site && npm ci --prefer-offline --no-audit --no-fund) >&2; then
+        site_deps_ok=0
+        failures="$failures  site: deps not installed"$'\n'
+      fi
+    fi
+    if [ "$site_deps_ok" = 1 ]; then
       run "site: build"      site npm run build
       run "site: test"       site npm test
     fi
