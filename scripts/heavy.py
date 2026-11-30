@@ -107,6 +107,8 @@ SUBCOMMANDS = ("status", "report", "hold-worktree", "warm", "idle", "gc", "confi
 SWEEP_EVERY_S = 3600.0
 PROGRESS_LEGACY_STALE_S = 86400.0
 TMP_STALE_S = 3600.0
+# failfirst/ and td/ records untouched this long are aged out by sweep() (both are caches).
+RECORD_RETENTION_S = 7 * 86400.0
 SWEEP_STAMP = "sweep.stamp"
 WARM_PRIO = 3
 # The packages whose sources live under core/ and share its target dir.
@@ -248,6 +250,45 @@ class MutexBusy(TimeoutError):
     """The mutex stayed held by a live owner: contention, not a broker bug."""
 
 
+class MutexUnwritable(Exception):
+    """The state dir refuses `mkdir .mutex` and nothing is there (read-only sandbox): not
+    contention. Deliberately not a TimeoutError, so callers fail open instead of reporting busy."""
+
+
+# Consecutive PermissionErrors with no mutex path before the dir counts as unwritable. A pending
+# delete (Windows) clears within a few polls; a read-only dir never does.
+MUTEX_UNWRITABLE_AFTER = 5
+
+
+def _path_present(path: Path) -> bool:
+    """True unless the path is definitely absent (a pending delete answers access-denied)."""
+    try:
+        os.stat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+def _dir_writable(directory: Path) -> bool:
+    """True when a file can be created in `directory`. A read-only sandbox answers no; a writable
+    dir whose `.mutex` mkdir is denied (a pending delete, an ACL on that one path) answers yes."""
+    probe = directory / f".write-probe-{os.getpid()}-{time.time_ns()}"
+    try:
+        fd = os.open(str(probe), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    except OSError:
+        return False
+    try:
+        os.close(fd)
+    finally:
+        try:
+            os.unlink(str(probe))
+        except OSError:
+            pass
+    return True
+
+
 class Mutex:
     """`mkdir $DIR/.mutex` plus an `owner` file. Stale when the owner is dead (or unreadable
     for over 5 s; age alone never condemns a live owner), or when the owner is this very process and it does not hold it; a stale one is
@@ -350,6 +391,7 @@ class Mutex:
         hard_cap = t0 + self.timeout * MUTEX_WAIT_CAP_X
         min_attempts = max(1, int(self.timeout / MUTEX_POLL_S * MUTEX_MIN_ATTEMPTS_FRAC))
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        perm_streak = 0
         while True:
             try:
                 self.path.mkdir()
@@ -359,8 +401,19 @@ class Mutex:
                 # with "access denied", not "exists".
                 if isinstance(exc, PermissionError):
                     self.n_perm += 1
+                    # Denied while nothing is there: the dir is unwritable, not contended.
+                    perm_streak = 0 if _path_present(self.path) else perm_streak + 1
+                    # The streak alone could be a denied path in a writable dir, which is
+                    # contention: also require that the dir itself refuses a file.
+                    if perm_streak >= MUTEX_UNWRITABLE_AFTER and not _dir_writable(
+                            self.path.parent):
+                        sys.stderr.write(
+                            f"heavy: state dir {self.path.parent} is not writable; "
+                            "running unbrokered\n")
+                        raise MutexUnwritable(f"cannot create {self.path}") from exc
                 else:
                     self.n_exists += 1
+                    perm_streak = 0
                 if self._stale() and self._break_stale():
                     continue
                 now = time.time()
@@ -2029,11 +2082,44 @@ def _sweep_progress(directory: Path) -> int:
     return removed
 
 
+def _old_files(directory: Path, pattern: str, max_age_s: float) -> list[Path]:
+    """Files in `directory` matching `pattern` whose mtime is older than `max_age_s`."""
+    now = time.time()
+    found: list[Path] = []
+    try:
+        for f in directory.glob(pattern):
+            try:
+                if f.is_file() and now - f.stat().st_mtime > max_age_s:
+                    found.append(f)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return found
+
+
+def _sweep_old(directory: Path, pattern: str, max_age_s: float) -> int:
+    """Unlink the files `_old_files` finds, tolerating a racing writer or reaper."""
+    removed = 0
+    for f in _old_files(directory, pattern, max_age_s):
+        try:
+            f.unlink()
+            removed += 1
+        except (FileNotFoundError, PermissionError):
+            pass
+        except OSError:
+            pass
+    return removed
+
+
 def sweep(directory: Path, timeout: float = MUTEX_WAIT_S) -> dict:
     """Collect dead broker state under the Mutex: lock files of dead holders, empty or
-    all-dead waiter dirs, and progress files whose writer is gone. Returns the counts."""
+    all-dead waiter dirs, progress files whose writer is gone, `*.tmp` leftovers of a writer
+    that died between write and rename (state root and target-slots/), and failfirst/ and td/
+    records past RECORD_RETENTION_S (both are caches: a missing record means no history).
+    Returns the counts."""
     directory = Path(directory)
-    counts = {"locks": 0, "waiters": 0, "progress": 0}
+    counts = {"locks": 0, "waiters": 0, "progress": 0, "tmp": 0, "records": 0}
     with Mutex(directory, timeout):
         wt = directory / "wt"
         try:
@@ -2054,6 +2140,10 @@ def sweep(directory: Path, timeout: float = MUTEX_WAIT_S) -> dict:
             except OSError:
                 pass
         counts["progress"] = _sweep_progress(directory)
+        for tmp_dir in (directory, directory / "target-slots"):
+            counts["tmp"] += _sweep_old(tmp_dir, "*.tmp", TMP_STALE_S)
+        for rec_dir in ("failfirst", "td"):
+            counts["records"] += _sweep_old(directory / rec_dir, "*.json", RECORD_RETENTION_S)
     return counts
 
 
@@ -5118,6 +5208,14 @@ def cmd_status() -> int:
         print(f"reaped dead locks: {len(reaped)} ({', '.join(reaped)})")
     for text in lock_lines:
         print(text)
+    try:
+        stale_tmp = sum(len(_old_files(p, "*.tmp", TMP_STALE_S))
+                        for p in (d, d / "target-slots"))
+        stale_rec = sum(len(_old_files(d / sub, "*.json", RECORD_RETENTION_S))
+                        for sub in ("failfirst", "td"))
+        print(f"stale: {stale_tmp} tmp, {stale_rec} records")
+    except Exception as exc:
+        print(f"stale: unreadable ({exc})")
     try:
         n = target_slots()
         print(f"target slots: {n} (source: {target_slots_source()})  root: {_td_root()}")

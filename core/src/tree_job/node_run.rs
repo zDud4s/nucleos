@@ -692,6 +692,7 @@ pub async fn launch_resuming(
                 session,
                 node_schema_diet(&node_kind),
                 root_id,
+                node_kind == crate::work_nodes::KIND_LEAF,
             )
             .await?
         }
