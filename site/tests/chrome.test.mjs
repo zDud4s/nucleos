@@ -24,7 +24,8 @@ test("the chrome rules reference only var(--...) tokens", () => {
 });
 
 test("the Header wrapper does not break Starlight's centring", () => {
-  assert.match(css, /\.nav-brand\s*\{[^}]*display:\s*contents/);
+  assert.match(css, /\.nav-brand\s*[,{][^}]*display:\s*contents/);
+  assert.match(css, /\.nav\s*,[^{}]*\{[^}]*display:\s*contents/);
 });
 
 test("body links skip .not-content like Starlight's own rule", () => {

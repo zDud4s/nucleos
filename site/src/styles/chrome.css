@@ -7,16 +7,18 @@
   display: contents;
 }
 
-.sidebar-pane {
+html:root .sidebar-pane {
   background: var(--surface-rail);
   border-inline-end: var(--hairline) solid var(--border);
 }
 
-.nav .sidebar-content {
+html:root .sidebar-content {
   padding-block: var(--space-1);
 }
 
 .nav ul {
+  display: flex;
+  flex-direction: column;
   gap: var(--hairline);
 }
 

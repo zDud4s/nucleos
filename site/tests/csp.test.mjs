@@ -163,3 +163,38 @@ test("Starlight's own theme persistence is gone, so the URL parameter is the onl
   const scripts = walk(join(out, "_inline"), ".js").filter((f) => readFileSync(f, "utf8").includes("starlight-theme"));
   assert.deepEqual(scripts, []);
 });
+
+// A selector in chrome.css that names a class the build never emits, or names it in the wrong
+// order (a descendant before its ancestor in document order), styles nothing. This is the guard
+// against dead selectors; it shares this file's single build because parallel builds collide.
+test("every class chain in chrome.css selectors occurs, ancestor first, in a built page", () => {
+  const css = readFileSync(join(import.meta.dirname, "..", "src", "styles", "chrome.css"), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "");
+  const selectors = [...css.matchAll(/([^{}]+)\{[^{}]*\}/g)].flatMap((m) => m[1].split(","));
+  const chains = selectors
+    .map((s) => {
+      let flat = s;
+      while (/\([^()]*\)/.test(flat)) flat = flat.replace(/\([^()]*\)/g, "");
+      return [...flat.replace(/\[[^\]]*\]/g, "").matchAll(/\.([\w-]+)/g)].map((m) => m[1]);
+    })
+    .filter((c) => c.length > 0);
+  assert.ok(chains.length > 5);
+
+  const orders = pages.map(([, html]) =>
+    [...html.matchAll(/\bclass="([^"]*)"/g)].map((m) => new Set(m[1].split(/\s+/))),
+  );
+  const dead = [];
+  for (const chain of chains) {
+    const ok = orders.some((els) => {
+      let at = 0;
+      for (const cls of chain) {
+        const i = els.findIndex((set, k) => k >= at && set.has(cls));
+        if (i === -1) return false;
+        at = i;
+      }
+      return true;
+    });
+    if (!ok) dead.push("." + chain.join(" ."));
+  }
+  assert.deepEqual(dead, []);
+});
