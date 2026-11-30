@@ -1135,14 +1135,6 @@ mod tests {
         assert_eq!(ticket_count(&pool).await, 0);
     }
 
-    async fn report_count(pool: &SqlitePool, task: i64) -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM task_claim_reports WHERE task_id = ?")
-            .bind(task)
-            .fetch_one(pool)
-            .await
-            .unwrap()
-    }
-
     #[tokio::test]
     async fn a_second_landing_conflict_for_the_same_branch_opens_no_new_ticket() {
         let pool = crate::testdb::fresh_pool().await;
