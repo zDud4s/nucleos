@@ -267,8 +267,7 @@ export interface DaemonState {
    * The three lists a project declares about itself, and the catalogue the second is picked from.
    *
    * Whole rows for the shell rules, because the note and the day a prefix was first declared are on
-   * the row and a fake serving two lists of prefixes could not carry either — which is the shape the
-   * route deliberately stopped having.
+   * the row and a fake serving plain lists of prefixes could not carry either.
    *
    * `declarableOps` is machine-wide and takes no project id: the set is compiled into the daemon by
    * intersecting the operations it can build with two ceilings, so it is the same answer for every
@@ -295,10 +294,9 @@ export interface DaemonState {
   /**
    * What the three declaration READS refuse with, or `null` to answer.
    *
-   * **Its own field, and its absence is why a bug shipped.** `policyRefusal` covers the writes only,
-   * so nothing here could make a GET fail — and the page's three sections guarded on
-   * `data === undefined`, which with `retry: false` meant a refused read showed the loading line for
-   * ever. A state the fake cannot produce is a state no test can forbid.
+   * **Its own field:** `policyRefusal` covers the writes only. Without this a GET could never fail,
+   * and a page guarding on `data === undefined` would show the loading line for ever on a refused
+   * read. A state the fake cannot produce is a state no test can forbid.
    */
   policyReadRefusal: { status: number; code: string; detail: string } | null;
   /** Every declaration the shell sent, in order, as it sent it. */
