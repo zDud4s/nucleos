@@ -1,4 +1,5 @@
 use super::*;
+use chrono::{TimeZone, Utc};
 use serde_json::json;
 
 #[tokio::test]
@@ -296,6 +297,10 @@ async fn setup_area_with_tasks_no_subject(n: usize) -> (sqlx::SqlitePool, i64) {
 }
 
 enum Script {
+    /// "question i" is answered right only with the principle for the listed rows; for every other row
+    /// it is answered right in both conditions when `i` is even and wrong in both when odd, so such a
+    /// row has an informative round and a gain of exactly 0.
+    OnlyFor(Vec<i64>),
     Panic,
     CorrectOnlyWithPrinciple,
     FailOnNthCall(usize),
@@ -306,17 +311,22 @@ struct ScriptedRunner {
     script: Script,
     calls: std::sync::atomic::AtomicUsize,
     seen: std::sync::Mutex<Vec<(Option<i64>, String)>>,
+    /// The row of the last "with" call: the "without" call of a pair follows it and has no row of its own.
+    last_with: std::sync::Mutex<Option<i64>>,
 }
 
 impl ScriptedRunner {
     fn new(script: Script) -> Self {
-        Self { script, calls: Default::default(), seen: Default::default() }
+        Self { script, calls: Default::default(), seen: Default::default(), last_with: Default::default() }
     }
     fn panicking() -> Self {
         Self::new(Script::Panic)
     }
     fn answering_correctly_only_with_principle() -> Self {
         Self::new(Script::CorrectOnlyWithPrinciple)
+    }
+    fn correct_only_with_principle_of(rows: &[i64]) -> Self {
+        Self::new(Script::OnlyFor(rows.to_vec()))
     }
     fn recording() -> Self {
         Self::answering_correctly_only_with_principle()
@@ -345,6 +355,19 @@ impl ExamRunner for ScriptedRunner {
         let text = match self.script {
             Script::Panic => panic!("no agent run was expected"),
             Script::FailOnNthCall(n) if nth == n => return Err("the run broke".into()),
+            Script::OnlyFor(ref winners) => {
+                let index: i64 = task_prompt.trim_start_matches("question ").parse().unwrap();
+                let owner = match principle {
+                    Some(p) => {
+                        *self.last_with.lock().unwrap() = Some(p.id);
+                        Some(p.id)
+                    }
+                    None => *self.last_with.lock().unwrap(),
+                };
+                let winner = owner.is_some_and(|id| winners.contains(&id));
+                let right = if winner { principle.is_some() } else { index % 2 == 0 };
+                if right { task_prompt.replace("question", "answer") } else { "no idea".to_string() }
+            }
             _ if principle.is_some() => task_prompt.replace("question", "answer"),
             _ => "no idea".to_string(),
         };
@@ -463,4 +486,185 @@ async fn the_without_condition_never_carries_the_principle_and_with_carries_only
     assert!(seen.iter().all(|(p, _)| p.is_none_or(|id| id == k)));
     assert_eq!(seen.iter().filter(|(p, _)| p.is_some()).count(), 5);
     assert_eq!(seen.iter().filter(|(p, _)| p.is_none()).count(), 5);
+}
+
+// ---- verdict ------------------------------------------------------------------------------------
+
+async fn setup_n_trial_rows_with_tasks(rows: usize, tasks: usize) -> (sqlx::SqlitePool, Vec<i64>) {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_agent(&pool, "subject", Some("research"), "package").await;
+    seed_research_tasks(&pool, tasks).await;
+    let mut ids = Vec::new();
+    for i in 0..rows {
+        ids.push(trial_row(&pool, "research", &format!("Principle {i}")).await);
+    }
+    (pool, ids)
+}
+
+async fn setup_two_trial_rows_with_tasks(tasks: usize) -> (sqlx::SqlitePool, i64, i64) {
+    let (pool, rows) = setup_n_trial_rows_with_tasks(2, tasks).await;
+    (pool, rows[0], rows[1])
+}
+
+/// One round of `(with, without)` scores over the area's first live tasks.
+async fn seed_results(pool: &sqlx::SqlitePool, knowledge_id: i64, round: i64, pairs: &[(f64, f64)]) {
+    let tasks = live_tasks(pool, "research").await.unwrap();
+    for (task, (with, without)) in tasks.iter().zip(pairs) {
+        for (condition, score) in [("with", with), ("without", without)] {
+            sqlx::query(
+                "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, run_id, created_at)
+                 VALUES (?, ?, ?, ?, ?, NULL, 't')",
+            )
+            .bind(knowledge_id)
+            .bind(task)
+            .bind(round)
+            .bind(condition)
+            .bind(score)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+}
+
+async fn row_state(pool: &sqlx::SqlitePool, id: i64) -> (String, i64) {
+    sqlx::query_as("SELECT status, trial FROM knowledge WHERE id = ?").bind(id).fetch_one(pool).await.unwrap()
+}
+
+async fn row_status(pool: &sqlx::SqlitePool, id: i64) -> String {
+    row_state(pool, id).await.0
+}
+
+#[test]
+fn decide_promotes_after_two_consecutive_winning_rounds() {
+    let r = |round, gain| RoundGain { round, gain, informative: true };
+    assert_eq!(decide(&[r(1, 0.2), r(2, 0.4)]), Decision::Promote);
+    assert_eq!(decide(&[r(1, 0.4)]), Decision::Continue);
+    assert_eq!(decide(&[r(1, 0.4), r(2, 0.0), r(3, 0.4)]), Decision::Continue); // not consecutive
+}
+
+#[test]
+fn decide_margin_is_exactly_one_task_in_five_despite_float_error() {
+    let g = 0.6_f64 - 0.4_f64; // 0.19999999999999996
+    assert!(g < EXAM_MARGIN);
+    let r = |round| RoundGain { round, gain: g, informative: true };
+    assert_eq!(decide(&[r(1), r(2)]), Decision::Promote);
+}
+
+#[test]
+fn decide_expires_when_two_informative_rounds_never_gained_and_at_the_round_ceiling() {
+    let r = |round, gain| RoundGain { round, gain, informative: true };
+    assert_eq!(decide(&[r(1, 0.0), r(2, -0.2)]), Decision::Expire);
+    assert_eq!(decide(&[r(1, 0.2), r(2, 0.0), r(3, 0.0), r(4, 0.0)]), Decision::Expire); // EXAM_MAX_ROUNDS
+    assert_eq!(decide(&[r(1, 0.2), r(2, 0.0)]), Decision::Continue); // had a gain once
+}
+
+#[test]
+fn uninformative_rounds_never_promote_or_expire() {
+    let u = |round| RoundGain { round, gain: 0.0, informative: false };
+    assert_eq!(decide(&[u(1), u(2), u(3)]), Decision::Continue);
+}
+
+#[tokio::test]
+async fn gain_of_is_mean_with_minus_mean_without_of_the_newest_finished_round() {
+    let (pool, k) = setup_area_with_tasks(5).await;
+    seed_results(&pool, k, 1, &[(1.0, 0.0); 5]).await; // (with, without) per task -> gain 1.0
+    seed_results(&pool, k, 2, &[(1.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0), (1.0, 0.0)]).await;
+    let g = gain_of(&pool, k).await.unwrap().unwrap();
+    assert_eq!((g.rounds, g.knowledge_id), (2, k));
+    assert!((g.last_gain.unwrap() - 0.4).abs() < 1e-9);
+    assert!(gain_of(&pool, 99_999).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn gain_of_agrees_with_the_display_sql_on_finished_rounds() {
+    let (pool, k) = setup_area_with_tasks(5).await;
+    seed_results(&pool, k, 1, &[(1.0, 0.0); 5]).await;
+    seed_results(&pool, k, 2, &[(1.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0), (1.0, 0.0)]).await;
+    let sql = format!("SELECT {} FROM knowledge k WHERE k.id = ?", crate::area::GAIN_SQL);
+    let shown: Option<f64> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(k).fetch_one(&pool).await.unwrap();
+    let g = gain_of(&pool, k).await.unwrap().unwrap();
+    assert!((g.last_gain.unwrap() - shown.unwrap()).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn an_unfinished_round_is_not_a_gain() {
+    let (pool, k) = setup_area_with_tasks(5).await;
+    seed_results(&pool, k, 1, &[(1.0, 0.0); 3]).await; // 6 of 10 rows
+    assert!(gain_of(&pool, k).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn confirm_trial_noted_records_the_exam_note_not_the_owner() {
+    let pool = crate::testdb::fresh_pool().await;
+    let id = trial_row(&pool, "coding", "x").await;
+    assert!(crate::knowledge::confirm_trial_noted(&pool, id, "exam: gain 0.4 over 2 rounds").await.unwrap());
+    assert!(!crate::knowledge::confirm_trial_noted(&pool, id, "again").await.unwrap()); // second call no-op
+    let note: String =
+        sqlx::query_scalar("SELECT note FROM knowledge_events WHERE knowledge_id = ? ORDER BY id DESC LIMIT 1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(note, "exam: gain 0.4 over 2 rounds");
+}
+
+#[tokio::test]
+async fn run_due_promotes_a_row_that_wins_two_rounds_and_expires_one_that_never_gains() {
+    let (pool, winner, loser) = setup_two_trial_rows_with_tasks(10).await;
+    let runner = ScriptedRunner::correct_only_with_principle_of(&[winner]); // the loser's principle changes nothing
+    let now = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
+    for _ in 0..2 {
+        run_due_with(&pool, &runner, &FakeExec::panicking(), now).await.unwrap();
+    }
+    assert_eq!(row_state(&pool, winner).await, ("active".to_string(), 0)); // (status, trial)
+    assert_eq!(row_status(&pool, loser).await, "expired");
+    let note: String =
+        sqlx::query_scalar("SELECT note FROM knowledge_events WHERE knowledge_id = ? AND to_status = 'expired'")
+            .bind(loser)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(note.starts_with("exam:"));
+}
+
+#[tokio::test]
+async fn run_due_runs_at_most_one_round_per_row_per_call_and_only_for_the_in_flight_rows() {
+    let (pool, rows) = setup_n_trial_rows_with_tasks(4, 10).await; // 4 rows: 4th waits
+    let runner = ScriptedRunner::recording();
+    let report = run_due_with(&pool, &runner, &FakeExec::panicking(), Utc::now()).await.unwrap();
+    assert_eq!(report.rounds_run, 3);
+    assert!(runner.seen().iter().all(|(p, _)| p.is_none_or(|id| id != rows[3])));
+}
+
+#[tokio::test]
+async fn run_due_with_no_exam_possible_changes_nothing() {
+    let (pool, k) = setup_area_with_tasks(2).await; // < EXAM_K tasks
+    let report =
+        run_due_with(&pool, &ScriptedRunner::panicking(), &FakeExec::panicking(), Utc::now()).await.unwrap();
+    assert_eq!((report.rounds_run, report.promoted, report.expired), (0, 0, 0));
+    assert_eq!(row_state(&pool, k).await, ("active".to_string(), 1));
+}
+
+#[tokio::test]
+async fn run_due_is_idempotent_per_round() {
+    let (pool, k) = setup_area_with_tasks(10).await;
+    let r = ScriptedRunner::answering_correctly_only_with_principle();
+    run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now()).await.unwrap();
+    let before = r.calls();
+    // a second concurrent call must not duplicate the round
+    let (a, b) = tokio::join!(
+        run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now()),
+        run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now())
+    );
+    a.unwrap();
+    b.unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM area_exam_results WHERE knowledge_id = ? AND round = 2")
+        .bind(k)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 10, "round 2 exists exactly once");
+    assert!(r.calls() >= before);
 }

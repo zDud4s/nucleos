@@ -190,5 +190,72 @@ pub use coding::*;
 mod round;
 pub use round::*;
 
+mod verdict;
+pub use verdict::*;
+
+/// What one `run_due` pass did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExamReport {
+    pub rounds_run: usize,
+    pub promoted: usize,
+    pub expired: usize,
+    pub tasks_retired: usize,
+}
+
+/// One process-wide pass at a time: a second caller waits, then finds the round already done.
+static EXAM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Runs the due exam rounds of the daemon with the real agent runner and the sandboxed interpreter.
+pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport> {
+    run_due_with(&state.pool, &RunExamRunner { state }, &SandboxPython, chrono::Utc::now()).await
+}
+
+/// One round per in-flight trial row of every area, then the verdict of each finished round.
+pub async fn run_due_with(
+    pool: &SqlitePool,
+    runner: &dyn ExamRunner,
+    exec: &dyn CodeExec,
+    now: chrono::DateTime<chrono::Utc>,
+) -> sqlx::Result<ExamReport> {
+    let _guard = EXAM_LOCK.lock().await;
+    let mut report = ExamReport::default();
+    for area in crate::area::list_areas(pool).await? {
+        let slug = area.slug;
+        for id in in_flight(pool, &slug).await? {
+            if !has_something_to_examine(pool, &slug, id).await? {
+                continue;
+            }
+            match run_round(pool, runner, exec, &slug, id).await? {
+                RoundOutcome::Finished { .. } => report.rounds_run += 1,
+                RoundOutcome::Waiting => continue,
+                RoundOutcome::Infra(why) => {
+                    tracing::warn!(area = %slug, knowledge_id = id, %why, "area exam: round not finished");
+                    continue;
+                }
+            }
+            let gains = round_gains(pool, id).await?;
+            let rounds = gains.len();
+            match decide(&gains) {
+                Decision::Promote => {
+                    let g = gains.last().map_or(0.0, |r| r.gain);
+                    let note = format!("exam: gain {g:.2} over {rounds} rounds");
+                    if crate::knowledge::confirm_trial_noted(pool, id, &note).await? {
+                        report.promoted += 1;
+                    }
+                }
+                Decision::Expire => {
+                    let note = format!("exam: no gain over {rounds} rounds");
+                    if crate::knowledge::expire_trial(pool, id, &now.to_rfc3339(), &note).await? {
+                        report.expired += 1;
+                    }
+                }
+                Decision::Continue => {}
+            }
+            report.tasks_retired += retire_flat_tasks(pool, &slug).await?;
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests;

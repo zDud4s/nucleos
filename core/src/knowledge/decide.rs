@@ -416,6 +416,15 @@ pub async fn revert(pool: &SqlitePool, knowledge_id: i64, note: &str) -> sqlx::R
 /// The owner keeps a lesson on trial: it becomes permanent. `false` when the row is not an active
 /// trial row (already permanent, still proposed, ended or missing), so a second call is a no-op.
 pub async fn confirm_trial(pool: &SqlitePool, knowledge_id: i64) -> sqlx::Result<bool> {
+    confirm_trial_noted(pool, knowledge_id, "approved by the owner").await
+}
+
+/// `confirm_trial` with the history note chosen by the caller (the exam records its own evidence).
+pub async fn confirm_trial_noted(
+    pool: &SqlitePool,
+    knowledge_id: i64,
+    note: &str,
+) -> sqlx::Result<bool> {
     let now = chrono::Utc::now().to_rfc3339();
     let mut tx = pool.begin().await?;
     let done = sqlx::query(
@@ -431,9 +440,10 @@ pub async fn confirm_trial(pool: &SqlitePool, knowledge_id: i64) -> sqlx::Result
     }
     sqlx::query(
         "INSERT INTO knowledge_events (knowledge_id, from_status, to_status, note, at)
-         VALUES (?, 'active', 'active', 'approved by the owner', ?)",
+         VALUES (?, 'active', 'active', ?, ?)",
     )
     .bind(knowledge_id)
+    .bind(note)
     .bind(&now)
     .execute(&mut *tx)
     .await?;

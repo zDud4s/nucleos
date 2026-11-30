@@ -322,6 +322,9 @@ pub async fn run_study_loop(state: AppState) {
         if let Err(error) = run_next_study(&state).await {
             tracing::warn!("the study loop could not run a study: {error}");
         }
+        if let Err(error) = crate::area::exam::run_due(&state).await {
+            tracing::warn!(%error, "area exam: round failed");
+        }
     }
 }
 
