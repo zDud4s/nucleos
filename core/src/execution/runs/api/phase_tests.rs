@@ -108,7 +108,8 @@ fn a_read_only_phase_run_gets_the_read_only_role() {
     for phase in ["plan", "review"] {
         assert_eq!(pin_sandbox(phase, "codex"), Some("read-only"), "{phase}");
     }
-    // A phase that writes (rescue writes its handoff) gets the workspace-write sandbox.
+    // A phase that writes (rescue writes its handoff) names the workspace-write sandbox rather
+    // than the user's own Codex config.
     for phase in ["execute", "rescue"] {
         assert_eq!(
             pin_sandbox(phase, "codex"),
