@@ -41,7 +41,9 @@ async fn seed_active(
     .last_insert_rowid();
     if let Some(vector) = vector {
         let mut conn = pool.acquire().await.unwrap();
-        embed::store_in(&mut conn, id, "fake", vector).await.unwrap();
+        embed::store_in(&mut conn, id, "fake", vector)
+            .await
+            .unwrap();
     }
     id
 }
@@ -74,18 +76,31 @@ async fn seed_dead(
 #[tokio::test]
 async fn a_banal_principle_is_rejected_as_not_actionable() {
     let pool = crate::testdb::fresh_pool().await;
-    let v = precheck_with(&pool, None, "coding", &cand("Clean code", "Write clean code."))
-        .await
-        .unwrap();
-    assert!(matches!(v, Verdict::Reject(RejectReason::NotActionable)), "{v:?}");
+    let v = precheck_with(
+        &pool,
+        None,
+        "coding",
+        &cand("Clean code", "Write clean code."),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(v, Verdict::Reject(RejectReason::NotActionable)),
+        "{v:?}"
+    );
 }
 
 #[tokio::test]
 async fn a_concrete_actionable_principle_is_admitted() {
     let pool = crate::testdb::fresh_pool().await;
-    let v = precheck_with(&pool, None, "coding", &cand("Validate at the boundary", GOOD_BODY))
-        .await
-        .unwrap();
+    let v = precheck_with(
+        &pool,
+        None,
+        "coding",
+        &cand("Validate at the boundary", GOOD_BODY),
+    )
+    .await
+    .unwrap();
     assert!(matches!(v, Verdict::Admit), "{v:?}");
 }
 
@@ -105,7 +120,10 @@ async fn a_project_fact_is_rejected_as_not_general() {
         let v = precheck_with(&pool, None, "coding", &cand("A fact", body))
             .await
             .unwrap();
-        assert!(matches!(v, Verdict::Reject(RejectReason::NotGeneral)), "{body}: {v:?}");
+        assert!(
+            matches!(v, Verdict::Reject(RejectReason::NotGeneral)),
+            "{body}: {v:?}"
+        );
     }
 }
 
@@ -144,25 +162,48 @@ async fn a_281_char_body_is_too_long_and_a_280_char_body_is_not() {
 #[tokio::test]
 async fn a_duplicate_by_embedding_is_rejected_with_the_existing_id() {
     let pool = crate::testdb::fresh_pool().await;
-    let id = seed_active(&pool, "coding", "Check inputs early", GOOD_BODY, Some(&[1.0, 0.0])).await;
+    let id = seed_active(
+        &pool,
+        "coding",
+        "Check inputs early",
+        GOOD_BODY,
+        Some(&[1.0, 0.0]),
+    )
+    .await;
     let c = cand("Reject malformed values", GOOD_BODY);
 
     let same = FakeEmbedder::new("fake", vec![], Some(vec![1.0, 0.0]));
-    let v = precheck_with(&pool, Some(&same), "coding", &c).await.unwrap();
+    let v = precheck_with(&pool, Some(&same), "coding", &c)
+        .await
+        .unwrap();
     assert_eq!(v, Verdict::Reject(RejectReason::Duplicate(id)));
 
     let orthogonal = FakeEmbedder::new("fake", vec![], Some(vec![0.0, 1.0]));
-    let v = precheck_with(&pool, Some(&orthogonal), "coding", &c).await.unwrap();
+    let v = precheck_with(&pool, Some(&orthogonal), "coding", &c)
+        .await
+        .unwrap();
     assert_eq!(v, Verdict::Admit);
 }
 
 #[tokio::test]
 async fn a_duplicate_by_fingerprint_is_rejected_without_an_embedder() {
     let pool = crate::testdb::fresh_pool().await;
-    let id = seed_active(&pool, "coding", "Validate at the boundary", "Old body.", None).await;
-    let v = precheck_with(&pool, None, "coding", &cand("validate at the boundary.", GOOD_BODY))
-        .await
-        .unwrap();
+    let id = seed_active(
+        &pool,
+        "coding",
+        "Validate at the boundary",
+        "Old body.",
+        None,
+    )
+    .await;
+    let v = precheck_with(
+        &pool,
+        None,
+        "coding",
+        &cand("validate at the boundary.", GOOD_BODY),
+    )
+    .await
+    .unwrap();
     assert_eq!(v, Verdict::Reject(RejectReason::Duplicate(id)));
 }
 
@@ -197,8 +238,14 @@ async fn a_near_row_with_opposite_polarity_is_a_contradiction() {
 async fn a_reverted_row_blocks_the_same_principle_and_an_old_expired_row_does_not() {
     let pool = crate::testdb::fresh_pool().await;
     let title = "Validate at the boundary";
-    let reverted =
-        seed_dead(&pool, "coding", title, "reverted", Utc::now() - Duration::days(90)).await;
+    let reverted = seed_dead(
+        &pool,
+        "coding",
+        title,
+        "reverted",
+        Utc::now() - Duration::days(90),
+    )
+    .await;
     let c = cand(title, GOOD_BODY);
     let v = precheck_with(&pool, None, "coding", &c).await.unwrap();
     assert_eq!(v, Verdict::Reject(RejectReason::Tombstoned(reverted)));
@@ -210,7 +257,11 @@ async fn a_reverted_row_blocks_the_same_principle_and_an_old_expired_row_does_no
         .await
         .unwrap();
     let v = precheck_with(&pool, None, "coding", &c).await.unwrap();
-    assert_eq!(v, Verdict::Admit, "an expired row past the cool-off no longer blocks");
+    assert_eq!(
+        v,
+        Verdict::Admit,
+        "an expired row past the cool-off no longer blocks"
+    );
 
     sqlx::query("UPDATE knowledge SET ended_at = ? WHERE id = ?")
         .bind((Utc::now() - Duration::days(5)).to_rfc3339())
@@ -226,7 +277,14 @@ async fn a_reverted_row_blocks_the_same_principle_and_an_old_expired_row_does_no
 async fn a_row_of_another_area_never_blocks_this_one() {
     let pool = crate::testdb::fresh_pool().await;
     let title = "Validate at the boundary";
-    seed_dead(&pool, "review", title, "reverted", Utc::now() - Duration::days(1)).await;
+    seed_dead(
+        &pool,
+        "review",
+        title,
+        "reverted",
+        Utc::now() - Duration::days(1),
+    )
+    .await;
     seed_active(&pool, "review", title, "Other body.", Some(&[1.0, 0.0])).await;
     let embedder = FakeEmbedder::new("fake", vec![], Some(vec![1.0, 0.0]));
     let v = precheck_with(&pool, Some(&embedder), "coding", &cand(title, GOOD_BODY))
@@ -239,7 +297,11 @@ use crate::area::agent_run::AgentRunError;
 use crate::area::agent_run::fake::FakeAgentText;
 
 fn three() -> Vec<Candidate> {
-    vec![cand("One", GOOD_BODY), cand("Two", GOOD_BODY), cand("Three", GOOD_BODY)]
+    vec![
+        cand("One", GOOD_BODY),
+        cand("Two", GOOD_BODY),
+        cand("Three", GOOD_BODY),
+    ]
 }
 
 fn fenced(json: &str) -> String {
@@ -268,7 +330,10 @@ async fn one_reviewer_run_judges_the_whole_batch_in_order() {
     let calls = fake.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, "reviewer");
-    assert!(calls[0].1.contains("Three"), "the task lists every candidate");
+    assert!(
+        calls[0].1.contains("Three"),
+        "the task lists every candidate"
+    );
 }
 
 #[tokio::test]
@@ -287,7 +352,10 @@ async fn a_missing_verdict_rejects_only_that_item() {
 
 #[test]
 fn an_index_beyond_the_batch_is_ignored() {
-    let out = parse_verdicts(r#"{"verdicts":[{"i":0,"accept":true},{"i":9,"accept":true}]}"#, 1);
+    let out = parse_verdicts(
+        r#"{"verdicts":[{"i":0,"accept":true},{"i":9,"accept":true}]}"#,
+        1,
+    );
     assert_eq!(out, vec![Verdict::Admit]);
 }
 
@@ -305,7 +373,10 @@ async fn an_unparseable_reply_fails_closed_for_every_item() {
     let out = admit_batch_with(&fake, "coding", three()).await;
     assert_eq!(out, unavailable_all(3));
     let broken = FakeAgentText::new().reply("reviewer", "```json\n{\"verdicts\": [\n```");
-    assert_eq!(admit_batch_with(&broken, "coding", three()).await, unavailable_all(3));
+    assert_eq!(
+        admit_batch_with(&broken, "coding", three()).await,
+        unavailable_all(3)
+    );
 }
 
 #[tokio::test]
@@ -315,7 +386,10 @@ async fn a_driver_error_or_deferral_fails_closed() {
         AgentRunError::Deferred("limit".to_owned()),
     ] {
         let fake = FakeAgentText::new().error("reviewer", error);
-        assert_eq!(admit_batch_with(&fake, "coding", three()).await, unavailable_all(3));
+        assert_eq!(
+            admit_batch_with(&fake, "coding", three()).await,
+            unavailable_all(3)
+        );
     }
 }
 
@@ -328,7 +402,9 @@ async fn an_empty_batch_runs_nothing() {
 
 #[tokio::test]
 async fn the_judge_is_never_the_researcher() {
-    let fake = FakeAgentText::new().reply("reviewer", "no json").reply("reviewer", "no json");
+    let fake = FakeAgentText::new()
+        .reply("reviewer", "no json")
+        .reply("reviewer", "no json");
     admit_batch_with(&fake, "coding", three()).await;
     admit_batch_with(&fake, "coding", three()).await;
     let calls = fake.calls.lock().unwrap();
@@ -340,9 +416,14 @@ async fn the_judge_is_never_the_researcher() {
 async fn log_rejection_writes_a_rejected_row_and_an_event_and_tombstones_it() {
     let pool = crate::testdb::fresh_pool().await;
     let c = cand("Validate at the boundary", GOOD_BODY);
-    log_rejection(&pool, "coding", &c, &RejectReason::JudgeRejected("vague".to_owned()))
-        .await
-        .unwrap();
+    log_rejection(
+        &pool,
+        "coding",
+        &c,
+        &RejectReason::JudgeRejected("vague".to_owned()),
+    )
+    .await
+    .unwrap();
     let (id, status, source, ended): (i64, String, String, Option<String>) = sqlx::query_as(
         "SELECT id, status, source, ended_at FROM knowledge
          WHERE scope_kind = 'area' AND scope_id = 'coding'",
@@ -350,7 +431,10 @@ async fn log_rejection_writes_a_rejected_row_and_an_event_and_tombstones_it() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!((status.as_str(), source.as_str()), ("rejected", "admission"));
+    assert_eq!(
+        (status.as_str(), source.as_str()),
+        ("rejected", "admission")
+    );
     assert!(ended.is_some());
     let (from, to, note): (Option<String>, String, String) = sqlx::query_as(
         "SELECT from_status, to_status, note FROM knowledge_events WHERE knowledge_id = ?",
@@ -379,7 +463,10 @@ async fn rejected_rows(pool: &SqlitePool) -> (i64, i64) {
 async fn an_outage_or_an_omitted_item_writes_no_row_and_no_event() {
     let pool = crate::testdb::fresh_pool().await;
     let c = cand("Validate at the boundary", GOOD_BODY);
-    for reason in [JUDGE_UNAVAILABLE.to_owned(), "judge omitted item 2".to_owned()] {
+    for reason in [
+        JUDGE_UNAVAILABLE.to_owned(),
+        "judge omitted item 2".to_owned(),
+    ] {
         let why = RejectReason::JudgeRejected(reason);
         assert!(is_retryable(&why));
         log_rejection(&pool, "coding", &c, &why).await.unwrap();

@@ -3012,11 +3012,12 @@ mod tests {
             .fetch_one(&state.pool)
             .await
             .unwrap();
-        let director: i64 = sqlx::query_scalar("SELECT director_run_id FROM team_runs WHERE id = ?")
-            .bind(&run_id)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap();
+        let director: i64 =
+            sqlx::query_scalar("SELECT director_run_id FROM team_runs WHERE id = ?")
+                .bind(&run_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
         let second = propose_teammate(
             &state,
             &Scope::TeamRun(run_id.clone()),

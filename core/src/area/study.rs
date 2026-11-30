@@ -238,7 +238,14 @@ pub async fn run_next_study_with(
     let body_pool = pool.clone();
     let (area, display_name) = (claimed.area.clone(), claimed.display_name.clone());
     let joined = tokio::spawn(async move {
-        study_body(&body_pool, driver.as_ref(), embedder.as_deref(), &area, &display_name).await
+        study_body(
+            &body_pool,
+            driver.as_ref(),
+            embedder.as_deref(),
+            &area,
+            &display_name,
+        )
+        .await
     })
     .await;
     let outcome = match joined {

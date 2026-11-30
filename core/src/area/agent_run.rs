@@ -14,7 +14,8 @@ pub enum AgentRunError {
 pub trait AgentText: Send + Sync {
     /// Runs the installed package agent whose `package_ref` starts with `package` (e.g. "researcher"),
     /// with `task` as its task and `contract` as the output shape; returns the agent's reply text.
-    async fn run(&self, package: &str, task: &str, contract: &str) -> Result<String, AgentRunError>;
+    async fn run(&self, package: &str, task: &str, contract: &str)
+    -> Result<String, AgentRunError>;
 }
 
 /// How long a run may take before the driver gives up on it.
@@ -42,28 +43,53 @@ impl RunsAgentText {
 
 #[async_trait::async_trait]
 impl AgentText for RunsAgentText {
-    async fn run(&self, package: &str, task: &str, contract: &str) -> Result<String, AgentRunError> {
+    async fn run(
+        &self,
+        package: &str,
+        task: &str,
+        contract: &str,
+    ) -> Result<String, AgentRunError> {
         use crate::agents::launch::{Pins, resolve_agent_launch};
         use crate::execution::runs::{CreateRunError, create_run_inner};
 
         let prefix = format!("{package}@");
-        let agents = crate::agent::list(&self.state.pool)
-            .await
-            .map_err(|e| AgentRunError::Failed(format!("the agent catalogue cannot be read: {e}")))?;
+        let agents = crate::agent::list(&self.state.pool).await.map_err(|e| {
+            AgentRunError::Failed(format!("the agent catalogue cannot be read: {e}"))
+        })?;
         // Several versions may be installed: the greatest `package_ref` string wins.
         let agent = agents
             .into_iter()
-            .filter(|a| a.package_ref.as_deref().is_some_and(|r| r.starts_with(&prefix)))
+            .filter(|a| {
+                a.package_ref
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with(&prefix))
+            })
             .max_by(|a, b| a.package_ref.cmp(&b.package_ref))
             .ok_or_else(|| AgentRunError::Failed(format!("no {package} agent installed")))?;
-        let launch = resolve_agent_launch(&self.state, &agent, Pins::default(), task, "", Some(contract))
-            .await
-            .map_err(|e| AgentRunError::Failed(e.to_string()))?;
-        let run_id = match create_run_inner(&self.state, launch.prompt, None, None, self.mode, false)
-            .await
+        let launch = resolve_agent_launch(
+            &self.state,
+            &agent,
+            Pins::default(),
+            task,
+            "",
+            Some(contract),
+        )
+        .await
+        .map_err(|e| AgentRunError::Failed(e.to_string()))?;
+        let run_id = match create_run_inner(
+            &self.state,
+            launch.prompt,
+            None,
+            None,
+            self.mode,
+            false,
+        )
+        .await
         {
             Ok(id) => id,
-            Err(CreateRunError::AccountLimit(message)) => return Err(AgentRunError::Deferred(message)),
+            Err(CreateRunError::AccountLimit(message)) => {
+                return Err(AgentRunError::Deferred(message));
+            }
             Err(other) => return Err(AgentRunError::Failed(other.to_string())),
         };
 
@@ -80,7 +106,9 @@ impl AgentText for RunsAgentText {
             };
             if !crate::execution::concurrency::LIVE_RUN_STATUSES.contains(&status.as_str()) {
                 if status != "completed" {
-                    return Err(AgentRunError::Failed(format!("run {run_id} ended {status}")));
+                    return Err(AgentRunError::Failed(format!(
+                        "run {run_id} ended {status}"
+                    )));
                 }
                 return crate::execution::runner::extract_reply(&stdout.unwrap_or_default())
                     .filter(|reply| !reply.trim().is_empty())
@@ -159,7 +187,10 @@ pub mod fake {
             task: &str,
             contract: &str,
         ) -> Result<String, AgentRunError> {
-            assert!(!self.panics, "no agent run was expected, got one for {package}");
+            assert!(
+                !self.panics,
+                "no agent run was expected, got one for {package}"
+            );
             self.calls.lock().unwrap().push((
                 package.to_owned(),
                 task.to_owned(),
@@ -170,7 +201,11 @@ pub mod fake {
                 .unwrap()
                 .get_mut(package)
                 .and_then(VecDeque::pop_front)
-                .unwrap_or_else(|| Err(AgentRunError::Failed(format!("no reply scripted for {package}"))))
+                .unwrap_or_else(|| {
+                    Err(AgentRunError::Failed(format!(
+                        "no reply scripted for {package}"
+                    )))
+                })
         }
     }
 }

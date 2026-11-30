@@ -118,9 +118,16 @@ pub async fn precheck_with(
     };
     let model = embedder.model();
     let mut conn = pool.acquire().await?;
-    let Some((id, similarity)) =
-        embed::nearest_in_scope(&mut conn, "area", Some(area), &["active"], model, &vector, &[])
-            .await?
+    let Some((id, similarity)) = embed::nearest_in_scope(
+        &mut conn,
+        "area",
+        Some(area),
+        &["active"],
+        model,
+        &vector,
+        &[],
+    )
+    .await?
     else {
         return Ok(Verdict::Admit);
     };
@@ -402,7 +409,10 @@ pub async fn admit_batch_with(
     match driver.run(JUDGE_PACKAGE, &task, JUDGE_CONTRACT).await {
         Ok(reply) => parse_verdicts(&reply, batch.len()),
         Err(error) => {
-            tracing::warn!(?error, "the area judge run failed; treating it as an outage");
+            tracing::warn!(
+                ?error,
+                "the area judge run failed; treating it as an outage"
+            );
             unavailable(batch.len())
         }
     }

@@ -1183,16 +1183,25 @@ mod rework_core_tests {
         .unwrap();
         tx.commit().await.unwrap();
 
-        let row: (String, Option<String>, String, String, i64, Option<String>, Option<i64>, String, Option<i64>) =
-            sqlx::query_as(
-                "SELECT scope_kind, scope_id, source, status, trial, trial_started_at,
+        let row: (
+            String,
+            Option<String>,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<i64>,
+            String,
+            Option<i64>,
+        ) = sqlx::query_as(
+            "SELECT scope_kind, scope_id, source, status, trial, trial_started_at,
                         expires_after_runs, layer, observations
                  FROM knowledge WHERE id = ?",
-            )
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(row.0, "area");
         assert_eq!(row.1.as_deref(), Some("coding"));
         assert_eq!(row.2, "study");

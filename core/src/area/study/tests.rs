@@ -14,11 +14,13 @@ async fn row_state(pool: &SqlitePool, area: &str) -> (String, Option<String>) {
 }
 
 async fn flag(pool: &SqlitePool, slug: &str) -> (i64, Option<String>, Option<String>) {
-    sqlx::query_as("SELECT study_in_flight, study_started_at, last_study_at FROM areas WHERE slug = ?")
-        .bind(slug)
-        .fetch_one(pool)
-        .await
-        .unwrap()
+    sqlx::query_as(
+        "SELECT study_in_flight, study_started_at, last_study_at FROM areas WHERE slug = ?",
+    )
+    .bind(slug)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -45,7 +47,11 @@ async fn enqueue_study_is_possible_again_once_the_open_row_is_done_or_failed() {
     finish(&pool, &claimed, Finish::Failed("boom".to_owned()), now)
         .await
         .unwrap();
-    assert!(enqueue_study(&pool, "security", "few_permanent").await.unwrap());
+    assert!(
+        enqueue_study(&pool, "security", "few_permanent")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -150,11 +156,13 @@ async fn reset_stale_recovers_a_row_left_running_by_a_dead_daemon() {
     .execute(&pool)
     .await
     .unwrap();
-    sqlx::query("UPDATE areas SET study_in_flight = 1, study_started_at = ? WHERE slug = 'security'")
-        .bind(&started)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE areas SET study_in_flight = 1, study_started_at = ? WHERE slug = 'security'",
+    )
+    .bind(&started)
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(reset_stale(&pool, now).await.unwrap(), 1);
     let (state, error) = row_state(&pool, "security").await;
     assert_eq!(state, "failed");
@@ -207,7 +215,10 @@ async fn a_late_finish_after_reset_stale_leaves_a_newer_claim_alone() {
     area(&pool, "security").await;
     enqueue_study(&pool, "security", "new_area").await.unwrap();
     let now = Utc::now();
-    let first = claim_next(&pool, now - Duration::hours(2)).await.unwrap().unwrap();
+    let first = claim_next(&pool, now - Duration::hours(2))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(reset_stale(&pool, now).await.unwrap(), 1);
     enqueue_study(&pool, "security", "stale").await.unwrap();
     let second = claim_next(&pool, now).await.unwrap().unwrap();
@@ -293,8 +304,14 @@ fn parse_output_truncates_to_the_caps() {
 
 #[test]
 fn parse_output_rejects_prose_malformed_json_and_an_empty_result() {
-    assert!(matches!(parse_output("no block here"), Err(ParseError::NoJson)));
-    assert!(matches!(parse_output("```json\n{oops\n```"), Err(ParseError::Malformed(_))));
+    assert!(matches!(
+        parse_output("no block here"),
+        Err(ParseError::NoJson)
+    ));
+    assert!(matches!(
+        parse_output("```json\n{oops\n```"),
+        Err(ParseError::Malformed(_))
+    ));
     assert!(matches!(
         parse_output("```json\n{\"principles\":[],\"tasks\":[]}\n```"),
         Err(ParseError::Empty)
@@ -312,7 +329,8 @@ fn study_task_lists_existing_titles_and_the_contract_names_all_three_key_shapes(
         ],
     );
     assert!(
-        task.contains("Validate input at the boundary") && task.contains("Name tests after behaviour")
+        task.contains("Validate input at the boundary")
+            && task.contains("Name tests after behaviour")
     );
     assert!(task.to_lowercase().contains("repeat"));
     assert!(!study_task("coding", "Coding", &[]).contains("Validate input"));
@@ -400,12 +418,24 @@ async fn ingest_writes_admitted_principles_as_area_trial_rows_with_their_source(
     .unwrap();
     assert_eq!(rows.len(), 2);
     for (scope, trial, source, _, evidence) in &rows {
-        assert_eq!((scope.as_str(), *trial, source.as_str()), ("coding", 1, "study"));
-        assert!(evidence.as_deref().unwrap().contains("The Pragmatic Programmer"));
+        assert_eq!(
+            (scope.as_str(), *trial, source.as_str()),
+            ("coding", 1, "study")
+        );
+        assert!(
+            evidence
+                .as_deref()
+                .unwrap()
+                .contains("The Pragmatic Programmer")
+        );
     }
     assert_eq!(rows[1].3, "Keep functions small");
     assert_eq!(
-        count(&pool, "SELECT COUNT(*) FROM knowledge WHERE status = 'rejected'").await,
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM knowledge WHERE status = 'rejected'"
+        )
+        .await,
         1
     );
 }
@@ -435,7 +465,10 @@ async fn ingest_adds_the_exam_tasks_and_skips_one_already_present() {
     .await
     .unwrap();
     assert_eq!(again.tasks, 1);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 3);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await,
+        3
+    );
     // No principle survived, so the reviewer never ran.
     assert!(driver.calls.lock().unwrap().is_empty());
 }
@@ -480,7 +513,10 @@ async fn an_unparseable_study_writes_nothing() {
     let result = ingest(&pool, &driver, None, "coding", output(vec![], vec![])).await;
     assert!(result.is_err());
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM knowledge").await, 0);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 0);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -491,11 +527,23 @@ async fn a_judge_outage_logs_no_rejection_and_fails_the_ingest() {
         "reviewer",
         crate::area::agent_run::AgentRunError::Failed("down".to_owned()),
     );
-    let result =
-        ingest(&pool, &driver, None, "coding", output(three(), vec![exam_task("one")])).await;
-    assert_eq!(result, Err(crate::area::admission::JUDGE_UNAVAILABLE.to_owned()));
+    let result = ingest(
+        &pool,
+        &driver,
+        None,
+        "coding",
+        output(three(), vec![exam_task("one")]),
+    )
+    .await;
+    assert_eq!(
+        result,
+        Err(crate::area::admission::JUDGE_UNAVAILABLE.to_owned())
+    );
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM knowledge").await, 0);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 1);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await,
+        1
+    );
 }
 
 // ---- run_next_study_with: the whole study, with guaranteed cleanup ----
@@ -536,7 +584,9 @@ async fn queued_area(pool: &SqlitePool, slug: &str) {
 
 async fn run(pool: &SqlitePool, driver: FakeAgentText) -> (bool, Arc<FakeAgentText>) {
     let driver = Arc::new(driver);
-    let ran = run_next_study_with(pool, driver.clone(), None).await.unwrap();
+    let ran = run_next_study_with(pool, driver.clone(), None)
+        .await
+        .unwrap();
     (ran, driver)
 }
 
@@ -561,7 +611,10 @@ async fn a_study_end_to_end_leaves_trial_rows_tasks_and_a_done_queue_row() {
         .await,
         3
     );
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 2);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await,
+        2
+    );
     assert_eq!(row_state(&pool, "security").await.0, "done");
     let (in_flight, _, last_study) = flag(&pool, "security").await;
     assert_eq!(in_flight, 0);
@@ -586,7 +639,10 @@ async fn a_driver_error_fails_the_study_and_clears_the_flag() {
     queued_area(&pool, "security").await;
     let (ran, _) = run(
         &pool,
-        FakeAgentText::new().error("researcher", AgentRunError::Failed("the run crashed".to_owned())),
+        FakeAgentText::new().error(
+            "researcher",
+            AgentRunError::Failed("the run crashed".to_owned()),
+        ),
     )
     .await;
     assert!(ran);
@@ -602,12 +658,19 @@ async fn a_driver_error_fails_the_study_and_clears_the_flag() {
 async fn an_unparseable_reply_fails_the_study_and_writes_nothing() {
     let pool = crate::testdb::fresh_pool().await;
     queued_area(&pool, "security").await;
-    let (ran, driver) = run(&pool, FakeAgentText::new().reply("researcher", "no block, sorry")).await;
+    let (ran, driver) = run(
+        &pool,
+        FakeAgentText::new().reply("researcher", "no block, sorry"),
+    )
+    .await;
     assert!(ran);
     assert_eq!(row_state(&pool, "security").await.0, "failed");
     assert_eq!(flag(&pool, "security").await.0, 0);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM knowledge").await, 0);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 0);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await,
+        0
+    );
     assert_eq!(driver.calls.lock().unwrap().len(), 1);
 }
 
@@ -658,7 +721,11 @@ async fn a_failed_study_can_be_retried_and_then_succeeds() {
     assert!(ran);
     assert_eq!(row_state(&pool, "security").await.0, "done");
     assert_eq!(
-        count(&pool, "SELECT COUNT(*) FROM knowledge WHERE scope_kind = 'area' AND trial = 1").await,
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM knowledge WHERE scope_kind = 'area' AND trial = 1"
+        )
+        .await,
         3
     );
 }
@@ -676,9 +743,15 @@ async fn a_judge_outage_after_a_good_study_fails_it_keeps_the_tasks_and_a_retry_
     .await;
     let (state, error) = row_state(&pool, "security").await;
     assert_eq!(state, "failed");
-    assert_eq!(error.as_deref(), Some(crate::area::admission::JUDGE_UNAVAILABLE));
+    assert_eq!(
+        error.as_deref(),
+        Some(crate::area::admission::JUDGE_UNAVAILABLE)
+    );
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM knowledge").await, 0);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 2);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await,
+        2
+    );
     assert_eq!(flag(&pool, "security").await.0, 0);
 
     assert!(enqueue_study(&pool, "security", "new_area").await.unwrap());
@@ -691,8 +764,15 @@ async fn a_judge_outage_after_a_good_study_fails_it_keeps_the_tasks_and_a_retry_
     .await;
     assert_eq!(row_state(&pool, "security").await.0, "done");
     assert_eq!(
-        count(&pool, "SELECT COUNT(*) FROM knowledge WHERE scope_kind = 'area' AND trial = 1").await,
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM knowledge WHERE scope_kind = 'area' AND trial = 1"
+        )
+        .await,
         3
     );
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await, 2);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM area_exam_tasks").await,
+        2
+    );
 }
