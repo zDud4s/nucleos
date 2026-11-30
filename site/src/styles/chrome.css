@@ -1,0 +1,75 @@
+/* The docs chrome mirrors the shell's B2 rail (DESIGN.md section 9, `b2.css`): rail ground, 28px
+   rows with the `--hit-min` floor, an accent edge on the current row, the wordmark as the one text
+   spend of cyan. Selectors are Starlight's own; every value is a token (`chrome.test.mjs`). */
+
+.nav,
+.nav-brand {
+  display: contents;
+}
+
+.sidebar-pane {
+  background: var(--surface-rail);
+  border-inline-end: var(--hairline) solid var(--border);
+}
+
+.nav .sidebar-content {
+  padding-block: var(--space-1);
+}
+
+.nav ul {
+  gap: var(--hairline);
+}
+
+.nav summary {
+  padding: var(--space-2) var(--space-3);
+  font-weight: var(--weight-medium);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.nav a {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: var(--hit-min);
+  padding-block: var(--space-1);
+  padding-inline: var(--space-3);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  transition:
+    background-color var(--dur-quick) var(--ease),
+    color var(--dur-quick) var(--ease);
+}
+
+.nav a:hover {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.nav a[aria-current="page"] {
+  background: var(--surface-raised);
+  color: var(--text);
+  font-weight: var(--weight-medium);
+  box-shadow: inset calc(var(--hairline) * 2) 0 0 var(--accent);
+}
+
+.nav-brand .title-wrapper {
+  gap: var(--space-1);
+  padding-block: var(--space-3) var(--space-2);
+}
+
+.nav-brand .site-title {
+  font-family: var(--font-display);
+  font-weight: var(--weight-bold);
+  color: var(--accent);
+}
+
+.sl-markdown-content a:not(:where(.not-content *)) {
+  color: var(--accent);
+}
+
+.right-sidebar a[aria-current="true"] {
+  color: var(--accent);
+}

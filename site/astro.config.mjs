@@ -21,7 +21,7 @@ export default defineConfig({
         { label: "Use", items: [{ autogenerate: { directory: "use" } }] },
         { label: "Develop", items: [{ autogenerate: { directory: "develop" } }] },
       ],
-      customCss: ["./src/styles/theme.css"],
+      customCss: ["./src/styles/theme.css", "./src/styles/chrome.css"],
       components: {
         Header: "./src/components/Header.astro",
         Sidebar: "./src/components/Sidebar.astro",

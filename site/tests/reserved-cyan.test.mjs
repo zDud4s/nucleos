@@ -9,10 +9,10 @@ import { fileURLToPath } from "node:url";
 const siteRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const ALLOWED = new Map([
-  ["theme.css:.sl-markdown-content a", "body links: the accent's one job"],
-  ["theme.css:.nav-brand .site-title", "the wordmark is the product's identity"],
-  ["theme.css:.nav a[aria-current=\"page\"]", "the sidebar's current row: where you are is identity"],
-  ["theme.css:.right-sidebar a[aria-current=\"true\"]", "the table of contents' current heading: where you are"],
+  ["chrome.css:.sl-markdown-content a:not(:where(.not-content *))", "body links: the accent's one job"],
+  ["chrome.css:.nav-brand .site-title", "the wordmark is the product's identity"],
+  ["chrome.css:.nav a[aria-current=\"page\"]", "the sidebar's current row: where you are is identity"],
+  ["chrome.css:.right-sidebar a[aria-current=\"true\"]", "the table of contents' current heading: where you are"],
 ]);
 
 const USE = /var\(--accent(?:-quiet|-ink)?\b|(?<![\w-])text-accent\b/;
@@ -25,7 +25,7 @@ function files(dir, ext) {
 }
 
 function rules(css) {
-  const code = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const code = css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*@import[^;]*;/gm, "");
   return [...code.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
     selector: m[1].trim().replace(/\s+/g, " "),
     body: m[2],

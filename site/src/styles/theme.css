@@ -65,27 +65,3 @@ h6 {
 :focus-visible {
   outline-color: var(--focus-ring);
 }
-
-.nav .sidebar-pane {
-  background: var(--surface-rail);
-}
-
-.nav-brand .site-title {
-  font-family: var(--font-display);
-  font-weight: var(--weight-bold);
-  color: var(--accent);
-}
-
-.sl-markdown-content a {
-  color: var(--accent);
-}
-
-.nav a[aria-current="page"] {
-  background: var(--accent-quiet);
-  color: var(--text);
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-
-.right-sidebar a[aria-current="true"] {
-  color: var(--accent);
-}

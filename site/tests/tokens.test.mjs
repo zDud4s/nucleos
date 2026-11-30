@@ -12,6 +12,10 @@ test("theme.css imports the shell token file, not a copy", () => {
   assert.match(code, /@import\s+["']\.\.\/\.\.\/\.\.\/shell\/src\/tokens\.css["']/);
 });
 
+test("theme.css imports the shell font file", () => {
+  assert.match(code, /@import\s+["']\.\.\/\.\.\/\.\.\/shell\/src\/fonts\.css["']/);
+});
+
 test("theme.css carries no colour or font-size literal of its own", () => {
   assert.deepEqual(code.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [], []);
   assert.deepEqual(code.match(/\b(?:rgba?|hsla?|oklch|oklab)\(/g) ?? [], []);
