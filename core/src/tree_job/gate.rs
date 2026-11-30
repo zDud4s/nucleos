@@ -343,10 +343,7 @@ impl VerifyIo<'_> {
 /// `HEAD` means the leaf has no work of its own over the feature branch (or stands on it), and an
 /// empty diff would run nothing, so that case keeps the default resolution.
 pub(super) fn leaf_base(merge_base: &str, head: &str) -> Option<String> {
-    let merge_base = merge_base.trim();
-    let well_formed =
-        (7..=40).contains(&merge_base.len()) && merge_base.chars().all(|c| c.is_ascii_hexdigit());
-    (well_formed && merge_base != head.trim()).then(|| merge_base.to_owned())
+    well_formed_base(merge_base).filter(|base| base != head.trim())
 }
 
 impl VerifyIo<'_> {
@@ -379,22 +376,6 @@ impl VerifyIo<'_> {
                 .filter(|line| !line.is_empty())
                 .collect(),
         )
-    }
-}
-
-impl VerifyIo<'_> {
-    /// The commit where this branch left its parent (the tree's feature branch): the base its gate
-    /// diffs from, so the gate is proportional to the leaf's own change (spec G4). `None` when git
-    /// cannot say, which falls back to the verify queue's own base, as before.
-    async fn parent_base(&self) -> Option<String> {
-        let job = store::load(self.pool, self.job_id).await.ok()??;
-        let sha = super::driver::git(
-            self.worktree,
-            &["merge-base", &job.manifest.feature_branch, "HEAD"],
-        )
-        .await
-        .ok()?;
-        well_formed_base(&sha)
     }
 }
 
