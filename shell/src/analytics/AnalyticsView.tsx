@@ -80,7 +80,7 @@ export function AnalyticsView({ projectId, days: asked, onDaysChange, section: a
   const runsId = `${base}-runs`;
 
   return (
-    <div className="an-view">
+    <div className={global ? "an-view" : "an-view ws-page an-project"}>
       <div className="an-head">
         <Segmented
           label="Section"
@@ -224,18 +224,21 @@ function Readout({ data, failed, missing, updatedAt, global, quota, quotaFailed,
           />
         ))}
       </div>
-      <DetailPanel id={panelId} report={data} metric={open} />
-      <div className={global ? "an-lower an-lower-split" : "an-lower"}>
-        <TopRunsSection report={data} />
-        {global ? (
-          <QuotaSection
-            report={data}
-            history={quota}
-            failed={quotaFailed}
-            staleSince={quota !== undefined && quotaFailed ? quotaUpdatedAt : undefined}
-            onRetry={onRetryQuota}
-          />
-        ) : null}
+      {/* A project's chart and its costliest sessions share a row (`.an-board`); the global page stacks them as before. */}
+      <div className={global ? "an-flat" : "an-board"}>
+        <DetailPanel id={panelId} report={data} metric={open} />
+        <div className={global ? "an-lower an-lower-split" : "an-lower"}>
+          <TopRunsSection report={data} />
+          {global ? (
+            <QuotaSection
+              report={data}
+              history={quota}
+              failed={quotaFailed}
+              staleSince={quota !== undefined && quotaFailed ? quotaUpdatedAt : undefined}
+              onRetry={onRetryQuota}
+            />
+          ) : null}
+        </div>
       </div>
     </>
   );

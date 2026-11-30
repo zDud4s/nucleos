@@ -16,7 +16,7 @@ import {
   type TriageReport,
 } from "../data/project-map";
 import { pluralWord } from "../lib/plural";
-import { Button, ErrorNote, Inset, RelativeTime, SectionTitle, Segmented, Tip } from "../ui";
+import { Button, ErrorNote, Panel, RelativeTime, Segmented, Skeleton, Tip } from "../ui";
 import { GiveStamp } from "./GiveStamp";
 
 /**
@@ -155,41 +155,54 @@ export function TriagePanel({
   const neverRun = lastTriagedAt === null;
 
   return (
-    <section aria-label="The triager" className="flex flex-col gap-6">
-      <SectionTitle level={2}>
-        <Tip tip="A model reads one decision at a time, with the mechanical evidence beside it, and answers a single question: does this deserve your eyes? It may say yes, or silence with a reason on record. It may never turn anything green: that is your word.">
-          What a model thought was worth your eyes
-        </Tip>
-      </SectionTitle>
+    <section aria-label="The triager" className="ws-split">
+      <div className="ws-split-main">
+        {flagged.length > 0 ? (
+          <Flagged projectId={projectId} rows={flagged} recency={recency} />
+        ) : null}
+        {silenced.length > 0 ? <Silenced rows={silenced} recency={recency} /> : null}
+        {flagged.length === 0 && silenced.length === 0 ? (
+          <Panel title="The triager asked for your eyes">
+            <p className="ws-map-quiet">None flagged</p>
+          </Panel>
+        ) : null}
+        <Record query={pile} superseded={superseded} />
+      </div>
 
-      {neverRun ? (
-        <p
-          className="text-sm text-text-muted"
-          title="Nothing below is an empty pile a model looked at and found nothing in: nothing has been looked at."
+      <div className="ws-split-side">
+        <Panel
+          title="The triager"
+          tip={
+            <Tip
+              name="About the triager"
+              persist
+              tip="A model reads one decision at a time, with the mechanical evidence beside it, and answers a single question: does this deserve your eyes? It may say yes, or silence with a reason on record. It may never turn anything green: that is your word."
+            />
+          }
         >
-          The triager has never run on this project.
-        </p>
-      ) : (
-        <p
-          className="text-xs text-text-muted"
-          title="Everything below is that answer read against the code as it stands now, which is why a judgement can be here, gone, or unchecked."
-        >
-          The triager last answered <RelativeTime at={lastTriagedAt} />.
-        </p>
-      )}
+          {neverRun ? (
+            <p
+              className="ws-map-note"
+              title="Nothing below is an empty pile a model looked at and found nothing in: nothing has been looked at."
+            >
+              The triager has never run on this project.
+            </p>
+          ) : (
+            <p
+              className="ws-map-note"
+              title="Everything below is that answer read against the code as it stands now, which is why a judgement can be here, gone, or unchecked."
+            >
+              The triager last answered <RelativeTime at={lastTriagedAt} />.
+            </p>
+          )}
 
-      <Run projectId={projectId} />
+          <Run projectId={projectId} />
 
-      <Ordering window={recency.window} />
+          <Ordering window={recency.window} />
 
-      {flagged.length > 0 ? (
-        <Flagged projectId={projectId} rows={flagged} recency={recency} />
-      ) : null}
-      {silenced.length > 0 ? <Silenced rows={silenced} recency={recency} /> : null}
-
-      <Debt counts={counts} />
-
-      <Record query={pile} superseded={superseded} />
+          <Debt counts={counts} />
+        </Panel>
+      </div>
     </section>
   );
 }
@@ -214,7 +227,7 @@ function Run({ projectId }: { projectId: string }) {
   const triage = useTriage(projectId);
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="ws-map-run">
       <Segmented
         label="Which brain triages"
         value={brain}
@@ -246,7 +259,7 @@ function Run({ projectId }: { projectId: string }) {
       */}
       {triage.isPending ? (
         <p
-          className="text-xs text-text-muted"
+          className="ws-map-note"
           title="One question per decision; the answer arrives only when the batch has finished."
         >
           Asking the {brain} brain…
@@ -322,9 +335,9 @@ function Report({ report }: { report: TriageReport }) {
   );
 
   return (
-    <ul aria-label="What the run did" className="flex max-w-prose flex-col gap-1">
+    <ul aria-label="What the run did" className="ws-map-report">
       {lines.map((line) => (
-        <li key={line} className="text-xs text-text-muted">
+        <li key={line}>
           {line}
         </li>
       ))}
@@ -376,7 +389,7 @@ function Ordering({ window }: { window: number | null }) {
   if (window === null) {
     return (
       <p
-        className="text-xs text-text-muted"
+        className="ws-map-note"
         title="Git would not say when anything last moved, so this is the map's own order, by document and line. Read it again in a moment."
       >
         Not ordered by recency.
@@ -385,7 +398,7 @@ function Ordering({ window }: { window: number | null }) {
   }
   return (
     <p
-      className="text-xs text-text-muted"
+      className="ws-map-note"
       title="One walk of the git log is the whole of what this order knows: code that moved a thousand commits ago and code that never moved sort the same."
     >
       Ordered by the last {window} commits.
@@ -421,21 +434,22 @@ function Flagged({
   const { shown, hidden } = capped(rows);
 
   return (
-    <div className="flex flex-col gap-2">
-      <SectionTitle>
-        The triager asked for your eyes
-      </SectionTitle>
-      <p
-        className="text-xs text-text-muted"
-        title="Something looked odd to the model: never that anything is wrong, and never that anything is right. There is no dismiss; a flag you decided is noise leaves through 'part-way, and I know', with a note."
-      >
-        {rows.length} {pluralWord(rows.length, "decision", "decisions")}
-      </p>
+    <Panel
+      title="The triager asked for your eyes"
+      aside={
+        <span
+          className="ws-figure"
+          title="Something looked odd to the model: never that anything is wrong, and never that anything is right. There is no dismiss; a flag you decided is noise leaves when you stamp it."
+        >
+          {rows.length}
+        </span>
+      }
+    >
       <Banded rows={shown} recency={recency} label="Decisions the triager flagged">
         {(pair) => <GiveStamp projectId={projectId} row={pair.row} />}
       </Banded>
       {hidden > 0 ? <Hidden count={hidden} /> : null}
-    </div>
+    </Panel>
   );
 }
 
@@ -452,19 +466,19 @@ function Silenced({ rows, recency }: { rows: Judged[]; recency: Recency }) {
   const { shown, hidden } = capped(rows);
 
   return (
-    <div className="flex flex-col gap-2">
-      <SectionTitle>
-        Silenced, which is not a verdict
-      </SectionTitle>
-      <p
-        className="text-xs text-text-muted"
-        title="A claim about the triager and nothing else: nobody looked. Still counted in the debt below. Read them to judge whether the triager is any good."
-      >
-        {rows.length} {pluralWord(rows.length, "decision", "decisions")} · Not green
-      </p>
+    <Panel
+      title="Silenced, which is not a verdict"
+      aside={
+        <span
+          title="A claim about the triager and nothing else: nobody looked. Still counted in the debt below. Read them to judge whether the triager is any good."
+        >
+          <span className="ws-figure">{rows.length}</span> Not green
+        </span>
+      }
+    >
       <Banded rows={shown} recency={recency} label="Decisions the triager silenced" />
       {hidden > 0 ? <Hidden count={hidden} /> : null}
-    </div>
+    </Panel>
   );
 }
 
@@ -494,10 +508,10 @@ function Debt({ counts }: { counts: TriageCounts }) {
   if (counts.unseen === 0 && counts.unchecked === 0) return null;
 
   return (
-    <div className="flex flex-col gap-1">
+    <div className="ws-map-debt">
       {counts.unseen > 0 ? (
         <p
-          className="text-xs text-text-muted"
+          className="ws-map-note"
           title="This is the debt. It is meant to be uncomfortable, and nothing on this panel makes it smaller."
         >
           {`${counts.unseen} ${pluralWord(counts.unseen, "decision", "decisions")} nobody has ever given a verdict on.`}
@@ -505,7 +519,7 @@ function Debt({ counts }: { counts: TriageCounts }) {
       ) : null}
       {counts.silenced > 0 ? (
         <p
-          className="text-xs text-text-muted"
+          className="ws-map-note"
           title="Silencing buys one thing: not being in the queue on your desk. It never buys having been looked at."
         >
           {counts.silenced} of them silenced by the triager.
@@ -513,7 +527,7 @@ function Debt({ counts }: { counts: TriageCounts }) {
       ) : null}
       {counts.untriaged > 0 ? (
         <p
-          className="text-xs text-text-muted"
+          className="ws-map-note"
           title="Never asked about, or asked about before their code moved, which makes the old answer an opinion of a file it never saw."
         >
           {counts.untriaged} of them carry no judgement.
@@ -521,7 +535,7 @@ function Debt({ counts }: { counts: TriageCounts }) {
       ) : null}
       {counts.unchecked > 0 ? (
         <p
-          className="text-xs text-text-muted"
+          className="ws-map-note"
           title="Git would not say what their anchor code is. They still count where they are; what is missing is the confirmation that they are still about the same thing."
         >
           {counts.unchecked} of the judgements above could not be re-checked.
@@ -555,7 +569,7 @@ function Record({
   if (query.isError) {
     return (
       <p
-        className="text-xs text-text-faint"
+        className="ws-map-note"
         title="What is above is what the map itself is holding, which is less than the whole record."
       >
         The {DAEMON_NAME} could not say what the triager has silenced.
@@ -563,7 +577,7 @@ function Record({
     );
   }
   if (query.data === undefined) {
-    return <p className="text-xs text-text-faint">Reading what the triager has silenced…</p>;
+    return <Skeleton label="Reading what the triager has silenced" variant="lines" lines={2} />;
   }
   const { rows, total } = query.data;
   if (total === 0) return null;
@@ -576,50 +590,46 @@ function Record({
   const { shown, hidden } = capped(superseded);
 
   return (
-    <div className="flex flex-col gap-2 border-t border-border pt-4">
-      <SectionTitle>
-        Every silencing this project has ever had
-      </SectionTitle>
-      <p
-        className="text-xs text-text-muted"
-        title="The list above is only the ones that still describe the map. One about a decision you have since stamped, code that has moved, or a retired decision is worth reading more afterwards, not less."
-      >
+    <Panel
+      title="Every silencing this project has ever had"
+      aside={<span className="ws-figure">{total}</span>}
+      tip={
+        <Tip
+          name="About the record"
+          persist
+          tip="The list above is only the ones that still describe the map. One about a decision you have since stamped, code that has moved, or a retired decision is worth reading more afterwards, not less."
+        />
+      }
+    >
+      <p className="ws-map-sr">
         {total} {pluralWord(total, "silencing is", "silencings are")} on record.
       </p>
-      {/*
-        The núcleo's cap, said unconditionally. §6.2 asks for the pile to be *sempre acessível* and
-        the route answers the newest page of it, so the sentence a reader needs is not *here is the
-        pile* but *here is how much of it this is* — the same bargain the run's `left_over` strikes,
-        and the reason the payload carries a total that is not the length of what it sent.
-      */}
-      <p className="max-w-prose text-xs text-text-faint">
+      <p className="ws-map-note">
         {uncollected === 0
           ? "All of them are on this reading."
           : `${uncollected} older ${pluralWord(uncollected, "one is", "ones are")} not on this reading: the daemon answers the newest ${rows.length} and keeps the rest.`}
       </p>
       {superseded.length === 0 ? (
-        <p className="text-xs text-text-muted">Nothing here that is not above.</p>
+        <p className="ws-map-quiet">Nothing here that is not above.</p>
       ) : (
         <>
           <div
             role="group"
             aria-label="Silencings this map no longer holds"
-            className="flex flex-col gap-2"
+            className="ws-map-bands"
           >
-            <ul className="flex flex-col gap-2">
+            <ul className="ws-list">
               {shown.map((entry) => (
-                <Inset as="li" key={`${entry.decision_id}-${entry.computed_at}`}>
-                  <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                    <span className="text-xs text-text-muted">{entry.section}</span>
-                    <span className="truncate font-mono text-xs text-text-faint">
-                      {entry.spec_slug}
-                    </span>
-                    <span className="ml-auto text-xs text-text-faint">
+                <li className="ws-li ws-map-line" key={`${entry.decision_id}-${entry.computed_at}`}>
+                  <div className="ws-map-line-head">
+                    <span className="ws-map-line-section">{entry.section}</span>
+                    <span className="ws-map-line-slug">{entry.spec_slug}</span>
+                    <span className="ws-map-line-end">
                       <RelativeTime at={entry.computed_at} />
                     </span>
                   </div>
-                  <p className="max-w-prose text-sm text-text">{entry.text}</p>
-                  <p className="max-w-prose text-sm text-text">{entry.reason}</p>
+                  <p className="ws-map-text">{entry.text}</p>
+                  <p className="ws-map-text">{entry.reason}</p>
                   {/*
                     `false`, and stated rather than read off a field, because the field is gone from
                     this payload and its absence is the correction: `unreadable_flag` may only ever
@@ -631,20 +641,20 @@ function Record({
                   <Whose model={entry.model} machineWritten={false} />
                   {entry.retired ? (
                     <p
-                      className="text-xs text-text-muted"
+                      className="ws-map-note"
                       title="The silencing is kept: a record deleted by its own subject is not one."
                     >
                       Retired: no longer in the map.
                     </p>
                   ) : null}
-                </Inset>
+                </li>
               ))}
             </ul>
           </div>
           {hidden > 0 ? <Hidden count={hidden} /> : null}
         </>
       )}
-    </div>
+    </Panel>
   );
 }
 
@@ -694,11 +704,11 @@ function Banded({
   }
 
   return (
-    <div role="group" aria-label={label} className="flex flex-col gap-3">
+    <div role="group" aria-label={label} className="ws-map-bands">
       {bands.map((band) => (
-        <div key={band.key} className="flex flex-col gap-2">
+        <div key={band.key} className="ws-map-band">
           <BandSentence age={band.age} count={band.rows.length} window={recency.window} />
-          <ul className="flex flex-col gap-2">
+          <ul className="ws-list">
             {band.rows.map((pair) => (
               <Line key={pair.row.decision_id} pair={pair}>
                 {children?.(pair)}
@@ -713,7 +723,7 @@ function Banded({
 
 /** What one band of equal recency is, in the words that fact deserves. */
 function BandSentence({ age, count, window }: { age: Age; count: number; window: number | null }) {
-  const style = "max-w-prose text-xs text-text-faint";
+  const style = "ws-map-band-head";
 
   if (age.state === "moved") {
     const at = new Date(age.at * 1000).toISOString();
@@ -786,27 +796,27 @@ function Line({ pair, children }: { pair: Judged; children?: ReactNode }) {
   const { row, held } = pair;
 
   return (
-    <Inset as="li">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <span className="text-xs text-text-muted">{row.section}</span>
-        <span className="truncate font-mono text-xs text-text-faint">{row.spec_slug}</span>
-        <span className="ml-auto text-xs text-text-faint">
+    <li className="ws-li ws-map-line">
+      <div className="ws-map-line-head">
+        <span className="ws-map-line-section">{row.section}</span>
+        <span className="ws-map-line-slug">{row.spec_slug}</span>
+        <span className="ws-map-line-end">
           <RelativeTime at={held.computed_at} />
         </span>
       </div>
-      <p className="max-w-prose text-sm text-text">{row.text}</p>
-      <p className="max-w-prose text-sm text-text">{held.reason}</p>
+      <p className="ws-map-text">{row.text}</p>
+      <p className="ws-map-text">{held.reason}</p>
       <Whose model={held.model} machineWritten={held.machine_written} />
       {held.checked ? null : (
         <p
-          className="text-xs text-text-muted"
+          className="ws-map-note"
           title="Git would not say what the anchor code is, so this neither still stands nor has expired. It is kept because dropping it would read as nobody ever having looked."
         >
           Could not re-check this judgement.
         </p>
       )}
       {children}
-    </Inset>
+    </li>
   );
 }
 
@@ -831,14 +841,14 @@ function Whose({ model, machineWritten }: { model: string; machineWritten: boole
   if (machineWritten) {
     return (
       <p
-        className="text-xs text-text-muted"
+        className="ws-map-note"
         title={`The ${model} brain answered and nobody could read the answer, so this flag records that. The sentence above is a note about a failure, not an opinion about your code.`}
       >
         Written by NucleOS, not by a model.
       </p>
     );
   }
-  return <p className="text-xs text-text-faint">Said by the {model} brain.</p>;
+  return <p className="ws-map-note">Said by the {model} brain.</p>;
 }
 
 /**
@@ -849,7 +859,7 @@ function Whose({ model, machineWritten }: { model: string; machineWritten: boole
  */
 function Hidden({ count }: { count: number }) {
   return (
-    <p className="text-xs text-text-faint" title="The count above is the whole pile.">
+    <p className="ws-map-more" title="The count above is the whole pile.">
       {count} more not shown.
     </p>
   );
