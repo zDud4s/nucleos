@@ -3,10 +3,12 @@
 //! An area row is never judged by the project green-rate thresholds: the exam credits it, and this
 //! sweep only withdraws rows that never got examined or never proved themselves in time.
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-use super::{EXAM_WAIT_MAX_DAYS, in_flight};
+use super::{EXAM_WAIT_MAX_DAYS, REAL_USE_RECUR, in_flight};
 use crate::knowledge::{TRIAL_IDLE_RUNS, TRIAL_MAX_DAYS, expire_trial};
 
 /// Runs of the area's agents (any project, any team) created after `since`. Exam runs write neither
@@ -29,6 +31,91 @@ pub async fn area_runs_since(pool: &SqlitePool, area: &str, since: &str) -> sqlx
     .await
 }
 
+/// Distinct runs of the area's agents that showed `knowledge_id` after it entered trial and carried
+/// `signature`: a failed gate whose output fingerprints to it, or, for `refused:<kind>`, an action of
+/// that kind the owner rejected. Several equal failures inside one run count once.
+pub async fn recurrences(pool: &SqlitePool, knowledge_id: i64, area: &str, signature: &str) -> sqlx::Result<i64> {
+    let started: Option<String> = sqlx::query_scalar("SELECT trial_started_at FROM knowledge WHERE id = ?")
+        .bind(knowledge_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+    let Some(started) = started else {
+        return Ok(0);
+    };
+    let mut runs: BTreeSet<i64> = BTreeSet::new();
+    if let Some(kind) = signature.strip_prefix("refused:") {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT ti.run_id FROM team_actions ta
+               JOIN team_items ti ON ti.team_run_id = ta.team_run_id AND ti.ordinal = ta.ordinal
+               JOIN agents a ON a.id = ti.agent_id
+               JOIN run_knowledge rk ON rk.run_id = ti.run_id AND rk.knowledge_id = ? AND rk.shown = 1 AND rk.at > ?
+              WHERE a.area = ? AND ta.error = 'rejected' AND ta.kind = ? AND ti.run_id IS NOT NULL",
+        )
+        .bind(knowledge_id)
+        .bind(&started)
+        .bind(area)
+        .bind(kind)
+        .fetch_all(pool)
+        .await?;
+        runs.extend(ids);
+    } else {
+        let candidates: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT r.id, r.gate_output FROM runs r
+               JOIN run_knowledge rk ON rk.run_id = r.id AND rk.knowledge_id = ? AND rk.shown = 1 AND rk.at > ?
+              WHERE r.gate_status IN ('failed', 'errored') AND r.gate_output IS NOT NULL
+                AND (r.id IN (SELECT ti.run_id FROM team_items ti
+                                JOIN agents a ON a.id = ti.agent_id
+                               WHERE a.area = ? AND ti.run_id IS NOT NULL)
+                     OR r.id IN (SELECT l.run_id FROM run_loadout l
+                                   JOIN agents a ON a.id = l.agent_id
+                                  WHERE a.area = ?))",
+        )
+        .bind(knowledge_id)
+        .bind(&started)
+        .bind(area)
+        .bind(area)
+        .fetch_all(pool)
+        .await?;
+        for (id, output) in candidates {
+            if crate::knowledge::failure_signature(&output).is_some_and(|found| found.fingerprint == signature) {
+                runs.insert(id);
+            }
+        }
+    }
+    Ok(runs.len() as i64)
+}
+
+/// Expires the area's trial rows whose target failure kept recurring in runs that showed them (R7.6).
+/// Real use only ever withdraws: it never writes `trial = 0`, however green the runs are.
+pub async fn demote_by_real_use(pool: &SqlitePool, area: &str, now: DateTime<Utc>) -> sqlx::Result<usize> {
+    let now_text = now.to_rfc3339();
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, gate_signature FROM knowledge
+          WHERE scope_kind = 'area' AND scope_id = ? AND status = 'active' AND trial = 1
+            AND gate_signature IS NOT NULL
+          ORDER BY id",
+    )
+    .bind(area)
+    .fetch_all(pool)
+    .await?;
+    let mut expired = 0;
+    for (id, signature) in rows {
+        if recurrences(pool, id, area, &signature).await? >= REAL_USE_RECUR
+            && expire_trial(
+                pool,
+                id,
+                &now_text,
+                "trial: target failure kept recurring in runs that showed it",
+            )
+            .await?
+        {
+            expired += 1;
+        }
+    }
+    Ok(expired)
+}
+
 /// Withdraws overdue area trial rows, across every area, and returns how many it expired. Per row, in
 /// order: an in-flight row never shown in `TRIAL_IDLE_RUNS` area runs; an in-flight row older than
 /// `TRIAL_MAX_DAYS`; a waiting row older than `EXAM_WAIT_MAX_DAYS`. Age counts from `trial_started_at`.
@@ -36,6 +123,7 @@ pub async fn expire_area_trials(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::
     let now_text = now.to_rfc3339();
     let mut expired = 0;
     for area in crate::area::list_areas(pool).await? {
+        expired += demote_by_real_use(pool, &area.slug, now).await?;
         let flying = in_flight(pool, &area.slug).await?;
         let trials: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
             "SELECT id, shown_count, trial_started_at FROM knowledge
