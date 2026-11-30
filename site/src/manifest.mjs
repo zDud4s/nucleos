@@ -41,6 +41,6 @@ export function slugFor(id) {
 /** Sidebar link items of a section: its index page, then the manifest pages in manifest order. */
 export function sidebarItems(section) {
   return [`${section}/index`, ...entries.filter((e) => e.section === section).map((e) => e.id)].map(
-    (slug) => ({ slug }),
+    (slug) => (slug.endsWith("/index") ? { slug, label: "Introduction" } : { slug }),
   );
 }

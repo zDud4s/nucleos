@@ -10,3 +10,10 @@ for (const section of ["use", "develop"]) {
     assert.ok(items.length > 1);
   });
 }
+test("the section index entries are labelled so they do not repeat the group name", () => {
+  for (const section of ["use", "develop"]) {
+    const [first, ...rest] = sidebarItems(section);
+    assert.equal(first.label, "Introduction");
+    assert.ok(rest.every((i) => i.label === undefined));
+  }
+});

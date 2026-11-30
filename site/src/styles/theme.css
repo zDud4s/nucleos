@@ -101,6 +101,8 @@ h6 {
   border-bottom: var(--hairline) solid var(--border-row);
 }
 
+html:root .sl-markdown-content > :first-child,
+html:root .sl-markdown-content > .sl-heading-wrapper:first-child > :is(h2, h3, h4),
 html:root .sl-markdown-content > .sl-heading-wrapper.level-h1:first-child + *,
 html:root .sl-markdown-content > .sl-heading-wrapper.level-h1:first-child + * > :is(h2, h3, h4) {
   margin-top: 0;
@@ -188,4 +190,20 @@ html:root .sl-markdown-content > .sl-heading-wrapper.level-h1:first-child + * > 
 .starlight-aside__content {
   font-size: var(--text-base);
   line-height: var(--leading-normal);
+}
+
+/* Narrow screens: the table keeps the column width and breaks long paths instead of overflowing. */
+@media (max-width: 50rem) {
+  .sl-markdown-content table {
+    table-layout: fixed;
+  }
+
+  .sl-markdown-content :is(th, td) {
+    padding-inline: var(--space-2);
+    overflow-wrap: anywhere;
+  }
+
+  .sl-markdown-content td:first-child code {
+    overflow-wrap: anywhere;
+  }
 }
