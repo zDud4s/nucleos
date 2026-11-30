@@ -31,21 +31,51 @@ HISTORY = re.compile(
     r"|\b(?:spec|step) S\d{1,2}\b|\bS\d{1,2}\b(?=\s*(?:[:)\-–]|$))"
 )
 QUOTED = re.compile(r'"[^"\n]*"')
+RAW_OPEN = re.compile(r'b?r(#*)"')
 
 
-def comment_segments(line, in_block, quotes):
-    """`(comment text pieces, still inside a block comment)` for one source line."""
+def rust_char_len(line, i):
+    """Length of a char literal starting at the `'` at `i`, or 0 when it is a lifetime."""
+    if line.startswith("\\", i + 1):
+        end = line.find("'", i + 3, i + 12)
+        return 0 if end < 0 else end + 1 - i
+    return 3 if line.startswith("'", i + 2) else 0
+
+
+def comment_segments(line, state, rust):
+    """`(comment text pieces, state)` for one source line.
+
+    `state` carries what spans lines: None, "block" (`/* */`), "dq" (a Rust string), "tpl" (a Go raw
+    or TS template string) or ("raw", hashes) (a Rust raw string). String bodies are skipped.
+    """
     pieces = []
     i = 0
-    quote = None
-    while i < len(line):
-        if in_block:
+    n = len(line)
+    quote = None  # a single-line string opened on this line
+    while i < n:
+        if state == "block":
             end = line.find("*/", i)
             pieces.append(line[i:] if end < 0 else line[i:end])
             if end < 0:
-                return pieces, True
-            in_block = False
+                return pieces, state
+            state = None
             i = end + 2
+            continue
+        if state is not None:
+            if isinstance(state, tuple):
+                end = line.find('"' + "#" * state[1], i)
+                if end < 0:
+                    return pieces, state
+                i = end + 1 + state[1]
+                state = None
+                continue
+            close = '"' if state == "dq" else "`"
+            while i < n and line[i] != close:
+                i += 2 if line[i] == "\\" else 1
+            if i >= n:
+                return pieces, state
+            state = None
+            i += 1
             continue
         ch = line[i]
         if quote:
@@ -54,27 +84,41 @@ def comment_segments(line, in_block, quotes):
                 continue
             if ch == quote:
                 quote = None
-        elif ch in quotes:
+        elif rust and ch in "rb" and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+            m = RAW_OPEN.match(line, i)
+            if m:
+                state = ("raw", len(m.group(1)))
+                i = m.end()
+                continue
+        elif ch == '"':
+            if rust:
+                state = "dq"
+            else:
+                quote = ch
+        elif ch == "'":
+            if rust:
+                i += max(rust_char_len(line, i), 1)
+                continue
             quote = ch
+        elif ch == "`" and not rust:
+            state = "tpl"
         elif line.startswith("//", i):
             pieces.append(line[i + 2 :])
-            return pieces, False
+            return pieces, state
         elif line.startswith("/*", i):
-            in_block = True
+            state = "block"
             i += 2
             continue
         i += 1
-    return pieces, in_block
+    return pieces, state
 
 
 def count_text(text, suffix):
-    quotes = '"' if suffix == ".rs" else "\"'`"
+    rust = suffix == ".rs"
     count = 0
-    in_block = False
+    state = None
     for line in text.split("\n"):
-        if not in_block and "/*" not in line and ("//" not in line or not HISTORY.search(line)):
-            continue  # cheap pre-filter: no comment can start, or nothing in the line can match
-        pieces, in_block = comment_segments(line.rstrip("\r"), in_block, quotes)
+        pieces, state = comment_segments(line.rstrip("\r"), state, rust)
         if not pieces or EXEMPT in line:
             continue
         unquoted = QUOTED.sub(" ", " ".join(pieces))

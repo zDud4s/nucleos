@@ -80,6 +80,31 @@ class Counting(unittest.TestCase):
         self.assertEqual(self.count('// the spec says "it is no longer needed"\n'), 0)
         self.assertEqual(self.count('// "no longer" and no longer\n'), 1)
 
+    def test_comment_markers_inside_strings_are_not_comments(self):
+        self.assertEqual(self.count('let u = "http://x"; let v = "no longer";\nlet w = "// no longer";\n'), 0)
+        self.assertEqual(self.count('const u = "//no longer";\n', "a.ts"), 0)
+        self.assertEqual(self.count("const u = 'a // no longer';\n", "a.ts"), 0)
+        self.assertEqual(self.count('let s = "/* no longer */";\n'), 0)
+        self.assertEqual(self.count('let s = "x\\" // no longer";\n'), 0)
+
+    def test_template_literals_span_lines(self):
+        self.assertEqual(self.count("const u = `//${x}\n// no longer\n`;\n", "a.ts"), 0)
+        self.assertEqual(self.count("const u = `a\n//${x} 2026-01-02\n`; // no longer\n", "a.ts"), 1)
+        self.assertEqual(self.count("let s = `raw\n// no longer\n`\n", "a.go"), 0)
+
+    def test_rust_lifetimes_chars_and_raw_strings(self):
+        self.assertEqual(self.count("fn f<'a>(x: &'a str) {} // no longer\n"), 1)
+        self.assertEqual(self.count("let c = '/'; // no longer\n"), 1)
+        self.assertEqual(self.count("let c = '\''; // no longer\n"), 1)
+        self.assertEqual(self.count('let r = r"// no longer";\n'), 0)
+        self.assertEqual(self.count('let r = r#"a "// no longer" b"#; // S1\n'), 1)
+        self.assertEqual(self.count('let r = r#"\n// no longer\n"#;\n'), 0)
+        self.assertEqual(self.count('let r = "a\n// no longer\n";\n'), 0)
+
+    def test_a_comment_after_a_string_still_counts(self):
+        self.assertEqual(self.count('let u = "http://x"; // no longer\n'), 1)
+        self.assertEqual(self.count("const u = `a`; // no longer\n", "a.ts"), 1)
+
     def test_ts_and_go_files_are_read_and_others_are_not(self):
         self.assertEqual(self.count("// no longer\n", "a.go"), 1)
         self.assertEqual(self.count("// no longer\n", "a.tsx"), 1)

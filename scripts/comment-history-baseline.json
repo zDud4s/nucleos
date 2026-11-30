@@ -509,7 +509,7 @@
   "shell/src/pages/AutopilotResolve.tsx": 1,
   "shell/src/pages/Calendar.tsx": 1,
   "shell/src/pages/ChannelsView.tsx": 1,
-  "shell/src/pages/Chats.test.tsx": 15,
+  "shell/src/pages/Chats.test.tsx": 5,
   "shell/src/pages/Chats.tsx": 23,
   "shell/src/pages/Contacts.test.tsx": 2,
   "shell/src/pages/Council.test.tsx": 4,
