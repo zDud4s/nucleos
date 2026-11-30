@@ -248,6 +248,27 @@ class MutexBusy(TimeoutError):
     """The mutex stayed held by a live owner: contention, not a broker bug."""
 
 
+class MutexUnwritable(Exception):
+    """The state dir refuses `mkdir .mutex` and nothing is there (read-only sandbox): not
+    contention. Deliberately not a TimeoutError, so callers fail open instead of reporting busy."""
+
+
+# Consecutive PermissionErrors with no mutex path before the dir counts as unwritable. A pending
+# delete (Windows) clears within a few polls; a read-only dir never does.
+MUTEX_UNWRITABLE_AFTER = 5
+
+
+def _path_present(path: Path) -> bool:
+    """True unless the path is definitely absent (a pending delete answers access-denied)."""
+    try:
+        os.stat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
 class Mutex:
     """`mkdir $DIR/.mutex` plus an `owner` file. Stale when the owner is dead (or unreadable
     for over 5 s; age alone never condemns a live owner), or when the owner is this very process and it does not hold it; a stale one is
@@ -350,6 +371,7 @@ class Mutex:
         hard_cap = t0 + self.timeout * MUTEX_WAIT_CAP_X
         min_attempts = max(1, int(self.timeout / MUTEX_POLL_S * MUTEX_MIN_ATTEMPTS_FRAC))
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        perm_streak = 0
         while True:
             try:
                 self.path.mkdir()
@@ -359,8 +381,16 @@ class Mutex:
                 # with "access denied", not "exists".
                 if isinstance(exc, PermissionError):
                     self.n_perm += 1
+                    # Denied while nothing is there: the dir is unwritable, not contended.
+                    perm_streak = 0 if _path_present(self.path) else perm_streak + 1
+                    if perm_streak >= MUTEX_UNWRITABLE_AFTER:
+                        sys.stderr.write(
+                            f"heavy: state dir {self.path.parent} is not writable; "
+                            "running unbrokered\n")
+                        raise MutexUnwritable(f"cannot create {self.path}") from exc
                 else:
                     self.n_exists += 1
+                    perm_streak = 0
                 if self._stale() and self._break_stale():
                     continue
                 now = time.time()
