@@ -210,6 +210,23 @@ pub async fn node_gate(
         if let Some(inner) = inner {
             tool_input["command"] = Value::String(inner);
         }
+        // Codex cannot rewrite a command, so it types the run wrapper itself; the gate judges the
+        // command behind it. Any missing path leaves the line as it is (and so refused).
+        let behind_wrapper = tool_input
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(|cmd| {
+                let exe = std::env::current_exe().ok()?;
+                let data = crate::daemon_client::data_dir()?;
+                crate::engines::adapters::engine_facts::unwrapped_filter_run(
+                    cmd,
+                    &exe,
+                    &data.join(crate::execution::output_filter::RUN_OUTPUT_DIR),
+                )
+            });
+        if let Some(inner) = behind_wrapper {
+            tool_input["command"] = Value::String(inner);
+        }
     }
     // Codex's `apply_patch` is a write of the files its headers name: each one is judged as the
     // `Write` or `Edit` it amounts to, so the owned-file guards apply to it as they do to Claude's
