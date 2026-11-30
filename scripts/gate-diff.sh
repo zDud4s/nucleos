@@ -61,20 +61,23 @@ if mb="$(git merge-base HEAD "$base" 2>/dev/null)" && [ -n "$mb" ]; then
       # nucleos.tests.yaml (`tests.groups`) is the source of truth for this path -> target list;
       # keep this case in step with it. First match wins, so a path in two groups uses add twice.
       core/hooks/*|core/assets/nucleos-dev/scripts/*) add core "$p"; add hooks "$p" ;;
+      # comment_history.py (in `hooks`) scans core, sidecars and shell sources, so any of them selects it.
       # Two manifest sources of the docs site live under core/: the site's build and its link check
       # read them, so they gate shell as well.
-      core/MODULE_MAP.md|core/AGENTS.md) add core "$p"; add shell "$p" ;;
-      core/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|.config/*|.nucleos/flows.yaml) add core "$p" ;;
-      sidecars/*|scripts/build-sidecars.sh) add sidecars "$p" ;;
+      core/MODULE_MAP.md|core/AGENTS.md) add core "$p"; add shell "$p"; add hooks "$p" ;;
+      core/*) add core "$p"; add hooks "$p" ;;
+      Cargo.toml|Cargo.lock|rust-toolchain.toml|.config/*|.nucleos/flows.yaml) add core "$p" ;;
+      sidecars/*) add sidecars "$p"; add hooks "$p" ;;
+      scripts/build-sidecars.sh) add sidecars "$p" ;;
       # src-tauri does not path-depend on core and is outside the cargo workspace, so a core change
       # never reaches it. shell/package.json and the lockfile only feed the frontend (tsc, vitest,
       # csp): src-tauri embeds the BUILT dist, which the gate takes as given, so they select shell.
-      shell/src-tauri/*) add tauri "$p"; add shell "$p" ;;
-      shell/*) add shell "$p" ;;
+      shell/src-tauri/*) add tauri "$p"; add shell "$p"; add hooks "$p" ;;
+      shell/*) add shell "$p"; add hooks "$p" ;;
       scripts/csp-gate.mjs) add shell "$p" ;;
       # The docs site (site/), its pages and the files its manifest reads in place; `gates.sh shell`
       # builds and tests it. The reference verifier gates both shell and hooks (it has unit tests).
-      site/*|docs/index.md|docs/use/*|docs/develop/*|README.md|REMOTE_ACCESS.md|PLATFORM_SUPPORT.md|THREAT_MODEL.md|CONTRIBUTING.md|RELEASING.md) add shell "$p" ;;
+      site/*|docs/index.md|docs/use/*|docs/develop/*|README.md|REMOTE_ACCESS.md|PLATFORM_SUPPORT.md|THREAT_MODEL.md|CONTRIBUTING.md|RELEASING.md) add shell "$p"; add hooks "$p" ;;
       scripts/docs_refs.py) add shell "$p"; add hooks "$p" ;;
       scripts/comment_history.py|scripts/comment-history-baseline.json) add hooks "$p" ;;
       .claude/hooks/*|scripts/test-*.py|scripts/refresh-models.py|scripts/run-daemon.ps1|VERSION|scripts/bump-version.py|scripts/release-manifest.py|scripts/install.ps1|scripts/install.sh)

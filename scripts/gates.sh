@@ -641,8 +641,7 @@ if [ "$target" = shell ] || [ "$target" = all ]; then
     run "shell: stage docs" shell node --test scripts/stage-docs.test.mjs
     if [ ! -d site/node_modules ]; then
       echo "site/node_modules missing — run (cd site && npm ci) first" >&2
-      failures="$failures  site: deps not installed"$'
-'
+      failures="$failures  site: deps not installed"$'\n'
     else
       run "site: build"      site npm run build
       run "site: test"       site npm test

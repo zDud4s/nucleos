@@ -31,17 +31,33 @@ tests:
       paths: [sidecars/, scripts/build-sidecars.sh]
       command: bash scripts/gates.sh sidecars
     shell:
-      paths: [shell/, scripts/csp-gate.mjs]
+      paths: [shell/, scripts/csp-gate.mjs, site/, docs/use/, docs/develop/, docs/index.md, scripts/docs_refs.py, README.md, REMOTE_ACCESS.md, PLATFORM_SUPPORT.md, THREAT_MODEL.md, CONTRIBUTING.md, RELEASING.md, core/MODULE_MAP.md, core/AGENTS.md]
       command: bash scripts/gates.sh shell
     tauri:
       paths: [shell/src-tauri/]
       command: bash scripts/gates.sh tauri
     hooks:
       paths:
-        - core/hooks/
+        - core/
+        - sidecars/
+        - shell/
+        - docs/use/
+        - docs/develop/
+        - docs/index.md
+        - README.md
+        - REMOTE_ACCESS.md
+        - PLATFORM_SUPPORT.md
+        - THREAT_MODEL.md
+        - CONTRIBUTING.md
+        - RELEASING.md
         # A byte copy of core/hooks/ask_daemon.py, held equal by test-hook-filter.py.
         - .claude/hooks/ask_daemon.py
         - scripts/test-hook-filter.py
+        - scripts/docs_refs.py
+        - scripts/test-docs-refs.py
+        - scripts/comment_history.py
+        - scripts/comment-history-baseline.json
+        - scripts/test-comment-history.py
         - scripts/test-conductor-hook.py
         - scripts/test-agent-model-hook.py
         - scripts/test-generated-context-hook.py
