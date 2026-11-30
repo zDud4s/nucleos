@@ -1,5 +1,4 @@
-//! The outbound queue with leases (flow F, Anexo D D.10) and the adapter routes that read and
-//! acknowledge it (RB).
+//! The outbound queue with leases and the adapter routes that read and acknowledge it.
 
 mod ack;
 mod degrade;
@@ -26,7 +25,7 @@ use super::{contract_error, own_channel};
 use crate::auth::Scope;
 use crate::state::AppState;
 
-/// A notification not delivered within this long fails with reason `expired` (section 7.4).
+/// A notification not delivered within this long fails with reason `expired`.
 pub const NOTIFICATION_TTL: Duration = Duration::seconds(24 * 60 * 60);
 /// An `answer_action` is only useful while the platform still accepts the callback answer.
 const ANSWER_ACTION_TTL: Duration = Duration::seconds(60);
@@ -293,7 +292,7 @@ pub fn wake(state: &AppState, channel: &str) {
     state.channels.outbox.waiter(channel).notify_waiters();
 }
 
-/// Stable name for B.8 callers (`replies.rs`, `post_system`, hello): same as [`wake`].
+/// Stable name for callers (`replies.rs`, `post_system`, hello): same as [`wake`].
 pub fn wake_channel(state: &AppState, channel: &str) {
     wake(state, channel);
 }
@@ -423,10 +422,10 @@ pub async fn counts(pool: &SqlitePool, channel: &str) -> sqlx::Result<registry::
     Ok(counts)
 }
 
-/// The longest an adapter may park one poll (section 6.1).
+/// The longest an adapter may park one poll.
 const MAX_WAIT_SECS: u64 = 30;
 
-/// Routes of D.10.2, literal paths (no `nest`) so `map::seam` can read them.
+/// The outbox routes, literal paths (no `nest`) so `map::seam` can read them.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/channels/{channel}/outbox", get(get_outbox))
@@ -462,7 +461,7 @@ struct PollQuery {
     wait: Option<u64>,
 }
 
-/// `GET /channels/{channel}/outbox?wait=` (section 6.1).
+/// `GET /channels/{channel}/outbox?wait=`.
 async fn get_outbox(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
@@ -502,8 +501,8 @@ fn ack_of(body: contract::AckBody) -> Option<contract::Ack> {
 // A non-numeric `{id}` never reaches the handlers below: the `Path<(String, i64)>` extractor
 // refuses it with axum's default 400 (and an id that parses but does not exist is a 404).
 
-/// `POST /channels/{channel}/outbox/{id}/ack` (section 6.2). An `ok` without `platform_refs` is a
-/// success like any other (owner decision Q5): the row is `done`, nothing is retried.
+/// `POST /channels/{channel}/outbox/{id}/ack`. An `ok` without `platform_refs` is a
+/// success like any other: the row is `done`, nothing is retried.
 async fn post_ack(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
@@ -535,7 +534,7 @@ async fn post_ack(
     }
 }
 
-/// `POST /channels/{channel}/outbox/{id}/renew` (section 6.1). The body is optional: contract 1.2
+/// `POST /channels/{channel}/outbox/{id}/renew`. The body is optional: contract 1.2
 /// adapters send `{"generation": n}`, older ones nothing (an empty body renews without the check).
 async fn post_renew(
     State(state): State<AppState>,
@@ -617,7 +616,7 @@ impl Waiters {
     }
 }
 
-/// `hello` (section 5.1): every `leased` row of the channel goes back to `pending`. `attempts`
+/// `hello`: every `leased` row of the channel goes back to `pending`. `attempts`
 /// is left alone: it counts deliveries and was already incremented when the row was leased.
 pub async fn release_all(pool: &SqlitePool, channel: &str) -> sqlx::Result<u64> {
     let released = sqlx::query(
@@ -1347,7 +1346,7 @@ mod tests {
         );
     }
 
-    // ---- the routes (RB) ------------------------------------------------------------------
+    // ---- the routes ------------------------------------------------------------------
 
     /// The channel routes behind the real token middleware.
     fn app(st: &AppState) -> Router {
@@ -1500,7 +1499,7 @@ mod tests {
 
     #[tokio::test]
     async fn route_ack_ok_without_platform_refs_is_done() {
-        // Q5: a `send` acknowledged `ok` with no refs is a success; nothing is retried.
+        // A `send` acknowledged `ok` with no refs is a success; nothing is retried.
         let st = crate::channels::testkit::state().await;
         let token = fake_key(&st).await;
         let id = leased(&st, &token).await;

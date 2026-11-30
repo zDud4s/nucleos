@@ -269,7 +269,7 @@ async fn port_a_failing_daemon_is_reported_rather_than_retried_locally() {
 
 #[tokio::test]
 async fn port_silence_from_the_daemon_says_nothing_was_heard() {
-    // v1 said "nothing was heard"; the core refuses the audio part like any unusable one.
+    // The core refuses the audio part like any unusable one.
     let transcriber = Arc::new(FakeTranscriber::returning("   "));
     let input = hear(&transcriber).await;
     assert_eq!(input.refused, vec!["audio".to_owned()]);
