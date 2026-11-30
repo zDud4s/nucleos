@@ -148,12 +148,10 @@ func quotaHandler(
 
 // onTheWire gives every provider an empty window list where it has none, so it is sent as `[]`.
 //
-// encoding/json writes a nil slice as null, and reading.Unavailable — every provider that could not
-// be read — leaves Windows nil. The núcleo decodes the field as a list, and a null there failed its
-// whole decode: one rate-limited provider made the other one's live figures read as last-known
-// (2026-09-24, while the usage endpoint answered 429). Done here, once, because this is the one
-// place every reader's answer passes through on its way out, and before the answer is cached so a
-// cache hit carries the same bytes as the fresh read that filled it.
+// encoding/json writes a nil slice as null, and reading.Unavailable leaves Windows nil. The núcleo
+// decodes the field as a list, and a null failed its whole decode, making the other provider's live
+// figures read as last-known. Done here, once, before the answer is cached, so a cache hit carries
+// the same bytes as the fresh read.
 func onTheWire(providers []reading.Provider) []reading.Provider {
 	for i := range providers {
 		if providers[i].Windows == nil {
