@@ -199,7 +199,7 @@ fn the_harness_deletes_the_tests_before_running_the_candidate() {
 
 #[test]
 fn the_harness_budget_fits_inside_the_outer_timeout() {
-    assert!(HARNESS_BUDGET_SECS + 5 <= CODING_TASK_TIMEOUT_SECS);
+    const { assert!(HARNESS_BUDGET_SECS + 5 <= CODING_TASK_TIMEOUT_SECS) };
     let src = harness_source();
     assert!(src.contains(&format!("time.monotonic() + {HARNESS_BUDGET_SECS}")));
     assert!(src.contains("min(5, remaining)"));
@@ -1544,4 +1544,121 @@ async fn a_row_with_no_target_signature_is_never_demoted_by_real_use() {
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn a_recruited_area_with_only_a_user_agent_is_examined_by_it() {
+    let pool = crate::testdb::fresh_pool().await;
+    assert_eq!(exam_subject(&pool, "security").await.unwrap(), None);
+    seed_agent(&pool, "s2", Some("security"), "user").await;
+    seed_agent(&pool, "s1", Some("security"), "user").await;
+    seed_runs_for_agent(&pool, "s2", 2).await;
+    assert_eq!(
+        exam_subject(&pool, "security").await.unwrap().as_deref(),
+        Some("s2")
+    );
+}
+
+/// A failed team item of `agent` in team run `team_run`: its run failed with `stderr`, and showed `knowledge`.
+async fn seed_failed_team_item(
+    pool: &sqlx::SqlitePool,
+    agent: &str,
+    team_run: &str,
+    stderr: &str,
+    knowledge: i64,
+) {
+    sqlx::query(
+        "INSERT OR IGNORE INTO teams (id, name, mission, director_agent_id, max_rounds, max_parallel, created_at, updated_at)
+         VALUES ('team1', 'Team', 'm', ?, 3, 2, 't', 't')",
+    )
+    .bind(agent)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO team_runs (id, team_id, request, workspace, token, state, created_at, updated_at)
+         VALUES (?, 'team1', 'r', 'w', ?, 'done', 't', 't')",
+    )
+    .bind(team_run)
+    .bind(team_run)
+    .execute(pool)
+    .await
+    .unwrap();
+    let run_id = sqlx::query(
+        "INSERT INTO runs (prompt, status, created_at, stderr) VALUES ('p', 'failed', ?, ?)",
+    )
+    .bind(AFTER_START)
+    .bind(stderr)
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    sqlx::query(
+        "INSERT INTO team_items (team_run_id, ordinal, round, agent_id, description, state, run_id)
+         VALUES (?, 1, 1, ?, 'd', 'failed', ?)",
+    )
+    .bind(team_run)
+    .bind(agent)
+    .bind(run_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    show(pool, run_id, knowledge, true).await;
+}
+
+fn team_fail_fp() -> String {
+    let text = crate::distill::team::failure_text(None, Some(FAIL_OUTPUT));
+    crate::knowledge::failure_signature(&text)
+        .unwrap()
+        .fingerprint
+}
+
+#[tokio::test]
+async fn a_failed_team_item_recurrence_demotes_a_failure_derived_trial_row() {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_agent(&pool, "c1", Some("coding"), "package").await;
+    let k = trial_row_with_signature(&pool, "coding", "x", team_fail_fp()).await;
+    for n in 0..2 {
+        seed_failed_team_item(&pool, "c1", &format!("tr{n}"), FAIL_OUTPUT, k).await;
+    }
+    assert_eq!(
+        recurrences(&pool, k, "coding", &team_fail_fp())
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        demote_by_real_use(&pool, "coding", Utc::now())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(row_status(&pool, k).await, "expired");
+}
+
+#[tokio::test]
+async fn a_permanent_row_is_demoted_by_recurrence_too() {
+    let pool = crate::testdb::fresh_pool().await;
+    seed_agent(&pool, "c1", Some("coding"), "package").await;
+    let k = trial_row_with_signature(&pool, "coding", "x", fail_fp()).await;
+    // Promoted: permanent, no trial start; its age counts from `created_at`.
+    sqlx::query(
+        "UPDATE knowledge SET trial = 0, trial_started_at = NULL, created_at = ? WHERE id = ?",
+    )
+    .bind(TRIAL_START)
+    .bind(k)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let r = seed_agent_gate_run(&pool, "c1", "failed", FAIL_OUTPUT).await;
+        show(&pool, r, k, true).await;
+    }
+    assert_eq!(
+        demote_by_real_use(&pool, "coding", Utc::now())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(row_status(&pool, k).await, "reverted");
 }

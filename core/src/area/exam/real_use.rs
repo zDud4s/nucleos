@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
 use super::{EXAM_WAIT_MAX_DAYS, REAL_USE_RECUR, in_flight};
-use crate::knowledge::{TRIAL_IDLE_RUNS, TRIAL_MAX_DAYS, expire_trial};
+use crate::knowledge::{TRIAL_IDLE_RUNS, TRIAL_MAX_DAYS, expire_trial, revert};
 
 /// Runs of the area's agents (any project, any team) created after `since`. Exam runs write neither
 /// a `team_items` nor a `run_loadout` row, so they never count.
@@ -40,12 +40,13 @@ pub async fn recurrences(
     area: &str,
     signature: &str,
 ) -> sqlx::Result<i64> {
-    let started: Option<String> =
-        sqlx::query_scalar("SELECT trial_started_at FROM knowledge WHERE id = ?")
-            .bind(knowledge_id)
-            .fetch_optional(pool)
-            .await?
-            .flatten();
+    let started: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(trial_started_at, created_at) FROM knowledge WHERE id = ?",
+    )
+    .bind(knowledge_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
     let Some(started) = started else {
         return Ok(0);
     };
@@ -90,11 +91,34 @@ pub async fn recurrences(
                 runs.insert(id);
             }
         }
+        // Team runs have no gate: a failed team item is signed from its stderr and reply instead,
+        // the same way the team distiller fingerprints the row's `gate_signature`.
+        let team_failures: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT DISTINCT r.id, r.stdout, r.stderr FROM team_items ti
+               JOIN runs r ON r.id = ti.run_id
+               JOIN agents a ON a.id = ti.agent_id
+               JOIN run_knowledge rk ON rk.run_id = r.id AND rk.knowledge_id = ? AND rk.shown = 1 AND rk.at > ?
+              WHERE ti.state = 'failed' AND r.status = 'failed' AND a.area = ?",
+        )
+        .bind(knowledge_id)
+        .bind(&started)
+        .bind(area)
+        .fetch_all(pool)
+        .await?;
+        for (id, stdout, stderr) in team_failures {
+            let text = crate::distill::team::failure_text(stdout.as_deref(), stderr.as_deref());
+            if crate::knowledge::failure_signature(&text)
+                .is_some_and(|found| found.fingerprint == signature)
+            {
+                runs.insert(id);
+            }
+        }
     }
     Ok(runs.len() as i64)
 }
 
-/// Expires the area's trial rows whose target failure kept recurring in runs that showed them (R7.6).
+/// Withdraws the area's rows, trial or permanent, whose target failure kept recurring in runs that
+/// showed them (R7.6). A trial row expires; a permanent one is reverted, with the evidence as the note.
 /// Real use only ever withdraws: it never writes `trial = 0`, however green the runs are.
 pub async fn demote_by_real_use(
     pool: &SqlitePool,
@@ -102,9 +126,9 @@ pub async fn demote_by_real_use(
     now: DateTime<Utc>,
 ) -> sqlx::Result<usize> {
     let now_text = now.to_rfc3339();
-    let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT id, gate_signature FROM knowledge
-          WHERE scope_kind = 'area' AND scope_id = ? AND status = 'active' AND trial = 1
+    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT id, gate_signature, trial FROM knowledge
+          WHERE scope_kind = 'area' AND scope_id = ? AND status = 'active'
             AND gate_signature IS NOT NULL
           ORDER BY id",
     )
@@ -112,16 +136,27 @@ pub async fn demote_by_real_use(
     .fetch_all(pool)
     .await?;
     let mut expired = 0;
-    for (id, signature) in rows {
-        if recurrences(pool, id, area, &signature).await? >= REAL_USE_RECUR
-            && expire_trial(
+    for (id, signature, trial) in rows {
+        if recurrences(pool, id, area, &signature).await? < REAL_USE_RECUR {
+            continue;
+        }
+        let done = if trial == 1 {
+            expire_trial(
                 pool,
                 id,
                 &now_text,
                 "trial: target failure kept recurring in runs that showed it",
             )
             .await?
-        {
+        } else {
+            revert(
+                pool,
+                id,
+                "real use: target failure kept recurring in runs that showed it",
+            )
+            .await?
+        };
+        if done {
             expired += 1;
         }
     }
