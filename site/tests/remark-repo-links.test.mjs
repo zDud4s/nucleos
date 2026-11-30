@@ -72,3 +72,16 @@ test("slugs are set for manifest, use and develop sources", () => {
   assert.equal(run("docs/use/install.md", []).file.data.astro.frontmatter.slug, "use/install");
   assert.equal(run("docs/develop/index.md", []).file.data.astro.frontmatter.slug, "develop");
 });
+
+test("a link to a docs/use or docs/develop page stays on the site", () => {
+  const { tree } = run("README.md", [
+    {
+      type: "paragraph",
+      children: [link("docs/use/index.md"), link("docs/develop/guide.md#x"), link("docs/plans/a.md")],
+    },
+  ]);
+  assert.deepEqual(
+    tree.children[0].children.map((n) => n.url),
+    ["/docs/use/", "/docs/develop/guide/#x", `${REPO_URL}/blob/master/docs/plans/a.md`],
+  );
+});

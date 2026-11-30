@@ -44,8 +44,10 @@ function resolveLink(url, fromSource) {
   if (resolved.startsWith("..") || resolved === "") return null;
 
   const hit = bySource.get(resolved);
-  if (hit) {
-    const slash = hit.id === "index" ? "" : `${hit.id}/`;
+  const inDocsFolder = /^docs\/(use|develop)\/.+\.md$/.test(resolved);
+  if (hit || inDocsFolder) {
+    const slug = slugFor(hit ? hit.id : idFor(resolved));
+    const slash = slug === "/" ? "" : `${slug}/`;
     const hash = suffix.startsWith("#") ? suffix : "";
     return `${DOCS_BASE}/${slash}${hash}`;
   }
