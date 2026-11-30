@@ -16,7 +16,7 @@ import { ExclusionRequestSection } from "./waiting/ExclusionRequests";
 import { GitQueuePanel } from "./waiting/GitQueue";
 import "./waiting.css";
 
-// Hovering the rail link warms the shared count the page's headline starts from (#7). The
+// Hovering the rail link warms the shared count the page's headline starts from. The
 // per-queue lists are polled by their own hooks, which own their keys and shapes.
 registerPrefetcher("/waiting", (qc) =>
   qc.prefetchQuery({ queryKey: keys.waiting.count, queryFn: () => apiFetch("/waiting/count"), staleTime: 5_000 }),
@@ -172,7 +172,7 @@ export function Waiting() {
     .filter((section) => has(section.rows))
     .map((section) => ({ queue: section.queue, count: section.rows?.length ?? 0 }));
 
-  // Palette actions (#3/#4): jump to a queue that has something in it. The anchors are the same
+  // Palette actions: jump to a queue that has something in it. The anchors are the same
   // ones the index links use, so the move is a scroll and nothing else.
   const paletteGroup = useMemo(
     () => {
@@ -246,8 +246,7 @@ function WaitingIndex({ queues }: { queues: { queue: QueueText; count: number }[
  * needs is to be a fact and not a gap — "nothing has asked for browser access" alone reads as a
  * list that failed to load — so the names are one sentence. The reasoning behind each rides on
  * its name: a `Tip`, shown on hover, focus or press, closed by Escape, and read out as the
- * name's description. It was a disclosure under
- * the line, dropped at the owner's call (2026-10-09).
+ * name's description.
  */
 function NothingWaiting({ queues }: { queues: QueueText[] }) {
   if (queues.length === 0) return null;
@@ -277,9 +276,8 @@ function has(rows: unknown[] | undefined): boolean {
 /**
  * One derived sentence about the queue.
  *
- * Only decisions are counted, and only decisions are said. Records the night settled used to
- * ride along as "N to read and put away", which made a quiet morning with nine skipped items
- * read as a page with something on it; they are on the Autopilot page now.
+ * Only decisions are counted, and only decisions are said: records the night settled live on
+ * the Autopilot page, so a quiet morning does not read as a page with something on it.
  */
 function headlineFor(decisions: number | undefined): ReactNode {
   if (decisions === undefined) return undefined;
