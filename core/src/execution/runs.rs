@@ -10120,7 +10120,8 @@ tests:
         let hang_guard = std::time::Instant::now() + Duration::from_secs(60);
         while std::time::Instant::now() < hang_guard {
             let parsed = get_run_status(&app, created.id).await;
-            if parsed.session_id.is_some() {
+            // The row carries the pre-assigned id from its INSERT; wait for the runner's own.
+            if parsed.session_id.as_deref() == Some("fake-session-id") {
                 session_id = parsed.session_id;
                 break;
             }

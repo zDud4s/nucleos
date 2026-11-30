@@ -20,6 +20,7 @@ mod merge_scope;
 mod moot;
 mod parent_red;
 mod prefmt;
+mod prompt;
 mod refusal_store;
 mod skips;
 
@@ -31,6 +32,10 @@ use finished::{
 };
 use gate_retry::{GateRequest, GateRunner, MAX_ERRORED_RELEASES, Refusals, Retry};
 use moot::settle_moot;
+use prompt::resolution_prompt;
+
+/// The built-in tools a conflict-resolution run is denied (everything but the six it needs).
+pub(crate) use prompt::denied_tools as resolver_denied_tools;
 use std::ops::ControlFlow;
 
 /// The one-off startup pass of the tickets-despacho migration (S13), best-effort and idempotent: it
@@ -839,9 +844,11 @@ async fn launch_candidate(state: &AppState, candidate: &Candidate) -> ControlFlo
             }
         };
 
+    let facts = prompt::gather(&candidate.project_root, source.as_str(), target.as_str()).await;
     let prompt = resolution_prompt(
         source.as_str(),
         target.as_str(),
+        &facts,
         candidate.output_tail.as_deref(),
     );
     let attempts_before = candidate.resolution_attempts;
@@ -990,68 +997,6 @@ async fn ensure_attempt_spent(pool: &sqlx::SqlitePool, id: i64, before: i64) {
 
 /// How many times `ensure_attempt_spent` tries its write before giving up.
 const COUNT_WRITE_TRIES: u32 = 5;
-
-/// PURE: what the resolving agent is told.
-///
-/// **It describes a worktree that is already conflicted**, because it is — the daemon stages the
-/// merge before the agent exists. So the instructions are "resolve and commit", never "merge", and
-/// that is not a wording preference: a `git merge` from inside a session goes to the queue, and the
-/// queue is what refused this merge for conflicting. An agent told to merge would circle.
-///
-/// The prohibitions are the ones that produce a green result nobody read. `-X ours` and its family
-/// resolve every conflict instantly and correctly-looking, and half the work is gone; the reason
-/// they are named individually is that "resolve it properly" does not stop an agent that is out of
-/// ideas from reaching for one.
-fn resolution_prompt(source: &str, target: &str, output_tail: Option<&str>) -> String {
-    let mut prompt = format!(
-        "You are resolving a merge conflict that the version-control queue met and could not carry.\n\
-         \n\
-         The conflict is ALREADY STAGED in this worktree. The tree was created on {target} and \
-         {source} was merged into it half-way, so the conflicting files have git's markers in them \
-         right now and MERGE_HEAD is set. `git status` lists them.\n\
-         \n\
-         What to do:\n\
-         \n\
-         1. Resolve every conflicted file. Read both sides and keep what each of them was doing — a \
-         resolution's whole job is that neither side's work is lost.\n\
-         2. `git add` what you resolved and `git commit`. Committing on top of what is staged \
-         produces the merge commit by itself; you do not have to do anything special to get it.\n\
-         3. Stop. You do not land anything: once this run has finished, the daemon hands your merge \
-         commit to the queue itself, and the queue decides when it is published.\n\
-         \n\
-         Rules that are not negotiable:\n\
-         \n\
-         - Never `-X ours`, `-X theirs`, `git checkout --ours`, `git checkout --theirs`, or anything \
-         else that picks a side without you having read it. A green result that chose a side on its \
-         own is the failure this run exists to prevent, not a way out of it.\n\
-         - Do not rebase, squash, amend the merge away, or reset. The commit must keep BOTH parents. \
-         A tip with one parent is refused before anything is published, without its content being \
-         read at all — because a flattened resolution is exactly what looks perfect.\n\
-         - Do not merge, push, pull, or delete branches. Those go to the queue, and the queue is what \
-         asked you for this.\n\
-         - Never assign PATH, RUSTUP_HOME or CARGO_HOME, and do not go looking for tools. `cargo` and \
-         `git` are already on PATH; an assignment to one of those variables is held for a person to \
-         approve, and a resolution that stops there is one nobody gets the benefit of.\n\
-         - Resolve conflict markers with the Edit tool (or Write), never with a shell heredoc, \
-         `sed -i` or a script: a file edit is not a shell command and needs nobody's approval.\n\
-         - Run ONE simple shell command at a time. No `&&` chains, no `;` between commands, no pipes, no `$(...)` — the classifier \
-         holds compound shell, and nobody is awake to approve it: it is refused, and a resolution \
-         that stops there is one nobody gets the benefit of. This costs you a few extra calls and \
-         saves the whole run.\n\
-         - Before you commit, run `python scripts/check_invariants.py` as the final check, and fix \
-         what it reports.\n\
-         \n\
-         If the two sides genuinely cannot be reconciled — contradictory intent, not merely awkward \
-         — stop and say so instead of committing a guess. Leaving it for a person is a correct \
-         ending for this run.\n"
-    );
-    if let Some(tail) = output_tail.map(str::trim).filter(|tail| !tail.is_empty()) {
-        prompt.push_str(&format!(
-            "\nGit's own account of the conflict, from when the queue met it:\n\n{tail}\n"
-        ));
-    }
-    prompt
-}
 
 /// Whether the branch a worktree is asking to land was produced by a conflict resolver.
 ///
@@ -2204,7 +2149,12 @@ mod tests {
     /// of ideas from reaching for one.
     #[test]
     fn the_prompt_names_the_ways_a_resolution_can_look_right_and_still_be_wrong() {
-        let prompt = resolution_prompt("feat/x", "master", Some("CONFLICT (content): seed.txt"));
+        let prompt = resolution_prompt(
+            "feat/x",
+            "master",
+            &prompt::Facts::default(),
+            Some("CONFLICT (content): seed.txt"),
+        );
 
         for forbidden in ["-X ours", "-X theirs", "--ours", "--theirs"] {
             assert!(
@@ -2239,7 +2189,7 @@ mod tests {
     /// is as compound as a chain, and a prompt that names only some forms invites the others.
     #[test]
     fn the_prompt_forbids_every_form_of_shell_chaining() {
-        let prompt = resolution_prompt("feat/x", "master", None);
+        let prompt = resolution_prompt("feat/x", "master", &prompt::Facts::default(), None);
 
         for (form, what) in [
             ("`;`", "a semicolon between commands"),
@@ -2260,7 +2210,7 @@ mod tests {
     #[test]
     fn the_prompt_never_asks_the_agent_to_land_or_touch_path() {
         for output in [Some("CONFLICT (content): seed.txt"), None] {
-            let prompt = resolution_prompt("feat/x", "master", output);
+            let prompt = resolution_prompt("feat/x", "master", &prompt::Facts::default(), output);
             assert!(
                 !prompt.contains("--land"),
                 "the agent is not the one who lands: {prompt}"
@@ -3501,7 +3451,7 @@ mod tests {
     /// worth resolving — the conflict is in the branches, not in what git said about it.
     #[test]
     fn a_conflict_whose_output_has_aged_out_still_gets_a_prompt() {
-        let prompt = resolution_prompt("feat/x", "master", None);
+        let prompt = resolution_prompt("feat/x", "master", &prompt::Facts::default(), None);
         assert!(prompt.contains("ALREADY STAGED"));
         assert!(!prompt.contains("Git's own account"));
     }
