@@ -51,6 +51,7 @@ pub const NODE_ROUTES: &[(Method, &str)] = &[
 /// The two `/central` routes an owner device reaches: taking a project over on the daemon the owner
 /// is working on, and the folder its first-time clone would go into. Both act only on the daemon
 /// they hit. Every other `/central` route stays with the control token and a node device.
+/// `central` is in no device segment list, so these two entries are the only way in for a device.
 pub(super) const REMOTE_OWNER_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/central/projects/{uid}/take"),
     (Method::GET, "/central/clone-default"),

@@ -30,6 +30,8 @@ pub const SECRET_PREFIX: &str = "nos_";
 /// The marker goes in the SECRET half, never in front of the whole key, so the `<id>.` /
 /// `api:<name>.` / `team:<id>.` / `chat:<id>.` structure `resolve` splits on is untouched. The
 /// stored value is exactly this string, so verification compares secrets with or without the prefix.
+/// Keys minted before the prefix existed are stored bare and must keep resolving (see
+/// `keys_minted_before_the_prefix_still_resolve`).
 ///
 /// `kind` is a 2 to 8 letter lowercase family tag (`ctl`, `run`, `api`, ...), the shape
 /// `redact::nucleos_secrets` looks for. It is never parsed back; it only tells a reader what leaked.
@@ -605,7 +607,7 @@ const REMOTE_OWNER_SEGMENTS: &[&str] = &[
 /// First path segments no device reaches at any level, owner included, each with the reason. With
 /// [`REMOTE_OWNER_SEGMENTS`] they make up [`REMOTE_DENIED_SEGMENTS`] exactly (the guard test pins
 /// that). `chats`, `routes` and `team-recruits` are listed because the shell never calls them over
-/// the API.
+/// the API. `tasks` is the agent claim board; a device takes no part in it.
 #[cfg_attr(not(test), allow(dead_code))]
 const REMOTE_AGENT_ONLY_SEGMENTS: &[(&str, &str)] = &[
     (
@@ -5897,6 +5899,8 @@ mod tests {
     ///
     /// Membership, not a request: default-deny keeps it safe unless someone files it beside the
     /// `/projects/{id}/…` reads it shares a prefix with, on the `cat` reasoning above.
+    /// Do not fold the repo name into `ProjectSummary` or `branches` (both are read-only listed):
+    /// that would grant it by accident.
     #[test]
     fn the_repository_a_project_points_at_is_in_no_scope_table() {
         const REPO: &str = "/projects/{id}/github-repo";
@@ -5946,6 +5950,8 @@ mod tests {
     ///
     /// Membership, not a request: default-deny keeps it safe unless someone files a GET of
     /// constants in `READ_ONLY_ROUTES` because it plainly discloses nothing.
+    /// The list would give a holder the exact vocabulary to aim at the policy routes;
+    /// `GET /assistant/tools` is its twin and is in no table either.
     #[test]
     fn the_declarable_ops_catalogue_is_in_no_scope_table() {
         // `/vcs/declarable-ops` is the git twin, in no table for the same reason.

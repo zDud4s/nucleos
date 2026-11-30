@@ -10,6 +10,9 @@ use axum::http::Method;
 /// cooperative (the `PreToolUse` hook fires only if the run's working directory registers it, and
 /// a seat has none). With this key, `POST /runs` is 403 whatever the model decided.
 ///
+/// A seat gets its own key, not the control token: an orchestrator turn approves proposals as its
+/// job, a council only answers (reads only, never acts).
+///
 /// Every entry is a GET of the owner's own state, the content `mcp_tools::COUNCIL_TOOLS`
 /// advertises. `GET /vcs/requests/{id}/wait` is absent for the reason `READ_ONLY_ROUTES` gives.
 pub(super) const COUNCIL_ROUTES: &[(Method, &str)] = &[
@@ -17,7 +20,8 @@ pub(super) const COUNCIL_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/runs/{id}"),
     (Method::GET, "/proposals"),
     // Administrative for an API key but reachable here: this key is minted at startup and never
-    // leaves the daemon's own subprocesses.
+    // leaves the daemon's own subprocesses. A council is convened to answer about its own cost and
+    // whether autonomy is off, so it reads these two.
     (Method::GET, "/autopilot/budget"),
     (Method::GET, "/autopilot/kill"),
     // The public model catalogue, for `latest_models`: no owner data in it.
