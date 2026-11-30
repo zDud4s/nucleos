@@ -419,7 +419,23 @@ pub(super) fn launch_route(
     {
         pin.sandbox = Some("workspace-write");
     }
+    if kind == "root" {
+        make_root_writable(&mut route);
+    }
     Ok(route)
+}
+
+/// A tree root must write `.nucleos-root-report.md` in its worktree before `node_close`, so an
+/// unpinned root the router moves to Codex resolves to `workspace-write` too (ticket #432: a root
+/// left on Codex's own default ran read-only and could not). A pinned root already got its sandbox
+/// from `launch_route`; only the unpinned case needs the profile.
+fn make_root_writable(route: &mut crate::execution::runs::NodeLaunchRoute) {
+    if route.pin.is_none() {
+        route.codex_profile = Some(crate::models::route_advice::CodexProfile {
+            sandbox: "workspace-write",
+            web_search: None,
+        });
+    }
 }
 
 /// The runner of the node's latest run that recorded one (`runs.runner`); a run refused before it
@@ -899,6 +915,32 @@ mod tests {
         // The project's map pins when the launch names nothing.
         let project = launch_route(None, &leaf_map("codex"), "leaf").unwrap();
         assert_eq!(project.pin.map(|pin| pin.runner), Some(RunnerKind::Codex));
+    }
+
+    #[test]
+    fn a_root_on_codex_resolves_to_workspace_write() {
+        let all = RoleMap {
+            all: Some(crate::engines::choice::EngineSpec::Short(
+                "codex".to_owned(),
+            )),
+            ..RoleMap::default()
+        };
+        let root = launch_route(Some(&all), &RoleMap::default(), "root").unwrap();
+        assert_eq!(
+            root.pin.and_then(|pin| pin.sandbox),
+            Some("workspace-write")
+        );
+        let auto = launch_route(None, &RoleMap::default(), "root").unwrap();
+        assert_eq!(
+            auto.codex_profile.map(|profile| profile.sandbox),
+            Some("workspace-write")
+        );
+        // A pinned leaf is writable too (ticket #431).
+        let leaf = launch_route(Some(&all), &RoleMap::default(), "leaf").unwrap();
+        assert_eq!(
+            leaf.pin.and_then(|pin| pin.sandbox),
+            Some("workspace-write")
+        );
     }
 
     #[test]
