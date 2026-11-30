@@ -74,7 +74,7 @@ async fn daemon_main() -> std::process::ExitCode {
     }
 
     // The offline recovery commands (`--settings-reset`, `--settings-rollback`) are answered here and exit: they
-    // must not start a daemon, take the instance lock or open a port. See `settings_cli::dispatch`.
+    // must not start a daemon or open a port (they take the instance lock). See `settings_cli::dispatch`.
     if let Some(code) = settings_cli::dispatch(&std::env::args().collect::<Vec<_>>()).await {
         std::process::exit(code);
     }
@@ -144,6 +144,18 @@ async fn daemon_main() -> std::process::ExitCode {
         std::process::exit(supervise::EXIT_PORT_BUSY);
     }
 
+    // One process per data directory, whatever its port (`instance_lock`), taken before anything
+    // below writes. The wait covers a predecessor that is still exiting.
+    match instance_lock::InstanceLock::acquire_within(&data_dir, instance_lock::DAEMON_WAIT).await {
+        Ok(lock) => lock.hold_until_exit(),
+        Err(refusal) => {
+            tracing::error!("{refusal}");
+            eprintln!("nucleos-core: {refusal}");
+            drop(_log_guard);
+            std::process::exit(refusal.daemon_exit_code());
+        }
+    }
+
     // Only the machine's daemon claims the logon entry. `ensure_registered` overwrites it (on
     // Windows with `schtasks /F`), so a secondary doing this would point the autostart at whatever
     // build is under test — typically one inside a worktree that is about to be deleted, leaving a
@@ -177,8 +189,7 @@ async fn daemon_main() -> std::process::ExitCode {
     // the file). Only an instance that owns its database applies it: the machine's daemon, or a
     // secondary started with a data directory of its own. A secondary on the default data directory
     // (port override only) shares the primary's file and leaves the marker for the primary's next
-    // start. A second unconfigured process on the same directory could still race, and SQLite's
-    // locks keep the file safe; no exclusive lock is taken here.
+    // start. No second process is on this directory meanwhile: the instance lock above is held.
     let owns_database = is_primary
         || data_dir_override
             .as_deref()

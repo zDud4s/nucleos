@@ -181,7 +181,7 @@ pub(super) async fn run() -> i32 {
             }
             Decision::Stop(StopReason::PortBusy) => {
                 journal.say(&format!(
-                    "the daemon exited with code {shown}: something already answers on 127.0.0.1:{port}, not restarting"
+                    "the daemon exited with code {shown}: another daemon owns 127.0.0.1:{port} or the data directory, not restarting"
                 ));
                 return EXIT_PORT_BUSY;
             }

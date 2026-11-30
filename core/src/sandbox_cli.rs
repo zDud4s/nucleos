@@ -9,7 +9,8 @@
 //!
 //! All three need an elevated process. The two that edit `nucleos.db` (uninstall, gc) also refuse, exit 3, while
 //! a daemon answers on this environment's port - the same rule and probe as `--settings-reset`
-//! (`settings_cli`). Off Windows every call answers "unsupported". Flag parsing is pure ([`invocation`]).
+//! (`settings_cli`), as they do while another process holds the data directory's instance lock. Off Windows every
+//! call answers "unsupported". Flag parsing is pure ([`invocation`]).
 //! `SandboxStatus` is untouched: it stays `NoBackend`.
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -17,7 +18,9 @@ use crate::daemon_client;
 use crate::data_dir;
 use crate::db::sandbox_units::{self, UnitBinding};
 #[cfg(windows)]
-use crate::settings_cli::{EXIT_DAEMON_LIVE, PROBE_WAIT, daemon_answers_on};
+use crate::instance_lock::InstanceLock;
+#[cfg(windows)]
+use crate::settings_cli::{EXIT_DAEMON_LIVE, PROBE_WAIT, daemon_answers_on, lock_exit_code};
 use crate::settings_cli::{EXIT_FAILED, EXIT_NO_DATABASE, EXIT_OK, EXIT_USAGE};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -46,7 +49,8 @@ usage: nucleos-core --install-sandbox [--pool-size N]
   --sandbox-gc         release the account of every removed unit and report the quarantined ones
 
 Windows only, and every command needs an elevated shell. --uninstall-sandbox and --sandbox-gc edit the
-database, so they refuse while a daemon answers on this environment's port (NUCLEOS_PORT, else 8791).
+database, so they refuse while a daemon answers on this environment's port (NUCLEOS_PORT, else 8791) or
+another process holds the database's instance lock (nucleos.lock).
 
 exit codes: 0 done | 1 failed | 2 bad arguments | 3 a daemon is running | 4 no database | 5 not elevated | 6 unsupported platform";
 
@@ -347,6 +351,13 @@ where
             ),
         );
     }
+    // Held until the pool is closed. After the check above, so a mistyped path creates nothing.
+    let _lock = match InstanceLock::try_acquire(data_dir) {
+        Ok(lock) => lock,
+        Err(error) => {
+            return Outcome::refused(lock_exit_code(&error), format!("sandbox: {error}\n"));
+        }
+    };
     match crate::storage::open(&db_path).await {
         Ok(pool) => {
             let outcome = work(pool.clone()).await;
