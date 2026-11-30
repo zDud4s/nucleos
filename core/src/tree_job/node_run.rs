@@ -409,7 +409,28 @@ pub(super) fn launch_route(
 ) -> Result<crate::execution::runs::NodeLaunchRoute, NodeRunError> {
     let choice = resolve_choice(launch_override, project, kind)
         .map_err(|error| NodeRunError::Engine(error.to_string()))?;
-    Ok(crate::execution::runs::NodeLaunchRoute::from_choice(choice))
+    let mut route = crate::execution::runs::NodeLaunchRoute::from_choice(choice);
+    if kind == "root" {
+        make_root_writable(&mut route);
+    }
+    Ok(route)
+}
+
+/// A tree root must write `.nucleos-root-report.md` in its worktree before `node_close`, so its
+/// Codex launch resolves to `workspace-write` (ticket #432: a root left on Codex's own default ran
+/// read-only and could not). Only the sandbox is set; what the root may change stays the prompt's
+/// and the node gate's business. The pin's sandbox is read only by the engine that has one, so it
+/// is set without naming an engine.
+fn make_root_writable(route: &mut crate::execution::runs::NodeLaunchRoute) {
+    if let Some(pin) = route.pin.as_mut() {
+        pin.sandbox = Some("workspace-write");
+    } else {
+        // An unpinned root the router moves to Codex gets the same sandbox.
+        route.codex_profile = Some(crate::models::route_advice::CodexProfile {
+            sandbox: "workspace-write",
+            web_search: None,
+        });
+    }
 }
 
 /// The runner of the node's latest run that recorded one (`runs.runner`); a run refused before it
@@ -888,6 +909,29 @@ mod tests {
         // The project's map pins when the launch names nothing.
         let project = launch_route(None, &leaf_map("codex"), "leaf").unwrap();
         assert_eq!(project.pin.map(|pin| pin.runner), Some(RunnerKind::Codex));
+    }
+
+    #[test]
+    fn a_root_on_codex_resolves_to_workspace_write() {
+        let all = RoleMap {
+            all: Some(crate::engines::choice::EngineSpec::Short(
+                "codex".to_owned(),
+            )),
+            ..RoleMap::default()
+        };
+        let root = launch_route(Some(&all), &RoleMap::default(), "root").unwrap();
+        assert_eq!(
+            root.pin.and_then(|pin| pin.sandbox),
+            Some("workspace-write")
+        );
+        let auto = launch_route(None, &RoleMap::default(), "root").unwrap();
+        assert_eq!(
+            auto.codex_profile.map(|profile| profile.sandbox),
+            Some("workspace-write")
+        );
+        // A leaf is left as it was.
+        let leaf = launch_route(Some(&all), &RoleMap::default(), "leaf").unwrap();
+        assert_eq!(leaf.pin.and_then(|pin| pin.sandbox), None);
     }
 
     #[test]
