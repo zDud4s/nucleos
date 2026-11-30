@@ -64,7 +64,10 @@ impl ExamRunner for RunExamRunner<'_> {
             agent.prompt.push_str("\n\n");
             agent.prompt.push_str(&p.line());
         }
-        let pins = Pins { engine: agent.engine.clone(), model: agent.model.clone() };
+        let pins = Pins {
+            engine: agent.engine.clone(),
+            model: agent.model.clone(),
+        };
         let launch = resolve_agent_launch(self.state, &agent, pins, task_prompt, "", None)
             .await
             .map_err(|e| e.to_string())?;
@@ -82,7 +85,10 @@ impl ExamRunner for RunExamRunner<'_> {
         let result = match created {
             Ok(run_id) => crate::area::agent_run::wait_for_reply(self.state, run_id)
                 .await
-                .map(|text| ExamOutput { text, run_id: Some(run_id) })
+                .map(|text| ExamOutput {
+                    text,
+                    run_id: Some(run_id),
+                })
                 .map_err(|e| match e {
                     crate::area::agent_run::AgentRunError::Deferred(m)
                     | crate::area::agent_run::AgentRunError::Failed(m) => m,
@@ -167,14 +173,20 @@ pub async fn sample_tasks(
     .bind(round)
     .fetch_all(pool)
     .await?;
-    let unseen: Vec<i64> = ordered.iter().copied().filter(|id| !seen.contains(id)).collect();
+    let unseen: Vec<i64> = ordered
+        .iter()
+        .copied()
+        .filter(|id| !seen.contains(id))
+        .collect();
     let pool_of = if unseen.len() >= k { unseen } else { ordered };
     Ok(pool_of.into_iter().take(k).collect())
 }
 
 #[derive(Debug)]
 pub enum RoundOutcome {
-    Finished { round: i64 },
+    Finished {
+        round: i64,
+    },
     /// No exam is possible yet: too few live tasks, no subject agent, or the row is gone.
     Waiting,
     /// A run or a score hit an infrastructure failure; rows written so far are kept.
@@ -248,12 +260,16 @@ pub async fn run_round(
                 .bind(task_id)
                 .fetch_optional(pool)
                 .await?;
-        let Some((kind, prompt, key)) = row else { continue };
-        let parsed = TaskKind::parse(&kind)
-            .zip(serde_json::from_str::<serde_json::Value>(&key).ok());
+        let Some((kind, prompt, key)) = row else {
+            continue;
+        };
+        let parsed =
+            TaskKind::parse(&kind).zip(serde_json::from_str::<serde_json::Value>(&key).ok());
         let Some((kind, key)) = parsed else {
             retire_task(pool, task_id, "broken_key").await?;
-            return Ok(RoundOutcome::Infra(format!("task {task_id} has an unreadable key")));
+            return Ok(RoundOutcome::Infra(format!(
+                "task {task_id} has an unreadable key"
+            )));
         };
         for (condition, with) in [("with", true), ("without", false)] {
             let done: Option<i64> = sqlx::query_scalar(
@@ -269,7 +285,10 @@ pub async fn run_round(
             if done.is_some() {
                 continue;
             }
-            let output = match runner.run(&subject, with.then_some(&principle), &prompt).await {
+            let output = match runner
+                .run(&subject, with.then_some(&principle), &prompt)
+                .await
+            {
                 Ok(output) => output,
                 Err(why) => return Ok(RoundOutcome::Infra(why)),
             };

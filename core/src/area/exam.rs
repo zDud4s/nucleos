@@ -53,7 +53,8 @@ pub const EXAM_WAIT_MAX_DAYS: i64 = 180;
 pub const REAL_USE_RECUR: i64 = 2;
 
 fn non_blank(v: Option<&serde_json::Value>) -> bool {
-    v.and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+    v.and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 /// Whether the answer key can be scored without a judge.
@@ -64,43 +65,53 @@ pub fn key_is_mechanical(kind: TaskKind, key: &serde_json::Value) -> bool {
     match kind {
         TaskKind::Coding => {
             obj.get("language").and_then(|v| v.as_str()) == Some("python")
-                && obj.get("tests").and_then(|v| v.as_array()).is_some_and(|tests| {
-                    !tests.is_empty()
-                        && tests.iter().all(|t| {
-                            t.get("input").is_some_and(|v| v.is_string())
-                                && t.get("expected").is_some_and(|v| v.is_string())
-                        })
-                })
+                && obj
+                    .get("tests")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|tests| {
+                        !tests.is_empty()
+                            && tests.iter().all(|t| {
+                                t.get("input").is_some_and(|v| v.is_string())
+                                    && t.get("expected").is_some_and(|v| v.is_string())
+                            })
+                    })
         }
         TaskKind::Review => {
-            obj.get("seeded").and_then(|v| v.as_array()).is_some_and(|seeded| {
-                !seeded.is_empty()
-                    && seeded.iter().all(|s| {
-                        non_blank(s.get("id"))
-                            && s.get("match")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|m| {
+            obj.get("seeded")
+                .and_then(|v| v.as_array())
+                .is_some_and(|seeded| {
+                    !seeded.is_empty()
+                        && seeded.iter().all(|s| {
+                            non_blank(s.get("id"))
+                                && s.get("match").and_then(|v| v.as_str()).is_some_and(|m| {
                                     // A pattern matching "" would score every output as found.
                                     regex::Regex::new(m).is_ok_and(|re| !re.is_match(""))
                                 })
-                    })
-            })
+                        })
+                })
         }
         TaskKind::Research => {
-            obj.get("answers").and_then(|v| v.as_array()).is_some_and(|answers| {
-                // Under 3 normalised characters would match almost any output.
-                !answers.is_empty()
-                    && answers.iter().all(|a| {
-                        non_blank(Some(a))
-                            && a.as_str().is_some_and(|s| normalise(s).chars().count() >= 3)
-                    })
-            }) && non_blank(obj.get("quote"))
+            obj.get("answers")
+                .and_then(|v| v.as_array())
+                .is_some_and(|answers| {
+                    // Under 3 normalised characters would match almost any output.
+                    !answers.is_empty()
+                        && answers.iter().all(|a| {
+                            non_blank(Some(a))
+                                && a.as_str()
+                                    .is_some_and(|s| normalise(s).chars().count() >= 3)
+                        })
+                })
+                && non_blank(obj.get("quote"))
         }
     }
 }
 
 fn normalise(text: &str) -> String {
-    text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+    text.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The pure (judge-free) score in `[0, 1]`. Coding is scored by running tests, never here.
@@ -130,9 +141,11 @@ pub fn score(kind: TaskKind, answer_key: &serde_json::Value, output: &str) -> f6
                 return 0.0;
             };
             let haystack = normalise(output);
-            let hit = answers.iter().filter_map(|a| a.as_str()).map(normalise).any(|a| {
-                !a.is_empty() && haystack.contains(&a)
-            });
+            let hit = answers
+                .iter()
+                .filter_map(|a| a.as_str())
+                .map(normalise)
+                .any(|a| !a.is_empty() && haystack.contains(&a));
             if hit { 1.0 } else { 0.0 }
         }
     }
@@ -165,7 +178,11 @@ pub async fn live_tasks(pool: &SqlitePool, area: &str) -> sqlx::Result<Vec<i64>>
 /// Adds a task to the area's bank; `Ok(None)` (logged) when its key is not mechanical.
 pub async fn add_task(pool: &SqlitePool, area: &str, t: &NewTask) -> sqlx::Result<Option<i64>> {
     if !key_is_mechanical(t.kind, &t.answer_key) {
-        tracing::warn!(area, kind = t.kind.as_str(), "rejected an exam task with a malformed answer key");
+        tracing::warn!(
+            area,
+            kind = t.kind.as_str(),
+            "rejected an exam task with a malformed answer key"
+        );
         return Ok(None);
     }
     let id = sqlx::query(
@@ -225,7 +242,10 @@ impl AttemptClock {
     pub fn try_take(&self, id: i64, now: std::time::Instant) -> bool {
         let gap = std::time::Duration::from_secs(EXAM_RETRY_MIN_HOURS as u64 * 3600);
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        if last.get(&id).is_some_and(|at| now.saturating_duration_since(*at) < gap) {
+        if last
+            .get(&id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < gap)
+        {
             return false;
         }
         last.insert(id, now);
@@ -234,12 +254,20 @@ impl AttemptClock {
 }
 
 /// The daemon's attempt record, shared by every `run_due` call of the process.
-static ATTEMPTS: std::sync::LazyLock<AttemptClock> = std::sync::LazyLock::new(AttemptClock::default);
+static ATTEMPTS: std::sync::LazyLock<AttemptClock> =
+    std::sync::LazyLock::new(AttemptClock::default);
 
 /// Runs the due exam rounds of the daemon with the real agent runner and the sandboxed interpreter.
 pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport> {
     let due = |id: i64| ATTEMPTS.try_take(id, std::time::Instant::now());
-    run_due_with(&state.pool, &RunExamRunner { state }, &SandboxPython, chrono::Utc::now(), &due).await
+    run_due_with(
+        &state.pool,
+        &RunExamRunner { state },
+        &SandboxPython,
+        chrono::Utc::now(),
+        &due,
+    )
+    .await
 }
 
 /// One round per in-flight trial row of every area, then the verdict of each finished round.

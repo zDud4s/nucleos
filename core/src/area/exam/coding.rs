@@ -45,8 +45,12 @@ fn contained(status: &crate::sandbox::SandboxStatus, windows: bool) -> bool {
     *status == crate::sandbox::SandboxStatus::Armed && !windows
 }
 
-pub(crate) fn harness_argv()-> Vec<String> {
-    vec![HOOK_INTERPRETER.to_string(), "-I".to_string(), "harness.py".to_string()]
+pub(crate) fn harness_argv() -> Vec<String> {
+    vec![
+        HOOK_INTERPRETER.to_string(),
+        "-I".to_string(),
+        "harness.py".to_string(),
+    ]
 }
 
 #[async_trait::async_trait]
@@ -137,7 +141,11 @@ pub fn extract_code(output: &str) -> Option<String> {
     let body = &after[body_start..];
     let close = body.find("```")?;
     let code = &body[..close];
-    if code.trim().is_empty() { None } else { Some(code.to_string()) }
+    if code.trim().is_empty() {
+        None
+    } else {
+        Some(code.to_string())
+    }
 }
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -190,7 +198,10 @@ pub async fn score_coding(key: &serde_json::Value, output: &str, exec: &dyn Code
     if let Err(e) = written {
         return Scored::Infra(format!("cannot write the exam files: {e}"));
     }
-    match exec.run(&dir.0, Duration::from_secs(CODING_TASK_TIMEOUT_SECS)).await {
+    match exec
+        .run(&dir.0, Duration::from_secs(CODING_TASK_TIMEOUT_SECS))
+        .await
+    {
         Err(e) => Scored::Infra(e),
         Ok(tail) => match parse_result(&tail) {
             Some(s) => Scored::Score(s),
@@ -222,7 +233,10 @@ mod harness_tests {
         for windows in [false, true] {
             assert!(!contained(&SandboxStatus::NoBackend, windows));
             assert!(!contained(&SandboxStatus::Off, windows));
-            assert!(!contained(&SandboxStatus::Refused { reason: "x".into() }, windows));
+            assert!(!contained(
+                &SandboxStatus::Refused { reason: "x".into() },
+                windows
+            ));
         }
         assert!(!contained(&SandboxStatus::Armed, true));
         assert!(contained(&SandboxStatus::Armed, false));
@@ -243,7 +257,11 @@ mod harness_tests {
             else {
                 continue;
             };
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             return;
         }
     }

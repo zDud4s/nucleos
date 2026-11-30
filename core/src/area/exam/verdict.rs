@@ -3,7 +3,10 @@
 
 use sqlx::SqlitePool;
 
-use super::{EXAM_K, EXAM_MARGIN, EXAM_MAX_ROUNDS, EXAM_MAX_UNINFORMATIVE, EXAM_ROUNDS, NON_DISCRIMINATING_MIN_RESULTS, live_tasks, retire_task};
+use super::{
+    EXAM_K, EXAM_MARGIN, EXAM_MAX_ROUNDS, EXAM_MAX_UNINFORMATIVE, EXAM_ROUNDS,
+    NON_DISCRIMINATING_MIN_RESULTS, live_tasks, retire_task,
+};
 
 /// The newest finished round of a row, and how many rounds it has finished.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,7 +41,9 @@ pub fn decide(rounds: &[RoundGain]) -> Decision {
     let informative: Vec<&RoundGain> = rounds.iter().filter(|r| r.informative).collect();
     let need = EXAM_ROUNDS as usize;
     if informative.len() >= need
-        && informative[informative.len() - need..].iter().all(|r| reaches_margin(r.gain))
+        && informative[informative.len() - need..]
+            .iter()
+            .all(|r| reaches_margin(r.gain))
     {
         return Decision::Promote;
     }
@@ -51,7 +56,17 @@ pub fn decide(rounds: &[RoundGain]) -> Decision {
     Decision::Continue
 }
 
-type RoundTuple = (i64, i64, i64, i64, i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+type RoundTuple = (
+    i64,
+    i64,
+    i64,
+    i64,
+    i64,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+);
 
 /// The finished rounds of a row, round ascending. A round is finished when it holds exactly `2 x n`
 /// rows, `n` distinct tasks, each in both conditions.
@@ -74,17 +89,22 @@ pub async fn round_gains(pool: &SqlitePool, knowledge_id: i64) -> sqlx::Result<V
     .await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(round, total, tasks, with, without, with_mean, without_mean, lo, hi)| {
-            let finished = tasks == EXAM_K as i64 && total == 2 * tasks && with == tasks && without == tasks;
-            let (Some(with_mean), Some(without_mean)) = (with_mean, without_mean) else {
-                return None;
-            };
-            finished.then(|| RoundGain {
-                round,
-                gain: with_mean - without_mean,
-                informative: lo != hi,
-            })
-        })
+        .filter_map(
+            |(round, total, tasks, with, without, with_mean, without_mean, lo, hi)| {
+                let finished = tasks == EXAM_K as i64
+                    && total == 2 * tasks
+                    && with == tasks
+                    && without == tasks;
+                let (Some(with_mean), Some(without_mean)) = (with_mean, without_mean) else {
+                    return None;
+                };
+                finished.then(|| RoundGain {
+                    round,
+                    gain: with_mean - without_mean,
+                    informative: lo != hi,
+                })
+            },
+        )
         .collect())
 }
 
@@ -105,7 +125,11 @@ pub(super) async fn has_something_to_examine(
     area: &str,
     knowledge_id: i64,
 ) -> sqlx::Result<bool> {
-    let flat = round_gains(pool, knowledge_id).await?.iter().filter(|r| !r.informative).count();
+    let flat = round_gains(pool, knowledge_id)
+        .await?
+        .iter()
+        .filter(|r| !r.informative)
+        .count();
     if (flat as i64) < EXAM_MAX_UNINFORMATIVE {
         return Ok(true);
     }
@@ -114,7 +138,10 @@ pub(super) async fn has_something_to_examine(
             .bind(knowledge_id)
             .fetch_all(pool)
             .await?;
-    Ok(live_tasks(pool, area).await?.iter().any(|id| !seen.contains(id)))
+    Ok(live_tasks(pool, area)
+        .await?
+        .iter()
+        .any(|id| !seen.contains(id)))
 }
 
 /// Retires the tasks of the area that no longer discriminate (D4): every score of the task is
@@ -133,7 +160,11 @@ pub async fn retire_flat_tasks(pool: &SqlitePool, area: &str) -> sqlx::Result<us
     .fetch_all(pool)
     .await?;
     for (id, score) in &flat {
-        let reason = if *score == 0.0 { "broken_key" } else { "non_discriminating" };
+        let reason = if *score == 0.0 {
+            "broken_key"
+        } else {
+            "non_discriminating"
+        };
         retire_task(pool, *id, reason).await?;
     }
     Ok(flat.len())

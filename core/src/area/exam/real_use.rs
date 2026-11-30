@@ -34,12 +34,18 @@ pub async fn area_runs_since(pool: &SqlitePool, area: &str, since: &str) -> sqlx
 /// Distinct runs of the area's agents that showed `knowledge_id` after it entered trial and carried
 /// `signature`: a failed gate whose output fingerprints to it, or, for `refused:<kind>`, an action of
 /// that kind the owner rejected. Several equal failures inside one run count once.
-pub async fn recurrences(pool: &SqlitePool, knowledge_id: i64, area: &str, signature: &str) -> sqlx::Result<i64> {
-    let started: Option<String> = sqlx::query_scalar("SELECT trial_started_at FROM knowledge WHERE id = ?")
-        .bind(knowledge_id)
-        .fetch_optional(pool)
-        .await?
-        .flatten();
+pub async fn recurrences(
+    pool: &SqlitePool,
+    knowledge_id: i64,
+    area: &str,
+    signature: &str,
+) -> sqlx::Result<i64> {
+    let started: Option<String> =
+        sqlx::query_scalar("SELECT trial_started_at FROM knowledge WHERE id = ?")
+            .bind(knowledge_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
     let Some(started) = started else {
         return Ok(0);
     };
@@ -78,7 +84,9 @@ pub async fn recurrences(pool: &SqlitePool, knowledge_id: i64, area: &str, signa
         .fetch_all(pool)
         .await?;
         for (id, output) in candidates {
-            if crate::knowledge::failure_signature(&output).is_some_and(|found| found.fingerprint == signature) {
+            if crate::knowledge::failure_signature(&output)
+                .is_some_and(|found| found.fingerprint == signature)
+            {
                 runs.insert(id);
             }
         }
@@ -88,7 +96,11 @@ pub async fn recurrences(pool: &SqlitePool, knowledge_id: i64, area: &str, signa
 
 /// Expires the area's trial rows whose target failure kept recurring in runs that showed them (R7.6).
 /// Real use only ever withdraws: it never writes `trial = 0`, however green the runs are.
-pub async fn demote_by_real_use(pool: &SqlitePool, area: &str, now: DateTime<Utc>) -> sqlx::Result<usize> {
+pub async fn demote_by_real_use(
+    pool: &SqlitePool,
+    area: &str,
+    now: DateTime<Utc>,
+) -> sqlx::Result<usize> {
     let now_text = now.to_rfc3339();
     let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT id, gate_signature FROM knowledge
@@ -141,7 +153,9 @@ pub async fn expire_area_trials(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::
             let age_days = started_at.map(|at| (now - at).num_days());
             let note = if flying.contains(&id) {
                 if shown == 0 && started.is_some() && {
-                    let runs = area_runs_since(pool, &area.slug, started.as_deref().unwrap_or_default()).await?;
+                    let runs =
+                        area_runs_since(pool, &area.slug, started.as_deref().unwrap_or_default())
+                            .await?;
                     runs >= TRIAL_IDLE_RUNS
                 } {
                     Some("trial: never shown in 100 area runs")
