@@ -139,4 +139,4 @@ the same command.
 ## License
 
 By contributing, you agree that your contributions will be licensed under the
-Apache License 2.0 (`LICENSE`), the same license that covers the project.
+[Apache License 2.0](LICENSE), the same license that covers the project.

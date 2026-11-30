@@ -4,9 +4,10 @@ import starlightLinksValidator from "starlight-links-validator";
 import { unified } from "@astrojs/markdown-remark";
 import externalizeInline from "./integrations/externalize-inline.mjs";
 import remarkRepoLinks from "./src/remark-repo-links.mjs";
+import { DOCS_BASE } from "./src/manifest.mjs";
 
 export default defineConfig({
-  base: "/docs",
+  base: DOCS_BASE,
   trailingSlash: "always",
   build: { format: "directory", inlineStylesheets: "never" },
   vite: { build: { assetsInlineLimit: 0 } },

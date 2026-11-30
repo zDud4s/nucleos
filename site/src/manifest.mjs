@@ -12,3 +12,25 @@ export const entries = [
   { source: "shell/README.md", id: "develop/shell", title: "Shell", section: "develop" },
   { source: "shell/DESIGN.md", id: "develop/shell-design", title: "Shell design", section: "develop" },
 ];
+
+// Where the docs live in the site (Astro `base`) and where the repository lives. Markdown links
+// that point outside the manifest become absolute links under REPO_URL.
+export const DOCS_BASE = "/docs";
+export const REPO_URL = "https://github.com/zDud4s/nucleos";
+export const REPO_BRANCH = "master";
+
+const bySource = new Map(entries.map((e) => [e.source, e]));
+
+/** Collection id of a repo-relative markdown source (manifest id, or `use/...` / `develop/...`). */
+export function idFor(source) {
+  const path = source.split("\\").join("/");
+  const listed = bySource.get(path);
+  if (listed) return listed.id;
+  return path.replace(/^docs\//, "").replace(/\.md$/, "");
+}
+
+/** Frontmatter slug for an id: `index` is the site root, `<dir>/index` the folder root. */
+export function slugFor(id) {
+  if (id === "index") return "/";
+  return id.replace(/\/index$/, "");
+}

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,7 @@ export function buildOnce() {
   execFileSync(process.execPath, [astro, "build", "--outDir", outDir], {
     cwd: siteRoot,
     stdio: "pipe",
+    maxBuffer: 256 * 1024 * 1024,
     env: { ...process.env, ASTRO_TELEMETRY_DISABLED: "1" },
   });
   return outDir;
@@ -26,4 +27,9 @@ export function walk(dir, ext) {
     else if (!ext || p.endsWith(ext)) out.push(p);
   }
   return out;
+}
+
+/** Removes a directory made by `buildOnce`. */
+export function cleanup(outDir) {
+  rmSync(outDir, { recursive: true, force: true });
 }

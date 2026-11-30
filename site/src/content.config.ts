@@ -1,20 +1,14 @@
 import { defineCollection } from "astro:content";
 import { glob } from "astro/loaders";
 import { docsSchema } from "@astrojs/starlight/schema";
-import { entries } from "./manifest.mjs";
+import { entries, idFor } from "./manifest.mjs";
 
-const bySource = new Map(entries.map((e) => [e.source, e]));
 const byId = new Map(entries.map((e) => [e.id, e]));
 
 const inner = glob({
   base: "..",
   pattern: ["docs/use/**/*.md", "docs/develop/**/*.md", ...entries.map((e) => e.source)],
-  generateId: ({ entry }) => {
-    const path = entry.split("\\").join("/");
-    const listed = bySource.get(path);
-    if (listed) return listed.id;
-    return path.replace(/^docs\//, "").replace(/\.md$/, "");
-  },
+  generateId: ({ entry }) => idFor(entry),
 });
 
 // Root files carry no frontmatter: the manifest title is the default, real frontmatter wins.

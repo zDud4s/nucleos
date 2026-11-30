@@ -1,16 +1,47 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { before, test } from "node:test";
-import { buildOnce, walk } from "./build.mjs";
+import { after, before, test } from "node:test";
+import { buildOnce, cleanup, walk } from "./build.mjs";
 
 let out;
 let pages;
+
+// The only inline `style=` values the build may carry before `externalize-inline` moves them to
+// `_inline/styles.css`. Each entry names the Starlight source that emits it; a new source makes
+// the allow-list test fail so it gets looked at instead of silently rewritten.
+const ALLOWED_STYLE_SOURCES = [
+  { source: "Icon (--sl-icon-size)", css: /^--sl-icon-size: [\d.]+(em|rem)$/ },
+  { source: "Search dialog", css: /^padding: 0$/ },
+  { source: "Select (--sl-select-width)", css: /^--sl-select-width: [\d.]+em$/ },
+  { source: "Sidebar depth (--depth)", css: /^--depth: \d+$/ },
+  { source: "code block colours (--0/--1)", css: /^--0:#[0-9a-fA-F]{6};--1:#[0-9a-fA-F]{6}$/ },
+];
+
+const TAG = /<([a-zA-Z][\w:-]*)((?:\s+[^\s"'<>\/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*\/?>/g;
+const ATTR = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+
+function tags(html) {
+  // Script bodies are not markup; the script tags themselves are still reported.
+  const withoutBodies = html.replace(/(<script\b[^>]*>)[\s\S]*?(<\/script>)/gi, "$1$2");
+  return [...withoutBodies.matchAll(TAG)].map((m) => ({
+    name: m[1].toLowerCase(),
+    attrs: [...m[2].matchAll(ATTR)].map((a) => ({
+      name: a[1].toLowerCase(),
+      value: a[2] ?? a[3] ?? a[4] ?? null,
+    })),
+  }));
+}
+
+const attr = (tag, name) => tag.attrs.find((a) => a.name === name)?.value;
+const has = (tag, name) => tag.attrs.some((a) => a.name === name);
 
 before(() => {
   out = buildOnce();
   pages = walk(out, ".html").map((p) => [p, readFileSync(p, "utf8")]);
 });
+
+after(() => cleanup(out));
 
 test("the build has a root page", () => {
   assert.ok(existsSync(join(out, "index.html")));
@@ -20,22 +51,36 @@ test("the build has a root page", () => {
 test("no inline script without src (JSON data excepted)", () => {
   const bad = [];
   for (const [p, html] of pages) {
-    for (const m of html.matchAll(/<script\b([^>]*)>/gi)) {
-      const attrs = m[1];
-      if (/\bsrc=/.test(attrs)) continue;
-      if (/type="application\/(ld\+)?json"/.test(attrs)) continue;
+    for (const t of tags(html)) {
+      if (t.name !== "script" || has(t, "src")) continue;
+      if (/^(application\/(ld\+)?json|importmap|speculationrules)$/i.test(attr(t, "type") ?? "")) continue;
       bad.push(p);
     }
   }
   assert.deepEqual(bad, []);
 });
 
-test("no <style>, style= or on*= attribute", () => {
+test("no <style>, style= or on*= attribute in any quoting", () => {
   const bad = [];
   for (const [p, html] of pages) {
     if (/<style\b/i.test(html)) bad.push(`${p}: <style>`);
-    if (/\sstyle="/i.test(html)) bad.push(`${p}: style=`);
-    if (/\son[a-z]+="/i.test(html)) bad.push(`${p}: on*=`);
+    for (const t of tags(html)) {
+      if (has(t, "style")) bad.push(`${p}: <${t.name} style>`);
+      for (const a of t.attrs) if (/^on[a-z]+$/.test(a.name)) bad.push(`${p}: <${t.name} ${a.name}>`);
+    }
+  }
+  assert.deepEqual(bad, []);
+});
+
+test("no javascript: URL and no meta refresh", () => {
+  const bad = [];
+  for (const [p, html] of pages) {
+    for (const t of tags(html)) {
+      for (const a of t.attrs) {
+        if (/^\s*javascript:/i.test(a.value ?? "")) bad.push(`${p}: <${t.name} ${a.name}>`);
+      }
+      if (t.name === "meta" && /^refresh$/i.test(attr(t, "http-equiv") ?? "")) bad.push(`${p}: meta refresh`);
+    }
   }
   assert.deepEqual(bad, []);
 });
@@ -43,20 +88,57 @@ test("no <style>, style= or on*= attribute", () => {
 test("every stylesheet and script URL is under /docs/", () => {
   const bad = [];
   for (const [p, html] of pages) {
-    for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
-      if (!/rel="stylesheet"/.test(m[0])) continue;
-      const href = /href="([^"]*)"/.exec(m[0])?.[1] ?? "";
-      if (!href.startsWith("/docs/")) bad.push(`${p}: ${href}`);
-    }
-    for (const m of html.matchAll(/<script\b[^>]*\bsrc="([^"]*)"/gi)) {
-      if (!m[1].startsWith("/docs/")) bad.push(`${p}: ${m[1]}`);
+    for (const t of tags(html)) {
+      if (t.name === "link" && /(^|\s)stylesheet(\s|$)/i.test(attr(t, "rel") ?? "")) {
+        const href = attr(t, "href") ?? "";
+        if (!href.startsWith("/docs/")) bad.push(`${p}: ${href}`);
+      }
+      if (t.name === "script" && has(t, "src")) {
+        const src = attr(t, "src") ?? "";
+        if (!src.startsWith("/docs/")) bad.push(`${p}: ${src}`);
+      }
     }
   }
   assert.deepEqual(bad, []);
 });
 
-test("both sidebar sections are present", () => {
+test("rewritten inline styles come only from known Starlight sources", () => {
+  const sheet = readFileSync(join(out, "_inline", "styles.css"), "utf8");
+  const rules = [...sheet.matchAll(/^\[data-s="([0-9a-f]{12})"\]\[data-s="\1"\]\{(.*)\}$/gm)];
+  const unknown = rules
+    .map((m) => m[2])
+    .filter((css) => !ALLOWED_STYLE_SOURCES.some((s) => s.css.test(css)));
+  assert.deepEqual(unknown, []);
+
+  const known = new Set(rules.map((m) => m[1]));
+  const used = new Set();
+  for (const [, html] of pages) {
+    for (const t of tags(html)) {
+      const id = attr(t, "data-s");
+      if (id !== undefined) used.add(id);
+    }
+  }
+  assert.ok(used.size > 0);
+  assert.deepEqual([...used].filter((id) => !known.has(id)), []);
+});
+
+test("a hidden-until-script element stays hidden by default and is revealed by script", () => {
+  const sheet = readFileSync(join(out, "_inline", "styles.css"), "utf8");
+  assert.match(sheet, /\[data-js-show\]\[data-js-show\]\{display:none\}/);
   const html = readFileSync(join(out, "index.html"), "utf8");
-  assert.match(html, />\s*Use\s*</);
-  assert.match(html, />\s*Develop\s*</);
+  assert.ok(tags(html).some((t) => has(t, "data-js-show")));
+  assert.ok(tags(html).some((t) => t.name === "script" && attr(t, "src") === "/docs/_inline/reveal.js"));
+});
+
+test("script attributes are preserved when externalized", () => {
+  const html = readFileSync(join(out, "index.html"), "utf8");
+  const moved = tags(html).filter((t) => t.name === "script" && /^\/docs\/_inline\/[0-9a-f]{12}\.js$/.test(attr(t, "src") ?? ""));
+  assert.ok(moved.length > 0);
+});
+
+test("both sidebar group labels are present on the label element", () => {
+  const html = readFileSync(join(out, "index.html"), "utf8");
+  const labels = [...html.matchAll(/<span class="large"[^>]*>([^<]*)<\/span>/g)].map((m) => m[1].trim());
+  assert.ok(labels.includes("Use"), `labels: ${labels}`);
+  assert.ok(labels.includes("Develop"), `labels: ${labels}`);
 });
