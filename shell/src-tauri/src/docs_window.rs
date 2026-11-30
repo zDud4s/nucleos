@@ -34,6 +34,30 @@ fn docs_path_ok(url: &str) -> bool {
         && !url.chars().any(char::is_control)
 }
 
+/// Whether the docs window may navigate to `url`: only the app's own origin, under `/docs/`.
+/// The origin is `tauri://localhost` (macOS/Linux) or `http(s)://tauri.localhost` (Windows/Android).
+fn docs_nav_allowed(url: &tauri::Url) -> bool {
+    let own_origin = match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" => url.host_str() == Some("tauri.localhost"),
+        _ => false,
+    };
+    own_origin
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path().starts_with("/docs/")
+        && !url.path().contains("/../")
+}
+
+/// Sends an `http(s)` URL the docs window refused to the system browser.
+fn open_externally(app: &AppHandle, url: &tauri::Url) {
+    if matches!(url.scheme(), "http" | "https") && url.host_str() != Some("tauri.localhost") {
+        use tauri_plugin_opener::OpenerExt;
+        let _ = app.opener().open_url(url.as_str(), None::<&str>);
+    }
+}
+
 /// Opens the docs window at `url`, or re-navigates and focuses the one that already exists.
 ///
 /// The build blocks until the main thread has created the window, so it runs on a blocking worker
@@ -59,7 +83,19 @@ fn show(app: &AppHandle, url: &str) -> Result<(), String> {
         window.set_focus().map_err(|e| e.to_string())?;
         return Ok(());
     }
+    let (nav_app, win_app) = (app.clone(), app.clone());
     WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
+        .on_navigation(move |next| {
+            if docs_nav_allowed(next) {
+                return true;
+            }
+            open_externally(&nav_app, next);
+            false
+        })
+        .on_new_window(move |requested, _features| {
+            open_externally(&win_app, &requested);
+            tauri::webview::NewWindowResponse::Deny
+        })
         .title("NucleOS docs")
         .inner_size(WIDTH, HEIGHT)
         .center()
@@ -96,6 +132,34 @@ mod tests {
             "",
         ] {
             assert!(!docs_path_ok(bad), "{bad}");
+        }
+    }
+
+    fn u(s: &str) -> tauri::Url {
+        s.parse().expect("url")
+    }
+
+    #[test]
+    fn navigation_stays_inside_the_docs_of_the_app_origin() {
+        assert!(docs_nav_allowed(&u("https://tauri.localhost/docs/use/x/")));
+        assert!(docs_nav_allowed(&u("http://tauri.localhost/docs/")));
+        assert!(docs_nav_allowed(&u("tauri://localhost/docs/use/x/?theme=dark#a")));
+        for bad in [
+            "https://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+            "tauri://localhost/",
+            "tauri://localhost/index.html",
+            "https://tauri.localhost/docs",
+            "https://github.com/docs/use/",
+            "https://tauri.localhost.evil.example/docs/",
+            "https://tauri.localhost:8443/docs/",
+            "https://user@tauri.localhost/docs/",
+            "javascript:alert(1)",
+            "data:text/html,<p>x</p>",
+            "file:///docs/",
+            "about:blank",
+        ] {
+            assert!(!docs_nav_allowed(&u(bad)), "{bad}");
         }
     }
 

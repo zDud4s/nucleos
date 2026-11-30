@@ -12,4 +12,4 @@ work and lands it. The pieces are a Rust daemon (`core/`), Go sidecars
   through the gateway in `sidecars/remote/`.
 - [Platform support](../../PLATFORM_SUPPORT.md) — what works on Windows, Linux and macOS.
 
-For the security model behind remote access, see the [threat model](../develop/threat-model.md).
+For the security model behind remote access, see the [threat model](../../THREAT_MODEL.md).

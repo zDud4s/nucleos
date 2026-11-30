@@ -74,6 +74,13 @@ test("slugs are set for manifest, use and develop sources", () => {
   assert.equal(run("docs/develop/index.md", []).file.data.astro.frontmatter.slug, "develop");
 });
 
+test("docs/use/index.md reaches the threat-model page through ../../THREAT_MODEL.md", () => {
+  const { tree } = run("docs/use/index.md", [
+    { type: "paragraph", children: [link("../../THREAT_MODEL.md")] },
+  ]);
+  assert.equal(tree.children[0].children[0].url, "/docs/develop/threat-model/");
+});
+
 test("a link to a docs/use or docs/develop page stays on the site", () => {
   const { tree } = run("README.md", [
     {
