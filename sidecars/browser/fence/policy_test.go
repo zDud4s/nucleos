@@ -195,7 +195,7 @@ func TestDecide(t *testing.T) {
 			want:    browser.ConsequenceMethod,
 		},
 		{
-			name:    "a sub-resource from anywhere is allowed: spec §5.5",
+			name:    "a sub-resource from anywhere is allowed",
 			policy:  listed,
 			request: Request{Method: "GET", URL: "https://cdn.elsewhere.net/app.js", ResourceType: "Script"},
 		},

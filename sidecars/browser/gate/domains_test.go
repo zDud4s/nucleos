@@ -37,15 +37,15 @@ func TestTheDomainsTheFenceHangsOnExistWhereItHangsThem(t *testing.T) {
 
 	cases := []availability{
 		{"Fetch.enable", map[string]any{"patterns": []map[string]any{{"urlPattern": "*"}}, "handleAuthRequests": true}, "browser",
-			"the interception itself; spec §6.2 and the spike's central finding"},
+			"the interception itself, and the spike's central finding"},
 		{"Target.setAutoAttach", map[string]any{"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}, "browser",
-			"closes the TOCTOU window of spec §5.4"},
+			"closes the TOCTOU window"},
 		{"Browser.setDownloadBehavior", map[string]any{"behavior": "deny"}, "browser",
-			"spec §11 test 8"},
+			"refusing downloads"},
 		{"Target.getTargetInfo", nil, "browser",
-			"the final url, which spec §5.3's conjunction needs"},
+			"the final url, which the requested-and-final conjunction needs"},
 		{"ServiceWorker.enable", nil, "page",
-			"the sweep of spec §5.8 — NOT available on the browser session, measured"},
+			"the service-worker sweep — NOT available on the browser session, measured"},
 		{"Page.enable", nil, "page", "navigation"},
 		{"Accessibility.getFullAXTree", nil, "page", "the snapshot"},
 	}

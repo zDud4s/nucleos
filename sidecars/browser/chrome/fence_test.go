@@ -62,7 +62,7 @@ func requestStage(url, method, resourceType string, headers map[string]any) map[
 	}
 }
 
-// TestTheFenceAnswersEveryPausedRequest: EVERY case asserts that an answer happened (§11), so a case
+// TestTheFenceAnswersEveryPausedRequest: EVERY case asserts that an answer happened, so a case
 // that expects a block cannot pass by the request being silently dropped, which wedges the renderer
 // and looks like the fence working.
 func TestTheFenceAnswersEveryPausedRequest(t *testing.T) {
@@ -93,7 +93,7 @@ func TestTheFenceAnswersEveryPausedRequest(t *testing.T) {
 			blocked: true,
 		},
 		{
-			name:   "an off-list sub-resource passes: spec §5.5 is about documents",
+			name:   "an off-list sub-resource passes: the allowlist is about documents",
 			policy: project,
 			paused: requestStage("https://cdn.example.net/app.js", "GET", "Script", nil),
 		},
@@ -242,7 +242,7 @@ func TestASubresourceResponseIsNotInterceptedTwice(t *testing.T) {
 	}
 }
 
-// TestADownloadIsRefusedAtTheResponse — spec §11, test 8.
+// TestADownloadIsRefusedAtTheResponse.
 func TestADownloadIsRefusedAtTheResponse(t *testing.T) {
 	fake, conn := dial(t)
 	if _, err := Connect(context.Background(), conn, projectPolicy()); err != nil {
@@ -281,7 +281,7 @@ func TestDownloadsAreDeniedAtTheBrowser(t *testing.T) {
 	}
 }
 
-// TestAFenceWithNoPolicyRefusesToProduceADriver. Spec §6.2a applied to configuration: a fence
+// TestAFenceWithNoPolicyRefusesToProduceADriver. The same rule applied to configuration: a fence
 // enforcing a default is a fence nobody chose.
 func TestAFenceWithNoPolicyRefusesToProduceADriver(t *testing.T) {
 	fake, conn := dial(t)
@@ -310,8 +310,8 @@ func TestDownloadDenialFailingRefusesToProduceADriver(t *testing.T) {
 	}
 }
 
-// TestAPopupIsClosedAndReported — spec §11, test 4. The popup is found by openerId, and the driver
-// closes it rather than watching it: a headless popup is invisible by construction (§4.1).
+// TestAPopupIsClosedAndReported. The popup is found by openerId, and the driver
+// closes it rather than watching it: a headless popup is invisible by construction.
 func TestAPopupIsClosedAndReported(t *testing.T) {
 	fake, conn := dial(t)
 	autoAttachOnCreate(fake)
@@ -346,8 +346,8 @@ func TestAPopupIsClosedAndReported(t *testing.T) {
 	}
 }
 
-// TestActReportsWhatTheFenceStopped is spec §6.2's second half — "o act que o causou responde ao
-// agente" — and the reason Act pays for a settle window.
+// TestActReportsWhatTheFenceStopped checks that the act that caused it answers to the
+// agent, and is the reason Act pays for a settle window.
 func TestActReportsWhatTheFenceStopped(t *testing.T) {
 	fake, conn := dial(t)
 	autoAttachOnCreate(fake)
@@ -423,7 +423,7 @@ func TestAnActThatCausesNothingIsDone(t *testing.T) {
 	}
 }
 
-// TestOpenReportsTheUrlItLandedOn. Spec §5.3 decides on the requested url AND the final one, so a
+// TestOpenReportsTheUrlItLandedOn. The decision is made on the requested url AND the final one, so a
 // driver that echoed the request back would make that decision impossible.
 func TestOpenReportsTheUrlItLandedOn(t *testing.T) {
 	fake, conn := dial(t)

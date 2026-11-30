@@ -353,7 +353,7 @@ func TestWebRTCUDPDoesNotLeaveTheFence(t *testing.T) {
 	}
 
 	if sink.gotPacket(settle) {
-		t.Fatal("UDP left the fenced browser for an address the page chose: spec §6.2b is open again. " +
+		t.Fatal("UDP left the fenced browser for an address the page chose: the WebRTC leak is open again. " +
 			"Check that launch.applyWebRTCPolicy still writes webrtc.ip_handling_policy into the " +
 			"profile, and that this Chromium revision still honours it — nothing on the command line " +
 			"does, so if the preference stopped working there is no fallback in place.")

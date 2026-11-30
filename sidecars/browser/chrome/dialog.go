@@ -24,7 +24,7 @@ import (
 // # Why the answer is no
 //
 // Dismiss everything except beforeunload. Accepting a "Delete everything?" confirm is a DECISION
-// taken on a person's behalf (§6.0: the question is on a surface the adversary controls), and a page
+// taken on a person's behalf (the question is on a surface the adversary controls), and a page
 // that acts on its own answer locally (client-side list, IndexedDB, draft) is not covered by the
 // fence. beforeunload is accepted: it fires after the agent said `goto` or `back`, so dismissing it
 // would silently cancel the act, and what it warns about is only losing typed input.

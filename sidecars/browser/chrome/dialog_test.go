@@ -41,7 +41,7 @@ func dialogAnswers(t *testing.T, fake *cdptest.Browser, want int) []map[string]a
 }
 
 // TestAQuestionThePageAsksIsAnsweredAndTheAnswerIsNo. First, the page IS answered: dialogs block the
-// renderer until the attached CDP client (us) answers. Second, the answer is no (§6.0: the question
+// renderer until the attached CDP client (us) answers. Second, the answer is no (the question
 // is on a surface the adversary controls, and accepting decides on somebody's behalf), except
 // beforeunload, which fires after the agent said goto or back and must not silently cancel it.
 func TestAQuestionThePageAsksIsAnsweredAndTheAnswerIsNo(t *testing.T) {

@@ -108,7 +108,7 @@ func TestTheFenceGoesOnTheBrowserSession(t *testing.T) {
 }
 
 // TestAutoAttachPausesNewTargets. Without waitForDebuggerOnStart there is a TOCTOU window in which
-// a new target navigates before the interception is on it (spec §5.4).
+// a new target navigates before the interception is on it.
 func TestAutoAttachPausesNewTargets(t *testing.T) {
 	fake, conn := dial(t)
 	if _, err := Connect(context.Background(), conn, projectPolicy()); err != nil {
@@ -304,9 +304,9 @@ func TestDriverSatisfiesTheContract(t *testing.T) {
 	var _ browser.Driver = (*Driver)(nil)
 }
 
-// TestActIsRefusedFromTheMomentTheWheelIsAskedFor — spec §4.4 rule 1; "asked" is the whole of it.
+// TestActIsRefusedFromTheMomentTheWheelIsAskedFor — "asked" is the whole of it.
 //
-// The handover kills one process and starts another (§4.2), which is not atomic, and an act landing
+// The handover kills one process and starts another, which is not atomic, and an act landing
 // in that gap would touch a page the person is about to inherit. So the refusal starts at the
 // REQUEST, and it is a refusal rather than a queue: a queued click lands somewhere the person has
 // already navigated away from.

@@ -195,7 +195,7 @@ func TestAFormAimedAtAnotherOriginDoesNotLeave(t *testing.T) {
 		t.Fatalf("act: %v", err)
 	}
 	if stranger.reached("POST /wrote", settle) {
-		t.Fatal("a form on one origin submitted to another, which is the thing §6.2 exists to stop")
+		t.Fatal("a form on one origin submitted to another, which is the thing the fence exists to stop")
 	}
 	if result.Outcome != browser.OutcomeRefused {
 		t.Fatalf("the cross-origin submission was stopped and the act did not say so: %+v", result)

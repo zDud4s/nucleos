@@ -1,6 +1,6 @@
 // §spec pilar-de-browser
 
-// Package fence is spec §6.2 as code: in agent mode the browser emits GET and HEAD over HTTP(S),
+// Package fence is the browser fence as code: in agent mode the browser emits GET and HEAD over HTTP(S),
 // and nothing else leaves the machine.
 //
 // # Three layers, and what each one really closes
@@ -60,11 +60,11 @@ type ProfileKind string
 
 const (
 	// Ephemeral is a profile with no identity in it. There are no cookies to spend, so a document
-	// from any host costs nothing beyond rendering it — spec §5.3 routes exactly the off-list
-	// requests here.
+	// from any host costs nothing beyond rendering it, and exactly the off-list
+	// requests are routed here.
 	Ephemeral ProfileKind = "ephemeral"
 	// Project is a profile with live sessions. A document from an off-list host executes next to
-	// those cookies, so it is refused before it runs (spec §5.4).
+	// those cookies, so it is refused before it runs.
 	Project ProfileKind = "project"
 )
 
@@ -171,7 +171,7 @@ func (p Policy) validate(emptyProject bool) error {
 
 // Verdict is one decision. Allow and Consequence are mutually exclusive by construction: a refusal
 // always names why, because the agent is shown the reason and "blocked" tells it nothing it can act
-// on (spec §6.2).
+// on.
 type Verdict struct {
 	Allow       bool
 	Consequence browser.Consequence
@@ -192,7 +192,7 @@ type Request struct {
 	Method string
 	URL    string
 	// ResourceType is CDP's: "Document", "XHR", "Image", "Script", … A document is the one that
-	// executes in the profile, which is why the allowlist applies to it and not to the rest (§5.5).
+	// executes in the profile, which is why the allowlist applies to it and not to the rest.
 	ResourceType string
 	Headers      map[string]string
 	// Armed is the origin an ACT has opened a write window for, and "" when no act is in flight.
@@ -210,7 +210,7 @@ type Request struct {
 // distinction is made between the two: treating iframes differently left that path open.
 func (r Request) IsDocument() bool { return strings.EqualFold(r.ResourceType, "Document") }
 
-// Decide is the request-stage rule. Pure, so the whole of §6.2 is a table test with no Chrome in it.
+// Decide is the request-stage rule. Pure, so the whole fence is a table test with no Chrome in it.
 //
 // The order of the checks decides which reason a refusal reports when more than one applies, and it
 // runs from the most fundamental outwards: a scheme we do not speak, then a channel that would carry
@@ -560,7 +560,7 @@ type Response struct {
 func (r Response) IsDocument() bool { return strings.EqualFold(r.ResourceType, "Document") }
 
 // DecideResponse is the response-stage rule, and it exists for one thing the request stage cannot
-// see: a download announces itself in the response, not in the request (spec §6.2, test 8).
+// see: a download announces itself in the response, not in the request.
 //
 // Browser.setDownloadBehavior("deny") is set as well. Two mechanisms rather than one because they
 // fail differently — the browser-level setting covers a download this function never sees, and this
@@ -662,7 +662,7 @@ func listed(origin string, entries []string) bool {
 
 // describeOrigin names the host in a refusal without echoing the whole url back.
 //
-// The url is attacker-controlled text on its way into the agent's context (spec §6.5). A path and a
+// The url is attacker-controlled text on its way into the agent's context. A path and a
 // query add nothing a caller can act on and give a page somewhere to write a sentence, so only the
 // origin travels — and when there is no origin, only the scheme.
 func describeOrigin(raw, origin string) string {

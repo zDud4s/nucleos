@@ -22,7 +22,7 @@ func TestOpenRequestNamesOnlyTheUrlAndThePlacement(t *testing.T) {
 	for i := range typ.NumField() {
 		if !want[typ.Field(i).Name] {
 			t.Fatalf(
-				"OpenRequest has field %q: only the url and the núcleo's placement belong here (spec §5.3, §6.1)",
+				"OpenRequest has field %q: only the url and the núcleo's placement belong here",
 				typ.Field(i).Name,
 			)
 		}

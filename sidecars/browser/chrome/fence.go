@@ -173,7 +173,7 @@ func (d *Driver) answerResponse(ctx context.Context, session cdp.SessionID, paus
 //
 // The fallback is the point. continueResponse can be rejected for reasons unrelated to policy (a
 // torn-down request, a renamed parameter); returning would leave the request paused, which means a
-// stuck renderer, not "blocked", and a "page did not load" test would pass for the wrong reason (§11).
+// stuck renderer, not "blocked", and a "page did not load" test would pass for the wrong reason.
 func (d *Driver) answerOrFail(ctx context.Context, session cdp.SessionID, requestID, method string, params map[string]any) {
 	if _, err := d.conn.Call(ctx, session, method, params); err == nil {
 		return
@@ -222,7 +222,7 @@ const refusalCap = 256
 // # Why the frame id and not the session
 //
 // Other recorders resolve cdpToSession[event.Session], but Fetch.enable is on the BROWSER session
-// (spec §5.8), so every paused request arrives under that one id and it names no page. The frame id
+// so every paused request arrives under that one id and it names no page. The frame id
 // does: it is minted per frame browser-wide, and a session's main frame is fixed at creation, so it
 // keeps its meaning across every navigation.
 //

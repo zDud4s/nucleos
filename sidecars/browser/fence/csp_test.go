@@ -18,7 +18,7 @@ func TestTheFencePolicyCarriesTheDirectivesItIsFor(t *testing.T) {
 		"form-action http: https:": "a form submitting anywhere the fence cannot see it; where it may GO is the allowlist's rule",
 		"object-src 'none'":        "a plugin document, which connect-src does not govern",
 		"base-uri 'none'":          "a rewritten <base>, which changes what every relative url resolves to",
-		"webrtc 'block'":           "ignored by Chrome 151 and sent anyway; spec §6.2b closes when Chrome implements it",
+		"webrtc 'block'":           "ignored by Chrome 151 and sent anyway; closes when Chrome implements it",
 	}
 	for directive, why := range required {
 		if !strings.Contains(Directives, directive) {

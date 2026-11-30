@@ -134,7 +134,7 @@ func TestAFormTheCSPStoppedReachesTheActThatCausedIt(t *testing.T) {
 		t.Fatal("a submission the fence stopped came back as done")
 	}
 	if result.Refusal.Consequence != browser.ConsequenceForm {
-		t.Errorf("named %q rather than the consequence §6.2 already gave it", result.Refusal.Consequence)
+		t.Errorf("named %q rather than the consequence the fence already gave it", result.Refusal.Consequence)
 	}
 
 	// And not on the reading as well: one thing that happened, reported once.

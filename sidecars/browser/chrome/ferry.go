@@ -30,7 +30,7 @@ import (
 // `connect-src 'none'` closes fetch, XHR, EventSource and beacons and cannot be narrowed to an
 // allowlist: CSP3 scheme matching makes `https:` match `wss:` too, and `wss:` is invisible to the
 // CDP interception and to the proxy (a plain CONNECT). So the choice was "no modern web" or an open
-// bidirectional channel to hosts the person is logged into, which spec §6.2 promises never to give.
+// bidirectional channel to hosts the person is logged into, which the fence promises never to give.
 //
 // # The way out
 //
@@ -52,7 +52,7 @@ import (
 //     the target must be a site this profile admits, and the response must carry the
 //     `Access-Control-Allow-*` headers a real browser demands, with credentials only where the
 //     request asked and the server agreed. A server that does not opt in is not read.
-//   - Anything but GET and HEAD. A write is the consequence §6.2 exists to refuse.
+//   - Anything but GET and HEAD. A write is the consequence the fence exists to refuse.
 //   - Sockets: a socket is a channel, and a channel is the thing being refused.
 //   - Streams. `EventSource` is not shimmed (it meets the CSP and `csp.go` reports it) and a `fetch`
 //     of `text/event-stream` is refused once the headers say so; the ferry carries answers that end.
@@ -369,7 +369,7 @@ func (d *Driver) serveFerry(on cdp.SessionID, contextID int64, payload string) {
 	case "GET", "HEAD":
 	default:
 		// The method rule, and it is the same one the fence applies: a write is the consequence
-		// §6.2 exists to refuse, and the ferry is not a way around it.
+		// the fence exists to refuse, and the ferry is not a way around it.
 		refuse(strings.ToUpper(ask.Method) + " has a consequence; the fence carries GET and HEAD")
 		return
 	}
@@ -651,8 +651,8 @@ var (
 // A jar rather than one Cookie header, because a redirect is a new request: the client calls Cookies
 // and SetCookies per hop with that hop's url.
 //
-// Nothing is kept here. Every call goes to the browser, because the profile is the identity (spec
-// §4.2) and a second store would drift from it.
+// Nothing is kept here. Every call goes to the browser, because the profile is the identity
+// and a second store would drift from it.
 type ferryJar struct {
 	d            *Driver
 	ctx          context.Context
@@ -734,7 +734,7 @@ type heldCookie struct {
 
 // cookiesFor asks the BROWSER what it would have sent, which is the only place that knows.
 //
-// Through CDP rather than a jar of our own (spec §4.2: the profile is the identity). httpOnly
+// Through CDP rather than a jar of our own (the profile is the identity). httpOnly
 // cookies come back here too, which authenticated API calls need.
 func (d *Driver) cookiesFor(ctx context.Context, on cdp.SessionID, target string) []heldCookie {
 	result, err := d.conn.Call(ctx, on, "Network.getCookies", map[string]any{"urls": []string{target}})
