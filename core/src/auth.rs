@@ -5748,6 +5748,28 @@ mod tests {
         ));
     }
 
+    /// The area routes are in no scope table: only the owner reaches them.
+    #[test]
+    fn the_area_routes_are_the_owners_alone() {
+        for (method, path) in [
+            (Method::GET, "/areas"),
+            (Method::GET, "/areas/coding"),
+            (Method::PUT, "/agents/a/area"),
+        ] {
+            for scope in [
+                Scope::Run(7),
+                Scope::ApiToken(ApiTokenLevel::ReadOnly),
+                Scope::ApiToken(ApiTokenLevel::RunCreating),
+                Scope::Service(Service::Email),
+                Scope::Service(Service::Council),
+                Scope::TeamRun("team-1".to_owned()),
+            ] {
+                assert!(!permits(&scope, &method, path), "{scope:?} {method} {path}");
+            }
+            assert!(permits(&Scope::Control, &method, path), "{method} {path}");
+        }
+    }
+
     /// This route is owner-only by omission from every scoped route table; this test holds that
     /// omission in place.
     #[test]

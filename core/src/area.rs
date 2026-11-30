@@ -8,6 +8,7 @@ use sqlx::SqlitePool;
 
 pub mod block;
 pub mod classify;
+pub mod views;
 
 /// Exam gain of the knowledge row aliased `k`: mean(score `with`) - mean(score `without`) of its
 /// newest round that has both conditions; NULL when it has none (callers COALESCE to 0). Shared by

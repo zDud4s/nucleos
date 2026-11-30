@@ -518,3 +518,86 @@ async fn no_area_or_an_unknown_one_gives_the_empty_block() {
         assert!(block.text.is_empty() && block.shown_ids.is_empty(), "{id}");
     }
 }
+
+async fn insert_area_row(pool: &SqlitePool, slug: &str, title: &str, trial: i64) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO knowledge
+           (layer, scope_kind, scope_id, source, kind, title, body, status, trial, created_at)
+         VALUES ('procedural', 'area', ?, 'owner', 'memory', ?, 'b', 'active', ?, '2026-11-30T00:00:00+00:00')
+         RETURNING id",
+    )
+    .bind(slug)
+    .bind(title)
+    .bind(trial)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn summaries_count_permanent_trial_and_agents_per_area() {
+    let pool = pool().await;
+    insert_area_row(&pool, "coding", "p1", 0).await;
+    insert_area_row(&pool, "coding", "p2", 0).await;
+    insert_area_row(&pool, "coding", "t1", 1).await;
+    for id in ["a1", "a2", "a3"] {
+        insert_agent(&pool, id, "user").await;
+        set_agent_area(&pool, id, Some("coding")).await.unwrap();
+    }
+    let all = views::summaries(&pool).await.unwrap();
+    let slugs: Vec<&str> = all.iter().map(|s| s.slug.as_str()).collect();
+    let mut sorted = slugs.clone();
+    sorted.sort();
+    assert_eq!(slugs, sorted);
+    let coding = all.iter().find(|s| s.slug == "coding").unwrap();
+    assert_eq!((coding.permanent, coding.trial, coding.agents), (2, 1, 3));
+    let review = all.iter().find(|s| s.slug == "review").unwrap();
+    assert_eq!((review.permanent, review.trial, review.agents), (0, 0, 0));
+    assert!(!review.study_in_flight && review.last_study_at.is_none());
+}
+
+#[tokio::test]
+async fn detail_lists_permanent_before_trial_and_null_exam_for_permanent() {
+    let pool = pool().await;
+    let trial = insert_area_row(&pool, "coding", "t1", 1).await;
+    let perm = insert_area_row(&pool, "coding", "p1", 0).await;
+    let d = views::detail(&pool, "coding").await.unwrap().unwrap();
+    let ids: Vec<i64> = d.rows.iter().map(|r| r.id).collect();
+    assert_eq!(ids, [perm, trial]);
+    assert!(d.rows[0].exam.is_none());
+    let exam = d.rows[1].exam.as_ref().unwrap();
+    assert_eq!((exam.rounds, exam.gain), (0, None));
+    assert!(views::detail(&pool, "nope").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn exam_gain_is_mean_with_minus_mean_without_of_the_newest_round() {
+    let pool = pool().await;
+    let id = insert_area_row(&pool, "coding", "t1", 1).await;
+    for (round, condition, score) in [
+        (1, "with", 0.5),
+        (1, "with", 0.5),
+        (1, "without", 0.5),
+        (1, "without", 0.5),
+        (2, "with", 1.0),
+        (2, "with", 0.8),
+        (2, "without", 0.4),
+        (2, "without", 0.2),
+    ] {
+        sqlx::query(
+            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at)
+             VALUES (?, 1, ?, ?, ?, 't')",
+        )
+        .bind(id)
+        .bind(round)
+        .bind(condition)
+        .bind(score)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let d = views::detail(&pool, "coding").await.unwrap().unwrap();
+    let exam = d.rows[0].exam.as_ref().unwrap();
+    assert_eq!(exam.rounds, 2);
+    assert!((exam.gain.unwrap() - 0.6).abs() < 1e-9, "{:?}", exam.gain);
+}

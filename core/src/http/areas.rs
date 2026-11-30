@@ -1,0 +1,60 @@
+//! Areas (`/areas`, `/agents/{id}/area`). Owner routes: in no `auth.rs` table, so default-deny
+//! leaves them to Control/Admin, like `/knowledge`.
+
+use axum::routing::put;
+
+use super::*;
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/areas", get(list_areas_route))
+        .route("/areas/{slug}", get(get_area_route))
+        .route("/agents/{id}/area", put(put_agent_area))
+}
+
+async fn list_areas_route(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::area::views::AreaSummary>>, StatusCode> {
+    crate::area::views::summaries(&state.pool)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "listing areas failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+async fn get_area_route(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> Result<Json<crate::area::views::AreaDetail>, StatusCode> {
+    match crate::area::views::detail(&state.pool, &slug).await {
+        Ok(Some(found)) => Ok(Json(found)),
+        Ok(None) => Err(StatusCode::NOT_FOUND),
+        Err(error) => {
+            tracing::warn!(%slug, %error, "reading area failed");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AreaBody {
+    area: Option<String>,
+}
+
+async fn put_agent_area(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<AreaBody>,
+) -> StatusCode {
+    match crate::area::set_agent_area(&state.pool, &id, body.area.as_deref()).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(crate::area::SetAreaError::NoSuchAgent) => StatusCode::NOT_FOUND,
+        Err(crate::area::SetAreaError::NoSuchArea) => StatusCode::UNPROCESSABLE_ENTITY,
+        Err(crate::area::SetAreaError::Db(error)) => {
+            tracing::warn!(agent_id = %id, %error, "setting the agent's area failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}

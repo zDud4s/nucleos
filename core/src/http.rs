@@ -35,6 +35,7 @@ mod admin;
 mod agents;
 mod analytics;
 mod analytics_pipeline;
+mod areas;
 mod brains;
 mod central;
 mod chat_edit;
@@ -156,6 +157,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(git_ops::routes())
         .merge(hooks::routes())
         .merge(judging::routes())
+        .merge(areas::routes())
         .merge(knowledge::routes())
         .merge(map::routes())
         .merge(map_flows::routes())
@@ -27095,6 +27097,69 @@ mod tests {
             Some(1),
             "{status}"
         );
+    }
+
+    #[tokio::test]
+    async fn areas_list_reads_the_seeded_areas() {
+        let state = test_state().await;
+        let (status, body) = call(state, "GET", "/areas", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let coding = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["slug"] == "coding")
+            .unwrap();
+        assert_eq!(coding["permanent"], 0);
+        assert_eq!(coding["trial"], 0);
+        assert_eq!(coding["agents"], 0);
+        assert_eq!(coding["study_in_flight"], false);
+        assert!(coding["last_study_at"].is_null());
+    }
+
+    #[tokio::test]
+    async fn areas_detail_is_404_for_an_unknown_slug() {
+        let state = test_state().await;
+        let (status, body) = call(state.clone(), "GET", "/areas/coding", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["rows"], serde_json::json!([]));
+        let (status, _) = call(state, "GET", "/areas/nope", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn areas_put_sets_and_clears_the_agent_area_and_the_agent_json_shows_it() {
+        let state = test_state().await;
+        agent_in(&state.pool, "a").await;
+        let put = |area: serde_json::Value| Some(serde_json::json!({ "area": area }));
+        let (status, _) = call(state.clone(), "PUT", "/agents/a/area", put("coding".into())).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, body) = call(state.clone(), "GET", "/agents/a", None).await;
+        assert_eq!(body["area"], "coding");
+        let (_, list) = call(state.clone(), "GET", "/agents", None).await;
+        let listed = list.as_array().unwrap();
+        assert!(listed.iter().all(|a| a.get("area").is_some()), "{list}");
+        assert!(listed.iter().any(|a| a["area"] == "coding"), "{list}");
+        let (status, _) = call(
+            state.clone(),
+            "PUT",
+            "/agents/a/area",
+            put(serde_json::Value::Null),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, body) = call(state.clone(), "GET", "/agents/a", None).await;
+        assert!(body["area"].is_null(), "{body}");
+        let (status, _) = call(
+            state.clone(),
+            "PUT",
+            "/agents/ghost/area",
+            put("coding".into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(state, "PUT", "/agents/a/area", put("nope".into())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 }
 
