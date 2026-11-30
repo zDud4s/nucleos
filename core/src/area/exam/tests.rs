@@ -785,7 +785,7 @@ async fn broken_keys_across_rounds_retire_all_tasks_and_the_row_still_waits_aliv
 #[tokio::test]
 async fn a_malformed_coding_key_that_slipped_in_scores_infra_and_never_writes_a_result() {
     let (pool, k) = setup_area_with_raw_coding_task(r#"{"tests":"nope"}"#).await;
-    let out = run_round(&pool, &ScriptedRunner::always("```python\nprint(1)\n```"), &SandboxPython, "coding", k)
+    let out = run_round(&pool, &ScriptedRunner::always("```python\nprint(1)\n```"), &FakeExec::panicking(), "coding", k)
         .await
         .unwrap();
     assert!(matches!(out, RoundOutcome::Infra(_)));
