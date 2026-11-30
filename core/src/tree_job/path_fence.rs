@@ -156,7 +156,15 @@ async fn own_changes(
     {
         let differing = lines(&listing);
         // A file master changed after the branch left it is also listed: kept, as before.
-        changed = fence_scope::not_from_integration(&changed, &differing);
+        // The default commit the branch merged: a file equal to it is merged master, not own work,
+        // even when master has moved on since. A git failure keeps the file.
+        let mut vs_merge_base = changed.clone();
+        if let Ok(base) = git(root, &["merge-base", default, git_branch]).await
+            && let Ok(listing) = git(root, &["diff", "--name-only", base.trim(), git_branch]).await
+        {
+            vs_merge_base = lines(&listing);
+        }
+        changed = fence_scope::own_work(&changed, &differing, &vs_merge_base);
     }
     let mut kept = Vec::with_capacity(changed.len());
     for file in changed {

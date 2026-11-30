@@ -46,6 +46,18 @@ pub(super) fn not_from_integration(changed: &[String], differing: &[String]) -> 
         .collect()
 }
 
+/// `changed` reduced to the branch's own work: a file stays only when it differs from the current
+/// default branch (`vs_default`) AND from the default-branch commit the branch merged
+/// (`vs_merge_base`, `git diff --name-only <merge-base> <branch>`), so files that merely equal an
+/// older merged master drop out.
+pub(super) fn own_work(
+    changed: &[String],
+    vs_default: &[String],
+    vs_merge_base: &[String],
+) -> Vec<String> {
+    not_from_integration(&not_from_integration(changed, vs_default), vs_merge_base)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lang {
     Rust,
@@ -286,6 +298,22 @@ mod tests {
             s(&["core/src/a.rs"])
         );
         assert!(not_from_integration(&changed, &[]).is_empty());
+    }
+
+    #[test]
+    fn files_equal_to_an_older_merged_master_are_dropped() {
+        let changed = s(&["merged.rs", "own.rs", "moved.rs"]);
+        let vs_default = s(&["merged.rs", "own.rs", "moved.rs"]);
+        let vs_merge_base = s(&["own.rs", "moved.rs"]);
+        assert_eq!(
+            own_work(&changed, &vs_default, &vs_merge_base),
+            s(&["own.rs", "moved.rs"])
+        );
+        // Equal to current master: dropped whatever the merge base says.
+        assert_eq!(
+            own_work(&changed, &s(&["own.rs"]), &changed),
+            s(&["own.rs"])
+        );
     }
 
     #[test]
