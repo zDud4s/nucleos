@@ -21,6 +21,7 @@ pub use tree_dossier::*;
 
 mod extract;
 mod generalise;
+pub mod team;
 pub use extract::*;
 
 use sqlx::SqliteConnection;

@@ -5265,6 +5265,41 @@ mod tests {
         assert_eq!(open_items, 0, "a finished department left open items");
     }
 
+    /// A run that ends leaves exactly one distillation row, however many times it is finished.
+    #[tokio::test]
+    async fn finish_enqueues_once_and_a_second_finish_does_not() {
+        let (state, _root) = state_with_root().await;
+        marketing(&state).await;
+        sqlx::query("UPDATE agents SET area = 'marketing' WHERE id = 'copywriter'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let id = start(&state, "marketing", "write the launch post", None)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO team_items (team_run_id, ordinal, round, agent_id, description, state)
+             VALUES (?, 1, 0, 'copywriter', 'work', 'running')",
+        )
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+        let run = fetch_run(&state, &id).await;
+        finish(&state, &run, "failed", "boom").await.unwrap();
+        finish(&state, &run, "done", "again").await.unwrap();
+
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM distill_queue WHERE cause = 'team_run_ended' AND team_run_id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+    }
+
     /// A delivery that cannot be written must end the run, not fail the same way every tick while
     /// the run counts as live forever.
     #[tokio::test]
