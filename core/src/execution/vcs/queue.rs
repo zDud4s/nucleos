@@ -73,7 +73,7 @@ where
 {
     if !origin.may_queue(op) {
         return Err(sqlx::Error::Protocol(format!(
-            "{} is queued only by the daemon itself (spec 2026-10-05 §6.2); a {} cannot ask for one",
+            "{} is queued only by the daemon itself; a {} cannot ask for one",
             op.kind(),
             origin.as_str()
         )));
