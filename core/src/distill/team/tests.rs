@@ -487,16 +487,31 @@ fn classify_marks_files_paths_and_versions_as_project_facts_and_a_plain_rule_as_
         &[],
     );
     assert_eq!(classify(&plain, &none), Disposition::Candidate);
-    let with_file = lesson("Read first", "Read the assertion before editing.", &["a.rs"]);
+    let with_file = lesson(
+        "Read first",
+        "Read the assertion before editing.",
+        &["a.rs"],
+    );
     assert_eq!(classify(&with_file, &none), Disposition::ProjectFact);
-    let versioned = lesson("Pin it", "Keep the lock file in sync with tokio 1.38.2.", &[]);
+    let versioned = lesson(
+        "Pin it",
+        "Keep the lock file in sync with tokio 1.38.2.",
+        &[],
+    );
     assert_eq!(classify(&versioned, &none), Disposition::ProjectFact);
-    let named = lesson("Use acme", "Never call the acme service without a timeout.", &[]);
+    let named = lesson(
+        "Use acme",
+        "Never call the acme service without a timeout.",
+        &[],
+    );
     assert_eq!(
         classify(&named, &["acme".to_owned()]),
         Disposition::ProjectFact
     );
-    assert_eq!(classify(&lesson(" ", "x", &[]), &none), Disposition::Nothing);
+    assert_eq!(
+        classify(&lesson(" ", "x", &[]), &none),
+        Disposition::Nothing
+    );
 }
 
 async fn plan_one_failure_repeat(pool: &SqlitePool) -> Proposed {

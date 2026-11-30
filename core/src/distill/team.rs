@@ -286,7 +286,7 @@ pub struct Proposed {
 
 /// Pure: a lesson is a project fact when it names files, or a path, id, version or project name
 /// (the same family as admission's generality check).
-pub fn classify(lesson: &Lesson, project_names: &[String]) -> Disposition {
+pub(crate) fn classify(lesson: &Lesson, project_names: &[String]) -> Disposition {
     if lesson.title.trim().is_empty() || lesson.body.trim().is_empty() {
         return Disposition::Nothing;
     }
@@ -607,7 +607,14 @@ pub(crate) async fn drain(state: &crate::state::AppState, asked: Extractor<'_>) 
         };
         let now = Utc::now();
         let Some(team_run_id) = row.team_run_id.clone() else {
-            super::fail(pool, &row, "vocabulary", "a team row without a team run", now).await;
+            super::fail(
+                pool,
+                &row,
+                "vocabulary",
+                "a team row without a team run",
+                now,
+            )
+            .await;
             continue;
         };
         match process_team_end_with(state, asked, &team_run_id).await {
@@ -632,10 +639,24 @@ pub(crate) async fn drain(state: &crate::state::AppState, asked: Extractor<'_>) 
                 break;
             }
             Err(TeamError::Model(error)) => {
-                super::fail(pool, &row, "model", &super::model_error_message(&error), now).await
+                super::fail(
+                    pool,
+                    &row,
+                    "model",
+                    &super::model_error_message(&error),
+                    now,
+                )
+                .await
             }
             Err(TeamError::JudgeUnavailable) => {
-                super::fail(pool, &row, "judge", "the admission judge was unavailable", now).await
+                super::fail(
+                    pool,
+                    &row,
+                    "judge",
+                    "the admission judge was unavailable",
+                    now,
+                )
+                .await
             }
             Err(TeamError::Db(_)) => {
                 super::fail(pool, &row, "db", "writing the team lesson failed", now).await
