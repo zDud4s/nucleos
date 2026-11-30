@@ -5,24 +5,20 @@ use super::*;
 /// Whether `command` is exactly `nucleos-core --verify-ticket <digits>` or `nucleos-core --verify`,
 /// each optionally followed by `--verify-wait <digits>` (and the `=` spellings of both flags).
 ///
-/// Both ask the RUNNING daemon about a worktree or an existing ticket and print its verdict: they
-/// never start a daemon, never submit anything the daemon would not accept from the session's own
-/// worktree, and write nothing. Every other word after `nucleos-core` (`--land`, `--set-*`, a
-/// second flag, a path) is left to the rest of the classifier, which asks a person.
+/// Both only ask the RUNNING daemon and print its verdict; they write nothing. Every other word
+/// after `nucleos-core` (`--land`, `--set-*`, a second flag, a path) is left to the rest of the
+/// classifier.
 ///
-/// The program word is the bare `nucleos-core` or the full path of THIS daemon's own executable
-/// (`std::env::current_exe`), which is what the IDE box's `wait_with` names because the binary is
-/// not on PATH; a double-quoted path may hold spaces. Any other path, even to a file with the same
-/// name, is not the daemon and is left to the rest of the classifier.
+/// The program is the bare `nucleos-core` or the full path of THIS daemon's executable (a quoted
+/// path may hold spaces). Any other path, even to a same-named file, is not the daemon.
 ///
-/// `command` is the normalized (lower-cased) segment and `raw` the same segment as written: the
-/// flags are read from the first, but a path is compared as written, since only Windows folds case.
+/// `command` is the normalized (lower-cased) segment, `raw` the same as written: a path is
+/// compared as written, since only Windows folds case.
 pub(super) fn is_verify_client_call(command: &str, raw: &str) -> bool {
     fn digits(text: &str) -> bool {
         !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
     }
-    // The words below are decoded by `flag_words`, and the allow side never trusts a decoded
-    // `$'...'` or `$"..."` word: refused here too, not only by the caller's shape guard.
+    // `flag_words` decodes `$'...'`/`$"..."`, which the allow side never trusts: refuse here too.
     if has_ansi_c_or_locale_quote(command) || has_ansi_c_or_locale_quote(raw) {
         return false;
     }
@@ -43,8 +39,6 @@ pub(super) fn is_verify_client_call(command: &str, raw: &str) -> bool {
     }
     let words = flag_words(arguments);
     let mut rest: &[String] = &words;
-    // The command proper: `--verify` (optionally `--full`), `--verify-ticket <n>` or
-    // `--verify-ticket=<n>`.
     rest = match rest {
         [flag, full, tail @ ..] if flag == "--verify" && full == "--full" => tail,
         [flag, tail @ ..] if flag == "--verify" => tail,

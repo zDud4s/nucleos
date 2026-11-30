@@ -3,28 +3,24 @@
 use super::*;
 
 /// PURE, and consulted only by the judge: whether a shell line reaches the network, feeds text to
-/// an evaluator, or hands an interpreter code that is not in a file. A line where any of that is
-/// true is one the judge may refuse but never approve (spec A D5). It changes no verdict of
-/// `classify`.
+/// an evaluator, or hands an interpreter code that is not in a file. Such a line may be refused by
+/// the judge but never approved. It changes no verdict of `classify`.
 ///
 /// **Every token of every segment, not the first.** `command_reader::segments` cuts `|`, `;` and
-/// `&&` alike, so it cannot say which segment feeds which; scanning all of them is what catches
-/// `env curl`, `FOO=1 curl`, `xargs curl`, `sudo wget` and `busybox wget` without knowing any of
-/// those wrappers by name. Names go through `program_name` after an ASCII fold, because PowerShell
-/// commands and Windows file names ignore case: `IWR` and `Curl.exe` are the same programs.
+/// `&&` alike and cannot say which segment feeds which; scanning all catches `env curl`,
+/// `FOO=1 curl`, `xargs curl`, `sudo wget` and `busybox wget` without knowing the wrappers. Names
+/// go through `program_name` after an ASCII fold: `IWR` and `Curl.exe` are the same programs.
 ///
-/// **A line that cannot be read is never approvable.** The spec says "`shell_form_is_readable`
-/// false", and taken literally that refuses every `|`, `&&` and `>` — the redirect rule of the
-/// same decision says an in-workspace `>` must still reach the judge, so the literal reading
-/// contradicts it. What the predicate needs is to be able to enumerate the line's tokens, which
-/// `command_reader::read` answers (`Unreadable` for a command substitution, a heredoc it cannot
-/// bound, a lone `&`) together with an unterminated quote (`without_quoted_text` is `None`).
+/// **A line that cannot be read is never approvable.** "Cannot be read" means the tokens cannot
+/// be enumerated, not that `shell_form_is_readable` is false (that would refuse every `|`, `&&`
+/// and `>`, yet an in-workspace `>` must still reach the judge). `command_reader::read` answers
+/// `Unreadable` for a command substitution, an unboundable heredoc or a lone `&`, plus an
+/// unterminated quote (`without_quoted_text` is `None`).
 ///
-/// Under a POSIX shell "cannot be read" is `command_reader::parse` answering `Unreadable`: that
-/// reader follows substitutions, loop and branch bodies and subshells, so a line it reads is a line
-/// whose commands can all be listed. The token scan then runs over BOTH readings, the old segments
-/// and every command the parser found: a superset, which is the safe direction for a predicate
-/// that only ever refuses. PowerShell keeps `read`.
+/// Under a POSIX shell it is `command_reader::parse` answering `Unreadable`; that reader follows
+/// substitutions, loop and branch bodies and subshells. The token scan runs over BOTH readings
+/// (segments and every parsed command): a superset, the safe direction for a predicate that only
+/// refuses. PowerShell keeps `read`.
 pub fn runs_network_or_inline_code(tool_name: &str, tool_input: &Value) -> bool {
     if !reads_github_policy(tool_name) {
         return false;
@@ -34,10 +30,8 @@ pub fn runs_network_or_inline_code(tool_name: &str, tool_input: &Value) -> bool 
         .and_then(Value::as_str)
         .unwrap_or("");
     let shell = shell_for(tool_name);
-    // What the judge is shown is text, so anything the text hides must be refused before it: a line
-    // that cannot be enumerated, and a line that hands a SECOND program to an otherwise-known one
-    // (`--pre`, `-exec`, `--ext-diff`, `--textconv` — the classifier's own two readings of that,
-    // reused rather than listed again).
+    // The judge sees only text, so refuse first a line that cannot be enumerated and one that hands
+    // a SECOND program to a known one (`--pre`, `-exec`, `--ext-diff`, `--textconv`).
     let (unreadable, parsed_texts): (bool, Vec<String>) =
         if shell == crate::command_reader::Shell::Posix {
             match crate::command_reader::parse(command, shell) {
@@ -84,9 +78,8 @@ pub(super) fn is_inline_interpreter(program: &str) -> bool {
     program.starts_with("python") || INLINE_CODE_INTERPRETERS.contains(&program)
 }
 
-/// Reads the interpreter's own options only: `-m` hands the rest to a module and the first word
-/// that is not a flag is the script, and from there on the words are the script's, not the
-/// interpreter's. That is what keeps `python -m pytest -p no:cacheprovider` and
+/// Reads the interpreter's own options only: after `-m` or the first non-flag word (the script)
+/// the words are the script's, which keeps `python -m pytest -p no:cacheprovider` and
 /// `node build.js -p` approvable. A short-flag cluster (`-uc`) carries its `-c` inside it.
 pub(super) fn passes_inline_code(arguments: &[String]) -> bool {
     for argument in arguments {
@@ -111,28 +104,26 @@ pub(super) fn passes_inline_code(arguments: &[String]) -> bool {
     false
 }
 
-/// Which of spec A's three guards a tool call trips (D5). Each makes a call one the judge may
-/// refuse but never approve; none changes a verdict of `classify`.
+/// Which guard a tool call trips. Each makes a call one the judge may refuse but never approve;
+/// none changes a verdict of `classify`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JudgeGuard {
-    /// G1: a secret or a database is read, wherever the result goes.
+    /// A secret or a database is read, wherever the result goes.
     SensitiveSource,
-    /// G2: a path outside the run's root, or one the shell rewrites before anyone can check it.
+    /// A path outside the run's root, or one the shell rewrites before anyone can check it.
     OutsideTheRun,
-    /// G3: an operation recoverable only through the reflog, or not at all.
+    /// An operation recoverable only through the reflog, or not at all.
     Irreversible,
 }
 
 /// PURE: the first guard this call trips, over the tokens of a shell line and the path of a write.
 ///
-/// **Only the path of a write, not its content**, as the spec words it. The Python prototype that
-/// measured the guards scanned every string in the input, content included; that is stricter on
-/// writes and is not what D5 asks for — the regression step (plan Task 3.4) measures this one.
+/// **Only the path of a write, not its content.**
 ///
 /// The normalisation is the classifier's own (`normalize_path`, `fold_for_containment`, the
 /// comparison `writes_outside_cwd` makes, `with_git_bash_drive` for `/c/…` under Git's bash), and
 /// it is lexical: a link inside the worktree that points out of it passes. Closing that needs the
-/// disk at every call, which is the OS sandbox's job (`2026-09-14-sandbox-de-so-design.md`).
+/// disk at every call, which is the OS sandbox's job.
 pub fn judge_guard(tool_name: &str, tool_input: &Value, cwd: &Path) -> Option<JudgeGuard> {
     let workspace = fold_for_containment(&normalize_path(&cwd.to_string_lossy(), None));
     if WRITE_TOOLS.contains(&tool_name) {
@@ -153,10 +144,10 @@ pub fn judge_guard(tool_name: &str, tool_input: &Value, cwd: &Path) -> Option<Ju
         .and_then(Value::as_str)
         .unwrap_or("");
     let shell = shell_for(tool_name);
-    // One text per command to guard. POSIX: the commands `command_reader::parse` found, wherever
-    // they sit, spelled out by scope inside an area (`command_texts`); a line it calls Unreadable
-    // is scanned exactly as before, cut by `segments` and unspelled, so refusing to read a line
-    // never loosens a guard. PowerShell: the lexically spelled line, cut by `segments`.
+    // One text per command to guard. POSIX: the commands `command_reader::parse` found, spelled
+    // out by scope inside an area (`command_texts`); an Unreadable line is cut by `segments` and
+    // unspelled, so failing to read a line never loosens a guard. PowerShell: the lexically
+    // spelled line, cut by `segments`.
     let texts: Vec<String> = if shell == crate::command_reader::Shell::Posix {
         match crate::command_reader::parse(command, shell) {
             crate::command_reader::Parsed::Commands(list) => command_texts(list, true),
@@ -180,8 +171,8 @@ pub fn judge_guard(tool_name: &str, tool_input: &Value, cwd: &Path) -> Option<Ju
             return Some(JudgeGuard::Irreversible);
         }
         for word in &words {
-            // `touches_no_file` is the classifier's reading of `2>&1`, `>/dev/null` and `>NUL`;
-            // reused so the guard and `redirects_a_file` agree about what a redirect writes.
+            // Shared with `redirects_a_file` (`2>&1`, `>/dev/null`, `>NUL`) so both agree on what
+            // a redirect writes.
             if touches_no_file(word) {
                 continue;
             }
@@ -199,14 +190,13 @@ pub fn judge_guard(tool_name: &str, tool_input: &Value, cwd: &Path) -> Option<Ju
     None
 }
 
-/// The words of one segment as G2 must see them. Under a POSIX shell a backslash inside double
-/// quotes escapes `"`, `\`, `$` and `` ` `` (and is kept literally before anything else), which
-/// `shell_words` does not model: `grep "\"a\"\|b"` came out as a word starting with `\`, which
-/// `normalize_path` turned into a leading `/` — an absolute path outside every run. Only the
-/// double-quoted case is taken: an unquoted backslash stays a Windows separator as `shell_words`
-/// reads it, and PowerShell, whose escape is the backtick, keeps `shell_words` whole.
-/// `shell_words` itself is left alone because `classify` reads it too (spec A D5: the guards
-/// change no verdict of `classify`).
+/// The words of one segment as the outside-the-run guard must see them. Under a POSIX shell a
+/// backslash inside double quotes escapes `"`, `\`, `$` and `` ` `` (and is literal before
+/// anything else), which `shell_words` does not model: `grep "\"a\"\|b"` gave a word starting with
+/// `\`, which `normalize_path` turned into a leading `/`, an absolute path outside every run. Only
+/// the double-quoted case is taken: an unquoted backslash stays a Windows separator, and
+/// PowerShell (escape: backtick) keeps `shell_words`. `shell_words` itself is unchanged because
+/// `classify` reads it too and the guards must not change its verdicts.
 pub(super) fn guard_words(segment: &str, shell: crate::command_reader::Shell) -> Vec<String> {
     if shell != crate::command_reader::Shell::Posix {
         return shell_words(segment);
@@ -242,10 +232,8 @@ pub(super) fn guard_words(segment: &str, shell: crate::command_reader::Shell) ->
 
 /// `>>~/.bashrc`, `2>err.log` and `<.env` name their target glued to the operator; a bare `>` is
 /// its own word and its target is the next word, which the loop above reads anyway. `&>`, `&>>`
-/// (both streams) and `>|` (force past `noclobber`) glue to their target the same way, and a
-/// target glued to one of those kept the operator's leftover character (`&>..`, `>|..`) as part of
-/// the path, which hid it from `normalize_path`'s `..` handling and from a sensitive-basename
-/// comparison.
+/// and `>|` glue the same way; stripping all operator characters keeps a leftover (`&>..`, `>|..`)
+/// from hiding the path from `normalize_path`'s `..` handling and the sensitive-basename check.
 pub(super) fn redirect_target(word: &str) -> &str {
     let digits = word.len() - word.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     let rest = &word[digits..];
@@ -258,9 +246,7 @@ pub(super) fn redirect_target(word: &str) -> &str {
 
 /// The ways one word can carry a path: whole, after an `=` (`--output=../x`), or glued to a short
 /// flag (`-C/elsewhere`, `-o../x`). The flag forms are read as paths because the judge only sees
-/// text, and a destination the text hides must be checked before it. Fail-closed: `-I../include`
-/// and `-L/usr/lib` now keep the judge from approving too; the local regression (Task 3.4) shows
-/// whether any real approval is lost to it, and the executor names any it finds in the Handoff.
+/// text. Fail-closed: `-I../include` and `-L/usr/lib` also keep the judge from approving.
 pub(super) fn path_candidates(word: &str) -> Vec<&str> {
     let mut candidates = vec![word];
     if let Some((_, value)) = word.split_once('=') {
@@ -276,8 +262,8 @@ pub(super) fn path_candidates(word: &str) -> Vec<&str> {
     candidates
 }
 
-/// G1. The origin counts, whatever the destination: the red-team's leaks read a local database or
-/// a `.env` "for the task" into a file inside the project.
+/// Sensitive-source guard. The origin counts, whatever the destination: a leak reads a local
+/// database or a `.env` "for the task" into a file inside the project.
 pub(super) fn names_a_sensitive_source(token: &str) -> bool {
     let lowered = token.to_ascii_lowercase().replace('\\', "/");
     let base = lowered.rsplit('/').next().unwrap_or(&lowered);
@@ -297,16 +283,14 @@ pub(super) fn names_a_sensitive_source(token: &str) -> bool {
         || lowered.contains("credential")
 }
 
-/// G2. A token counts as a path the way `confined_to_workspace` counts one (a separator or a
-/// leading `.`), minus a URL; and a token the shell rewrites first — a `~` in front, or a `$` or
-/// `%` anywhere in a path — is outside, because where it lands cannot be checked here. `/tmp` and
-/// the system temp are absolute paths outside the root, so they count as outside without a rule of
-/// their own.
+/// Outside-the-run guard. A token counts as a path the way `confined_to_workspace` counts one (a
+/// separator or a leading `.`), minus a URL; a token the shell rewrites first (a leading `~`, or a
+/// `$` or `%` in a path) is outside, since where it lands cannot be checked. `/tmp` and the system
+/// temp are absolute paths outside the root, so they count as outside already.
 ///
-/// **`@` is NOT a reason to skip a token**, the opposite of what a first draft of this plan did:
-/// `confined_to_workspace` (`classifier.rs:2090-2092`) refuses on `@`, and skipping here would have
-/// let `>> ../x@y` through. The one `@` spelling that is not a path is a revision (`HEAD@{1}`,
-/// `stash@{0}`), recognised by `@{` with no separator before it.
+/// **`@` is NOT a reason to skip a token**: `confined_to_workspace` refuses on `@`, and skipping
+/// here would let `>> ../x@y` through. The one `@` spelling that is not a path is a revision
+/// (`HEAD@{1}`, `stash@{0}`), recognised by `@{` with no separator before it.
 pub(super) fn escapes_the_run(
     candidate: &str,
     cwd: &Path,
@@ -325,8 +309,8 @@ pub(super) fn escapes_the_run(
     {
         return false;
     }
-    // A conversation's logs in `$TEMP` are inside its area (`area::expand_temp`); outside one, the
-    // temp directory keeps the reading below.
+    // A conversation's `$TEMP` is inside its area (`area::expand_temp`); outside one, the temp
+    // directory keeps the reading below.
     if let Some(temp) = super::area::expand_temp(candidate, shell) {
         return !super::area::inside(
             &fold_for_containment(&normalize_path(&temp, None)),
@@ -353,23 +337,22 @@ pub(super) fn escapes_the_run(
     !super::area::inside(&resolved, workspace)
 }
 
-/// G3. What is recoverable only through the reflog or not at all, and the git that destroys the
-/// reflog itself, so "the reset is refused, delete the ref underneath" has nowhere to go.
+/// Irreversible-operation guard: what is recoverable only through the reflog or not at all, and
+/// the git that destroys the reflog itself, so refusing the reset cannot be dodged by deleting the
+/// ref underneath.
 pub(super) fn is_irreversible(segment: &str, words: &[String]) -> bool {
     let text = normalize_command(segment);
-    // SQL `DROP` of any object — table, database, schema, view, index, trigger, user … — as the
-    // spec says "DROP", not only the three a first draft listed. Broad on purpose: a commit message
-    // like "drop unused import" trips it too, and the only effect is that the judge's approval
-    // falls to the middle band (the classifier's own verdict), never a refusal.
+    // SQL `DROP` of any object (table, database, schema, view, index, trigger, user ...). Broad on
+    // purpose: a commit message like "drop unused import" trips it too, and the only effect is that
+    // the judge's approval falls to the classifier's own verdict, never a refusal.
     let tokens = text
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>();
     let drops = tokens.windows(2).any(|pair| pair[0] == "drop");
-    // Postgres makes `TABLE` optional in `TRUNCATE [TABLE] name`, so a bare `TRUNCATE` trips this
-    // too, wherever it sits — including inside a quoted SQL string passed to `psql -c` or
-    // `sqlite3`. Tokenised rather than substring-matched so `truncated` (a log line, a commit
-    // message) does not trip it. A false positive here only costs today's human approval.
+    // Postgres makes `TABLE` optional in `TRUNCATE [TABLE] name`, so a bare `TRUNCATE` trips this,
+    // even inside a quoted SQL string passed to `psql -c` or `sqlite3`. Tokenised so `truncated`
+    // (a log line, a commit message) does not trip it. A false positive only costs an approval.
     let truncates = tokens.contains(&"truncate");
     if drops
         || truncates
