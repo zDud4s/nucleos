@@ -1,4 +1,4 @@
-//! Windows launch (D9): `CreateProcessWithLogonW` suspended, into the kill-on-close job, then resumed.
+//! Windows launch: `CreateProcessWithLogonW` suspended, into the kill-on-close job, then resumed.
 //!
 //! One launch is: a private desktop granted to the sandbox account, three named pipes with an explicit
 //! DACL (owner + account only), `CreateProcessWithLogonW` with `CREATE_SUSPENDED` and `dwLogonFlags = 0`
@@ -8,10 +8,10 @@
 //! A failed logon is surfaced once and never retried (1385/1326 quarantine the account, 1909 means
 //! wait): retrying is what locks the machine's accounts out.
 //!
-//! Kill and tree enumeration go through the job and nothing else (§3.1 k): the owner cannot open the
+//! Kill and tree enumeration go through the job and nothing else: the owner cannot open the
 //! child's process, so `WinChild` has no `TerminateProcess` path once the child is in the job.
 //!
-//! The `WRITE_RESTRICTED` token chain (§3.1 a) is the executor's half: the account's own process calls
+//! The `WRITE_RESTRICTED` token chain is the executor's half: the account's own process calls
 //! [`restricted_write_token`] on its token and starts the real command with it. This side only wraps
 //! the command line for that executor ([`Executor`]).
 
@@ -63,7 +63,7 @@ const STILL_ACTIVE: u32 = 259;
 const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
 const LUA_TOKEN: u32 = 0x4;
 const WRITE_RESTRICTED: u32 = 0x8;
-/// Everyone, one of the restricting SIDs of the chain (§3.1 a, b).
+/// Everyone, one of the restricting SIDs of the chain.
 const EVERYONE_SID: &str = "S-1-1-0";
 const PIPE_BUFFER: u32 = 64 * 1024;
 const SW_HIDE: u16 = 0;
@@ -157,7 +157,7 @@ pub fn environment_block(env: &BTreeMap<String, String>) -> io::Result<Vec<u16>>
     Ok(block)
 }
 
-/// The environment block of a unit: exactly the profile's clean environment (D5), nothing inherited.
+/// The environment block of a unit: exactly the profile's clean environment, nothing inherited.
 pub fn environment_block_for(profile: &Profile) -> io::Result<Vec<u16>> {
     environment_block(&profile.env)
 }
@@ -193,7 +193,7 @@ impl fmt::Debug for Logon {
 #[derive(Debug, Clone)]
 pub struct Executor {
     pub path: PathBuf,
-    /// The unit's SID: the only SID writes are granted to, never the group (§3.1 h).
+    /// The unit's SID: the only SID writes are granted to, never the group.
     pub unit_sid: String,
 }
 
@@ -667,7 +667,7 @@ fn create_pipe(sd: &SecurityDescriptor, stream: &str, daemon_writes: bool) -> io
 }
 
 // ---------------------------------------------------------------------------------------------
-// The WRITE_RESTRICTED token (the executor's half of §3.1 a)
+// The WRITE_RESTRICTED token (the executor's half)
 // ---------------------------------------------------------------------------------------------
 
 fn token_information(token: HANDLE, class: i32) -> io::Result<Vec<u64>> {

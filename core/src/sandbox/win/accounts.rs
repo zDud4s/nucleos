@@ -1,5 +1,5 @@
 //! Windows sandbox accounts: the pool `nucleos-sbx-1..N`, the out-of-pool accounts and the
-//! allocation of a pool account to a unit (spec D8.1, §5).
+//! allocation of a pool account to a unit.
 //!
 //! Allocation goes over [`UnitStore`], so the tests use a fake and production uses
 //! [`SqliteUnitStore`] (the `sandbox_units` repo). Nothing here creates an account: that is

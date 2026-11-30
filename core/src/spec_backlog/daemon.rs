@@ -421,7 +421,7 @@ impl DaemonLauncher<'_> {
     }
 }
 
-/// The landing mode of every spec tree. Owner, 2026-11-04: "once a spec enters, the tree must
+/// The landing mode of every spec tree. Owner: "once a spec enters, the tree must
 /// guarantee everything is done until the end" — so the tree lands its work into the project's
 /// integration branch instead of leaving it held on `spec/<stem>`, and a Done audit means the work
 /// is on the integration branch.
@@ -1052,7 +1052,7 @@ mod tests {
         }
     }
 
-    /// Owner, 2026-11-04: once a spec enters, its tree carries the work to the end — the body asks
+    /// Owner: once a spec enters, its tree carries the work to the end — the body asks
     /// the daemon to land into the integration branch, never the route's `hold` default.
     #[test]
     fn a_spec_tree_is_launched_to_land_into_the_integration_branch() {
