@@ -87,6 +87,12 @@ impl AgentText for RunsAgentText {
                     .ok_or_else(|| AgentRunError::Failed(format!("run {run_id} left no reply")));
             }
             if std::time::Instant::now() >= deadline {
+                // Best effort: a run left live would keep its concurrency slot.
+                if !crate::execution::runs::finalize_termination(&self.state, run_id, "cancelled")
+                    .await
+                {
+                    tracing::warn!(run_id, "could not cancel the timed-out area run");
+                }
                 return Err(AgentRunError::Failed(format!("run {run_id} timed out")));
             }
             tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;

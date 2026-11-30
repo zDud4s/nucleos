@@ -3019,7 +3019,7 @@ mod tests {
             .unwrap();
         let second = propose_teammate(
             &state,
-            &Scope::TeamRun(run_id),
+            &Scope::TeamRun(run_id.clone()),
             &as_node(director),
             &second_request,
         )
@@ -3035,7 +3035,16 @@ mod tests {
             area: "coding".to_owned(),
             ..a_lawyer()
         };
-        let existing = file_recruit(&state, &existing).await.unwrap();
+        // `file_recruit` would create the Marketing team a second time: reuse the run above.
+        let existing = propose_teammate(
+            &state,
+            &Scope::TeamRun(run_id),
+            &as_node(director),
+            &existing,
+        )
+        .await
+        .unwrap()
+        .proposal_id;
         approve_recruit(&state.pool, existing, None).await.unwrap();
         assert_eq!(study_rows(&state, "coding").await, 0);
     }

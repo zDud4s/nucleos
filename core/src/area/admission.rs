@@ -267,6 +267,16 @@ fn is_negative(text: &str) -> bool {
 /// rejection (a `rejected` row is a permanent tombstone) so the item can be judged again later.
 pub const JUDGE_UNAVAILABLE: &str = "judge unavailable";
 
+/// Prefix of the reason for an item the judge's reply skipped.
+const JUDGE_OMITTED: &str = "judge omitted item";
+
+/// Whether a rejection is an outage or an omission rather than a judgment: it must not be logged
+/// (a `rejected` row is a permanent tombstone), so the item can be judged again later.
+pub fn is_retryable(why: &RejectReason) -> bool {
+    matches!(why, RejectReason::JudgeRejected(r)
+        if r == JUDGE_UNAVAILABLE || r.starts_with(JUDGE_OMITTED))
+}
+
 /// The package the judge runs as. Never the researcher: the author is not consulted.
 const JUDGE_PACKAGE: &str = "reviewer";
 
@@ -307,18 +317,25 @@ fn unavailable(n: usize) -> Vec<Verdict> {
         .collect()
 }
 
-/// The JSON object of a reply: the LAST fenced json block, else the first `{` to the last `}`.
+/// The JSON object of a reply: the LAST fenced json block, else (only when the reply has no
+/// "```json" fence at all) the first `{` to the last `}`.
 fn verdict_object(reply: &str) -> Option<serde_json::Value> {
     let fenced = reply.rfind("```json").and_then(|at| {
         let rest = &reply[at + "```json".len()..];
         let end = rest.find("```")?;
         Some(rest[..end].trim().to_owned())
     });
-    let spanned = reply
-        .find('{')
-        .zip(reply.rfind('}'))
-        .filter(|(a, b)| a < b)
-        .map(|(a, b)| reply[a..=b].to_owned());
+    // The span fallback is for a reply with no fence at all: an invalid or unterminated last fence
+    // fails closed rather than falling back to a contract example quoted inline.
+    let spanned = if reply.contains("```json") {
+        None
+    } else {
+        reply
+            .find('{')
+            .zip(reply.rfind('}'))
+            .filter(|(a, b)| a < b)
+            .map(|(a, b)| reply[a..=b].to_owned())
+    };
     [fenced, spanned]
         .into_iter()
         .flatten()
@@ -364,7 +381,7 @@ pub fn parse_verdicts(reply: &str, n: usize) -> Vec<Verdict> {
         .enumerate()
         .map(|(i, slot)| {
             slot.unwrap_or_else(|| {
-                Verdict::Reject(RejectReason::JudgeRejected(format!("judge omitted item {i}")))
+                Verdict::Reject(RejectReason::JudgeRejected(format!("{JUDGE_OMITTED} {i}")))
             })
         })
         .collect()
@@ -384,7 +401,10 @@ pub async fn admit_batch_with(
     let task = judge_task(area, &batch);
     match driver.run(JUDGE_PACKAGE, &task, JUDGE_CONTRACT).await {
         Ok(reply) => parse_verdicts(&reply, batch.len()),
-        Err(_) => unavailable(batch.len()),
+        Err(error) => {
+            tracing::warn!(?error, "the area judge run failed; treating it as an outage");
+            unavailable(batch.len())
+        }
     }
 }
 
@@ -411,13 +431,17 @@ fn reason_text(why: &RejectReason) -> String {
 }
 
 /// Records a rejected candidate: a `rejected` row that doubles as a tombstone, so a re-proposal of
-/// the same text is `Tombstoned`, and a `knowledge_events` row saying why.
+/// the same text is `Tombstoned`, and a `knowledge_events` row saying why. A retryable reason (an
+/// outage or an omitted item, see `is_retryable`) writes nothing.
 pub async fn log_rejection(
     pool: &SqlitePool,
     area: &str,
     c: &Candidate,
     why: &RejectReason,
 ) -> sqlx::Result<()> {
+    if is_retryable(why) {
+        return Ok(());
+    }
     let now = Utc::now().to_rfc3339();
     let mut tx = pool.begin().await?;
     let id = sqlx::query(

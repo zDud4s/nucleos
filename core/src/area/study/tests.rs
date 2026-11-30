@@ -200,3 +200,24 @@ async fn recover_on_start_fails_every_running_row_and_clears_every_flag() {
         .unwrap();
     assert_eq!(still, 0);
 }
+
+#[tokio::test]
+async fn a_late_finish_after_reset_stale_leaves_a_newer_claim_alone() {
+    let pool = crate::testdb::fresh_pool().await;
+    area(&pool, "security").await;
+    enqueue_study(&pool, "security", "new_area").await.unwrap();
+    let now = Utc::now();
+    let first = claim_next(&pool, now - Duration::hours(2)).await.unwrap().unwrap();
+    assert_eq!(reset_stale(&pool, now).await.unwrap(), 1);
+    enqueue_study(&pool, "security", "stale").await.unwrap();
+    let second = claim_next(&pool, now).await.unwrap().unwrap();
+    assert_ne!(first.id, second.id);
+    finish(&pool, &first, Finish::Done, now).await.unwrap();
+    assert_eq!(row_state(&pool, "security").await.0, "running");
+    let (in_flight, _, last) = flag(&pool, "security").await;
+    assert_eq!(in_flight, 1);
+    assert!(last.is_none());
+    finish(&pool, &second, Finish::Done, now).await.unwrap();
+    assert_eq!(row_state(&pool, "security").await.0, "done");
+    assert_eq!(flag(&pool, "security").await.0, 0);
+}

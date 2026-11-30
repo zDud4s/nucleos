@@ -364,3 +364,35 @@ async fn log_rejection_writes_a_rejected_row_and_an_event_and_tombstones_it() {
     let again = precheck_with(&pool, None, "coding", &c).await.unwrap();
     assert_eq!(again, Verdict::Reject(RejectReason::Tombstoned(id)));
 }
+
+async fn rejected_rows(pool: &SqlitePool) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM knowledge WHERE status = 'rejected'),
+                (SELECT COUNT(*) FROM knowledge_events)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_outage_or_an_omitted_item_writes_no_row_and_no_event() {
+    let pool = crate::testdb::fresh_pool().await;
+    let c = cand("Validate at the boundary", GOOD_BODY);
+    for reason in [JUDGE_UNAVAILABLE.to_owned(), "judge omitted item 2".to_owned()] {
+        let why = RejectReason::JudgeRejected(reason);
+        assert!(is_retryable(&why));
+        log_rejection(&pool, "coding", &c, &why).await.unwrap();
+    }
+    assert_eq!(rejected_rows(&pool).await, (0, 0));
+    let real = RejectReason::JudgeRejected("vague".to_owned());
+    assert!(!is_retryable(&real));
+    log_rejection(&pool, "coding", &c, &real).await.unwrap();
+    assert_eq!(rejected_rows(&pool).await, (1, 1));
+}
+
+#[test]
+fn an_invalid_last_fence_with_an_inline_example_admits_nothing() {
+    let reply = "Use the shape {\"verdicts\":[{\"i\":0,\"accept\":true}]} as asked.\n```json\n{\"verdicts\": [\n```";
+    assert_eq!(parse_verdicts(reply, 1), unavailable_all(1));
+}

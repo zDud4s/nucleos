@@ -146,41 +146,50 @@ pub(crate) async fn finish(
 ) -> sqlx::Result<()> {
     let stamp = now.to_rfc3339();
     let mut tx = pool.begin().await?;
-    match outcome {
+    // Every update is guarded by `state = 'running'`: a late finish after `reset_stale` (the row is
+    // already failed, the area may be claimed again) touches nothing.
+    let ended = match &outcome {
         Finish::Done => {
             sqlx::query(
-                "UPDATE area_study_queue SET state = 'done', finished_at = ? WHERE id = ?",
+                "UPDATE area_study_queue SET state = 'done', finished_at = ?
+                 WHERE id = ? AND state = 'running'",
             )
             .bind(&stamp)
             .bind(claimed.id)
             .execute(&mut *tx)
-            .await?;
-            sqlx::query("UPDATE areas SET last_study_at = ? WHERE slug = ?")
-                .bind(&stamp)
-                .bind(&claimed.area)
-                .execute(&mut *tx)
-                .await?;
+            .await?
         }
         Finish::Failed(message) => {
             let message: String = message.chars().take(ERROR_CHARS).collect();
             sqlx::query(
                 "UPDATE area_study_queue SET state = 'failed', error = ?, finished_at = ?
-                 WHERE id = ?",
+                 WHERE id = ? AND state = 'running'",
             )
             .bind(message)
             .bind(&stamp)
             .bind(claimed.id)
             .execute(&mut *tx)
-            .await?;
+            .await?
         }
         Finish::Requeue => {
             sqlx::query(
-                "UPDATE area_study_queue SET state = 'queued', started_at = NULL WHERE id = ?",
+                "UPDATE area_study_queue SET state = 'queued', started_at = NULL
+                 WHERE id = ? AND state = 'running'",
             )
             .bind(claimed.id)
             .execute(&mut *tx)
-            .await?;
+            .await?
         }
+    };
+    if ended.rows_affected() != 1 {
+        return Ok(());
+    }
+    if matches!(outcome, Finish::Done) {
+        sqlx::query("UPDATE areas SET last_study_at = ? WHERE slug = ?")
+            .bind(&stamp)
+            .bind(&claimed.area)
+            .execute(&mut *tx)
+            .await?;
     }
     sqlx::query("UPDATE areas SET study_in_flight = 0, study_started_at = NULL WHERE slug = ?")
         .bind(&claimed.area)
