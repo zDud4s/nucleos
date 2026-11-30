@@ -60,9 +60,9 @@ pub(super) fn reads_from_inside_the_workspace(
 /// given is what is written. Each cmdlet then takes only the parameters named below; an unknown
 /// one, or a prefix of a known one (`-f`, which PowerShell would resolve), is refused.
 ///
-/// A `|` inside a closed quoted pattern is text, not a pipeline: the PowerShell reading
-/// (`command_reader::blind_walk`) does not cut there, so `Select-String 'a|b' f` is a plain read.
-/// A quote left open falls back to the quote-blind cut, which keeps asking.
+/// A `|` inside a quoted pattern is literal: `command_reader::blind_walk` is quote-aware and does
+/// not cut the line there, so `Select-String 'a|b' f` is admitted. A quote left open leaves the rest
+/// of the line one piece that still holds its separators, which the caller refuses.
 ///
 /// Read off the normalized command, which is right for PowerShell: its cmdlet and parameter names
 /// are case-insensitive, and the paths it reads are on a case-insensitive file system.
