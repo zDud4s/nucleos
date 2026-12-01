@@ -3,7 +3,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import remarkRepoLinks from "../src/remark-repo-links.mjs";
-import { REPO_URL } from "../src/manifest.mjs";
+import { DOCS_BASE, REPO_URL } from "../src/manifest.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -57,6 +57,12 @@ test("images are stripped, and a link that only wrapped an image goes with it", 
   ]);
   assert.equal(tree.children.length, 1);
   assert.deepEqual(tree.children[0].children.map((n) => n.type), ["text"]);
+});
+
+test("an image the site serves under /docs/ is kept", () => {
+  const img = { type: "image", url: `${DOCS_BASE}/architecture.svg`, alt: "diagram" };
+  const { tree } = run("docs/develop/architecture.md", [{ type: "paragraph", children: [img] }]);
+  assert.equal(tree.children[0].children[0].url, `${DOCS_BASE}/architecture.svg`);
 });
 
 test("raw <img> html is stripped and raw <a href> is rewritten", () => {

@@ -11,32 +11,13 @@ and [Extending](extending.md) covers adding to it.
 
 ## The processes
 
-```
-                          +----------------------------+
-                          |  shell (Tauri + React)     |
-                          |  reads the token from the  |
-                          |  OS credential store       |
-                          +-------------+--------------+
-                                        | HTTP, bearer token
-                                        v
-  +-------------------+     +----------------------------+     +-----------------+
-  | agent CLI (claude,|<--->|  daemon (core/, Rust)      |<--->|  SQLite         |
-  | codex, ...) in a  | run |  axum router, run engine,  |     |  nucleos.db     |
-  | git worktree      |     |  vcs queue, verify queue,  |     +-----------------+
-  +---------+---------+     |  tree driver, supervisors  |
-            |               +------+--------------+------+
-            | stdio MCP            |              ^
-            v                      | spawn,       | HTTP, service
-  +-------------------+            | stdin        | token
-  | nucleos-core      |            | lifeline     |
-  | --mcp-tools       |            v              |
-  | (tool server)     |     +----------------------------+
-  +---------+---------+     |  sidecars (sidecars/, Go)  |
-            |               |  echo, telegram, email,    |
-            +-- HTTP -----> |  web, browser, quota,      |
-              to daemon     |  remote                    |
-                            +----------------------------+
-```
+<div class="diagram">
+
+![The shell talks to the daemon over HTTP and WebSocket on localhost with a bearer token. The daemon, nucleos-core, is the sole writer of the SQLite database, spawns the agent runners (Claude Code, Codex, a local model), one per run in its own git worktree, and supervises the Go sidecars: email, web, browser, quota, remote and the Telegram adapter.](/docs/architecture.svg)
+
+</div>
+
+Each agent CLI reaches the daemon through `nucleos-core --mcp-tools`, a stdio MCP tool server that calls back into the daemon over HTTP. Sidecars call the daemon with a service token, and the daemon keeps a stdin lifeline open to each one so a sidecar exits when the daemon does.
 
 ### The daemon
 
