@@ -13,7 +13,7 @@ pub struct SeatRow {
     /// the two would drift and the row would be the one that looked authoritative.
     pub agent_id: Option<String>,
     // What each phase of the seat did is not here: it is one row per step in `council_rounds`
-    // (`store::steps_of`), which replaced the column triple per phase this row used to carry.
+    // (`store::steps_of`).
     /// The role the seat was asked to play (`formats::Role`), or NULL for a plain seat. Text as
     /// stored, so a role a later version adds still reads rather than failing the whole row.
     pub role: Option<String>,
@@ -99,8 +99,8 @@ pub(super) async fn insert_council_with_roles(
     .bind(chrono::Utc::now().to_rfc3339())
     .bind(question)
     .bind(STATUS_RUNNING)
-    // The legacy `stage`, written as the 1 it always started at and never advanced: the position
-    // is `current_round`/`current_phase` now. See `CouncilRow::stage`.
+    // The legacy `stage`, always written as 1 and never advanced: the position
+    // is `current_round`/`current_phase`. See `CouncilRow::stage`.
     .bind(1_i64)
     // Written rather than left to the column's DEFAULT: the number the driver runs and the number
     // the database holds must not be able to drift apart.

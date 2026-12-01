@@ -21,9 +21,7 @@ const TS_MODIFIERS: &[&str] = &[
 ///
 /// **This is what separates a declaration from prose, and in a `.tsx` file that is not a hair to
 /// split.** JSX text lives at brace depth zero exactly as a top-level declaration does, so
-/// `<p>Every function must return a value</p>` offered `function` in the same position a real one
-/// occupies, and minted an item called `must`. A statement begins after a `;`, a `{`, a `}`, a line
-/// break, or one of the modifiers that may precede it; prose does not.
+/// a statement must begin after a `;`, `{`, `}`, a line break or a modifier; prose does not.
 fn starts_statement(masked: &[char], at: usize) -> bool {
     let mut end = at;
     // Spaces and tabs only: a newline is itself an answer, and consuming it would lose it.
@@ -50,8 +48,7 @@ fn starts_statement(masked: &[char], at: usize) -> bool {
 ///
 /// The second half of the defence above, and the half that catches prose starting a line. A
 /// declared name is followed by `(`, `<`, `=`, `{`, `:`, `;` or `,` — or by `extends` /
-/// `implements`, which is how a class names its parent. In `function must return a value` the word
-/// after the name is another word, and no declaration reads like that.
+/// `implements`.
 fn looks_declared(masked: &[char], name_end: usize) -> bool {
     let at = skip_space(masked, name_end);
     match masked.get(at) {
@@ -94,7 +91,7 @@ fn ts_declared(
 ///
 /// `const` is [`ItemKind::Constant`] here and is corrected to [`ItemKind::Function`] once the
 /// right-hand side is known, because in this shell most functions are `const f = () => {}` and
-/// filing them all as constants would put the whole of `shell/src` in the wrong shape.
+/// would otherwise be filed as constants.
 const TS_KEYWORDS: &[(&str, ItemKind)] = &[
     ("function", ItemKind::Function),
     ("class", ItemKind::Shape),
@@ -109,9 +106,7 @@ const TS_KEYWORDS: &[(&str, ItemKind)] = &[
 /// What a TypeScript file declares, at the top level and one level inside every `class`.
 ///
 /// **Only at brace depth zero, which is what makes a `const` a declaration rather than a local.**
-/// `const rows = ...` inside a component is a variable; the identical text at the top of the file
-/// is a module constant. Nothing separates them but where they sit, so depth is tracked rather
-/// than inferred, and every local skipped that way is counted into [`Items::missed`].
+/// Skipped locals are counted into [`Items::missed`].
 pub(super) fn ts_items(source: &str) -> (Vec<Found>, Vec<String>) {
     let original: Vec<char> = source.chars().collect();
     let masked = mask(source, false);

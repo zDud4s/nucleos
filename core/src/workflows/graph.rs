@@ -2,46 +2,31 @@
 //!
 //! What a workflow's graph is, and what this project changed about it.
 //!
-//! **A module of its own, and that is the point.** [`crate::workflows`] states, at length, that it
-//! never parses anything but a bundle's manifest — that is what let the library, the pin and the
-//! whole of drift land without the graph's format being settled. This is where the format IS
-//! settled, and keeping it here keeps that property true: install, eject and drift still do not
-//! know what a node is, and never will.
-//!
-//! The plan recorded the decision as open, to be made by the second spec unless something needed it
-//! sooner: *"if slice 7 needs to fix it first, the boundary between the specs is in the wrong
-//! place"*. Slice 7 did not need it. A canvas is nothing without it, so it is made here — and made
-//! as narrowly as a canvas requires. **What is decided:** the file, the four node types, the
-//! fields each carries, and that an edge may carry a condition or a verdict. **What is not:** how a
-//! node is dispatched, what a condition is evaluated against, what happens when a bundle changes
-//! mid-run. §14 keeps all four.
+//! **A module of its own, on purpose.** [`crate::workflows`] never parses anything but a bundle's
+//! manifest; this is where the graph format is settled, so install, eject and drift still do not
+//! know what a node is. **Decided here:** the file, the four node types, the fields each carries,
+//! and that an edge may carry a condition or a verdict. **Not decided here:** how a node is
+//! dispatched, what a condition is evaluated against, what happens when a bundle changes mid-run.
 //!
 //! # Four types, decided by who executes the node
 //!
-//! §6.4, and the argument for it is what the reader gets for free. The two questions anybody asks
-//! of a workflow they are looking at are *where does this spend money* and *where can this break
-//! something*, and in this vocabulary both are answered without reading a word: an **agent** node
-//! spends tokens, a **command** node does not, and a command with a verdict edge is where the
-//! pipeline stops. A vocabulary organised by packet contract would buy composition checking and
-//! pay for it with a graph where everything looks the same.
+//! Two questions are answered without reading a word: *where does this spend money* (an **agent**
+//! node spends tokens, a **command** node does not) and *where can this break something* (a
+//! command with a verdict edge is where the pipeline stops).
 //!
 //! **A gate is not a fifth type.** It is the ROLE a command node plays when something conditions on
-//! how it exited — see [`Role`]. Making it a type would mean a bundle could declare a gate that
-//! nothing branches on, which is a gate in name only, and would let the same command be two
-//! different types depending on how it was written down.
+//! how it exited — see [`Role`]. As a type, a bundle could declare a gate nothing branches on, and
+//! the same command could be two types depending on how it was written down.
 //!
 //! # The overlay is painted, not applied
 //!
-//! §6.2. [`resolve`] does not produce a graph with the project's values substituted in; it produces
-//! the origin's graph with each change **stamped** — the effective value beside what the origin
-//! said. A node this project switched off keeps its place and its edges, and is reported as
-//! `disabled` rather than removed, because hiding it would make the picture lie about what the
-//! workflow is.
+//! [`resolve`] produces the origin's graph with each change **stamped** (the effective value beside
+//! what the origin said). A node this project switched off keeps its place and its edges and is
+//! reported as `disabled` rather than removed, because hiding it would make the picture lie.
 //!
-//! And a row in the overlay naming a node the bundle does not have is neither of those: §12 asks
-//! for `switched off here` ≠ `not in the bundle`, so those come back as [`Resolved::orphaned`]
-//! instead of being dropped. Silently dropping them is how somebody's override stops applying and
-//! nothing ever says so.
+//! A row in the overlay naming a node the bundle does not have comes back as
+//! [`Resolved::orphaned`] instead of being dropped: silently dropping it is how somebody's
+//! override stops applying with nothing saying so.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -76,17 +61,13 @@ pub enum Verdict {
 
 /// One node, with every field any of the four types can carry.
 ///
-/// One struct rather than an enum with four variants, and it is a deliberate trade. YAML with an
-/// internally tagged enum gives error messages about "unknown variant" that name neither the node
-/// nor the field, which is the wrong answer for a file a person writes by hand. The cost is that
-/// `command` on an agent node parses; [`validate`] refuses it by name instead, which is a better
-/// message than serde was going to give.
+/// One struct rather than an enum with four variants, deliberately: an internally tagged enum gives
+/// "unknown variant" errors that name neither the node nor the field. The cost is that `command` on
+/// an agent node parses; [`validate`] refuses it by name instead.
 ///
-/// `deny_unknown_fields`, for the reason `config.rs` gives about `schedules:`: a mistyped key that
-/// is silently dropped is a node that quietly loses its model, its timeout or its gate, and the
-/// file still looks right. The cost is that a bundle written for a later version of this format
-/// fails to load here rather than degrading — which is the safer of the two failures, because the
-/// other one runs.
+/// `deny_unknown_fields`, as in `config.rs` for `schedules:`: a mistyped key that is silently
+/// dropped is a node that quietly loses its model, timeout or gate. A bundle written for a later
+/// format fails to load rather than degrading, the safer failure because the other one runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
@@ -102,7 +83,7 @@ pub struct Node {
     /// The instructions file, relative to the bundle. The node's actual content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    /// A catalogue agent package, `name@X.Y.Z` (agentes spec section 6). Only an agent node has one;
+    /// A catalogue agent package, `name@X.Y.Z`. Only an agent node has one;
     /// its prompt then carries the package's layers between the engine's protocol and the `body`.
     /// The version is mandatory: a graph that follows "the latest" would change under its owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,8 +94,7 @@ pub struct Node {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// What passes down the edge out of here. Reserved by §6.4 and drawn by the inspector; nothing
-    /// validates against it yet, which is the "not lost" half of that section rather than a gap.
+    /// What passes down the edge out of here. Drawn by the inspector; nothing validates against it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract: Option<String>,
 
@@ -123,9 +103,7 @@ pub struct Node {
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Free text — `30m`, `2h`. Not parsed here: a duration is the engine's to interpret, and
-    /// parsing it in the module that draws pictures would be the format deciding something §14
-    /// keeps.
+    /// Free text — `30m`, `2h`. Not parsed here: a duration is the engine's to interpret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
 
@@ -136,31 +114,26 @@ pub struct Node {
     /* fan */
     /// The node whose emission the fan-out is over.
     ///
-    /// A node **id**, not a path. A node's emission is `.nucleos/<id>.json`, by convention rather
-    /// than by configuration, so naming the file here would name one thing twice and let the two
-    /// halves drift apart. Which node is the only part a bundle gets to choose.
+    /// A node **id**, not a path: the emission is `.nucleos/<id>.json` by convention, so naming the
+    /// file would name one thing twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// The nodes this fan repeats once per item, in order.
     ///
-    /// **A segment and not a node**, and the difference is what makes the field necessary at all.
-    /// What repeats today is `implement` plus the gate that measures it — the `gate_each` column of
-    /// the `jobs` table exists for exactly that — so a field that took a single id would force a
-    /// second mechanism for the per-item gate, and then there would be two of them.
+    /// **A segment and not a node.** What repeats is `implement` plus the gate that measures it (the
+    /// `gate_each` column of the `jobs` table); a single id would force a second mechanism for the
+    /// per-item gate.
     ///
-    /// The repeated nodes stay in the graph with their own types and their own colours, which is
-    /// what keeps the vocabulary honest: a fan does not execute anything, it repeats things that
-    /// do. §6.4's whole claim is that a node's type says who runs it, and a container type that
-    /// swallowed its contents would be the first exception.
+    /// The repeated nodes stay in the graph with their own types: a fan does not execute anything,
+    /// it repeats things that do, and a node's type says who runs it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub each: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<u32>,
     /// How the repeated items are brought back together. `all` is the only value.
     ///
-    /// Not free text: a field that accepted words nobody implemented would install cleanly and then
-    /// do something other than what it says, which is the one failure a bundle format must not
-    /// allow. Another rule arrives when something honours it — see [`JOIN_RULES`].
+    /// Not free text: a word nobody implemented would install cleanly and then do something other
+    /// than what it says. Another rule arrives when something honours it — see [`JOIN_RULES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join: Option<String>,
 }
@@ -173,19 +146,16 @@ pub const PROJECT_COMMAND: &str = "project:";
 
 /// Where a command node's command comes from.
 ///
-/// **Not every command belongs to the workflow that runs it**, and the built-in autopilot is the
-/// proof: its gate runs whatever the PROJECT declared as its gate, because a gate is a project's
-/// own definition of green and `0032_run_gate.sql` spends its comment saying that a project without
-/// one has no such definition at all. A bundle that wrote a literal there would either invent a
-/// definition of green for somebody else's repository, or ship a placeholder that runs.
+/// **Not every command belongs to the workflow that runs it**: the built-in autopilot's gate runs
+/// whatever the PROJECT declared as its gate, since a gate is a project's own definition of green
+/// (`0032_run_gate.sql`). A bundle writing a literal there would invent a definition of green for
+/// somebody else's repository, or ship a placeholder that runs.
 ///
 /// So a command may name one instead: `project:gate` is the command this project declared under
-/// that name, resolved through [`crate::project::commands::resolve`] — which is §8's overlay read in
-/// the one direction it had not been used in yet. The workflow declares nothing and defers wholly.
+/// that name, resolved through [`crate::project::commands::resolve`]. The workflow declares nothing.
 ///
-/// A reference and not an absent field, deliberately. Absent stays refused, so a bundle author who
-/// forgets `command:` still gets the refusal that rule exists to give; and the canvas shows
-/// `project:gate` rather than a string nobody wrote.
+/// A reference and not an absent field, deliberately: absent stays refused, so a forgotten
+/// `command:` still gets its refusal, and the canvas shows `project:gate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandSource<'a> {
     /// A literal, run as written.
@@ -271,9 +241,8 @@ impl Problem {
 
 /// The four rules a graph has to satisfy to be drawable at all.
 ///
-/// Each of them is something that would otherwise produce a picture that is wrong rather than a
-/// picture that is missing — an edge to nowhere drawn as a stub, two nodes sharing an id drawn as
-/// one, a verdict leaving something that has no exit code to have a verdict about.
+/// Each would otherwise produce a picture that is wrong rather than missing: an edge to nowhere
+/// drawn as a stub, two nodes sharing an id drawn as one, a verdict on something with no exit code.
 ///
 /// Every problem, not the first: the editor paints each one on what it is about. The order of the
 /// checks is fixed, so the first entry is what [`parse`] refuses with.
@@ -297,25 +266,22 @@ pub fn validate(graph: &Graph) -> Vec<Problem> {
                 format!("two nodes share the id `{}`", node.id),
             ));
         }
-        // A command with nothing to run cannot do the thing its type says it does. Caught here
-        // rather than at execution, because the canvas is where somebody is looking at the workflow
-        // and able to fix it.
+        // A command with nothing to run is caught here rather than at execution, where somebody can
+        // still fix it.
         //
-        // **An agent with no body is NOT refused**, and this comment used to claim it was. The
-        // check never existed, and it turns out it must not: an agent node's prompt has two halves
-        // — the protocol the engine contributes (write this file, with these keys, your ordinals
-        // start at N) and the body a person wrote saying what to do. A node with only the first is
-        // an ordinary node, and the built-in autopilot's four agent nodes are all of them.
+        // **An agent with no body is NOT refused**: an agent node's prompt has two halves, the
+        // protocol the engine contributes (write this file, with these keys, your ordinals start
+        // at N) and the body a person wrote. A node with only the first is ordinary; the built-in
+        // autopilot's four agent nodes are all of them.
         if node.kind == Kind::Command {
             match node.command.as_deref() {
                 None => problems.push(Problem::on_node(
                     &node.id,
                     format!("`{}` is a command node with no command", node.id),
                 )),
-                // A reference has to name something, and the name has to be one a project could
-                // have declared — the same two rules `project_commands::validate` applies to the
-                // other side of the same lookup. `project:` alone reads as a command and would run
-                // as nothing.
+                // A reference has to name something a project could have declared (the same rules
+                // `project_commands::validate` applies on the other side). `project:` alone reads
+                // as a command and would run as nothing.
                 Some(command) => {
                     if let CommandSource::Project(name) = command_source(command) {
                         if name.is_empty() {
@@ -358,7 +324,7 @@ pub fn validate(graph: &Graph) -> Vec<Problem> {
         }
         // A wall-clock ceiling is a command node's. A command's has to parse, and an agent's is
         // refused: its ceiling is the daemon's `run_timeout`, and a field that installs and then
-        // does nothing is what `JOIN_RULES` was written to prevent.
+        // does nothing is what `JOIN_RULES` prevents.
         if let Some(timeout) = node.timeout.as_deref() {
             match node.kind {
                 Kind::Command => {
@@ -430,8 +396,8 @@ pub fn validate(graph: &Graph) -> Vec<Problem> {
         }
     }
 
-    // The fan rules run in a second pass because every one of them asks whether some id exists, and
-    // the loop above is what collects them. A fan is the one type whose fields point at other nodes.
+    // The fan rules run in a second pass: each asks whether some id exists, and the loop above
+    // collects them.
     for node in graph
         .nodes
         .iter()
@@ -499,8 +465,8 @@ pub fn validate(graph: &Graph) -> Vec<Problem> {
                 continue;
             };
             // A verdict is a claim about an exit code, and only a command has one. An agent node
-            // with a `pass` edge would be drawn amber — the mark this design reserves for "here is
-            // where the pipeline stops" — over something that cannot stop it.
+            // with a `pass` edge would be drawn amber (the mark for "here is where the pipeline
+            // stops") over something that cannot stop it.
             if from.kind != Kind::Command {
                 problems.push(Problem::on_edge(
                     Some(&edge.from),
@@ -549,7 +515,7 @@ pub fn validate(graph: &Graph) -> Vec<Problem> {
             }
         }
         // A round decision (its `true` edge loops back to it) may leave `false` without an edge: the
-        // graph ends there (M3 D2). Anything else must cover both values.
+        // graph ends there. Anything else must cover both values.
         let loops_back =
             on_true == 1 && on_false == 0 && reaches(graph, node.id.as_str(), node.id.as_str());
         for (value, count) in [("true", on_true), ("false", on_false)] {
@@ -592,10 +558,9 @@ pub enum Role {
 
 /// One field of a node as the inspector shows it.
 ///
-/// `origin` is `Some` **only** when this project overrode the field, and that is §6.2's whole
-/// requirement in one nullable: absent means inherited, present means changed and here is what it
-/// was. A shape that always carried both would make the page compare them to find out which — and
-/// two values that happen to be equal would then read as an override.
+/// `origin` is `Some` **only** when this project overrode the field: absent means inherited,
+/// present means changed and here is what it was. A shape that always carried both would make the
+/// page compare them, and equal values would then read as an override.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Field {
     pub name: &'static str,
@@ -612,9 +577,9 @@ pub struct Painted {
     pub kind: Kind,
     pub role: Role,
     pub label: String,
-    /// Switched off in this project. **Still in the graph** — §6.2 — and drawn dotted.
+    /// Switched off in this project. **Still in the graph**, drawn dotted.
     pub disabled: bool,
-    /// Whether this project changed anything at all here, which is the seal §6.2 makes mandatory.
+    /// Whether this project changed anything at all here (the "seal").
     pub overridden: bool,
     /// Every field this node carries, effective value first.
     pub fields: Vec<Field>,
@@ -633,9 +598,8 @@ pub struct Resolved {
 
 /// Paint the project's overlay onto the origin's graph.
 ///
-/// Pure — it takes the graph and the overlay and returns the picture — because this is the function
-/// §13 names as one of the three worth testing without a render, and because the alternative is a
-/// component that reads a file.
+/// Pure: it takes the graph and the overlay and returns the picture, so it is testable without a
+/// render.
 pub fn resolve(
     graph: &Graph,
     overlay: &BTreeMap<String, crate::workflows::NodeOverlay>,
@@ -1003,7 +967,7 @@ edges:
     const BOTH_OUT: &str =
         "  - {from: d, to: yes, when: true}\n  - {from: d, to: no, when: false}\n";
 
-    /// §6.2: a node this project switched off stays in the graph, dotted, with its edges. Hiding it
+    /// A node this project switched off stays in the graph, dotted, with its edges. Hiding it
     /// would make the picture lie about what the workflow is.
     #[test]
     fn a_node_switched_off_here_keeps_its_place_and_its_edges() {
@@ -1027,7 +991,7 @@ edges:
         assert!(rescue.overridden);
     }
 
-    /// §6.2's other half: the inspector shows what the origin said, beside what this project says.
+    /// The inspector shows what the origin said, beside what this project says.
     #[test]
     fn an_overridden_field_carries_what_the_origin_said_beside_it() {
         let graph = parse(HARNESS).unwrap();
@@ -1074,7 +1038,7 @@ edges:
         assert!(rescue.overridden);
     }
 
-    /// §12: `switched off here` ≠ `not in the bundle`. An override applying to nothing is reported
+    /// `switched off here` ≠ `not in the bundle`. An override applying to nothing is reported
     /// rather than dropped — it is the only moment somebody can learn it stopped applying.
     #[test]
     fn an_override_for_a_node_the_bundle_dropped_is_reported_not_discarded() {
@@ -1110,9 +1074,8 @@ edges:
 
     /// **A fan repeats a SEGMENT, not a node**, and `each` is the only place that can say which.
     ///
-    /// What repeats today is `implement` and the gate that measures it — which is what the
-    /// `gate_each` column of the `jobs` table exists for. A field that took a single id would force
-    /// a second mechanism for the per-item gate, and then there would be two.
+    /// What repeats is `implement` and the gate that measures it (the `gate_each` column of the
+    /// `jobs` table). A single id would force a second mechanism for the per-item gate.
     #[test]
     fn a_fan_names_the_segment_it_repeats() {
         let graph = parse(FAN).unwrap();
@@ -1125,9 +1088,8 @@ edges:
 
     /// Caught where the bundle goes in, and not halfway through a night.
     ///
-    /// The same argument as every other rule in [`validate`]: this is something that would produce
-    /// a picture that is *wrong* rather than a picture that is missing — a fan drawn with a segment
-    /// inside it that is not there.
+    /// Like every rule in [`validate`]: it would otherwise produce a picture that is *wrong*, a fan
+    /// drawn with a segment inside it that is not there.
     #[test]
     fn a_fan_that_repeats_a_node_the_graph_does_not_have_is_refused() {
         let error =
@@ -1363,7 +1325,7 @@ edges:
         }
     }
 
-    /// The exact text of the spec's rule 6.
+    /// The exact text of the rule.
     #[test]
     fn rule_6_is_a_valid_decision_node() {
         let graph = parse(

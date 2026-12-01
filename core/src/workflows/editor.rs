@@ -1,5 +1,5 @@
-//! The editor's disk half (spec `2026-11-25-editor-visual-de-workflows-design`): read a bundle's
-//! graph as filed, check a draft, and save graph and bodies together.
+//! The editor's disk half: read a bundle's graph as filed, check a draft, and save graph and
+//! bodies together.
 //!
 //! Writes only the project's own copy of a workflow. Which folder that is — never the library,
 //! never an adopted folder — is the caller's to decide; what is held here is that nothing is read

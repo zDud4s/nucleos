@@ -1,4 +1,4 @@
-//! Tree job routes (`/trees*`): the local RPC through which nodes record their state (spec R4).
+//! Tree job routes (`/trees*`): the local RPC through which nodes record their state.
 //!
 //! Every refusal is `{error}`, and a field sent as `null` reads as an absent one, the conventions
 //! of `http/nodes.rs`. A transition is idempotent per node, transition and key. A manifest is
@@ -38,7 +38,7 @@ use crate::work_nodes::{self, NodeError, NodeLimits, OpenArgs};
 const DOCS_LAYER: &str = "docs";
 /// The feed kind of the line that says a new job's root run did not start.
 const ROOT_START_FAILED_KIND: &str = "work_tree_root_start_failed";
-/// The states of a branch that hold a slot and grow on disk (`OPEN_STATES` in `tree_resources.py`).
+/// The states of a branch that hold a slot and grow on disk.
 /// `queued` and `parked` are not among them.
 const LIVE_STATES: [&str; 7] = [
     "open",
@@ -181,9 +181,9 @@ pub fn branch_admission(
             (layer_cost_gb(manifest, &branch.layer) - size).max(0.0)
         })
         .sum();
-    // A branch whose gate waits out a load backoff runs nothing for up to hours (the ticket is
-    // over, the next one not yet submitted): it still grows on disk (counted above) but does not
-    // hold a slot, or a gate re-measuring under load starves every other start.
+    // A branch whose gate waits out a load backoff runs nothing, for hours at most: it still grows
+    // on disk (counted above) but holds no slot, or a gate re-measuring under load starves every
+    // other start.
     let live = live_code_branches(manifest)
         .filter(|branch| !super::retry::gate_waiting_on_load(&branch.extra))
         .count();
@@ -525,9 +525,8 @@ async fn post_tree(
     let goal = required("goal", body.goal)?;
     let feature_branch = required("feature_branch", body.feature_branch)?;
     let project_root = required("project_root", body.project_root)?;
-    // A job without a project would answer 422 at every node close, so it is refused here, where
-    // the owner can still fix it. A body that names only the root gets its project the way
-    // `spec_finish` finds one: by the root the project is registered with.
+    // A job without a project would answer 422 at every node close, so it is refused here. A body
+    // that names only the root gets its project by the root the project is registered with.
     let project_id = match required("project_id", body.project_id) {
         Ok(project_id) => project_id,
         Err(_) => project_of_root(&state, &project_root).await?,
@@ -695,8 +694,7 @@ fn never_bound(branch: &Branch) -> bool {
     branch.state == "open" && branch.node_id.is_none()
 }
 
-/// Ends a stuck job: the job becomes `finished` with `finish.status = "abandoned"` (no new column,
-/// the terminal state is the existing one), queued branches and pending starts are dropped with
+/// Ends a stuck job: the job becomes `finished` with `finish.status = "abandoned"`, queued branches and pending starts are dropped with
 /// the reason. Merged branches stay merged, no worktree or git branch is touched, and a branch at
 /// work refuses the call with 409 unless `force` is true (it is then left as it is).
 async fn post_abandon(
@@ -1236,7 +1234,7 @@ mod tests {
     /// `budget::SEED_COST_GB`, spelled out so that these sums read on their own.
     const SEED_GB: f64 = 8.0;
 
-    /// `OPEN_STATES` in `tree_resources.py`: the states that hold a slot and grow on disk.
+    /// The states that hold a slot and grow on disk.
     const LIVE_STATES: [&str; 7] = [
         "open",
         "building",
@@ -2315,8 +2313,8 @@ mod tests {
     // ----- POST /trees: the root run and the landing mode -----
 
     /// A temp git repository with one commit on `master` and a zero disk floor. The root branch is
-    /// still charged its 8 GB seed cost; what admits it whatever the disk holds is the test build's
-    /// fixed free disk (`open::free_disk_gb`). The layout `open.rs`'s `Checkout` has.
+    /// still charged its seed cost; what admits it whatever the disk holds is the test build's
+    /// fixed free disk (`open::free_disk_gb`).
     struct Repo {
         _container: tempfile::TempDir,
         path: std::path::PathBuf,
@@ -3135,7 +3133,7 @@ mod tests {
             landing(loaded(&state.pool, OTHER_JOB).await),
             Some(json!("integration"))
         );
-        // Decision D1: no tree moves master unless its body says so.
+        // No tree moves master unless its body says so.
         assert_eq!(
             landing(loaded(&state.pool, "job-3").await),
             Some(json!("hold"))
@@ -3462,8 +3460,7 @@ mod tests {
 
     /// A code branch is admitted through the handler's own sources: the project's limits, the live
     /// sizes and the free disk. The disk is the test build's fixed figure (`open::free_disk_gb`), not
-    /// the volume's: the default `FLOOR_GB` plus the cost is more room than a machine running trees
-    /// keeps, and this test failed on exactly that in daemon gates.
+    /// the volume's, which may be too full for the default `FLOOR_GB` plus the cost.
     #[tokio::test]
     async fn post_branch_admits_a_code_branch_through_the_handler_sources() {
         let state = test_state().await;
@@ -3962,7 +3959,7 @@ mod tests {
         assert!(loaded(&state.pool, JOB).await.manifest.branches.is_empty());
     }
 
-    /// The retired `.ai/` layout is no longer a path a docs branch may write.
+    /// The retired `.ai/` layout is not a path a docs branch may write.
     #[tokio::test]
     async fn post_branch_of_the_docs_layer_with_a_retired_ai_path_is_422() {
         let state = test_state().await;
@@ -4113,7 +4110,7 @@ mod tests {
         assert_eq!(table_rows(&state.pool, "decisions").await, decisions_before);
     }
 
-    /// A refusal that is not the disk's alone stays exactly as it is today: nothing is stored.
+    /// A refusal that is not the disk's alone stores nothing.
     #[tokio::test]
     async fn branch_start_refused_for_the_cap_records_nothing() {
         let state = test_state().await;
@@ -4269,7 +4266,7 @@ mod tests {
         assert_eq!(transition_rows(&state.pool).await, 2);
     }
 
-    /// Spec R4: the key is per node and transition, so one key may serve two transitions.
+    /// The key is per node and transition, so one key may serve two transitions.
     #[tokio::test]
     async fn transition_with_the_same_key_and_another_transition_is_no_replay() {
         let state = test_state().await;
@@ -4329,7 +4326,7 @@ mod tests {
     }
 
     /// A dropped branch leaves no open decision: the park record names only the last one, so an
-    /// earlier park of the same node used to stay open in `open_decisions`.
+    /// earlier park of the same node must not stay open in `open_decisions`.
     #[tokio::test]
     async fn transition_to_dropped_closes_every_open_park_decision_of_the_node() {
         let state = test_state().await;
@@ -4454,8 +4451,8 @@ mod tests {
         json!({ "transition": "launch", "key": key, "prompt": "do it", "mode": "shadow" })
     }
 
-    /// `create.rs:388`: worktree mode with no project and no cwd is `CreateRunError::Invalid`,
-    /// raised before any run row exists.
+    /// Worktree mode with no project and no cwd is `CreateRunError::Invalid`, raised before any run
+    /// row exists.
     fn failing_launch_body(key: &str) -> Value {
         json!({ "transition": "launch", "key": key, "prompt": "do it", "mode": "worktree" })
     }
@@ -4505,7 +4502,7 @@ mod tests {
         assert_eq!(run_rows(&state.pool).await, 1);
     }
 
-    /// Decision 4: plain `apply` or `launch` would leave an empty reservation and poison the key.
+    /// A plain `apply` or `launch` would leave an empty reservation and poison the key.
     #[tokio::test]
     async fn launch_whose_create_fails_refuses_and_the_same_key_then_starts_the_run() {
         let state = test_state().await;
@@ -4593,7 +4590,7 @@ mod tests {
     }
 
     /// The route and the recovering launch must read one key space, or a route replay could start a
-    /// second run. This is also what types the sibling leaf's signature.
+    /// second run.
     #[tokio::test]
     async fn launch_route_and_launch_recovering_share_the_key() {
         let state = test_state().await;

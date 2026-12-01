@@ -1,26 +1,25 @@
-//! Gates, merge and land of a tree job (spec R12), with the reviewer's findings kept as data (L40).
+//! Gates, merge and land of a tree job, with the reviewer's findings kept as data.
 //!
 //! The state decisions are pure over a `Manifest` or a `Branch`, so they can be tested without a
 //! daemon. The async parts wrap them around the verify gate, the VCS queue and `land::submit`, and
 //! persist the job themselves. Merge and land are each two steps, submit and settle, because the
 //! queue runs the operation later and a daemon that restarts in between has to be able to resume.
 //!
-//! **Origins, since no production caller exists yet.** `origin` is a parameter of `submit_merge` and
-//! `land_job`; nothing here refuses by it. A branch merging into the tree's own base
-//! (`feature_branch`) should pass `Origin::Daemon`: the daemon drives it, and `Run`/`Job` rows would
-//! start `awaiting_approval` with nothing to move them. The landing of the whole tree into the
-//! integration branch should pass `Origin::Shell`, which is what the `--land` path
-//! (`POST /vcs/land`, `http/run_queue.rs`) uses; it goes through the task-claims gate, and
+//! **Origins.** `origin` is a parameter of `submit_merge` and `land_job`; nothing here refuses by
+//! it. A branch merging into the tree's own base (`feature_branch`) should pass `Origin::Daemon`
+//! (`Run`/`Job` rows would start `awaiting_approval` with nothing to move them). The landing of the
+//! whole tree into the integration branch should pass `Origin::Shell`, as the `--land` path
+//! (`POST /vcs/land`, `http/run_queue.rs`) does; it goes through the task-claims gate, and
 //! `Origin::Daemon` must not be used to step past that gate.
 //!
 //! **Escalated merges and the conflict resolver.** A conflicting branch merge escalates in the
 //! queue, and `resolver::next_conflict` would mint an agent for any such row. A tree merge has its
 //! own owner (the branch stays `green` and resubmits), so `settle_merge` marks the row settled while
-//! no resolution has claimed it. The resolver can claim it first, on its tick between the
-//! escalation and the settle; then the settle reports `Pending` while that run is live, and follows
-//! a later identical success or a landed resolution as a merge. What stays open: a resolution that
-//! claimed the row and then ends without landing is reported as `NotMerged`, and one the resolver
-//! lands after that is seen only by a resubmit (which merges trivially).
+//! no resolution has claimed it. The resolver can claim it first, between the escalation and the
+//! settle; then the settle reports `Pending` while that run is live, and follows a later identical
+//! success or a landed resolution as a merge. A resolution that claimed the row and then ends
+//! without landing is reported as `NotMerged`; one the resolver lands after that is seen only by a
+//! resubmit (which merges trivially).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -40,7 +39,7 @@ use crate::gate::GateOutcome;
 use crate::verify::exec::Executor;
 use crate::verify::{ScopeVerdict, gate_job_scope};
 
-/// The states of a finding (`FINDING_STATES` in `tree_state.py`).
+/// The states of a finding.
 const FINDING_STATES: [&str; 4] = ["open", "fixed", "drop", "defer"];
 
 /// The branch states a gate may run from. `merged`, `parked`, `dropped`, `queued`, `open` and a
@@ -125,7 +124,7 @@ fn branch_of<'a>(manifest: &'a Manifest, name: &str) -> Result<&'a Branch, Landi
 
 // ---- findings as data --------------------------------------------------------------------------
 
-/// `read_findings` (`tree.py`): a list of objects with a non-blank text `id` and a known `state`,
+/// A list of objects with a non-blank text `id` and a known `state`,
 /// no id twice. The list is taken whole, so one bad entry keeps all of them out.
 fn read_findings(findings: &Value) -> Result<Vec<Map<String, Value>>, LandingError> {
     let invalid = |reason: String| LandingError::InvalidFindings(reason);
@@ -160,10 +159,10 @@ fn read_findings(findings: &Value) -> Result<Vec<Map<String, Value>>, LandingErr
     Ok(read)
 }
 
-/// Appends a review to `branch`. The new list is folded over the last review's findings, as
-/// `run_review` does (`tree.py:651-655`): a finding the reviewer does not mention stays as it was,
-/// and one that is mentioned takes the new values and keeps the keys it had. Without that, silence
-/// would close a finding. Nothing changes when the list is refused.
+/// Appends a review to `branch`. The new list is folded over the last review's findings: a finding
+/// the reviewer does not mention stays as it was (silence never closes one), and one that is
+/// mentioned takes the new values and keeps the keys it had. Nothing changes when the list is
+/// refused.
 pub fn record_findings(
     manifest: &mut Manifest,
     branch: &str,
@@ -261,8 +260,8 @@ fn gate_refusal(branch: &Branch) -> Result<(), LandingError> {
 }
 
 /// Records a gate verdict on the branch: `Passed` moves it to `green`, `Failed` to `red`, and
-/// anything undecided leaves the state and says why. A repeated verdict is legal (`run_gate` has no
-/// source guard) and still appends its entry. `merged` is never reached from here.
+/// anything undecided leaves the state and says why. A repeated verdict is legal and still
+/// appends its entry. `merged` is never reached from here.
 pub fn apply_gate_verdict(
     branch: &mut Branch,
     verdict: &ScopeVerdict,
@@ -363,7 +362,7 @@ pub enum MergeDecision {
 
 /// PURE: whether `branch` may be queued for a merge into the tree's feature branch. A merged branch
 /// answers with its stored sha. Otherwise it has to be a green code branch with a git branch, no
-/// open finding, and a base (if any) that is merged already (`run_merge`, `tree.py:693`).
+/// open finding, and a base (if any) that is merged already.
 pub fn check_may_merge(manifest: &Manifest, branch: &str) -> Result<MergeDecision, LandingError> {
     let held = branch_of(manifest, branch)?;
     if held.state == "merged" {
@@ -931,7 +930,7 @@ pub async fn settle_land(
                 &super::obsolete::tree_end_reason(job),
             )
             .await;
-            // The specs this tree was opened for record that it landed (F6 option (a)).
+            // The specs this tree was opened for record that it landed.
             crate::spec_backlog::estado::record_landed(pool, &job.id, sha.as_deref()).await;
             // A `fix/ticket-N` tree that landed on the integration branch closes ticket N.
             super::ticket_end::on_tree_landed(pool, job).await;
@@ -1381,9 +1380,8 @@ mod tests {
         assert_eq!(manifest, before);
     }
 
-    /// `read_findings` (`tree.py:626`) has no default state: a finding must carry one of
-    /// `FINDING_STATES`, or the whole list is refused. A default of anything but `open` would let a
-    /// finding that forgot its state stop blocking the merge.
+    /// A finding must carry one of `FINDING_STATES` (no default), or the whole list is refused: a
+    /// default other than `open` would let a finding that forgot its state stop blocking the merge.
     #[test]
     fn a_finding_without_a_known_state_is_refused_without_change() {
         for bad in [
@@ -1419,9 +1417,8 @@ mod tests {
         assert_eq!(manifest.branches["api"].reviews[0]["findings"], list);
     }
 
-    /// `run_review` (`tree.py:651-655`) folds a new list over the last review's findings. Without
-    /// that, a reviewer who simply does not mention an open finding would close it, and open it for
-    /// the merge. A finding that is mentioned takes the new values and keeps the keys it had.
+    /// A new list is folded over the last review's findings: a reviewer who does not mention an
+    /// open finding must not close it. A mentioned finding takes the new values and keeps its keys.
     #[test]
     fn a_finding_the_next_review_does_not_mention_stays_open() {
         let mut manifest = manifest_with(vec![branch_at("api", "green")]);
@@ -1537,7 +1534,7 @@ mod tests {
     }
 
     /// `apply_transition` refuses `green` to `green` and `red` to `red`, and a repeated verdict is
-    /// still a legal gate (`can_transition`'s doc, `run_gate` has no source guard).
+    /// still a legal gate.
     #[test]
     fn a_repeated_verdict_keeps_the_state_and_still_appends_its_entry() {
         let mut green = branch_at("api", "green");
@@ -1653,10 +1650,8 @@ mod tests {
         }
     }
 
-    /// A tree job id is TEXT and `gate_job_scope` takes an `i64` that only ever labels the
-    /// `verify_requests.caller` row as `job:{id}`. So it is derived from the text: no database read,
-    /// the same for the life of the job (an implicit rowid would move on VACUUM), and not a small
-    /// integer that would read as a row of the `jobs` table.
+    /// The `i64` scope of a text job id is derived from the text: no database read, stable for the
+    /// life of the job (an implicit rowid would move on VACUUM), and not a small integer.
     #[test]
     fn the_scope_caller_id_is_derived_from_the_text_id_and_is_stable() {
         let first = scope_caller_id("5d6616a7-71f0-4414-a717-99d697a4c6d0");
@@ -1813,7 +1808,7 @@ mod tests {
         ));
     }
 
-    /// `run_merge` (`tree.py:693`): a stacked branch merges only after the branch it stands on.
+    /// A stacked branch merges only after the branch it stands on.
     #[test]
     fn a_branch_whose_base_is_not_merged_refuses_a_merge_and_names_the_base() {
         let mut stacked = branch_at("api", "green");
@@ -2511,7 +2506,7 @@ mod tests {
         assert!(is_conflict_gone(&reason), "{reason}");
     }
 
-    /// Gap 4. With `claim_conflict = false` the escalated row stays the resolver's to pick up, the
+    /// With `claim_conflict = false` the escalated row stays the resolver's to pick up, the
     /// branch keeps its request id, and the attempt is counted in `branch.extra`.
     #[tokio::test]
     async fn settle_merge_with_claim_false_leaves_the_escalated_row_unclaimed_and_keeps_the_request()
@@ -2555,8 +2550,7 @@ mod tests {
         );
     }
 
-    /// Regression, not RED: the claiming form keeps today's behaviour and passes today once the
-    /// extra argument compiles. The row is marked `tree-merge` and the request id is dropped.
+    /// The claiming form: the row is marked `tree-merge` and the request id is dropped.
     #[tokio::test]
     async fn settle_merge_with_claim_true_marks_tree_merge() {
         let _lock = test_env_lock();
@@ -2891,7 +2885,7 @@ mod tests {
         );
     }
 
-    /// F6 option (a): a landed tree records its merge on the specs it was opened for, and only
+    /// A landed tree records its merge on the specs it was opened for, and only
     /// on those; the `Estado:` line is written from that record.
     #[tokio::test]
     async fn a_landed_job_records_the_landing_on_its_specs() {
@@ -3029,7 +3023,7 @@ mod tests {
         assert_eq!(listed_ids(&pool).await, ["job-1"]);
     }
 
-    /// Decision of the packet: a parked job is not over, it resumes at boot. Only `finished` ends a
+    /// A parked job is not over, it resumes at boot. Only `finished` ends a
     /// job, whatever `TERMINAL_STATES` says about a branch.
     #[tokio::test]
     async fn a_parked_job_cannot_land_past_its_parked_branch_and_stays_listed() {

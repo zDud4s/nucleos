@@ -106,10 +106,8 @@ fn parse_range(log: &str) -> Option<(String, Vec<Entry>)> {
 
 /// Whether this merge is one the setting applies to: a leaf (`tree/<tree>/<leaf>`) into the tree's
 /// integration branch, whatever its name (`tree/<tree>` or `feat/<x>`).
-///
-/// A landing on the trunk (`master` or `main`) is left alone, so that `land`'s "already part of the
-/// target" check keeps reading the branch tip as an ancestor. A leaf into another leaf is not an
-/// integration either.
+/// A landing on the trunk (`master`/`main`) is left alone so `land`'s "already part of the target"
+/// check keeps reading the branch tip as an ancestor.
 pub(super) fn squash_applies(source: &str, target: &str) -> bool {
     is_leaf_branch(source)
         && !is_leaf_branch(target)
@@ -126,9 +124,7 @@ fn is_leaf_branch(branch: &str) -> bool {
 
 /// The tip of `source` rebuilt with its checkpoint and autoformat runs collapsed, or `None` when
 /// there is nothing to collapse or anything about the rebuild is not clean.
-///
-/// Fails open on purpose: a squash that cannot be made leaves the merge to go ahead as it would have
-/// without the setting, so the worst case is the history the repository had before this existed.
+/// Fails open: a squash that cannot be made leaves the merge to go ahead unsquashed.
 pub(super) async fn squashed_tip(
     repo: &Path,
     source: &str,

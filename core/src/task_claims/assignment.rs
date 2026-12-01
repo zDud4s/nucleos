@@ -1,4 +1,4 @@
-//! Binding assignment (spec 2026-11-21-tickets-despacho, section 4.1-4.3): which claims an
+//! Binding assignment: which claims an
 //! interactive claimer is refused.
 //!
 //! [`check`] is called by `store::claim` and `store::claim_by_id` before the compare-and-swap. It only

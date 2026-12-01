@@ -1,4 +1,4 @@
-//! The `local_green` event of the project automations (spec 2026-11-15, plan A T6).
+//! The `local_green` event of the project automations.
 //!
 //! Without a release branch, the green sha of the integration branch is what a `push` rule on
 //! `published_green` answers; with one, the `Promote` executor emits `promoted` instead. No state of

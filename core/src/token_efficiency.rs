@@ -1,16 +1,13 @@
 //! Watches what runs SPEND per unit of work, and says so when the answer stops making sense.
 //!
-//! The telemetry this reads has existed since 0031 and has never had a reader: `budget.rs` loads the
-//! token counts and marks them `#[allow(dead_code)]`, because without a price table they must not
-//! influence its conservative time approximation. So a regression in efficiency — a prompt that grew
-//! by a megabyte, a cache that quietly stopped being hit — is invisible today, and the one instance
-//! anybody has actually found was found by accident.
+//! The token counts are read from run telemetry; `budget.rs` loads them but marks them
+//! `#[allow(dead_code)]`, because without a price table they must not influence its conservative
+//! time approximation.
 //!
 //! **This module only observes.** It never pauses a run, never rewrites a prompt, never touches
-//! `BudgetDecision`. That is a deliberate boundary and not an unfinished one: braking on a heuristic
-//! built from four unvalidated thresholds would stop real work on a guess, and the guess is exactly
-//! what has not been calibrated yet. Reading the feed is how those thresholds earn the right to do
-//! anything more.
+//! `BudgetDecision`. That is a deliberate boundary: braking on a heuristic built from four
+//! uncalibrated thresholds would stop real work on a guess. Reading the feed is how those
+//! thresholds earn the right to do anything more.
 //!
 //! **Why the suppression is half the module.** A feed row IS a notification — the Telegram sidecar
 //! forwards every one it finds (`notify.rs`). Evaluating at the end of every run and writing what it
@@ -18,18 +15,16 @@
 //! the first request of a session writes the cache and reads nothing back, and one large file
 //! legitimately read makes one run's context enormous. So a signal must HOLD across consecutive
 //! evaluations before it earns a word, and having spoken, it stays quiet for a window. The state
-//! that decides this lives in `efficiency_signals` (0067) rather than in memory, because the daemon
-//! restarts and a streak that resets on restart would let a permanent regression stay permanently
-//! below the threshold.
+//! that decides this lives in `efficiency_signals` rather than in memory, because the daemon
+//! restarts and a streak that resets on restart would let a permanent regression stay below the
+//! threshold.
 //!
 //! **What it deliberately does NOT report.** Anything the daemon already answers. Chats are
 //! compacted in place by the CLI at their own window; every other mode hands off at four fifths of
 //! `HANDOFF_CONTEXT_LIMIT_FLOOR` and records a successor as it goes. So the context signal reports
-//! the handoff FAILING to happen, not the swelling — a detector that names a threshold enforced
-//! elsewhere is announcing somebody else's solved problem to somebody who cannot act on it. The same
-//! rule kills the obvious prompt-to-output ratio: the `result` event reports the CUMULATIVE session
-//! total (see `budget.rs`), so any such ratio compares a whole session's reading to one message's
-//! writing, and calls a worktree run that ends with a three-line summary waste.
+//! the handoff FAILING to happen, not the swelling. The same rule excludes a prompt-to-output
+//! ratio: the `result` event reports the CUMULATIVE session total (see `budget.rs`), so any such
+//! ratio compares a whole session's reading to one message's writing.
 //!
 //! `evaluate` is pure and holds the whole judgement; `observe_run` is the thin part that reads a row,
 //! calls it, and decides whether anyone hears about it. Everything worth testing is on the pure side.
@@ -397,9 +392,8 @@ fn cache_verdict(measures: &Measures, thresholds: &Thresholds) -> Verdict {
 ///
 /// Not the swelling itself, which the daemon already answers twice over: a conversation is compacted
 /// in place by the CLI at its own window, and every other mode hands off at four fifths of
-/// `HANDOFF_CONTEXT_LIMIT_FLOOR` — 160_000 — recording a successor run as it goes. Reporting the
-/// swelling would name a threshold the daemon enforces itself, about a run whose successor is
-/// sitting in the same feed. What nothing else notices is the mechanism failing to fire.
+/// `HANDOFF_CONTEXT_LIMIT_FLOOR` — 160_000 — recording a successor run as it goes. What nothing
+/// else notices is the mechanism failing to fire.
 fn context_verdict(measures: &Measures, thresholds: &Thresholds) -> Verdict {
     // Chats are compacted in place and never record a successor, so the handoff evidence this
     // signal reads does not exist for them. Not answerable here, rather than answered `no`.
@@ -437,8 +431,7 @@ fn banded(entered: bool, exited: bool) -> Verdict {
 /// Every one of those turns re-sent the transcript, so this is the most expensive way there is to
 /// arrive at nothing. Deliberately NOT a prompt-to-output ratio: the `result` event reports the
 /// CUMULATIVE session total (`budget.rs`), so any ratio taken against it compares a whole session's
-/// reading to one message's writing, and a worktree run that works up to the handoff line and ends
-/// with a three-line summary is a normal run that such a ratio calls waste.
+/// reading to one message's writing.
 fn starved_verdict(measures: &Measures, thresholds: &Thresholds) -> Verdict {
     if !measures.ended_on_its_own_terms() {
         return Verdict::Undecidable;
@@ -558,7 +551,7 @@ const SELECT_MEASURES: &str = "SELECT mode, status, model, project_id, session_i
 
 /// The recent totals of runs shaped like this one.
 ///
-/// Ordered and bounded to ride `runs_by_mode_completed` (0067): `mode` fixes the leading column and
+/// Ordered and bounded to ride `runs_by_mode_completed`: `mode` fixes the leading column and
 /// `completed_at >= ?` makes the rest a range scan instead of a walk back through the whole table.
 /// The age bound is doing real work here — without it the window is bounded only by how many rows
 /// happen to match the project filter, which on a busy daemon with many projects is unbounded.
@@ -579,10 +572,9 @@ const SELECT_MEASURES: &str = "SELECT mode, status, model, project_id, session_i
 /// The `LIMIT` sits INSIDE the subquery, and that placement is what keeps this cheap. Grouping first
 /// and ordering by `MAX(completed_at)` would order by an aggregate, which no index can satisfy —
 /// SQLite would materialise and sort every row in the 30-day window before the limit applied, at the
-/// end of every run, which is the one moment 0067 names as the worst place to spend time. Limiting
-/// first lets the partial index be walked backwards and abandoned after N matches; the dedupe then
-/// collapses that N into however many sessions it held. The sample is therefore "the last N runs of
-/// this shape, counted once per session", which is the population meant all along.
+/// end of every run. Limiting first lets the partial index be walked backwards and abandoned after
+/// N matches; the dedupe then collapses that N into however many sessions it held. The sample is
+/// "the last N runs of this shape, counted once per session".
 const SELECT_BASELINE_TOTALS: &str = "SELECT MAX(total) FROM ( \
        SELECT input_tokens + cache_read_tokens + cache_creation_tokens AS total, \
               COALESCE(session_id, 'run:' || id) AS session_key \
@@ -812,8 +804,8 @@ mod tests {
             ..cacheable_run()
         };
 
-        // The whole reason 0066 exists. Reads are zero here and the run is behaving perfectly: it
-        // bought the first copy so the next run could read it.
+        // Reads are zero here and the run is behaving perfectly: it bought the first copy so the
+        // next run could read it.
         assert!(judge(&measures).is_empty());
     }
 

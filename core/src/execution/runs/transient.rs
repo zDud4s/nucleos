@@ -1,10 +1,9 @@
-//! Transient SQLite faults in the writers of the worktree feed lines.
-//!
-//! The pool (`nucleos_base::storage`: 12 connections, 3 s acquire timeout, 3 s `busy_timeout`) is
-//! sized on purpose and kept inside the hook budget, so a burst (several trees starting in the same
-//! second) is ridden out here instead: a short bounded retry, and when it still fails a `_held` feed
-//! kind rather than a danger one, because "database is locked" says nothing about the worktree, the
-//! gate or the root run.
+//! Transient SQLite faults in the writers of the worktree feed lines. The pool
+//! (`nucleos_base::storage`: 12 connections, 3 s acquire timeout, 3 s `busy_timeout`) is sized on
+//! purpose and kept inside the hook budget, so a burst (several trees starting in the same second)
+//! is ridden out here instead: a short bounded retry, and when it still fails a `_held` feed kind
+//! rather than a danger one, because "database is locked" says nothing about the worktree, the gate
+//! or the root run.
 
 use std::time::Duration;
 
@@ -41,8 +40,8 @@ where
 }
 
 /// [`retry_transient`] with the caller's own pauses (milliseconds): one retry after each, so
-/// `backoff.len() + 1` attempts at most. For a writer whose result is worth waiting out a long
-/// lock for (the verify executor's terminal write), where the short default gives up too soon.
+/// `backoff.len() + 1` attempts at most. For a writer whose result is worth waiting out a long lock
+/// for (the verify executor's terminal write), where the short default gives up too soon.
 pub async fn retry_transient_with<T, F, Fut>(backoff: &[u64], mut op: F) -> Result<T, sqlx::Error>
 where
     F: FnMut() -> Fut,
@@ -198,10 +197,11 @@ pub(in crate::execution::runs) mod account_park {
         resets_at.map_or(now + PARK_FALLBACK, |at| (at + PARK_MARGIN).max(now))
     }
 
-    /// Parks a run whose every account is at its limit: says so (feed row and transcript line, so the
-    /// run stays visibly "running, waiting") and sleeps until `until`. The run row stays `running`;
-    /// a cancel aborts the task, which ends the sleep. The transcript and attempt clock are touched
-    /// every `PARK_HEARTBEAT` so the liveness sweep does not read the wait as a stall.
+    /// Parks a run whose every account is at its limit: says so (feed row and transcript line, so
+    /// the run stays visibly "running, waiting") and sleeps until `until`. The run row stays
+    /// `running`; a cancel aborts the task, which ends the sleep.
+    /// The transcript and attempt clock are touched every `PARK_HEARTBEAT` so the liveness sweep does
+    /// not read the wait as a stall.
     pub(in crate::execution::runs) async fn park_for_account_limit(
         pool: &sqlx::SqlitePool,
         id: i64,

@@ -24,11 +24,10 @@ function numberedFrames(frames: number): Float32Array {
 
 describe("finding the speech in a recording", () => {
   /**
-   * The measured failure this file exists for. On 2026-09-18 the dictation sent 40 s of a quiet room
-   * to whisper, which answered `[IMHA METALL [ ice / ice / ice …` — and `[música]`, and `Allah,
-   * iosha' mumu`, in the other captures of the same evening. Whisper hallucinates on audio with no
-   * speech in it; its own `--suppress-nst` measured WORSE, turning a discardable `[música]` into a
-   * plausible sentence. So the recording must not be sent at all.
+   * The failure this file exists for: 40 s of a quiet room sent to whisper, which answered
+   * `[IMHA METALL [ ice / ice / ice …`. Whisper hallucinates on audio with no speech in it; its own
+   * `--suppress-nst` measured WORSE, turning a discardable `[música]` into a plausible sentence.
+   * So the recording must not be sent at all.
    */
   it("finds nothing in a recording with no speech in it", () => {
     expect(speechSpan(probabilities(1250, null))).toBeNull();

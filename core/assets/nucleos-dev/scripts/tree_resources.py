@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tree.py resource verbs: budget, open, close, gate (spec 2026-10-21, sections 6-8).
+"""tree.py resource verbs: budget, open, close, gate.
 
 The controller is the only thing that spends disk, so these verbs measure it, decide how many
 branches fit, and own the worktree/target-dir lifecycle. Every measurement goes through a module

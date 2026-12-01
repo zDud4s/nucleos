@@ -2,7 +2,7 @@ package contract
 
 import "unicode/utf8"
 
-// Error codes of the 4xx bodies the core adds to the validation codes (T9).
+// Error codes of the 4xx bodies the core adds to the validation codes.
 const (
 	ErrContractVersion = "contract_version"
 	ErrChannelMismatch = "channel_mismatch"

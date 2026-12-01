@@ -1,8 +1,8 @@
-//! Outbox lease handling: claim, expiry and the long-poll wait (Anexo D D.10.2, section 6.1).
+//! Outbox lease handling: claim, expiry and the long-poll wait.
 //!
-//! `attempts` counts deliveries: it rises once per lease and nowhere else (Q6). The tenth delivery
+//! `attempts` counts deliveries: it rises once per lease and nowhere else. The tenth delivery
 //! without an `ok` is the last, the next poll fails the row with `attempts_exhausted`. A row with a
-//! live lease is never handed out again (Q12), so a poll never raises `attempts` by itself.
+//! live lease is never handed out again, so a poll never raises `attempts` by itself.
 //!
 //! Each lease also raises `lease_generation` and hands it out with the action (contract 1.1), so the
 //! ack of a lease that expired and was handed out again can be told from the current one.

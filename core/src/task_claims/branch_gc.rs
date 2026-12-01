@@ -1,5 +1,5 @@
-//! Garbage-collects the branches the daemon's own work leaves behind (S10 of the tickets-despacho
-//! spec, §7): `tree/*`, `fix/ticket-*` and the `nucleos/run-<n>` of terminal runs.
+//! Garbage-collects the branches the daemon's own work leaves behind:
+//! `tree/*`, `fix/ticket-*` and the `nucleos/run-<n>` of terminal runs.
 //!
 //! A branch is deleted only when **nothing live holds it** — no tree job that is not `finished`
 //! names it, no run that is not terminal owns it, no worktree has it checked out — and it is either

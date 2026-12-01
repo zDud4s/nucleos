@@ -6,7 +6,7 @@ import { DEFAULT_DAYS, analyticsPath, validateAnalyticsSearch } from "../data/an
 import { registerPrefetcher } from "../lib/prefetch";
 import { PageHeader } from "../ui";
 
-// Hovering the rail link warms the default window's report (#7). Same key and path as
+// Hovering the rail link warms the default window's report. Same key and path as
 // `useAnalytics(undefined, DEFAULT_DAYS)`, so the page paints from the cache on arrival.
 registerPrefetcher("/analytics", (qc) =>
   qc.prefetchQuery({
@@ -17,7 +17,7 @@ registerPrefetcher("/analytics", (qc) =>
 );
 
 /**
- * Trends across every project (spec analytics-fundacao §9). The window is in the address
+ * Trends across every project. The window is in the address
  * (`?days=`, `?section=`), so a view somebody is reading survives a reload and can be linked; a project's own
  * trends are its Workspace's Analytics mode, which keeps its window in local state.
  */

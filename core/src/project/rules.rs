@@ -222,7 +222,7 @@ mod tests {
         assert!(is_stored("alpha", "workflow_pins"));
     }
 
-    /// D2: when `settings::init` fails the snapshot is empty, which reads as "nothing stored" (gate off). It must
+    /// When `settings::init` fails the snapshot is empty, which reads as "nothing stored" (gate off). It must
     /// read as unreadable instead, so every caller takes its safe side. (A plain never-initialised handle stays the
     /// default: `Home::new()` and most tests above depend on that, so the failure has to be recorded by `init`.)
     #[tokio::test]

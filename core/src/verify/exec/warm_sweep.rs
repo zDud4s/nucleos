@@ -11,7 +11,7 @@ use crate::warm;
 
 /// The caps the sweep enforces: the machine's, and each project's from its stored rules (the
 /// settings snapshot). The projects are enumerated under `warm_home`; `_machine_root` is kept in the
-/// signature but no longer read, since the caps are not files any more.
+/// signature but unused, since the caps are not files.
 pub(super) fn sweep_caps(
     warm_home: &Path,
     _machine_root: &Path,

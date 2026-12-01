@@ -9,15 +9,12 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/files/download", get(get_file_download))
         .route("/files/search", get(get_files_search))
         .route("/files/move", post(post_files_move))
-        // The way back from `DELETE /files`, which moves into a trash rather than destroying. Both
-        // are in no scope table in `auth.rs`, which leaves them to Admin and the control token like
-        // the routes that change the folder: the list is the doorway to a restore, and a restore
-        // is a write into the root.
+        // The way back from `DELETE /files`, which moves into a trash. Both are in no scope table
+        // in `auth.rs` (Admin and the control token only): a restore is a write into the root.
         .route("/files/trash", get(get_files_trash))
         .route("/files/restore", post(post_files_restore))
-        // Whole-body limit rather than the 2 MB default, for the same reason `/voice/capture` has
-        // one: the request this route exists for is bigger than the default and would be rejected
-        // identically every time. The ceiling is a memory ceiling too — see `files::MAX_UPLOAD_BYTES`.
+        // Whole-body limit above the 2 MB default, as for `/voice/capture`. It is also a memory
+        // ceiling: see `files::MAX_UPLOAD_BYTES`.
         .route(
             "/files/upload",
             post(post_file_upload).layer(DefaultBodyLimit::max(crate::files::MAX_UPLOAD_BYTES)),
@@ -75,17 +72,15 @@ pub(super) struct SearchQuery {
 
 /// Finds entries by name, in one folder and everything under it.
 ///
-/// A folder this size is searched by walking it — there is no index, and building one would be a
-/// second copy of the truth to keep honest. The ceilings live in `files::search`, and the answer
-/// says when one of them cut in rather than passing a partial result off as the whole.
+/// Searched by walking the folder (no index). The ceilings live in `files::search`, and the answer
+/// says when one cut in rather than passing a partial result off as the whole.
 pub(super) async fn get_files_search(
     State(state): State<AppState>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<crate::files::Found>, StatusCode> {
     let root = files_root(&state)?.to_path_buf();
 
-    // Off the async runtime: a deep tree is a long blocking walk, and holding a runtime thread for
-    // it would stall every other request on that thread.
+    // Off the async runtime: a deep tree is a long blocking walk.
     let found =
         tokio::task::spawn_blocking(move || crate::files::search(&root, &query.path, &query.q))
             .await
@@ -96,10 +91,8 @@ pub(super) async fn get_files_search(
 
 /// Hands back one file's bytes, streamed rather than gathered.
 ///
-/// `attachment`, never `inline`, and `application/octet-stream` whatever the extension says — the
-/// same rule the attachment route follows, and for a stronger reason: half of what is in this
-/// folder arrived as mail from a stranger, and a webview asked to render it in place would be
-/// executing a file this system exists to keep at arm's length.
+/// `attachment`, never `inline`, and `application/octet-stream` whatever the extension says: much
+/// of this folder arrived as mail from strangers, and a webview must not render it in place.
 pub(super) async fn get_file_download(
     State(state): State<AppState>,
     Query(query): Query<FolderQuery>,
@@ -118,8 +111,7 @@ pub(super) async fn get_file_download(
 
     let file = tokio::fs::File::open(&target)
         .await
-        // Gone between resolving and opening: rare, and it is the same answer as never having been
-        // there.
+        // Gone between resolving and opening: the same answer as never having been there.
         .map_err(|_| StatusCode::NOT_FOUND)?;
     let length = file.metadata().await.ok().map(|metadata| metadata.len());
 
@@ -152,9 +144,8 @@ pub(super) struct UploadQuery {
 
 /// The other way bytes enter this folder: a person picking a file of their own.
 ///
-/// It goes through the same `write_file` as filing an attachment — same name rule, same numbered
-/// collisions — because the folder's guarantee is about the folder, not about who is writing. The
-/// stored name is reported back for the same reason it is there: it can differ from what was sent.
+/// It goes through the same `write_file` as filing an attachment (same name rule, same numbered
+/// collisions). The stored name is reported back because it can differ from what was sent.
 pub(super) async fn post_file_upload(
     State(state): State<AppState>,
     Query(query): Query<UploadQuery>,
@@ -162,9 +153,7 @@ pub(super) async fn post_file_upload(
 ) -> Result<Json<SavedFile>, StatusCode> {
     let root = files_root(&state)?.to_path_buf();
 
-    // Blocking file I/O off the async runtime, and uncancellable for the same reason as filing: a
-    // client that disconnects mid-write must not leave half a file under a name that says it is
-    // whole.
+    // Blocking I/O off the runtime and uncancellable: a disconnect must not leave half a file.
     let saved = uncancellable(async move {
         tokio::task::spawn_blocking(move || {
             crate::files::write_file(&root, &query.folder, &query.filename, &bytes).map(|stored| {
@@ -216,9 +205,8 @@ pub(super) struct DeleteQuery {
     pub(super) recursive: bool,
 }
 
-/// Moves one entry into the trash and answers with what was moved — the `id` is what an undo, or a
-/// restore from the "Recently deleted" list later, sends back. 200 with a body rather than the 204
-/// it was while this removed for good: the caller now has something to keep.
+/// Moves one entry into the trash and answers 200 with what was moved; its `id` is what an undo or
+/// a later restore sends back.
 pub(super) async fn delete_file(
     State(state): State<AppState>,
     Query(query): Query<DeleteQuery>,
@@ -266,8 +254,7 @@ pub(super) struct Restored {
 
 /// Puts one trashed entry back where it was. A taken name is 409 and a folder that is no longer
 /// there is 404 — both leave the entry in the trash, so the caller can make room and ask again.
-/// Uncancellable like a move, for the same reason: a restore half-observed by a dropped connection
-/// has still happened.
+/// Uncancellable like a move: a restore half-observed by a dropped connection has still happened.
 pub(super) async fn post_files_restore(
     State(state): State<AppState>,
     Json(body): Json<RestoreRequest>,

@@ -1,4 +1,4 @@
-//! The context block of one ticket (spec 2026-11-21-tickets-despacho-design, section 3): what a session
+//! The context block of one ticket: what a session
 //! or run that was handed the ticket needs to work it, and nothing about other tickets. `render` and
 //! `done_hint` are pure; `block` only adds the read of the last reports. `offers::route` appends it to
 //! the offer notice of a run, the one place a run hears about a ticket (`take_run_notices`).

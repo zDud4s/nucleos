@@ -311,7 +311,7 @@ async fn continue_handoffs(
     Ok(())
 }
 
-/// Parks the parent of a handed-off node whose chain cannot go on (spec B7). Best effort: a failure
+/// Parks the parent of a handed-off node whose chain cannot go on. Best effort: a failure
 /// is logged and the next tick asks again.
 async fn park_chain(state: &AppState, node_id: &str, cause: Cause<'_>) {
     match handoff_park::park_chain(&state.pool, node_id, cause).await {
@@ -1204,8 +1204,8 @@ mod tests {
         assert_eq!(rows(&state, "session_dead", &run_key(id)).await, 1);
     }
 
-    /// A stalled run whose handle is gone (its CLI may still be registered) used to be reported
-    /// as cancelled while its row stayed `running`.
+    /// A stalled run whose handle is gone (its CLI may still be registered) must not be reported
+    /// as cancelled while its row stays `running`.
     #[tokio::test]
     async fn daemon_run_stalled_without_a_handle_ends_cancelled() {
         let state = state().await;
@@ -2161,8 +2161,8 @@ mod tests {
         );
     }
 
-    /// 2026-11-06: runs 365, 387, 419 and 457 lost their `run_handles` entry while their CLI kept
-    /// working, and the sweep cancelled them on the strength of the missing handle alone.
+    /// A run that loses its `run_handles` entry while its CLI keeps working must not be cancelled
+    /// on the strength of the missing handle alone.
     #[tokio::test]
     async fn daemon_observations_does_not_call_a_run_dead_while_its_cli_process_lives() {
         let state = state().await;

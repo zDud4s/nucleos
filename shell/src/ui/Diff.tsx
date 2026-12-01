@@ -7,7 +7,7 @@ import { UI_LOCALE } from "../lib/locale";
  * One renderer and not three. The inspector (`pages/Projects.tsx`), a conversation's "what is
  * different" (`pages/Chats.tsx`) and the Code mode's review (`project/ModeCode.tsx`) each drew a
  * diff of their own, and the one where a person decides whether to trust an agent's work was the
- * one with no colour at all. The shared unit is the component (the decision of 2026-09-06), so the
+ * one with no colour at all. The shared unit is the component, so the
  * parsing, the tints and the line numbers are decided here once.
  *
  * **The meaning never lives in the colour alone.** Every line keeps the `+`, `-` or space git gave
@@ -44,8 +44,8 @@ export interface DiffRow {
 /**
  * How many rows are worth one element each.
  *
- * The same number the inspector used (`DIFF_LINE_CAP` in `data/projects.ts`), for the same reason;
- * it lives here now because this is the component that pays for the rows.
+ * The same number as `DIFF_LINE_CAP` in `data/projects.ts`; it lives here because this component
+ * pays for the rows.
  */
 export const DIFF_ROW_CAP = 2000;
 

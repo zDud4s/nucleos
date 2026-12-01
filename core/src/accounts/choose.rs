@@ -1,4 +1,4 @@
-//! Which account takes the next turn or run. Pure: no I/O, no model call (design §7, R3).
+//! Which account takes the next turn or run. Pure: no I/O, no model call.
 //!
 //! Nothing here names a provider or a window: windows are opaque names with a parsed length and a
 //! reset time, so the same arithmetic serves `5h/7d`, `1h/30d` or anything an adapter reports.
@@ -20,7 +20,7 @@ use crate::quota::{Fidelity, QUOTA_FRESH_FOR};
 pub const NEAR_RISK_BAND: f64 = 0.15;
 /// Floor of the time-to-reset / window-length ratio, so an imminent reset cannot divide by ~0.
 pub const MIN_RESET_FRACTION: f64 = 0.01;
-/// Builder choice (§13): score units one window fraction of switch cost is worth. A switch that
+/// Score units one window fraction of switch cost is worth. A switch that
 /// burns 5% of the destination's window weighs one unit of score.
 pub const COST_SCORE_PER_FRACTION: f64 = 20.0;
 
@@ -73,7 +73,7 @@ pub enum BlockReason {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
-    /// Empty pool or an engine outside the pool: launch exactly as today, no env, no reservation.
+    /// Empty pool or an engine outside the pool: launch without account env or reservation.
     Default,
     Use {
         account: AccountId,
@@ -111,7 +111,7 @@ pub struct Score {
 }
 
 impl Score {
-    /// Candidates compare by tier first, so the R4 guarantees hold whatever the weights are:
+    /// Candidates compare by tier first, so these guarantees hold whatever the weights are:
     /// out of risk and well measured > unmeasured or stale > at risk.
     fn tier(&self) -> u8 {
         if self.at_risk {
@@ -161,7 +161,7 @@ fn active_mark(candidate: &Candidate, now: DateTime<Utc>) -> Option<&String> {
         .map(|(window, _)| window)
 }
 
-/// The windows when the reading can be trusted (R4): a real source, read within
+/// The windows when the reading can be trusted: a real source, read within
 /// `QUOTA_FRESH_FOR`, no window stale or already past its reset.
 fn trusted_windows(candidate: &Candidate, now: DateTime<Utc>) -> Option<&[WindowUse]> {
     let usage = candidate.usage.as_ref()?;
@@ -199,7 +199,7 @@ pub fn exhausted_window(
 ///
 /// Measured: the limiting window (the one with the least room once the live sessions' projected
 /// load is added) gives the urgency `remaining / (time to reset / window length)`, the capacity
-/// that resets soonest being used first (D4); `ln(1 + urgency)` keeps it on a scale where the
+/// that resets soonest being used first; `ln(1 + urgency)` keeps it on a scale where the
 /// risk penalty and the hysteresis mean something. Near the exhaustion threshold a penalty grows.
 /// At risk: `used + projected >= exhausted_at` on any window, or a live exhaustion mark; its value
 /// is minus the load, so the least loaded of several at-risk accounts is the least bad.
@@ -256,7 +256,7 @@ fn reason_for(score: &Score) -> Reason {
     }
 }
 
-/// The decision for one launch (§7.1). Pure.
+/// The decision for one launch. Pure.
 pub fn choose_account(input: &ChooseInput<'_>) -> Decision {
     if input.candidates.is_empty() {
         return Decision::Default;
@@ -269,7 +269,7 @@ pub fn choose_account(input: &ChooseInput<'_>) -> Decision {
         .collect();
     match &input.session.choice {
         AccountChoice::Account(id) => {
-            // A pin on an account that no longer exists falls back to Auto (B5).
+            // A pin on an account that no longer exists falls back to Auto.
             if let Some(pinned) = input.candidates.iter().find(|c| &c.account.id == id) {
                 return choose_pinned(input, pinned, &scored);
             }
@@ -287,7 +287,7 @@ pub fn choose_account(input: &ChooseInput<'_>) -> Decision {
     choose_auto(input, &scored)
 }
 
-/// R1/R2: a pinned account is used while it can run, and never replaced silently.
+/// A pinned account is used while it can run, and never replaced silently.
 fn choose_pinned(input: &ChooseInput<'_>, pinned: &Candidate, scored: &[Scored<'_>]) -> Decision {
     let id = &pinned.account.id;
     let alternative = || {
@@ -498,7 +498,7 @@ fn now_within(now: DateTime<Utc>, then: DateTime<Utc>, ttl: Duration) -> bool {
     }
 }
 
-/// A free choice of `top`; with a single eligible account it is simply that one (R7).
+/// A free choice of `top`; with a single eligible account it is simply that one.
 fn use_new(top: Scored<'_>, eligible: usize) -> Decision {
     Decision::Use {
         account: top.0.account.id.clone(),
