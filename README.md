@@ -84,7 +84,12 @@ merge queue, so every feature above is exercised daily on this repository.
 
 ## Architecture
 
-<p align="center"><img src=".github/readme/architecture.svg" width="736" alt="Architecture diagram. The shell (Tauri v2 + React, a thin client that holds no state) talks HTTP and WebSocket over localhost with a bearer token to nucleos-core (Rust: scheduler, runs, classifier, git queue), the only writer of the SQLite database. nucleos-core spawns agent runners (Claude Code, Codex, local via Ollama), one per run, each in its own git worktree, and supervises the Go sidecars: email, web, browser, quota, remote and telegram (channel adapter)."></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/architecture-dark.svg">
+    <img src=".github/readme/architecture-light.svg" width="736" alt="Architecture diagram. The shell (Tauri v2 + React, a thin client that holds no state) talks HTTP and WebSocket over localhost with a bearer token to nucleos-core (Rust: scheduler, runs, classifier, git queue), the only writer of the SQLite database. nucleos-core spawns agent runners (Claude Code, Codex, local via Ollama), one per run, each in its own git worktree, and supervises the Go sidecars: email, web, browser, quota, remote and telegram (channel adapter).">
+  </picture>
+</p>
 
 **Design invariants**
 
