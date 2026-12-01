@@ -29,14 +29,15 @@ async fn seed_results(
     for (task, (with, without)) in tasks.iter().zip(pairs) {
         for (condition, score) in [("with", with), ("without", without)] {
             sqlx::query(
-                "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, run_id, created_at)
-                 VALUES (?, ?, ?, ?, ?, NULL, 't')",
+                "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, run_id, created_at, protocol_version)
+                 VALUES (?, ?, ?, ?, ?, NULL, 't', ?)",
             )
             .bind(knowledge_id)
             .bind(task)
             .bind(round)
             .bind(condition)
             .bind(score)
+            .bind(EXAM_PROTOCOL_VERSION)
             .execute(pool)
             .await
             .unwrap();
@@ -175,7 +176,7 @@ async fn run_due_promotes_a_row_that_wins_two_rounds_and_expires_one_that_never_
     let now = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
     for _ in 0..4 {
         // one round per call: two rows x two rounds
-        run_due_with(&pool, &runner, &FakeExec::panicking(), now, &|_| true)
+        run_due_live(&pool, &runner, &FakeExec::panicking(), now, &|_| true)
             .await
             .unwrap();
     }
@@ -200,7 +201,7 @@ async fn run_due_runs_only_for_the_in_flight_rows() {
     let mut rounds = 0;
     for _ in 0..4 {
         // The attempt clock hands each row one attempt, so the ticks walk the in-flight rows.
-        let report = run_due_with(&pool, &runner, &FakeExec::panicking(), Utc::now(), &|id| {
+        let report = run_due_live(&pool, &runner, &FakeExec::panicking(), Utc::now(), &|id| {
             clock.try_take(id, at)
         })
         .await
@@ -219,7 +220,7 @@ async fn run_due_runs_only_for_the_in_flight_rows() {
 #[tokio::test]
 async fn run_due_with_no_exam_possible_changes_nothing() {
     let (pool, k) = setup_area_with_tasks(2).await; // < EXAM_K tasks
-    let report = run_due_with(
+    let report = run_due_live(
         &pool,
         &ScriptedRunner::panicking(),
         &FakeExec::panicking(),
@@ -239,15 +240,15 @@ async fn run_due_with_no_exam_possible_changes_nothing() {
 async fn run_due_is_idempotent_per_round() {
     let (pool, k) = setup_area_with_tasks(10).await;
     let r = ScriptedRunner::answering_correctly_only_with_principle();
-    run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now(), &|_| true)
+    run_due_live(&pool, &r, &FakeExec::panicking(), Utc::now(), &|_| true)
         .await
         .unwrap();
     let before = r.calls();
     // a second concurrent call must not duplicate the round
     let exec = FakeExec::panicking();
     let (a, b) = tokio::join!(
-        run_due_with(&pool, &r, &exec, Utc::now(), &|_| true),
-        run_due_with(&pool, &r, &exec, Utc::now(), &|_| true)
+        run_due_live(&pool, &r, &exec, Utc::now(), &|_| true),
+        run_due_live(&pool, &r, &exec, Utc::now(), &|_| true)
     );
     a.unwrap();
     b.unwrap();
@@ -266,14 +267,15 @@ async fn run_due_is_idempotent_per_round() {
 async fn seed_task_scores(pool: &sqlx::SqlitePool, knowledge_id: i64, task: i64, scores: &[f64]) {
     for (i, score) in scores.iter().enumerate() {
         sqlx::query(
-            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, run_id, created_at)
-             VALUES (?, ?, ?, ?, ?, NULL, 't')",
+            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, run_id, created_at, protocol_version)
+             VALUES (?, ?, ?, ?, ?, NULL, 't', ?)",
         )
         .bind(knowledge_id)
         .bind(task)
         .bind((i / 2 + 1) as i64)
         .bind(if i % 2 == 0 { "with" } else { "without" })
         .bind(score)
+        .bind(EXAM_PROTOCOL_VERSION)
         .execute(pool)
         .await
         .unwrap();
@@ -346,7 +348,7 @@ async fn a_round_of_identical_scores_does_not_promote_or_expire_and_retires_noth
     // every task scores 0.0 in both conditions: a wrong key set. One round is uninformative.
     let (pool, k) = setup_area_with_tasks(5).await;
     let r = ScriptedRunner::always("wrong answer");
-    run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now(), &|_| true)
+    run_due_live(&pool, &r, &FakeExec::panicking(), Utc::now(), &|_| true)
         .await
         .unwrap();
     assert_eq!(row_state(&pool, k).await, ("active".to_string(), 1));
@@ -362,7 +364,7 @@ async fn broken_keys_across_rounds_retire_all_tasks_and_the_row_still_waits_aliv
     let (pool, k) = setup_area_with_tasks(5).await;
     let r = ScriptedRunner::always("wrong answer");
     for _ in 0..3 {
-        run_due_with(&pool, &r, &FakeExec::panicking(), Utc::now(), &|_| true)
+        run_due_live(&pool, &r, &FakeExec::panicking(), Utc::now(), &|_| true)
             .await
             .unwrap();
     }
@@ -375,7 +377,7 @@ async fn broken_keys_across_rounds_retire_all_tasks_and_the_row_still_waits_aliv
         ("active".to_string(), 1),
         "no exam -> the trial waits, neither promoted nor expired"
     );
-    let again = run_due_with(
+    let again = run_due_live(
         &pool,
         &ScriptedRunner::panicking(),
         &FakeExec::panicking(),
@@ -431,7 +433,7 @@ async fn a_row_that_is_not_due_is_skipped_and_a_due_row_runs() {
     let (pool, rows) = setup_n_trial_rows_with_tasks(2, 10).await;
     let runner = ScriptedRunner::recording();
     let not_due = rows[0];
-    let report = run_due_with(&pool, &runner, &FakeExec::panicking(), Utc::now(), &|id| {
+    let report = run_due_live(&pool, &runner, &FakeExec::panicking(), Utc::now(), &|id| {
         id != not_due
     })
     .await
