@@ -237,6 +237,106 @@ def test_a_broker_queue_timeout_exits_75_unless_a_step_really_failed() -> None:
     assert "FAIL fake: queued" not in output, output[-2000:]
 
 
+# vitest 4's report, as its `printUnhandledErrors` and `reportTestSummary` write it.
+START = "Error: [vitest-pool]: Timeout starting forks runner."
+RESPOND = "Error: [vitest-pool-runner]: Timeout waiting for worker to respond"
+WRAPPED = ("Error: [vitest-pool]: Failed to start forks worker for test files C:/x/docs-link.test.ts.\n"
+           " ❯ Pool.schedule node_modules/vitest/dist/chunks/cli-api.js:1:1\n\n"
+           "Caused by: " + RESPOND)
+
+
+def banner(title: str, colour: bool) -> str:
+    if colour:
+        return f"\x1b[31m⎯⎯⎯⎯\x1b[1m\x1b[41m {title} \x1b[49m\x1b[22m⎯⎯⎯⎯\x1b[39m"
+    return f"⎯⎯⎯⎯ {title} ⎯⎯⎯⎯"
+
+
+def report(errors: list[str], tests: str = "5156 passed (5156)", colour: bool = False,
+           kind: str = "Unhandled Error", before: str = "") -> str:
+    plural = "s" if len(errors) > 1 else ""
+    paint = (lambda text: f"\x1b[31m\x1b[1m{text}\x1b[22m\x1b[39m") if colour else (lambda text: text)
+    lines = [before, banner("Unhandled Errors", colour), "",
+             paint(f"Vitest caught {len(errors)} unhandled error{plural} during the test run."),
+             "This might cause false positive tests."]
+    for error in errors:
+        head, _, rest = error.partition("\n")
+        lines += ["", banner(kind, colour), paint(head), rest]
+    lines += ["⎯" * 40, "", paint(" Test Files ") + " 441 passed (441)", paint("      Tests ") + " " + tests,
+              paint("     Errors ") + f" {len(errors)} error{plural}", "   Start at  10:00:00", ""]
+    return "\n".join(lines) + "\n"
+
+
+def drive_suite(runs: list[tuple[int, str]], exported: str = "8") -> tuple[int, str, int]:
+    """Run a fake `shell: test` whose n-th call prints and exits as `runs[n]`; also count the calls."""
+    steps = f"""export VITEST_MAX_WORKERS={exported}
+unset NUCLEOS_HEAVY_FULL
+suite() {{
+  echo x >> calls
+  n="$(grep -c x calls)"
+  echo "call $n workers=${{VITEST_MAX_WORKERS-unset}} full=${{NUCLEOS_HEAVY_FULL-unset}}"
+  cat "out$n"
+  return "$(cat "status$n")"
+}}
+run "shell: test" . suite
+echo "after workers=${{VITEST_MAX_WORKERS-unset}} full=${{NUCLEOS_HEAVY_FULL-unset}}"
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        for n, (code, text) in enumerate(runs, 1):
+            (Path(tmp) / f"out{n}").write_bytes(text.encode("utf-8"))
+            (Path(tmp) / f"status{n}").write_bytes(str(code).encode())
+        status, output = drive(steps, Path(tmp))
+        calls = len((Path(tmp) / "calls").read_text().split())
+    return status, output, calls
+
+
+def test_start_timeouts_alone_are_retried_once_and_the_retry_decides() -> None:
+    green = (0, "suite passed\n")
+    for colour in (False, True):
+        red = (1, report([START, RESPOND, WRAPPED], colour=colour))
+        status, output, calls = drive_suite([red, green])
+        assert (status, calls) == (0, 2), (colour, status, calls, output[-3000:])
+        assert "\ncall 1 workers=8 full=unset\n" in output, output[:500]
+        assert "\ncall 2 workers=2 full=1\n" in output, output[-1000:]
+        assert "\nretry shell: test: " in output and "this verdict is from a retry" in output, output[-1000:]
+        assert "\nafter workers=8 full=unset\n" in output, "the retry's settings leaked: " + output[-500:]
+        assert output.count("full log: ") == 1, "the first run's log is kept"
+
+    red = (1, report([START]))
+    # The second result decides, whatever it is, and there is no third run.
+    status, output, calls = drive_suite([red, red])
+    assert (status, calls) == (1, 2), (status, calls, output[-2000:])
+    assert "\nFAIL shell: test\n" in output, output[-2000:]
+    status, output, calls = drive_suite([red, (75, "queue timeout\n")])
+    assert (status, calls) == (75, 2), (status, calls, output[-2000:])
+    # An exported single worker is not raised.
+    status, output, calls = drive_suite([red, green], exported="1")
+    assert "\ncall 2 workers=1 full=1\n" in output, output[-1000:]
+
+
+def test_any_other_red_is_not_retried() -> None:
+    cases = {
+        "a failed test": report([START], tests="1 failed | 5155 passed (5156)"),
+        "a failed test, in colour": report([START], tests="\x1b[31m1 failed\x1b[39m | 5155 passed", colour=True),
+        "a failed suite": report([START], before=banner("Failed Suites 1", False)),
+        "another error beside a timeout": report([START, "TypeError: x is not a function"]),
+        "a worker that crashed": report([WRAPPED.replace(RESPOND, "Error: Worker exited unexpectedly")]),
+        "a wrapper with no cause": report([WRAPPED.split("\n")[0]]),
+        "a timeout thrown by a test": report([RESPOND], kind="Uncaught Exception"),
+        "a report cut short": report([START]).split(" Test Files ")[0],
+        "an error the report counts but does not show": report([START]).replace("caught 1 ", "caught 2 "),
+        "no report at all": START + "\n",
+    }
+    for name, text in cases.items():
+        status, output, calls = drive_suite([(1, text), (0, "must not run\n")])
+        assert (status, calls) == (1, 1), (name, status, calls, output[-2000:])
+        assert "\nretry " not in output, (name, output[-2000:])
+    # A green run is never repeated.
+    status, output, calls = drive_suite([(0, report([START])), (1, "must not run\n")])
+    assert (status, calls) == (0, 1), (status, calls, output[-2000:])
+
+
+test_start_timeouts_alone_are_retried_once_and_the_retry_decides()
+test_any_other_red_is_not_retried()
 test_a_broker_queue_timeout_exits_75_unless_a_step_really_failed()
 test_a_red_step_keeps_its_full_log()
 test_old_logs_are_pruned_to_forty()
