@@ -13,8 +13,9 @@ use std::path::Path;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
+use crate::storage::begin_write;
 use crate::workflow_records::{self, RecordArgs};
 
 mod journal;
@@ -317,6 +318,15 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<Node, NodeError> {
     row.map(Node::from).ok_or(NodeError::NotFound)
 }
 
+/// [`get`] on a connection the caller holds, so a write transaction reads what it will change.
+async fn get_on(conn: &mut SqliteConnection, id: &str) -> Result<Node, NodeError> {
+    let row: Option<NodeRow> = sqlx::query_as(select_nodes!("WHERE id = ?"))
+        .bind(id)
+        .fetch_optional(conn)
+        .await?;
+    row.map(Node::from).ok_or(NodeError::NotFound)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Open
 // ---------------------------------------------------------------------------------------------
@@ -380,8 +390,12 @@ pub struct OpenLinks<'a> {
     pub parent_may_be_done: bool,
 }
 
-/// [`open`], with its limits and guards, for a node that also carries `links`. A second continuation
-/// of one node comes back as the unique violation of `work_nodes_continues`, inside `NodeError::Db`.
+/// [`open`], with its limits and guards, for a node that also carries `links`.
+///
+/// The guards and the insert share one write transaction, so two concurrent opens cannot both pass
+/// the width or overlap check. A second continuation of one node is therefore refused either by a
+/// guard (the first one is already a running sibling) or by the unique violation of
+/// `work_nodes_continues`, inside `NodeError::Db`.
 pub async fn open_linked(
     pool: &SqlitePool,
     project_id: Option<&str>,
@@ -403,6 +417,8 @@ pub async fn open_linked(
     let owned = serde_json::to_string(&args.owned_paths).unwrap_or_else(|_| "[]".to_owned());
     let pointers = serde_json::to_string(&args.pointers).unwrap_or_else(|_| "[]".to_owned());
 
+    // Every early return below drops the transaction, which rolls it back.
+    let mut tx = begin_write(pool).await?;
     let (root_id, depth, project, task_id): (String, i64, Option<String>, Option<String>) =
         match args.parent_id.as_deref() {
             None => {
@@ -424,7 +440,7 @@ pub async fn open_linked(
                         "a child node must have kind \"orchestrator\" or \"leaf\"".to_owned(),
                     ));
                 }
-                let parent = get(pool, parent_id).await?;
+                let parent = get_on(&mut tx, parent_id).await?;
                 let waived = links.parent_may_be_done && parent.status == "done";
                 if !waived && CLOSED_STATUSES.contains(&parent.status.as_str()) {
                     return Err(NodeError::Conflict(format!(
@@ -445,7 +461,7 @@ pub async fn open_linked(
                     "WHERE parent_id = ? AND status IN ('planned', 'running')"
                 ))
                 .bind(&parent.id)
-                .fetch_all(pool)
+                .fetch_all(&mut *tx)
                 .await?;
                 if i64::try_from(siblings.len()).unwrap_or(i64::MAX) >= limits.max_width {
                     return Err(NodeError::Conflict(format!(
@@ -502,8 +518,9 @@ pub async fn open_linked(
     .bind(&args.agent_id)
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(Opened { id, root_id, depth })
 }
 
@@ -533,14 +550,26 @@ pub struct UpdateArgs {
 /// Changes a node's status, appends a decision, raises its context peak (kept as the max), and/or
 /// widens its `owned_paths` (`widen_paths`, judged as [`widen`] does against
 /// `limits.shared_files`). Every check runs before the one write, so a refused widen or a bad
-/// status leaves the node exactly as it was: both apply or neither does.
+/// status leaves the node exactly as it was: both apply or neither does. The read, the checks and
+/// the write share one write transaction, so a concurrent change is never overwritten. The `log`
+/// is the exception: it is checked before that transaction and written after its commit.
 pub async fn update(
     pool: &SqlitePool,
     id: &str,
     limits: &NodeLimits,
     args: &UpdateArgs,
 ) -> Result<Node, NodeError> {
-    let node = get(pool, id).await?;
+    // Checked before any write, so a refused log leaves the node untouched. It reads through the
+    // pool, so it runs before the transaction takes a connection and the write lock.
+    let log = match args.log.as_ref() {
+        Some(log) => {
+            let node = get(pool, id).await?;
+            Some(journal::check_log(pool, &node, limits, log).await?)
+        }
+        None => None,
+    };
+    let mut tx = begin_write(pool).await?;
+    let node = get_on(&mut tx, id).await?;
     let status = match args.status.as_deref().map(str::trim) {
         Some(status) if !STATUSES.contains(&status) => {
             return Err(NodeError::Invalid(format!(
@@ -557,14 +586,9 @@ pub async fn update(
     };
     let added = match args.widen_paths.as_deref() {
         Some(wanted) if !wanted.is_empty() => {
-            widen_additions(pool, &node, wanted, &limits.shared_files).await?
+            widen_additions(&mut tx, &node, wanted, &limits.shared_files).await?
         }
         _ => Vec::new(),
-    };
-    // Checked with the rest, before the one write: a refused log leaves the node untouched.
-    let log = match args.log.as_ref() {
-        Some(log) => Some(journal::check_log(pool, &node, limits, log).await?),
-        None => None,
     };
     let mut owned = node.owned_paths.clone();
     let mut decisions = node.decisions.clone();
@@ -593,12 +617,15 @@ pub async fn update(
     )
     .bind(chrono::Utc::now().to_rfc3339())
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    let updated = get_on(&mut tx, id).await?;
+    tx.commit().await?;
+    // The journal writes through the pool, so it follows the commit.
     if let Some(log) = &log {
         journal::write_log(pool, id, log).await?;
     }
-    get(pool, id).await
+    Ok(updated)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -625,7 +652,7 @@ fn widen_decision(added: &[String]) -> String {
 /// before writing anything. A malformed glob or a root node is `Invalid`; a glob the parent does
 /// not own, or one overlapping a running sibling's, is `Conflict`.
 async fn widen_additions(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     node: &Node,
     wanted: &[String],
     shared: &[String],
@@ -657,14 +684,14 @@ async fn widen_additions(
     if added.is_empty() {
         return Ok(added);
     }
-    let parent = get(pool, parent_id).await?;
+    let parent = get_on(&mut *conn, parent_id).await?;
     check_containment(&parent, &added)?;
     let siblings: Vec<NodeRow> = sqlx::query_as(select_nodes!(
         "WHERE parent_id = ? AND id <> ? AND status = 'running'"
     ))
     .bind(parent_id)
     .bind(&node.id)
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await?;
     for sibling in siblings.into_iter().map(Node::from) {
         if let Some((mine, theirs)) = sets_overlap(&added, &sibling.owned_paths) {
@@ -682,14 +709,16 @@ async fn widen_additions(
 /// does, and records "widened owned_paths: +<globs>" as a decision. A glob the node already owns,
 /// or one `shared` covers, is dropped; when none remains nothing changes. Any refused glob
 /// refuses the whole request and changes nothing (see `widen_additions` for the error kinds).
+/// Read, checks and write share one write transaction.
 pub async fn widen(
     pool: &SqlitePool,
     id: &str,
     wanted: &[String],
     shared: &[String],
 ) -> Result<Node, NodeError> {
-    let node = get(pool, id).await?;
-    let added = widen_additions(pool, &node, wanted, shared).await?;
+    let mut tx = begin_write(pool).await?;
+    let node = get_on(&mut tx, id).await?;
+    let added = widen_additions(&mut tx, &node, wanted, shared).await?;
     if added.is_empty() {
         return Ok(node);
     }
@@ -704,9 +733,11 @@ pub async fn widen(
     .bind(serde_json::to_string(&decisions).unwrap_or_else(|_| "[]".to_owned()))
     .bind(chrono::Utc::now().to_rfc3339())
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    get(pool, id).await
+    let widened = get_on(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(widened)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -721,6 +752,9 @@ pub struct CloseArgs {
 }
 
 /// Closes a node with a summary and the handoff file it wrote.
+///
+/// Only an open node closes: of two concurrent closes one wins and the other is a `Conflict` that
+/// writes and files nothing.
 ///
 /// The close is committed first and the `rework` record for a `handoff` is filed afterwards,
 /// best effort: a failure to file the record is logged and never undoes the close, because the
@@ -742,7 +776,8 @@ pub async fn close(
             CLOSE_STATUSES.join(", ")
         )));
     }
-    let node = get(pool, id).await?;
+    let mut tx = begin_write(pool).await?;
+    let node = get_on(&mut tx, id).await?;
     if node.closed_at.is_some() {
         return Err(NodeError::Conflict(format!(
             "node is already closed as {}",
@@ -766,7 +801,7 @@ pub async fn close(
     let now = chrono::Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE work_nodes SET status = ?, summary = ?, handoff_path = ?, closed_at = ?, \
-         updated_at = ? WHERE id = ?",
+         updated_at = ? WHERE id = ? AND closed_at IS NULL",
     )
     .bind(status)
     .bind(summary)
@@ -774,9 +809,10 @@ pub async fn close(
     .bind(&now)
     .bind(&now)
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    let closed = get(pool, id).await?;
+    let closed = get_on(&mut tx, id).await?;
+    tx.commit().await?;
     journal::write_close_entry(pool, &closed).await;
     if status == "handoff"
         && let Err(error) = file_handoff_record(pool, &closed).await
@@ -2459,5 +2495,178 @@ mod tests {
         leaf.decisions = vec!["pick one".into()];
         let (_, summary) = feed_line("T", &leaf).unwrap();
         assert_eq!(summary, "T: blocked — precisa de: pick one");
+    }
+
+    // Concurrency: a real WAL file with production busy_timeout and many connections.
+
+    const RACERS: usize = 8;
+
+    async fn race_root(pool: &SqlitePool) -> Opened {
+        open(pool, Some("p1"), &NodeLimits::default(), &root_args())
+            .await
+            .unwrap()
+    }
+
+    /// Opens `RACERS` children of `root` at once; `paths(i)` is child `i`'s single owned glob.
+    async fn race_opens(
+        pool: &SqlitePool,
+        root: &str,
+        max_width: i64,
+        paths: fn(usize) -> String,
+    ) -> Vec<Result<Opened, NodeError>> {
+        let tasks: Vec<_> = (0..RACERS)
+            .map(|i| {
+                let pool = pool.clone();
+                let args = child_args(root, "leaf", &format!("c{i}"), &[&paths(i)]);
+                let limits = NodeLimits {
+                    max_width,
+                    ..NodeLimits::default()
+                };
+                tokio::spawn(async move { open(&pool, Some("p1"), &limits, &args).await })
+            })
+            .collect();
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.unwrap());
+        }
+        results
+    }
+
+    fn assert_winners(results: &[Result<Opened, NodeError>], winners: usize) {
+        let won = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(won, winners, "{results:?}");
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Ok(_) | Err(NodeError::Conflict(_)))),
+            "{results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_overlapping_opens_admit_exactly_one() {
+        let db = crate::storage::TempDb::new().await;
+        let root = race_root(&db.pool).await;
+
+        let results = race_opens(&db.pool, &root.id, 100, |_| "core/**".to_owned()).await;
+
+        assert_winners(&results, 1);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_opens_never_exceed_the_width() {
+        let db = crate::storage::TempDb::new().await;
+        let root = race_root(&db.pool).await;
+
+        let results = race_opens(&db.pool, &root.id, 3, |i| format!("core/d{i}/**")).await;
+
+        assert_winners(&results, 3);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_updates_and_widens_lose_nothing() {
+        let db = crate::storage::TempDb::new().await;
+        let root = race_root(&db.pool).await;
+        let leaf = open(
+            &db.pool,
+            Some("p1"),
+            &NodeLimits::default(),
+            &child_args(&root.id, "leaf", "a", &["core/a/**"]),
+        )
+        .await
+        .unwrap();
+
+        let tasks: Vec<_> = (0..RACERS)
+            .map(|i| {
+                let pool = db.pool.clone();
+                let id = leaf.id.clone();
+                tokio::spawn(async move {
+                    let args = UpdateArgs {
+                        decision: Some(format!("decision {i}")),
+                        widen_paths: Some(vec![format!("core/u{i}/**")]),
+                        ..UpdateArgs::default()
+                    };
+                    update(&pool, &id, &NodeLimits::default(), &args)
+                        .await
+                        .unwrap();
+                    widen(&pool, &id, &[format!("core/w{i}/**")], &[])
+                        .await
+                        .unwrap();
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+
+        let node = get(&db.pool, &leaf.id).await.unwrap();
+        for i in 0..RACERS {
+            assert!(node.decisions.contains(&format!("decision {i}")));
+            assert!(node.owned_paths.contains(&format!("core/u{i}/**")));
+            assert!(node.owned_paths.contains(&format!("core/w{i}/**")));
+        }
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_widens_to_one_path_admit_one_sibling() {
+        let db = crate::storage::TempDb::new().await;
+        let root = race_root(&db.pool).await;
+        let opened = race_opens(&db.pool, &root.id, 100, |i| format!("core/d{i}/**")).await;
+
+        let tasks: Vec<_> = opened
+            .into_iter()
+            .map(|child| {
+                let pool = db.pool.clone();
+                let id = child.unwrap().id;
+                tokio::spawn(async move {
+                    widen(&pool, &id, &["core/contested/**".to_owned()], &[]).await
+                })
+            })
+            .collect();
+        let mut won = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(_) => won += 1,
+                Err(error) => assert!(matches!(error, NodeError::Conflict(_)), "{error}"),
+            }
+        }
+
+        assert_eq!(won, 1);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_closes_close_once_and_file_one_record() {
+        let db = crate::storage::TempDb::new().await;
+        let root = race_root(&db.pool).await;
+        let (_file, handoff) = handoff_file();
+
+        let tasks: Vec<_> = (0..RACERS)
+            .map(|i| {
+                let pool = db.pool.clone();
+                let id = root.id.clone();
+                let args = close_args(&format!("summary {i}"), &handoff, "handoff");
+                tokio::spawn(async move { close(&pool, &id, &NodeLimits::default(), &args).await })
+            })
+            .collect();
+        let mut winners = Vec::new();
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(node) => winners.push(node),
+                Err(error) => assert!(matches!(error, NodeError::Conflict(_)), "{error}"),
+            }
+        }
+
+        assert_eq!(winners.len(), 1);
+        let stored = get(&db.pool, &root.id).await.unwrap();
+        assert_eq!(stored.summary, winners[0].summary);
+        let records = workflow_records::for_task(&db.pool, "p1", &root.id)
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        db.close().await;
     }
 }

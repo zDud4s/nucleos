@@ -119,7 +119,7 @@ pub async fn ack(
     now: DateTime<Utc>,
 ) -> sqlx::Result<Option<Acked>> {
     let stamped = stamp(now);
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::storage::begin_write(&state.pool).await?;
     type OutboxRow = (
         String,
         i64,
