@@ -251,10 +251,8 @@ pub async fn node_gate(
     }
     let mut answer = answer.expect("a gate call always judges at least one tool call");
     if answer.decision.decision == "deny" {
-        answer.decision.reason = crate::engines::adapters::engine_facts::engine_reason(
-            &engine,
-            &answer.decision.reason,
-        );
+        answer.decision.reason =
+            crate::engines::adapters::engine_facts::engine_reason(&engine, &answer.decision.reason);
     }
     Json(engine_answer(&engine, answer))
 }
@@ -585,7 +583,11 @@ mod tests {
             json!({"command": "Get-Content -Raw '.agents/skills/executor/SKILL.md'"}),
         )
         .await;
-        assert_eq!(answer.decision.decision, "allow", "{}", answer.decision.reason);
+        assert_eq!(
+            answer.decision.decision, "allow",
+            "{}",
+            answer.decision.reason
+        );
     }
 
     #[cfg(windows)]
@@ -601,7 +603,11 @@ mod tests {
             json!({"command": r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command 'rg -n "LaunchRoute|from_choice" core/src/execution/runs/launch_route.rs'"#}),
         )
         .await;
-        assert_eq!(answer.decision.decision, "allow", "{}", answer.decision.reason);
+        assert_eq!(
+            answer.decision.decision, "allow",
+            "{}",
+            answer.decision.reason
+        );
     }
 
     #[cfg(windows)]
@@ -617,7 +623,11 @@ mod tests {
             json!({"command": r#"pwsh -NoProfile -Command 'Remove-Item -Recurse C:\'"#}),
         )
         .await;
-        assert_ne!(answer.decision.decision, "allow", "{}", answer.decision.reason);
+        assert_ne!(
+            answer.decision.decision, "allow",
+            "{}",
+            answer.decision.reason
+        );
     }
 
     #[tokio::test]

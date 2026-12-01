@@ -60,9 +60,9 @@ pub(super) fn reads_from_inside_the_workspace(
 /// given is what is written. Each cmdlet then takes only the parameters named below; an unknown
 /// one, or a prefix of a known one (`-f`, which PowerShell would resolve), is refused.
 ///
-/// A `|` inside a quoted pattern is NOT admitted, and not by choice: the PowerShell reading
-/// (`command_reader::blind_walk`) is quote-blind and cuts the line there, which leaves each half
-/// with an unclosed quote. `Select-String 'a|b'` keeps asking.
+/// A `|` inside a quoted pattern is text, as it is to PowerShell: the reading
+/// (`command_reader::blind_walk`) does not cut there when the string opens at the start of a word,
+/// so `Select-String 'a|b' f` is one read.
 ///
 /// Read off the normalized command, which is right for PowerShell: its cmdlet and parameter names
 /// are case-insensitive, and the paths it reads are on a case-insensitive file system.
@@ -579,6 +579,7 @@ mod tests {
                 "Select-String 'run-9006'",
                 "Select-String -Path docs/memory.md -Pattern 'jev-compaction'",
                 r"git worktree list | Select-String '\[master\]'",
+                "Select-String 'a|b' f",
                 "Select-String -Pattern 'x' -Path f -SimpleMatch -Context 2,3",
                 // Not `"== specs"`: the segmenter drops a leading word holding `=` as an
                 // environment assignment, quotes or not, so that line still asks.
@@ -598,7 +599,6 @@ mod tests {
                 "Get-ChildItem -f x",
                 "Get-ChildItem x | Remove-Item",
                 r#"Select-String "$x""#,
-                "Select-String 'a|b' f",
                 "Select-String 'a' f g",
                 "Select-String 'a' -Path f -Encoding x",
                 r#""$(Remove-Item x)""#,
