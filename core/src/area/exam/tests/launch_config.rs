@@ -64,7 +64,11 @@ async fn state_with_package_subject() -> (AppState, Arc<FakeCommandRunner>) {
     .execute(&state.pool)
     .await
     .unwrap();
-    for (kind, id) in [("agent", "subject"), ("machine", "machine"), ("area", "research")] {
+    for (kind, id) in [
+        ("agent", "subject"),
+        ("machine", "machine"),
+        ("area", "research"),
+    ] {
         sqlx::query(
             "INSERT INTO knowledge
                (layer, scope_kind, scope_id, source, kind, title, body, fingerprint, status, trial, created_at)
@@ -88,7 +92,9 @@ async fn both_conditions_run_with_the_same_engine_model_effort_and_tools() {
     let (state, runner) = state_with_package_subject().await;
     let exam = RunExamRunner { state: &state };
 
-    exam.run("subject", Some(&principle(1)), TASK).await.unwrap();
+    exam.run("subject", Some(&principle(1)), TASK)
+        .await
+        .unwrap();
     let with = config(&runner);
     exam.run("subject", None, TASK).await.unwrap();
     let without = config(&runner);
@@ -98,7 +104,10 @@ async fn both_conditions_run_with_the_same_engine_model_effort_and_tools() {
         Some(crate::execution::runner::ToolPolicy::Unrestricted),
         "the agent's tool policy never reached the runner"
     );
-    assert_eq!(with, without, "the conditions ran on different configurations");
+    assert_eq!(
+        with, without,
+        "the conditions ran on different configurations"
+    );
 }
 
 // Guards: the "without" run was routed freely instead of being pinned to the engine of its pair.
@@ -137,7 +146,9 @@ async fn exam_runs_carry_no_seeded_machine_knowledge() {
     let (state, runner) = state_with_package_subject().await;
     let exam = RunExamRunner { state: &state };
 
-    exam.run("subject", Some(&principle(1)), TASK).await.unwrap();
+    exam.run("subject", Some(&principle(1)), TASK)
+        .await
+        .unwrap();
     let with = prompt(&runner);
     let with_system = config(&runner).append_system_prompt;
     exam.run("subject", None, TASK).await.unwrap();
@@ -145,10 +156,20 @@ async fn exam_runs_carry_no_seeded_machine_knowledge() {
     let without_system = config(&runner).append_system_prompt;
 
     for text in [&with, &without] {
-        assert!(!text.contains(MARKER), "seeded knowledge reached the prompt: {text}");
+        assert!(
+            !text.contains(MARKER),
+            "seeded knowledge reached the prompt: {text}"
+        );
     }
-    for system in [with_system, without_system].into_iter().flatten().flatten() {
-        assert!(!system.contains(MARKER), "seeded knowledge reached the system prompt");
+    for system in [with_system, without_system]
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        assert!(
+            !system.contains(MARKER),
+            "seeded knowledge reached the system prompt"
+        );
     }
     assert!(with.contains("Principle: Cite the source."));
     assert!(!without.contains("Principle:"));
@@ -170,7 +191,10 @@ async fn result_rows_carry_the_launch_audit_and_the_pair_shares_one_engine() {
     )
     .await
     .unwrap();
-    assert!(matches!(out, RoundOutcome::Finished { round: 1 }), "{out:?}");
+    assert!(
+        matches!(out, RoundOutcome::Finished { round: 1 }),
+        "{out:?}"
+    );
 
     type Row = (
         i64,

@@ -189,7 +189,9 @@ impl ExamRunner for RunExamRunner<'_> {
                                     // daemon's own runner, recorded as `claude` (see `resume.rs`).
                                     runner: Some(
                                         runner
-                                            .or_else(|| fixed.map(|p| p.runner.as_str().to_string()))
+                                            .or_else(|| {
+                                                fixed.map(|p| p.runner.as_str().to_string())
+                                            })
                                             .unwrap_or_else(|| "claude".to_string()),
                                     ),
                                     model: model.or_else(|| fixed.and_then(|p| p.model.clone())),
