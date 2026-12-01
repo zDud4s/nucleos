@@ -71,6 +71,7 @@ the contract, not a snapshot.
 | `area/exam.rs` | The exam task bank: key validation, pure scoring and the exam constants. Parent of `exam/`. |
 | `area/exam/coding.rs` | Hidden coding tests of the area exam, run in a throw-away directory through the sandbox door. An infrastructure failure is `Scored::Infra`, never a score. |
 | `area/exam/real_use.rs` | Real use of an area's trial rows: the expiry the consolidate sweep applies to them (never examined, never proved in time) and the demotion when the target failure recurs. |
+| `area/exam/restore.rs` | Causal restoration of exam tasks retired on invalid results alone: runs the data-only migration 0360 text, records the original retirement before clearing it, never deletes. |
 | `area/exam/round.rs` | One exam round: the same sample of tasks answered by the area's subject agent with and without the principle on trial, scored mechanically and written one result row at a time. |
 | `area/exam/tests.rs` | Parent of the exam's tests: the fixtures more than one of them needs (scripted runner and executor, seeded agents, trial rows). |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
@@ -79,6 +80,7 @@ the contract, not a snapshot.
 | `area/exam/tests/recurrence.rs` | Demotion of an area row by real use: the target failure recurring in runs that showed it. |
 | `area/exam/tests/rounds.rs` | One exam round: subject choice, which tasks, what each condition carries. |
 | `area/exam/tests/tasks.rs` | The task bank: key validation, scoring and the coding harness. |
+| `area/exam/tests/validity.rs` | Exam result validity: old rows kept but ignored by every reader, causal task restoration, the migration flow, and the suspended automatic effects. |
 | `area/exam/tests/verdicts.rs` | The verdict over rounds, `run_due`, and the retirement of tasks that do not discriminate. |
 | `area/exam/verdict.rs` | The verdict of the exam: gain per finished round, the promote / expire / continue decision, and the retirement of tasks that stopped discriminating. |
 | `area/study.rs` | The study queue: which areas wait for a research pass, and the in-flight guard that keeps one area from being studied twice at once. Each is one SQLite transaction. |
