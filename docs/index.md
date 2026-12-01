@@ -3,5 +3,5 @@ title: NucleOS documentation
 description: Documentation for using and developing NucleOS.
 ---
 
-- [Use](use/index.md) — what NucleOS is, remote access and platform support.
-- [Develop](develop/index.md) — contributing, releasing, module map, threat model and design system.
+- [Use](use/index.md) — user guides, remote access, platform support and troubleshooting.
+- [Develop](develop/index.md) — architecture, lifecycle, extending, contributing, releasing, module map, threat model and design system.
