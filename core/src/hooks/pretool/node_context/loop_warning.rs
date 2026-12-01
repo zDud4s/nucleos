@@ -1,6 +1,6 @@
-//! The live warning of spec `2026-11-12-encaixe-de-contexto-por-no` §6.3: a tree node's run that
-//! loops is told so, in the context line of the PreToolUse answer. It mirrors the devtime rules
-//! that need nothing but the calls the hook already sees:
+//! The live warning: a tree node's run that loops is told so, in the context line of the
+//! PreToolUse answer. It mirrors the devtime rules that need nothing but the calls the hook
+//! already sees:
 //!
 //! - **D1 THRASH**: the same (path, offset) `Read` `READ_REPEATS` times with no edit of the path
 //!   in between.

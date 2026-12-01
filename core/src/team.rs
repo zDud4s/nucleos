@@ -95,7 +95,7 @@ static TEAM_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Ceilings the daemon imposes on what a team may declare, whatever the owner types.
 ///
-/// The roster is static and written by the owner (design §1.1), so what is left to bound is how far
+/// The roster is static and written by the owner, so what is left to bound is how far
 /// the director may run with it: rounds times parallelism is the multiplier on the bill.
 pub const MAX_ROUNDS_CEILING: i64 = 6;
 pub const MAX_PARALLEL_CEILING: i64 = 8;
@@ -508,7 +508,7 @@ mod tests {
     // The vocabulary three readers share
     // -----------------------------------------------------------------------------------------
 
-    /// The two lists partition the state machine of the design's §3 — every state is in exactly one
+    /// The two lists partition the state machine — every state is in exactly one
     /// of them.
     ///
     /// Written against the transition table rather than against the constants, so that adding a
@@ -1082,7 +1082,7 @@ mod tests {
         }
     }
 
-    /// Section 5.2: the team's value is `normal`, `fast` doubles it, and a serial team stays serial.
+    /// The team's value is `normal`, `fast` doubles it, and a serial team stays serial.
     #[tokio::test]
     async fn fast_widens_a_round_and_never_a_serial_team() {
         let (state, _root) = state_with_root().await;
@@ -1780,16 +1780,9 @@ mod tests {
 
     /// A department that used its authority can still be deleted afterwards.
     ///
-    /// **A pre-existing bug, found by reading the schema while designing `team_notes`.**
-    /// `team_actions.team_run_id` is `TEXT NOT NULL REFERENCES team_runs(id)` (0086), `storage.rs`
-    /// runs with `foreign_keys` ON, and `delete_team_run` deletes `team_items` and `team_runs` and
-    /// nothing else — so the DELETE fails with `FOREIGN KEY constraint failed` and the owner gets a
-    /// 500 naming nothing. It bites only a run that actually asked for something, which is why it
-    /// went unnoticed: a department that never used its authority deletes fine.
-    ///
-    /// `team_notes` was designed around this rather than repeating it: it carries the same NOT NULL
-    /// reference AND `delete_team_run` clears it, which is the whole bargain — the constraint is
-    /// what makes forgetting loud, and it is only worth having if somebody remembers.
+    /// `team_actions.team_run_id` is `TEXT NOT NULL REFERENCES team_runs(id)` and `storage.rs` runs
+    /// with `foreign_keys` ON, so `delete_team_run` must clear every table that references a run
+    /// (`team_notes` too), or the DELETE fails with `FOREIGN KEY constraint failed`.
     ///
     /// The proposal is left behind on purpose, exactly as `runs.team_run_id` is nulled rather than
     /// cascaded: what a person was asked to approve is a fact about that person's queue, and it does
@@ -1869,7 +1862,7 @@ mod tests {
         assert_eq!(actions, 1, "the earlier statements rolled back with it");
     }
 
-    /// Spec §4.4: `context_refs` is polymorphic (`owner_kind`, `owner_id`), so no foreign key can
+    /// `context_refs` is polymorphic (`owner_kind`, `owner_id`), so no foreign key can
     /// cascade it and deleting a team has to clear its own rows. A reference owned by one of its
     /// members is that agent's, and stays.
     #[tokio::test]
@@ -4002,7 +3995,7 @@ mod tests {
         }
     }
 
-    /// R3 supersedes D15 here: a department agent's briefing is traced like any other run's.
+    /// A department agent's briefing is traced like any other run's.
     #[tokio::test]
     async fn a_department_agent_is_told_what_the_house_knows_and_leaves_a_trace() {
         let (mut state, _root) = state_with_root().await;
@@ -4509,8 +4502,8 @@ mod tests {
         (claude, codex, sent)
     }
 
-    /// Spec 2026-10-20 section 8: a `codex` member used to run on the daemon's own (Claude) runner.
-    /// It launches on the Codex runner, with the flags of its derived policy, and asks nobody.
+    /// A `codex` member must not run on the daemon's own (Claude) runner:
+    /// it launches on the Codex runner, with the flags of its derived policy, and asks nobody.
     #[tokio::test]
     async fn a_codex_team_member_launches_in_the_codex_runner_with_its_policy() {
         let (mut state, _root) = state_with_root().await;
@@ -5210,7 +5203,7 @@ mod tests {
         );
     }
 
-    /// §*Cancellation safety*: a cancelled run leaves nothing in flight spending.
+    /// Cancellation safety: a cancelled run leaves nothing in flight spending.
     #[tokio::test]
     async fn cancelling_leaves_no_run_still_spending() {
         let (state, _root) = state_with_root().await;
@@ -5522,8 +5515,7 @@ mod tests {
         );
     }
 
-    /// The column migration 0084 adds, doing the job it was added for: the director's own nodes are
-    /// part of what the run cost.
+    /// The director's own nodes are part of what the run cost (`runs.team_run_id`).
     #[tokio::test]
     async fn a_runs_spend_counts_the_directors_nodes_and_not_another_runs() {
         let (state, _root) = state_with_root().await;
@@ -5911,7 +5903,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Spec §4.4: deleting a team archives the memory that was scoped to it, in the same
+    /// Deleting a team archives the memory that was scoped to it, in the same
     /// transaction, and touches nothing else. The `agent` row carrying the team's id proves the
     /// scope kind is honoured and not only the id; the `rejected` row proves a row that is already
     /// out of candidacy keeps the status it earned.
@@ -5972,7 +5964,7 @@ mod tests {
         }
     }
 
-    /// Spec §4.4: the archive rides the same transaction as the delete, so a refused delete leaves
+    /// The archive rides the same transaction as the delete, so a refused delete leaves
     /// the memory exactly as it was, with no event written.
     #[tokio::test]
     async fn a_team_with_runs_on_record_keeps_its_memory() {

@@ -8,7 +8,7 @@ const GREP_LINE_CAP: usize = 400;
 /// ceiling one build artifact decides how much memory the walk takes.
 const GREP_FILE_CAP: usize = 2 * 1024 * 1024;
 /// `git diff` is a subprocess over a repository the caller named, so it gets a deadline and its
-/// output gets a ceiling — neither of which it had.
+/// output gets a ceiling.
 const DIFF_TIMEOUT_SECS: u64 = 20;
 const DIFF_CAP: usize = 1024 * 1024;
 /// What `changed_paths` gives git before giving up. A number of its own rather than
@@ -20,7 +20,7 @@ const CHANGED_PATHS_CAP: usize = 1024 * 1024;
 /// How a git over a live tree is started. This crate sits below the sandbox door, so it cannot name
 /// it (the gate runner has the same shape): the daemon installs the launcher that goes through the
 /// door, and every git here (`diff`, `changed_paths`, the log and blame readers) is started by it.
-/// Without one the command spawns directly, as before.
+/// Without one the command spawns directly.
 pub type GitLauncher = fn(&mut std::process::Command) -> std::io::Result<std::process::Child>;
 
 static GIT_LAUNCHER: std::sync::Mutex<Option<GitLauncher>> = std::sync::Mutex::new(None);
@@ -97,14 +97,11 @@ pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, InspectError> {
 ///
 /// A directory symlink or junction inside the project has only `Normal` components and still lands
 /// outside it, and on Windows `mklink /J` needs no elevation — so a run allowed to write inside its
-/// own worktree could build one and then read anything the daemon can read. `grep` happened to be
-/// safe by accident (`is_dir()` is false for a reparse point), which is exactly the kind of
-/// inconsistency worth removing.
+/// own worktree could build one and then read anything the daemon can read.
 ///
 /// Resolving and comparing rather than refusing links outright: a project may legitimately contain
-/// its own internal links, and rejecting those would be a different bug. Kept separate from
-/// `safe_join` so that stays a pure path function — this one necessarily touches the filesystem,
-/// and reports `NotFound` for a path that does not exist, which is what the callers want anyway.
+/// its own internal links. Kept separate from `safe_join` so that stays a pure path function; this
+/// one touches the filesystem and reports `NotFound` for a path that does not exist.
 pub fn resolved_within(root: &Path, rel: &str) -> Result<PathBuf, InspectError> {
     let joined = safe_join(root, rel)?;
     let resolved_root = std::fs::canonicalize(root).map_err(io_err)?;
@@ -118,23 +115,17 @@ pub fn resolved_within(root: &Path, rel: &str) -> Result<PathBuf, InspectError> 
 /// Where a WRITE of `rel` should land, refused unless it lands inside `root`.
 ///
 /// `root` is whatever directory the file belongs in: a project's folder, this machine's
-/// `~/.nucleos/`, or a project's state directory under it. [`resolved_within`] cannot answer this,
-/// and the reason is the whole point of a second function: it canonicalizes the target, and a
-/// write's target routinely does not exist yet — a subdirectory on the way to it may not either.
+/// `~/.nucleos/`, or a project's state directory under it. [`resolved_within`] canonicalizes the
+/// target, which a write's target routinely does not yet have.
 ///
-/// So this resolves the deepest ancestor that DOES exist and requires that to be inside the root.
-/// That is the same guarantee for the same threat — a directory symlink or a junction inside the
-/// project has only `Normal` components and still lands outside it, and on Windows `mklink /J`
-/// needs no elevation, so a run allowed to write inside its own worktree could build one — while
-/// staying answerable for a path that is about to be created.
+/// So this resolves the deepest ancestor that DOES exist and requires that to be inside the root:
+/// the same symlink/junction guarantee, answerable for a path about to be created.
 ///
-/// The root itself must exist; a project whose recorded root is gone from disk is a different
-/// failure and gets [`InspectError::NotFound`] here rather than a write into a directory this
-/// function would otherwise create.
+/// The root itself must exist; a missing root gets [`InspectError::NotFound`] rather than a write
+/// into a directory this function would otherwise create.
 pub fn safe_write_target(root: &Path, rel: &str) -> Result<PathBuf, InspectError> {
     let joined = safe_join(root, rel)?;
-    // The root itself is not a file, and `safe_join` returns it for an empty path. Refusing here
-    // rather than at the caller keeps every writer honest about it.
+    // The root itself is not a file, and `safe_join` returns it for an empty path.
     if joined == root {
         return Err(InspectError::UnsafePath);
     }
@@ -187,10 +178,9 @@ pub fn cat(root: &Path, rel: &str) -> Result<String, InspectError> {
     use std::io::Read;
 
     let file = resolved_within(root, rel)?;
-    // Reads one byte past the cap rather than the whole file: `CAT_CAP` used to truncate the
-    // RESPONSE while `read()` had already allocated everything, so a large artifact in the tree was
-    // a memory amplifier — and a daemon that dies takes the kill switch and the approval gate with
-    // it. The extra byte is what distinguishes "exactly at the cap" from "there is more".
+    // Reads one byte past the cap rather than the whole file, so a large artifact cannot amplify
+    // memory (a daemon that dies takes the kill switch and the approval gate with it). The extra
+    // byte distinguishes "exactly at the cap" from "there is more".
     let handle = std::fs::File::open(&file).map_err(io_err)?;
     let mut bytes = Vec::new();
     handle
@@ -215,8 +205,8 @@ pub fn grep(root: &Path, query: &str, rel: &str) -> Result<Vec<Match>, InspectEr
         return Ok(Vec::new());
     }
     let base = resolved_within(root, rel)?;
-    // Reported paths are relative to the root, and `base` is now canonical — so the prefix stripped
-    // off has to be canonical too, or every match comes back as an absolute path.
+    // Reported paths are relative to the root and `base` is canonical, so the stripped prefix must
+    // be canonical too, or every match comes back absolute.
     let strip_root = std::fs::canonicalize(root).map_err(io_err)?;
     let mut out = Vec::new();
     let mut stack = vec![base];
@@ -238,10 +228,8 @@ pub fn grep(root: &Path, query: &str, rel: &str) -> Result<Vec<Match>, InspectEr
                 }
                 stack.push(path);
             } else if file_type.is_file() {
-                // A grep walks the whole tree, so one oversized file is enough to make the walk
-                // itself the problem: `read_to_string` had no cap at all. Skipping past the cap
-                // costs nothing real — a file that large is a build artifact or a dataset, not
-                // something a person is grepping for a line of code in.
+                // Skip oversized files: a file that large is a build artifact or dataset, and
+                // reading it whole would make the walk's memory depend on it.
                 if item.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > GREP_FILE_CAP as u64 {
                     continue;
                 }
@@ -273,29 +261,25 @@ pub fn grep(root: &Path, query: &str, rel: &str) -> Result<Vec<Match>, InspectEr
 
 /// `git diff` over a project's own checkout.
 ///
-/// Git reads configuration from the repository it is pointed at, and several of those settings are
-/// COMMAND STRINGS: `diff.external`, a `textconv` filter named by the repo's own `.gitattributes`,
-/// and `core.fsmonitor`. Running plain `git diff` inside a root the caller supplied therefore
-/// executed whatever that root's `.git/config` asked for, as the daemon user. The flags below turn
-/// every one of those off explicitly rather than trusting the target repository not to set them.
+/// Git reads configuration from the repository it is pointed at, and several settings are COMMAND
+/// STRINGS: `diff.external`, a `textconv` filter named by the repo's own `.gitattributes`, and
+/// `core.fsmonitor`. Plain `git diff` in a caller-supplied root would execute whatever that root's
+/// `.git/config` asked for, as the daemon user. The flags below turn each off explicitly.
 ///
-/// It also gets a deadline and an output ceiling, having had neither: the whole diff was buffered
-/// into memory and into the response, and a hung git held the blocking thread indefinitely.
+/// It also has a deadline and an output ceiling, so a huge diff or a hung git cannot hold memory
+/// or the blocking thread.
 pub fn diff(root: &Path) -> Result<String, InspectError> {
     diff_with(root, &[])
 }
 
 /// Everything one run changed since it branched, committed or not, optionally for a single file.
 ///
-/// **`git diff <base>` and not `git diff`, and the difference is the whole review surface.** A plain
-/// working-tree diff comes back empty halfway through a job, because `job.rs` commits a checkpoint
-/// at every green gate — so the reviewer would be shown nothing at exactly the moment there is most
-/// to see. Comparing against the branch point includes the checkpoints and the uncommitted work
-/// together, which is what "what did this run do" means.
+/// **`git diff <base>` and not `git diff`.** A plain working-tree diff comes back empty halfway
+/// through a job, because `job.rs` commits a checkpoint at every green gate. Comparing against the
+/// branch point includes the checkpoints and the uncommitted work together.
 ///
-/// `base` is a sha this daemon wrote into `worktrees.base_sha` and is validated as hexadecimal all
-/// the same, for the reason `changed_paths` gives: a revision argument that may begin with `-` is an
-/// option to git, and the value travels through a database other code writes.
+/// `base` is a sha this daemon wrote into `worktrees.base_sha` and is still validated as
+/// hexadecimal: a revision argument that may begin with `-` is an option to git.
 pub fn diff_since(root: &Path, base: &str, rel: &str) -> Result<String, InspectError> {
     let hexadecimal = base.chars().all(|character| character.is_ascii_hexdigit());
     if !matches!(base.len(), 40 | 64) || !hexadecimal {
@@ -305,17 +289,16 @@ pub fn diff_since(root: &Path, base: &str, rel: &str) -> Result<String, InspectE
     if rel.is_empty() || rel == "." {
         return diff_with(root, &[base]);
     }
-    // The same lexical refusal every other reader gives. Git takes this as a pathspec, and a
-    // pathspec climbs out of a repository as happily as an open does.
+    // The same lexical refusal as every other reader: a pathspec climbs out of a repository too.
     safe_join(root, rel)?;
     diff_with(root, &[base, "--", rel])
 }
 
 /// What `to` holds that `from` does not: `git diff from...to`, over the same hardened `diff_with`.
 ///
-/// Both are branch names the daemon recorded, validated all the same: a revision that may begin
-/// with `-` is an option to git, and one holding `..` or whitespace would turn this range into
-/// another one. The trailing `--` makes git read the range as a revision and never as a path.
+/// Both are recorded branch names, still validated: a revision beginning with `-` is an option to
+/// git, and `..` or whitespace would turn this range into another. The trailing `--` makes git
+/// read the range as a revision, never a path.
 pub fn diff_range(root: &Path, from: &str, to: &str) -> Result<String, InspectError> {
     let safe = |name: &str| {
         !name.is_empty()
@@ -359,8 +342,8 @@ fn diff_with(root: &Path, extra: &[&str]) -> Result<String, InspectError> {
         .take(DIFF_CAP as u64 + 1)
         .read_to_end(&mut bytes);
 
-    // The deadline is enforced by polling rather than by a timer thread: this already runs on a
-    // blocking thread, and a git that ignores a closed pipe is exactly the case worth killing.
+    // The deadline is enforced by polling: this already runs on a blocking thread, and a git that
+    // ignores a closed pipe is the case worth killing.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(DIFF_TIMEOUT_SECS);
     loop {
         match child.try_wait() {
@@ -389,22 +372,18 @@ fn diff_with(root: &Path, extra: &[&str]) -> Result<String, InspectError> {
 
 /// Every path this worktree has touched since it was born, committed or not.
 ///
-/// The union of two questions, and **both** are required. `git diff` alone lies in exactly the case
-/// that matters: `job.rs` commits a checkpoint at every green gate, so a diff of the working tree
-/// comes back empty halfway through a job that has already rewritten a dozen files. `git status`
-/// alone loses everything already committed.
+/// The union of two questions, and **both** are required: `git diff` alone is empty halfway through
+/// a job (`job.rs` commits a checkpoint at every green gate), `git status` alone loses everything
+/// already committed.
 ///
-/// `base` is a sha this daemon wrote into `worktrees.base_sha` — never a string from a caller — and
-/// is still validated as hexadecimal. A revision argument that may begin with `-` is an option to
-/// git, and the value travels through a database other code writes.
+/// `base` is a sha this daemon wrote into `worktrees.base_sha`, never a caller string, and is still
+/// validated as hexadecimal (a revision beginning with `-` is an option to git).
 ///
-/// Error rather than truncation, unlike `diff`: a truncated list loses paths and reads as `clean`
-/// for those files, which is the one outcome this measurement must not have.
+/// Error rather than truncation, unlike `diff`: a truncated list reads as `clean` for the lost
+/// paths, which this measurement must not do.
 pub fn changed_paths(root: &Path, base: &str) -> Result<Vec<String>, InspectError> {
-    // 40 hexadecimal characters, which is what `git rev-parse HEAD` returns under SHA-1 — and the
-    // repository's `core.abbrev` does not shorten it. A repository on `--object-format=sha256`
-    // returns 64 and would be refused forever, in permanent `not measured` with no diagnosis; so
-    // the pair is accepted rather than one length.
+    // 40 hex characters under SHA-1 (`core.abbrev` does not shorten `rev-parse HEAD`); a
+    // `--object-format=sha256` repository returns 64 and would be refused forever, so both are accepted.
     let hexadecimal = base.chars().all(|character| character.is_ascii_hexdigit());
     if !matches!(base.len(), 40 | 64) || !hexadecimal {
         return Err(InspectError::UnsafePath);
@@ -427,10 +406,8 @@ pub fn changed_paths(root: &Path, base: &str) -> Result<Vec<String>, InspectErro
             "--",
         ],
     )?;
-    // `--no-optional-locks` because this runs on the job tick against a **live** worktree, where an
-    // agent is running git at the same time: a normal `git status` refreshes and rewrites the
-    // index, and takes `.git/index.lock` to do it. The flag removes the contention; the price is an
-    // uncached walk, which is what this measurement was going to do anyway.
+    // `--no-optional-locks`: this runs on the job tick against a **live** worktree where an agent
+    // runs git too, and a normal `git status` rewrites the index under `.git/index.lock`.
     let uncommitted = run_git(
         root,
         &[
@@ -486,9 +463,8 @@ fn parse_status_z(output: &[u8]) -> Vec<String> {
 
 /// The field separator inside one record of a git `--format`.
 ///
-/// ASCII unit separator, which cannot appear in a commit subject, an author name or a branch name —
-/// unlike a comma, a tab or a pipe, all of which can and one day will. The record separator is NUL,
-/// through `-z`, for the same reason applied to newlines in a commit message.
+/// ASCII unit separator, which cannot appear in a commit subject, an author name or a branch name,
+/// unlike a comma, tab or pipe. The record separator is NUL, through `-z`.
 const FIELD: char = '\u{1f}';
 
 /// The most commits one read returns. A history panel is a panel, not an export.
@@ -496,10 +472,8 @@ const LOG_CAP: usize = 200;
 
 /// The most branches one read returns, most recently committed first.
 ///
-/// A ceiling because the ahead/behind figures cost one `git rev-list` **each** — the batched
-/// `%(ahead-behind:…)` atom needs a newer git than this project is willing to require — so an
-/// unbounded list would make a repository with three hundred stale branches spawn three hundred
-/// processes for a panel nobody could read anyway.
+/// A ceiling because the ahead/behind figures cost one `git rev-list` **each** (the batched
+/// `%(ahead-behind:…)` atom needs a newer git than this project requires).
 const BRANCH_CAP: usize = 40;
 
 /// One commit, as a panel needs it.
@@ -522,11 +496,8 @@ pub struct BranchRow {
     pub ahead: i64,
     /// Commits the integration branch has that this one does not.
     pub behind: i64,
-    /// Whether the pair above was measured at all, which is NOT the same as measuring zero.
-    ///
-    /// `0/0` means *identical to where work lands*. A root on a detached HEAD, or a git that
-    /// refused, means *nobody knows* — and a panel that drew the second as the first would report
-    /// every branch as up to date the moment the measurement broke.
+    /// Whether the pair above was measured at all, which is NOT the same as measuring zero: `0/0`
+    /// means identical to where work lands, while a detached HEAD or a refusing git means unknown.
     pub measured: bool,
     pub last_commit_at: String,
     pub last_subject: String,
@@ -537,16 +508,11 @@ pub struct BranchRow {
 pub struct Branches {
     /// The branch checked out at the project root.
     ///
-    /// **A heuristic for this panel, and no longer `land.rs`'s own answer.** Before
-    /// `core/src/land.rs` existed this WAS where a landing's target came from, and the two were the
-    /// same read; the design at `<state_dir>/specs/2026-08-27-dono-da-arvore-principal-design.md` killed
-    /// that read precisely because a checkout parked on the wrong branch silently redirected every
-    /// landing. `land::integration_branch` now answers from `autopilot_state.integration_branch`,
-    /// declared once per project rather than read off a worktree. This function is synchronous and
-    /// has no `project_id` to look one up with, so it keeps the old read for the panel alone — a
-    /// project whose main checkout is parked away from its declared branch will see this measure
-    /// against the wrong thing until this is threaded through to the real answer, which is follow-up
-    /// work and not scene-setting for anything this struct's own callers rely on today.
+    /// **A heuristic for this panel only, not `land.rs`'s answer.** `land::integration_branch`
+    /// answers from `autopilot_state.integration_branch`, because a checkout parked on the wrong
+    /// branch would silently redirect every landing. This function is synchronous and has no
+    /// `project_id`, so it reads the checked-out branch: a project whose main checkout is parked
+    /// away from its declared branch is measured against the wrong thing here.
     pub integration: Option<String>,
     pub branches: Vec<BranchRow>,
     /// Branches past the ceiling, which were not measured. Zero is the ordinary case.
@@ -556,9 +522,8 @@ pub struct Branches {
 /// A project's recent commits, newest first.
 ///
 /// `rel` narrows the history to one path and is validated through `safe_join` even though nothing
-/// here opens it: git takes it as a pathspec, and a pathspec is not a file name — a leading `-` is
-/// an option and a `..` reaches outside the repository. Refusing the same shapes the readers refuse
-/// keeps one answer to "what may a caller name" rather than two.
+/// here opens it: git takes it as a pathspec, where a leading `-` is an option and `..` reaches
+/// outside the repository.
 pub fn log(root: &Path, rel: &str, limit: usize) -> Result<Vec<Commit>, InspectError> {
     // Validated for its shape and then discarded: what git is given is the caller's relative string,
     // because a pathspec is relative to the repository and `safe_join` returns an absolute path.
@@ -589,9 +554,8 @@ pub fn log(root: &Path, rel: &str, limit: usize) -> Result<Vec<Commit>, InspectE
 
 /// PURE: git's `-z` log output as commits.
 ///
-/// A record with too few fields is dropped rather than padded. Padding would invent an empty author
-/// or an empty date for a row that is really a parse failure, and a panel would show it as a commit
-/// by nobody.
+/// A record with too few fields is dropped rather than padded: padding would show a parse failure
+/// as a commit by nobody.
 pub fn parse_log(output: &[u8]) -> Vec<Commit> {
     String::from_utf8_lossy(output)
         .split('\0')
@@ -603,8 +567,7 @@ pub fn parse_log(output: &[u8]) -> Vec<Commit> {
                 short_sha: fields.next()?.to_owned(),
                 author: fields.next()?.to_owned(),
                 at: fields.next()?.to_owned(),
-                // Last, and it takes the remainder: a subject cannot hold the separator, but a
-                // parser that depends on that is one surprise away from splitting a record.
+                // Last, and it takes the remainder, so a stray separator cannot split a record.
                 subject: fields.collect::<Vec<_>>().join(&FIELD.to_string()),
             })
         })
@@ -613,9 +576,8 @@ pub fn parse_log(output: &[u8]) -> Vec<Commit> {
 
 /// The most lines one blame returns.
 ///
-/// A blame is read beside a diff, one screen at a time. Past this the answer is not a panel, and
-/// the cost is real: `--line-porcelain` repeats the whole commit header for every single line, so a
-/// large file is megabytes of output for a question about twenty lines of it.
+/// `--line-porcelain` repeats the whole commit header for every line, so a large file is megabytes
+/// of output.
 const BLAME_CAP: usize = 4_000;
 
 /// One line of a file, and who last touched it.
@@ -630,20 +592,17 @@ pub struct BlameLine {
     pub text: String,
     /// Whether this line is in the working tree and not in any commit.
     ///
-    /// Git blames an uncommitted line to the all-zero sha, and the fields around it are placeholders
-    /// — "Not Committed Yet" as the author, the current time as the date. Left as git reports them
-    /// but flagged, because a panel that showed that row like any other would credit a person who
-    /// never wrote it.
+    /// Git blames an uncommitted line to the all-zero sha with placeholder author and date. Left as
+    /// reported but flagged, so a panel does not credit a person who never wrote it.
     pub uncommitted: bool,
 }
 
 /// Who last touched each line of a file.
 ///
-/// `-w` so that a reindentation does not reassign a hundred lines to whoever ran the formatter —
-/// blame is read to find out *why* a line is the way it is, and whitespace is never the reason.
+/// `-w` so that a reindentation does not reassign lines to whoever ran the formatter.
 pub fn blame(root: &Path, rel: &str) -> Result<Vec<BlameLine>, InspectError> {
-    // The same resolution `cat` uses, which is the stronger of the two checks: it follows links and
-    // refuses a path that lands outside the root. A blame reads a file, so it earns the same guard.
+    // The same resolution `cat` uses (the stronger check: it follows links and refuses a path that
+    // lands outside the root).
     resolved_within(root, rel)?;
     let output = run_git(
         root,
@@ -707,9 +666,8 @@ pub fn parse_blame(output: &[u8], cap: usize) -> Vec<BlameLine> {
                 .all(|character| character.is_ascii_hexdigit());
             if matches!(candidate.len(), 40 | 64) && hexadecimal {
                 sha = candidate.to_owned();
-                // The FINAL line number, which is the second field — the first is where the line
-                // was in the commit that introduced it, and using that would number the panel by a
-                // file that no longer exists.
+                // The FINAL line number (second field); the first is the line's place in the
+                // introducing commit, in a file that no longer exists.
                 line_number = rest
                     .split_whitespace()
                     .nth(1)
@@ -726,9 +684,8 @@ pub fn parse_blame(output: &[u8], cap: usize) -> Vec<BlameLine> {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Changed {
     pub paths: Vec<String>,
-    /// Files tracked in this tree. The subtraction is the point: the Code mode opens on what
-    /// changed and says how many files nobody touched, which is what makes it a review surface
-    /// rather than a file browser that happens to be read-only.
+    /// Files tracked in this tree: the Code mode opens on what changed and says how many files
+    /// nobody touched.
     pub tracked: usize,
 }
 
@@ -767,15 +724,13 @@ pub fn branches(root: &Path) -> Result<Branches, InspectError> {
 
     let mut branches = Vec::new();
     for (name, at, subject) in all.into_iter().take(BRANCH_CAP) {
-        // Names come from git's own ref listing, never from a caller, so there is nothing here to
-        // validate that git did not already guarantee.
+        // Names come from git's own ref listing, never from a caller.
         let (ahead, behind, measured) = match integration.as_deref() {
-            // The integration branch against itself is a real answer — zero and zero — and that is
-            // a different fact from a branch that could not be measured.
+            // The integration branch against itself is a real answer (zero and zero), distinct from
+            // a branch that could not be measured.
             Some(target) if target == name => (0, 0, true),
             Some(target) => distance(root, target, &name)?,
-            // No integration branch means a detached root. There is nothing to measure against, and
-            // saying so beats measuring against a default nobody chose.
+            // No integration branch means a detached root: nothing to measure against.
             None => (0, 0, false),
         };
         branches.push(BranchRow {
@@ -830,14 +785,10 @@ fn current_branch(root: &Path) -> Result<Option<String>, InspectError> {
 ///
 /// `--count` on a symmetric difference.
 ///
-/// **An unrelated history is counted, not refused** — checked against git rather than assumed, and
-/// the assumption here was wrong first: `rev-list --left-right --count A...B` on two histories with
-/// no common ancestor exits 0 and reports both sides in full. That is a true answer to the question
-/// asked, and it is the one that reads correctly on the panel as well: a grafted branch shows every
-/// commit on both sides, which is exactly the work a merge of it would involve.
-///
-/// The command that *does* refuse is `merge-base`, and calling it would cost one more process per
-/// branch — forty more per read — to distinguish a case that is honest without it. Not paid.
+/// **An unrelated history is counted, not refused**: `rev-list --left-right --count A...B` on two
+/// histories with no common ancestor exits 0 and reports both sides in full, which is the work a
+/// merge of a grafted branch would involve. Only `merge-base` refuses, and calling it would cost
+/// one more process per branch, so it is not used.
 fn distance(root: &Path, target: &str, branch: &str) -> Result<(i64, i64, bool), InspectError> {
     let range = format!("{target}...{branch}");
     let output = match run_git(root, &["rev-list", "--left-right", "--count", &range]) {
@@ -850,9 +801,8 @@ fn distance(root: &Path, target: &str, branch: &str) -> Result<(i64, i64, bool),
 
 /// PURE: git's `--left-right --count` pair, as (ahead, behind, measured).
 ///
-/// Left is what the target has and the branch does not — *behind*. Right is the branch's own —
-/// *ahead*. Getting that round the wrong way is the easiest mistake here and the hardest to catch
-/// on a screen, since both numbers are usually small and both look plausible either way.
+/// Left is what the target has and the branch does not (*behind*); right is the branch's own
+/// (*ahead*). Easy to swap and hard to notice on a screen.
 pub fn parse_distance(output: &[u8]) -> (i64, i64, bool) {
     let text = String::from_utf8_lossy(output);
     let mut fields = text.split_whitespace();
@@ -867,15 +817,13 @@ pub fn parse_distance(output: &[u8]) -> (i64, i64, bool) {
 
 /// A git with a deadline and a ceiling, whose output is returned whole or not returned.
 ///
-/// The shape follows `diff` above, polling included — this code runs on a blocking thread, and a
-/// git that ignores a closed pipe is exactly the case worth killing. The difference is at the end:
-/// here, exceeding the deadline or the ceiling is an `Err`.
+/// Same shape as `diff` above, polling included, except that exceeding the deadline or the ceiling
+/// is an `Err`.
 ///
-/// **Inherited limitation, said out loud:** `read_to_end` blocks until EOF, so the deadline only
-/// applies once git has closed its output — a git hung *without writing anything* pins this thread.
-/// It is the shape `diff` already has and is not fixed here. The mitigation is on the caller's
-/// side: the tick does not wait for the measurement, and how many worktrees it measures per tick
-/// has a ceiling.
+/// **Known limitation:** `read_to_end` blocks until EOF, so the deadline only applies once git has
+/// closed its output; a git hung *without writing anything* pins this thread (as in `diff`). The
+/// mitigation is the caller's: the tick does not wait for the measurement, and the number of
+/// worktrees measured per tick is capped.
 fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, InspectError> {
     use std::io::Read;
 
@@ -1013,10 +961,8 @@ pub mod tests {
 
     /* --------------------------------------------------- the write target -- */
 
-    /// A file that does not exist yet is a legitimate write target, and this is the case
-    /// `resolved_within` cannot serve: it canonicalizes the target, and there is nothing to
-    /// canonicalize. A directory on the way to a file nobody has written yet is often missing too,
-    /// so the missing ancestor is the ordinary case rather than the edge one.
+    /// A file that does not exist yet is a legitimate write target, which `resolved_within` cannot
+    /// serve (it canonicalizes the target). A missing ancestor directory is the ordinary case.
     #[test]
     fn a_file_that_does_not_exist_yet_is_a_target() {
         let root = tempdir().unwrap();
@@ -1026,9 +972,8 @@ pub mod tests {
         assert!(!target.exists(), "the guard must not create anything");
     }
 
-    /// Traversal is refused before anything else looks at the path, and with `UnsafePath` rather
-    /// than `NotFound` — the caller turns those into different statuses, and "there is no such
-    /// file" would send somebody looking for a file when the answer is that they may not ask.
+    /// Traversal is refused first, with `UnsafePath` rather than `NotFound`: the caller maps them
+    /// to different statuses.
     #[test]
     fn a_write_cannot_traverse_out_of_the_project() {
         let root = tempdir().unwrap();
@@ -1043,9 +988,8 @@ pub mod tests {
         }
     }
 
-    /// The root is not a file. `safe_join` answers the root for an empty path — which is right for
-    /// `ls` and catastrophic for a write, so the refusal lives here where every writer gets it
-    /// rather than in whichever caller remembers.
+    /// The root is not a file. `safe_join` answers the root for an empty path: right for `ls`,
+    /// catastrophic for a write, so the refusal lives here for every writer.
     #[test]
     fn the_project_root_itself_is_not_a_write_target() {
         let root = tempdir().unwrap();
@@ -1060,15 +1004,11 @@ pub mod tests {
         }
     }
 
-    /// A link that leaves the project is refused even though every component of the path is
-    /// `Normal` — the lexical filter cannot see it, which is the entire reason this function
-    /// resolves anything at all.
+    /// A link that leaves the project is refused even though every path component is `Normal`; the
+    /// lexical filter cannot see it.
     ///
-    /// Skipped where the platform will not make the link without privileges: on Windows a symlink
-    /// needs Developer Mode or elevation, and a test that failed on an ordinary developer's machine
-    /// would be read as a broken repository. The threat it guards is real on both platforms (a
-    /// junction needs no elevation at all), so the guard is unconditional and only the proof is
-    /// conditional.
+    /// Skipped where the platform will not make the link without privileges (a Windows symlink
+    /// needs Developer Mode or elevation). The guard is unconditional; only the proof is conditional.
     #[test]
     fn a_link_out_of_the_project_is_not_a_write_target() {
         let root = tempdir().unwrap();
@@ -1106,8 +1046,7 @@ pub mod tests {
 
     /* ------------------------------------------------ history and branches -- */
 
-    /// The branch the root is standing on, read the way the tests need it rather than through the
-    /// private helper under test.
+    /// The branch the root is standing on, read without the private helper under test.
     fn head_branch(repo: &Path) -> String {
         String::from_utf8(
             std::process::Command::new("git")
@@ -1156,10 +1095,8 @@ pub mod tests {
         assert_eq!(commits[0].subject, "touched only.txt");
     }
 
-    /// The same refusal `cat` gives, for the same reason and through the same function.
-    ///
-    /// Nothing in `log` opens the path — git takes it as a pathspec — which is exactly why it is
-    /// easy to forget that a pathspec climbs out of a repository just as happily as an open does.
+    /// The same refusal `cat` gives. `log` never opens the path (git takes a pathspec), but a
+    /// pathspec climbs out of a repository just as an open does.
     #[test]
     fn the_log_refuses_a_path_that_climbs_out_of_the_repository() {
         let (repo, _) = seeded_repo();
@@ -1195,8 +1132,7 @@ pub mod tests {
         }
 
         assert_eq!(log(repo.path(), "", 2).unwrap().len(), 2);
-        // Zero is not a request for nothing; it is a request that cannot be honoured, and one
-        // commit is the smallest honest answer to it.
+        // Zero cannot be honoured; one commit is the smallest honest answer.
         assert_eq!(log(repo.path(), "", 0).unwrap().len(), 1);
         assert_eq!(log(repo.path(), "", 10_000).unwrap().len(), 6);
     }
@@ -1218,8 +1154,7 @@ pub mod tests {
             .iter()
             .find(|row| row.name == "feature")
             .expect("the feature branch should be listed");
-        // One commit of its own, none of the target's missing. Reversing these two is the easiest
-        // mistake in this file and the hardest to notice on a screen, since both look plausible.
+        // One commit of its own, none of the target's missing (ahead/behind must not be swapped).
         assert_eq!((feature.ahead, feature.behind), (1, 0));
         assert!(feature.measured);
 
@@ -1249,15 +1184,9 @@ pub mod tests {
         assert_eq!((stale.ahead, stale.behind), (0, 1));
     }
 
-    /// **This test exists because the code was written against a guess and the guess was wrong.**
-    ///
-    /// The assumption was that git refuses to count across histories with no common ancestor, so an
-    /// orphan would come back unmeasured. It does not: `rev-list --left-right --count` exits 0 and
-    /// reports both sides in full. `merge-base` is the command that refuses.
-    ///
-    /// The behaviour is kept rather than corrected, because the number it gives is true and reads
-    /// correctly: every commit on both sides is exactly the work merging a grafted branch involves.
-    /// What is corrected is the claim in the comment above it.
+    /// Git does not refuse to count across histories with no common ancestor: `rev-list
+    /// --left-right --count` exits 0 and reports both sides in full (`merge-base` is what refuses).
+    /// The number is true, so it is kept.
     #[test]
     fn an_unrelated_history_is_counted_in_full_rather_than_refused() {
         let (repo, _) = seeded_repo();
@@ -1290,11 +1219,8 @@ pub mod tests {
         assert!(listed.branches.iter().all(|row| !row.measured));
     }
 
-    /// **The case a plain working-tree diff gets wrong, and it is the common one.**
-    ///
     /// `job.rs` commits a checkpoint at every green gate, so a run halfway through a job has its
-    /// work in commits and a clean working tree. `git diff` shows nothing for it — the reviewer
-    /// would be told there is nothing to review at exactly the moment there is most.
+    /// work in commits and a clean working tree, and a plain `git diff` shows nothing.
     #[test]
     fn a_checkpointed_change_is_in_the_diff_since_the_branch_point() {
         let (repo, base) = seeded_repo();
@@ -1320,8 +1246,7 @@ pub mod tests {
         assert!(!one.contains("two.txt"), "{one}");
     }
 
-    /// The same refusals `changed_paths` gives, for the same reason: a revision that may begin with
-    /// `-` is an option to git, and a pathspec climbs out of a repository as happily as an open.
+    /// The same refusals `changed_paths` gives: a revision beginning with `-` is an option to git.
     #[test]
     fn the_diff_since_refuses_a_base_that_is_not_a_sha_and_a_path_that_climbs_out() {
         let (repo, base) = seeded_repo();
@@ -1354,10 +1279,8 @@ pub mod tests {
         assert!(!lines[0].uncommitted);
     }
 
-    /// Git blames a line nobody has committed to the all-zero sha and fills the rest of the header
-    /// with placeholders — "Not Committed Yet" as the author, right now as the time. Left as git
-    /// reports them and flagged, because a panel that drew that row like any other would credit a
-    /// person who never wrote the line.
+    /// Git blames an uncommitted line to the all-zero sha with placeholder author and time; left
+    /// as reported and flagged.
     #[test]
     fn an_uncommitted_line_is_flagged_rather_than_credited_to_somebody() {
         let (repo, _) = seeded_repo();
@@ -1372,8 +1295,7 @@ pub mod tests {
         assert!(lines[1].uncommitted, "the new line is in no commit");
     }
 
-    /// The same refusal every other reader gives. A blame opens a file, so it earns the guard that
-    /// follows links — not merely the lexical one.
+    /// The same refusal every other reader gives, including the link-following guard.
     #[test]
     fn blame_refuses_a_path_outside_the_repository() {
         let (repo, _) = seeded_repo();
@@ -1397,9 +1319,8 @@ pub mod tests {
         assert_eq!(parse_blame(output.as_bytes(), 100).len(), 10);
     }
 
-    /// The header carries two line numbers: where the line was in the commit that introduced it,
-    /// and where it is now. Reading the first would number the panel by a file that no longer
-    /// exists, and the two agree often enough that the mistake survives a casual test.
+    /// The header carries two line numbers (in the introducing commit, and now); the first is wrong
+    /// to use, and the two agree often enough to survive a casual test.
     #[test]
     fn parse_blame_numbers_lines_by_where_they_are_now() {
         let sha = "b".repeat(40);
@@ -1452,9 +1373,8 @@ pub mod tests {
         assert_eq!(parsed[0].subject, "subject");
     }
 
-    /// The case that makes the measurement lie if only one of the two questions is asked: `job.rs`
-    /// commits a checkpoint at every green gate, so a plain `git diff` returns empty halfway
-    /// through a job that has already rewritten half a dozen files.
+    /// Both questions are needed: `job.rs` commits a checkpoint at every green gate, so a plain
+    /// `git diff` is empty halfway through a job.
     #[test]
     fn a_checkpointed_change_and_an_untracked_one_both_count() {
         let (repo, base) = seeded_repo();
@@ -1469,8 +1389,7 @@ pub mod tests {
         assert!(paths.contains(&"scratch.rs".to_string()), "{paths:?}");
     }
 
-    /// A rename yields both paths. A worktree that renames a file another one is editing has
-    /// collided with it, and naming only the destination would hide half of what happened.
+    /// A rename yields both paths: renaming a file another worktree is editing is a collision.
     #[test]
     fn a_rename_yields_both_the_source_and_the_destination() {
         let (repo, base) = seeded_repo();
@@ -1508,9 +1427,8 @@ pub mod tests {
         assert_eq!(paths, vec!["two words.rs".to_string()]);
     }
 
-    /// A base that is not a sha is refused, rather than silently handed to git as an argument. The
-    /// value travels through a database other code writes, and an argument starting with `-` is an
-    /// option.
+    /// A base that is not a sha is refused, not handed to git (an argument starting with `-` is an
+    /// option).
     #[test]
     fn a_base_that_is_not_a_commit_sha_is_refused() {
         let (repo, _) = seeded_repo();
@@ -1526,8 +1444,8 @@ pub mod tests {
         }
     }
 
-    /// A git that refuses is an error, never an empty set. Empty reads as `clean`, and saying
-    /// `clean` without having measured is the one way this screen can do active damage.
+    /// A git that refuses is an error, never an empty set: empty reads as `clean` without having
+    /// measured.
     #[test]
     fn a_base_git_does_not_know_is_an_error_and_not_an_empty_set() {
         let (repo, _) = seeded_repo();
@@ -1536,10 +1454,9 @@ pub mod tests {
         assert!(changed_paths(repo.path(), &absent).is_err());
     }
 
-    /// The lexical filter is right about `..`, drive prefixes and UNC, but it never checks the path
-    /// it produced. A directory symlink or junction inside the project has only `Normal` components
-    /// and still resolves outside it — and on Windows `mklink /J` needs no elevation, so a worktree
-    /// run that may write in its own tree can make one and then read anything the daemon can read.
+    /// The lexical filter handles `..`, drive prefixes and UNC but never checks the path it
+    /// produced: a directory symlink or junction (no elevation needed on Windows) has only `Normal`
+    /// components and still resolves outside the project.
     #[test]
     fn a_link_out_of_the_project_is_rejected() {
         let temp = tempdir().unwrap();
@@ -1570,8 +1487,7 @@ pub mod tests {
 
     #[test]
     fn a_link_that_stays_inside_the_project_is_still_readable() {
-        // The check has to be "resolves inside the root", not "is not a link" — a project may well
-        // contain its own internal links, and refusing those would be a different bug.
+        // The check is "resolves inside the root", not "is not a link": internal links are legitimate.
         let temp = tempdir().unwrap();
         let root = temp.path().join("project");
         let real = root.join("real");
@@ -1591,9 +1507,8 @@ pub mod tests {
         assert_eq!(cat(&root, "alias/note.txt").unwrap(), "inside");
     }
 
-    /// `CAT_CAP` truncated the RESPONSE, not the read: the whole file was allocated first. A few
-    /// concurrent requests over a large artifact are enough to take the daemon down, and with it
-    /// the kill switch and the approval gate.
+    /// The cap must bound the READ, not just the response: concurrent requests over a large
+    /// artifact could otherwise take the daemon down, and with it the kill switch and approval gate.
     #[test]
     fn cat_does_not_read_more_than_it_will_return() {
         let temp = tempdir().unwrap();
@@ -1734,39 +1649,30 @@ pub mod tests {
 
 /// What exists in this folder and nowhere else.
 ///
-/// **Written for the one screen that deletes a folder, and shaped by what it has to say there.**
-/// A file count would be the obvious thing to show somebody about to destroy a directory, and it is
-/// the wrong thing: on a working repository it is dominated by `node_modules` and `target`, so the
-/// big frightening number is mostly build output that would be regenerated in a minute. What cannot
-/// be regenerated is work git has not been told to keep, and work git has been told to keep that no
-/// remote has a copy of. Those two are the whole of what a deletion takes for ever.
+/// Written for the screen that deletes a folder. A file count is dominated by `node_modules` and
+/// `target`; what a deletion takes for ever is uncommitted work and commits no remote has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct OnlyHere {
     /// Files with changes no commit holds — modified, staged or untracked.
     pub uncommitted: i64,
     /// Commits on this repository's own branches that no remote has.
     ///
-    /// **`None` is not zero and it is the more serious answer.** A repository with no remote
-    /// configured has no elsewhere at all: every commit in it is only here, and reporting that as a
-    /// count would be reporting the size of the history rather than the size of the loss. The
-    /// screen says which of the two it is in words.
+    /// **`None` is not zero and is the more serious answer:** a repository with no remote has no
+    /// elsewhere, so every commit is only here.
     pub unpushed: Option<i64>,
 }
 
 /// Read it, or `None` for a folder that is not a git repository.
 ///
-/// `None` is the case that most deserves saying out loud: a folder git knows nothing about has no
-/// commits, no remote and no way for anything in it to exist anywhere else — so the reassurance the
-/// other branch can offer does not apply, and a screen that printed `0 uncommitted` over it would
-/// be reassuring somebody about the most dangerous case there is.
+/// A folder git knows nothing about has nothing elsewhere, so a screen must not print `0
+/// uncommitted` over it.
 pub fn only_here(root: &Path) -> Result<Option<OnlyHere>, InspectError> {
     if !root.join(".git").exists() {
         return Ok(None);
     }
 
-    // The same flags `changed_paths` gives this command, and for the same reasons: no optional
-    // locks, because an agent may be running git in this tree at the same moment, and no fsmonitor,
-    // because that is a command string the target repository's own config chooses.
+    // The same flags as `changed_paths`: no optional locks (an agent may be running git here) and
+    // no fsmonitor (a command string the target repository's config chooses).
     let status = run_git(
         root,
         &[
@@ -1781,9 +1687,7 @@ pub fn only_here(root: &Path) -> Result<Option<OnlyHere>, InspectError> {
     )?;
     let uncommitted = parse_status_z(&status).len() as i64;
 
-    // Asked before counting, because the count means something different without it. `--branches
-    // --not --remotes` over a repository with no remote is every commit it has ever had, which is a
-    // true answer to a question nobody asked.
+    // Asked before counting: `--branches --not --remotes` with no remote is every commit ever made.
     let remotes = run_git(root, &["--no-optional-locks", "remote"])?;
     if String::from_utf8_lossy(&remotes).trim().is_empty() {
         return Ok(Some(OnlyHere {

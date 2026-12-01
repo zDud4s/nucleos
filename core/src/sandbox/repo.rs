@@ -1,4 +1,4 @@
-//! The per-unit repository (D11): a fresh `git init` whose object store borrows the owner's through
+//! The per-unit repository: a fresh `git init` whose object store borrows the owner's through
 //! `objects/info/alternates`, checked out at one commit. Every git process goes through
 //! [`super::spawn`], so once a backend exists it runs as the sandbox account and a hostile
 //! `.gitattributes` or config in the owner's repo can touch nothing outside the unit folder.
@@ -197,7 +197,7 @@ async fn owner_diff_patch(owner_checkout: &Path, scratch_index: &Path) -> io::Re
 }
 
 /// Creates the repository of a shadow unit: [`create_unit_repo`] at `base_sha`, then the owner's
-/// uncommitted diff applied inside the sandbox (D11). The unit sees the owner's work in progress
+/// uncommitted diff applied inside the sandbox. The unit sees the owner's work in progress
 /// as plain edits; nothing flows back to the owner's checkout.
 ///
 /// The patch is generated on the owner side (it reads the owner's checkout), parked inside the
@@ -239,7 +239,7 @@ pub fn queue_repo_dir(trees_root: &Path) -> std::path::PathBuf {
     trees_root.join("nucleos-sbx-queue")
 }
 
-/// The queue gate's repository (D11): a unit repo of its own, at the merge commit, so the gate
+/// The queue gate's repository: a unit repo of its own, at the merge commit, so the gate
 /// measures the merge in a folder the owner does not work in. The owner's integration worktree is
 /// never granted to the gate (`RunMode::QueueGate` holds no checkout) and never opened by it.
 ///

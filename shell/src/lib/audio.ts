@@ -8,8 +8,8 @@
  * daemon accepts WAV bytes over localhost HTTP, so whoever holds the samples should encode and POST
  * them, and that is here.
  *
- * The conversion existed in Rust first and was deliberately removed rather than left in place: two
- * implementations of one wire format drift, and the transcript is the thing that would quietly differ.
+ * There is deliberately no Rust copy: two implementations of one wire format drift, and the
+ * transcript is the thing that would quietly differ.
  */
 
 /** What `core/src/integrations/voice.rs` sizes its body limit against, and what whisper wants. */

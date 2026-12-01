@@ -1,5 +1,5 @@
 //! Deciding how a catalogue agent launches: which engines may run it, whether the caller or the
-//! agent pinned one, the prompt, and the shape its answer must have (spec 2026-10-20 section 6).
+//! agent pinned one, the prompt, and the shape its answer must have.
 //!
 //! This module never touches the network. It narrows the candidates and hands them back in
 //! [`AgentLaunch::runners`]; whoever launches asks the router with exactly those

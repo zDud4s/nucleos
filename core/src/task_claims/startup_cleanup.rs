@@ -1,4 +1,4 @@
-//! The one-off startup cleanup of the tickets-despacho migration (S13, spec §10 item 3).
+//! The one-off startup cleanup of the tickets-despacho migration.
 //!
 //! `resolver::legacy_cleanup` settles the moot `vcs_requests` rows (the resolver's own rules c/d/e,
 //! which need git) and then calls [`close_legacy_at`]: it closes, with the note `legacy_cleanup`, the

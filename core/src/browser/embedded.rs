@@ -807,7 +807,7 @@ pub async fn post_prepare(
         Err(refused) => return refused,
     };
     // The same placement `browser_open` attaches with, so the sidecar's proxy and the attach agree:
-    // the project's site grants, or the no-project scope's one stable throwaway (plan D5).
+    // the project's site grants, or the no-project scope's one stable throwaway.
     let placement = match scope {
         None => crate::browser::no_project_placement(),
         Some(project) => match crate::browser::project_placement(&state.pool, project).await {
@@ -1084,7 +1084,7 @@ mod tests {
         assert_eq!(scope_of(None).ok(), Some(None));
     }
 
-    /// Spec §6 (criterion 7): the registry is per scope, and a project registration does not serve
+    /// The registry is per scope, and a project registration does not serve
     /// the no-project scope, nor the other way round.
     #[test]
     fn the_registry_keeps_the_no_project_scope_apart_from_every_project() {

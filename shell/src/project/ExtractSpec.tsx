@@ -8,22 +8,15 @@ import { DAEMON_NAME } from "../copy";
 /**
  * Choosing what gets read, and by whom.
  *
- * The intention layer is not read out of the specs — it is **provoked** out of them (§4): the
- * convention of a decision table exists in two of thirty-eight documents, so a model reads one spec
- * and proposes the short list of decisions it fixes. What disarms the obvious objection — a model
- * reading a document written by a model — is the *shape of the product*: twelve numbered lines are
- * read in two minutes, and the step that does not happen today, the owner looking, starts happening.
+ * A model reads one spec and proposes the short list of decisions it fixes, for the owner to
+ * approve line by line.
  *
  * **The brain is the owner's choice, per request, and it is made here.** Not a setting: a setting
  * would turn the núcleo's refusal into somebody's permanent default. `local` is what somebody picks
- * when the document must not leave the machine or when they are not paying for it, and a machine
- * with no local model configured is refused rather than quietly sent to the cloud — so this surface
- * has a sentence for that refusal, because a generic failure would hide the single property that
- * makes the choice worth offering.
+ * when the document must not leave the machine, and a machine with no local model configured is
+ * refused rather than quietly sent to the cloud — so this surface has a sentence for that refusal.
  *
- * Separate from {@link DecisionsWaiting} because these are two jobs: choosing what to read is not
- * answering what came back, and one file owning a picker, a brain, a mutation, a list and six
- * buttons would be the junk drawer this workspace is built against.
+ * Separate from {@link DecisionsWaiting}: choosing what to read is not answering what came back.
  */
 
 export interface ExtractSpecProps {
@@ -35,13 +28,10 @@ export interface ExtractSpecProps {
  *
  * The preselection is the one this machine is *certain* to be able to serve: the cloud brain goes
  * through the CLI that is already installed, and the local one exists only where a local model is
- * configured. Opening on `local` would make the ordinary first press a 503 on most machines, which
- * teaches somebody the feature is broken when what happened is that a promise was kept.
+ * configured. Opening on `local` would make the ordinary first press a 503 on most machines.
  *
- * It costs money, and that is why the choice is never silent: the pressed button says which brain
- * is chosen, the line under the row says the cloud read is billed whenever cloud is chosen, and the
- * button that starts the read names the brain in its own label. Nothing about it is discovered
- * afterwards.
+ * The cloud read costs money, so the choice is never silent: the pressed button says which brain
+ * is chosen, the line under the row says it is billed, and the start button names the brain.
  */
 const BRAINS: Brain[] = ["cloud", "local"];
 
@@ -180,9 +170,7 @@ export function ExtractSpec({ projectId }: ExtractSpecProps) {
  * Why the read did not happen, as what it actually was.
  *
  * **503 gets its own sentence and always will.** It is the núcleo refusing to substitute one brain
- * for another, which is the single most important property of this feature; folded into a generic
- * failure it would read as a broken daemon, and the owner would learn to distrust the one refusal
- * that is protecting both their bill and their document.
+ * for another; folded into a generic failure it would read as a broken daemon.
  *
  * The route refuses with a bare status and no name of its own, so these switch on `status` rather
  * than on `code` — the derived code for a 503 is `unavailable`, which is the floor under a name and

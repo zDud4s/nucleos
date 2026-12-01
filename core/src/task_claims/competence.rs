@@ -1,4 +1,4 @@
-//! Who is competent to fix a ticket (spec 2026-11-06-tickets-globais): the live holders whose work
+//! Who is competent to fix a ticket: the live holders whose work
 //! touches the ticket's paths, and the context an agent reads beside a ticket.
 //!
 //! Three sources, in priority order. `Owned`: a `running` work node whose `owned_paths` overlap.

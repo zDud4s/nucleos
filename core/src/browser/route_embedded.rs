@@ -1,4 +1,4 @@
-//! Routing `browser_open` / `browser_close` to the shell's embedded browser (phase 2).
+//! Routing `browser_open` / `browser_close` to the shell's embedded browser.
 //!
 //! Kept out of `browser.rs` for its size. The headless path stays the default: this only takes an
 //! open when the platform supports embedding AND the shell holds a live registration for the

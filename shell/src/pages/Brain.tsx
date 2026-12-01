@@ -47,7 +47,7 @@ export function Brain() {
   const navigate = useNavigate();
   const rawView = (useSearch({ strict: false }) as Record<string, unknown>).view;
 
-  // A bare /brain opens on the last view chosen (spec U7). Only on arrival: the address then
+  // A bare /brain opens on the last view chosen. Only on arrival: the address then
   // carries it, so back/forward and shared links keep meaning what they say.
   useEffect(() => {
     const remembered = rememberedView();
@@ -60,7 +60,7 @@ export function Brain() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- arrival only
   }, []);
 
-  // Switching view replaces the entry; picking an item pushes one (spec §3.2).
+  // Switching view replaces the entry; picking an item pushes one.
   const showView = (next: BrainView) => {
     rememberView(next);
     void navigate({
@@ -297,7 +297,7 @@ const EMPTY_KNOWLEDGE: Known[] = [];
 const ALL_ARCHIVED: GFilters = { ...defaultGraphFilters(), showArchived: true };
 
 /**
- * What the graph is drawn without, in words: only the notes graph failing is an error (spec §3.3);
+ * What the graph is drawn without, in words: only the notes graph failing is an error;
  * knowledge or the project roster missing just leaves their part out.
  */
 function missingSentence(

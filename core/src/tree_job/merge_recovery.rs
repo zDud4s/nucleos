@@ -1,4 +1,4 @@
-//! What the driver does when a green branch does not merge (autonomy-trees spec B4).
+//! What the driver does when a green branch does not merge.
 //!
 //! - A merge the queue refused for a passing cause (a lock, a fetch, the queue itself) is not a
 //!   verdict on the branch: the branch stays `green`, waits a backoff of minutes on the ladder

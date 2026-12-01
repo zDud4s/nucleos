@@ -1,5 +1,5 @@
-//! Which files a commit or a branch changed. Read-only; used by the task-claims code (spec
-//! 2026-10-22 §3): the postgate's `hint_paths` and the land gate's changed-file set.
+//! Which files a commit or a branch changed. Read-only; used by the task-claims code:
+//! the postgate's `hint_paths` and the land gate's changed-file set.
 
 use super::resolution::{git_read, worktree_holding};
 

@@ -1,28 +1,22 @@
-//! A default answer for a question to the owner, applied when nobody answers in time
-//! (autonomy-trees spec B2, "resolve unless vetoed").
+//! A default answer for a question to the owner, applied when nobody answers in time.
 //!
-//! - A question that has a safe default carries it in three nullable columns of `decisions`
-//!   (migration 0301): the action, its deadline and the evidence the feed line quotes.
+//! - A question with a safe default carries it in three nullable columns of `decisions`: the
+//!   action, its deadline and the evidence the feed line quotes.
 //! - Only two actions are admitted, because only they throw no work away and merge no unverified
 //!   code: [`DefaultAction::RelaunchFreshWithDiagnosis`] and
-//!   [`DefaultAction::SplitRemainingIntoNewNodes`]. Dropping the branch and accepting a test as
-//!   flaky are not representable here, so no caller can attach them.
+//!   [`DefaultAction::SplitRemainingIntoNewNodes`]. Dropping the branch or accepting a flaky test
+//!   is not representable, so no caller can attach it.
 //! - [`sweep`] (called from `wrap::tick`) answers an expired default as the owner would, with the
 //!   origin [`ORIGIN`], through `open::answer_and_relaunch`. One default per node and three per job
 //!   at most, counted from the answered rows; past the cap the question keeps waiting for the owner
 //!   and its default is cleared.
-//! - Product, budget and irreversible questions never get one: their sites call plain
+//! - Product, budget and irreversible questions never get one: they call plain
 //!   `decisions::park_or_ask`.
 //!
-//! After the defaults, [`sweep`] also drives the decision runs (owner decision 2026-11-13): for
-//! every question that is not owner-only the tree launches one read-only run of its own
-//! orchestrator and applies its text as the answer at once, through `auto_resolve`. See the
-//! "decision runs" section below.
+//! After the defaults, [`sweep`] also drives the decision runs (see below). `split_remaining_into_new_nodes`
+//! has no mechanism to call yet: the sweep leaves it for the owner.
 //!
-//! `split_remaining_into_new_nodes` has no mechanism to call yet: it can be attached, and the sweep
-//! leaves it for the owner.
-//!
-//! The `autonomy:` section of the project's `speed.yaml` tunes it ([`Config`]); the kill switch is
+//! The `autonomy:` section of `speed.yaml` tunes it ([`Config`]); the kill switch is
 //! `autonomy.auto_default: false`, read when the default would be applied.
 
 use std::path::Path;
@@ -39,7 +33,7 @@ pub const ORIGIN: &str = "auto_default";
 
 const FEED_KIND: &str = "work_tree_auto_default";
 
-/// Two hours without an answer, the spec's default.
+/// Two hours without an answer.
 const DEFAULT_DEADLINE_SECS: i64 = 2 * 3600;
 const DEFAULT_PER_NODE: i64 = 1;
 const DEFAULT_PER_JOB: i64 = 3;
@@ -86,7 +80,7 @@ impl DefaultAction {
     }
 }
 
-/// The `autonomy:` knobs of B2.
+/// The `autonomy:` knobs of the default answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
@@ -350,18 +344,17 @@ async fn apply_one(state: &AppState, row: Expired) -> Result<(), String> {
     Ok(())
 }
 
-// ----- decision runs (owner decision 2026-11-13: the tree decides itself) -----
+// ----- decision runs -----
 //
 // For every question that is not owner-only the tree launches ONE read-only run of its own
 // orchestrator, and that run's text is applied as the answer at once through
 // `auto_resolve::resolve_decision` (the normal `decisions::answer` path, then
-// `relaunch::answer_and_relaunch`, so the text lands in the relaunched node's prompt). There is no
-// deadline. The flag and the caps are `auto_resolve`'s (`autonomy.tree_decides_itself`,
-// `decision_runs_per_node`, `decision_runs_per_job`); runs in flight count against them, and when
-// they are spent the question falls through to the owner. A run is recorded in `tree_transitions`
-// as `(node, "decision_run", decision id)` with the run id as result, so a decision gets one run,
-// ever; `failed` (or an empty reservation) leaves the question to the owner for good, which is also
-// how a stalled-tree question ends up with the owner after its decision run failed.
+// `relaunch::answer_and_relaunch`). There is no deadline. The flag and the caps are
+// `auto_resolve`'s (`autonomy.tree_decides_itself`, `decision_runs_per_node`,
+// `decision_runs_per_job`); runs in flight count against them, and when they are spent the question
+// falls through to the owner. A run is recorded in `tree_transitions` as
+// `(node, "decision_run", decision id)` with the run id as result, so a decision gets one run,
+// ever; `failed` (or an empty reservation) leaves the question to the owner for good.
 
 const DECISION_RUN: &str = "decision_run";
 pub(super) const RUN_FAILED: &str = "failed";
@@ -689,7 +682,7 @@ async fn collect_decision_run(
 
 #[cfg(test)]
 mod decision_run_tests {
-    //! Tests of the decision runs (owner decision 2026-11-13).
+    //! Tests of the decision runs.
 
     use super::*;
     use crate::tree_job::auto_resolve;
@@ -1042,8 +1035,8 @@ mod decision_run_tests {
         assert_eq!(row(&state.pool, "d-9").await.0, "open");
     }
 
-    /// Incident 2026-11-24, simulated: the root's branch is dropped, landing sits at the cap and
-    /// asks on the root every tick, the sweep runs, and the decision runs follow.
+    /// The root's branch is dropped, landing sits at the cap and asks on the root every tick, the
+    /// sweep runs, and the decision runs follow.
     #[tokio::test]
     async fn landing_at_cap_on_merged_root_stays_bounded_over_many_ticks() {
         const PER_NODE_CAP: i64 = 3;
@@ -1080,7 +1073,7 @@ mod decision_run_tests {
         assert!(runs <= 1, "{runs} shadow runs launched");
     }
 
-    /// P0 spend brake: a decision `obsolete::verdict` would close gets neither a run nor a claim
+    /// Spend brake: a decision `obsolete::verdict` would close gets neither a run nor a claim
     /// row; the sweep order must not spend a plan run on a question about to be closed.
     #[tokio::test]
     async fn launch_decision_run_skips_obsolete_decision() {

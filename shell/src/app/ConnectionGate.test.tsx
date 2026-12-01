@@ -30,12 +30,9 @@ async function takeoverText(): Promise<string> {
 /**
  * The one distinction this component exists for.
  *
- * "Cannot connect" is two completely different pieces of news wearing one
- * sentence. No answer at all clears by waiting, and the shell should say so.
- * An answer that was *no* never clears by waiting — the daemon token rotates
- * when the daemon restarts, and a window holding the old one will be refused
- * for as long as it stays open. A person told to wait for that spends an
- * afternoon on it.
+ * "Cannot connect" is two different pieces of news. No answer at all clears by waiting. An answer
+ * that was *no* never does: the daemon token rotates on restart, and a window holding the old one
+ * is refused for as long as it stays open.
  */
 describe("ConnectionGate", () => {
   it("takes the window over when the daemon is not answering", async () => {

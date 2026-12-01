@@ -1,42 +1,31 @@
-//! Retention for `shadow_decisions` (review finding scale#0, migration `0291_shadow_rollup.sql`).
+//! Retention for `shadow_decisions`: raw rows older than [`RAW_RETENTION_DAYS`] are folded into
+//! `shadow_decision_days` (counts per day, project, run mode, action class, policy digest) and
+//! `shadow_reviewed_actions` (SHA-256 hashes of distinct reviewed actions, never the raw
+//! `tool_input`), both kept forever. Readers that look past the window read raw rows and rollup
+//! together, so totals do not move when a day ages out.
 //!
-//! The table gets a row on every governed tool call of a `shadow` or `worktree` run and nothing
-//! ever removed one. The owner's decision: raw rows older than [`RAW_RETENTION_DAYS`] go, and
-//! before they go their counts are folded into `shadow_decision_days` (one row per day, project,
-//! run mode, action class and policy digest) and their distinct reviewed actions (SHA-256
-//! hashes, never the raw `tool_input`) into
-//! `shadow_reviewed_actions`, both kept forever. The readers that look past the window —
-//! `shadow::scoreboard`, `shadow::shadow_readiness` and the analytics classifier block — read
-//! the raw rows and the rollup together, so their totals do not move when a day ages out.
+//! Idempotent: one transaction per day folds a set of rows and deletes exactly that set, so a row
+//! is counted in the rollup exactly when it stops being counted raw. Only complete days are
+//! touched (the cutoff is a UTC midnight).
 //!
-//! **Idempotent by construction, not by bookkeeping.** One transaction per day folds a set of
-//! rows and deletes exactly that set, so a row is counted in the rollup exactly when it stops
-//! being counted raw. Re-running a day finds nothing left to fold and adds nothing; a crash
-//! mid-day rolls the whole day back. Only complete days are touched: the cutoff is a UTC
-//! midnight at least [`RAW_RETENTION_DAYS`] ago, and today is never older than that.
-//!
-//! **What is never pruned, whatever its age**, because a person is still going to look at it:
-//! - an unreviewed decision of a `shadow`-mode run — the review queue (`shadow::list_unreviewed`)
-//!   serves it, and its verdict is still to come;
-//! - a decision an open item of the judge's review queue joins for its `tool_input`
-//!   (`judge::review::list_unreviewed`, an INNER join: pruning the row would drop the item);
-//! - a decision an open item of the resolver's queue joins (`judge::resolve_review`).
+//! Never pruned, whatever its age, because a person will still look at it:
+//! - an unreviewed decision of a `shadow`-mode run (the review queue serves it);
+//! - a decision an open item of the judge's review queue joins for its `tool_input`;
+//! - a decision an open item of the resolver's queue joins.
 //!
 //! Such a row is folded on the first sweep after it leaves its queue, into the day it was
-//! created. That is why every rollup counter is added to on conflict rather than written once.
+//! created, so every rollup counter is added to on conflict rather than written once.
 //!
-//! What is lost, deliberately: the per-row detail of old decisions — `GET /runs/{id}/stop` of a
-//! run older than the window shows no decisions leading up to its stop, and the judge's
-//! "recent actions" of such a run are empty. Both describe a run long finished.
+//! Deliberately lost: per-row detail of old decisions (the stop view and the judge's "recent
+//! actions" of a run older than the window are empty).
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use sqlx::SqlitePool;
 
 use super::{AGREE_CASE, ReviewedActionRow, TALLY_NAMES, action_hash, tally_select};
 
-/// How long a raw `shadow_decisions` row is kept before it is folded into the daily rollup and
-/// deleted. Thirty days, longer than a run's transcript (`DEFAULT_TRANSCRIPT_RETENTION_DAYS`):
-/// long enough that the analytics windows of 7 and 30 days read raw rows only.
+/// How long a raw `shadow_decisions` row is kept before it is folded into the daily rollup.
+/// Long enough that the 7- and 30-day analytics windows read raw rows only.
 pub const RAW_RETENTION_DAYS: i64 = 30;
 
 /// What one sweep folded and deleted.
@@ -49,16 +38,13 @@ pub struct Pruned {
 }
 
 /// The rows of one day (`?1` <= `created_at` < `?2`) that may go: everything except what a person
-/// is still going to look at (see the module comment). Written against `shadow_decisions LEFT JOIN
-/// runs` — LEFT so a decision whose run row is gone still ages out.
+/// will still look at (see the module comment). LEFT JOIN `runs` so a decision whose run row is
+/// gone still ages out.
 ///
-/// The queue exemptions are uncorrelated `NOT IN` lists, evaluated once per statement: neither
-/// `judge_verdicts.shadow_decision_id` nor `judge_resolutions.event_ref` is indexed, and a
-/// correlated `NOT EXISTS` would scan the verdicts once per decision. Each list filters out NULLs,
-/// without which `NOT IN` is never true. Each mirrors its queue's own conditions — an action leaves
-/// the judge's queue once any verdict of it in the project has a human answer, a resolver unit once
-/// any row of it has a human outcome, and `moot` rows never enter — so a row is held only while
-/// its item can actually be shown.
+/// The queue exemptions are uncorrelated `NOT IN` lists, evaluated once per statement (the joined
+/// columns are not indexed, so a correlated `NOT EXISTS` would scan per decision). Each list
+/// filters out NULLs, without which `NOT IN` is never true. Each mirrors its queue's own
+/// conditions, so a row is held only while its item can actually be shown.
 const PRUNABLE: &str = "shadow_decisions.created_at >= ?1 AND shadow_decisions.created_at < ?2
     AND NOT (COALESCE(runs.mode, '') = 'shadow' AND shadow_decisions.human_verdict IS NULL)
     AND shadow_decisions.id NOT IN (
@@ -88,9 +74,9 @@ const PRUNABLE: &str = "shadow_decisions.created_at >= ?1 AND shadow_decisions.c
                 AND seen.tool_input_digest = jr.tool_input_digest
                 AND seen.human_outcome IS NOT NULL))";
 
-/// Adds the day's prunable rows to `shadow_decision_days`, counted by `shadow::tally_select` — the
-/// very expression `scoreboard` counts the live rows with. `oldest_unreviewed_at` combines by MIN
-/// (scalar `MIN` of a NULL is NULL, hence the COALESCE); every other counter by sum.
+/// Adds the day's prunable rows to `shadow_decision_days`, counted by `shadow::tally_select` (the
+/// expression `scoreboard` uses on live rows). `oldest_unreviewed_at` combines by MIN (hence the
+/// COALESCE for NULLs); every other counter by sum.
 fn fold_days_sql() -> String {
     let tally = tally_select();
     let mut adds: Vec<String> = TALLY_NAMES
@@ -120,10 +106,9 @@ fn fold_days_sql() -> String {
     )
 }
 
-/// Selects the distinct reviewed actions of the day's prunable `shadow`-mode rows — the unit
-/// `shadow_readiness` counts in — with whether a person ever disagreed about one (MAX, so a
-/// disagreement is never forgotten by a later agreement). Raw, because SQLite cannot hash:
-/// [`keep_actions`] hashes them and stores only the hash.
+/// Selects the distinct reviewed actions of the day's prunable `shadow`-mode rows, with whether a
+/// person ever disagreed about one (MAX, so a later agreement never erases a disagreement). Raw
+/// because SQLite cannot hash: [`keep_actions`] hashes them and stores only the hash.
 fn select_actions_sql() -> String {
     format!(
         "SELECT COALESCE(runs.project_id, ''), shadow_decisions.action_class,
@@ -177,11 +162,10 @@ fn delete_sql() -> String {
 }
 
 /// Folds and deletes every prunable row of the complete days older than `retain_days` before
-/// `now`, one transaction per day, oldest first.
+/// `now`, one transaction per day, oldest first. `retain_days <= 0` does nothing.
 ///
-/// `retain_days <= 0` does nothing, the reading `runs::prune_transcripts` gives the same typo.
 /// The cutoff is a `YYYY-MM-DD` string and `created_at` is RFC 3339 starting with its date, so
-/// `created_at < cutoff` is exactly "created on an earlier day", whatever the time part looks like.
+/// `created_at < cutoff` is exactly "created on an earlier day".
 pub async fn prune(
     pool: &SqlitePool,
     retain_days: i64,
@@ -199,19 +183,18 @@ pub async fn prune(
     .fetch_all(pool)
     .await?;
 
-    // Built once: all three are the same text every day, only the bound day changes.
+    // Built once: the text is the same every day, only the bound day changes.
     let (fold_days, select_actions, delete) = (fold_days_sql(), select_actions_sql(), delete_sql());
     let mut pruned = Pruned::default();
     for day in days {
         let Ok(date) = NaiveDate::parse_from_str(&day, "%Y-%m-%d") else {
-            // A `created_at` that does not start with a date was not written by `record_decision`;
-            // leaving it is safer than guessing which day it belongs to.
+            // Not written by `record_decision`; leave it rather than guess its day.
             tracing::warn!(%day, "shadow: a decision's created_at is not a date, left unpruned");
             continue;
         };
         let next = (date + Duration::days(1)).to_string();
-        // `AssertSqlSafe` because the text is built at run time. Safe by construction: the only
-        // interpolations are this module's and `shadow`'s private consts; the day is bound.
+        // `AssertSqlSafe`: the only interpolations are private consts of this module and `shadow`;
+        // the day is bound.
         let mut tx = pool.begin().await?;
         sqlx::query(sqlx::AssertSqlSafe(fold_days.clone()))
             .bind(&day)
@@ -239,7 +222,7 @@ mod tests {
     use super::*;
     use crate::governance::shadow::{scoreboard, set_verdict, shadow_readiness};
 
-    /// 2026-11-08 noon: with 30 days the cutoff is 2026-10-09, so `OLD` is folded and `RECENT` kept.
+    /// With 30 days the cutoff is 2026-10-09, so `OLD` is folded and `RECENT` kept.
     fn now() -> DateTime<Utc> {
         "2026-11-08T12:00:00Z".parse().unwrap()
     }
@@ -314,8 +297,7 @@ mod tests {
         .unwrap()
     }
 
-    /// A complete old day is folded with the scoreboard's own arithmetic, its rows deleted, and a
-    /// second sweep adds nothing: the counts after two runs are the counts after one.
+    /// A second sweep adds nothing: counts after two runs equal counts after one.
     #[tokio::test]
     async fn a_complete_day_folds_once_and_a_rerun_adds_nothing() {
         let pool = crate::testdb::fresh_pool().await;
@@ -373,8 +355,7 @@ mod tests {
         );
     }
 
-    /// Only days wholly before the cutoff are touched: a row inside the window stays raw and has no
-    /// rollup row, and so does a row created at the very first instant of the cutoff day.
+    /// Only days wholly before the cutoff are touched, including a row at the cutoff day's first instant.
     #[tokio::test]
     async fn rows_inside_the_window_are_neither_folded_nor_deleted() {
         let pool = crate::testdb::fresh_pool().await;
@@ -398,9 +379,8 @@ mod tests {
         assert_eq!(days, vec!["2026-10-08".to_owned()]);
     }
 
-    /// An unreviewed decision of a shadow run is the review queue: it is not deleted however old,
-    /// and once a person answers it the next sweep folds it into the day it was created, adding to
-    /// what that day already held.
+    /// An unreviewed shadow decision is not deleted however old; once answered, the next sweep folds
+    /// it into its creation day, adding to what that day already held.
     #[tokio::test]
     async fn an_open_review_item_is_kept_until_answered_then_folded_into_its_own_day() {
         let pool = crate::testdb::fresh_pool().await;
@@ -435,8 +415,7 @@ mod tests {
         assert_eq!((rows[0].4, rows[0].5, rows[0].6, rows[0].7), (2, 2, 2, 0));
     }
 
-    /// The judge's queue joins the decision for its `tool_input`: an old decision an open verdict
-    /// points at survives the sweep, so the item is still listed, and goes once it is answered.
+    /// An old decision an open judge verdict points at survives the sweep, and goes once answered.
     #[tokio::test]
     async fn an_open_judge_item_keeps_the_decision_it_shows() {
         let pool = crate::testdb::fresh_pool().await;
@@ -477,10 +456,8 @@ mod tests {
         );
     }
 
-    /// The point of the rollup: the scoreboard and readiness give the same answer before and after
-    /// a sweep. Readiness is the discriminating half — it counts DISTINCT reviewed actions, ten of
-    /// them for a ready class, so it only survives if the pruned actions' keys were kept — and the
-    /// repeat of action `a` on a recent day must still count once.
+    /// Scoreboard and readiness give the same answer before and after a sweep. Readiness counts
+    /// DISTINCT reviewed actions, so it survives only if pruned actions' keys were kept.
     #[tokio::test]
     async fn readers_return_the_same_totals_before_and_after_pruning() {
         let pool = crate::testdb::fresh_pool().await;
@@ -526,7 +503,6 @@ mod tests {
         assert_eq!(ready.get("p"), Some(&(1, 2, 1)), "{ready:?}");
 
         let pruned = prune(&pool, RAW_RETENTION_DAYS, now()).await.unwrap();
-        // Ten `rm-*`, the old `curl`, `w`, `w2` and `x`: everything old but the open shadow item.
         assert_eq!(pruned, Pruned { days: 2, rows: 14 });
 
         assert_eq!(scoreboard(&pool, "p").await.unwrap(), board_p);
@@ -542,9 +518,8 @@ mod tests {
         assert_eq!(shadow_readiness(&pool).await.unwrap(), ready);
     }
 
-    /// Nine distinct reviewed actions are not ten, wherever their rows are: a repeat of a pruned
-    /// action on a live day must not be counted as a second action, and one new action is what
-    /// makes the class ready.
+    /// A repeat of a pruned action on a live day is not a second action; only one new action makes
+    /// the class ready.
     #[tokio::test]
     async fn a_distinct_action_split_across_the_window_counts_once() {
         let pool = crate::testdb::fresh_pool().await;
@@ -581,7 +556,7 @@ mod tests {
         );
     }
 
-    /// A zero or negative window is a typo, not a policy: it removes nothing.
+    /// A zero or negative window removes nothing.
     #[tokio::test]
     async fn a_non_positive_window_prunes_nothing() {
         let pool = crate::testdb::fresh_pool().await;

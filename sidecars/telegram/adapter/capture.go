@@ -15,7 +15,7 @@ import (
 	"nucleostelegram/telegram"
 )
 
-// Capture requests (spec 2026-10-07-pedidos-captura-design, 8.3). The core's request message carries a
+// Capture requests. The core's request message carries a
 // `#cap<job_id>` mark; the owner answers it with Telegram's native reply. The mark travels in the
 // replied-to message itself, so the sidecar keeps no state and a restart loses nothing.
 

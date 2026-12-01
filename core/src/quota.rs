@@ -2,19 +2,17 @@
 //!
 //! How much of each assistant's usage limit the owner has burned, and what that is called.
 //!
-//! The domain, deliberately apart from `budget.rs` (design D10). The two measure different things —
+//! The domain, deliberately apart from `budget.rs`. The two measure different things —
 //! `budget.rs` counts dollars per period out of this daemon's own `runs` rows, this counts a
 //! vendor's windows out of an external reading — and they fail in opposite directions. Grafting a
-//! second brake onto the first would have turned each of that function's eleven call sites into a
-//! place asking two questions with two failure directions tangled in one return value.
+//! second brake onto the first would tangle two failure directions in one return value.
 //!
 //! This module holds no HTTP: `quota/client.rs` is the transport, exactly as `web_client.rs` is for
-//! `web.rs`. And it holds no provider credential — see design D2, whose whole point is that the
-//! token stays inside the sidecar.
+//! `web.rs`. And it holds no provider credential: the token stays inside the sidecar.
 //!
-//! **This module draws, speaks, reads, and now brakes** (design D9, D10): the optional `enabled`
+//! **This module draws, speaks, reads, and brakes**: the optional `enabled`
 //! setting (off by factory default) gates only the action, while every consultation still reads the
-//! quota so the phase-3 warning fires even with the brake off. The brake fails OPEN, fixed: an
+//! quota so the warning fires even with the brake off. The brake fails OPEN, fixed: an
 //! absent, stale, or unmeasured reading cannot prove a window spent—the opposite direction from
 //! `budget.rs`, which fails closed.
 
@@ -54,7 +52,7 @@ const UNMEASURED: &str = QUOTA_STATES[4];
 const WARN_AT: f64 = 0.75;
 const EXHAUSTED_AT: f64 = 0.95;
 
-/// Where the owner gets told, in per cent (`warn_at_percent`, design D9's default).
+/// Where the owner gets told, in per cent (`warn_at_percent` default).
 ///
 /// The warning uses a fixed threshold; braking has separate owner-configurable thresholds.
 ///
@@ -77,7 +75,7 @@ const FEED_KIND: &str = "quota_warning";
 /// Feed kind emitted once when an enabled brake must run blind.
 pub const BLIND_FEED_KIND: &str = "quota_blind";
 
-/// How much the number is worth, and therefore what a later phase may do with it (design D3).
+/// How much the number is worth, and therefore what a later phase may do with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Fidelity {
@@ -454,10 +452,9 @@ pub async fn report(
 /// Everything that happens to a reading the sidecar has just answered: store it, judge it, return
 /// it.
 ///
-/// Split out of [`report`] so that it can be tested without an HTTP server. That is not tidiness:
-/// every test of `report` uses [`QuotaRuntime::disabled`], which returns at the guard above before
-/// any of these calls, so with the body inline the storing and the warning are wired by lines no
-/// test executes — and deleting either call left the suite green.
+/// Split out of [`report`] so that it can be tested without an HTTP server: every test of `report`
+/// uses [`QuotaRuntime::disabled`], which returns at the guard above before any of these calls, so
+/// with the body inline no test would execute the storing and the warning.
 async fn live_report(
     pool: &SqlitePool,
     live: crate::quota::client::QuotaReport,
@@ -484,9 +481,8 @@ async fn live_report(
     // AFTER `degrade_to_last_good`, and the order is load-bearing: the owner is warned about the
     // figures the notch is about to draw, never about a set nobody was shown. A degraded provider
     // carries its last good windows at full fidelity with `stale: true`, and [`is_outdated`] is
-    // what stops that from interrupting anybody — judging before the degradation would have read
-    // the same provider as merely `unmeasured` and reached the same silence by luck rather than by
-    // the guard D3 asks for.
+    // what stops that from interrupting anybody — judging before the degradation would reach the
+    // same silence by luck rather than by the guard.
     //
     // The stored fallback deliberately does not warn: those figures were already judged when they
     // were read, and re-judging them would warn about a window that may well have rolled over while
@@ -523,7 +519,7 @@ const CREDENTIAL_MARKERS: [&str; 2] = [
     "the usage endpoint refused the credential",
 ];
 
-/// Whether an unmeasured reading says the owner has to sign in again (design §5, first row).
+/// Whether an unmeasured reading says the owner has to sign in again.
 fn is_credential_failure(detail: &str) -> bool {
     CREDENTIAL_MARKERS
         .iter()
@@ -532,17 +528,15 @@ fn is_credential_failure(detail: &str) -> bool {
 
 /// Serve the last good figures, marked stale, for a provider the sidecar could not read this time.
 ///
-/// Design §5: a 429 or a 5xx from the vendor degrades to the last good reading marked `stale`. The
+/// A 429 or a 5xx from the vendor degrades to the last good reading marked `stale`. The
 /// sidecar reports such a failure INSIDE a successful answer, as an `unmeasured` provider with a
 /// reason, so the sidecar being reachable is not the same as the figures being fresh. Without this,
-/// one rate-limited call would dash the Claude rings for a whole poll, and the next good call would
-/// fill them again.
+/// one rate-limited call would dash the Claude rings for a whole poll.
 ///
 /// Two cases keep the provider `unmeasured` all the same. A provider with nothing stored has no
 /// last good figure to degrade to. And a credential failure is not a bad moment at the vendor: it
-/// is D3's "present, with no quota source", which the same §5 table draws as a dashed ring so the
-/// owner sees that signing in again is theirs to do. A stale figure there would look like the
-/// vendor having a slow day, for as long as nobody noticed.
+/// is "present, with no quota source", drawn as a dashed ring so the owner sees that signing in
+/// again is theirs to do. A stale figure there would look like the vendor having a slow day.
 ///
 /// The sidecar's `detail` travels with the stored windows, so the reason the figure is old stays
 /// on screen beside it.
@@ -550,10 +544,10 @@ fn is_credential_failure(detail: &str) -> bool {
 /// **Note for the brake.** A degraded provider keeps the fidelity it was stored with —
 /// usually [`Fidelity::Official`] — and the ONLY mark that it is not a current reading is
 /// `stale: true` on each window. So a brake that gates on a minimum fidelity alone would act on a
-/// figure that is hours old at full fidelity, which is precisely what D3's "only trusts what is
-/// measured" forbids. Gate on `stale` as well as on fidelity. Raising the degraded provider's
-/// fidelity instead was rejected: the number really was measured officially, and lying about its
-/// provenance would make the ring's own tooltip wrong to keep the brake simple.
+/// figure that is hours old at full fidelity, which the brake must never do (it only trusts what is
+/// measured). Gate on `stale` as well as on fidelity. The degraded provider's fidelity is not
+/// raised instead: the number really was measured officially, and misstating its provenance would
+/// make the ring's own tooltip wrong.
 async fn degrade_to_last_good(
     pool: &SqlitePool,
     providers: Vec<Provider>,
@@ -682,7 +676,7 @@ fn from_reading(
 /// changed its burn, it has stopped being readable, and forgetting the figure would turn a
 /// recoverable outage into a notch that has to start again from empty.
 ///
-/// Each window that changed also gets a row in `quota_history` (0199), in the same transaction as
+/// Each window that changed also gets a row in `quota_history`, in the same transaction as
 /// its upsert, so the analytics page can draw the burn over time. An unchanged or unmeasured
 /// reading writes no history, by the same rule that spares the upsert.
 pub async fn record(
@@ -778,7 +772,7 @@ async fn record_with_guard(
     Ok(())
 }
 
-/// How long `quota_history` keeps a row (spec §7).
+/// How long `quota_history` keeps a row.
 pub const HISTORY_RETENTION_DAYS: i64 = 180;
 
 /// When this process last pruned `quota_history`.
@@ -919,18 +913,16 @@ fn crossed_threshold(used_fraction: f64, already_announced: Option<i64>) -> Opti
 ///
 /// [`is_stale`] against the caller's clock, on a `Window` rather than on the parts — the same
 /// question the ring is coloured by, asked in the same words. It is delegated and not re-spelled
-/// deliberately: this was written while `stale` was still frozen at record time, so it re-derived
-/// the answer itself rather than trust the field, and the phase-1 fix made that the rule for
-/// everyone. Two spellings of one rule is how the ring and the warning would come to disagree about
-/// the same window, each of them right about its own version.
+/// deliberately: two spellings of one rule is how the ring and the warning would come to disagree
+/// about the same window.
 ///
 /// Why the warning asks at all, when `state_of` has already read the same thing: a warning is an
 /// interruption. A figure past its own reset describes a period that has reopened, and saying "your
 /// 5h window is spent" about a window that is not is the exact failure the fidelity ladder exists to
 /// prevent — arriving through the one field that looked trustworthy.
 ///
-/// No reset instant is not evidence of age: the capture of 2026-09-19 carried a populated window
-/// with `resets_at: null`, and such a window falls back on the flag.
+/// No reset instant is not evidence of age: a populated window can carry `resets_at: null`, and
+/// such a window falls back on the flag.
 fn is_outdated(window: &Window, now: chrono::DateTime<chrono::Utc>) -> bool {
     is_stale(
         window.stale,
@@ -945,9 +937,9 @@ fn is_outdated(window: &Window, now: chrono::DateTime<chrono::Utc>) -> bool {
 
 /// What the owner reads on their phone.
 ///
-/// Names the quota in the first word, because design D9 obligation (a) is that a line from this
-/// module must never be mistaken for one from `budget.rs`: the residual question is not *why did
-/// work continue*, it is *which of the two ceilings let it*.
+/// Names the quota in the first word, because a line from this module must never be mistaken for
+/// one from `budget.rs`: the residual question is not *why did work continue*, it is *which of the
+/// two ceilings let it*.
 ///
 /// Carries the measured figure as well as the threshold. "you passed 80%" is a claim the reader
 /// cannot check; "you passed 80% — 82% of it is gone" is one they can, and the difference between
@@ -997,16 +989,15 @@ async fn read_claim(
 
 /// PURE: how long the window this name describes lasts.
 ///
-/// `5h` and `7d` are the two the sidecar sends today (`sidecars/quota/reading/reading.go`), and the
-/// shape — a count and a unit — is read generically so that a third window a later sidecar invents
-/// is understood rather than silently mishandled. A name this build cannot read answers `None`, and
-/// every caller treats that as "do not act on a length I had to guess".
+/// `5h` and `7d` are the two the sidecar sends (`sidecars/quota/reading/reading.go`), and the
+/// shape — a count and a unit — is read generically so that a further window is understood rather
+/// than silently mishandled. A name this build cannot read answers `None`, and every caller treats
+/// that as "do not act on a length I had to guess".
 ///
 /// Hours and days, and deliberately not minutes. `m` is the one unit where guessing is wrong in the
 /// expensive direction: a provider that writes `1m` for a MONTHLY window would have its claim
-/// expire after sixty seconds and ping once a poll for thirty days — the exact failure
-/// `quota_warnings` exists to prevent, arriving through the rule written to prevent another one.
-/// An unreadable name costs silence; a misread one costs a ping a minute.
+/// expire after sixty seconds and ping once a poll for thirty days. An unreadable name costs
+/// silence; a misread one costs a ping a minute.
 ///
 /// **Nothing here may panic on a name it dislikes.** The string is whatever the sidecar put in its
 /// JSON and it reaches this function inside the `GET /quota` handler, so `split_at` on a byte index
@@ -1038,9 +1029,8 @@ fn window_length(window_name: &str) -> Option<chrono::Duration> {
 ///
 /// **A claim older than its own window has outlived the window it was made for.** This is what
 /// keeps a reset-less window from being silenced for ever. `resets_at` is genuinely absent
-/// sometimes — the capture of 2026-09-19 had one, and the Claude sidecar has a fixture of it — and
-/// with only the first rule such a window would warn once in the lifetime of the database and never
-/// again.
+/// sometimes — the Claude sidecar has a fixture of it — and with only the first rule such a window
+/// would warn once in the lifetime of the database and never again.
 ///
 /// **The second rule is the FALLBACK for the first, not a second opinion on top of it.** Two
 /// readable reset instants settle the question by themselves — the window either rolled or it did
@@ -1049,7 +1039,7 @@ fn window_length(window_name: &str) -> Option<chrono::Duration> {
 /// `codex_test.go` guards against by pinning `resets_at` to epoch SECONDS) would be re-armed by the
 /// clock while its own instant says it never rolled. That is a duplicate ping inside a live window,
 /// which is the one thing this table exists to prevent. So age is consulted only when the instants
-/// cannot be compared, which is exactly the hole it was added to fill.
+/// cannot be compared.
 ///
 /// Either instant may be the missing one, and both directions land here on purpose: a claim written
 /// with a reset against a reading that arrives without one (the sidecar degraded), and a claim
@@ -1129,10 +1119,10 @@ async fn claim_the_right_to_warn(
 /// out, which is what the tests assert and what a caller may log.
 ///
 /// **Only measured and only current readings warn — it fails open, in the direction of silence**
-/// (design D3/D9/G4). Unmeasured carries no number; outdated carries one about a period that has
+/// Unmeasured carries no number; outdated carries one about a period that has
 /// ended. Both are the same mistake seen twice: a warning is an interruption, and interrupting
-/// somebody with a figure that was never true costs more than the warning was worth. The brake in
-/// the brake reads the same two guards for a heavier reason.
+/// somebody with a figure that was never true costs more than the warning was worth. The brake
+/// reads the same two guards for a heavier reason.
 pub async fn warn(
     pool: &SqlitePool,
     providers: &[Provider],
@@ -1158,13 +1148,12 @@ pub async fn warn(
             let Some(threshold) = crossed_threshold(window.used_fraction, already) else {
                 continue;
             };
-            // The claim and the line it authorises, or neither. `feed::append_on` exists for
-            // exactly this ("a writer that must be atomic with its feed entry"), and without it the
-            // two are a trade: claim first and a failed write loses the crossing for good, because
-            // the claim is already committed and the next poll reads it as said; speak first and a
-            // crash between the two says it twice. `token_efficiency.rs` has to live with that
-            // trade — it speaks through `notify::deliver_or_defer`, which cannot be folded into a
-            // transaction — and this module copied its shape before noticing it does not have to.
+            // The claim and the line it authorises, or neither, via `feed::append_on` ("a writer
+            // that must be atomic with its feed entry"). Otherwise it is a trade: claim first and a
+            // failed write loses the crossing for good, because the next poll reads it as said;
+            // speak first and a crash between the two says it twice. `token_efficiency.rs` has to
+            // live with that trade — it speaks through `notify::deliver_or_defer`, which cannot be
+            // folded into a transaction.
             let mut claiming = pool.begin().await?;
             if !claim_the_right_to_warn(
                 &mut claiming,
@@ -1192,12 +1181,10 @@ pub async fn warn(
             // Global scope: a quota is the machine's, not a project's — the burn came from every
             // project at once, so filing it under one would hide it from the others.
             //
-            // Logged rather than propagated, which is the same choice `token_efficiency.rs` makes
-            // beside its own claim: a `?` here would abandon every remaining provider and window in
-            // this round — in practice the second provider and the `7d` window — over one failed
-            // write. What is NOT the same is what the failure costs. The transaction is dropped
-            // unfinished, so the claim goes down with the line and the next poll finds the window
-            // still unannounced and tries again. Nothing is lost and nothing is said twice.
+            // Logged rather than propagated: a `?` here would abandon every remaining provider and
+            // window in this round over one failed write. The transaction is dropped unfinished, so
+            // the claim goes down with the line and the next poll finds the window still
+            // unannounced and tries again. Nothing is lost and nothing is said twice.
             if let Err(error) = crate::feed::append_on(
                 &mut claiming,
                 None,
@@ -1361,8 +1348,7 @@ mod tests {
         }]
     }
 
-    /// **The invariant the brake will be built on** (design D3), asserted here in phase 1 so that it
-    /// is already true — and already guarded — when phase 4 arrives to depend on it.
+    /// **The invariant the brake is built on**: an unmeasured reading never carries a usable number.
     ///
     /// An unmeasured reading carries no number, so any number found beside it is noise. The whole
     /// fidelity ladder exists so that a percentage nobody measured can never stop the owner's work,
@@ -1553,7 +1539,7 @@ mod tests {
         }]
     }
 
-    /// **A bad moment at the vendor degrades; it does not dash the ring** (design §5).
+    /// **A bad moment at the vendor degrades; it does not dash the ring**.
     ///
     /// A 429 or a 5xx reaches the núcleo as a perfectly reachable sidecar reporting an `unmeasured`
     /// provider. Serving that as-is emptied the Claude rings for one poll and filled them again on
@@ -1586,7 +1572,7 @@ mod tests {
         );
     }
 
-    /// **A credential failure stays unmeasured** (design D3 and §5's first row).
+    /// **A credential failure stays unmeasured**.
     ///
     /// "Sign in again in Claude Code" is something only the owner can do, and a stale-looking
     /// figure would read as the vendor having a slow day for as long as nobody noticed.
@@ -1664,7 +1650,7 @@ mod tests {
         );
     }
 
-    // ---- The warning (design D11) ----
+    // ---- The warning ----
 
     /// Well before the reset instant the helpers above carry, so a reading is fresh unless a test
     /// says otherwise.
@@ -1798,8 +1784,7 @@ mod tests {
     /// A window with no reset instant must not be silenced for the life of the database.
     ///
     /// With the window instance identified by its reset alone, a reset-less window warns once and
-    /// never again — and reset-less windows are real: the capture of 2026-09-19 carried one, and
-    /// the Claude sidecar has a fixture of it. The claim expires with the window's own length
+    /// never again — and reset-less windows are real: the Claude sidecar has a fixture of one. The claim expires with the window's own length
     /// instead, which is what its name carries.
     #[tokio::test]
     async fn a_reset_less_window_warns_again_once_its_own_length_has_passed() {
@@ -1844,7 +1829,7 @@ mod tests {
     /// A reset that disappears between readings costs silence, never a duplicate.
     ///
     /// The sidecar degrades: it answered with a reset instant, then answers without one (a real
-    /// answer — the capture of 2026-09-19 had one). The two instants can no longer be compared, so
+    /// answer). The two instants can no longer be compared, so
     /// the claim is decided by age, and the new window goes unannounced until the old claim outlives
     /// its own length. That wait is the price of not guessing, and it is paid in the direction this
     /// module errs in.
@@ -1938,7 +1923,7 @@ mod tests {
         assert!(!second, "a claim guarded on a row that has moved must lose");
     }
 
-    /// Fidelity first (design D3/G4): a reading nobody measured has no number to warn about.
+    /// Fidelity first: a reading nobody measured has no number to warn about.
     #[tokio::test]
     async fn an_unmeasured_reading_never_warns_however_high_the_number_beside_it() {
         let pool = pool().await;
@@ -1970,15 +1955,14 @@ mod tests {
     /// **Outdated is decided here, from the reset instant, and not only from the stored flag.**
     ///
     /// The flag is fixed at the moment of the reading and is not recomputed when the reset passes
-    /// (a known defect of phase 1, being fixed elsewhere). A warning that trusted the flag alone
+    /// (a known gap in the stored flag). A warning that trusted the flag alone
     /// would shout about a window that has since rolled over — and it would do it from a stored
     /// reading, hours after the figure stopped being true. So this module asks the only question
     /// that cannot go stale: has the reset instant passed?
     #[tokio::test]
     async fn a_window_whose_reset_has_passed_never_warns_whatever_the_flag_says() {
         let pool = pool().await;
-        // `stale: false`, and the reset instant is in the past: exactly the shape the phase 1
-        // defect produces.
+        // `stale: false`, and the reset instant is in the past: the shape a frozen flag produces.
         let providers = measured(0.99);
         let after_the_reset = chrono::DateTime::parse_from_rfc3339("2026-09-19T17:00:00+00:00")
             .unwrap()
@@ -1991,8 +1975,7 @@ mod tests {
         );
     }
 
-    /// A window with no reset at all is measured and warnable — the 2026-09-19 capture carried
-    /// one. Absence of a reset is not evidence that the reading is old.
+    /// A window with no reset at all is measured and warnable. Absence of a reset is not evidence that the reading is old.
     #[tokio::test]
     async fn a_window_without_a_reset_instant_still_warns() {
         let pool = pool().await;
@@ -2008,7 +1991,7 @@ mod tests {
         );
     }
 
-    /// The line the owner reads has to say which brake is talking (design D9, obligation (a)):
+    /// The line the owner reads has to say which brake is talking:
     /// budget and quota are two different ceilings, and "why did this stop" is unanswerable if the
     /// two sound alike.
     #[tokio::test]
@@ -2079,12 +2062,12 @@ mod tests {
 
     /// A figure served because the vendor said no is never a reason to interrupt anybody.
     ///
-    /// The seam the two phases meet at, and the one neither of them could test alone. A rate-limited
+    /// The seam between degrading and warning, which neither could test alone. A rate-limited
     /// provider is degraded to its last good windows, which keep the fidelity they were stored with
     /// — `official`, the highest rung of the ladder — and are marked `stale`. So by the time `warn`
     /// sees it, the one thing standing between an hours-old 99% and the owner's phone is
     /// [`is_outdated`] reading that flag. Fidelity alone would have let it through, which is exactly
-    /// the warning `degrade_to_last_good` leaves for phase 4's brake.
+    /// the warning `degrade_to_last_good` leaves for the brake.
     #[tokio::test]
     async fn a_degraded_provider_is_drawn_and_never_announced() {
         let pool = pool().await;

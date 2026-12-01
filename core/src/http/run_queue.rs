@@ -5,10 +5,7 @@ use super::*;
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/feed", get(get_feed))
-        // Beside `/feed` and not a parameter on it: `/feed` answers the Telegram sidecar's newest-50
-        // listing, and a window of a day oldest-first is a different question with a different
-        // shape. Folding it in would put that listing one query-string typo away from a 5000-row
-        // answer.
+        // Not a parameter on `/feed`, which answers the Telegram sidecar's newest-50 listing.
         .route("/feed/timeline", get(get_feed_timeline))
         .route("/feed/seen", get(get_feed_seen).post(post_feed_seen))
         .route(
@@ -20,14 +17,11 @@ pub(super) fn routes() -> Router<AppState> {
         // The literal path coexists with `/runs/{id}`; static segments win in matchit.
         .route("/runs/awaiting-approval", get(list_awaiting_approval_runs))
         .route("/runs/{id}", get(get_run))
-        // Beside the run it belongs to. Reads no table: the tail lives in `AppState`, because
-        // `run_events` is not written until the run ends and there is nothing durable to read while
-        // the thing is actually happening.
+        // Reads no table: the tail lives in `AppState`, since `run_events` is only written when the
+        // run ends.
         .route("/runs/{id}/tail", get(crate::execution::runs::get_run_tail))
-        // Why it stopped, not how it is doing: reads the run row plus, for a `gate` or `timeout`
-        // kind only, the `shadow_decisions` leading up to it (spec
-        // `<state_dir>/specs/2026-08-29-porque-parou-design.md` §4, §7). Read-only front to back —
-        // see `run_stop.rs`.
+        // Why it stopped: the run row plus, for a `gate` or `timeout` kind only, the preceding
+        // `shadow_decisions`. Read-only; see `run_stop.rs`.
         .route("/runs/{id}/stop", get(crate::execution::runs::get_run_stop))
         .route("/runs/{id}/knowledge", get(get_run_knowledge))
         .route("/runs/{id}/cancel", post(cancel_run))
@@ -39,33 +33,21 @@ pub(super) fn routes() -> Router<AppState> {
             "/vcs/requests",
             post(submit_vcs_request).get(list_vcs_requests),
         )
-        // Beside `/vcs/requests` because it admits one, and apart from it because the caller knows
-        // something different: a worktree knows where it is standing and nothing else, while
-        // `/vcs/requests` is for a caller that already names a project and an operation.
+        // Apart from `/vcs/requests` because a worktree knows only where it stands, not a project.
         .route("/vcs/land", post(land_worktree))
-        // Two spellings of one read, separated only by how long the caller is willing to hold the
-        // line. `/wait` blocks up to `vcs::DEFAULT_WAIT`; the bare route is the same read with a
-        // zero deadline, which `wait_for` answers from its first look at the row.
+        // One read: `/wait` blocks up to `vcs::DEFAULT_WAIT`, the bare route uses a zero deadline.
         .route("/vcs/requests/{id}", get(get_vcs_request))
         .route("/vcs/requests/{id}/wait", get(wait_vcs_request))
         .route("/vcs/requests/{id}/dismiss", post(post_vcs_request_dismiss))
         .route("/vcs/requests/{id}/approve", post(post_vcs_request_approve))
         .route("/vcs/requests/{id}/refuse", post(post_vcs_request_refuse))
         .route("/vcs/requests/{id}/cancel", post(post_vcs_request_cancel))
-        // The catalogue `POST /projects/{id}/git-ops` validates against, read out loud — the git
-        // twin of the route above.
+        // The catalogue `POST /projects/{id}/git-ops` validates against. No project id: the answer is
+        // `vcs::GIT_OP_KINDS`, compiled in.
         //
-        // **No project id, for the same reason and more completely.** `declarable_github_ops` still
-        // intersects two compiled ceilings against a bigger catalogue; `vcs::GIT_OP_KINDS` IS the
-        // catalogue, so `vcs::declarable_git_ops` has nothing project-shaped to consult at all — the
-        // answer is compiled in, identical for every project on the roster, today and until this
-        // binary changes.
-        //
-        // **In no scope table, for `/github/declarable-ops`' reason:** the response is a function of
-        // the binary and discloses no project's configuration, so the grant would buy nobody
-        // anything — the caller who needs it is the shell, which already holds the control token,
-        // and the three routes it exists to explain are themselves in no table.
-        // `the_declarable_ops_catalogue_is_in_no_scope_table` covers both routes together.
+        // In no scope table, for `/github/declarable-ops`' reason: it discloses no project's
+        // configuration and the shell holds the control token. Pinned together with that route by
+        // `the_declarable_ops_catalogue_is_in_no_scope_table`.
         .route("/vcs/declarable-ops", get(get_declarable_git_ops))
         .route("/worktrees/{run_id}/release", post(post_worktree_release))
         .route("/runs/{id}/judge-verdicts", get(get_judge_opinions_of_run))
@@ -84,8 +66,7 @@ pub(super) struct FeedQuery {
 
 #[derive(Deserialize)]
 pub(super) struct FeedTimelineQuery {
-    /// Required, and an `Option` only so a missing one is this handler's 400 rather than the
-    /// extractor's — the same answer, reached through the one place that explains it.
+    /// Required; an `Option` only so a missing one is this handler's 400.
     pub(super) since: Option<String>,
     pub(super) until: Option<String>,
     pub(super) after_id: Option<i64>,
@@ -105,10 +86,7 @@ pub(super) struct RunsQuery {
     pub(super) since: Option<String>,
     pub(super) until: Option<String>,
     pub(super) limit: Option<String>,
-    /// Only the runs still holding a slot. `status` takes one exact value and a slot-holding run is
-    /// `running` *or* `awaiting_approval`, so this is not something the existing filter can express.
-    ///
-    /// Absent, the answer is byte for byte today's — which is what leaves the Runs tab as it is.
+    /// Only the runs still holding a slot (`running` or `awaiting_approval`), which `status` cannot express.
     pub(super) live: Option<bool>,
     /// Only one conversation's turns.
     pub(super) chat_id: Option<String>,
@@ -116,8 +94,7 @@ pub(super) struct RunsQuery {
     pub(super) group: Option<String>,
     /// `hide` leaves conversation turns out; `show`, or absent, keeps them. Anything else is a 400.
     pub(super) chat_turns: Option<String>,
-    /// Keyset cursor: the id of the last row of the page already shown; the answer is the page
-    /// older than it. Absent, the newest page, as before the cursor existed.
+    /// Keyset cursor: the id of the last row already shown; the answer is the page older than it.
     pub(super) before: Option<i64>,
     /// Another machine's runs, from the central's replica; absent, blank or this machine's own id
     /// is the native list.
@@ -126,15 +103,8 @@ pub(super) struct RunsQuery {
 
 /// Every operation the shared git queue performs, and whether a project may declare it.
 ///
-/// **The git twin of `get_declarable_github_ops`, and simpler by exactly the gap `vcs::DeclarableGitOp`'s
-/// own doc names.** The GitHub catalogue has to serve operations the ceilings refuse, so a caller can
-/// draw them as facts rather than as controls; the git queue has no ceiling narrower than
-/// `GIT_OP_KINDS` to intersect, so `declarable_git_ops` returns everything it performs and every row
-/// comes back `declarable: true`. Nothing here computes a `half` either — every operation in this
-/// family is a write the queue performs the same way, never a read in force.
-///
-/// No project id, for the reason the route comment gives: the answer is compiled into `GIT_OP_KINDS`
-/// and is the same for every project on the roster.
+/// The git twin of `get_declarable_github_ops`, simpler because no ceiling is narrower than
+/// `GIT_OP_KINDS`: every row comes back `declarable: true` and none carries a `half`.
 pub(super) async fn get_declarable_git_ops() -> Json<Vec<vcs::DeclarableGitOp>> {
     Json(vcs::declarable_git_ops())
 }
@@ -164,10 +134,7 @@ pub(super) fn parse_search_limit(value: Option<String>) -> Result<i64, StatusCod
     }
 }
 
-/// A feed line plus the origin of the run it belongs to (F4 provenance).
-///
-/// `FeedEntry` lives in nucleos-base and stays untouched; the wrapper flattens it so every
-/// pre-existing key keeps its place and `origin` is one more key beside them.
+/// A feed line plus the origin of its run. Flattened so `FeedEntry`'s keys keep their place.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(super) struct FeedLine {
     #[serde(flatten)]
@@ -300,8 +267,7 @@ pub(super) async fn post_feed_seen(
     State(state): State<AppState>,
     Json(body): Json<FeedSeenRequest>,
 ) -> Result<Json<feed::Seen>, StatusCode> {
-    // Refused rather than clamped to zero: no line has a negative id, so a caller sending one has
-    // mixed something up, and storing the nearest legal value would hide that from it.
+    // Refused rather than clamped: no line has a negative id.
     if body.through < 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -316,8 +282,7 @@ pub(super) async fn get_runs(
     Query(query): Query<RunsQuery>,
 ) -> Result<Json<Vec<runs::RunSearchResult>>, StatusCode> {
     let live = query.live == Some(true);
-    // One grouping exists. Anything else is refused, not ignored: a caller that asked for a
-    // grouping and got the flat list would read turns as conversations.
+    // Refused, not ignored: a flat list would be read as conversations.
     let group_by_chat = match query.group.as_deref() {
         None => false,
         Some("chat") => true,
@@ -328,9 +293,7 @@ pub(super) async fn get_runs(
         Some("hide") => true,
         Some(_) => return Err(StatusCode::BAD_REQUEST),
     };
-    // A live listing with no explicit limit inherits the ceiling of live listings, not search's 50.
-    // Without this the daemon would promise a shared constant and hand back the search window — and
-    // the client would be the only thing guaranteeing the number, which is no guarantee at all.
+    // A live listing with no explicit limit gets the live ceiling, not search's 50.
     let limit = if live && query.limit.is_none() {
         crate::execution::concurrency::LIVE_LIST_LIMIT
     } else {
@@ -364,15 +327,12 @@ pub(super) async fn get_runs(
 
 /// What a caller may say when asking the VCS queue for something.
 ///
-/// Two fields the queue needs are deliberately NOT here, and their absence is the security posture:
+/// Two fields are deliberately absent, as a security posture:
 ///
-/// - **`project_root`** is resolved by `vcs::resolve_repo`, together with the key the queue locks
-///   on, and the two can no longer be set apart from each other. A caller that could name the
-///   repository root could point the daemon's git at any directory the daemon can reach, which is
-///   the same reason `inspect.rs` "never resolves a root itself".
-/// - **`origin`** comes from the bearer token's scope. `hooks.rs` states the rule this follows: a
-///   value in the body is a claim the caller makes about itself, and here that claim decides whether
-///   a human still has to approve the operation — precisely the thing a caller must not choose.
+/// - **`project_root`** is resolved by `vcs::resolve_repo` together with the queue's lock key; a
+///   caller naming the root could point the daemon's git at any directory it can reach.
+/// - **`origin`** comes from the bearer token's scope: it decides whether a human still has to
+///   approve, so a caller must not choose it.
 #[derive(Deserialize)]
 pub(super) struct VcsRequestBody {
     pub(super) project_id: String,
@@ -381,35 +341,20 @@ pub(super) struct VcsRequestBody {
 
 /// Who the queue records as having asked, derived from the key that authenticated the call.
 ///
-/// **`Origin` decides whether a human still has to approve**, so the mapping is a security decision,
-/// not bookkeeping. `Human` and `Shell` skip approval; `Run` and `Job` do not.
+/// `Origin` decides whether a human still has to approve, so this mapping is a security decision:
+/// `Human` and `Shell` skip approval; `Run` and `Job` do not.
 ///
-/// `Control` → `Human` is the load-bearing arm, and it is also where the *autonomous* path lands —
-/// which is not obvious. An orchestrator turn is handed the control token (`assistant.rs`), and only
-/// orchestrator turns are given an `--mcp-config`, so when the MCP door opens its requests arrive as
-/// `Control`, not as `Run`. That is spec decision 6 working as intended: a turn acting on an order
-/// you just gave carries your approval. It is worth stating plainly because the `Run` arm below
-/// looks like the one that handles agents, and it is not.
+/// `Control` maps to `Human`, and that is where the autonomous path lands too: an orchestrator turn
+/// holds the control token and is the only turn given an `--mcp-config`, so its requests arrive as
+/// `Control`, not `Run`, carrying the approval of the order that started the turn.
 ///
-/// `ApiToken(Admin)` → `Human`, deliberately, and **not** `Shell`. In this repo "shell" means the
-/// Tauri desktop app — which holds the *control* token and therefore already maps to `Human` — so
-/// recording `shell` for a durable API key would put a word in the listing that names the one client
-/// that did not make the call. `Human` claims only what is true: a person minted this key on purpose
-/// and it carries their approval. Whether an unattended admin key *should* pre-approve a merge is a
-/// real question, and it belongs with the chunk that defines durable-key provenance rather than
-/// being settled by a name chosen here.
+/// `ApiToken(Admin)` maps to `Human`, not `Shell` (the desktop app, which already holds the control
+/// token): a person minted the key on purpose, so `Human` claims only what is true.
 ///
-/// `Run` cannot reach this route today — a run token opens exactly one route, the safety gate — but
-/// mapping it costs nothing and is what the MCP tools will need once a run can submit directly.
-/// `Service`, `TeamRun` and the lesser API levels are refused rather than guessed at: `permits`
-/// should already have turned them away, so a scope arriving here unaccounted for is a routing bug,
-/// and defaulting it would mean guessing about approval.
-///
-/// `TeamRun` is the sharpest of the three. A department has no `vcs::Origin` because it is not
-/// allowed to want one: queueing a merge is the act that makes work survive on a branch other
-/// people build on, and the teams design gives a department no authority to act at all. When that
-/// authority arrives it arrives as its own spec, with a value here chosen on purpose — which is
-/// exactly what a default would have taken away.
+/// `Run` cannot reach this route today (a run token opens only the safety gate). `Service`,
+/// `TeamRun` and the lesser API levels are refused rather than defaulted: `permits` should already
+/// have turned them away, and a default would mean guessing about approval. A department has no
+/// `vcs::Origin` because it has no authority to queue a merge.
 pub(super) fn vcs_origin(scope: &Scope) -> Result<vcs::Origin, StatusCode> {
     match scope {
         Scope::Control | Scope::ApiToken(ApiTokenLevel::Admin) => Ok(vcs::Origin::Human),
@@ -420,31 +365,13 @@ pub(super) fn vcs_origin(scope: &Scope) -> Result<vcs::Origin, StatusCode> {
     }
 }
 
-/// The one handler here that writes, and therefore the one that owes the cancellation question an
-/// answer.
-///
-/// It awaits on both sides of its one write, and the two sides fail differently. **Before** the
-/// insert it awaits git: `resolve_repo` runs a `rev-parse` under `git_exec::OPERATION_TIMEOUT`
-/// (300s), and a disconnect during it leaves nothing written at all — the safest of the outcomes
-/// here, and worth knowing for the other reason, that a pathological repository can hold this
-/// handler for five minutes rather than the moment an INSERT takes. **After** the insert it awaits
-/// the read that builds the ticket, so a client disconnecting there drops the future with the row
-/// already committed. That half is benign **today** and only today: what is left behind is a
-/// `queued` row that will still execute, appears in the listing, and holds no repository — the
-/// caller loses its reply, not its request. So `http::uncancellable` is not needed yet.
-///
-/// It stops being benign the moment submitting becomes two writes — the row plus an approval
-/// proposal, which is what the approval chunk adds. A disconnect between them would leave a request
-/// that can never be approved. Whoever writes that second write moves this through `uncancellable`
-/// at the same time.
+/// The body of `POST /vcs/land`.
 #[derive(serde::Deserialize)]
 pub(super) struct LandBody {
-    /// Anywhere inside the worktree that is asking. Resolved to its root, so a session standing
-    /// in a subdirectory asks the same question as one standing at the top.
+    /// Anywhere inside the asking worktree; resolved to its root.
     pub(super) cwd: String,
-    /// The branch this landing is for, when the caller named one. `None` — every caller until
-    /// 2026-09-03 — means the project's integration branch, and that has to keep being what an
-    /// absent field means: `--land` alone is the spelling almost every session uses.
+    /// The branch this landing is for. `None` means the project's integration branch, which is what
+    /// a bare `--land` sends.
     #[serde(default)]
     pub(super) target: Option<String>,
     /// The project owner's override of the task-claims gate. Sent by `nucleos-core --land` only when
@@ -455,34 +382,21 @@ pub(super) struct LandBody {
     pub(super) override_claimed: bool,
 }
 
-/// "I am finished — take this branch." The one request a worktree could not previously express.
+/// "I am finished — take this branch." Landing has no git spelling from inside a worktree, so it
+/// needs a door of its own.
 ///
-/// **A session can only ever have asked for merges INTO its own branch**, because
-/// `merge_from_command` takes the target from the worktree it is standing in and there is no other
-/// branch it could name. The reverse — landing the work — has no git spelling from inside the
-/// worktree at all: you would have to check out the integration branch, which is the isolation
-/// violation a worktree session must not commit, and which its harness blocks outright. So this is
-/// not a command to be intercepted; it is a request, and it needed a door of its own.
+/// Asking is authorisation, not scheduling: the session's completion is the decision, so the row
+/// enters `queued` rather than `awaiting_approval`. The queue keeps WHEN: one operation per
+/// repository, in order. The merge is computed fresh at execution, so a diverged or conflicting
+/// branch aborts before publishing and the row records `failed`.
 ///
-/// **Asking is authorisation; it is not scheduling.** The session's own completion is the decision
-/// that the work is ready — a person commanding it, or the agent when it has finished — so the row
-/// enters `queued` rather than `awaiting_approval`, and no second approval is invented for a
-/// judgement that has already been made. What stays with the queue is WHEN, which is the part a
-/// session cannot know: one operation per repository, in order, against a repository that may have
-/// moved since the asking.
+/// The target is `land::integration_branch` unless the caller named one the project admits, and is
+/// never read off a worktree's HEAD. This handler only resolves who is asking (cwd to worktree
+/// root, branch and repository) and hands the rest to `land.rs`.
 ///
-/// **Re-evaluation is not added here because it is already how the queue works.** The merge is
-/// computed fresh in the integration worktree at the moment of execution, not at the moment of
-/// asking, so a branch that has diverged or a merge that has come to conflict aborts before
-/// publishing and the row records `failed` with git's own output. A request that can no longer land
-/// says so and stops, which is the behaviour wanted rather than a new mechanism.
-///
-/// The target is `land::integration_branch` — declared once per project — unless the caller named
-/// one this project admits, and in neither case is it read off any worktree's HEAD, which is the
-/// defect `land.rs` exists to prevent. This handler no longer decides that, or anything else about
-/// what the landing means: it resolves *who is asking* (a `cwd`, turned into a worktree root, a
-/// branch and a repository) and hands the rest to `land.rs`. Design decision #8 — the ~60 lines
-/// this used to carry moved to the module that now owns them.
+/// Awaits on both sides of its one write: a disconnect before the insert (git `rev-parse` under
+/// `git_exec::OPERATION_TIMEOUT`) writes nothing, and one after leaves a `queued` row that still
+/// executes, so `uncancellable` is not needed yet. Whoever adds a second write must use it.
 pub(super) async fn land_worktree(
     State(state): State<AppState>,
     Json(body): Json<LandBody>,
@@ -558,8 +472,7 @@ pub(super) async fn submit_vcs_request(
 ) -> Result<axum::response::Response, axum::response::Response> {
     let origin = vcs_origin(&scope).map_err(IntoResponse::into_response)?;
     let is_discard = matches!(body.operation, vcs::Op::Discard { .. });
-    // A push is accepted only from the owner's top-level session: the owner's control / admin
-    // token. A run (or anything else that reaches this route) is refused with who may.
+    // A push is accepted only with the control or admin token; anything else is refused.
     if matches!(body.operation, vcs::Op::Push { .. })
         && !matches!(
             scope,
@@ -587,9 +500,8 @@ pub(super) async fn submit_vcs_request(
     Ok(Json(discard_reply(&pool, ticket).await).into_response())
 }
 
-/// A discard is answered with what it did, not just a ticket: the caller needs the snapshot ref to
-/// recover from. Waits like `/vcs/requests/{id}/wait`, then reads the result the executor left in
-/// `output_tail`. Read-only, so a client that disconnects while waiting costs nothing.
+/// A discard is answered with what it did (the snapshot ref to recover from), read from the
+/// executor's `output_tail` after waiting as `/vcs/requests/{id}/wait` does.
 async fn discard_reply(pool: &sqlx::SqlitePool, ticket: vcs::Ticket) -> serde_json::Value {
     let ticket = vcs::wait_for(pool, ticket.id, vcs::DEFAULT_WAIT)
         .await
@@ -621,11 +533,9 @@ async fn discard_reply(pool: &sqlx::SqlitePool, ticket: vcs::Ticket) -> serde_js
     reply
 }
 
-/// A rebase's `worktree` is the requester's own checkout, stamped by the session hook
-/// (`hooks::session_git`), which submits through `vcs::submit` and never through this route. A value
-/// arriving here is a claim the caller makes about itself, and the executor trusts that field to
-/// rewrite a checked-out branch under the `rebase-own-worktree` grant — so it is dropped, and the
-/// rebase is judged as if asked from nowhere in particular (blocked while a worktree holds it).
+/// A rebase's `worktree` is stamped by the session hook (`hooks::session_git`), never by this
+/// route. A client-supplied value is a self-claim the executor would trust under the
+/// `rebase-own-worktree` grant, so it is dropped and the rebase is judged as asked from nowhere.
 fn forget_client_worktree(operation: &mut vcs::Op) {
     if let vcs::Op::Rebase { worktree, .. } = operation {
         *worktree = None;
@@ -670,9 +580,7 @@ async fn submit_vcs_request_inner(
         .await
         .map_err(|error| match error {
             vcs::ResolveError::UnknownProject => StatusCode::NOT_FOUND,
-            // The caller named a project that exists; what is wrong is the root this daemon has
-            // recorded for it. 422 rather than 400 or 500: the request was well-formed and the
-            // daemon is working, but the state it would act on is not a repository.
+            // 422: the request was well-formed, but the recorded root is not a repository.
             vcs::ResolveError::NotARepository(reason) => {
                 tracing::warn!(project_id = %body.project_id, %reason, "vcs: project root is not a repository");
                 StatusCode::UNPROCESSABLE_ENTITY
@@ -688,8 +596,7 @@ async fn submit_vcs_request_inner(
             tracing::warn!(%error, "submitting a vcs request failed");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    // Answered with a zero deadline rather than a bare id: the caller gets the same shape back from
-    // submitting as from asking later, so nothing has to special-case the first reply.
+    // A zero deadline, so submitting and asking later return the same shape.
     vcs_ticket(&state, id, std::time::Duration::ZERO).await
 }
 
@@ -727,10 +634,8 @@ pub(super) async fn list_vcs_requests(
 
 /// Blocks up to `vcs::DEFAULT_WAIT`, then hands back whatever the ticket says.
 ///
-/// Deliberately NOT wrapped in `uncancellable`: this handler only ever reads, so a client that
-/// disconnects mid-wait costs a dropped `SELECT` loop and nothing else. The rule it must keep
-/// obeying is the other one — `vcs::drain_once` executes git and must never be awaited from a
-/// handler, because a disconnect there would strand a claimed row and jam the repository.
+/// Not wrapped in `uncancellable`: it only reads. `vcs::drain_once` executes git and must never be
+/// awaited from a handler, since a disconnect would strand a claimed row and jam the repository.
 pub(super) async fn wait_vcs_request(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -769,22 +674,17 @@ pub(super) struct RunMessageRequest {
 
 /// Delivers one mid-run turn to a live run that asked to be steerable.
 ///
-/// Every condition is read from the run's own recorded facts, never from `run_messages` holding a
-/// sender for it. A channel there says a process is listening; it does not say this run was ever
-/// meant to be spoken to, and treating the two as the same thing would make the barrier below
-/// depend on cleanup timing rather than on a decision anyone made.
+/// Every condition is read from the run's recorded facts, not from `run_messages` holding a sender,
+/// so the barrier does not depend on cleanup timing.
 ///
-/// The message is queued, not delivered: the run reads it when it next reads stdin, which is why this
-/// answers 202 rather than 200. What is guaranteed by the time it returns is that the text reached
-/// the run's own channel and nothing else's.
+/// The message is queued, not delivered (202): the run reads it at its next stdin read.
 pub(super) async fn post_run_message(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     headers: axum::http::HeaderMap,
     Json(body): Json<RunMessageRequest>,
 ) -> Result<StatusCode, StatusCode> {
-    // There is no per-message column: the run keeps the origin it was created with. A voice
-    // message is only logged, so the spoken instruction can be told apart in the daemon log.
+    // No per-message origin column: a voice message is only logged.
     if headers
         .get(runs::ORIGIN_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -810,21 +710,17 @@ pub(super) async fn post_run_message(
         return Err(StatusCode::NOT_FOUND);
     };
 
-    // Opting in is what gives the CLI a stdin at all. A run without it has no channel to reach, so
-    // the answer is no rather than text buffered for a process that will never read it.
+    // Only a run that opted in has a stdin to reach.
     if steerable == 0 {
         return Err(StatusCode::CONFLICT);
     }
-    // A finished run has no process left to tell. Accepting anyway would record an instruction
-    // against a transcript that ended before it arrived, which reads afterwards as something the run
-    // was told and ignored.
+    // A finished run has no process left to tell.
     if status != "running" {
         return Err(StatusCode::CONFLICT);
     }
-    // Spec §5.5 from the other side. The pillar's premise is that text a stranger wrote never meets a
-    // tool; steering adds a second author to a live session, and the one session that must never gain
-    // an author is the one already holding a stranger's words. Kept as two questions — where the run
-    // came from, and what it may touch — because they coincide only while there is one toolless mode.
+    // Steering adds a second author to a live session, and a session already holding a stranger's
+    // words (email triage) must never gain one. Two checks, since they coincide only while there is
+    // one toolless mode.
     if mode == crate::integrations::email::TRIAGE_MODE {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -836,10 +732,7 @@ pub(super) async fn post_run_message(
     let Some(sender) = sender else {
         return Err(StatusCode::CONFLICT);
     };
-    // Raw text, and no pictures: framing a turn as a `stream-json` line is `runner.rs`'s job,
-    // because knowing the CLI's wire format is what that module is for, and a second copy of that
-    // shape here would drift the day the format does. This route takes a message and nothing else —
-    // the door that carries pictures is a conversation's, not a run's.
+    // Raw text, no pictures: `runner.rs` frames the `stream-json` line.
     sender
         .send(crate::execution::runner::LaterTurn {
             text: body.message,
@@ -851,25 +744,14 @@ pub(super) async fn post_run_message(
     Ok(StatusCode::ACCEPTED)
 }
 
-/// Says that the turn just sent was the last one, and is what lets a steerable run end at all.
+/// Says the turn just sent was the last one: closing the channel gives a steerable run
+/// (`--input-format stream-json`) its stdin EOF so it ends normally instead of timing out.
 ///
-/// A run launched with `--input-format stream-json` reads turns until stdin closes, and the daemon
-/// holds that stdin open for as long as it holds the run's sender. Without a way to let go of it,
-/// such a run could only stop by going silent long enough to trip its progress deadline — and be
-/// recorded `timed_out`, a failure status, for having been left listening. Closing the channel gives
-/// the CLI its EOF, so the turn ends the way an ordinary run's does and the run is recorded on what
-/// it actually did.
+/// DELETE and idempotent: 204 for any run that exists, whether or not it was listening, since a
+/// closed channel is the requested state and also what a just-finished run looks like.
 ///
-/// DELETE, and idempotent with it: a channel that is already closed is the state the caller asked
-/// for, not a conflict. It answers 204 for any run that exists, whether or not that run was ever
-/// listening, because "no such channel" is also what a run that finished a moment ago looks like —
-/// and a caller that had to tell those two apart would be handling a race instead of ending a
-/// conversation.
-///
-/// No steering barrier here, deliberately, and it does not narrow the one on `post_run_message`.
-/// That barrier exists because steering ADDS an author to a live session; this takes nothing from
-/// the caller and puts nothing in the run's context. The only thing it can do is end a conversation,
-/// and there is no run for which ending one is the unsafe direction.
+/// No steering barrier, deliberately: it adds nothing to the run's context and ending a
+/// conversation is never the unsafe direction.
 pub(super) async fn delete_run_message(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -907,9 +789,8 @@ pub(super) async fn post_vcs_request_dismiss(
     }
 }
 
-/// The owner approves the test map change a paused merge carries (spec 2026-10-05 §3.4): 204,
-/// 404 for an unknown id, 409 for a row that is not waiting for the owner. Admin-only by
-/// default-deny, like `/dismiss`.
+/// The owner approves the test map change a paused merge carries: 204, 404 for an unknown id, 409
+/// for a row not waiting for the owner. Admin-only by default-deny, like `/dismiss`.
 pub(super) async fn post_vcs_request_approve(
     State(state): State<AppState>,
     Path(id): Path<i64>,

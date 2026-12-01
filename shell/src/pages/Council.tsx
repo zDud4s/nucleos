@@ -61,7 +61,7 @@ import {
 } from "../ui";
 import "./council.css";
 
-// Hovering the rail link warms the list, so the page paints from the cache on arrival (#7).
+// Hovering the rail link warms the list, so the page paints from the cache on arrival.
 registerPrefetcher("/council", (qc) =>
   qc.prefetchQuery({ queryKey: [...keys.council.all, "list"], queryFn: () => apiFetch<CouncilSummary[]>("/council"), staleTime: 10_000 }),
 );
@@ -72,16 +72,13 @@ registerPrefetcher("/council", (qc) =>
  * council replaces both, with a crumb back to the list above its header, so the
  * detail is read on its own.
  *
- * The detail is the same room, now in session: the chairs show who is thinking,
- * who is speaking and who has spoken, the dossier beside it opens whatever is
- * pointed at (and follows whoever speaks until a click pins it), and the line
- * of phases under it goes back to how the room stood at each one. The
- * deliberation's columns stay available, shut, under "Case record".
+ * The detail is the same room in session: the chairs show who is thinking, speaking and has spoken,
+ * the dossier follows whoever speaks until a click pins it, and the line of phases goes back to
+ * how the room stood at each one. The deliberation's columns stay shut under "Case record".
  *
- * Progress is told as a round and a phase — "round 1 · critique" — because a
- * council runs as many critique rounds as it was asked for, and a fixed
- * "phase N of M" counter has no meaning over rounds. How many rounds there are
- * is the council's own fact (`rounds`), never this page's assumption.
+ * Progress is told as a round and a phase ("round 1 · critique"), because a fixed "phase N of M"
+ * counter has no meaning over rounds. The round count is the council's own fact (`rounds`), never
+ * this page's assumption.
  */
 export function Council() {
   const params = useParams({ strict: false }) as { councilId?: string };
@@ -92,7 +89,7 @@ export function Council() {
   const stale = councils.isError && councils.data !== undefined;
   const navigate = useNavigate();
 
-  // Palette actions (#3/#4): start a new council, and jump to one that is still deliberating.
+  // Palette actions: start a new council, and jump to one that is still deliberating.
   const paletteGroup = useMemo(
     () => ({ id: "council", heading: "Council", items: [
       {
@@ -215,8 +212,7 @@ function CourtSetup() {
   // `null` = untouched: the room is derived from the config on every render, so a
   // config that answers after mount still seats its roster. The first edit
   // materialises it. An untouched room asks the daemon for `{ question }` and
-  // nothing else — the request this page made for its entire life before the
-  // room existed — and asks for neither catalogue: they are read only once a
+  // nothing else, and asks for neither catalogue: they are read only once a
   // chair or the bench is chosen.
   const [edited, setEdited] = useState<CourtDraft | null>(() => {
     const offered = peekDraft();
@@ -249,7 +245,7 @@ function CourtSetup() {
   // The button and ctrl+enter share this path, so the keyboard can never send
   // what the disabled button would have refused.
   // One key per Convene intent: a retry after a failure reuses it so the daemon can join the first
-  // attempt instead of opening a twin; success mints a fresh one next time (#19).
+  // attempt instead of opening a twin; success mints a fresh one next time.
   const intentKey = useRef<string | null>(null);
   const submit = () => {
     if (disabled) return;
@@ -343,7 +339,7 @@ function ConveneRefusal({ error }: { error: unknown }) {
 const LIST_CAP = 5;
 
 function CouncilList({ rows, answered }: { rows: CouncilSummary[]; answered: boolean }) {
-  // M1: no skeleton for a read that lands inside the delay.
+  // No skeleton for a read that lands inside the delay.
   const showSkeleton = useDelayedLoading(!answered);
   const [all, setAll] = useState(false);
   if (answered && rows.length === 0) return null;

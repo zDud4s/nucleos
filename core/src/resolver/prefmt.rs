@@ -1,7 +1,6 @@
 //! Formats a resolution before its gate can see it.
 //!
-//! A merge resolution is gated, and a rustfmt-only red (run #24186: one wrapped `assert_eq!` in
-//! `core/src/work_nodes.rs`) is deterministic and fixable, so it must never fail a resolution. Before
+//! A merge resolution is gated, and a rustfmt-only red (one wrapped `assert_eq!`, say) is deterministic and fixable, so it must never fail a resolution. Before
 //! the gate is (re)run, the daemon formats the crates the merge touched, through `scripts/heavy.py`,
 //! and commits the result on the resolution's branch. The agent is not involved.
 //!

@@ -9,8 +9,8 @@ pub(super) async fn append_run_events(pool: &sqlx::SqlitePool, run_id: i64, stdo
     append_run_events_in_batches(&writes, run_id, stdout, RUN_EVENT_BATCH).await;
 }
 
-/// Rows per transaction: one write-lock hold and one fsync per batch, not per stdout line, while
-/// no single hold grows with the length of the run.
+/// Rows per transaction: one write-lock hold and one fsync per batch, not per stdout line, while no
+/// single hold grows with the length of the run.
 const RUN_EVENT_BATCH: usize = 500;
 
 /// Writes the events `batch` rows per transaction and returns how many transactions it committed.
@@ -57,11 +57,8 @@ async fn insert_run_event(
             .unwrap_or_else(|| "unknown".to_owned());
 
         // Observability must stay best-effort: a missing or temporarily unavailable history table
-        // cannot turn successfully completed work into a failed run.
-        //
-        // A seq the run already has is skipped, not appended again: a cancel that lands while the
-        // gate runs finds `stdout` still NULL and records the cut stream, after this body already
-        // appended the same events — every row of the trajectory twice, before this guard.
+        // cannot turn successfully completed work into a failed run. A seq the run already has is
+        // skipped, so a cancel racing the gate cannot append the same events twice.
         let _ = sqlx::query(
             "INSERT INTO run_events (run_id, seq, kind, payload, created_at)
              SELECT ?, ?, ?, ?, ?
@@ -79,19 +76,13 @@ async fn insert_run_event(
     }
 }
 
-/// How often a LIVE run's context fill is copied from the stream mirror into its row.
-///
-/// Throttled on purpose. The mirror is rewritten on every streamed line — many per second — and the
-/// number is only ever read by a human or by the handoff check, neither of which needs line
-/// resolution. A period plus a change check bounds this to at most one small UPDATE per run per
-/// period, and to zero for a run that is thinking rather than emitting.
+/// How often a LIVE run's context fill is copied from the stream mirror into its row. Throttled: the
+/// mirror is rewritten on every streamed line and the number needs no line resolution.
 const CONTEXT_FILL_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Aborts the task it names when whatever owns it is dropped.
-///
-/// The run body is left by more paths than it returns from: the wall clock drops its future and
-/// `finalize_termination` aborts it, and neither runs a statement placed after the await. A guard is
-/// the only cleanup that fires on all of them — the same reason `Registration` is one.
+/// Aborts the task it names when whatever owns it is dropped. The run body is left by more paths
+/// than it returns from: the wall clock drops its future and `finalize_termination` aborts it, and
+/// neither runs a statement placed after the await.
 pub struct AbortOnDrop(tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
@@ -101,19 +92,9 @@ impl Drop for AbortOnDrop {
 }
 
 /// Mirrors a live run's context fill into `runs.context_fill`, and the fullest it has been into
-/// `runs.context_peak`, until the returned guard is dropped.
-///
-/// The number was measured from the stream all along, but it only ever reached the database in the
-/// terminal UPDATE — so `GET /runs/{id}` answered `context_fill: null` for the entire life of every
-/// run, which is exactly when someone deciding whether to steer or to hand off wants to read it.
-///
-/// Written through to the row rather than kept in an `AppState` map beside `run_handles`: a cancel
-/// aborts the run task and `finalize_termination` writes only a status, so an in-memory number would
-/// be dropped with the task and the killed run — the one most worth inspecting — would report
-/// nothing. A column already written outlives every one of those paths.
-///
-/// Compare-and-set on `status = 'running'` because this task is not the only writer: a tick that
-/// lands after the terminal UPDATE must not put a stale number back onto a finished run.
+/// `runs.context_peak`, until the returned guard is dropped. Written through to the row (not an
+/// in-memory map) so an aborted run keeps its number; compare-and-set on `status = 'running'` so a
+/// late tick cannot put a stale number onto a finished run.
 pub fn mirror_context_fill(
     pool: &sqlx::SqlitePool,
     id: i64,
@@ -132,10 +113,7 @@ pub fn mirror_context_fill(
                 let current = context_fill.lock().map(|fill| *fill).unwrap_or(None);
                 let Some(now) = current else { continue };
                 peak = Some(peak.map_or(now, |seen: i64| seen.max(now)));
-                // The short-circuit was `current == persisted`, and that was right with one column.
-                // With two, "nothing changed" means both agree: the fill can fall on a compaction
-                // while the peak stands still, and the peak can rise on a tick where the fill did
-                // not move.
+                // Nothing changed only when both the fill and the peak agree with what was written.
                 if current == persisted && peak == persisted_peak {
                     continue;
                 }
@@ -159,21 +137,16 @@ pub fn mirror_context_fill(
     )
 }
 
-/// The fullest this stream ever got.
-///
-/// Named rather than folded at each call site because there are four of them now — two terminal
-/// writes here and two in `team.rs` — and four copies of a fold is four places to forget that the
-/// peak is not the last line.
+/// The fullest this stream ever got (the peak is not the last line).
 pub fn peak_of(stream: &str) -> Option<i64> {
     stream.lines().fold(None, |peak, line| {
         crate::execution::runner::context_peak_from_line(line, peak)
     })
 }
 
-/// The tool calls this stream made, as the JSON `runs.tools_used` stores.
-///
-/// An empty list is stored as `[]`, which says "used no tools". NULL stays reserved for "nobody
-/// asked" — the distinction `compacted` lost by being `NOT NULL DEFAULT 0`.
+/// The tool calls this stream made, as the JSON `runs.tools_used` stores. An empty list is stored
+/// as `[]`, which says "used no tools"; NULL means
+/// "nobody asked".
 pub fn tools_of(stream: &str) -> String {
     serde_json::to_string(&crate::execution::runner::live_from_stream(stream).did)
         .unwrap_or_else(|_| "[]".to_string())

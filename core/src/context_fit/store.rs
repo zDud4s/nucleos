@@ -31,7 +31,7 @@ const ASKING_WORDS: [&str; 8] = [
 // Thresholds
 // ---------------------------------------------------------------------------------------------
 
-/// The `context_fit` section of the `devtime` document, or the spec defaults.
+/// The `context_fit` section of the `devtime` document, or the defaults.
 pub fn thresholds() -> Thresholds {
     crate::settings::get_opt::<crate::config::DevtimeConfig>(&crate::settings::Scope::Machine)
         .map(|doc| doc.context_fit.clone())

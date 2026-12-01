@@ -1,5 +1,4 @@
-//! What the consumers of a finished (or running) stream ask of its normalised events (spec
-//! motor-por-contrato §6.4): the context fill, whether the CLI compacted, and whether the account
+//! What the consumers of a finished (or running) stream ask of its normalised events: the context fill, whether the CLI compacted, and whether the account
 //! was limited. Each reads `adapters::parse_line(engine, line)`, so a new engine's parser serves
 //! every consumer at once instead of each one carrying a `claude.or_else(codex)` chain.
 

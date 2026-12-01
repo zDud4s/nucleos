@@ -15,11 +15,8 @@ import { POLL, pollWhile } from "./poll";
  * Runs, as hooks: the index, one run in full, its live tail, and the five
  * writes a person can make to one.
  *
- * Every shape below was read off `core/src/execution/runs.rs` and the routes
- * `core/src/http.rs` mounts, field for field. Two of them differ from what the
- * old shell declared, and both differences are load-bearing — `successor_run_id`
- * exists and was never rendered, and the refusal codes are not the ones the old
- * comment claimed. They are documented where they are used rather than here.
+ * Every shape below mirrors `core/src/execution/runs.rs` and the routes
+ * `core/src/http.rs` mounts, field for field.
  */
 
 /**
@@ -73,9 +70,7 @@ export interface RunDetail {
    */
   steerable: boolean;
   /**
-   * The run that continued this one after a context handoff. Present in the
-   * núcleo and absent from the old shell's type, so the link the handoff
-   * records was reachable only by reading the database.
+   * The run that continued this one after a context handoff.
    */
   successor_run_id: number | null;
   /** The conversation this run is a turn of. */
@@ -90,20 +85,18 @@ export interface RunDetail {
    * tokenizer anywhere in this product. `core/src/prompt_budget.rs` holds the
    * ruler and the argument for it.
    *
-   * `null` for a run whose prompt this daemon did not author — the local model,
-   * the Codex CLI — and for every run launched before the column existed.
-   * Neither of those is a run that wrote nothing.
+   * `null` for a run whose prompt this daemon did not author (the local model,
+   * the Codex CLI) and for runs launched before the column existed. Neither
+   * is a run that wrote nothing.
    */
   authored_prompt_estimate: number | null;
   /**
    * Everything else in the prompt, as an estimate: the CLI's own.
    *
-   * **One residual, never a breakdown.** The CLI's system prompt, its built-in
-   * tool definitions, whatever it loaded from a CLAUDE.md and the conversation
-   * itself are all in this one number, undivided, because nothing the daemon
-   * receives separates them — and CLAUDE.md in particular is not something the
-   * daemon ever sends, so its size is not a thing this product can know. A
-   * field here claiming to split it out would be inventing the number.
+   * **One residual, never a breakdown.** The CLI's system prompt, built-in
+   * tool definitions, any CLAUDE.md it loaded and the conversation are in this
+   * one number, because nothing the daemon receives separates them. A field
+   * claiming to split it out would be inventing the number.
    *
    * `null` whenever either side is unknown, which includes every run that
    * reported no token usage at all.
@@ -295,8 +288,7 @@ export function runsQuery(filters: RunFilters, before?: number): string {
   if (fields.machine !== undefined) params.set("machine", fields.machine);
   params.set("limit", String(RUN_LIST_LIMIT));
   // The keyset cursor (`GET /runs?before=<id>`): the page older than run `id`
-  // in the daemon's own newest-first order. Absent on the first page, so that
-  // page's request is exactly the one it was before paging existed.
+  // in the daemon's own newest-first order. Absent on the first page.
   if (before !== undefined) params.set("before", String(before));
   return `?${params.toString()}`;
 }
@@ -322,11 +314,9 @@ export function runIsAlive(status: string): boolean {
 /**
  * The filtered index.
  *
- * `keepPreviousData` because this is a list: the filters are in the URL and a
- * keystroke in the text box changes the key, and a list that blanks between two
- * keys makes typing feel like the app breaking. The filters are *in* the key on
- * purpose — two filter sets are two answers, and sharing one entry between them
- * is exactly how a list ends up showing the previous filter's rows.
+ * `keepPreviousData` because a list that blanks between two keys makes typing in
+ * the filter box feel broken. The filters are *in* the key on purpose: sharing one
+ * entry between two filter sets shows the previous filter's rows.
  */
 export function useRuns(filters: RunFilters) {
   const path = `/runs${runsQuery(filters)}`;
@@ -530,14 +520,11 @@ export function useRunBriefing(id: number) {
 /**
  * Why this run stopped, for the block on the run page.
  *
- * **No poll of its own.** It rides the cadence the page is already keeping —
- * the same `alive` the tail is given — rather than choosing an interval here.
- * A second cadence on one page is two answers about one run arriving at
- * different moments, which is how a header and a panel end up disagreeing.
+ * **No poll of its own.** It rides the page's cadence (the same `alive` the tail
+ * is given); a second cadence makes a header and a panel disagree.
  *
- * A live run is still asked, and answers `kind: "running"`: "it has not
- * stopped" is a real answer to this question, and the block says so. Once the
- * run is over the report is immutable, so the poll stops with the page's.
+ * A live run is still asked, and answers `kind: "running"`. Once the run is over
+ * the report is immutable, so the poll stops with the page's.
  */
 export function useRunStop(id: number, alive: boolean) {
   return useQuery({

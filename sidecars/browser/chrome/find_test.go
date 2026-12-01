@@ -112,12 +112,10 @@ func TestProseIsSearchedByWhatItSaysAndNotByItsRole(t *testing.T) {
 
 // TestASearchDoesNotTurnTheRestOfThePageStale.
 //
-// The bug this guards is the one that makes a filter dangerous rather than merely narrow. Refs are
-// minted from what a snapshot collected, and `entry.refs` used to become exactly that — so a search
-// would have narrowed the session's whole idea of the page to the matches, and the very next act on
-// something an earlier snapshot showed would come back "not in the current snapshot; take a new
-// one". True about the reading, false about the page, and it would have sent the agent round a loop
-// where every fresh snapshot re-broke the refs it was taken to repair.
+// Guards against a filter that is dangerous rather than merely narrow: refs are minted from what a
+// snapshot collected, so a search must not narrow the session's idea of the page to the matches, or
+// the next act on something an earlier snapshot showed would come back "not in the current
+// snapshot" and every fresh snapshot would re-break the refs.
 func TestASearchDoesNotTurnTheRestOfThePageStale(t *testing.T) {
 	driver := &Driver{}
 	entry := newTestSession()

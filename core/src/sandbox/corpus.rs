@@ -1,4 +1,4 @@
-//! The D12 corpus: every owner-side table caller that touches a file the unit could have written
+//! The crossing corpus: every owner-side table caller that touches a file the unit could have written
 //! reads or writes it through the crossing, so a link planted in the unit's own tree is a
 //! refusal instead of a read or overwrite of something else.
 //!

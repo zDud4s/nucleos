@@ -7,12 +7,9 @@ pub(super) static BUSY_CHATS: LazyLock<Mutex<HashSet<String>>> =
 
 /// Owns a chat's one turn slot for as long as it is held, releasing it on every way out.
 ///
-/// A guard rather than a matching pair of calls, because there is no point in the turn's life where
-/// a trailing statement is reliable. Cancelling a run calls `abort()`
-/// (`runs::finalize_termination`), which drops the task's future mid-await; abandoning the HTTP
-/// request that started the turn drops that future the same way. Anything written after an `.await`
-/// then never runs, and a chat left behind in `BUSY_CHATS` rejects every later message with 409
-/// until the daemon restarts — "the bot stopped answering" points nowhere near either cause.
+/// A guard, not a pair of calls: cancelling a run calls `abort()` (`runs::finalize_termination`)
+/// and abandoning the HTTP request drops the future mid-await, so a trailing statement never runs,
+/// and a chat left in `BUSY_CHATS` would reject every later message with 409 until restart.
 pub(super) struct ChatSlot {
     pub(super) chat_id: String,
     /// Armed by [`ChatSlot::drain_on_release`]: when the slot is released, what waited for this chat
@@ -24,17 +21,15 @@ pub(super) struct ChatSlot {
 
 /// Chats whose slot is held by a warm-up rather than a turn, a subset of `BUSY_CHATS`.
 ///
-/// A warm-up holds the slot only while it builds the process (a few reads and a spawn), so no turn
-/// starts beside it. Nobody is answering in that window, and a person must not be told otherwise:
-/// [`is_busy`] does not count it, and a send waits it out ([`ChatSlot::acquire_past_warmup`]) instead
-/// of being queued behind a turn that does not exist.
+/// A warm-up holds the slot only while it builds the process, so no turn starts beside it. Nobody
+/// is answering then: [`is_busy`] does not count it, and a send waits it out
+/// ([`ChatSlot::acquire_past_warmup`]) instead of queueing behind a turn that does not exist.
 static WARMUP_HELD: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// How long a send waits for a warm-up to let go of the chat before it is queued after all (the
 /// warm-up's slot drains on release, so a message queued then is still sent).
 const WARMUP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-// Moved down with the process barrier it guards; kept nameable here for the rest of the module.
 pub(super) use crate::assistant_types::relock;
 
 /// Chats whose waiting messages must not be sent on their own: after a Stop, or after a send that
@@ -126,15 +121,13 @@ impl Drop for ChatSlot {
 
 /// Every conversation's living CLI, so the next turn does not pay to start one.
 ///
-/// A static beside `BUSY_CHATS`, and for the same reason: this is runtime state about a chat, keyed
-/// by chat, that no request and no row owns. It is not in `AppState` because nothing outside this
-/// module has any business speaking into a conversation's stdin.
+/// A static beside `BUSY_CHATS`: runtime state keyed by chat that no request or row owns, and not
+/// in `AppState` because nothing outside this module may speak into a conversation's stdin.
 pub(super) static LIVE_CHATS: LazyLock<Mutex<HashMap<String, LiveChat>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// When a visible view last polled each chat's transcript: chat id to that instant. Runtime state
-/// beside `LIVE_CHATS`, for the same reason. It anchors the idle clock and spares open chats when
-/// the cap forces an eviction; entries older than `DEV_IDLE` are dropped by `reap_now`.
+/// When a visible view last polled each chat's transcript. Anchors the idle clock and spares open
+/// chats when the cap forces an eviction; entries older than `DEV_IDLE` are dropped by `reap_now`.
 pub(super) static SEEN_CHATS: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -157,11 +150,10 @@ pub(super) fn is_open(seen: Option<std::time::Instant>, now: std::time::Instant)
 /// The way into a conversation's process WHILE a turn is running in it: chat id to a clone of
 /// `LiveChat.messages`.
 ///
-/// `LIVE_CHATS` holds a process only between turns (a turn takes it out), so a Stop or a Send now
-/// arriving mid-turn has nothing to find there. An entry here is opened by a [`SteerGuard`] for the
-/// length of one turn's gathering and is gone with it. Interrupt is not measured with a foreground
-/// tool running or a background task alive (spike "verify before building"); the grace period in
-/// [`stop_turn`] covers whatever that turns out to be.
+/// `LIVE_CHATS` holds a process only between turns, so a Stop or Send arriving mid-turn finds
+/// nothing there. An entry here is opened by a [`SteerGuard`] for one turn's gathering. How fast an
+/// interrupt lands with a tool or background task running is unknown; the grace period in
+/// [`stop_turn`] covers it.
 pub(super) static STEERING: LazyLock<
     Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<crate::execution::runner::LaterTurn>>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -204,9 +196,8 @@ pub(super) fn is_steerable(chat_id: &str) -> bool {
 
 /// How long an interrupt is waited on before the kill path runs.
 ///
-/// The CLI ends an interrupted turn in about 30 ms (spike CLI 2.1.280). A line written before the CLI
-/// has started the turn (its start-up takes ~14 s) is never answered, and neither is one the
-/// process cannot hear, so the wait is bounded and ends in what Stop always did.
+/// A line written before the CLI has started the turn, or one the process cannot hear, is never
+/// answered, so the wait is bounded and ends in the kill path.
 pub(super) const INTERRUPT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What Stop did to a turn.
@@ -320,8 +311,7 @@ async fn stop_turn_within_inner(
 /// assistant run, with the id it stopped.
 ///
 /// `None` when no turn is running, and then nothing is touched: the queue is neither held nor
-/// released, so a hold that was there stays and a free queue stays free. Stopping a conversation
-/// that is not answering does nothing, which keeps it distinct from killing.
+/// released.
 pub async fn stop_chat(state: &crate::state::AppState, chat_id: &str) -> Option<(i64, Stopped)> {
     let turn_id: i64 = sqlx::query_scalar(
         "SELECT id FROM runs WHERE chat_id = ? AND mode = 'assistant' AND status = 'running'
@@ -347,8 +337,8 @@ pub enum StoppedTask {
 /// Asks the conversation's running process to stop ONE task — a subagent or a background shell —
 /// by the CLI's own `task_id`, leaving the turn and every other task to carry on.
 ///
-/// Only while a turn runs: that is when the process reads its stdin. A task outliving its turn
-/// cannot be reached this way, and the answer says so rather than pretending.
+/// Only while a turn runs (when the process reads its stdin); a task outliving its turn cannot be
+/// reached this way, and the answer says so.
 pub fn stop_task(chat_id: &str, task_id: &str) -> StoppedTask {
     let asked = steer(
         chat_id,
@@ -396,10 +386,9 @@ pub async fn said_during(pool: &SqlitePool, chat_id: &str) -> sqlx::Result<Vec<S
 /// Says `text` into the turn that is running, or sends it the ordinary way when there is none to say
 /// it into.
 ///
-/// Never touches `chat_queue` on the steering path: a queued copy would be sent a second time when
-/// the turn ended. Only from the shell and text only, and only while the chat still holds the
-/// permission mode the running turn was launched under — words written into it after the person moved
-/// the chat to another rung would be acted on under the old one.
+/// Never touches `chat_queue` on the steering path: a queued copy would be sent twice. Only from
+/// the shell, text only, and only while the chat still holds the permission mode the turn was
+/// launched under, since words written after a move to another rung would run under the old one.
 pub async fn say_now(
     state: &crate::state::AppState,
     chat_id: &str,
@@ -470,9 +459,8 @@ pub async fn say_now_from(
 /// Takes a chat's turn slot and holds it until dropped, for the tests of modules that need one
 /// taken.
 ///
-/// Beside the guard rather than reached for through a second copy of `BUSY_CHATS`: what makes the
-/// slot mean anything is that there is exactly one set of busy chats, and a test that inserted into
-/// its own would be testing a set nothing reads.
+/// There is exactly one set of busy chats; a test inserting into its own copy would test a set
+/// nothing reads.
 #[cfg(any(test, feature = "testkit"))]
 pub fn take_the_slot_for_testing(chat_id: &str) -> impl Drop {
     ChatSlot::acquire(chat_id).expect("the chat should have been free")
@@ -480,10 +468,8 @@ pub fn take_the_slot_for_testing(chat_id: &str) -> impl Drop {
 
 /// Whether a turn is in flight for this chat.
 ///
-/// Reads the same set the slot is taken from, so it answers about the LIVE turn rather than about
-/// what the database happened to record. Asking `runs` instead would be wrong in both directions: a
-/// row still marked `running` after the daemon was killed says busy when nothing is, and the window
-/// between `ChatSlot::acquire` and the INSERT says free when the chat is already taken.
+/// Reads the set the slot is taken from, so it answers about the LIVE turn. `runs` would be wrong
+/// both ways: a stale `running` row says busy, and the window before the INSERT says free.
 ///
 /// A warm-up holding the slot is not a turn ([`WARMUP_HELD`]): nothing is answering, so a chat
 /// being warmed is not busy for an archive, a PATCH or a fresh context.

@@ -1,5 +1,5 @@
 //! The prompt of a catalogue agent, assembled from the most stable layer to the most volatile so the
-//! provider's prompt cache keeps the longest prefix (spec 2026-10-20 section 6):
+//! provider's prompt cache keeps the longest prefix:
 //!
 //! 1. the body of `agent.md`;
 //! 2. `knowledge.inject`, whole;
@@ -11,8 +11,8 @@
 //! 7. the task.
 //!
 //! Layers 1 to 4 plus the output shape form [`build_prefix`], the part that is identical across
-//! runs of one package; the spec lists the loadout before the output shape, but the prefix must be
-//! contiguous for engines that cache it, so the output shape moved up one place.
+//! runs of one package; the output shape sits before the loadout because the prefix must be
+//! contiguous for engines that cache it.
 
 use std::path::{Path, PathBuf};
 
@@ -217,7 +217,7 @@ pub fn build_prefix(pkg: &Package, ctx: &ContextRender, output: &str) -> String 
 
 /// The prompt of a package agent, stable to volatile: layers 1 to 4, the output shape, the loadout
 /// block, the task. `output` is the shape text sent to the model (`output.md`, or the caller's
-/// contract). The output shape (spec layer 6) sits before the loadout (layer 5) so that the prefix
+/// contract). The output shape sits before the loadout so that the prefix
 /// is contiguous; the loadout is per run, the output shape is per package.
 pub fn build_prompt(
     pkg: &Package,

@@ -155,7 +155,7 @@ async fn own_changes(
         && let Ok(listing) = git(root, &["diff", "--name-only", default, git_branch]).await
     {
         let differing = lines(&listing);
-        // A file master changed after the branch left it is also listed: kept, as before.
+        // A file master changed after the branch left it is also listed: kept.
         // The default commit the branch merged: a file equal to it is merged master, not own work,
         // even when master has moved on since. A git failure keeps the file.
         let mut vs_merge_base = changed.clone();

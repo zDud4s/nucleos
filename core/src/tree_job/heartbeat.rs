@@ -1,4 +1,4 @@
-//! The tree watchdog's real heartbeat (spec B5): what renews a node's lease (`watchdog::beat`).
+//! The tree watchdog's real heartbeat: what renews a node's lease (`watchdog::beat`).
 //!
 //! A lease of 30 minutes only works if something renews it while the node is alive:
 //!

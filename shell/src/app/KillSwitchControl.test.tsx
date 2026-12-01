@@ -94,11 +94,10 @@ describe("KillSwitchControl", () => {
   /**
    * And the ear is told what it is about to release.
    *
-   * The label here is a fragment — an icon plus words — so there is nothing to interpolate,
-   * and the live region used to say "armed — press again to confirm" with no object at all,
-   * on the one button that restarts every autonomous thing in the app. `sayAs` is what makes
-   * the announcement name its object; the type now requires it wherever the label is not a
-   * plain string.
+   * The label here is a fragment (an icon plus words), so there is nothing to interpolate and the
+   * live region would say "armed — press again to confirm" with no object, on the button that
+   * restarts every autonomous thing in the app. `sayAs` makes the announcement name its object;
+   * the type requires it wherever the label is not a plain string.
    */
   it("the release announces what it releases", async () => {
     daemon.apiFetch.mockImplementation(daemonFetch(daemonState({ kill: { engaged: true } })));

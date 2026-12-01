@@ -1,7 +1,7 @@
-//! The daemon's close path for a node of a tree job (R2): it validates the agent's report before
+//! The daemon's close path for a node of a tree job: it validates the agent's report before
 //! accepting the close, returns every problem to the agent while it still lives, writes the handoff
 //! from the report, and only then closes the node. It also holds the two rules that decide whether
-//! a valid report may close at all: the node checklist (R10) and the top branch node's cycle (R3).
+//! a valid report may close at all: the node checklist and the top branch node's cycle.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -171,11 +171,11 @@ fn table_id(trimmed: &str) -> Option<String> {
     after.starts_with('|').then(|| id.to_owned())
 }
 
-/// Closes a node of a tree job from the agent's report (R2).
+/// Closes a node of a tree job from the agent's report.
 ///
 /// Everything is checked before anything is written: the node must be open, must belong to a tree
 /// job and must not be a branch's top node whose branch is still at work; then the report (against
-/// the job's contract), the node it names and the checklist (R10) are validated, and every problem
+/// the job's contract), the node it names and the checklist are validated, and every problem
 /// is returned together as `Invalid`. Only then does the daemon write the handoff from the parsed
 /// report, into `<state_dir>/nodes/<root>/<node>.md` (the node's own ids, never the report's),
 /// and close the node.
@@ -754,8 +754,8 @@ mod tests {
         fx.assert_closed(&fx.leaf, &closed, &at_limit).await;
     }
 
-    /// `limits` reaches `work_nodes::close`. Only the 422 is pinned: GREEN may refuse this as
-    /// `Invalid` or as `Node(Unprocessable)`, and may or may not leave a file the row never names.
+    /// `limits` reaches `work_nodes::close`. Only the 422 is pinned: it may be `Invalid` or
+    /// `Node(Unprocessable)`, and may or may not leave a file the row never names.
     #[tokio::test]
     async fn a_summary_over_the_node_limit_refuses_and_a_shorter_one_closes() {
         let fx = Fixture::new(None).await;
@@ -865,7 +865,7 @@ mod tests {
         fx.assert_closed(&fx.leaf, &closed, &any_id).await;
     }
 
-    // --- Behaviour 5: the checklist (R10) -----------------------------------------------------
+    // --- Behaviour 5: the checklist -----------------------------------------------------
 
     #[tokio::test]
     async fn a_checklist_that_may_not_close_is_invalid_with_the_reason_of_may_close() {
@@ -908,9 +908,9 @@ mod tests {
         fx.assert_closed(&fx.leaf, &closed, &report).await;
     }
 
-    // --- Behaviour 6: the top branch node (R3) ------------------------------------------------
+    // --- Behaviour 6: the top branch node ------------------------------------------------
 
-    /// R3 still holds, but a top node that has finished its work must be able to say so: a
+    /// A top node that has finished its work must be able to say so: a
     /// `done`, `blocked`, `failed` or `handoff` report is recorded as the node's result for its run
     /// and the node stays `running`, so the driver can see the work is finished while the branch
     /// is still ahead of its merge. The node closes later, when the branch is merged or dropped.

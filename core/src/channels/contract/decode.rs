@@ -1,13 +1,13 @@
-//! Strict decoding of the adapter contract (Anexo C, T12): two stages. The structural stage is a
-//! "raw" serde struct with `deny_unknown_fields` (no unions; every optional field optional) after
-//! a duplicate-key pass; the semantic stage is a hand-written `validate`, so the error codes and
-//! pointers (C.2.1) never depend on serde's messages. No regex: the T7 grammars are plain loops.
+//! Strict decoding of the adapter contract, in two stages. The structural stage is a "raw" serde
+//! struct with `deny_unknown_fields` (no unions; every optional field optional) after a
+//! duplicate-key pass; the semantic stage is a hand-written `validate`, so the error codes and
+//! pointers never depend on serde's messages. No regex: the grammars are plain loops.
 //!
 //! This file holds the engine and the shapes `hello`, `hello_response`, `error_response`,
-//! `media_response`, `ack`, `ack_response` and `renew_response` (D1), then `event` and
-//! `event_response` (D2), then `outbox_response` and `action` (D3). The wire types here are
-//! their own (R9): they are both the raw input and the validated output, and encode back to the
-//! canonical form (T6: values at their default are omitted).
+//! `media_response`, `ack`, `ack_response`, `renew_response`; `event` and `event_response` and
+//! `outbox_response` and `action` live in submodules. The wire types are both the raw input and
+//! the validated output, and encode back to the canonical form (values at their default are
+//! omitted).
 
 use std::collections::HashSet;
 use std::fmt;
@@ -20,7 +20,7 @@ use super::{CONTRACT_VERSION, MAX_RETRY_AFTER_MS, MediaKind, parse_version, vali
 
 // ---- errors -------------------------------------------------------------------------------
 
-/// The validation codes of Anexo C, C.2.1 (wire: snake_case).
+/// The validation codes (wire: snake_case).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -51,7 +51,7 @@ impl ErrorCode {
     }
 }
 
-/// `at` is a JSON pointer; `Some("")` (the document) differs from `None` (no pointer, E11).
+/// `at` is a JSON pointer; `Some("")` (the document) differs from `None` (no pointer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContractError {
     pub code: ErrorCode,
@@ -86,7 +86,7 @@ impl fmt::Display for ContractError {
 
 impl std::error::Error for ContractError {}
 
-/// The body of every 4xx of the channel routes (T9).
+/// The body of every 4xx of the channel routes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ErrorResponse {
@@ -111,7 +111,7 @@ impl From<ContractError> for ErrorResponse {
 }
 
 impl ErrorResponse {
-    /// The 409 of a `hello` whose contract version is incompatible (§5.1).
+    /// The 409 of a `hello` whose contract version is incompatible.
     pub fn contract_version(hello: &AdapterHello) -> Self {
         Self {
             error: "contract_version".to_string(),
@@ -199,14 +199,14 @@ fn no_duplicate_keys(bytes: &[u8]) -> Result<(), serde_json::Error> {
     de.end()
 }
 
-/// Strict two-stage decode (T12). Every structural failure is `decode` with no pointer.
+/// Strict two-stage decode. Every structural failure is `decode` with no pointer.
 pub fn decode<T: Shape>(bytes: &[u8]) -> Result<T::Valid, ContractError> {
     no_duplicate_keys(bytes).map_err(|_| ContractError::decode())?;
     let wire: T::Wire = serde_json::from_slice(bytes).map_err(|_| ContractError::decode())?;
     T::validate(wire)
 }
 
-// ---- T7 grammars, by hand -----------------------------------------------------------------
+// ---- grammars, by hand --------------------------------------------------------------------
 
 fn check(ok: bool, code: ErrorCode, at: &str) -> Result<(), ContractError> {
     if ok {
@@ -261,7 +261,7 @@ fn is_false(b: &bool) -> bool {
 
 // ---- hello --------------------------------------------------------------------------------
 
-/// `max_text` bounds (T8).
+/// `max_text` bounds.
 const MAX_TEXT_CEILING: u64 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -560,7 +560,7 @@ impl Shape for RenewResponseShape {
     }
 }
 
-// ---- event (D2) ---------------------------------------------------------------------------
+// ---- event --------------------------------------------------------------------------------
 
 /// `^[a-z0-9][a-z0-9.+-]*$`: one half of a mime type.
 fn mime_half(s: &str) -> bool {
@@ -591,7 +591,7 @@ fn valid_token(s: &str) -> bool {
     }
 }
 
-// ---- event (D2) and outbox (D3), one file each --------------------------------------------
+// ---- event and outbox, one file each ------------------------------------------------------
 
 mod event;
 mod outbox;
@@ -620,7 +620,7 @@ mod tests {
         assert_eq!(err.at.as_deref(), at, "{json}");
     }
 
-    /// Decodes `json`, re-encodes it and compares with `canonical` (T6).
+    /// Decodes `json`, re-encodes it and compares with `canonical`.
     pub(super) fn round_trips<T: Shape>(json: &str, canonical: Value)
     where
         T::Valid: Serialize + fmt::Debug,
@@ -789,8 +789,8 @@ mod tests {
 
     #[test]
     fn a_field_required_by_another_is_required_if() {
-        // No D1 shape carries a `required_if` rule (it belongs to events, D2): the code and its
-        // wire form are what this chunk owns.
+        // No shape here carries a `required_if` rule (it belongs to events): only the code and its
+        // wire form are pinned.
         let err = ContractError::new(ErrorCode::RequiredIf, "/conversation/parent");
         assert_eq!(err.code.wire(), "required_if");
         assert_eq!(

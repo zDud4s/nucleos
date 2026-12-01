@@ -24,12 +24,8 @@ pub(super) fn artifacts_for(worktree: &Path) -> String {
         .into_owned()
 }
 
-/// Whether the spec node's brief is on disk in this worktree.
-///
-/// Asked of the disk and not of the view, because the view knows a spec NODE ran and the prompts
-/// that name the file are about a spec FILE existing. A node that ended badly, or ended well and
-/// wrote nothing, leaves the two apart — and no node may be sent to a file that is not there. The
-/// plan node and the review are the two sent to it.
+/// Whether the spec node's brief is on disk in this worktree. Asked of the disk, not the view: a spec
+/// node that ended badly or wrote nothing leaves the two apart, and no node may be sent to a missing file.
 pub(super) async fn spec_is_written(worktree: &Path) -> bool {
     tokio::fs::metadata(
         worktree
@@ -54,13 +50,9 @@ pub(super) async fn say(pool: &SqlitePool, job: &JobRow, kind: &str, summary: &s
     .await;
 }
 
-/// `say`, unless the feed already carries this exact line for this job's project.
-///
-/// For a row written on the way INTO a step that can still be refused after it: a replan parked for
-/// want of a slot, or a review parked behind a council, comes back through the same arm on every
-/// tick until it starts, and a row said on each pass is the feed of one sentence repeated that
-/// `park` already refuses to write. The summaries this is given name the job and the round, so
-/// "already said" is exact.
+/// `say`, unless the feed already carries this exact line for this job's project. For a row written on
+/// the way into a step that can still be refused: it comes back every tick until it starts, and the
+/// summaries name the job and round so "already said" is exact.
 pub(super) async fn say_once(pool: &SqlitePool, job: &JobRow, kind: &str, summary: &str) {
     let said: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM feed WHERE project_id = ? AND kind = ? AND summary = ? LIMIT 1",
@@ -76,17 +68,10 @@ pub(super) async fn say_once(pool: &SqlitePool, job: &JobRow, kind: &str, summar
     }
 }
 
-/// Starts one node, and records that the item it belongs to is now in someone's hands.
 /// The item a node is being started for, and the row status its claim has to find.
-///
-/// The two travel together because neither is usable without the other: an ordinal says which row,
-/// and `held` says what that row must still say for this pass to be the one allowed to start it.
-/// `held` is never guessed here — it comes from [`ItemState::claimable_as`], applied to the verdict
-/// the caller's `JobView` already carries.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ItemClaim {
-    // M4: carry the fan's `node_id` here and thread it into the `(job_id, ordinal)` lookups once a
-    // second fan can exist; until then autopilot's single fan makes `(job_id, ordinal)` unique.
+    // `(job_id, ordinal)` is unique because the autopilot has a single fan.
     pub(super) ordinal: usize,
     /// The status the item is in right now: `pending` for an item nobody has attempted, `gate_failed`
     /// for one the gate rejected with a retry left. Also what [`release_item`] puts back, so a claim
@@ -95,17 +80,9 @@ pub(super) struct ItemClaim {
 }
 
 /// What this item needs to be given a checkout of its own, or `None` if it should work in the
-/// job's.
-///
-/// `None` for four different reasons and they are all the same answer, which is why they are read
-/// here rather than at the call site: the job has no team, the item has no row, the job has no
-/// branch to be born on, or the branch has no tip. **The last two are the ones worth naming.** An
-/// item's tree is born on the tip of its job's branch as the last gate left it, and that is the
-/// whole of what makes a dependency graph mean anything — an item whose dependency has just landed
-/// starts WITH that work. There is no honest fallback: `None` would give git's default, the project
-/// checkout's HEAD, which is a commit with none of this job's work in it, and the graph would be
-/// decorative. Falling back to the shared tree is slower and correct; falling back to `master` is
-/// faster and wrong.
+/// job's: no team, no item row, no job branch, or no branch tip. The item's tree is born on the tip of
+/// the job's branch as the last gate left it, so a landed dependency's work is in it; there is no
+/// honest fallback to the project checkout's HEAD.
 pub(super) async fn item_provisioning(
     pool: &SqlitePool,
     job: &JobRow,
@@ -147,18 +124,9 @@ pub(super) async fn item_provisioning(
     })
 }
 
-/// Brings the job's branch into this item's own checkout, and says what happened.
-///
-/// `None` when there is nothing to do or nothing to do it to: no team, no checkout of the item's
-/// own, or the item is starting for the first time. In every one of those the item works where it
-/// always worked and the prompt says nothing extra.
-///
-/// **A conflict is left staged, and that is the design rather than a fallback.** The alternative —
-/// telling the agent to merge — cannot work: any `git merge` an agent runs goes to the approval
-/// queue, and what the agent would be asking permission for is the merge that just failed. It would
-/// circle, and no wording gets it out, because the refusal is structural. With the conflict already
-/// in the files, the agent does what an agent does: edits and commits. `worktree::stage_conflict`
-/// carries the same argument for the VCS resolver, and this is the same inversion for a job item.
+/// Brings the job's branch into this item's own checkout, and says what happened. `None` when there is
+/// nothing to do or nothing to do it to (no team, no checkout of its own, first start). A conflict is left
+/// staged in the files: an agent's own `git merge` would go to the approval queue and circle.
 pub(super) async fn catch_up_the_item(
     pool: &SqlitePool,
     job: &JobRow,
@@ -210,11 +178,8 @@ Merging `{job_branch}` — the branch this job is building — into your work   
 }
 
 /// What a node's briefing needs to know about WHO is working: the team the job belongs to, the
-/// agent an item was given to, and the files that item declares.
-///
-/// Every read is best-effort. A node with no team, no item, or a row that cannot be read is briefed
-/// with the links it does have, because refusing to start the node over the advice about the node
-/// would fail the work for the sake of the advice.
+/// agent an item was given to, and the files that item declares. Every read is best effort: refusing to
+/// start the node over its advice would fail the work for the sake of the advice.
 pub(super) async fn node_loadout(
     pool: &SqlitePool,
     job: &JobRow,
@@ -268,6 +233,7 @@ pub(super) struct NodeSpec<'a> {
     pub launch: super::dispatch::NodeLaunch,
 }
 
+/// Starts one node, and records that the item it belongs to is now in someone's hands.
 pub(super) async fn spawn_node(
     state: &AppState,
     job: &JobRow,
@@ -294,15 +260,9 @@ pub(super) async fn spawn_node(
 
     // Claimed BEFORE the run exists, so a creation that succeeds and a bookkeeping write that fails
     // cannot leave an item looking untouched while a node works on it — the next pass would start a
-    // second node on the same tree.
-    //
-    // Still a compare-and-swap, and the zero-rows branch below is still load-bearing: it is what
-    // stops two passes starting two nodes on one tree. What changed is only that the status it
-    // compares against is passed in rather than hard-coded — a hard-coded `'pending'` silently
-    // refused every retriable item, which read as the job stopping for no reason.
-    // The gate verdict belongs to the attempt it measured, so every new attempt clears it in the
-    // same compare-and-swap that claims the item. This matters after a replan: the Superseded arm of
-    // `brief::item_verdict` reads the stored verdict before it falls back to the latest run.
+    // second node on the same tree. The zero-rows branch below is what stops two passes starting two
+    // nodes on one tree. The claim also clears the previous attempt's gate verdict, which belongs to the
+    // attempt it measured.
     if let Some(ItemClaim { ordinal, held }) = item {
         let claimed = sqlx::query(
             "UPDATE job_nodes SET status = 'running', gate_status = NULL, run_id = NULL
@@ -329,11 +289,8 @@ pub(super) async fn spawn_node(
     // handed rather than put in its place. Here and not in each caller because this is the one seam
     // every node kind passes through — plan, implement, gate retry, replan, review — and a note
     // addressed to "whichever node comes next" must not depend on which kind that turned out to be.
-    //
-    // Read AFTER the claim and marked delivered only once a run exists, which is the whole order:
-    // a note spent on a node that never started is lost silently, and the owner learns about it by
-    // watching the job finish without doing what they asked. Best-effort on the way in — a queue
-    // that cannot be read is not a reason to refuse to start the node, only a reason to say so.
+    // Read AFTER the claim and marked delivered only once a run exists: a note spent on a node that
+    // never started is lost silently. A queue that cannot be read is no reason to refuse the node.
     let waiting = match crate::notes::pending(pool, job.id).await {
         Ok(waiting) => waiting,
         Err(error) => {
@@ -347,14 +304,8 @@ pub(super) async fn spawn_node(
     // Before the notes and before the lessons, because it is about the CHECKOUT this node is
     // about to open its editor in, and everything else is about the work. An item going round
     // again — because its gate went red, or because its merge conflicted — has a checkout of its
-    // own that has been standing still while the job's branch moved on. Bringing the branch in is
-    // what makes the second attempt an attempt at the CURRENT state rather than at the state the
-    // first one saw.
-    //
-    // This is the contract `GateRetriable` used to name the other way round: "in the tree exactly
-    // as the rejected attempt left it". It still is that, plus everything that landed since — and
-    // that addition is what a red gate caused by somebody else's merge needs in order to be
-    // fixable at all.
+    // own that has been standing still while the job's branch moved on. Bringing the branch in makes the
+    // second attempt an attempt at the CURRENT state, and a red gate caused by another item's merge fixable.
     if let Some(ItemClaim { ordinal, .. }) = item
         && let Some(block) = catch_up_the_item(pool, job, ordinal).await
     {
@@ -367,12 +318,8 @@ pub(super) async fn spawn_node(
     // What earlier work learned, appended at the same seam and for the same reason: this is the
     // one place every node kind passes through, and a lesson that only reached implement nodes
     // would be a lesson the planner keeps rediscovering. After the notes deliberately — a note is
-    // what the owner is saying NOW about this job, and it should be the last thing read.
-    //
-    // Resolved through the loadout, so the chain is machine -> project -> team -> agent -> job: a
-    // team's item reads its own agent's memory and its team's besides the job's, and no other
-    // agent's. Best-effort, like the notes above: a layer that cannot be read is a reason to say
-    // so, never a reason to refuse to start the node.
+    // what the owner is saying NOW about this job, and it should be the last thing read. Resolved
+    // through the loadout (machine, project, team, agent, job) and best effort.
     let (team, agent, files) = node_loadout(pool, job, item).await;
     let loadout = crate::loadout::resolve(
         pool,
@@ -412,12 +359,8 @@ pub(super) async fn spawn_node(
 
     // An item of a job a team directs gets a checkout of its own; everything else — every node of
     // every job without a team, and this job's own plan, replan and review nodes — works in the
-    // job's, exactly as before.
-    //
-    // Keyed on the item and on the team together, and both halves matter. Without a team there is
-    // no reason to pay for a second checkout, and the sequential job is what this must not change.
-    // Without an item there is nothing to name a tree after: a plan node has no row in `job_nodes`,
-    // and a review node reads the branch the whole job produced rather than any one item's.
+    // job's. Without a team a second checkout is not worth paying for, and without an item there is
+    // nothing to name a tree after (a plan node has no `job_nodes` row; review reads the whole branch).
     let own_tree = match item {
         Some(ItemClaim { ordinal, .. }) => item_provisioning(pool, job, stage, ordinal).await,
         None => None,
@@ -512,7 +455,6 @@ pub(super) async fn spawn_node(
             }
             // A singleton node of a bundle graph is linked to its run the same way: its row was
             // opened `running` by `dispatch_agent_node`, and landing finds the run through it.
-            // The autopilot's own singleton nodes have no running row, so this touches nothing.
             if item.is_none()
                 && let Err(error) = sqlx::query(
                     "UPDATE job_nodes SET run_id = ?
@@ -545,10 +487,8 @@ pub(super) async fn spawn_node(
             }
             Pass::Stopped
         }
-        // Decision 15: nobody holds the project's exclusivity slot between two of a job's nodes, so
-        // an ordinary run can take it. Losing that race is not a failure of the work — the worktree
-        // and every item gated green are untouched — so the job parks and tries again. The
-        // four-hour ceiling is what stops a starved job from waiting forever.
+        // Nobody holds the project's exclusivity slot between two of a job's nodes, so an ordinary run can take it.
+        // Losing that race is not a failure of the work, so the job parks and tries again.
         Err(crate::execution::runs::CreateRunError::Busy) => {
             release_item(pool, job, item).await;
             match no_room {
@@ -568,15 +508,8 @@ pub(super) async fn spawn_node(
                 NoRoom::ShrinkTheBatch => Pass::Stopped,
             }
         }
-        // The same trade as a held slot — the work is untouched, so the job parks and the next pass
-        // asks again — under a reason of its own. On 2026-09-14 this arm did not exist: a disk below
-        // the floor came back as `Busy`, the job read `wait_reason slot` and fed "another run holds
-        // the project's worktree slot", and anybody reading it went looking for a run that was not
-        // there. Only the `worktree_provision_failed` line after it said the disk was full.
-        //
-        // The detail is the refusal itself, free space and floor, so the job's own line says what
-        // to go and clear. `park` says it once per reason rather than per sentence, so the MiB
-        // figure drifting between ticks does not flood the feed.
+        // Same trade as a held slot, under a reason of its own: a disk below the floor parks the job. The
+        // detail is the refusal itself (free space and floor), so the feed says what to clear.
         Err(crate::execution::runs::CreateRunError::NoRoomOnDisk(refusal)) => {
             release_item(pool, job, item).await;
             match no_room {
@@ -637,16 +570,8 @@ fn create_error_is_transient(error: &crate::execution::runs::CreateRunError) -> 
     matches!(error, crate::execution::runs::CreateRunError::Db(_))
 }
 
-/// Gives back a claim whose node never started.
-///
-/// Puts back the status the claim TOOK, not a fixed `pending`. The difference is a retry: an item
-/// released to `pending` would have lost the red gate that made it retriable while keeping the
-/// `gate_attempts` that gate cost it, so a budget of one would be spent on an attempt that never
-/// ran, and the item would come back as though nothing had ever measured it.
-///
-/// The claim clears the previous attempt's gate verdict. Giving up a retry claim therefore restores
-/// `failed` alongside `gate_failed`, the same pairing [`record_gate`] writes, so a later replan cannot
-/// mistake that released red gate for an ungated attempt.
+/// Gives back a claim whose node never started, restoring the status the claim TOOK (not a fixed
+/// `pending`) so a retriable item keeps its red gate; `failed` is restored with `gate_failed`.
 pub(super) async fn release_item(pool: &SqlitePool, job: &JobRow, item: Option<ItemClaim>) {
     let Some(ItemClaim { ordinal, held }) = item else {
         return;

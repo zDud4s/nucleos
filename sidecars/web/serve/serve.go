@@ -4,7 +4,7 @@
 //
 // It binds to loopback, requires the daemon's token, and writes nothing anywhere. The núcleo asks
 // for a search or for a page; this process answers and forgets. No cursor, no cache, no state — all
-// of that lives in the database, which this process has never been able to open (spec §4, §5).
+// of that lives in the database, which this process has never been able to open.
 package serve
 
 import (
@@ -49,7 +49,7 @@ type SearchRequest struct {
 }
 
 // SearchResponse carries destinations and nothing else — no content, because content must not be
-// fetched before the núcleo has decided the trust of the URL it came from (spec §3.2).
+// fetched before the núcleo has decided the trust of the URL it came from.
 type SearchResponse struct {
 	Provider string          `json:"provider"`
 	Results  []search.Result `json:"results"`
@@ -58,7 +58,7 @@ type SearchResponse struct {
 // FetchRequest is what the núcleo posts to /fetch.
 type FetchRequest struct {
 	URL string `json:"url"`
-	// Render asks for a real browser. It is the seam of spec §3.5 and answers 501 in v1: one field,
+	// Render asks for a real browser. It is the seam for the browser path and answers 501 in v1: one field,
 	// so the CDP path has somewhere to land without any caller changing.
 	Render bool `json:"render"`
 }

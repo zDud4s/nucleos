@@ -473,9 +473,9 @@ mod tests {
     use tower::ServiceExt as TowerServiceExt;
 
     /// A private key in the structured half of a result, which is where a tool that returns JSON
-    /// puts its answer. It used to cross intact: the document was filtered as a rendered string, in
-    /// which a newline is the two characters `\` and `n`, and the PEM detector anchors on a real
-    /// one. The text block beside it was redacted correctly, so the two carriers disagreed.
+    /// puts its answer. The document must not be filtered as a rendered string: there a newline is
+    /// the two characters `\` and `n`, and the PEM detector anchors on a real one. The text block
+    /// beside it is redacted, so the two carriers must agree.
     #[test]
     fn a_key_in_the_structured_half_is_redacted_like_one_in_the_text_half() {
         let key = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAaaaaaaaaaaaaaaaa\n\
@@ -754,7 +754,6 @@ mod tests {
 
     /// Every tool description, read as the model receives it rather than as the source looks.
     ///
-    /// **This exists because the same mistake was made twice in one afternoon and nothing noticed.**
     /// A description is written across many source lines joined by a trailing backslash, which Rust
     /// splices by dropping the newline AND the indentation after it. Lose the backslash and the
     /// indentation stays: the model is handed a sentence with twenty-four spaces in the middle of
@@ -947,7 +946,7 @@ mod tests {
         );
     }
 
-    /// Hand-writing `get_info` takes it away from the macro, and the macro was declaring the
+    /// Hand-writing `get_info` takes it away from the macro, which would otherwise declare the
     /// capability.
     ///
     /// A server that advertises no tools capability is a server whose tools a client may never ask
@@ -1226,15 +1225,14 @@ mod tests {
             "web_send",
             "web_download",
             "web_navigate",
-            // The browser half of the same guard (spec §6.0, §14.3 rule 3). `browser_act` DOES click
-            // and type, and it is allowed to because the fence of §6.2 makes those consequence-free
-            // — a click cannot produce a non-GET request, a download, a socket or a new window. A
-            // form submission was on that list and is not any more: a GET form is a document GET,
-            // which a click on a link has always been able to produce. Every name below is a verb
-            // that would reach past the fence by
+            // The browser half of the same guard. `browser_act` DOES click
+            // and type, and it is allowed to because the fence makes those consequence-free
+            // — a click cannot produce a non-GET request, a download, a socket or a new window.
+            // A GET form submission is a document GET, which a click on a link can produce too.
+            // Every name below is a verb that would reach past the fence by
             // definition, so its existence would mean the fence had been given an exception rather
             // than a new caller. `browser_grant` is here for a different reason and the sharpest
-            // one: the site list grows when a person finishes a login and by no other means (§5.2),
+            // one: the site list grows when a person finishes a login and by no other means,
             // and a tool that asked for a host would be exactly the door that rule exists to not
             // have.
             "browser_post",
@@ -1261,8 +1259,8 @@ mod tests {
         // The pinned set of browser names lives in
         // `the_browser_verbs_stay_exactly_six_plus_browser_agent` below.
         //
-        // `browser_screenshot` is a ROUTE and not a tool, and its absence stays deliberate even
-        // now that a tool DOES return an image. The two are not the same picture: a screenshot is
+        // `browser_screenshot` is a ROUTE and not a tool, and its absence is deliberate even
+        // though a tool DOES return an image. The two are not the same picture: a screenshot is
         // the whole document, unlabelled, taken of any session including one a person has the wheel
         // of — which is a login screen. A look is the viewport, labelled with refs, and refused
         // outright the moment the wheel is asked for.
@@ -1274,7 +1272,7 @@ mod tests {
     /// the tool nobody thought to forbid, and this is the surface where one more verb is the
     /// difference between "the agent looked" and "the agent did something on your account".
     ///
-    /// It was five until `browser_look` was added, and the sixth is worth its own sentence
+    /// The sixth, `browser_look`, is worth its own sentence
     /// because it is the one that does NOT fit the shape of the other five: it returns pixels,
     /// and pixels are the one carrier `filter_outgoing` cannot inspect. It earns its place by
     /// reading and nothing else — it has no argument but the session, it cannot be aimed at a
@@ -1308,13 +1306,13 @@ mod tests {
                 "browser_snapshot",
                 "browser_tabs",
             ],
-            "the browser surface changed; spec §6.1a classifies exactly these six verbs, \
+            "the browser surface changed; exactly these six verbs are classified, \
              browser_agent opens a conversation, not a page, and browser_tabs only lists the \
-             owner tabs lent to the caller (spec 2026-11-18)"
+             owner tabs lent to the caller"
         );
     }
 
-    /// Spec §6.1a's third price, which nothing else would catch.
+    /// The third price of the browser classification, which nothing else would catch.
     ///
     /// `every_council_tool_only_reads` asserts that nothing in `COUNCIL_TOOLS` is `Acts` — and after
     /// the classification above it would PASS with `browser_act` on that list. Eight seats, each
@@ -1368,11 +1366,10 @@ mod tests {
 
     /// Every list a `LocalToolBox` is ever built with, named beside who gets it.
     ///
-    /// The tests below walked `LOCAL_TOOLS` alone, and that gap was not theoretical: `list_files`
-    /// sat on `COUNCIL_TOOLS` with no arm in `LocalToolBox::call`, so a local seat calling the tool
-    /// it had just been offered was told the tool did not exist. Adding a fourth constructor without
-    /// adding its list here is the same mistake again, which is why this is one table read by both
-    /// tests rather than a loop each.
+    /// Walking `LOCAL_TOOLS` alone misses lists: a tool on `COUNCIL_TOOLS` with no arm in
+    /// `LocalToolBox::call` would tell a local seat that the tool it was just offered does not
+    /// exist. Adding a fourth constructor without adding its list here is the same mistake, which
+    /// is why this is one table read by both tests rather than a loop each.
     const EVERY_OFFERED_LIST: &[(&[&str], &str)] = &[
         (LOCAL_TOOLS, "a chat turn"),
         (COUNCIL_TOOLS, "a council seat"),
@@ -1585,11 +1582,6 @@ mod tests {
     }
 
     /// The owner's chat can teach the layer, and teaching it is an act.
-    ///
-    /// Until this, `refine::propose` had exactly one caller in the daemon — the HTTP door — and
-    /// nothing on this machine called it. The read half was whole (`job.rs` renders the layer into
-    /// every node's brief) and the write half was a route reachable by `curl`, so the table stayed
-    /// empty and the Learned page had, correctly, nothing to show.
     ///
     /// The classification is asserted against `TOOL_EFFECTS` **by table row** and not through
     /// `tool_effect`, which answers `Acts` for every name it does not know: read through the
@@ -2310,7 +2302,7 @@ mod tests {
         );
     }
 
-    /// What D13 excludes: a run CHOOSING between the two.
+    /// A run must not CHOOSE the scope of a declaration.
     #[test]
     fn the_declaration_parameters_carry_no_scope_at_all() {
         let schema = serde_json::to_value(rmcp::schemars::schema_for!(DeclareRefinementParams))
@@ -2327,11 +2319,9 @@ mod tests {
 
     /// The mail reads are offered, and they are the only untrusted ones that are.
     ///
-    /// This replaced a test asserting that NO untrusted tool was reachable locally. That was the
-    /// earlier decision and it was reversed deliberately: being asked what arrived is half of what
-    /// a chat on a phone is for. What makes the reversal safe is the barrier below, not the absence
-    /// of the tools — so the list is pinned here and the barrier is pinned there, and neither
-    /// stands alone.
+    /// Being asked what arrived is half of what a chat on a phone is for. What makes offering
+    /// them safe is the barrier below, not the absence of the tools — so the list is pinned here
+    /// and the barrier is pinned there, and neither stands alone.
     #[test]
     fn the_only_untrusted_reads_offered_locally_are_the_mail_ones() {
         let untrusted: Vec<&&str> = LOCAL_TOOLS
@@ -2522,10 +2512,10 @@ mod tests {
 
     /// `send_to_chat` is `Acts` — pinned on its own, not folded into
     /// `the_mail_tools_are_what_brings_third_party_text_into_a_turn`'s table, because this one
-    /// assertion would still pass today even if the classification below it were deleted:
+    /// assertion would still pass even if the classification below it were deleted:
     /// `tool_effect` answers `Acts` for a name it does not recognise, which is the fail-safe
-    /// default and not evidence the table was written correctly. Written anyway, because a guard's
-    /// job is to catch tomorrow's edit, not today's — a later reclassification to `ReadsOwn` for
+    /// default and not evidence the table was written correctly. A guard's
+    /// job is to catch tomorrow's edit — a later reclassification to `ReadsOwn` for
     /// some plausible reason ("it only files a message") is exactly the drift this exists to catch
     /// before `permitted_after_untrusted` stops shutting it after a stranger's page.
     #[test]
@@ -3259,7 +3249,7 @@ mod tests {
         serde_json::from_value(args).expect("the arguments deserialise")
     }
 
-    /// Owner, 2026-11-04: a tree launched from the MCP tool lands into the integration branch unless
+    /// A tree launched from the MCP tool lands into the integration branch unless
     /// the caller asks to hold it, and the daemon is told so explicitly (its own default is `hold`).
     #[test]
     fn tree_launch_forwards_land_and_defaults_it_to_integration() {

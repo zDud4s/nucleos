@@ -1,4 +1,4 @@
-//! The analytics reads of the devtime tables (spec 2026-10-17-analytics-devtime §5.1): rows
+//! The analytics reads of the devtime tables : rows
 //! already grouped by UTC day for `analytics/devtime.rs` to assemble. Read-only; the only writer F2
 //! reaches is the feedback upsert in `rules.rs`, through `precision::mark_case`.
 //!
@@ -11,12 +11,11 @@ use sqlx::SqlitePool;
 // Moved to `nucleos-core` so the node's outbox payload reads the same query.
 pub use crate::central::span_days::{SPAN_DAY_PROJECT_SQL, SPAN_DAY_SQL, SpanDayRow};
 
-/// One read in its two forms (spec §6.5): `$global`, and `$project` with `$filter` spliced in after
-/// the window. One `(?3 IS NULL OR ss.project_id = ?3)` form was what these reads had, and EXPLAIN
-/// QUERY PLAN showed it `SCAN sp` for a single project too — SQLite plans the statement once, for
-/// either value of `?3`, so it cannot start from an index on `project_id`. The project form starts
-/// from `idx_devtime_sessions_project` (migration 0210) and reaches the rows by session; the
-/// global form names no `?3`, and is the same scan it always was.
+/// One read in its two forms: `$global`, and `$project` with `$filter` spliced in after the window.
+/// A single `(?3 IS NULL OR ss.project_id = ?3)` form is not used: SQLite plans the statement once,
+/// for either value of `?3`, so it would `SCAN sp` for a single project too and cannot start from an
+/// index on `project_id`. The project form starts from `idx_devtime_sessions_project` and reaches
+/// the rows by session; the global form names no `?3`.
 ///
 /// The span and message reads are the exception: they walk the day indexes of migration 0211 in
 /// GROUP BY order (`CROSS JOIN` keeps the devtime table outermost) and check the project per row,
@@ -42,7 +41,7 @@ macro_rules! global_and_project {
     };
 }
 
-/// Span time clipped to `[since, until)` and split at each UTC midnight (spec §4.2, §6.2): a span
+/// Span time clipped to `[since, until)` and split at each UTC midnight: a span
 /// counts on the days it RUNS, so the per-day sum equals the clipped wall-clock length.
 ///
 /// The caller passes `until = min(window end, now)`, which is also what keeps a span whose recorded
@@ -165,7 +164,7 @@ pub async fn message_day_rows(
 }
 
 /// Turns on one UTC day (of `started_at`). `correction_known` counts turns whose
-/// `opens_with_correction` is known (spec §6.4's `turns_known`).
+/// `opens_with_correction` is known (`turns_known`).
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct TurnDayRow {
     pub day: String,
@@ -208,8 +207,7 @@ pub async fn turn_day_rows(
 }
 
 /// The window's sessions for the quality strip: how many overlap it, how many are `dirty`, how many
-/// were never ruled (`rules_version` NULL, column of 0171) — their spans count as `useful`
-/// (spec §6.6).
+/// were never ruled (`rules_version` NULL, column of 0171) — their spans count as `useful`.
 #[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
 pub struct SessionCounts {
     pub sessions: i64,
@@ -269,7 +267,7 @@ pub async fn finding_rule_counts(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindingOrder {
-    /// `cost_ms` descending — a sort weight, never minutes (spec §6.7).
+    /// `cost_ms` descending — a sort weight, never minutes.
     Cost,
     /// `started_at` descending.
     Recent,
@@ -316,7 +314,7 @@ const FINDING_SELECT: &str = "SELECT f.finding_key, f.project_id, f.session_id, 
        AND (?4 IS NULL OR f.rule_id = ?4)";
 
 /// One page of findings, keyset-paginated on `(sort value, finding_key)` so a page never repeats or
-/// skips a row while marks are written (spec §6.7). Fetches `limit + 1` to know whether more
+/// skips a row while marks are written. Fetches `limit + 1` to know whether more
 /// remain.
 #[allow(clippy::too_many_arguments)]
 pub async fn findings_page(
@@ -586,7 +584,7 @@ mod tests {
         rows.iter().filter(|r| r.day == day).map(|r| r.ms).sum()
     }
 
-    /// Spec §9: 23:30 -> 00:45 UTC is 30 minutes on the first day and 45 on the second, 75 in all.
+    /// 23:30 -> 00:45 UTC is 30 minutes on the first day and 45 on the second, 75 in all.
     #[tokio::test]
     async fn span_split_at_midnight_sums_to_clipped_length() {
         let pool = pool().await;

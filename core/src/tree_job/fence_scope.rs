@@ -3,14 +3,13 @@
 //! Three filters sit in front of [`super::path_fence::check_leaf_diff`], and one rule behind it:
 //!
 //! - **Files that came from the integration branch.** A branch cut from a stale base, or one that
-//!   merged `master`, shows master's own diff in `target...branch` (7 of 200 past decisions listed
-//!   37-159 files such as `README.md`). A file whose content on the branch equals the project's
-//!   default branch is not the branch's work, so it is dropped before the fence looks at it.
+//!   merged `master`, shows master's own diff in `target...branch`. A file whose content on the
+//!   branch equals the project's default branch is not the branch's work, so it is dropped before
+//!   the fence looks at it.
 //! - **Formatter-only changes.** The daemon's `nucleos: autoformat` commit runs `cargo fmt` over the
-//!   whole crate, so it rewrites files the leaf never touched: `core/src/hooks.rs` (a file with
-//!   formatter drift left by direct commits) was out of path in 22 trees this way. A file whose two
-//!   versions differ only in layout (whitespace outside string/char/comment text, trailing commas)
-//!   is formatting, not a change.
+//!   whole crate, so it rewrites files the leaf never touched. A file whose two versions differ
+//!   only in layout (whitespace outside string/char/comment text, trailing commas) is formatting,
+//!   not a change.
 //! - **Governance files** ([`is_governance_path`]) are never auto-widened.
 //! - **Shared append-only files** ([`SHARED_APPEND_ONLY`]) are never fenced.
 //! - **A small unowned remainder** (at most [`AUTO_WIDEN_MAX`] files, none declared by a working

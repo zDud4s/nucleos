@@ -19,7 +19,7 @@ use super::model::Branch;
 use super::path_fence::outside_files;
 use crate::execution::worktree::CheckpointContext;
 
-/// Daemon-side formatter runs allowed per branch; past it the leaf is asked, as before.
+/// Daemon-side formatter runs allowed per branch; past it the leaf is asked.
 pub(super) const AUTOFMT_CAP: i64 = 3;
 const RUNS_KEY: &str = "autofmt_runs";
 const FMT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -236,13 +236,11 @@ async fn dirty(worktree: &Path) -> Result<bool, String> {
 
 /// PURE: the formatter-touched files the branch never changed itself. A whole-tree formatter also
 /// rewraps files with pre-existing drift, and the merge path-fence then refuses the branch for
-/// touching files outside its declared paths. A file is reverted only when it is not in the
-/// branch's committed diff (`own`) and was clean before the formatter ran (`dirty_before`): a file
-/// the node left dirty or untracked is the node's work, and reverting it would destroy it. Paths
-/// are compared with `/` separators. Of those, only the files the path fence would refuse (outside
-/// the branch's declared `paths`) are listed: drift inside the owned paths is committed, because the
-/// gate's whole-workspace fmt check stays red on it and the leaf could not fix a file it does not
-/// own. Empty `paths` restrict nothing, so nothing is listed.
+/// touching files outside its declared paths. A file is listed only when it is not in the branch's
+/// committed diff (`own`), was clean before the formatter ran (`dirty_before`; a dirty or untracked
+/// file is the node's work and must not be destroyed) and lies outside the declared `paths`: drift
+/// inside the owned paths is committed, because the gate's whole-workspace fmt check stays red on it.
+/// Paths are compared with `/` separators. Empty `paths` restrict nothing, so nothing is listed.
 fn files_to_revert(
     fmt_touched: &[String],
     own: &[String],
@@ -301,7 +299,7 @@ async fn dirty_snapshot(worktree: &Path) -> Option<Vec<String>> {
 /// Restores every file the formatter rewrote that was clean before it ran and that the branch's
 /// own diff (against its merge base with the default branch) does not contain. When HEAD is the
 /// merge base there is no branch work to tell the formatter's drift from, so nothing is reverted.
-/// Any git failure keeps the old behaviour (the whole formatter diff is committed) and is logged.
+/// Any git failure commits the whole formatter diff and is logged.
 async fn revert_foreign_rewrites(
     worktree: &Path,
     dirty_before: Option<&[String]>,

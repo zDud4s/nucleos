@@ -1,9 +1,6 @@
 //! The distiller: a durable queue of closed jobs and runs whose text is worth reading once, and
 //! the worker that turns each one into project-scoped learnings.
 //!
-//! Design source of truth: `<state_dir>/specs/2026-10-05-destilador-design.md` (§3 is the queue
-//! schema, §4 the causes and the worker). Phase A, packet P1 covers the queue, the cause vocabulary
-//! and the in-transaction enqueue helpers; nothing here reads a job's text yet.
 
 pub mod chats;
 pub mod model;
@@ -42,7 +39,7 @@ pub enum Cause {
     GateRecovered,
     ReviewBlocking,
     RunExhausted,
-    /// One ISO week of the owner's calendar; queued by `tick`, never by a job (Phase 7).
+    /// One ISO week of the owner's calendar; queued by `tick`, never by a job.
     CalendarWeek,
     /// A batch of exchanges of one chat; the row names its chat in `chat_id`.
     ChatExchanges,
@@ -1633,7 +1630,7 @@ mod tests {
             .unwrap_or_else(|| panic!("`{needle}` is missing from the dossier:\n{text}"))
     }
 
-    /// Spec §4.3: blocks 1..6 in a fixed order, and a ceiling cuts whole blocks from the END, never
+    /// Blocks 1..6 in a fixed order, and a ceiling cuts whole blocks from the END, never
     /// mid-block, saying so in the text; the run ids of a dropped block leave `runs`.
     #[test]
     fn the_dossier_keeps_its_order_and_cuts_whole_blocks_from_the_end() {
@@ -3414,7 +3411,7 @@ mod tests {
         assert_eq!(queued, 1);
     }
 
-    // ---- chat batches (spec 2026-10-22, B8/B10/B14) ----
+    // ---- chat batches ----
 
     use super::chats::fixtures;
 

@@ -473,7 +473,7 @@ def seed_from_main(main: Path, worktree: Path) -> None:
 
 def create_unit_tree(root: Path, main: Path, wave_id: int, unit: Unit, base: str,
                      worktree: Path, seeder: Callable[[Path, Path], None]) -> None:
-    """Spec §4.2 order: the worktree, then the seeding from main."""
+    """Order: the worktree, then the seeding from main."""
     worktree.parent.mkdir(parents=True, exist_ok=True)
     git(root, "worktree", "add", "-b", unit_branch(wave_id, unit.unit_id), str(worktree), base)
     seeder(main, worktree)

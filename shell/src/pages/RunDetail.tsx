@@ -68,10 +68,8 @@ export function RunDetail() {
 /**
  * The way back to the index, above the title.
  *
- * "Back to the index" was the last line of the page, under the stored output — so the
- * way out was reachable only by scrolling past everything somebody had come to read,
- * and it was drawn three times over the page's three states. One crumb, at the top,
- * where a person looks when they realise they are in the wrong run.
+ * One crumb, at the top, where a person looks when they realise they are in the
+ * wrong run.
  */
 function Crumb() {
   return (
@@ -99,7 +97,7 @@ function KnownRun({ id }: { id: number }) {
   const release = useReleaseWorktree(id);
   const detail = run.data;
   const showSkeleton = useDelayedLoading(detail === undefined && !run.isError);
-  // #3/#4: the way out of a run, by key. Cancelling is deliberately not offered here: it is the
+  // The way out of a run, by key. Cancelling is deliberately not offered here: it is the
   // hold-to-confirm button in the header, and a palette row or a bare key must not stop a run.
   const navigate = useNavigate();
   const toRuns = () => void navigate({ to: "/runs" });
@@ -231,13 +229,11 @@ function PartOfLine({ partOf }: { partOf: Run["part_of"] }) {
 /**
  * The run's exit code, said once, and where it went next.
  *
- * The exit code used to be written in the facts, again in the stop explanation, and a third
- * time (the gate's own) beside the suite output, each with its own wording; and the two links
- * that matter most for a run that is over, the run that continued it and the conversation it
- * belongs to, sat at the foot of the facts in muted small text. This strip is the one place for
- * both. The gate's exit code stays in the test gate panel because it is a different number,
- * the suite's and not the run's. Absent is not zero: a run killed before it reported has no
- * exit code, which is not the same as exiting 0.
+ * This strip is the one place for the run's exit code and for the two links that
+ * matter most once a run is over: the run that continued it and the conversation it
+ * belongs to. The gate's exit code stays in the test gate panel because it is a
+ * different number, the suite's and not the run's. Absent is not zero: a run killed
+ * before it reported has no exit code, which is not the same as exiting 0.
  */
 function Outcome({ run }: { run: Run }) {
   return (
@@ -264,19 +260,12 @@ function Outcome({ run }: { run: Run }) {
 /**
  * The two readings that are figures, on one line under the pipeline.
  *
- * It carried the run's state and its gate's as badges too, until `RunPipeline` above it started
- * drawing both as stages. Two readings of one state on one screen is worse than either alone:
- * they are a poll apart, and the moment they disagree a person has to work out which of them is
- * the app being slow. The states are the picture's; the figures are this row's.
+ * No state badges here: `RunPipeline` above draws the run's and the gate's state as
+ * stages, and two readings of one state are a poll apart, so they would disagree.
+ * The states are the picture's; the figures are this row's.
  *
- * They were spread over a headline that said them as prose and a panel that said them
- * again as a definition list — "still going; $0.0310 spent; gate passed" above, a badge
- * and a bar below. Prose is the wrong shape for a figure that changes every three
- * seconds: it cannot be compared with the same figure on the run before it, and it puts
- * a number in the middle of a sentence where the eye has to parse to find it.
- *
- * So the figures are drawn as themselves, in one row, in the order the questions are
- * asked: what has it cost, and how full is it.
+ * Figures are drawn as themselves, not as prose, so they can be compared with the
+ * run before: what has it cost, and how full is it.
  */
 function Instruments({ run }: { run: Run }) {
   return (
@@ -425,14 +414,10 @@ function RouteNotes({ route }: { route: RouteInfo }) {
  * Where this run's prompt came from: the part we wrote, and everything else.
  *
  * **Two numbers, and there will never be a third.** The daemon knows exactly
- * what it put on the command line — the tool schemas its MCP server announced,
- * the standing instructions it appended, the helper definitions, the prompt —
- * and it knows the total the CLI reported. It does not know, and cannot find
- * out, how the remainder divides. The CLI's own system prompt, its built-in
- * tool definitions and whatever it loaded from a CLAUDE.md are all inside the
- * residual, and the daemon never sends the last of those, so no honest number
- * for it exists on this side. A third line here naming one of them would be a
- * guess wearing a measurement's clothes.
+ * what it put on the command line and the total the CLI reported, but not how
+ * the remainder divides (the CLI's own system prompt, built-in tool definitions,
+ * anything it loaded from a CLAUDE.md). A third line naming one of them would be
+ * a guess wearing a measurement's clothes.
  *
  * Both are labelled *estimate* and neither is labelled *tokens*, because both
  * are four characters to the token — right about the order of magnitude and
@@ -445,11 +430,9 @@ function RouteNotes({ route }: { route: RouteInfo }) {
  * read as *the CLI added nothing*, the exact opposite of the truth.
  */
 function PromptBudget({ authored, cliOwn }: { authored: number | null; cliOwn: number | null }) {
-  // Grouped for readability, and grouped by a NAMED locale rather than the
-  // host's. A bare `toLocaleString()` follows whatever ICU locale the machine
-  // happens to have, which rendered this `10 500` — narrow no-break space —
-  // under the test runner's own. The shell is English throughout, so the
-  // separator is a fact about this page and not about the machine showing it.
+  // Grouped by a NAMED locale rather than the host's: a bare `toLocaleString()`
+  // follows the machine's ICU locale (e.g. `10 500` with a narrow no-break space).
+  // The shell is English throughout.
   const grouped = (value: number) => value.toLocaleString("en-US");
   if (authored === null) {
     return (
@@ -500,11 +483,9 @@ function Fact({
 /**
  * The two answers to "how did this end" in one panel, the suite's and the tool gate's.
  *
- * They were two panels in a row, and a failed run was read across both (and the exit code a
- * third time in the strip above). The sub-headings keep the distinction the two names exist
- * for: "Test gate" is a deterministic suite, "Why it stopped" is the daemon's own account.
- * The second is silent while it loads or when it cannot be read, so the panel then holds the
- * first alone.
+ * The sub-headings keep the distinction the two names exist for: "Test gate" is a
+ * deterministic suite, "Why it stopped" is the daemon's own account. The second is
+ * silent while it loads or when it cannot be read, so the panel then holds the first alone.
  */
 function EndBlock({ run, id, alive }: { run: Run; id: number; alive: boolean }) {
   return (
@@ -525,9 +506,7 @@ function EndBlock({ run, id, alive }: { run: Run; id: number; alive: boolean }) 
  *
  * A NULL `gate_status` is **no gate configured**, and it is rendered through
  * the same table every other state on this page goes through, so it cannot
- * quietly become a red pill. The distinction matters most for the person who
- * never wrote a gate: a UI that shows their absent test suite as a failure is
- * telling them their code is broken on the evidence of nothing at all.
+ * quietly become a red pill: an absent test suite is not a failure.
  */
 function GateSection({ run }: { run: Run }) {
   const measured = run.gate_status !== null && run.gate_status.trim() !== "";
@@ -566,9 +545,7 @@ function GateSection({ run }: { run: Run }) {
  * "Test gate" above is the DETERMINISTIC gate: a test suite that ran and returned an
  * exit code, a verdict about the code. This is the TOOL gate: the classifier
  * deciding, call by call, whether the run was allowed to do a thing — and its
- * `kind: "gate"` means the run stopped waiting for a person to say yes. Two
- * mechanisms, one word, and a reader who conflates them draws exactly the wrong
- * conclusion about why their night ended.
+ * `kind: "gate"` means the run stopped waiting for a person to say yes.
  *
  * Nothing is rendered from `leading_up` for a kind that does not carry it: the
  * daemon sends `null` there rather than omitting the key, so an empty list and
@@ -878,8 +855,8 @@ function RunTail({ id, alive, recorded }: { id: number; alive: boolean; recorded
 /**
  * The tail as events, parsed once per line instead of once per poll.
  *
- * `readRunStream(text)` re-read the whole of a buffer that can hold two megabytes on every
- * chunk. The tail only grows at its end, so the finished lines (everything up to the last
+ * Re-reading the whole buffer (up to two megabytes) on every chunk is avoided: the
+ * tail only grows at its end, so the finished lines (everything up to the last
  * newline) are parsed once and kept, each poll parses only the lines added since, and the
  * unfinished last line is read on its own every time. A raw run that straddles two reads is
  * joined back into one event, which is what a single parse of the whole text would have made.
@@ -1188,12 +1165,9 @@ function daemonProse(refusal: ApiRefusal): Record<string, string> {
 /**
  * One derived sentence about where this run got to.
  *
- * **No figures.** It used to read "still going; $0.0310 spent; gate passed", and all
- * three of those are readings that belong in the strip below it, drawn as themselves:
- * a spend written into a sentence cannot be compared with the spend on the run before,
- * and a semicolon list of three states is a table somebody typed out. Terminal states use the
- * badge below names the state; only a live run needs the prose "still going". What is left
- * is the one thing that is genuinely prose — what this run was for, and where it ran.
+ * **No figures**: spend and gate state belong in the strip below, drawn as
+ * themselves. The badge below names the state; only a live run needs the prose
+ * "still going". What is left is what this run was for, and where it ran.
  */
 function headline(run: Run): string {
   // The badge below already names the state. A terminal headline says where it ran; only a live

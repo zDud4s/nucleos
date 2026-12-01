@@ -78,7 +78,7 @@ pub struct AgentMeta {
 }
 
 impl AgentMeta {
-    /// The harness's own "ended cleanly" marker (spec §3, children).
+    /// The harness's own "ended cleanly" marker (children).
     pub fn is_closed(&self) -> bool {
         self.finished || self.stopped_by_user
     }
@@ -113,7 +113,7 @@ pub trait ProcessProbe: Send + Sync {
     fn probe(&self, pid: u32) -> Proc;
 }
 
-/// Spec §4: a registry entry is live only if its PID is alive AND the process is the one that
+/// A registry entry is live only if its PID is alive AND the process is the one that
 /// wrote it (`procStart` equal), so a recycled pid does not resurrect a dead session.
 pub fn is_same_process(session: &SessionFile, probe: &dyn ProcessProbe) -> bool {
     match probe.probe(session.pid) {

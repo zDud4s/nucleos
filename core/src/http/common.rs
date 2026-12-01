@@ -14,11 +14,8 @@ pub(super) struct ProjectQuery {
     pub(super) project_id: String,
 }
 
-/// A read of a project, optionally as one run sees it.
-///
-/// `run` is what makes the Code mode a review surface rather than a file browser: with it, every
-/// reader answers from that run's worktree — the file as the agent left it, not as the trunk has
-/// it.
+/// A read of a project, optionally as one run sees it: with `run`, every reader answers from that
+/// run's worktree, not from the trunk.
 #[derive(Deserialize)]
 pub(super) struct ReadQuery {
     pub(super) path: Option<String>,
@@ -27,11 +24,8 @@ pub(super) struct ReadQuery {
 
 /// Reads an absent list, a `null` list and an empty list as the same thing: nothing.
 ///
-/// `#[serde(default)]` alone covers only the ABSENT case, and Go's `encoding/json` writes a nil
-/// slice as `null` rather than omitting it. That gap ate a real inbox: the sidecar read the mail,
-/// the núcleo answered 422, and the batch replayed into the same wall every five minutes. It
-/// survived the tests because the fixtures omitted the field, which is a shape the sidecar never
-/// sends. There is no message these three encodings could carry that differs.
+/// `#[serde(default)]` alone covers only the absent case, and Go's `encoding/json` writes a nil
+/// slice as `null` rather than omitting it.
 pub(super) fn absent_or_null_is_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -42,15 +36,13 @@ where
 
 /// PURE: builds a `Content-Disposition` for a filename chosen by a stranger.
 ///
-/// Always `attachment`, never `inline`: the bytes came from outside and nothing renders them in
-/// place. The name goes out twice — a conservative ASCII form for old clients and the RFC 6266
-/// `filename*` form for everything else — and both are built from `safe_filename`'s output, so a
-/// name carrying a carriage return cannot end this header and begin one of the sender's choosing.
+/// Always `attachment`, never `inline`: the bytes came from outside. The name goes out as an ASCII
+/// form and an RFC 6266 `filename*` form, both built from `safe_filename`'s output, so a carriage
+/// return cannot end this header and begin one of the sender's choosing.
 pub(super) fn content_disposition(filename: &str) -> String {
     let safe = crate::integrations::email::safe_filename(filename);
-    // The quoted form cannot carry a quote or a backslash without escaping them, and a filename is
-    // not worth the escaping rules — anything outside a plain set becomes an underscore, and the
-    // faithful version travels in `filename*` alongside it.
+    // Anything outside a plain set becomes an underscore rather than being escaped; the faithful
+    // name travels in `filename*`.
     let ascii: String = safe
         .chars()
         .map(|c| {
@@ -72,13 +64,9 @@ pub(super) fn content_disposition(filename: &str) -> String {
     format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
 }
 
-/// Turns a folder refusal into a status. `Escapes` and `Unsafe` are both 400: the request named
-/// something it may not name, and which of the two rules caught it is not the caller's business —
-/// a distinction here would be a probe for how the guard is built.
-///
-/// The three 409s are not one answer either, and they do not need to be: a caller knows which of
-/// the four operations it just asked for, so "conflict" reads as one sentence per route — this is
-/// not a folder, this name is taken, this folder still has things in it.
+/// Turns a folder refusal into a status. `Escapes` and `Unsafe` are both 400, so the response does
+/// not reveal which rule of the guard caught the request. The 409s are told apart by the route the
+/// caller asked.
 pub(super) fn folder_status(error: crate::files::PathError) -> StatusCode {
     use crate::files::PathError;
     match error {
@@ -91,10 +79,8 @@ pub(super) fn folder_status(error: crate::files::PathError) -> StatusCode {
 
 #[derive(serde::Serialize)]
 pub(super) struct SavedFile {
-    /// The name it was ACTUALLY stored under, which can differ from the one it arrived with twice
-    /// over: once because the name was made safe, once because it collided. True of a sender's
-    /// attachment and of a file the user picked themselves — this is the answer to "where did it
-    /// go", and guessing it is how a caller ends up naming a file that is not there.
+    /// The name it was actually stored under, which can differ from the one it arrived with
+    /// (made safe, or renamed on collision).
     pub(super) filename: String,
     pub(super) folder: String,
 }
@@ -103,8 +89,7 @@ pub(super) fn inspect_status(error: inspect::InspectError) -> StatusCode {
     match error {
         inspect::InspectError::NotFound => StatusCode::NOT_FOUND,
         inspect::InspectError::UnsafePath => StatusCode::BAD_REQUEST,
-        // The only one the caller cannot diagnose from the status code alone, so it is the only one
-        // worth a line in the log.
+        // The only one the caller cannot diagnose from the status, so the only one logged.
         inspect::InspectError::Io(error) => {
             tracing::warn!(%error, "project inspection failed");
             StatusCode::INTERNAL_SERVER_ERROR
@@ -114,16 +99,11 @@ pub(super) fn inspect_status(error: inspect::InspectError) -> StatusCode {
 
 /// Where a read of this project should happen: the project itself, or one run's worktree.
 ///
-/// **The subject of a review is the run, not the repository**, so every reader in this family takes
-/// an optional `run` and answers from that run's checkout when it is given. Without it they answer
-/// from the project root exactly as before, which is what every existing caller gets.
+/// Without `run` readers answer from the project root; with it, from that run's checkout.
 ///
-/// **The `project_id` in the lookup is the guard, and it is the whole security argument here.** A
-/// worktree path is otherwise reachable by asking any project for any run id — the daemon holds
-/// worktrees for every project in one table — so the row must match the project being asked, not
-/// merely exist. A run whose worktree has been released has `removed_at` set and is refused too:
-/// the directory is gone, and answering from a stale path would read whatever has since been put
-/// there.
+/// **The `project_id` in the lookup is the security guard.** The daemon holds worktrees for every
+/// project in one table, so the row must match the project being asked, not merely exist. A
+/// released worktree (`removed_at` set) is refused too: a stale path could hold anything.
 pub(super) async fn resolve_read_root(
     state: &AppState,
     id: &str,
@@ -172,9 +152,8 @@ pub(super) fn machine_config_root(
 /// This project's state directory, `~/.nucleos/projects/<id>/`, or the refusal saying why there is
 /// none.
 ///
-/// Two refusals, and they are different facts: `no_machine_root` is this machine having no home
-/// directory, and `bad_project_id` is an id that cannot name a directory without meaning another
-/// one (`project::state::valid_id`).
+/// `no_machine_root` means no home directory; `bad_project_id` means an id that cannot name a
+/// directory without meaning another one (`project::state::valid_id`).
 pub(super) fn project_state_dir(
     state: &AppState,
     id: &str,
@@ -186,16 +165,9 @@ pub(super) fn project_state_dir(
 
 /// The fence in force in one project, read off the disk on the thread pool.
 ///
-/// `spawn_blocking`, because assembling it reads the stored pins and walks whatever bundles are
-/// installed. Small work, but filesystem work, and the runtime this daemon shares with every
-/// sidecar and every run is not the place to do it inline.
-///
-/// A machine with no home directory has no library, which is an empty shelf and not a failure: the
-/// núcleo's own rows still stand, so the write boundary never disappears because a path lookup came
-/// back empty.
-///
-/// The same is true of a project with no stored pins: no `workflow_pins` document means nothing is installed,
-/// and the fence is the núcleo's rows alone.
+/// `spawn_blocking`, because assembling it does filesystem work. A machine with no home directory,
+/// or a project with no stored pins, has an empty library, not a failure: the núcleo's own rows
+/// still stand, so the write boundary never disappears.
 pub(super) async fn claims_for_project(
     state: &AppState,
     id: &str,
@@ -227,25 +199,17 @@ pub(super) fn refusal_with_detail(
 
 /// The longest prefix, op kind or branch one declaration may carry.
 ///
-/// A route limit rather than a schema one, and the reason is the hook's hot path: `ShellRules`
-/// re-folds every stored prefix on every comparison, and that comparison runs once per tool call of
-/// every run of this project. Nothing else bounds what one POST can put there. A prefix has
-/// `SAFE_COMMAND_PREFIXES`' shape — `bash scripts/gates.sh` is twenty-one characters — so this is
-/// generous by more than an order of magnitude and still stops a 200 KB string reaching that path.
+/// A route limit because the hook's hot path (`ShellRules`) re-folds every stored prefix on every
+/// tool call, and nothing else bounds what one POST can put there. Real prefixes are tens of
+/// characters.
 pub(super) const MAX_DECLARATION_LEN: usize = 512;
 
 /// Refuses a project this daemon has never heard of, without requiring it to be switched ON.
 ///
-/// **Deliberately not `resolve_project_root`, which is what the neighbouring routes use.** That one
-/// reads `autopilot_state.project_root`, and `autopilot::set_project_mode` persists that column as
-/// `NULL` for `Mode::Off` — so it 404s a project that is on the roster and merely paused. Declaring
-/// what a project may do while it is off is a reasonable thing to want, and often the very moment
-/// you would want it: the reach is what you set before you switch autonomy on.
-///
-/// So this asks the weaker question the roster itself asks — is there a row at all. It still closes
-/// what it was added for: a typo'd id used to answer 204 and then show the rule back through the
-/// GET, which is indistinguishable from a real project with no rules, so the owner's only feedback
-/// loop confirmed a `deny` that nothing anywhere would ever enforce.
+/// Deliberately not `resolve_project_root`: that reads `autopilot_state.project_root`, which is
+/// `NULL` for `Mode::Off`, so it would 404 a paused project. This only asks whether a row exists,
+/// and still refuses a mistyped id so a declaration is never confirmed for a project that is not
+/// there.
 pub(super) async fn project_is_on_the_roster(
     state: &AppState,
     id: &str,
@@ -273,26 +237,17 @@ pub(super) async fn project_is_on_the_roster(
 
 /// The emergency stop, asked only of the declarations that WIDEN.
 ///
-/// **`post_project_command`'s argument for needing no stop does not transfer here, and this is the
-/// one route family in this file where it does not.** That one says it "writes a database row, like
-/// `POST /wip-limit` beside it, and neither of those starts anything" — true, because every reader
-/// of those rows is a start point, and the stop already guards every start point. The rows written
-/// here are read by `hooks.rs`, per decision, with no cache and no `kill_switch_engaged` call
-/// anywhere in it. `set_kill_switch` flips a flag and cancels nothing already running, so with the
-/// stop engaged an `allow` declared here still binds the very next tool call of every in-flight run
-/// of this project. That is a widening the stop was supposed to make impossible.
+/// Unlike `post_project_command`, these rows are read by `hooks.rs` per decision with no
+/// `kill_switch_engaged` check, and the stop cancels nothing already running, so an `allow` declared
+/// with the stop engaged would still bind the next tool call of every in-flight run.
 ///
-/// **Only the widenings.** A `deny`, and all four DELETEs, stay open with the stop engaged: an
-/// emergency stop that stopped somebody NARROWING autonomy would be holding the door open on the
-/// way out. It is the asymmetry `hooks::downgrade_if_unreadable` already takes, where only the
-/// `allow` is touched.
+/// **Only widenings are gated.** A `deny` and all DELETEs stay open with the stop engaged, because
+/// narrowing autonomy must never be blocked (as in `hooks::downgrade_if_unreadable`).
+/// `POST /land-targets` is not gated: a target binds nothing until a landing, which goes through the
+/// queue the stop already governs.
 ///
-/// `POST /land-targets` is not gated either, and that is a judgement rather than an oversight: a
-/// landing target binds nothing until a landing is attempted, and a landing goes through the queue,
-/// which the stop already governs at its own start point.
-///
-/// Both switches and `unwrap_or(true)`, copied from `post_project_command_run` rather than invented:
-/// a stop nobody can read is a stop.
+/// Both switches and `unwrap_or(true)`, as in `post_project_command_run`: a stop nobody can read is
+/// a stop.
 pub(super) async fn declaration_halted(
     state: &AppState,
     id: &str,
@@ -331,20 +286,13 @@ pub(super) fn within_length(
 
 /// How long the three git reads get, together.
 ///
-/// Short on purpose. This runs while somebody waits on a wizard, all three commands are local, and a
-/// repository whose `.git` is on a disconnected network share is exactly the case that would
-/// otherwise hold the request open. Missing git facts degrade to `None`, which the page shows as
-/// "not read" rather than as "there is no remote".
-///
-/// `get_project_github_repo` shares it rather than naming a second duration. The two are the same
-/// proposition — local git reads with a person waiting on a page — and two numbers here is how one
-/// of them ends up generous enough to hang the request the other was written to protect.
+/// Short on purpose: a person waits on a wizard, and a `.git` on a disconnected network share would
+/// otherwise hold the request open. Missing git facts degrade to `None` ("not read", not "no
+/// remote"). `get_project_github_repo` shares it.
 pub(super) const DETECT_GIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Each failure gets the status that sends a reader to the right place.
-///
-/// A switched-off pillar and an absent `gh` are 503: the request was fine and this machine cannot
-/// serve it. A missing token is 403, because somebody has to paste a credential. A timeout is 504.
+/// A switched-off pillar and an absent `gh` are 503 (the machine cannot serve the request); a
+/// missing token is 403; a timeout is 504.
 pub(super) fn github_failure_status(failure: &crate::integrations::github::Failure) -> StatusCode {
     match failure {
         crate::integrations::github::Failure::NotConfigured
@@ -357,9 +305,7 @@ pub(super) fn github_failure_status(failure: &crate::integrations::github::Failu
 
 /// The longest query the name completion will act on.
 ///
-/// Not a safety limit — `mentions::matching` walks the same tree whatever it is given. It is a
-/// statement about what the field is for: past this, what arrived is not somebody typing a filename
-/// and answering it as though it were would be answering the wrong question slowly.
+/// Not a safety limit: past this, the input is not somebody typing a filename.
 pub(super) const MENTION_QUERY_LIMIT: usize = 100;
 
 #[derive(serde::Deserialize)]
@@ -373,36 +319,24 @@ pub(super) fn chars(text: &str) -> Vec<char> {
     text.chars().collect()
 }
 
-/// The `models` document from the settings snapshot, per request, so a choice written through the
-/// settings door is live without a restart (the snapshot is swapped on each committed write, and
-/// is not held on `AppState`, which every caller of this depends on).
-///
-/// Unreadable or absent answers the defaults, matching what startup does: a picker that fails
-/// closed leaves somebody unable to change a model because of a typo in a key that has nothing to
-/// do with models.
+/// The `models` document from the settings snapshot, read per request so a written choice is live
+/// without a restart. Unreadable or absent answers the defaults.
 pub(super) fn models_config() -> crate::config::ModelsConfig {
     crate::config::models_config_now()
 }
 
 /// How long the `/api/tags` menu probe waits, and no more.
 ///
-/// A couple of seconds, not `runner::OLLAMA_EXCHANGE_TIMEOUT` (120s) — that timeout is sized for a
-/// COLD MODEL LOADING before it can answer a generation request, which has nothing to do with this
-/// probe. `get_assistant_models` and `chosen_brain` are called whenever a menu opens and the window
-/// may poll either, so a wedged or unreachable Ollama must cost the menu a brief pause and then
-/// today's menu — never a hung window while a person is only trying to see what is on offer.
+/// Not `runner::OLLAMA_EXCHANGE_TIMEOUT`, which is sized for a cold model load. Menus open often, so
+/// a wedged Ollama must cost a brief pause and then the catalogue menu, never a hung window.
 pub(super) const OLLAMA_TAGS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The one shared client every `/api/tags` probe goes through, built once rather than once per
-/// request — the same one-client-per-route argument `assistants::ConfiguredAssistants` already
-/// makes for the turn-serving routes: `reqwest::Client::new()` (or a fresh `builder()`) per request
-/// rebuilds a whole connection pool and TLS backend every time, and these two routes are called
-/// often enough (whenever a menu opens, possibly polled) for that cost to be worth avoiding.
+/// The one shared client every `/api/tags` probe goes through, built once: a client per request
+/// would rebuild a connection pool and TLS backend each time.
 pub(super) static OLLAMA_TAGS_CLIENT: std::sync::OnceLock<reqwest::Client> =
     std::sync::OnceLock::new();
 
-/// Builds `OLLAMA_TAGS_CLIENT` the first time it is asked for, and hands back the same client every
-/// time after — never a fresh one per call, per this module's own constraint above.
+/// Builds `OLLAMA_TAGS_CLIENT` on first use and returns the same client afterwards.
 pub(super) fn ollama_tags_client() -> &'static reqwest::Client {
     OLLAMA_TAGS_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
@@ -415,18 +349,11 @@ pub(super) fn ollama_tags_client() -> &'static reqwest::Client {
 /// The menu both the picker and the door work from: the configured catalogue, merged with what
 /// this machine actually has pulled.
 ///
-/// The one place `models_config()` and `installed_local_models` are read together, so
-/// `chosen_brain` and `get_assistant_models` cannot each assemble their own copy of this join and
-/// drift apart the day somebody changes one of them — a filter, a sort, a source — and not the
-/// other. Read from the file on every call rather than cached in `AppState`: a pinned choice travels
-/// as `--model` on the turn itself, so a name added to the file is one the daemon can already run,
-/// and a catalogue cached at startup would spend a whole daemon lifetime refusing it.
+/// The one place `models_config()` and `installed_local_models` are joined, so `chosen_brain` and
+/// `get_assistant_models` cannot drift apart. Read on every call, not cached in `AppState`.
 ///
-/// Fails closed on every kind of Ollama trouble (unreachable daemon, non-2xx, unreadable body) to
-/// `catalogue()`'s own menu rather than an error or a hang: `installed_local_models` answers an
-/// empty list on failure, `catalogue_with_installed` with an empty list IS `catalogue()`, and
-/// `OLLAMA_TAGS_CLIENT` — built once and reused, never a fresh client per call — bounds how long a
-/// wedged Ollama can hold up either caller to `OLLAMA_TAGS_TIMEOUT`.
+/// Any Ollama trouble (unreachable, non-2xx, unreadable body) yields `catalogue()`'s own menu, and
+/// `OLLAMA_TAGS_TIMEOUT` bounds the wait.
 pub(super) async fn menu(
     asking: Asking,
 ) -> (
@@ -434,10 +361,8 @@ pub(super) async fn menu(
     Vec<crate::config::AssistantChoice>,
 ) {
     let config = models_config();
-    // "Which models has `ollama pull` fetched?" is an Ollama question, asked of `/api/tags`, which
-    // only Ollama serves. On any other resolved engine — and on a refused one, whose local rows
-    // `catalogue_scoped` drops entirely — the probe is a dial nothing reads, paid on every menu
-    // open against a server that does not answer it, so the list is simply empty instead.
+    // `/api/tags` is served only by Ollama. On any other engine (or a refused one, whose local rows
+    // `catalogue_scoped` drops) the probe would be wasted, so the list is empty.
     let installed = if matches!(
         config.local_engine(),
         Ok(crate::config::ResolvedLocalEngine {
@@ -464,10 +389,8 @@ pub(super) async fn menu(
 pub(super) enum BrainRefusal {
     /// No catalogue entry — the current `menu()`, installed models included — names this id.
     UnknownModel,
-    /// The id names a real choice, but this machine cannot serve what it names —
-    /// `Assistants::can_serve`'s own reason, carried verbatim into the refusal body of both
-    /// doors that ask — opening a conversation and re-pointing one — so somebody who picked a
-    /// model this machine cannot run is told which one and why, not handed a bare 503.
+    /// The id names a real choice this machine cannot serve; carries `Assistants::can_serve`'s
+    /// reason verbatim into the refusal body.
     CannotServe(String),
 }
 
@@ -491,30 +414,18 @@ pub(super) fn rooted_of(asking: Asking) -> Option<bool> {
 
 /// Which route a choice id names and can actually run, or a refusal.
 ///
-/// One function because two routes ask — opening a conversation and re-pointing one — and sharing
-/// `menu()` (above) with `get_assistant_models` is how the two are kept from disagreeing about which
-/// names are real: the menu the picker is served and the menu the door validates against are the
-/// same read, not two copies that could come apart.
+/// Shares `menu()` with `get_assistant_models`, so the menu the picker is served and the one the
+/// door validates against are the same read.
 ///
-/// Checks the cheap, file-only `catalogue()` first, and only reaches for `menu()` — installed models
-/// included, over `OLLAMA_TAGS_CLIENT` — when the id is not there. This is safe because
-/// `catalogue_with_installed` is documented on `config.rs` to always return a SUPERSET of
-/// `catalogue()`: the merge only ever adds local entries, and none at all when
-/// `local_assistant_model` is unset. So an id found in the cheap set would have been found in the
-/// merged one too — no id changes its answer, no refusal changes — while the common cases (every
-/// cloud model, the hosted model, the already-configured local model) never touch the network at
-/// all. Do not drop this fast path or flip the order: either would put a 2s Ollama probe back in
-/// front of every chat creation and patch, cloud models included.
+/// Checks the cheap, file-only `catalogue()` first and only calls `menu()` (with the Ollama probe)
+/// when the id is not there. This is safe because `catalogue_with_installed` always returns a
+/// superset of `catalogue()`. Do not drop this fast path or flip the order: it keeps the Ollama
+/// probe off every chat creation and patch, cloud models included.
 ///
-/// Once the id resolves to a route, `state.assistants.can_serve` is asked whether this machine can
-/// actually run it. Only `Refusal::CannotServe` is surfaced as a refusal here: the other three
-/// variants (`RouteNotConfigured`, `HostedModelNamedButNoKey`, `NotServedByThisFactory`) answer "is
-/// this ROUTE configured or reachable at all", which is `serves`'s question, asked at turn time —
-/// not this door's. `ConfiguredAssistants::can_serve` never returns any of those three for a route
-/// this catalogue actually named a choice for, but a double standing in for "nothing is configured"
-/// (`assistants::NoAssistants`) may, and treating that as a capability refusal here would refuse
-/// every cloud pick the moment `state.assistants` is not fully wired — the wrong door, not a
-/// capability gap.
+/// Once the id resolves, `state.assistants.can_serve` is asked; only `Refusal::CannotServe` is
+/// surfaced. The other variants answer whether the route is configured at all, which is `serves`'s
+/// question at turn time, and a double such as `assistants::NoAssistants` may return them, which
+/// must not refuse every cloud pick.
 pub(super) async fn chosen_brain(
     state: &AppState,
     id: &str,
@@ -570,14 +481,9 @@ pub(super) async fn chosen_brain_in(
 
 /// Tells an absent field from one explicitly sent as `null`.
 ///
-/// `Option<Option<T>>` alone does NOT do this. Serde maps a JSON `null` onto the OUTER option, so
-/// `{"model": null}` and `{}` both arrive as `None` and the unpin is silently dropped — the field
-/// has three states in the type and two on the wire. Deserializing the inner option and wrapping it
-/// in `Some` is what makes the third reachable: absent never calls this at all and falls to
-/// `Default`, while `null` calls it and comes back `Some(None)`.
-///
-/// Found by a test that pinned a value and then cleared it. The ones that only cleared an already
-/// empty field passed either way, which is the shape of test that agrees with any implementation.
+/// `Option<Option<T>>` alone does not: serde maps a JSON `null` onto the outer option, so
+/// `{"model": null}` and `{}` both arrive as `None`. Wrapping the inner option in `Some` makes
+/// `null` come back `Some(None)`, while an absent field never calls this and falls to `Default`.
 pub(super) fn sent_even_if_null<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: serde::Deserialize<'de>,

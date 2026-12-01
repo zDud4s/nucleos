@@ -8,7 +8,7 @@ import { ErrorNote } from "../ui";
  *
  * **Read-only on purpose.** The map is a versioned file the repository owns, and the app is not its
  * author: a button that wrote it would be a second author of a document git already owns, and a
- * rewrite through the app would skip the queue every other change to it goes through (spec §3.3).
+ * rewrite through the app would skip the queue every other change to it goes through.
  * So the page shows the state, offers the proposal to copy, and says where it goes.
  */
 

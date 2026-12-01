@@ -14,24 +14,17 @@ export type { SidecarState, SubsystemReadout } from "./system";
  * decisions (distinct from Waiting's), the sites a project has logged into,
  * and the one health reading this pillar has.
  *
- * `BrowserSession`, `WheelRequest`, `isWheelRequest` and {@link useWheelRequests}
- * moved here from `data/waiting.ts` — Browser data, not Waiting's — and are
- * re-exported there under the idiom that file already uses for
- * `useContactMerges`, so the Waiting queue's own import keeps working
- * unchanged.
+ * `BrowserSession`, `WheelRequest`, `isWheelRequest` and {@link useWheelRequests} are
+ * re-exported by `data/waiting.ts`, so the Waiting queue's own import keeps working.
  *
- * **Wheel decisions are mostly not this page's.** Taking or refusing a requested
- * wheel is `POST /proposals/{id}/approve|reject`, decided on the Waiting
- * page; {@link useApproveWheel} is the one door to the approval here, used only
- * by Waiting because it must carry the seat and keep its nonce. This file still reads `GET /browser/sessions` because that is also
- * where every OTHER session mode lives, but it adds no door back into that
- * decision. What this pillar owns instead is the handover's own two-step
- * question, once a person is actually driving: `POST /browser/return` gives
- * the wheel back (and closes the session in the same call), and `POST
- * /browser/keep` answers "keep these?" over the chain that came back with
- * it — a session already closed by the time that question is asked, so the
- * chain travels in the mutation's own response rather than in a further
- * read of the sessions list (`core/src/browser/wheel.rs:222-275`).
+ * **Wheel decisions are mostly not this page's.** Taking or refusing a requested wheel is
+ * `POST /proposals/{id}/approve|reject`, decided on the Waiting page; {@link useApproveWheel} is
+ * the one door to the approval here, used only by Waiting because it must carry the seat and keep
+ * its nonce. What this pillar owns is the handover's two-step question, once a person is driving:
+ * `POST /browser/return` gives the wheel back (and closes the session in the same call), and
+ * `POST /browser/keep` answers "keep these?" over the chain that came back with it. The session is
+ * already closed by then, so the chain travels in the mutation's own response rather than in a
+ * further read of the sessions list (`core/src/browser/wheel.rs`).
  */
 
 /* ----------------------------------------------------------------- shapes -- */
@@ -48,7 +41,7 @@ export interface BrowserSession {
   requested_url: string;
   final_url: string;
   rule: string;
-  /** Spec §4.4's state machine. `wheel-requested` is the only one Waiting decides. */
+  /** The session state machine. `wheel-requested` is the only one Waiting decides. */
   mode: "agent" | "wheel-requested" | "human" | "delivery-failed";
   /** Who holds the wheel while `mode` is `human`: this shell, or a real window. Null otherwise. */
   seat: "shell" | "window" | null;
@@ -83,7 +76,7 @@ export interface BrowserSession {
  *
  * `proposal_id` is nullable on a session and not on one of these: a session in
  * `wheel-requested` with no proposal yet is the window between the mode flipping
- * and the record landing (spec §4.4 rule 3), and there is nothing to answer.
+ * and the record landing, and there is nothing to answer.
  */
 export interface WheelRequest extends BrowserSession {
   proposal_id: number;
@@ -146,11 +139,10 @@ export interface Written {
 }
 
 /**
- * What this page shows for browser health: the one subsystem the daemon
- * measures, plus — only when it is not `ok` — the sidecar's own prose. Never
- * three states: `health.rs:160-169` says outright that the Chromium download
- * belongs to the sidecar (which reports it by refusing to start with a
- * message naming the path), and no route exposes progress on it.
+ * What this page shows for browser health: the one subsystem the daemon measures, plus — only
+ * when it is not `ok` — the sidecar's own prose. Never three states: the Chromium download belongs
+ * to the sidecar (it reports it by refusing to start with a message naming the path), and no route
+ * exposes progress on it (`health.rs`).
  */
 export interface BrowserHealth {
   subsystem: SubsystemReadout | null;
@@ -176,8 +168,7 @@ export function useBrowserSessions() {
 }
 
 /**
- * The sessions where an agent has asked for the wheel — moved from
- * `data/waiting.ts` verbatim; Waiting re-exports this name.
+ * The sessions where an agent has asked for the wheel; Waiting re-exports this name.
  */
 export function useWheelRequests() {
   return useQuery({
@@ -203,14 +194,10 @@ export function useBrowserSites(projectId: string | undefined) {
 /**
  * The one browser reading this shell can make honestly.
  *
- * Reads the SAME cache entries every other pillar's health does —
- * `useSystemHealth()` narrowed to `browser_sidecar`, `useSidecars()` narrowed
- * to `name === "browser"` — a different literal, because the health probe's
- * own label and the supervisor's registry key are not the same string
- * (`crate::sidecar::BROWSER == "browser"`). `sidecar` stays `null` while the
- * subsystem is `ok`: the sidecar's own prose has nothing to add to a
- * subsystem that is not failing. This declares no query of its own — it only
- * narrows the two hooks in `data/system.ts`.
+ * Reads the SAME cache entries every other pillar's health does — `useSystemHealth()` narrowed to
+ * `browser_sidecar`, `useSidecars()` narrowed to `name === "browser"` (a different literal: the
+ * health probe's label and the supervisor's registry key differ, `crate::sidecar::BROWSER`).
+ * `sidecar` stays `null` while the subsystem is `ok`. This declares no query of its own.
  */
 export function useBrowserHealth(): { data: BrowserHealth | undefined; isError: boolean; error: unknown } {
   const health = useSystemHealth();
@@ -262,10 +249,9 @@ export interface ReturnWheelInput {
 /**
  * Give the wheel back.
  *
- * Also closes the session, in the same daemon call — so the session this
- * mutation was called for is already gone from `GET /browser/sessions` by
- * the time it settles. The chain that comes back is what the caller must
- * hold onto to ask the next question with {@link useKeepChain}.
+ * Also closes the session in the same daemon call, so it is already gone from
+ * `GET /browser/sessions` by the time this settles. The caller must hold onto the chain that
+ * comes back to ask the next question with {@link useKeepChain}.
  */
 export function useReturnWheel() {
   const queryClient = useQueryClient();
@@ -291,10 +277,8 @@ export interface KeepChainInput {
   /**
    * May an agent also submit forms where this login landed?
    *
-   * The second half of the same question, asked at the same moment. Separate
-   * from `keep` because the two are wanted in different combinations — read
-   * the Jira and open no tickets, read the inbox and answer nothing — and it
-   * reaches only the destination, never the identity providers the login
+   * Separate from `keep` because the two are wanted in different combinations (read the Jira and
+   * open no tickets), and it reaches only the destination, never the identity providers the login
    * passed through.
    */
   writable: boolean;
@@ -334,11 +318,9 @@ export function useKeepChain() {
 /**
  * What a project has written, most recent first.
  *
- * Read beside {@link useBrowserSites} on the same screen, and that pairing is
- * the whole point of the route: a grant with no record of what was done under
- * it is a permission nobody can review, and the review is what makes this
- * arrangement supervisable at all — the agent works alone inside the grant, so
- * the supervision is necessarily afterwards.
+ * Read beside {@link useBrowserSites} on the same screen: a grant with no record of what was done
+ * under it is a permission nobody can review, and the agent works alone inside the grant, so the
+ * supervision is necessarily afterwards.
  */
 export function useBrowserWrites(projectId: string | undefined) {
   return useQuery({
@@ -429,7 +411,7 @@ export interface OpenWindowInput {
 /**
  * A person opens a window on a project's profile, from an address they typed.
  *
- * No proposal and no confirmation: the §4.4 dialogue defends against an AGENT choosing a
+ * No proposal and no confirmation: the keep-these dialogue defends against an AGENT choosing a
  * destination while carrying a stranger's words, and here the person typed it. The daemon
  * refuses with 409 both when the pillar is off and when nobody is at the machine, telling
  * the two apart only in its prose — which is why the page renders the daemon's own
@@ -461,7 +443,7 @@ export interface OpenedWithAgent {
 
 /**
  * A person opens a window WITH the agent: the agent's visible session, fenced, with its chat panel,
- * owned by a conversation the daemon makes on the spot (spec browser-com-painel-pela-pagina-web).
+ * owned by a conversation the daemon makes on the spot.
  * The address is required — the browser opens `https` pages only, so there is no blank start here.
  * Same `onSettled` reason as `useOpenWindow`.
  */

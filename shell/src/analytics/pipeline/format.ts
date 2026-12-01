@@ -2,7 +2,7 @@ import type { Dist } from "../../data/analytics-pipeline";
 import { percentText } from "../../lib/format";
 
 /**
- * The words the Pipeline section writes numbers in (spec analytics-pipeline §8). Pure, so a card's
+ * The words the Pipeline section writes numbers in. Pure, so a card's
  * sentence can be tested without a render. A figure nobody measured is `no data`, never a zero.
  */
 

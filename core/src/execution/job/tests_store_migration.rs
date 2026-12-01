@@ -1,7 +1,4 @@
-//! Migration 0229: `job_items` becomes `job_nodes`.
-//!
-//! Built the way a real database looked before it: migrated through 0228, filled with old-shaped
-//! `job_items` rows, then migrated through 0229 only.
+//! Migration 0229: `job_items` becomes `job_nodes`. The DB is migrated through 0228 and filled with old-shaped rows first.
 
 use crate::testdb::{apply_migrations_after, pool_migrated_through};
 

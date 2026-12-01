@@ -8,9 +8,8 @@ import { describe, expect, it } from "vitest";
  * The armed ring, read out of the sheet.
  *
  * jsdom applies no stylesheet, so a component test can say a button is armed and cannot say
- * anybody could tell. This is where that claim lives. Comments are stripped first: the reason
- * this rule changed is a paragraph naming the colours it used to draw, and a scanner that read
- * prose would fail on the explanation of its own existence.
+ * anybody could tell. This is where that claim lives. Comments are stripped first, so a scanner
+ * does not fail on prose in the sheet that names the colours it forbids.
  */
 const ui = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "ui.css"), "utf8").replace(
   /\/\*[\s\S]*?\*\//g,
@@ -23,11 +22,10 @@ describe("the armed ring", () => {
     expect(outer).not.toBeNull();
     expect(outer?.[1]).toMatch(/box-shadow:\s*0\s+0\s+0\s+3px\s+var\(--text\)/);
 
-    // Four rules name the armed state now, and exactly two of them DRAW: the outer ring and
+    // Four rules name the armed state, and exactly two of them DRAW: the outer ring and
     // the inset one for the track that clips it. The other two give the ring a box and move
     // the focus ring off it, and neither paints anything. A third ring would be a variant
-    // answering "is this live?" in its own colour again, which is how 51 of 53 sites came to
-    // have one at 1.7:1 and 1.2:1.
+    // answering "is this live?" in its own colour again, at poor contrast.
     //
     // A rule that names the class only to EXCLUDE it — `:not(.ui-confirm-armed)`, the at-rest
     // outline of an offer inside a mode switch — styles the unarmed state and is not counted.

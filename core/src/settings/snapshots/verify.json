@@ -98,7 +98,7 @@
     },
     "cache_days": {
       "default": 7,
-      "description": "Days a green unit stays reusable by the cache (spec §5.3).",
+      "description": "Days a green unit stays reusable by the cache.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"

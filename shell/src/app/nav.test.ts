@@ -6,11 +6,8 @@ import { NAV, NAV_ITEMS, NAV_PATHS, SYSTEM_ITEM, navItemForPath } from "./nav";
 /**
  * The sidebar, checked as a table.
  *
- * These assertions are transcriptions of §3.1 of the design, and they are meant
- * to be annoying: an item that quietly disappears — a pillar someone thought
- * was dead, a page nobody got round to — is the failure mode this file exists
- * to catch, and it is invisible in a rendering test that only looks for what it
- * expects to find.
+ * Meant to be annoying: an item that quietly disappears is the failure this file
+ * catches, and a rendering test that only looks for what it expects would miss it.
  */
 describe("the nav table", () => {
   it("has the three groups of §3.1, in reading order", () => {
@@ -21,10 +18,8 @@ describe("the nav table", () => {
   /**
    * Projects is one plain row in Operate, right after Fleet, and nothing more.
    *
-   * It was a group of its own until 2026-10-02, filled at runtime with one row
-   * per project. The rail is a fixed list of destinations; the switcher is the
-   * one list of projects. A project row creeping back into this table is the
-   * regression this test exists to catch.
+   * The rail is a fixed list of destinations; the switcher is the one list of
+   * projects. A project row creeping back into this table is the regression.
    */
   it("keeps Projects a plain Operate item, with no project rows in the table", () => {
     const projects = navItemForPath("/projects");
@@ -45,13 +40,12 @@ describe("the nav table", () => {
     expect(NAV[0].items.map((item) => item.label)).toEqual([
       "Home",
       "Fleet",
-      // Not in §3.1's Operate: it was a group of its own until 2026-10-02, and
-      // came back here as one row when the switcher took over the project list.
+      // One row; the switcher owns the project list.
       "Projects",
       "Autopilot",
       "Waiting",
       "Runs",
-      // Trends over the runs above it (spec analytics-fundacao §9.9), after the list it summarises.
+      // Trends over the runs above it, after the list it summarises.
       "Analytics",
       "Feed",
       // The owner's notes and the knowledge store in one place; `/learned` redirects here.
@@ -80,9 +74,7 @@ describe("the nav table", () => {
   });
 
   it("keeps System out of the groups and last in the flat list", () => {
-    // It is not a fourth group: System is where the footer sends you, and
-    // grouping it with the pillars would file "the machine is broken" next to
-    // "read your mail".
+    // Not a fourth group: grouping it with the pillars would file "the machine is broken" next to "read your mail".
     expect(NAV.flatMap((group) => group.items).map((item) => item.id)).not.toContain("system");
     expect(NAV_ITEMS[NAV_ITEMS.length - 1]).toBe(SYSTEM_ITEM);
   });
@@ -94,9 +86,7 @@ describe("the nav table", () => {
       ["brain", "captures"],
       ["chats", "chats"],
     ]);
-    // Mail lost its badge on 2026-09-22 and the reason is on its row in `nav.ts`: it counted
-    // untriaged mail, which is the daemon's backlog rather than anything asked of the reader,
-    // and a queue row has no "answered" state — so nothing anyone did could clear it.
+    // Mail has no badge (reason on its row in `nav.ts`): its count could never be cleared.
     expect(NAV_ITEMS.find((item) => item.id === "mail")?.badge).toBeUndefined();
   });
 
@@ -108,11 +98,8 @@ describe("the nav table", () => {
   });
 
   it("gives every item a distinct icon, so the collapsed rail is readable", () => {
-    // The collapsed rail is the icon and nothing else, so two rows sharing a
-    // mark are two rows nobody can tell apart at 56px. This is the same test
-    // the two-letter monograms had before 2026-09-05 and it is kept for the
-    // same reason: the failure it catches is a *reused* mark, which reviewing a
-    // diff of twenty-one one-line entries reliably misses.
+    // The collapsed rail is the icon alone, so a *reused* mark makes two rows indistinguishable at
+    // 56px, which a diff review of one-line entries misses.
     const icons = NAV_ITEMS.map((item) => item.icon);
     expect(new Set(icons).size).toBe(icons.length);
   });

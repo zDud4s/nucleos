@@ -389,7 +389,7 @@ fn a_group_mixing_refusals_and_failures_targets_the_failure_fingerprint() {
     assert_eq!(r[0].target_signature, "refused:send_email");
 }
 
-// ---- Task 4: generalise, classify, admit, write ----
+// ---- generalise, classify, admit, write ----
 
 use chrono::Utc;
 

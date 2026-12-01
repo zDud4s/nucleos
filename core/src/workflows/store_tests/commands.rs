@@ -1,4 +1,4 @@
-//! `project:gate`, the command listing at install and update, and the overlay (spec 3.1.2, 5, 12.3).
+//! `project:gate`, the command listing at install and update, and the overlay.
 use std::collections::BTreeMap;
 
 use super::graph_of;

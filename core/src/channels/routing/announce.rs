@@ -1,4 +1,4 @@
-//! Feed announcements to the primary channel (Anexo D D.12). A port of the feed half of
+//! Feed announcements to the primary channel. A port of the feed half of
 //! `sidecars/telegram/pipe` (`feedDestination`, `formatFeed`), moved into the daemon: the cursor
 //! is a column, the policy is the channel's own, and the send is an outbox row.
 

@@ -1,4 +1,4 @@
-//! The shell's read-only view of the OS sandbox (`GET /sandbox/status`, spec D7). Owner-only by
+//! The shell's read-only view of the OS sandbox (`GET /sandbox/status`). Owner-only by
 //! omission from every scoped route table in `auth.rs`.
 //!
 //! **No route here, or anywhere, changes the switch.** The owner flips it in the config file the

@@ -53,9 +53,8 @@ struct ProjectsView {
 }
 
 /// `GET /central/projects`: control token only. The central answers from its live registry (with
-/// its own projects registered first); a node, or an unset daemon, from the copy it last stored,
-/// with the time of that sync, the rows still waiting to be pushed, and its own verdict (the one
-/// the central's refusal stored, `central.verdict`).
+/// its own projects registered first); a node, or an unset daemon, from its last stored copy, with
+/// the sync time, the rows still waiting to be pushed, and its own verdict (`central.verdict`).
 async fn get_projects(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,

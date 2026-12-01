@@ -44,11 +44,9 @@ function beats(): number {
 }
 
 /**
- * The heartbeat is how the núcleo decides whether it may work unattended, so
- * the *silence* is the load-bearing half. A heartbeat that ignored visibility
- * would mark the owner present for as long as the app was running — which for
- * a tray app is always — and the night work this whole system exists to do
- * would never start again.
+ * The heartbeat is how the núcleo decides whether it may work unattended, so the *silence* is the
+ * load-bearing half: one that ignored visibility would mark the owner present for as long as the
+ * (tray) app runs, and unattended work would never start.
  */
 describe("AttentionHeartbeat", () => {
   it("posts nothing at all while the window is hidden", () => {

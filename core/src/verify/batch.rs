@@ -1,4 +1,4 @@
-//! Pure. Which commits one post-merge gate covers (spec 2026-10-05 §6.1).
+//! Pure. Which commits one post-merge gate covers.
 //! Driven by `verify_postgate_worker`.
 
 /// What the gate knows about one target branch.

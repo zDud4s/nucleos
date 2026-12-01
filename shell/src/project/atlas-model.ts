@@ -5,12 +5,9 @@ import type { MapImport, MapModule, Reader, Seam } from "../data/project-map";
  * The project as an architecture drawing: sides as columns, folders as blocks, and the blocks of
  * a side stacked so that what a folder uses sits below it.
  *
- * **Folders and never communities.** The old picture clustered files by their imports and named
- * each cluster after its busiest file — 64 groups the owner had never seen, laid out as a matrix.
- * A folder is a grouping somebody already chose and already knows by name, which is the whole
- * point of a map: you recognise the ground before you read anything off it. The one exception is
- * a folder too big to be a block at all (`core/src`, flat), which is cut along its name prefixes
- * and its imports — see `communities`.
+ * Folders, never communities: a folder is a grouping the owner already chose and knows by name.
+ * The one exception is a folder too big to be a block (`core/src`, flat), which is cut along its
+ * name prefixes and its imports — see `communities`.
  */
 
 /** One folder's worth of readable modules. */
@@ -127,9 +124,8 @@ function labelFor(key: string, side: string, files: MapModule[]): string {
 /**
  * Rows for a side: entry points on top, the folders everything leans on at the bottom.
  *
- * Folders in a real project use each other both ways — `pages` imports `data` a hundred times and
- * `data` reaches back once — and a plain walk cuts such a cycle wherever it happens to close it,
- * which stacked seventeen folders eleven rows deep. So a two-way pair keeps only its heavier
+ * Folders in a real project use each other both ways, and a plain walk cuts such a cycle wherever
+ * it happens to close it, stacking folders absurdly deep. So a two-way pair keeps only its heavier
  * direction, what still loops after that is one strongly connected group sharing a row, and a
  * block's row is counted up from the bottom: its distance to the deepest thing it leans on.
  */
@@ -199,16 +195,16 @@ function layer(keys: string[], edges: Map<string, number>): Map<string, number> 
 }
 
 /**
- * Folders a build or a tool writes into. They are not the project's source, and listing them as
- * what the map "could not read" made the pile look like debt when it was only output.
+ * Folders a build or a tool writes into. Not the project's source: listing them as "could not
+ * read" would make output look like debt.
  */
 const BUILD_OUTPUT =
   /^(dist.*|preview-shots|target|node_modules|\.cargo-target.*|coverage|__pycache__)$/;
 
 /**
  * Extensions that are source code in a language the map does not read. Everything else the núcleo
- * reports as unread — images, fonts, Markdown, CSS, JSON, lockfiles — was never code, and counting
- * it beside the Go sidecars made a pile of 650 where the real blind spot was a third of that.
+ * reports as unread (images, fonts, Markdown, CSS, JSON, lockfiles) was never code and would
+ * inflate the blind spot if counted.
  */
 const SOURCE = new Set([
   "go",
@@ -273,8 +269,8 @@ function fileName(path: string): string {
 /**
  * Cuts a flat folder into the groups its own imports draw.
  *
- * `core/src` holds 146 files side by side, and as one block it hid 988 imports inside itself —
- * the core read as a single box beside a shell of fifteen. Two rules keep the cut recognisable:
+ * A flat folder like `core/src` as one block would hide its imports inside itself. Two rules keep
+ * the cut recognisable:
  * files sharing a name prefix (`map_seam`, `map_stamp`, `verify_plan`) are the owner's own grouping
  * and never part, and a big family (`devtime_*`, `verify_*`, `map_*`) keeps a block of its own;
  * the rest go wherever modularity puts them (Louvain's local moving, nodes in name order, so the

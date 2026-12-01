@@ -1,4 +1,4 @@
-//! Recording a leaf's `done` handoff file when its run ended without `node_close` (ticket #355).
+//! Recording a leaf's `done` handoff file when its run ended without `node_close`.
 //!
 //! A leaf is told to write its report at `<state_dir>/nodes/<root>/<node>.md` and then to call
 //! `node_close`. A run that wrote the file and exited 0 without the call leaves the branch at work

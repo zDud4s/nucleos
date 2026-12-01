@@ -1,4 +1,4 @@
-//! Per-tree target dir and caches (sandbox plan D4, Phase 2d).
+//! Per-tree target dir and caches.
 //!
 //! A tree gets its own cache folders, outside the working tree, started as a copy of the owner's
 //! seed (the owner's own `target`, `cargo-home`, ...) so the first build is not cold. The tree's

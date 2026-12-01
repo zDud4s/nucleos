@@ -1,4 +1,4 @@
-//! The automatic actions' decision step (actions design spec, section 3). `decide_*` are pure
+//! The automatic actions' decision step. `decide_*` are pure
 //! functions: project state and config in, one [`Decision`] out, ready to be written to
 //! `devtime_shadow`. No message text is ever carried here: only ids, counts and milliseconds.
 

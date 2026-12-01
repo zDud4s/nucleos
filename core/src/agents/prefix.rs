@@ -1,5 +1,4 @@
-//! The Codex prefix of an agent package, generated to a file per agent (spec 2026-10-20 section 6,
-//! plan C2).
+//! The Codex prefix of an agent package, generated to a file per agent.
 //!
 //! An interactive `codex exec` node has no daemon behind it, so the pieces the daemon would compute
 //! at launch are computed ahead of time and written to `<out_dir>/<name>.json`: the stable prompt

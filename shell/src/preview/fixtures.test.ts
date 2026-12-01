@@ -17,12 +17,9 @@ import { feedGravityOf, feedLaneOf } from "../ui";
  * The states the preview must be able to photograph, pinned as facts about the fixtures.
  *
  * Not a test of the app — nothing under `src/` imports the preview daemon, and this file is the
- * only thing in the suite that does. It exists because a fixture is the only reason a shot shows
- * anything, and a state with no fixture is a state nobody has ever seen: the third mode segment
- * was disabled on all four projects, so no shot had ever photographed it enabled, and the armed
- * label that wrapped and grew the roster row shipped unseen. A missing fixture fails silently by
- * construction — the daemon answers `[]` for a route it has no branch for, and an empty panel is
- * a legitimate state — so the claim has to be made here, out loud.
+ * only thing in the suite that does. A missing fixture fails silently by construction — the
+ * daemon answers `[]` for a route it has no branch for, and an empty panel is a legitimate
+ * state — so the claim has to be made here, out loud.
  */
 describe("the preview fixtures", () => {
   it("answers the areas routes with the typed fixtures", () => {
@@ -72,10 +69,8 @@ describe("the preview fixtures", () => {
   });
 
   it("no badge restates its own row", () => {
-    // The P3 of the 2026-09-09 critique, held as a property of the fixture rather than as taste:
-    // six of twelve pairs were the same string, because the summaries had been written from the
-    // labels. A summary in the núcleo's shape carries an id, a path or a branch; the badge carries
-    // the class, which is also the page's filter facet.
+    // A summary in the núcleo's shape carries an id, a path or a branch; the badge carries
+    // the class, which is also the page's filter facet, so the two must not be the same string.
     for (const row of FEED) {
       const label = readFeedKind(row.kind)?.label ?? row.kind;
       expect(row.summary.trim().toLowerCase(), row.kind).not.toBe(label.toLowerCase());
@@ -84,7 +79,7 @@ describe("the preview fixtures", () => {
 
   it("the rows that carry a second reading are written so it can be read", () => {
     // Both readings are parsed out of the summary, so a generic fixture sentence silently
-    // switches the device off. Neither had ever been photographed.
+    // switches the device off.
     const waiting = FEED.find((row) => row.kind === "job_waiting");
     expect(waitReasonFromSummary(waiting!.summary)).toBe("slot");
     const efficiency = FEED.find((row) => row.kind === "token_efficiency");

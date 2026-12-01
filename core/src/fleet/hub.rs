@@ -1,4 +1,4 @@
-//! `FleetHub`: the single task behind `GET /fleet/live` (spec §5). Started by the first
+//! `FleetHub`: the single task behind `GET /fleet/live`. Started by the first
 //! subscriber, stopped by the last. All decisions live in `Book` and `fuse`; this schedules the
 //! passes, performs the reads, redacts, and fans the events out to bounded per-client channels.
 //!
@@ -26,8 +26,8 @@ use super::model::{Cursor, TermLine, Timestamp, TranscriptPage};
 use super::source::{AgentSource, Edge, EdgeSource, Sighting, SourceError, SourceResult};
 use super::watch::{NotifyWatch, WatchFactory, WatchGuard};
 
-/// How often a source that has nothing to watch (`daemon_runs`) is asked again. Hub-local: the spec
-/// §5 table has no such row, because it assumed every source is a file.
+/// How often a source that has nothing to watch (`daemon_runs`) is asked again. Hub-local: every
+/// other source is a file.
 pub const UNWATCHED_POLL: Duration = Duration::from_millis(500);
 
 /// One NDJSON line, already encoded and newline-terminated.
@@ -98,7 +98,7 @@ struct State {
 }
 
 /// Which sources a refresh asks. There is no "unwatched only" variant: the 500 ms tick never
-/// calls `discover()` (contract amendment 15), see `poll_unwatched`.
+/// calls `discover()`, see `poll_unwatched`.
 #[derive(Clone, Copy)]
 enum Which {
     /// Every source and every edge source (the 5 s net, start-up).
@@ -402,7 +402,7 @@ impl FleetHub {
                     tracing::warn!(%child, %parent, "fleet: ignoring an edge that would close a cycle");
                 }
             }
-            // Contract amendment 10: a label can carry a pasted token (adapters redact too, this
+            // A label can carry a pasted token (adapters redact too, this
             // is the backstop). Redacted here so the book, the snapshot and every event agree.
             for node in &mut fused.nodes {
                 node.node.label = redact_secrets(&node.node.label);
@@ -410,7 +410,7 @@ impl FleetHub {
             let events = state.book.apply_fusion(fused.nodes, now);
             Self::publish(state, &events);
         }
-        // Contract amendment 4: a discover() can reveal a new directory to watch (a `subagents/`
+        // A discover() can reveal a new directory to watch (a `subagents/`
         // folder); the state lock is released first because `rewatch` takes it.
         self.rewatch();
     }
@@ -519,7 +519,7 @@ impl FleetHub {
         self.read_pass(ReadWhich::AllLive).await;
     }
 
-    /// The 500 ms tick for sources with nothing to watch (`daemon_runs`). Contract amendment 15:
+    /// The 500 ms tick for sources with nothing to watch (`daemon_runs`):
     /// a memory read and nothing else. It reads the lines of the live nodes those sources serve
     /// (`daemon_runs` reads its in-memory `RunTails`), and it does NOT call `discover()` (that
     /// queries the `runs` table) nor resolve edges (batched queries): both wait for the 5 s net, so
@@ -692,7 +692,7 @@ pub enum TranscriptError {
 }
 
 impl FleetHub {
-    /// Pins or unpins a root. Pins live in memory and are lost when the daemon restarts (spec §9).
+    /// Pins or unpins a root. Pins live in memory and are lost when the daemon restarts.
     pub async fn pin(&self, root_id: &str, on: bool) -> Result<(), PinError> {
         let now = self.clock.now();
         {
@@ -1035,7 +1035,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_secret_in_a_label_is_redacted_in_the_snapshot_and_in_node_events() {
-        // Contract amendment 10: the hub redacts `FleetNode.label` too (defence in depth behind
+        // The hub redacts `FleetNode.label` too (defence in depth behind
         // the adapters' `clean_label`).
         let h = harness();
         let mut leaky = root("a");
@@ -1059,7 +1059,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_watch_directory_that_appears_after_discovery_is_watched_by_the_next_pass() {
-        // Contract amendment 4: `watch_paths()` is re-read after every discover(), not only at the
+        // `watch_paths()` is re-read after every discover(), not only at the
         // 5 s net, so a new `subagents/` directory is watched within the debounce window.
         let h = harness();
         h.source.set(vec![root("a")]);
@@ -1214,7 +1214,7 @@ mod tests {
         let mut sub = h.hub.subscribe().await;
         drain(&mut sub).await;
 
-        // Contract amendment 15: the 500 ms tick is a memory read of live nodes. It never calls
+        // The 500 ms tick is a memory read of live nodes. It never calls
         // `discover()` (daemon_runs would query `runs`) and never resolves edges; new and finished
         // nodes appear at the next 5 s safety net.
         let discoveries = h

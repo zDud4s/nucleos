@@ -1,4 +1,4 @@
-//! Notifications to the primary channel (flow H, Anexo D D.12). The state half (seed, reseed,
+//! Notifications to the primary channel. The state half (seed, reseed,
 //! watermark, destination) is in `seed`, the feed announcements in `announce`; kill and
 //! budget announcements in `alerts`; the loop is below.
 
@@ -80,7 +80,7 @@ fn collect_changed(bus: &mut ChannelsBus, wanted: &mut Wanted) {
     wanted.budget_from_spend |= take(&mut bus.runs);
 }
 
-/// The routing loop, spawned once from `main.rs` when a channel instance exists. H5.
+/// The routing loop, spawned once from `main.rs` when a channel instance exists.
 ///
 /// Wakes on a topic signal or on the safety sweep (the first tick is the startup sweep, which
 /// seeds a channel that has no routing row). A signal waits `settle` so a burst is one pass; a
@@ -135,7 +135,7 @@ pub async fn route_once(
 }
 
 /// One pass over what `wanted` names. A channel with no `channel_routing_state` row yet only
-/// seeds (Anexo B, B.6.4). Budget (B.6.3): `wanted.budget` evaluates now, `budget_from_spend` only
+/// seeds. Budget: `wanted.budget` evaluates now, `budget_from_spend` only
 /// when `gate` lets it through, and the 60 s sweep (`Wanted::all()`) always does.
 pub async fn route_pass(
     state: &AppState,
@@ -312,7 +312,7 @@ mod tests {
         assert!(rows[0].contains("a late commit"), "{rows:?}");
     }
 
-    /// B.6.1/B.10: a signal that precedes by 1 s the visibility of its row (a writer whose
+    /// A signal that precedes by 1 s the visibility of its row (a writer whose
     /// transaction is still open) is caught by the second look. The test pool has one connection,
     /// so the late commit is a task that writes after a pause instead of a held transaction.
     #[tokio::test]
@@ -352,7 +352,7 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
     }
 
-    /// B.6.3/B.10: a burst of `Runs` signals inside `budget_min_gap` is not evaluated (the
+    /// A burst of `Runs` signals inside `budget_min_gap` is not evaluated (the
     /// startup sweep was the last evaluation); a `Budget` (configuration) signal is, at once.
     #[tokio::test]
     async fn run_routing_loop_burst_of_run_signals_waits_for_the_budget_gap() {

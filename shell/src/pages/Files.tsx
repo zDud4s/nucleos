@@ -20,7 +20,7 @@ import { NotEmptyNote, UndoKeys, UndoNote, undoSummary, undoVerb } from "./files
 import { ContextMenu } from "./files/ContextMenu";
 import "./files.css";
 
-// Warm the root listing when the sidebar link is hovered (#7).
+// Warm the root listing when the sidebar link is hovered.
 registerPrefetcher("/files", (qc) =>
   qc.prefetchQuery({ queryKey: keys.files.list(""), queryFn: () => readFolder("") }),
 );
@@ -45,8 +45,7 @@ registerPrefetcher("/files", (qc) =>
  * **The OS drop never uploads silently.** `files://dropped`'s payload is
  * REPLACED whole on every drop (`drop.rs:44-56`), `read_dropped` refuses a
  * stale path or an oversized file by name, and this page collects every
- * refusal from every file in the drop and says so in one place — a drop that
- * quietly kept nine of ten files would be worse than one that failed outright.
+ * refusal from every file in the drop and says so in one place.
  * The Upload button is held to the same rule and reports through the same note.
  *
  * **Nothing on this page destroys a file.** A delete moves the entry into the
@@ -85,9 +84,9 @@ export function Files() {
     hit: boolean;
     opener: HTMLElement | null;
   } | null>(null);
-  // The folder the entries were in when Move opened, kept with them: the form
-  // joined the page's *current* folder to each name, so a click in the side
-  // tree while it was open aimed the move at a different file.
+  // The folder the entries were in when Move opened, kept with them: joining the
+  // page's *current* folder to each name would aim the move at a different file
+  // after a click in the side tree.
   const [moving, setMoving] = useState<{ from: string; entries: Entry[] } | null>(null);
   // What Ctrl+X took, waiting for a Ctrl+V in another folder. Kept across
   // navigation, unlike everything the reset below clears: going somewhere else
@@ -120,10 +119,9 @@ export function Files() {
   const search = useFileSearch(path, q, searching);
   const create = useCreateFolder();
   const upload = useUpload();
-  // Two instances of the same request on purpose. A rename and a move are one
-  // route, but a person does them from two places, and one shared mutation
-  // meant a failed move surfaced under the table as "that rename did not go
-  // through" once its form was closed.
+  // Two instances of the same request on purpose: a rename and a move are one
+  // route, and one shared mutation would surface a failed move under the table as
+  // "that rename did not go through" once its form was closed.
   const move = useMove();
   const rename = useMove();
   const del = useDelete();
@@ -142,9 +140,8 @@ export function Files() {
   // state, and the notes about actions taken in the folder just left. An error
   // that outlives its folder reads as being about the one you are in now.
   // The upload report stays: it names its own paths. The undo goes with the
-  // folder: kept for as long as a page stayed open, a reflex Ctrl+Z hours later
-  // quietly took back a delete nobody remembered. The move form goes too: what
-  // it was moving is in the table just left.
+  // folder, so a reflex Ctrl+Z hours later cannot take back a forgotten delete. The
+  // move form goes too: what it was moving is in the table just left.
   const resetRename = rename.reset;
   useEffect(() => {
     setSelected(new Set());
@@ -168,9 +165,7 @@ export function Files() {
 
   /**
    * A search hit shown where it lives: the search put away, the hit's folder
-   * opened, and the file picked with the keyboard on it. It only opened the
-   * folder, and a person then read the listing again for the name they had
-   * just clicked.
+   * opened, and the file picked with the keyboard on it.
    */
   function reveal(hit: Hit) {
     setQInput("");
@@ -185,7 +180,7 @@ export function Files() {
     setPath(dir);
   }
 
-  // The 200ms debounce the packet asks for, at the page: a search per
+  // The 200ms debounce, at the page: a search per
   // keystroke would walk the whole tree once per character typed.
   useEffect(() => {
     const timer = window.setTimeout(() => setQ(qInput), 200);
@@ -193,8 +188,8 @@ export function Files() {
   }, [qInput]);
 
   // A confirmation that needs no answer — a download handed over, a path
-  // copied — is said once and then gets out of the way. Six seconds: at four a
-  // full path was gone before it had been read to the end.
+  // copied — is said once and then gets out of the way. Six seconds: four was too
+  // short to read a full path.
   useEffect(() => {
     if (flash === null) return;
     const timer = window.setTimeout(() => setFlash(null), 6000);
@@ -350,9 +345,8 @@ export function Files() {
   /**
    * Where focus goes once a delete has landed: the row after the last one
    * removed, else the one before the first, else the table itself. Focus left
-   * on a button that unmounted falls to `<body>` — the top of the page, for
-   * someone halfway down a folder — and the table wrapper was only half an
-   * answer, since the arrows then started again from the first row.
+   * on a button that unmounted falls to `<body>` — the top of the page — and the
+   * table wrapper alone would restart the arrows from the first row.
    */
   function landFocusAfter(names: string[]) {
     // From the search there is no listing on screen to land in.
@@ -382,8 +376,8 @@ export function Files() {
   ): Promise<{ trashed: Trashed[]; notEmpty: string[] }> {
     const trashed: Trashed[] = [];
     const notEmpty: string[] = [];
-    // Every refusal kept with its path: one slot for the batch meant a third
-    // failure replaced the first two, and none of them said which item it was.
+    // Every refusal kept with its path: a single slot would let a third failure
+    // replace the first two, and none would say which item it was.
     const failures: PathFailure[] = [];
     for (const target of paths) {
       const request: DeleteRequest = { path: target, recursive };
@@ -639,7 +633,7 @@ export function Files() {
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  // The page's verbs in the palette (#3/#4). The shortcut is only a chip: the
+  // The page's verbs in the palette. The shortcut is only a chip: the
   // keys themselves are bound in the effects around this one, and ignore fields.
   usePaletteGroup({
     id: "files",
@@ -759,9 +753,8 @@ export function Files() {
 
   /**
    * A file opened the way Explorer opens it, in whatever app Windows gives its
-   * kind. Enter, a double-click on the name and the menu's Open all come here; the
-   * download it replaced saved a second copy somewhere else every time a
-   * person only wanted to look. A program is the exception, said by name.
+   * kind. Enter, a double-click on the name and the menu's Open all come here (a
+   * download would save a second copy each time). A program is the exception, said by name.
    */
   function handleOpen(target: string) {
     const name = fileName(target);
@@ -788,8 +781,8 @@ export function Files() {
 
   /**
    * The whole paths on disk, the ones Explorer or a terminal can use — not the
-   * part under the root. One per line when the menu was opened on a selection:
-   * it copied the clicked row alone while Move and Delete beside it took all.
+   * part under the root. One per line when the menu was opened on a selection,
+   * as Move and Delete act on all of it.
    */
   function copyPaths(targets: string[]) {
     Promise.all(targets.map((target) => diskPath(target)))
@@ -807,7 +800,7 @@ export function Files() {
   const selectedEntries = ordered.filter((entry) => selected.has(entry.name));
   // What the menu's set verbs act on: the row it was opened on, plus the rest of
   // the selection when that row is part of it — the way a file manager's menu
-  // does. Delete used to take the clicked row alone and drop the other picks.
+  // does.
   const menuTargets =
     contextMenu === null
       ? []
@@ -818,8 +811,8 @@ export function Files() {
   const tree = <FolderTree currentPath={path} onSelect={setPath} dropTargets />;
 
   // The slot under the toolbar, and what goes in it besides the selection.
-  // Hidden while a question is open, and the news then stands on its own line
-  // as it used to: an upload under way is not something to hide.
+  // Hidden while a question is open, and the news then stands on its own line:
+  // an upload under way is not something to hide.
   const slotShown = !searching && notEmptyPaths === null && moving === null && pendingBatch === null;
   const news =
     progress !== null ? (

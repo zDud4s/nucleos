@@ -1,7 +1,6 @@
 //! Setting remote access up from the app, with no terminal and no hand-written file.
 //!
-//! The owner used to build the remote page, write `remote.yaml` and run `tailscale serve` by hand.
-//! This module does the same three things on request: it finds the Tailscale CLI wherever the
+//! On request, this module finds the Tailscale CLI wherever the
 //! platform installs it, reads what Tailscale says about this machine, publishes the gateway on the
 //! tailnet, writes `remote.yaml`, and starts the gateway.
 //!

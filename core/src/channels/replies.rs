@@ -1,4 +1,4 @@
-//! Turn cycle and queue notices (flow G, Anexo D D.11).
+//! Turn cycle and queue notices.
 #![allow(dead_code)] // `post_notice`, `announce_queue_paused` and `reply_now` wait for their callers (X10, Rp6)
 
 use std::time::Duration;

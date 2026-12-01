@@ -1,5 +1,5 @@
-//! The channel hub (Anexo D, D.2): message channels as adapters over one contract. Phase 1 is
-//! inert: `ChannelsRuntime::default()` has no configs and no channel is launched.
+//! The channel hub: message channels as adapters over one contract. `ChannelsRuntime::default()`
+//! is inert: no configs and no channel is launched.
 
 pub mod access;
 pub mod bus;
@@ -83,8 +83,8 @@ pub fn routes() -> Router<AppState> {
         .merge(access::routes())
 }
 
-/// The channel a request speaks for, taken from the authenticated scope and never from the body
-/// (section 7.3). Only a channel's own key is admitted: the control key has no channel to speak for
+/// The channel a request speaks for, taken from the authenticated scope and never from the body.
+/// Only a channel's own key is admitted: the control key has no channel to speak for
 /// and gets a bare 403, and a key on another channel's path (which `require_token` already refuses)
 /// gets the `channel_mismatch` body.
 // The refusal is a ready-made HTTP response the caller returns as is; boxing it would only add noise.
@@ -108,7 +108,7 @@ pub fn own_channel(
     }
 }
 
-/// The 400 of T9: `{error, at}` from a failed decode.
+/// The 400 body `{error, at}` from a failed decode.
 pub fn contract_error(error: contract::ContractError) -> axum::response::Response {
     use axum::Json;
     use axum::http::StatusCode;

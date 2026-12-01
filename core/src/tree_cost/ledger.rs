@@ -1,10 +1,10 @@
 //! What one tree of work nodes has cost so far: what its runs reported, what the runs that reported
-//! nothing are assumed to have cost, and what the judge cost on those runs (spec 5.1).
+//! nothing are assumed to have cost, and what the judge cost on those runs.
 //!
 //! The sums and tokens are the view `tree_run_costs`, and the price of an unmeasured run is
 //! `governance::budget::unmeasured_usd`: neither is restated here. Only the judge sum is local,
-//! because `judge_spend` has no per-tree scope. The token estimate spec 5.1 adds for top-level
-//! sessions (`devtime_messages`) is not part of this figure yet.
+//! because `judge_spend` has no per-tree scope. The token estimate for top-level sessions
+//! (`devtime_messages`) is not part of this figure.
 
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;

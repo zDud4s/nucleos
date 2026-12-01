@@ -1,4 +1,4 @@
-//! Per-channel notification policy (Anexo D D.12, Anexo E). A port of the Telegram sidecar's
+//! Per-channel notification policy. A port of the Telegram sidecar's
 //! `notifier/policy.go`: the stored default rows (`notify_policy`) merged with the rows one channel
 //! overrides (`channel_notify_policy`), and the pure decision "may this feed kind be announced".
 

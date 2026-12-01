@@ -47,9 +47,9 @@ function readText(file: File): Promise<string> {
  *
  * Only what goes INTO this message: upload sends pictures to the picture path and inlines small
  * text files; mention a file opens the "@" completion. What the conversation may reach (folders, the
- * web) is a property of the conversation, not of one message, and lives in the "⋯" menu alone — it
- * used to be here too, under different names for the same state. Mentioning needs a conversation,
- * so with no `chatId` (the front door) it is shown disabled with the reason rather than hidden.
+ * web) is a property of the conversation, not of one message, and lives in the "⋯" menu alone.
+ * Mentioning needs a conversation, so with no `chatId` (the front door) it is shown disabled with
+ * the reason rather than hidden.
  */
 export function PlusMenu({
   chatId,

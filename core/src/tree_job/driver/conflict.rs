@@ -1,5 +1,5 @@
 //! Conflict bookkeeping of a branch merge: the attempts the resolver was given, the grace stamp of
-//! an unclaimed conflict, and the park of one nobody picked up. A pure move out of `driver.rs`.
+//! an unclaimed conflict, and the park of one nobody picked up.
 
 use std::time::Duration;
 
@@ -87,7 +87,7 @@ pub(super) async fn park_if_unclaimed(
     if let MergeSettlement::NotMerged { reason: queue_said } = &settled
         && let Some(node) = node
     {
-        // The tree resolves it itself with a resolve-conflict run (B4); the owner is asked only
+        // The tree resolves it itself with a resolve-conflict run; the owner is asked only
         // when that cannot start or its attempts are spent.
         if merge_recovery::resolve_in_tree(state, job, name, node, queue_said).await? {
             return Ok(());

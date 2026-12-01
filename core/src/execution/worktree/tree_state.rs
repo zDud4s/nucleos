@@ -6,16 +6,9 @@ use super::*;
 /// Whether `worktree_path` is the root of a worktree, rather than an ordinary directory that merely
 /// happens to sit inside somebody's repository.
 ///
-/// `git status`, `add` and `commit` all discover the *enclosing* repository when handed a plain
-/// directory. A stray `run-<id>` under a worktree root that itself lives inside a repo — the
-/// ordinary case now that `worktree_root`'s own default sits inside the project, and also true of
-/// nested projects or a `NUCLEOS_WORKTREE_ROOT` pointed somewhere inside one — would therefore make
-/// preservation stage and commit that repository's unrelated work under the daemon's name.
-///
-/// Answers `false` only on positive proof: a toplevel that exists and sits strictly above this
-/// path. Every uncertainty — git not run, path unreadable, forms that will not compare — answers
-/// `true`, because the cost of a wrong `false` is deleting a real worktree without preserving it,
-/// while the cost of a wrong `true` is the status quo.
+/// `git status`/`add`/`commit` discover the enclosing repository from a plain directory, which
+/// would stage and commit unrelated work. Answers `false` only on positive proof; any uncertainty
+/// answers `true`, since a wrong `false` deletes a real worktree without preserving it.
 pub(super) async fn is_worktree_root(worktree_path: &Path) -> bool {
     let Ok(output) = git()
         .arg("-C")
@@ -123,12 +116,8 @@ pub(crate) async fn git_text(
 /// Saves everything in the working tree (conflict markers, modified and untracked non-ignored
 /// files) as a commit under `refs/nucleos/discarded/<name>-<unix secs>` and returns the ref name.
 ///
-/// Parents are HEAD and, only when `MERGE_HEAD` resolves, MERGE_HEAD too. A tree with no changes
-/// and no merge in progress needs no new commit: the ref points at the tip. The real index and
-/// branch are never touched: the tree is built through a temporary index file in the worktree's
-/// git directory, and a stale merge is not aborted. Fails, saving nothing, when the changes exceed
-/// the byte ceiling. `message` is the commit message; a merge in progress is noted in it. A name
-/// collision gets a `-<n>` suffix, and the ref is verified to resolve before returning.
+/// The real index and branch are never touched (a temporary index is used). Fails, saving nothing,
+/// when the changes exceed the byte ceiling.
 pub(crate) async fn snapshot_worktree(
     worktree_path: &Path,
     name: &str,
@@ -286,18 +275,10 @@ pub(super) async fn save_stale_merge_state(worktree_path: &Path) -> io::Result<S
 
 /// Clears a merge left stopped in `worktree_path`; `None` means there was none.
 ///
-/// Meant for the gc, and safe there: the gc only reaches owners that are terminal and past
-/// retention (`GC_CANDIDATES_SQL`), so no run is still working in the tree. `git merge` refuses to
-/// start on a dirty tree, so the state before the merge is the committed HEAD of the branch, and
-/// `merge --abort` restores exactly that. Only an unfinished conflict resolution by a dead run is
-/// dropped. Rebase, cherry-pick and revert are deliberately left alone.
-///
-/// `merge --abort` refuses when the dead run edited a file after the merge began ("Entry ... not
-/// uptodate"). Then the full working-tree state is first saved in `refs/nucleos/discarded/<dir>-<secs>`
-/// and only after that is the merge forced away with `reset --hard HEAD` (untracked files stay for
-/// the ordinary preserve path). Nothing is lost: restore with `git checkout <ref>` or
-/// `git branch <name> <ref>`. Any failure before the ref exists (including the byte ceiling)
-/// leaves the worktree untouched.
+/// Only for the gc, which reaches terminal owners, so no run is still working in the tree. When
+/// `merge --abort` refuses, the full state is first saved under `refs/nucleos/discarded/` and only
+/// then forced away with `reset --hard HEAD`, so nothing is lost. Rebase, cherry-pick and revert
+/// are left alone.
 pub(crate) async fn abort_stale_merge(worktree_path: &Path) -> io::Result<Option<StaleMerge>> {
     if operation_in_progress(worktree_path).await? != Some("merge") {
         return Ok(None);

@@ -1,4 +1,4 @@
-//! Changing the central machine (spec R11). The owner exports the registry bundle from the old
+//! Changing the central machine. The owner exports the registry bundle from the old
 //! central, imports it on the new one, demotes the old one, and re-pairs the nodes with the existing
 //! join. The bundle carries only what no node can rebuild: the project uids (`central_projects`),
 //! the holders with their epochs (`project_holders`) and the authored rules. Runs, devtime, quota,

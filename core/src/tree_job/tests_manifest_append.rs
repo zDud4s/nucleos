@@ -1,5 +1,5 @@
 //! The one governance exception: a branch may add NEW test groups to `nucleos.tests.yaml` without
-//! the owner (owner decision 2026-11-28). The verdict is read off the real diff, never off a
+//! the owner. The verdict is read off the real diff, never off a
 //! question's wording, and is conservative: anything not provably a whole new group under
 //! `tests.groups` is "not an append" and stays owner-only.
 

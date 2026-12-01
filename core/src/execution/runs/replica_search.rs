@@ -1,9 +1,8 @@
-//! The `machine` filter of the run history (`GET /runs?machine=<id>`).
-//!
-//! A machine other than this one is read from the central's copy of its runs (`replica_rows`, kind
-//! `runs`). The replica is a slim projection: it carries no prompt, route, chat or job, so those
-//! fields of a row are empty or `None`, and the filters that test them (`q`, `chat_id`) match
-//! nothing. An absent or blank id, and this machine's own id, are no filter: `search` as before.
+//! The `machine` filter of the run history (`GET /runs?machine=<id>`). A machine other than this
+//! one is read from the central's copy of its runs (`replica_rows`, kind `runs`). The replica is a
+//! slim projection: it carries no prompt, route, chat or job, so those fields of a row are empty or
+//! `None`, and the filters that test them (`q`, `chat_id`) match nothing. An absent or blank id,
+//! and this machine's own id, are no filter: `search` as before.
 
 use sqlx::SqlitePool;
 
@@ -25,7 +24,8 @@ pub async fn search_for_machine(
     replica_search(pool, machine, filter).await
 }
 
-/// Searches the replicated runs of `machine`, newest first, with the filters the replica can answer.
+/// Searches the replicated runs of `machine`, newest first, with the filters the replica can
+/// answer.
 pub async fn replica_search(
     pool: &SqlitePool,
     machine: &str,

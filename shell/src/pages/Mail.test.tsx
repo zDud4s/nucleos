@@ -217,9 +217,8 @@ describe("Mail — an untriaged message", () => {
     expect(badge.textContent?.toLowerCase()).not.toContain("noise");
     expect(badge.textContent?.toLowerCase()).not.toContain("clean");
     // And it is not a verdict: dashed and unfilled, because nothing has decided
-    // yet. It used to be the info tone, which is also `info`'s own tone — the
-    // class triage assigns when it HAS read a message and found it worth having
-    // seen — so the one row nobody had read wore the same blue as one that was.
+    // yet. Not the info tone: triage assigns that when it HAS read a message, so an unread row
+    // would wear the same blue as one that was.
     expect(badge.className).toContain("ui-state-awaited");
     const noise = within(screen.getByText("newsletter").closest("li") as HTMLElement).getByText("noise");
     expect(noise.className).not.toContain("ui-state-awaited");

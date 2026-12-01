@@ -18,16 +18,14 @@ export interface WellProps {
    * The content is something a person reads, not something a machine produced.
    *
    * The default face is mono at `--text-xs`, and that is a claim about
-   * authorship rather than a size. Six pages hit it; `council` put it best — a
-   * seat's answer in mono, above a synthesis in the body face, asserts two
-   * different authors. Set this for a message body, a notebook, an answer.
+   * authorship rather than a size: a seat's answer in mono, above a synthesis in the body face,
+   * asserts two different authors. Set this for a message body, a notebook, an answer.
    */
   reads?: boolean;
   /**
    * Stop growing at `--well-cap` and scroll.
    *
-   * For content that is unbounded by nature. Four pages had each picked their
-   * own ceiling before this existed.
+   * For content that is unbounded by nature.
    */
   capped?: boolean;
   children: ReactNode;
@@ -38,9 +36,7 @@ export interface WellProps {
  *
  * The system's rule is that a box inside a box inside a box does not exist: an
  * inset inside an inset either goes flat or goes down. This is what going down
- * means. It was prescribed without being provided, so three pages built it
- * separately — `waiting-payload-raw`, `ap-root`, `ap-raw` — and one of the three
- * gave it a border, which made it a third card again and put the nesting back.
+ * means. It takes no border: a border would make it a third card again.
  *
  * What goes in one is nearly always something the machine produced: a path, a
  * payload, a raw response. The mono face in `ui.css` is that claim, and it is

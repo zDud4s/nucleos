@@ -1,4 +1,4 @@
-//! The owner's side of the D12 crossing for the files an agent's job directory holds.
+//! The owner's side of the crossing for the files an agent's job directory holds.
 //!
 //! Every reader of `.nucleos/*.json`, `spec.md`, `council.md`, a session transcript or a document
 //! in the files root goes through [`read_in`] / [`write_in`] instead of `std::fs`, so a link the

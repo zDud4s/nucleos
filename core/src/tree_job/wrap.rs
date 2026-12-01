@@ -8,8 +8,8 @@
 //! or unreachable) is not a death of the node's work: it is started again after a backoff, under a
 //! chain and a cap of its own, and spends nothing of the died cap that is there for real deaths.
 //!
-//! The caps of the other two chains, the backoff of a died one and the diagnose run that follows a
-//! spent chain come from the shared ladder (`ladder`).
+//! The other chains' caps, the died backoff and the diagnose run after a spent chain come from
+//! the shared `ladder`.
 
 use chrono::{DateTime, Utc};
 
@@ -86,7 +86,7 @@ const DIED: Chain = Chain {
     own_cap: 0,
 };
 /// The relaunches of a run the watchdog ended because the node gave no sign of life: a hang, not a
-/// death of the node's work, so it spends nothing of the `DIED` cap (spec B5).
+/// death of the node's work, so it spends nothing of the `DIED` cap.
 const WATCHDOG: Chain = Chain {
     prefix: WATCHDOG_PREFIX,
     kind: Some(Kind::WatchdogFailure),
@@ -101,8 +101,8 @@ const TRANSIENT: Chain = Chain {
     question: transient_question,
     own_cap: TRANSIENT_CAP,
 };
-/// The relaunches after a weekly quota reset (spec B10): the wait is the reset itself. The chain is
-/// bounded (P0 spend brake): `QUOTA_CHAIN_CAP` links since the owner's last answer, then it parks.
+/// The relaunches after a weekly quota reset: the wait is the reset itself. The chain is bounded
+/// (spend brake): `QUOTA_CHAIN_CAP` links since the owner's last answer, then it parks.
 const QUOTA: Chain = Chain {
     prefix: QUOTA_PREFIX,
     kind: None,
@@ -286,9 +286,8 @@ async fn wrap_node(
             relaunch_or_stop(state, &job.id, node_id, &run_id, &WATCHDOG, None).await
         }
         (false, None) => {
-            // A death on the ACCOUNT's limit (usage limit or 429) is judged before anything else:
-            // the account is marked out and another is tried at once; only when none has room does
-            // the node wait, until the earliest reset. It spends no allowance, like the quota.
+            // A death on the ACCOUNT's limit is judged first: the account is marked out and another
+            // tried at once; only when none has room does the node wait. Spends no allowance.
             match account_limit::judge(pool, &PoolState::global(), node_id, &run_id).await? {
                 account_limit::Verdict::Relaunch => {
                     return relaunch_or_stop(state, &job.id, node_id, &run_id, &QUOTA, None).await;
@@ -296,8 +295,8 @@ async fn wrap_node(
                 account_limit::Verdict::Wait { .. } => return Ok(false),
                 account_limit::Verdict::NotAccountLimit => {}
             }
-            // The weekly quota (spec B10) comes next: it also reads as a 429, but it lifts at the
-            // reset it names, not after a backoff, and it spends no allowance.
+            // The weekly quota comes next: it also reads as a 429, but lifts at the reset it names,
+            // not after a backoff, and spends no allowance.
             if let Some(resume) = quota_resume_at(pool, &run_id).await? {
                 if Utc::now() < resume {
                     return Ok(false);
@@ -552,8 +551,8 @@ async fn relaunch_or_stop(
                 ..Spent::default()
             },
         ),
-        // The transient chain has its own cap and wait (see `relaunch_after_backoff`), and a rate
-        // limit says nothing about the node's work, so there is nothing for a diagnose run to read.
+        // The transient chain has its own cap and wait (`relaunch_after_backoff`); a rate limit
+        // leaves nothing for a diagnose run to read.
         None if prior < chain.cap() => Step::Retry {
             after: std::time::Duration::ZERO,
         },
@@ -600,8 +599,8 @@ async fn relaunch_or_stop(
                     .map_err(|e| e.to_string())?;
                 return Ok(true);
             }
-            // A budget that cannot be read is no limit to park on, but nothing is spent on it
-            // either: the node is left alone and the next tick asks again (spec B9).
+            // An unreadable budget is no limit to park on, but nothing is spent either: the node is
+            // left alone and the next tick asks again.
             BudgetGate::Unreadable => return Ok(false),
             BudgetGate::Open => {}
         }
@@ -614,14 +613,13 @@ async fn relaunch_or_stop(
     }
 
     // A node that kept ending but left commits and a report did its work: the driver settles it as
-    // done before any run or question is spent on it (owner decision 2026-11-13).
+    // done before any run or question is spent on it.
     if closed_as_done(pool, job_id, node_id, dead_run).await? {
         return Ok(true);
     }
 
-    // The ladder's last rung before the park: a fresh run of the node that reads the evidence of
-    // the chain (its last handoff) and decides. It is spent once per owner answer; when it was
-    // spent, or the tree's budget refuses it, the owner is asked as before.
+    // The ladder's last rung before the park: a fresh run that reads the chain's last handoff and
+    // decides. Spent once per owner answer; when spent or budget-refused, the owner is asked.
     if step == Step::Diagnose {
         let handoff = rescue::handoff_text(pool, node_id).await;
         let outcome = format!("{} times in a row without finishing", chain.cap());
@@ -654,8 +652,7 @@ async fn relaunch_or_stop(
     // A branch is parked; a root that tops no branch is asked on itself, so the job never waits
     // in silence. `park_or_ask` takes the job's lock itself, so none is held here.
     let question = (chain.question)(node_id, chain.cap());
-    // The chain stopped on a node that kept ending: one more start with fresh context and the
-    // diagnosis is the safe default if the owner stays silent (spec B2).
+    // A fresh-context restart with the diagnosis is the safe default if the owner stays silent.
     let evidence = format!(
         "the node ended {} times in a row without finishing",
         chain.cap()
@@ -673,7 +670,6 @@ async fn relaunch_or_stop(
     Ok(true)
 }
 
-// `mod.rs` is a shared file this node does not own, so the new modules are wired in from here.
 #[path = "account_limit.rs"]
 mod account_limit;
 
@@ -1106,14 +1102,9 @@ mod tests {
         assert_eq!(launches(&state, "wrap-root", "wrap-47").await, 1);
     }
 
-    /// A relaunch starts the node from the launch its first start stored, so it carries that launch's
-    /// mode and worktree. A node that was first started in plan mode would be started again in plan
-    /// mode, and would plan, end, and be wrapped again until the chain's cap parks the branch.
-    ///
-    /// Goes through the real root start (the route) and the real wrap, so that the launch the wrap
-    /// reads is the one `root::start` stored, and no signature is named that GREEN may still change.
-    /// The driver's fix and answer relaunches take the same road (`open::relaunch_node` to
-    /// `store::launch_recovering`), so this one pin covers them.
+    /// A relaunch carries the mode and worktree of the launch its first start stored, so a node first
+    /// started in plan mode must not come back in plan mode. Goes through the real root start and
+    /// wrap; the driver's fix and answer relaunches take the same road (`open::relaunch_node`).
     #[tokio::test]
     async fn a_wrap_relaunch_is_not_launched_in_plan_mode() {
         use axum::body::Body;
@@ -1306,8 +1297,8 @@ mod tests {
         assert!(asked[0].to_lowercase().contains("budget"), "{:?}", asked[0]);
     }
 
-    /// B9: a budget that cannot be read is no limit. The node is not parked and nobody is asked,
-    /// but nothing is spent on it either; the next tick asks again and relaunches once it reads.
+    /// A budget that cannot be read is no limit: no park, no question, nothing spent; the next tick
+    /// relaunches once it reads.
     #[tokio::test]
     async fn an_unreadable_budget_is_retried_on_the_next_tick_and_parks_nothing() {
         let state = state().await;
@@ -1338,7 +1329,7 @@ mod tests {
         assert_eq!(branch, "building", "{asked:?}");
     }
 
-    /// B9: a real limit parks, and the question carries the spend and the estimate of the rest.
+    /// A real limit parks, and the question carries the spend and the estimate of the rest.
     #[tokio::test]
     async fn a_real_limit_parks_with_the_spend_and_the_estimate_in_the_question() {
         let state = state().await;
@@ -1417,11 +1408,9 @@ mod tests {
         assert_eq!(all_launches(&state, NODE).await, 1);
     }
 
-    /// The first sweep tick fires as `relaunch_resumed` is spawned, so both see a spared node whose
-    /// run is dead and neither takes a lock (keys `died-<run>` and `resume-<run>` differ). `tick`
-    /// lists its rows once and then acts on that snapshot, so a node `relaunch_resumed` started in
-    /// between is relaunched a second time: its fresh run is orphaned, still live and paid for.
-    /// The race is replayed deterministically by handing `wrap_node` the run id it listed before.
+    /// `tick` acts on a snapshot, so a node `relaunch_resumed` started in between (keys `died-<run>`
+    /// and `resume-<run>` differ, no shared lock) would be relaunched twice, orphaning a paid run.
+    /// Replayed by handing `wrap_node` the run id it listed before.
     #[tokio::test]
     async fn a_dead_node_at_boot_is_relaunched_once() {
         // The boot relaunch wins, then a sweep that listed the node earlier acts on the old run.
@@ -1531,9 +1520,8 @@ mod tests {
             .unwrap()
     }
 
-    /// A 429 says "this subscription, right now", not "the node cannot do its work": its relaunch
-    /// does not spend the died cap that is there for real deaths, so a node whose died cap is
-    /// already spent is still started again.
+    /// A 429 is not a death of the node's work: its relaunch spends no died cap, so a node whose
+    /// died cap is spent is still started again.
     #[tokio::test]
     async fn a_rate_limited_death_is_relaunched_without_spending_the_died_cap() {
         let state = state().await;
@@ -1559,8 +1547,8 @@ mod tests {
         assert!(asked.is_empty(), "{asked:?}");
     }
 
-    /// A hang the watchdog ended is not a real death (spec B5): its relaunch is a `watchdog-` link,
-    /// so a node whose died cap is already spent is still started again.
+    /// A hang the watchdog ended is not a real death: its relaunch is a `watchdog-` link, so a node
+    /// whose died cap is spent is still started again.
     #[tokio::test]
     async fn a_watchdog_death_is_relaunched_without_spending_the_died_cap() {
         let state = state().await;
@@ -1665,7 +1653,7 @@ mod tests {
         .unwrap();
     }
 
-    /// B10: the weekly limit pauses the node until the reset it names: no relaunch before, nothing
+    /// The weekly limit pauses the node until the reset it names: no relaunch before, nothing
     /// spent, nobody asked.
     #[tokio::test]
     async fn a_weekly_limit_death_waits_for_the_reset_and_asks_nobody() {
@@ -1750,8 +1738,7 @@ mod tests {
         .await;
     }
 
-    /// P0 spend brake: the quota chain is bounded. Six links since the owner's last answer is the
-    /// cap; the 7th relaunch parks the branch and asks instead of launching.
+    /// The quota chain is bounded: six links since the owner's last answer; the 7th parks and asks.
     #[tokio::test]
     async fn quota_chain_parks_after_six_links() {
         let state = state().await;
@@ -1792,10 +1779,8 @@ mod tests {
 
     /// While the account-wide limit pause stands, no quota relaunch happens and no link is counted.
     ///
-    /// Control: the identical `seed_quota_due` setup without a pause launches one `quota-` link
-    /// (`after_the_reset_the_node_resumes_without_spending_attempts`). The hold itself is already
-    /// provided by `limit_brake::gate` in `runs/create.rs`, which refuses the relaunch's run before
-    /// anything is claimed, so this test pins that behavior rather than being a RED.
+    /// The hold is provided by `limit_brake::gate` in `runs/create.rs`, which refuses the run before
+    /// anything is claimed.
     #[tokio::test]
     async fn quota_relaunch_held_while_paused() {
         let state = state().await;
@@ -1883,9 +1868,8 @@ mod tests {
         prior_link(state, NODE, "decision-d-answered").await;
     }
 
-    /// The owner's answer is a fresh allowance, as it is for the fix cap: died links from before
-    /// the answer (the `decision-` launch) do not count, so the answered node is not parked again
-    /// at its first death.
+    /// The owner's answer is a fresh allowance: died links before the `decision-` launch do not
+    /// count, so the node is not parked again at its first death.
     #[tokio::test]
     async fn an_answer_after_a_died_cap_park_gives_a_fresh_died_allowance() {
         let state = state().await;
@@ -1976,7 +1960,7 @@ mod tests {
     }
 
     /// A root that tops no branch has nothing to park, but its chain stopping must still reach the
-    /// owner as a question, not only as a feed line: otherwise the job waits forever in silence.
+    /// owner as a question, not only a feed line.
     #[tokio::test]
     async fn a_root_without_a_branch_past_its_died_cap_asks_the_owner() {
         let state = state().await;

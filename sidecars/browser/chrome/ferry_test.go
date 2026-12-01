@@ -88,7 +88,7 @@ func ferrying(t *testing.T) (*cdptest.Browser, *Driver, browser.SessionID) {
 
 // TestTheFerryCarriesOnlyGetAndHead.
 //
-// The method rule, and it is the fence's own: a write is the consequence spec §6.2 exists to refuse,
+// The method rule, and it is the fence's own: a write is the consequence the fence exists to refuse,
 // and a service that carried one would be a way around the rule rather than a way to read a page.
 func TestTheFerryCarriesOnlyGetAndHead(t *testing.T) {
 	fake, driver, id := ferrying(t)
@@ -166,12 +166,9 @@ func TestAPageThatKeepsAskingIsCutOff(t *testing.T) {
 	t.Fatalf("a page asked past the budget and was never cut off; the answers were %q", answers(fake))
 }
 
-// answeredWith asks whether the budget refusal is among the answers, and NOT whether it is the last
-// one. It used to ask for the last, and that was a race the test lost about one run in twenty: the
-// requests are carried concurrently, so a refusal for one of the early asks can be written after the
-// refusal for a later one. The claim being made is "a page that keeps asking gets cut off", and the
-// ordering of the answers was never part of it — but a failure looked exactly like the fence
-// refusing for the wrong reason, which cost an investigation.
+// answeredWith asks whether the budget refusal is among the answers, NOT whether it is the last one:
+// requests are carried concurrently, so a refusal for an early ask can be written after the refusal
+// for a later one, and answer order is not part of the claim.
 func answeredWith(fake *cdptest.Browser, said string) bool {
 	for _, answer := range answers(fake) {
 		if strings.Contains(answer, said) {
@@ -219,9 +216,8 @@ func setCookieCalls(t *testing.T, fake *cdptest.Browser) []map[string]any {
 
 // TestACookieSetOnARedirectIsKeptUnderTheUrlThatSetIt.
 //
-// The ferry used to keep only the last response's cookies, and under the url the PAGE asked for.
-// A Set-Cookie on a hop belongs to that hop, and one scoped by Path to the final url was filed
-// against a url it does not match — the profile and the server disagreeing about a session.
+// A Set-Cookie on a hop belongs to that hop's url, not the final one or the one the PAGE asked for;
+// filing it elsewhere makes the profile and the server disagree about a session.
 func TestACookieSetOnARedirectIsKeptUnderTheUrlThatSetIt(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -263,9 +259,8 @@ func (loopbackResolver) LookupIPAddr(context.Context, string) ([]net.IPAddr, err
 
 // TestTheFerryWillNotReachThisMachineThroughAName.
 //
-// The ferry dialled by name with the default transport, so a name the policy admitted that RESOLVED
-// to 127.0.0.1 reached whatever listened there — the núcleo's API on 8791 included — and it honoured
-// HTTPS_PROXY besides, which is a way out of the fence nobody wrote down.
+// A name the policy admitted that RESOLVES to 127.0.0.1 must not reach whatever listens there (the
+// núcleo's API included), and the ferry must not honour HTTPS_PROXY, which is a way out of the fence.
 func TestTheFerryWillNotReachThisMachineThroughAName(t *testing.T) {
 	var reached atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -370,8 +365,8 @@ func TestACrossSiteRequestCarriesOnlySameSiteNoneCookies(t *testing.T) {
 // TestAFerryFromTheLastDocumentDoesNotCountDownTheNextOne.
 //
 // A navigation zeroes the in-flight count, and a request the old document asked for finishes after
-// it. Its count-down used to land on the NEW document's count, which went negative — and a page with
-// its own requests still out then read as finished.
+// it. Its count-down must not land on the NEW document's count, or a page with requests still out
+// would read as finished.
 func TestAFerryFromTheLastDocumentDoesNotCountDownTheNextOne(t *testing.T) {
 	_, driver, id := ferrying(t)
 	entry, err := driver.lookup(id)

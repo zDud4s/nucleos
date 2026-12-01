@@ -134,7 +134,7 @@ def fake_contract_ids(text):
     return set(re.findall(r"^##\s+([A-Z]\d+)", text, re.M))
 
 class RecordTests(unittest.TestCase):
-    """Each test drives run_record on a real temp git repo; the chunk 4 helpers are faked."""
+    """Each test drives run_record on a real temp git repo; the helpers are faked."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())

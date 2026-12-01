@@ -1,4 +1,4 @@
-//! Closes the machine tickets whose cause is gone (S7 and S8 of the tickets-despacho spec).
+//! Closes the machine tickets whose cause is gone.
 //!
 //! S8 adds two closers: `direct-write:<target>` closes when the scan of that target comes back
 //! clean ([`close_direct_write_if_clean`], called by `direct_write::scan_project`), and every other

@@ -1,4 +1,4 @@
-//! Claude Code agent files generated from agent packages (plan C1).
+//! Claude Code agent files generated from agent packages.
 //!
 //! Every installed package is exposed to interactive Claude Code sessions as
 //! `<claude_home>/agents/<name>.md`, the user-level agents directory (the same place hand-made
@@ -91,7 +91,7 @@ fn context_refs(pkg: &Package) -> ContextRefs {
 /// The full text of `<name>.md` for Claude Code. Pure given the installed package files.
 pub fn render_claude_agent(pkg: &Package) -> Result<String, super::capabilities::Unsupported> {
     let tools = translate(subagent_engine(), &pkg.capabilities)?;
-    // Verified in a real session on 2026-10-21 (plan C1, open question Q3): a subagent defined
+    // Verified in a real session: a subagent defined
     // with `tools: Read, mcp__nucleos__*` received `mcp__nucleos__record`, `verify` and
     // `verify_status`, so the wildcard is accepted in a subagent's `tools` line.
     let tools_line = tools.claude_allowed_tools.join(", ");

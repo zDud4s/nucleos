@@ -22,15 +22,14 @@ import (
 //
 // The action itself is always allowed: clicking is not what has a consequence, the request the click
 // causes is. So Act does the thing, then asks whether the fence stopped anything on the way out, and
-// reports that instead of "done" (spec §6.2: "o act que o causou responde ao agente").
+// reports that instead of "done".
 //
-// # The contract is "this act or the next", and it is not a weaker promise by accident
+// # The contract is "this act or the next"
 //
-// A click and the request it causes are not synchronous, so the only thing available is a window —
-// and the gate measured a form submission missing a 1.5s one under load. A longer window would still
-// be a guess, so the guarantee is elsewhere: a refusal past the window is carried on the session's
-// cursor and reported by the following act (see session.reportedUpTo). The agent therefore learns
-// late rather than never, and "never" is the failure that matters — it would leave the agent
+// A click and the request it causes are not synchronous, so the only thing available is a window,
+// and a form submission can miss even a 1.5s one under load. The guarantee is elsewhere: a refusal
+// past the window is carried on the session's cursor and reported by the following act (see
+// session.reportedUpTo). The agent learns late rather than never, and "never" would leave it
 // reasoning about a page that never changed.
 func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.Action) (browser.ActResult, error) {
 	d.gate.RLock()
@@ -46,13 +45,13 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 	pageSession, frameID := entry.cdp, entry.frameID
 	d.mu.Unlock()
 
-	// Spec §4.4 rule 1. Refused and not queued, and refused from the moment the wheel was ASKED for
-	// rather than from the window opening — the two are separated by a process swap (§4.2), and an
-	// act that landed in between would touch a page the person is about to be handed.
+	// Refused and not queued, and refused from the moment the wheel was ASKED for rather than from
+	// the window opening — the two are separated by a process swap, and an act that landed in
+	// between would touch a page the person is about to be handed.
 	//
-	// Second layer. The núcleo refuses this too, from its own record of the session, and neither
-	// layer is redundant: this one holds even if the núcleo's row and the browser disagree about who
-	// is driving, which is exactly the state a crash between the two produces.
+	// Second layer: the núcleo refuses this too, from its own record of the session. Neither is
+	// redundant: this one holds even if the núcleo's row and the browser disagree about who is
+	// driving, as after a crash between the two.
 	if d.personHolds(id) {
 		return browser.Refused(
 			browser.ConsequencePersonDriving,
@@ -78,15 +77,13 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 		), nil
 	}
 
-	// A ref is resolved when one was given, and half the verbs do not give one: back and goto name
-	// no element at all, a page scroll moves what is not in a snapshot yet, and a key goes wherever
-	// focus already is. `needsRef` is the list; this comment is the reason.
+	// A ref is resolved when one was given; back and goto name no element, a page scroll moves what
+	// is not in a snapshot yet, and a key goes wherever focus already is. `needsRef` is the list.
 	var objectID string
 	if action.Ref != "" {
 		if !known {
-			// Not an error: the agent named something no snapshot showed it. That is exactly the
-			// case refs exist to make representable, so it comes back as a refusal it can act on —
-			// most often by taking a fresh snapshot, because the page moved underneath it.
+			// Not an error: the agent named something no snapshot showed it, so it comes back as a
+			// refusal it can act on, most often by taking a fresh snapshot.
 			return browser.Refused(
 				browser.ConsequenceStaleRef,
 				fmt.Sprintf("ref %q is not in the current snapshot; take a new one", action.Ref),
@@ -112,9 +109,8 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 	before := entry.reportedUpTo
 	d.mu.Unlock()
 
-	// Watched from before the action. A click and the navigation it causes are not synchronous
-	// either, which is the same fact the refusal window rests on, applied to the other thing an act
-	// can do to a page.
+	// Watched from before the action: a click and the navigation it causes are not synchronous
+	// either.
 	moved := d.watchPage(pageSession, frameID)
 	defer moved.stop()
 	// Stamped before the act, because the wait afterwards has to tell what this act caused from
@@ -128,11 +124,10 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 		on = key.session
 	}
 
-	// The write window (spec's fifth condition; see chrome/write.go). Armed before the verb and shut
-	// when this function returns, so "this act caused it" is what the arrangement literally says
-	// rather than a duration somebody guessed. The defer covers every path out, including the ones
-	// where the verb declines — a window left open would be a permission outliving the act it
-	// belonged to, which is the whole thing this is arranged to prevent.
+	// The write window (see chrome/write.go). Armed before the verb and shut when this function
+	// returns, so "this act caused it" is literal rather than a guessed duration. The defer covers
+	// every path out, including a declining verb: a window left open would be a permission
+	// outliving the act it belonged to.
 	if opensAForm(action.Kind) {
 		d.armWrite(ctx, entry, on, objectID, action)
 	}
@@ -171,15 +166,13 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 		return browser.ActResult{}, err
 	}
 	if refusal != nil {
-		// Still through afterAct: the verb declined, but a page can have moved for its own reasons
-		// while the act was in flight, and the agent's refs are stale either way. A verb that
-		// declined ran no page code, so there is nothing for it to have started.
+		// Still through afterAct: a page can have moved for its own reasons while the act was in
+		// flight, and the agent's refs are stale either way.
 		declined := d.afterAct(ctx, entry, moved, false, began,
 			browser.Refused(refusal.Consequence, refusal.Detail))
-		// Drained here too, and it is not symmetry for its own sake: a session carries writes that
-		// landed after the PREVIOUS act's window closed, and an act that declines is still an act
-		// the núcleo is about to file. Dropping them here would lose a record on the one path where
-		// nothing else reports anything.
+		// Drained here too: a session carries writes that landed after the PREVIOUS act's window
+		// closed, and dropping them here would lose a record on the one path where nothing else
+		// reports anything.
 		declined.Writes = d.drainWrites(entry)
 		return declined, nil
 	}
@@ -194,13 +187,12 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 		result = browser.Refused(refused.Consequence, refused.Detail)
 		result.Refusal.Origin = refused.Origin
 	}
-	// Both, and in this order: an act can be refused AND move the page. A click that navigates and
-	// also fires a blocked beacon is one act with two things worth saying about it, and reporting
-	// only the first would leave the agent holding refs to a document that is gone.
+	// Both, and in this order: an act can be refused AND move the page, and reporting only the first
+	// would leave the agent holding refs to a document that is gone.
 	result = d.afterAct(ctx, entry, moved, ranPageCode(action.Kind), began, result)
 	// After afterAct and never before it. A form submission IS a navigation, so the record of it is
-	// written while the wait for the new document is still running; draining first would report the
-	// act that caused a write as having caused nothing, and hand the write to whatever act came next.
+	// written while the wait for the new document is still running; draining first would hand the
+	// write to whatever act came next.
 	result.Writes = d.drainWrites(entry)
 	return result, nil
 }
@@ -208,23 +200,19 @@ func (d *Driver) Act(ctx context.Context, id browser.SessionID, action browser.A
 // opensAForm says which verbs may arm the write window.
 //
 // Click and press, and nothing else. Type, select and upload change what a form CARRIES and do not
-// send it; scroll, back and goto are not acts on a control at all. The set is small because the
-// window is a permission, and a permission that a verb opens by accident is one nobody granted.
+// send it; scroll, back and goto are not acts on a control at all. The window is a permission, and
+// one a verb opens by accident is one nobody granted.
 //
-// Upload is the one somebody will be tempted to add, because attaching a file feels like the moment
-// something leaves. It is not: the file goes when the form is submitted, by a later click, and that
-// click opens the window that judges it. Arming here would open a permission on an act that sends
-// nothing — and close it again before the act that does.
+// Do not add upload: the file goes when the form is submitted, by a later click, and that click
+// opens the window that judges it.
 func opensAForm(kind browser.ActionKind) bool {
 	return kind == browser.ActionClick || kind == browser.ActionPress
 }
 
 // ranPageCode says whether this verb handed control to the page's own scripts.
 //
-// Scroll is in the list, and the reasoning that kept it out was wrong in exactly the place it
-// mattered. "It moves the viewport and runs no handler" is false on any page with an infinite list:
-// scrolling is THE gesture that loads more, so the one case where a scroll does something was the
-// one case nothing waited for it.
+// Scroll is in the list: "it moves the viewport and runs no handler" is false on any page with an
+// infinite list, where scrolling is THE gesture that loads more.
 //
 // Back and goto are not here because they navigate, and a navigation is the other branch of
 // afterAct — which waits on the load rather than on a reaction.
@@ -239,8 +227,8 @@ func ranPageCode(kind browser.ActionKind) bool {
 }
 
 // needsRef says which verbs have to name an element. The other three act on the page, on the
-// history, or on whatever has focus, and requiring a ref for those would mean an agent could not
-// scroll to content that is not in a snapshot yet — which is the only reason to scroll.
+// history, or on whatever has focus; requiring a ref for scroll would make content not yet in a
+// snapshot unreachable.
 func needsRef(kind browser.ActionKind) bool {
 	switch kind {
 	case browser.ActionClick, browser.ActionType, browser.ActionSelect, browser.ActionUpload:
@@ -252,12 +240,11 @@ func needsRef(kind browser.ActionKind) bool {
 
 // afterAct says what the act did to the page, when it did anything.
 //
-// Two ways a page can change under an act, and for a long time only one of them was waited for. A
-// navigation replaces the document, and that is handled below. An act that runs the page's own code
-// and does NOT navigate is the SPA case — the click that fetches and re-renders — and it used to
-// return the instant the CDP call came back, which is before the page had anything to show. See
-// [Driver.awaitSettled]: the wait is a short reaction window that costs nothing when nothing
-// started, and turns into a real wait when something did.
+// Two ways a page can change under an act. A navigation replaces the document, handled below. An
+// act that runs the page's own code and does NOT navigate is the SPA case (the click that fetches
+// and re-renders), which must not return before the page has anything to show. See
+// [Driver.awaitSettled]: a short reaction window that costs nothing when nothing started, and
+// turns into a real wait when something did.
 func (d *Driver) afterAct(ctx context.Context, entry *session, moved *watcher, ranCode bool, began time.Time, result browser.ActResult) browser.ActResult {
 	if !moved.sawNavigation() {
 		if ranCode {

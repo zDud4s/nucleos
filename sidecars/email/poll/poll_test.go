@@ -368,7 +368,7 @@ func TestAPassUsesOneConnectionForBothMailboxesAndKeepsTheSentBodyOut(t *testing
 	}
 }
 
-// Degradation (§11): a sent folder that does not exist is reported and the INBOX is still
+// Degradation: a sent folder that does not exist is reported and the INBOX is still
 // delivered, in either order.
 func TestAMissingSentFolderDoesNotStopTheInbox(t *testing.T) {
 	for _, order := range [][]Target{
@@ -426,7 +426,7 @@ func (d *cursorDaemon) Deliver(batch daemon.Batch) (daemon.IngestResult, error) 
 	return d.recordingDaemon.Deliver(batch)
 }
 
-// §11: a failed delivery for one mailbox is reported and leaves the other delivered, and each
+// A failed delivery for one mailbox is reported and leaves the other delivered, and each
 // mailbox asks the núcleo for its own cursor.
 func TestADeliveryFailureInOneMailboxDoesNotAffectTheOther(t *testing.T) {
 	for _, failing := range []string{"INBOX", "Sent Mail"} {

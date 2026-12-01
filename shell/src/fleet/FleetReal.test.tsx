@@ -10,7 +10,7 @@ import { child, node, snapshot } from "./test-fixtures";
 import { FleetUiContext } from "./ui-context";
 import { renderWithRouter } from "../test/harness";
 
-// jsdom/happy-dom ship neither; xyflow needs both (same stubs the old Fleet.test used).
+// jsdom/happy-dom ship neither; xyflow needs both.
 beforeAll(() => {
   const scope = globalThis as unknown as Record<string, unknown>;
   scope.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
