@@ -3,34 +3,25 @@
 use std::path::{Path, PathBuf};
 
 /// The reason `hooks.rs` gives when it denies a triage run. The startup verification asserts on
-/// this exact string, which is the whole reason it is a constant: every fail-closed path in
-/// `ask_daemon.py` also answers `block`, so only the REASON can tell "the barrier works" apart
-/// from "the daemon was unreachable".
+/// this exact string: every fail-closed path in `ask_daemon.py` also answers `block`, so only the
+/// reason tells "the barrier works" from "the daemon was unreachable".
 pub const TRIAGE_DENY_REASON: &str = "email triage runs have no tools";
 
-/// The production hook, compiled in rather than read from disk at runtime: the SAME source
-/// `autopilot.rs`'s `HOOK_SOURCE` embeds, `core/hooks/ask_daemon.py`, so the email sandbox and
-/// every project the daemon wires run one script. `.claude/hooks/ask_daemon.py` is a tracked copy
-/// of it, held equal by `scripts/test-hook-filter.py`, and is not compiled in.
+/// The production hook, compiled in: the same `core/hooks/ask_daemon.py` that `autopilot.rs`'s
+/// `HOOK_SOURCE` embeds, so the email sandbox and every wired project run one script. Reading it
+/// from the repository root at runtime would find nothing in a packaged install.
 ///
-/// Copying `<cwd>/.claude/hooks/ask_daemon.py` at startup would reintroduce exactly the dependency
-/// on the repository root that the sandbox exists to remove, and it would find nothing at all in a
-/// packaged install.
-///
-/// One behaviour changed when this moved off the `.claude/` copy, accepted by the owner on
-/// 2026-09-14: a call whose payload says `hook_event_name` is `PostToolUse` or
-/// `PostToolUseFailure` goes to `report_outcome`, which never decides, so the sandbox gives it no
-/// decision instead of refusing it. The sandbox registers the hook only under `PreToolUse`, the
-/// field is written by the Claude CLI and not by the model, and barrier 1 (`ToolPolicy::None`)
-/// still refuses every tool.
+/// A payload whose `hook_event_name` is `PostToolUse` or `PostToolUseFailure` goes to
+/// `report_outcome`, which never decides, so the sandbox gives it no decision. That is safe: the
+/// sandbox registers the hook only under `PreToolUse`, the field is written by the Claude CLI and
+/// not by the model, and barrier 1 (`ToolPolicy::None`) still refuses every tool.
 pub(super) const HOOK_SCRIPT: &str = include_str!("../../../hooks/ask_daemon.py");
 
 /// Builds the directory a triage run works in, and returns it.
 ///
-/// Idempotent by rewriting rather than by checking: the daemon starts often, the files are small,
-/// and a sandbox whose `settings.json` was edited by hand is repaired instead of trusted. The
-/// hook command carries an ABSOLUTE path — not `${CLAUDE_PROJECT_DIR}` — so it does not depend on
-/// the CLI considering this directory a project at all.
+/// Idempotent by rewriting, so a hand-edited `settings.json` is repaired. The hook command carries
+/// an ABSOLUTE path, not `${CLAUDE_PROJECT_DIR}`, so it does not depend on the CLI treating this
+/// directory as a project.
 pub fn ensure_sandbox(root: &Path) -> std::io::Result<PathBuf> {
     let hooks_dir = root.join("hooks");
     let claude_dir = root.join(".claude");
@@ -40,9 +31,8 @@ pub fn ensure_sandbox(root: &Path) -> std::io::Result<PathBuf> {
     let script_path = hooks_dir.join("ask_daemon.py");
     std::fs::write(&script_path, HOOK_SCRIPT)?;
 
-    // `"*"`, never `"Bash"`. The proof-of-concept fixture matches Bash because it was written to
-    // demonstrate blocking; with that matcher, Read/Edit/Write/Grep/Glob would never reach the hook
-    // at all, and every one of them is a way for a mail body to act.
+    // `"*"`, never `"Bash"`: otherwise Read/Edit/Write/Grep/Glob would never reach the hook, and
+    // each is a way for a mail body to act.
     let settings = serde_json::json!({
         "hooks": {
             "PreToolUse": [{
@@ -68,9 +58,8 @@ pub enum BarrierError {
     /// The hook allowed a tool the classifier would also have allowed — the branch is missing,
     /// misspelled, or never reached.
     NotBlocked,
-    /// It blocked, but for one of `ask_daemon.py`'s fail-closed reasons rather than the branch's.
-    /// A daemon that is not listening yet produces exactly this, which is why a check that only
-    /// looked at the decision would pass while proving nothing.
+    /// It blocked, but for one of `ask_daemon.py`'s fail-closed reasons rather than the branch's
+    /// (a daemon not yet listening produces this).
     WrongReason(String),
     /// The script said nothing at all, which is what it does with no `NUCLEOS_RUN_ID`.
     NoOpinion,
@@ -99,10 +88,8 @@ impl std::fmt::Display for BarrierError {
 
 /// PURE: what one probe of the hook script means.
 ///
-/// Separated from running it because this is where the fourth review round found the check could
-/// not fail: `ask_daemon.py` answers `block` on EVERY fail-closed path, so a verification that
-/// accepted any `block` would pass with the branch deleted, with the daemon down, with the payload
-/// wrong. Only this exact reason proves the branch ran.
+/// `ask_daemon.py` answers `block` on EVERY fail-closed path, so accepting any `block` would pass
+/// with the branch deleted or the daemon down. Only the exact reason proves the branch ran.
 pub fn interpret_barrier_probe(stdout: &str) -> Result<(), BarrierError> {
     let stdout = stdout.trim();
     if stdout.is_empty() {
@@ -136,8 +123,8 @@ pub async fn probe_hook(sandbox: &Path, env: &[(&str, String)]) -> Result<String
     use tokio::io::AsyncWriteExt;
 
     let script = sandbox.join("hooks").join("ask_daemon.py");
-    // A tool the classifier would ALLOW. That is the point: with the branch absent this payload
-    // comes back `allow`, so a pass cannot be an accident of picking something dangerous.
+    // A tool the classifier would ALLOW: with the branch absent this comes back `allow`, so a pass
+    // cannot be an accident of picking something dangerous.
     let payload = serde_json::json!({
         "tool_name": "Read",
         "tool_input": { "file_path": "startup-verification" },
@@ -171,22 +158,19 @@ pub async fn probe_hook(sandbox: &Path, env: &[(&str, String)]) -> Result<String
 }
 
 /// Proves barrier 2 is in force, by making the hook refuse a tool it could only refuse through the
-/// triage branch (spec §5.5).
+/// triage branch.
 ///
-/// MUST run after the listener is serving. Run any earlier and it tests the "daemon unreachable"
-/// path instead — which also answers `block`, and would therefore pass while proving nothing.
-///
-/// `daemon_url` is a parameter rather than a hardcoded loopback address so the negative cases can
-/// exist at all: pointed at a stub that answers `allow`, or at nothing, this must report failure.
+/// MUST run after the listener is serving; earlier it tests the "daemon unreachable" path, which
+/// also answers `block` and would pass while proving nothing. `daemon_url` is a parameter so tests
+/// can point it at a stub that answers `allow`, or at nothing, and expect failure.
 pub async fn verify_hook_barrier(
     pool: &sqlx::SqlitePool,
     sandbox: &Path,
     daemon_url: &str,
     token: &str,
 ) -> Result<(), BarrierError> {
-    // A throwaway run whose only job is to carry the mode. It is deliberately NOT in
-    // `run_handles`: the branch has to hold for a run nothing is executing under, which is the
-    // fallthrough this pillar had to close.
+    // A throwaway run that only carries the mode. Deliberately NOT in `run_handles`: the branch
+    // must hold for a run nothing is executing under.
     let run_id = sqlx::query(
         "INSERT INTO runs (prompt, status, mode, created_at)
          VALUES ('startup barrier verification', 'completed', ?, ?)",

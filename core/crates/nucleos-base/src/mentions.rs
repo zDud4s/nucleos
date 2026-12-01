@@ -1,20 +1,14 @@
 //! Names under a conversation's working directory, for completing an `@`.
 //!
-//! Its own module rather than a use of `files.rs`, because it answers a different question. That
-//! pillar owns a managed root the app itself created, and every path through it is held to the
-//! standard of an attachment filename. This one points at somebody's project — a real checkout,
-//! with a `target/` in it that is bigger than everything else put together — and the question is
-//! not "what is on disk" but "what would a person plausibly be about to name".
+//! Its own module rather than a use of `files.rs`: that pillar owns a managed root the app created,
+//! held to the standard of an attachment filename. This one points at somebody's project — a real
+//! checkout — and asks what a person would plausibly be about to name.
 //!
 //! So the walk skips what a project keeps and nobody mentions: build output, dependency trees, and
-//! anything hidden. Skipping is not a performance trick here; a completion list where the first
-//! four hundred hits are `node_modules` is a completion list nobody can use.
-//!
-//! Measured on this repository, so the next person does not have to guess: the top level answers in
-//! about 5ms, and a query that walks the whole tree — including one matching nothing, which is the
-//! worst case — lands between 55 and 95ms. That is a keystroke's worth of work and no more, which
-//! is the budget this has to stay inside. It is also why the skips are not optional: `target/`
-//! alone holds more entries than the rest of the checkout together.
+//! anything hidden. That is not a performance trick; a list whose first four hundred hits are
+//! `node_modules` is unusable. It must still cost no more than a keystroke's worth of work (a full
+//! walk, even matching nothing, was 55-95ms on this repository), and `target/` alone holds more
+//! entries than the rest of the checkout together.
 
 use std::path::{Path, PathBuf};
 
@@ -48,10 +42,8 @@ const VISITS: usize = 20_000;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Mention {
     /// Relative to the conversation's directory, forward-slashed on every platform.
-    ///
-    /// Relative because it is the only form that means anything to both ends: the window shows it,
-    /// the person picks it, and what goes into the prompt is a path the model can open from where
-    /// its turn already runs.
+    /// Relative because it is the only form that means anything to both ends: the window shows it
+    /// and the prompt gets a path the model can open from where its turn already runs.
     pub path: String,
     /// The last component, which is what the person is typing at.
     pub name: String,
@@ -222,11 +214,8 @@ mod tests {
         assert!(paths.contains(&"core/src/parser.rs"), "{paths:?}");
     }
 
-    /// The reason this module exists rather than a call into `files.rs`.
-    ///
-    /// A checkout's build output and dependency tree hold more files than its source, with the same
-    /// words in their names. A completion list that included them would bury every real answer, and
-    /// on this repository would walk a `target/` bigger than the rest of the tree to do it.
+    /// The reason this module exists rather than a call into `files.rs`: a checkout's build output
+    /// and dependency tree hold more files than its source, with the same words in their names.
     #[test]
     fn the_walk_never_descends_into_build_output_dependencies_or_anything_hidden() {
         let dir = project();

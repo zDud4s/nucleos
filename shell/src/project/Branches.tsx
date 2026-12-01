@@ -23,9 +23,8 @@ import { DAEMON_NAME } from "../copy";
 /**
  * Where the work is, and how far it is from landing.
  *
- * State and not current, which is why it belongs on this page at all: `/runs` answers "what has
- * been happening" in time order, and this answers "where do things stand" in structure order. The
- * linear history is a separate question and lives under the Code mode; what is here is a shape.
+ * State and not current: `/runs` answers "what has been happening" in time order, this answers
+ * "where do things stand" in structure order. The linear history lives under the Code mode.
  *
  * The distances are measured against the branch the **project root** is standing on, because that
  * is what a landing merges into — `land_worktree` computes its target by reading exactly that. A

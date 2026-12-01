@@ -1,6 +1,5 @@
-// Pure adapters for the devtime turn-efficiency panel (metric 9, follow-up B). The daemon sends a
-// project, a day and counts per slow turn, never a session id, a worktree, a prompt or a path
-// (spec analytics-devtime §8).
+// Pure adapters for the devtime turn-efficiency panel. The daemon sends a project, a day and
+// counts per slow turn, never a session id, a worktree, a prompt or a path.
 import type { DevtimeTurnClasses, TurnClassRow, UnexplainedCriteria, UnexplainedItem } from "../data/devtime";
 import { humanMinutes } from "../data/project-readings";
 import { percentText } from "../lib/format";

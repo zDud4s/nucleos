@@ -24,7 +24,7 @@ mod no_legacy_telegram;
 #[path = "../tests/routes_still_used.rs"]
 mod routes_still_used;
 
-// No engine named outside engines/adapters/ except a list that only shrinks (motor por contrato §6.9).
+// No engine named outside engines/adapters/ except a list that only shrinks.
 #[cfg(test)]
 #[path = "../tests/engine_names.rs"]
 mod engine_names;

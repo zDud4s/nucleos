@@ -237,7 +237,7 @@ fn port_a_proposal_without_a_project_does_not_invent_one() {
     assert!(named.contains("project: nucleos"), "{named}");
 }
 
-/// Adapted: a busy conversation no longer refuses (the message is queued), so the "gesture" a
+/// A busy conversation queues the message, so the "gesture" a
 /// refusal names is the queue position; a real refusal is said as a sentence, never a status code.
 #[test]
 fn port_a_turn_refused_says_what_undoes_it() {

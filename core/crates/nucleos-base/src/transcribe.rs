@@ -1,15 +1,12 @@
 //! The núcleo↔STT boundary: where audio becomes text, and where a third-party program is given a
 //! chance to misbehave.
 //!
-//! Deliberately the same shape as `runner.rs` — a trait, a real implementation that spawns something
-//! the operator configured, and a fake for tests. Keeping it in its own file is what lets the voice
-//! domain in `voice.rs` stay ignorant of processes, deadlines and temp files, and what lets a resident
-//! `whisper-server` arrive later as a second `impl` rather than as a rewrite.
+//! The same shape as `runner.rs`: a trait, a real implementation that spawns something the operator
+//! configured, and a fake for tests. This keeps the voice domain in `voice.rs` ignorant of
+//! processes, deadlines and temp files.
 //!
-//! The contract is the one the retired v1 Telegram sidecar's transcriber established: the
-//! command is whitespace-split into program + args, the audio path is appended last, and the
-//! transcript is read from stdout. Simple splitting is sufficient because the string is local and
-//! operator-supplied; it is not a shell.
+//! The contract: the command is split into program + args, the audio path is appended last, and the
+//! transcript is read from stdout. It is not a shell; the string is local and operator-supplied.
 
 use async_trait::async_trait;
 use std::path::PathBuf;
@@ -21,16 +18,13 @@ use tokio::process::Command;
 
 /// Floor for any transcription, however short the audio.
 ///
-/// This is the value the retired v1 Telegram sidecar used as its *entire* deadline, and its comment
-/// explained why it was enough there: "a voice note is seconds of audio". It survives here only as the floor, because
-/// process startup and model loading are paid whether the clip is two seconds or none.
+/// Process startup and model loading are paid whether the clip is two seconds or none.
 const MIN_DEADLINE: Duration = Duration::from_secs(60);
 
 /// How much slower than realtime a transcriber is still allowed to be.
 ///
 /// Whisper on CPU runs slower than realtime; three times gives a laptop room to be busy without
-/// declaring a working transcriber stuck. This multiple, not a constant, is the whole point of
-/// `deadline_for`.
+/// declaring a working transcriber stuck.
 const REALTIME_MULTIPLE: u32 = 3;
 
 /// Transcript bytes accepted before the transcriber is treated as broken.
@@ -40,10 +34,8 @@ const MAX_TRANSCRIPT_BYTES: usize = 1 << 20;
 
 /// PURE: how long a transcription of `audio` may take before it is considered wedged.
 ///
-/// Scaling with duration rather than using a constant is a correctness requirement, not a nicety. A
-/// flat one-minute deadline is right for a voice note and wrong for a twenty-minute memo, and it fails
-/// the same way every time: the same recordings die at the same point, so a retry does not help. That
-/// is the shape of bug that filed mail as unreadable in the email pillar.
+/// Scaling with duration is a correctness requirement: a flat one-minute deadline is wrong for a
+/// twenty-minute memo, and fails the same way every time, so a retry does not help.
 pub fn deadline_for(audio: Duration) -> Duration {
     MIN_DEADLINE.max(audio * REALTIME_MULTIPLE)
 }
@@ -65,10 +57,10 @@ pub trait Transcriber: Send + Sync {
 
 /// Deletes the file it names when dropped, whatever the reason.
 ///
-/// This type IS the "transcribe, then delete" rule. Written as a statement after the transcription
-/// await instead, the deletion would be happy-path-only code: a dropped future stops at its last
-/// `.await` and never runs another line, so a client that disconnects mid-dictation would leave a
-/// recording of somebody's voice on disk indefinitely (`core/AGENTS.md`, cancellation safety).
+/// This type IS the "transcribe, then delete" rule. As a statement after the transcription await
+/// it would be happy-path-only: a dropped future never runs another line, so a client that
+/// disconnects mid-dictation would leave a recording of somebody's voice on disk
+/// (`core/AGENTS.md`, cancellation safety).
 struct TempAudio {
     path: PathBuf,
 }
@@ -134,14 +126,12 @@ fn append_capped(body: &mut Vec<u8>, chunk: &[u8]) -> std::io::Result<()> {
 
 /// PURE: the filename extension for the temp recording, resolved through an allowlist.
 ///
-/// The núcleo hands a PATH to a program it did not write, so the extension is how that program is told
-/// what the bytes are: whisper reads a `.wav` as PCM and rejects Opus wearing that name. The shell sends
-/// WAV, but the Telegram channel adapter downloads `.ogg` from Telegram — and the point of one pipeline is that
-/// it does not need a second transcriber, so it has to be able to say which container it is sending.
+/// The núcleo hands a PATH to a program it did not write, so the extension is how that program is
+/// told what the bytes are: whisper reads a `.wav` as PCM and rejects Opus wearing that name. The
+/// shell sends WAV but the Telegram adapter sends `.ogg`, so callers must say which container.
 ///
 /// Returns a `&'static str` instead of echoing the request, and that is the whole security property:
-/// no caller-controlled string ever reaches the filesystem. Echoing it would let a request body name
-/// the extension of a file this process creates — `format=exe`, or a `format` full of `../`.
+/// no caller-controlled string ever reaches the filesystem (`format=exe`, or `../`).
 pub fn extension_for(requested: Option<&str>) -> Option<&'static str> {
     const ALLOWED: [&str; 8] = ["wav", "ogg", "oga", "opus", "mp3", "m4a", "flac", "webm"];
     match requested {
@@ -156,9 +146,8 @@ pub fn extension_for(requested: Option<&str>) -> Option<&'static str> {
 
 /// Transcribes by spawning the command named in `~/.nucleos/voice.yaml`.
 ///
-/// Chosen over embedding whisper.cpp in-process for the reason the local-triage design already paid
-/// for: compiling a heavy native dependency with CUDA under this repository's pinned GNU/MinGW host is
-/// a toolchain saga, and it would fuse that dependency into the núcleo against the module map.
+/// Chosen over embedding whisper.cpp in-process: compiling a heavy native dependency with CUDA under
+/// the pinned GNU/MinGW host is a toolchain saga, and it would fuse it into the núcleo.
 pub struct CommandTranscriber {
     command: String,
 }
@@ -262,38 +251,20 @@ impl Transcriber for CommandTranscriber {
 
 /// A transcriber that is already running, addressed over loopback.
 ///
-/// The second implementation the module header promised, and the measurement that justifies it, taken
-/// on this machine 2026-09-20 with `ggml-small` on an RTX 3060, GPU warm:
-///
-/// | audio | `CommandTranscriber` | `HttpTranscriber` |
-/// |---|---|---|
-/// | 1.3 s | 1250 ms | 96 ms |
-/// | 5.6 s | 1210 ms | 191 ms |
-/// | 11.7 s | 2080 ms | 541 ms |
-/// | 37.2 s | 2680 ms | 1214 ms |
-///
-/// Read the first two rows together: a clip four times longer costs the spawning path nothing extra.
-/// That is the tell -- what it pays for is starting a process, loading 487 MB of weights and waking
-/// CUDA, and the transcription itself is the cheap part. A resident server pays that once, at
-/// startup, in 2.7 s.
-///
-/// So this is not a faster way of doing the same thing; it is what makes a different thing possible.
-/// Dictation that writes into the box as somebody speaks re-transcribes the sentence in flight, and
-/// at a 1.2 s floor per revision there is nothing progressive about it.
+/// The spawning path costs about 1.2 s even for a 1.3 s clip (process start, 487 MB of weights,
+/// CUDA wake-up), against 96 ms resident. That floor is what makes progressive dictation, which
+/// re-transcribes the sentence in flight, impossible with `CommandTranscriber`.
 ///
 /// The contract is whisper.cpp's own server: `POST {base}/inference`, multipart, the audio under
-/// `file`, `response_format=text`, the transcript as the body. Chosen over inventing one for the
-/// reason `HttpSpeaker` gives about Piper -- an invented contract needs an adapter, and the adapter
-/// is the thing that breaks when the engine is upgraded.
+/// `file`, `response_format=text`, the transcript as the body. An invented contract needs an
+/// adapter, which breaks when the engine is upgraded (same reasoning as `HttpSpeaker`/Piper).
 ///
-/// What this deliberately does NOT send: the language, the model, the beam size. Those are the
-/// operator's, passed on the server's own command line exactly as they are passed in `stt_command`
-/// today. A daemon that sent `-l pt` per request would be quietly overriding a running service it
-/// does not own, and the two keys would then mean different things.
+/// Deliberately NOT sent: the language, the model, the beam size. Those are the operator's, passed
+/// on the server's own command line as in `stt_command`; sending `-l pt` per request would
+/// override a running service this daemon does not own.
 pub struct HttpTranscriber {
     base_url: String,
-    /// Built once and held. At one request per revision of a sentence in flight this is most of what
-    /// there is left to save once the model load is gone.
+    /// Built once and held: with one request per revision, this is most of what is left to save.
     client: reqwest::Client,
 }
 
@@ -331,8 +302,7 @@ impl Transcriber for HttpTranscriber {
             .client
             .post(format!("{}/inference", self.base_url))
             // The same deadline the spawning path is held to. It is never the binding constraint
-            // here -- 37 s of audio came back in 1.2 s -- so what it catches is a wedged server
-            // rather than a slow one, which is exactly what a deadline is for.
+            // here, so what it catches is a wedged server rather than a slow one.
             .timeout(deadline_for(duration))
             .multipart(form)
             .send()
@@ -372,13 +342,10 @@ impl Transcriber for HttpTranscriber {
 
 /// PURE: splits the configured command into program and arguments, honouring double quotes.
 ///
-/// A bare whitespace split is what `transcribe.go` does, and it is wrong here for a reason this very
-/// machine demonstrates: `C:\Program Files\whisper\whisper-cli.exe -m model.bin` splits into program
-/// `C:\Program`, which does not exist, and the spawn fails naming a path nobody typed. `Program
-/// Files` is where a Windows install goes by default, and this account's own home directory contains
-/// a space too -- it is why the Rust toolchain had to be relocated. So the space is the ordinary case
-/// and not the exotic one. Quotes work for arguments as well, because a model file under the same
-/// directory has the same problem.
+/// A bare whitespace split (as `transcribe.go` does) is wrong here: `C:\Program
+/// Files\whisper\whisper-cli.exe -m model.bin` splits into program `C:\Program`, and the spawn
+/// fails naming a path nobody typed. A space in the path is the ordinary case on Windows. Quotes
+/// work for arguments as well, because a model file under the same directory has the same problem.
 ///
 /// Deliberately not a shell: no escapes, no single quotes, no variable expansion. A double quote
 /// toggles whether whitespace separates, and nothing else. Anything more would be a shell nobody
@@ -501,17 +468,11 @@ mod tests {
     /// Serialises every test here that writes a recording into the process-wide temp directory.
     ///
     /// `an_abandoned_transcription_still_deletes_the_recording` asserts that NO file carrying this
-    /// PROCESS's recording prefix survives — and five tests in this module create one. Without this
-    /// lock that assertion reads another test's in-flight recording and fails for a reason that has
-    /// nothing to do with abandonment.
+    /// PROCESS's recording prefix survives, and five tests here create one. Without this lock it
+    /// reads another test's in-flight recording and fails rarely, for an unrelated reason.
     ///
-    /// It is a rare failure, which is the bad kind: it surfaces once in a full-suite run, points at
-    /// voice, and gets blamed on whatever change happened to be in the tree. Observed doing exactly
-    /// that on 2026-08-04, against a change that touched neither voice nor transcription.
-    ///
-    /// Same shape and same reason as `worktree::test_env_lock`, down to the poison recovery: a test
-    /// that panicked while holding this left the temp directory no worse than it found it, so the
-    /// next one may proceed.
+    /// Same shape as `worktree::test_env_lock`, down to the poison recovery: a panicking holder
+    /// leaves the temp directory no worse than it found it, so the next test may proceed.
     fn recording_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -519,10 +480,8 @@ mod tests {
 
     /// The failure this guards is deterministic destruction of long recordings.
     ///
-    /// Stated in the negative: a twenty-minute memo must NOT inherit the one-minute deadline that suits
-    /// a voice note. With a flat deadline every memo past ~20 minutes of processing dies at the same
-    /// point on every attempt, so retrying cannot help — which is precisely how the email pillar once
-    /// filed valid mail as unreadable.
+    /// A twenty-minute memo must NOT inherit the one-minute deadline that suits a voice note: with
+    /// a flat deadline it dies at the same point on every attempt, so retrying cannot help.
     #[test]
     fn deadline_scales_with_duration() {
         // Short audio keeps the floor: startup and model load are paid regardless.
@@ -561,7 +520,7 @@ mod tests {
     /// The temp recording is gone by the time a caller has the transcript.
     ///
     /// Uses the same `echo` trick to learn the path the guard was responsible for, then asserts the
-    /// file is not there. Without this the deletion is only an intention written in a comment.
+    /// file is not there.
     #[tokio::test]
     async fn the_recording_is_deleted_once_transcribed() {
         let _lock = recording_lock();
@@ -583,11 +542,9 @@ mod tests {
     /// This is the case a statement placed after the transcription await cannot cover, and the reason
     /// `TempAudio` exists.
     ///
-    /// `tail -f` is chosen for two properties, both needed: it never exits, and it prints almost
-    /// nothing. `yes` has only the first — it trips the output ceiling within milliseconds, so the
-    /// future COMPLETES with an error instead of being abandoned, and the test would prove the wrong
-    /// path. Here the future is still mid-transcription when it is dropped, exactly as a disconnecting
-    /// client would leave it.
+    /// `tail -f` never exits and prints almost nothing. `yes` has only the first property: it trips
+    /// the output ceiling within milliseconds, so the future COMPLETES with an error instead of
+    /// being abandoned, and the test would prove the wrong path.
     #[tokio::test]
     async fn an_abandoned_transcription_still_deletes_the_recording() {
         let _lock = recording_lock();
@@ -620,9 +577,8 @@ mod tests {
 
     /// The ceiling ERRORS; it does not quietly hand back a shortened transcript.
     ///
-    /// The Go sidecar returns the clipped text and calls that success, which is defensible for a voice
-    /// note. Here it is the silent-truncation path the voice pillar already builds a shrink guard
-    /// against, so the same event has to be loud on this side of the boundary.
+    /// The Go sidecar returns the clipped text as success. Here that is the silent-truncation path
+    /// the voice pillar guards against, so the event has to be loud.
     #[tokio::test]
     async fn output_ceiling_errors_not_clips() {
         let _lock = recording_lock();
@@ -834,10 +790,8 @@ mod tests {
         assert!(error.to_string().contains("127.0.0.1:1"), "{error}");
     }
 
-    /// Both implementations answer the same deadline, because the trait's caller sizes it and neither
-    /// implementation may quietly decide the caller was wrong. Measured 2026-09-20, the resident
-    /// server does 37 s of audio in 1.2 s -- so this deadline is never the binding constraint there,
-    /// and it exists for the case where the server is wedged rather than slow.
+    /// Both implementations answer the same deadline, because the trait's caller sizes it and
+    /// neither may decide the caller was wrong. On the resident server it only catches a wedge.
     #[test]
     fn the_resident_path_is_held_to_the_same_deadline_as_the_spawning_one() {
         assert_eq!(deadline_for(Duration::from_secs(2)), MIN_DEADLINE);

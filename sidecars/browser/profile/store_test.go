@@ -12,7 +12,7 @@ import (
 )
 
 // TestDiscardRefusesAProjectProfile. The one irreversible action in this package, and the only guard
-// against it is the Kind check: profiles are deliberately outside backup.rs (spec §5.6), so a project
+// against it is the Kind check: profiles are deliberately outside backup.rs, so a project
 // profile deleted here is every login the owner made, gone with nowhere to restore it from.
 func TestDiscardRefusesAProjectProfile(t *testing.T) {
 	store := Store{Root: t.TempDir()}
@@ -34,8 +34,8 @@ func TestDiscardRefusesAProjectProfile(t *testing.T) {
 	}
 }
 
-// TestDiscardRemovesAnEphemeralProfile is the control for the test above, and spec §5.1's promise
-// under normal operation: a refusal that covered both kinds would pass that test and leave every
+// TestDiscardRemovesAnEphemeralProfile is the control for the test above, and the promise that
+// an ephemeral profile dies with its run: a refusal that covered both kinds would pass that test and leave every
 // throwaway profile on disk.
 func TestDiscardRemovesAnEphemeralProfile(t *testing.T) {
 	store := Store{Root: t.TempDir()}
@@ -56,7 +56,7 @@ func TestDiscardRemovesAnEphemeralProfile(t *testing.T) {
 	}
 }
 
-// TestTheSweepTakesEphemeralProfilesAndLeavesEverythingElse — spec §9.3, the sweeper that makes the
+// TestTheSweepTakesEphemeralProfilesAndLeavesEverythingElse: the sweeper that makes the
 // promise true after a crash and not only during a clean shutdown.
 func TestTheSweepTakesEphemeralProfilesAndLeavesEverythingElse(t *testing.T) {
 	root := t.TempDir()
@@ -98,8 +98,7 @@ func TestTheSweepTakesEphemeralProfilesAndLeavesEverythingElse(t *testing.T) {
 }
 
 // TestTheSweepIsQuietWhenNothingHasEverRun. First start on a new machine: the profiles directory does
-// not exist yet, and reporting that as a failure would make a clean install look broken (spec §9.4's
-// reason for three health states rather than one).
+// not exist yet, and reporting that as a failure would make a clean install look broken.
 func TestTheSweepIsQuietWhenNothingHasEverRun(t *testing.T) {
 	store := Store{Root: filepath.Join(t.TempDir(), "never-created")}
 	swept, err := store.SweepEphemeral()
@@ -111,7 +110,7 @@ func TestTheSweepIsQuietWhenNothingHasEverRun(t *testing.T) {
 	}
 }
 
-// TestTheProjectCeilingRefusesAndSaysWhichToForget — spec §8's max_profiles, including the half that
+// TestTheProjectCeilingRefusesAndSaysWhichToForget (max_profiles), including the half that
 // is easy to drop: a refusal that does not name a candidate gets resolved by raising the limit.
 func TestTheProjectCeilingRefusesAndSaysWhichToForget(t *testing.T) {
 	root := t.TempDir()
@@ -146,7 +145,7 @@ func TestTheProjectCeilingRefusesAndSaysWhichToForget(t *testing.T) {
 	}
 }
 
-// TestTheDiskBudgetSweepsBeforeItRefuses — spec §8, in that order. Refusing while a crashed run's
+// TestTheDiskBudgetSweepsBeforeItRefuses, in that order. Refusing while a crashed run's
 // leftovers are still on disk refuses for a reason that has already gone away.
 func TestTheDiskBudgetSweepsBeforeItRefuses(t *testing.T) {
 	root := t.TempDir()

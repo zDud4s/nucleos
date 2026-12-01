@@ -8,7 +8,7 @@ export type FlowGroup = Node<{ group: GroupInfo }, "doneGroup">;
 /**
  * "✓ N finished": a parent with more than six done children folds them here. Expanding lists the
  * `done` nodes the snapshot actually carries; `omitted` ones are only a count (no route fetches
- * them — see spec §5).
+ * them).
  */
 export function GroupNode({ data }: NodeProps<FlowGroup>) {
   const ui = useFleetUi();

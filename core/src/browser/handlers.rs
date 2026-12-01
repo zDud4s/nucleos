@@ -20,7 +20,7 @@ pub struct OpenBody {
     pub project_id: Option<String>,
     pub url: String,
     /// Still deserialised so an older caller does not fail, but IGNORED: the owning run comes from
-    /// the daemon-set header only (spec §4.0).
+    /// the daemon-set header only.
     #[serde(default)]
     pub run_id: Option<i64>,
     /// Open a window the person can see, with a chat panel on the right.
@@ -118,7 +118,7 @@ pub async fn post_open(
     axum::Json(body): axum::Json<OpenBody>,
 ) -> axum::response::Response {
     let now = chrono::Utc::now();
-    // The chat turn the auth door admitted, else the header only (spec §4.0): a `run_id` in the
+    // The chat turn the auth door admitted, else the header only: a `run_id` in the
     // body is a permission the caller would grant itself, so the body field is deserialised for
     // compatibility and never read.
     let run_id = chat
@@ -135,7 +135,7 @@ pub async fn post_open(
         project_id: project_id.as_deref(),
         run_id,
         url: &body.url,
-        // The assistant, always, in this version. Spec §6.0b: the autonomous path is a seam and not
+        // The assistant, always. The autonomous path is a seam and not
         // a road, and the seam is `browser_policy`'s refusal rather than a branch here. When a
         // pillar does reach the browser, it will arrive through its own caller and name itself.
         surface: Surface::Assistant,
@@ -185,13 +185,9 @@ pub async fn post_snapshot(
     // the fields and carries their values, so "it is only the accessibility tree" is not a reason to
     // let it through while somebody else is driving.
     //
-    // This guard was missing, and the way it was missing is the interesting part: the sidecar's
-    // `Human` driver refuses `Snapshot`, `Act` and `Screenshot`, and says in its own comment that
-    // "the núcleo already refuses them from its own record (spec §4.4 rule 1), so this is the second
-    // layer". The núcleo refused two of the three. Nothing was exploitable — the second layer held —
-    // but the sentence vouching for the first one was false, which is precisely the state
-    // [`post_act`] warns about: the daemon-side guard exists for the case where the two processes
-    // DISAGREE about who is driving, and a layer that is only believed in cannot do that.
+    // The sidecar's `Human` driver refuses `Snapshot`, `Act` and `Screenshot` as a second layer
+    // and assumes the núcleo refuses them first from its own record. This guard must stay: it
+    // exists for the case where the two processes DISAGREE about who is driving (see [`post_act`]).
     if row.mode != mode::AGENT {
         return not_the_agents(&row, "what is on its screen is theirs");
     }
@@ -227,7 +223,7 @@ pub async fn post_snapshot(
 }
 
 /// What the person typed in the panel and the note they left with the wheel, each told once to the
-/// agent's next read (spec browser-com-painel §4.3).
+/// agent's next read.
 pub(super) fn tell_panel_once(state: &AppState, id: i64, value: &mut serde_json::Value) {
     let messages = state.browser.seats.take_panel_messages(id);
     let note = state.browser.seats.take_returned_note(id);
@@ -289,7 +285,7 @@ pub(super) fn owner_has_control(
 ///
 /// A refusal by the fence comes back as 200 carrying `outcome: "refused"`, all the way from the
 /// sidecar. Mapping it to a 4xx here would undo the one property the whole surface is arranged
-/// around (spec §6.2).
+/// around.
 pub async fn post_act(
     State(state): State<AppState>,
     axum::Json(body): axum::Json<ActBody>,
@@ -297,12 +293,12 @@ pub async fn post_act(
     let Some(row) = live_session(&state, body.session_id).await else {
         return gone();
     };
-    // Spec §4.4 rule 1, on this side. From the moment the wheel is ASKED for — not from the window
+    // Refused on this side too. From the moment the wheel is ASKED for — not from the window
     // opening — the agent's actions are refused and not queued. The sidecar refuses them too, and
     // neither layer is redundant: this one holds when the two processes disagree about who is
     // driving, which is the state a crash between the request and the handover produces.
     //
-    // A refusal and not an error, in the shape the agent already knows how to read (§6.2).
+    // A refusal and not an error, in the shape the agent already knows how to read.
     if row.mode != mode::AGENT {
         return not_the_agents(&row, "it is not the agent's to act on");
     }
@@ -439,11 +435,9 @@ pub async fn post_look(
 /// one is a full-page PNG of whatever is there, unlabelled and unbounded, and it is read by a window
 /// a person is looking at.
 ///
-/// This comment used to say the agent could not be shown pixels at all, because `filter_outgoing` in
-/// `mcp_tools.rs` redacts text and has no image branch. That reason has not gone away — it is now a
-/// price paid on purpose and written down at the branch itself, where somebody deciding whether to
-/// widen it will actually be standing. What keeps it bounded is that a look is viewport-only, drawn
-/// on a page the fence admitted, and refused outright once a person has the wheel.
+/// `filter_outgoing` in `mcp_tools.rs` redacts text and has no image branch, so showing the agent
+/// pixels is a deliberate price, documented at that branch. It stays bounded because a look is
+/// viewport-only, drawn on a page the fence admitted, and refused once a person has the wheel.
 pub async fn post_screenshot(
     State(state): State<AppState>,
     axum::Json(body): axum::Json<SessionBody>,
@@ -513,7 +507,7 @@ pub struct RevokeBody {
 /// `POST /browser/revoke` — withdraw one origin from a project's profile.
 ///
 /// There is no matching grant route, and its absence is the invariant: the list grows when a person
-/// finishes a login and hands the wheel back (spec §5.2), which is a different act in a different
+/// finishes a login and hands the wheel back, which is a different act in a different
 /// place. A `POST /browser/grant` would be a way to add a host by asking, and everything above rests
 /// on there not being one.
 pub async fn post_revoke(
@@ -538,7 +532,7 @@ pub struct ReadonlyBody {
 /// It carries no boolean, and that absence is the invariant. A body of `{origin, writable}` would be
 /// a route that can WIDEN a permission, which is the thing this surface deliberately does not have:
 /// the list grows in one place, when a person finishes a login and answers for the chain they just
-/// walked (spec §5.2). This one only ever narrows, so there is nothing here for a confused deputy to
+/// walked. This one only ever narrows, so there is nothing here for a confused deputy to
 /// aim.
 pub async fn post_readonly(
     State(state): State<AppState>,
@@ -578,7 +572,7 @@ pub struct ForgetBody {
 /// `POST /browser/forget` — delete a project's profile and everything granted to it.
 ///
 /// The only route on this surface that destroys something a person made, and the reason it exists is
-/// spec §10's: "o que se dá tem de se poder tirar, no mesmo sítio". A revocation screen with no way
+/// "o que se dá tem de se poder tirar, no mesmo sítio". A revocation screen with no way
 /// to take back the whole profile would leave the cookies behind after the list said they were gone.
 pub async fn post_forget(
     State(state): State<AppState>,
@@ -622,7 +616,7 @@ pub(super) fn db_error(error: sqlx::Error) -> axum::response::Response {
 
 /// The sidecar's failures, in the grades a caller has to tell apart.
 ///
-/// `FenceDown` is 503 and not 500 for the reason spec §6.2a gives: nothing is broken, browsing is
+/// `FenceDown` is 503 and not 500 because nothing is broken, browsing is
 /// simply not available, and a 500 reads as a crash and invites the retry loop that would run
 /// against an unfenced browser.
 pub fn browser_error(error: BrowserError) -> axum::response::Response {

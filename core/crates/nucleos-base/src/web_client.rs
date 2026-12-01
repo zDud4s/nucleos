@@ -4,7 +4,7 @@
 //!
 //! It exists for the same reason `daemon_client.rs` does: transport belongs in a module of its own.
 //! `web.rs` owns the domain and must not know that the sidecar speaks HTTP, and the callers are not
-//! all handlers — the pillars reach the web too (spec §2), so putting the call in `http.rs` would
+//! all handlers — the pillars reach the web too, so putting the call in `http.rs` would
 //! leave `email.rs` with nowhere to go.
 //!
 //! This client talks ONLY to loopback, and it is the núcleo's whole relationship with the internet:
@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// One destination a search returned. No content — see spec §3.2 for why that separation is the
+/// One destination a search returned. No content: that separation is the
 /// thing the trust decision depends on.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SearchResult {
@@ -113,7 +113,7 @@ impl WebClient {
     }
 
     pub async fn fetch(&self, url: &str) -> Result<FetchedPage, WebError> {
-        // `render` is sent explicitly as false rather than omitted. The seam of spec §3.5 is a
+        // `render` is sent explicitly as false rather than omitted. The `render: true` seam is
         // field on the wire, and a caller that never names it would keep working if the default
         // ever flipped — which is precisely the change that must not happen quietly.
         let response = self
@@ -200,7 +200,7 @@ mod tests {
         assert!(matches!(classify(500, "boom"), WebError::Failed(_)));
     }
 
-    /// 501 is the `render: true` seam of spec §3.5. It is a plain failure and NOT `Blocked`: a
+    /// 501 is the `render: true` seam. It is a plain failure and NOT `Blocked`: a
     /// caller that treated "the browser is not built yet" as "this destination is refused" would
     /// record the wrong thing about a URL that is perfectly fine.
     #[test]

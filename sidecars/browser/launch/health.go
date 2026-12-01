@@ -2,12 +2,10 @@
 
 package launch
 
-// Health is spec §9.4: three questions, reported separately.
-//
-// Collapsing them into one line was rejected for a concrete reason — the first run of a fresh
-// installation has no Chromium yet, and a single "browser: unhealthy" makes that look like a broken
-// system rather than a download that has not happened. Three causes with three different remedies:
-// wait for a download, restart a process, look at why the browser is not answering.
+// Health is three questions, reported separately: a fresh installation has no Chromium yet, and a
+// single "browser: unhealthy" would make that look like a broken system rather than a download that
+// has not happened. Three causes, three remedies: wait for a download, restart a process, look at
+// why the browser is not answering.
 type Health struct {
 	// ChromiumPresent — is the pinned binary on disk?  Remedy: download it.
 	ChromiumPresent bool

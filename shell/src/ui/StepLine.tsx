@@ -9,10 +9,10 @@ import { ChartTip, TIP, clamp, tipSentence, type TipRow } from "./chart-tip";
 import { useWidth } from "./useWidth";
 
 /**
- * A fraction over continuous time, in steps (spec §9.10, decided: its own component, not a mode of
- * the day charts). Built for the quota history: each reading holds until the next one — never
- * interpolated — and the last one holds until `to`. Before the first point there is nothing, which
- * is the honest gap of a history that only records while the app is open (spec §7, §13.6).
+ * A fraction over continuous time, in steps (its own component, not a mode of the day charts).
+ * Built for the quota history: each reading holds until the next one — never interpolated — and
+ * the last one holds until `to`. Before the first point there is nothing, which is the honest gap
+ * of a history that only records while the app is open.
  *
  * It speaks `AreaChart`'s visual language: drawn at its measured width (`useWidth`), so a label set
  * at `--text-xs` stays `--text-xs`; only faint gridlines at 0, 50 and 100 % with the value just above

@@ -53,7 +53,7 @@ func TestExtractCarriesTheTitle(t *testing.T) {
 }
 
 // The single most common thing a fetch without a browser gets back. It must not be stored as though
-// it were the page — that is what makes `render: true` (spec §3.5) worth building later.
+// it were the page — that is what makes `render: true` worth building later.
 func TestExtractRefusesAJavaScriptInterstitial(t *testing.T) {
 	page := `<html><head><title>Loading</title></head>
 		<body><div id="root"></div><noscript>You need to enable JavaScript to run this app.</noscript>

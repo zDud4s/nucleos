@@ -7,12 +7,9 @@ import { renderWithRouter } from "../test/harness";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 /**
- * The boundary is the screen somebody sees on their worst minute with this app,
- * so what it must contain is asserted rather than assumed: what broke, where it
- * broke, a way out of the page, and a way to hand the whole thing to somebody
- * else. Rendered through the router harness because one of those four is a
- * `<Link>`, and a link with no router to resolve against throws inside the
- * component whose job is to survive a throw.
+ * What the boundary must contain is asserted: what broke, where, a way out of the page, and a way
+ * to hand the report to somebody. Rendered through the router harness because one of those is a
+ * `<Link>`, which throws without a router, inside the component whose job is to survive a throw.
  */
 describe("RouteError", () => {
   it("the report names the error, offers home, and offers a copy", async () => {

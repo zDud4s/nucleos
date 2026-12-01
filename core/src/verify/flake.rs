@@ -1,9 +1,9 @@
 //! A red that is not the branch's although the base is green: a test that also failed in other
-//! worktrees in the last 24 hours, whose diffs do not touch the test's file (autonomy-trees spec,
-//! S5). It extends `inherit::inherited_red`, the one place a tree branch's gate asks "whose red is
-//! this?": the answer is the same `Inherited` verdict, quarantined for that gate only. The red is
-//! filed in the one `master-red` incident (never a `topic:flaky-*` ticket per test). Only a branch's own gate asks: the
-//! integrated tip's final verify never does, so there the test counts again.
+//! worktrees in the last 24 hours, whose diffs do not touch the test's file. It extends `inherit::inherited_red`, the one place a
+//! tree branch's gate asks "whose red is this?": the answer is the same `Inherited` verdict,
+//! quarantined for that gate only. The red is filed in the one `master-red` incident (never a
+//! `topic:flaky-*` ticket per test). Only a branch's own gate asks: the integrated tip's final
+//! verify never does, so there the test counts again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

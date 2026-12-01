@@ -1,11 +1,10 @@
 //! `GET /trees/{id}/diff?branch=<name>`: what one branch of a tree changed against the tree's
 //! feature branch, as plain text in `git diff` format (the Trees screen's "View diff").
 //!
-//! `branch` is never handed to git as the caller wrote it. It must name a branch of this tree's
-//! manifest (its manifest name or its recorded `git_branch`), and what git receives is the
-//! recorded `git_branch`; anything else is a 404. That is what keeps a path, a ref of another
-//! repository's choosing or a leading `-` out of the command line. Admin only: it is code, so it
-//! is not in `auth::READ_ONLY_ROUTES`.
+//! `branch` is never handed to git as written: it must name a branch of this tree's manifest (by
+//! manifest name or recorded `git_branch`), git receives the recorded `git_branch`, and anything
+//! else is a 404. That keeps paths, foreign refs and a leading `-` off the command line. Admin
+//! only (it is code, so not in `auth::READ_ONLY_ROUTES`).
 
 use super::*;
 

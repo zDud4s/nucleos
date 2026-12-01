@@ -31,7 +31,7 @@ func (r *Runner) shutdownGrace() time.Duration {
 // shutdown. hard outlives it by the shutdown grace (Run cancels it when the grace
 // elapses): the lease renewal and the ack, with its retries, run on hard, so an
 // action that finishes while the kit is stopping is still settled. A cancelled
-// Execute sends no ack at all: the lease expires and the core redelivers (D-B6).
+// Execute sends no ack at all: the lease expires and the core redelivers.
 // The caller releases the Inflight entry when runAction returns, i.e. after the
 // ack settled, whatever the outcome (panic included).
 //

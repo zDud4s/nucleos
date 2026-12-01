@@ -8,23 +8,19 @@ import { pluralWord } from "../lib/plural";
 import { Button, ErrorNote, Tip } from "../ui";
 
 /**
- * §14's guard, on one row of *declared, with no code*.
+ * The guard on one row of *declared, with no code*.
  *
- * **The question this answers is not *did any file lose a citation?* It is *was this never built,
- * or did it lose the comment?*** — and that only means anything at the instant somebody is looking
- * at one line the map says nothing implements. Every anchor on this map rests on a `§N` written in
- * a comment; delete the comment and the decision joins that pile indistinguishable from one nobody
- * ever wrote code for. That is §1 of the design happening to the instrument built against §1.
+ * **The question is *was this never built, or did it lose the comment?*** Every anchor on this map
+ * rests on a `§N` written in a comment; delete the comment and the decision joins that pile
+ * indistinguishable from one nobody ever wrote code for.
  *
- * **It never runs until it is pressed** (§14.3). A query that fired on render would walk the
- * repository's history once per row of this panel, on a screen that opens all the time and asks
- * this almost never. The cost is paid by whoever is actually looking.
+ * **It never runs until it is pressed.** A query that fired on render would walk the repository's
+ * history once per row of this panel. The cost is paid by whoever is actually looking.
  *
  * **It answers a fact and never a verdict.** The núcleo says which file carried the text and in
- * which commit it stopped. Whether that means the decision was implemented is a judgement, and §5
- * gives every judgement on this map to one person — the parser cannot even tell *this implements
- * §7.1* from *as §7.1 explains*, which is why {@link Answer} says **named** everywhere and never
- * *implemented*.
+ * which commit it stopped; whether that means the decision was implemented is the owner's
+ * judgement. The parser cannot tell *this implements §7.1* from *as §7.1 explains*, which is why
+ * {@link Answer} says **named** everywhere and never *implemented*.
  */
 export function OrphanCheck({ projectId, row }: { projectId: string; row: Anchored }) {
   const ask = useOrphanCheck(projectId);
@@ -69,15 +65,12 @@ export function OrphanCheck({ projectId, row }: { projectId: string; row: Anchor
 /**
  * Why the question could not be put, which is never a finding about the decision.
  *
- * **The refusals are the daemon’s and are worth spelling out separately from the answers**, for
- * the reason {@link Answer} gives about `not_in_window`: *the guard could not be asked* and *the
- * guard found nothing* are different facts, and a surface that blurred them would let a broken
- * request read as evidence that a decision has no code.
+ * *The guard could not be asked* and *the guard found nothing* are different facts; blurring them
+ * would let a broken request read as evidence that a decision has no code.
  *
- * A `422` here means the decision’s heading carries no number — which is `unnumbered`, and those
- * rows are drawn in their own pile precisely so nobody reads a search into them. It should be
- * unreachable from this button and is answered anyway rather than falling through to a generic
- * sentence, because the day it does happen the sentence is the only thing that says why.
+ * A `422` here means the decision’s heading carries no number (`unnumbered`, drawn in its own pile
+ * so nobody reads a search into it). It should be unreachable from this button and is answered
+ * anyway rather than falling through to a generic sentence.
  */
 function Failed({ error }: { error: unknown }) {
   if (!isApiRefusal(error)) {
@@ -102,11 +95,10 @@ function Failed({ error }: { error: unknown }) {
 /**
  * One sentence per state, and the three refusals are three different sentences.
  *
- * **`not_in_window` is the one that must never be drawn like `never_named`.** *I did not find it*
- * and *I did not search all of it* are different facts, and rendering them alike would assert
- * *this was never built* about a history nobody read to the end — the silently-wrong answer this
- * whole feature exists to refuse. On a repository longer than the window it is also the ONLY
- * negative that ever arrives, so it is the sentence most people will read.
+ * **`not_in_window` must never be drawn like `never_named`.** *I did not find it* and *I did not
+ * search all of it* are different facts; rendering them alike would assert *this was never built*
+ * about a history nobody read to the end. On a repository longer than the window it is the ONLY
+ * negative that ever arrives.
  */
 function Answer({ answer }: { answer: Orphan }) {
   switch (answer.state) {
@@ -167,20 +159,17 @@ function Answer({ answer }: { answer: Orphan }) {
 }
 
 /**
- * Turn what the history found into something no rewrite can delete again (§14).
+ * Turn what the history found into something no rewrite can delete again.
  *
- * **This closes the loop, and it is the reason the guard and the record are one feature rather
- * than two.** The guard has just said which file carried the citation and in which commit it
- * stopped; writing that down by hand would mean retyping a path the screen is already showing.
- * One press, and the association stops living in a comment a model can drop.
+ * One press records the file the guard named, so the association stops living in a comment a model
+ * can drop.
  *
- * **The destination path and not the one that lost it**, when the commit renamed the file.
- * `path` is where the citation WAS; a record has to name a file that is there now, or the
- * núcleo refuses it and — worse, if it did not — the anchor would sit in the stamp diff as a
- * permanent `gone` for a file nobody deleted.
+ * **The destination path and not the one that lost it**, when the commit renamed the file. `path`
+ * is where the citation WAS; a record has to name a file that is there now, or the núcleo refuses
+ * it (and otherwise the anchor would sit in the stamp diff as a permanent `gone`).
  *
- * It writes a fact and never a verdict. Nothing here says the decision is implemented; it says
- * these files are the ones to look at, which is what §5 leaves to one person to judge.
+ * It writes a fact and never a verdict: these files are the ones to look at, not proof the decision
+ * is implemented.
  */
 function Remember({
   projectId,

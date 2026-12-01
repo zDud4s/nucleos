@@ -1,11 +1,9 @@
 //! §spec motor-de-workflows 3.1/3.1.1 + agentes 6/7/13: how an agent node's prompt, engine and
-//! output contract are decided. M4 C2.
+//! output contract are decided.
 //!
-//! The engine composes the PROTOCOL half of a node's prompt (the autopilot's own prompt functions,
-//! or [`composed_protocol`] for a bundle node) and hands it to an [`AgentNodeLauncher`], which
-//! answers what to run: the final prompt, the engines the router may pick from, an optional pin and
-//! an optional output check. The default launcher, [`ProtocolAndBody`], is today's behaviour; the
-//! agents package installs its own with [`install_launcher`].
+//! The engine composes the PROTOCOL half of a node's prompt and hands it to an [`AgentNodeLauncher`],
+//! which answers the final prompt, the engines the router may pick from, an optional pin and an
+//! optional output check. The default launcher is [`ProtocolAndBody`]; [`install_launcher`] replaces it.
 use std::path::{Component, Path};
 use std::sync::{Arc, OnceLock};
 
@@ -197,10 +195,9 @@ pub fn launcher() -> Arc<dyn AgentNodeLauncher> {
 }
 
 /// PURE. The engine half for a node that is NOT one of the autopilot's hard-coded kinds: the facts
-/// protocol of spec 4.1, the artifacts directory, the round and the job task. `emits_to` names the
+/// protocol, the artifacts directory, the round and the job task. `emits_to` names the
 /// keys the workflow reads from this node's emission (may be empty). `daemon_emits` is true for a
-/// node with an output check: the daemon derives the emission from the validated reply, so the
-/// agent is told to write nothing and to follow its output format in its final message.
+/// node with an output check: the daemon derives the emission from the validated reply.
 pub fn composed_protocol(
     node_id: &str,
     artifacts: &str,
@@ -261,7 +258,7 @@ pub async fn read_body(worktree: &Path, node: &Node) -> Result<Option<String>, L
             node.id
         )));
     }
-    // A node body is a file the unit could have written: it crosses the D12 door.
+    // A node body is a file the unit could have written: it is read through the symlink-safe sandbox reader.
     let read = crate::sandbox::artifacts::read_in(
         &worktree.join(path),
         worktree,

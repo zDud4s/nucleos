@@ -1,6 +1,5 @@
 //! Trends over the daemon's own history — cost, tokens, gate outcomes, merges and quota — as daily
-//! series over a 7/30/90-day UTC window, each with the window before it for comparison (spec
-//! 2026-10-17-analytics-fundacao).
+//! series over a 7/30/90-day UTC window, each with the window before it for comparison.
 //!
 //! Computed on request, no rollup: one SELECT of finished runs (`sessions.rs`), one of judge calls,
 //! one of merges and one count of runs in flight per request; every block is derived from those by
@@ -31,7 +30,7 @@ pub use self::delivered::{DeliveredBlock, DeliveredPoint, DeliveredTotal};
 pub use self::quota::{QuotaAnalytics, QuotaPoint, QuotaSeries, quota_history};
 use self::sessions::{RunRow, TokenSession, day_of};
 
-/// The windows served. Anything else is the client's error (400), never clamped (spec §4.1).
+/// The windows served. Anything else is the client's error (400), never clamped.
 pub const ALLOWED_DAYS: [i64; 3] = [7, 30, 90];
 pub const DEFAULT_DAYS: i64 = 30;
 const TOP_RUNS: usize = 10;
@@ -52,7 +51,7 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// Whole UTC days `[from, to_exclusive)`, ending with the day `now` falls on (spec §4.1).
+/// Whole UTC days `[from, to_exclusive)`, ending with the day `now` falls on.
 ///
 /// Aligned to days so there is no half bucket at the start; the last day is today and is partial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,13 +140,13 @@ pub struct Span {
     pub to: String,
 }
 
-/// Fixed: every mode is counted (spec decision 2). The page reads it for its coverage note.
+/// Fixed: every mode is counted. The page reads it for its coverage note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Counted {
     pub modes: &'static str,
 }
 
-/// `GET /analytics` and `GET /projects/{id}/analytics`, one shape for both (spec §6).
+/// `GET /analytics` and `GET /projects/{id}/analytics`, one shape for both.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Analytics {
     pub scope: &'static str,
@@ -162,7 +161,7 @@ pub struct Analytics {
     pub tokens: TokensBlock,
     pub throughput: ThroughputBlock,
     pub delivered: DeliveredBlock,
-    /// The ten costliest sessions of the window (spec §4.8). Runs only: the judge has no run.
+    /// The ten costliest sessions of the window. Runs only: the judge has no run.
     pub top_runs: Vec<TopRun>,
     /// Tokens and cost grouped by account id; NULL account is its own group.
     pub accounts: accounts::AccountsBlock,
@@ -209,7 +208,7 @@ pub struct ThroughputBlock {
     pub in_flight: i64,
 }
 
-/// Token totals over measured sessions. Absent is `null`, never zero (spec §4.4).
+/// Token totals over measured sessions. Absent is `null`, never zero.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct TokenTotal {
     pub input: i64,
@@ -334,7 +333,7 @@ pub async fn report(
 
 /* ------------------------------------------------------------ throughput -- */
 
-/// PURE: the five gate counters over a set of finished runs (spec §4.6).
+/// PURE: the five gate counters over a set of finished runs.
 pub fn tally<'a>(statuses: impl IntoIterator<Item = Option<&'a str>>) -> GateTotal {
     let mut total = GateTotal::default();
     for status in statuses {
@@ -440,7 +439,7 @@ fn tokens_total(window: Window, sessions: &[TokenSession], rows: &[RunRow]) -> T
 }
 
 /// Sessions are grouped over BOTH windows' rows and land in the window of their last run, so a
-/// session that straddles the boundary counts once, in the later window (spec §13.4).
+/// session that straddles the boundary counts once, in the later window.
 fn tokens_block(window: Window, rows: &[RunRow]) -> TokensBlock {
     let sessions = sessions::token_sessions(rows);
     let days = window.day_list();
@@ -487,7 +486,7 @@ pub(crate) mod tests {
             .with_timezone(&Utc)
     }
 
-    /// The spec's own example clock (§6).
+    /// The example clock of the tests.
     pub(crate) fn now() -> DateTime<Utc> {
         at("2026-10-17T14:03:11Z")
     }
@@ -553,7 +552,7 @@ pub(crate) mod tests {
 
     /* ------------------------------------------------------------- window -- */
 
-    /// Spec test 1: exactly `days` points, zeros where nothing happened, only today partial.
+    /// Exactly `days` points, zeros where nothing happened, only today partial.
     #[tokio::test]
     async fn every_window_has_exactly_its_days_and_only_today_is_partial() {
         let pool = crate::testdb::fresh_pool().await;
@@ -601,7 +600,7 @@ pub(crate) mod tests {
         assert_eq!(report.counted.modes, "all");
     }
 
-    /// Spec test 2: the window before is as long, and both are `[from, to)`.
+    /// The window before is as long, and both are `[from, to)`.
     #[tokio::test]
     async fn the_previous_window_is_as_long_and_each_window_is_closed_on_the_left() {
         let pool = crate::testdb::fresh_pool().await;
@@ -623,7 +622,7 @@ pub(crate) mod tests {
 
     /* --------------------------------------------------------- throughput -- */
 
-    /// Spec test 5: every literal lands somewhere and the five always add up to the run count.
+    /// Every literal lands somewhere and the five always add up to the run count.
     #[tokio::test]
     async fn every_gate_literal_is_counted_and_the_sum_is_the_run_count() {
         let pool = crate::testdb::fresh_pool().await;
@@ -681,7 +680,7 @@ pub(crate) mod tests {
         assert_eq!(report.project_id.as_deref(), Some("alpha"));
     }
 
-    /// Spec test 7: every mode is counted under its raw name, an unknown one too.
+    /// Every mode is counted under its raw name, an unknown one too.
     #[tokio::test]
     async fn the_mode_breakdown_keeps_every_mode_even_an_unknown_one() {
         let pool = crate::testdb::fresh_pool().await;
@@ -717,7 +716,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Spec test 10 (isolation half): a project's report holds that project's runs only.
+    /// Isolation: a project's report holds that project's runs only.
     #[tokio::test]
     async fn another_project_is_not_in_this_project_s_report() {
         let pool = crate::testdb::fresh_pool().await;
@@ -757,7 +756,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("no token point for {day}"))
     }
 
-    /// Spec test 3 (tokens): a session that crosses midnight counts its MAX once, on the day of
+    /// Tokens: a session that crosses midnight counts its MAX once, on the day of
     /// its last run; a run with no session is a session of its own.
     #[tokio::test]
     async fn a_session_counts_its_tokens_once_on_the_day_of_its_last_run() {
@@ -827,7 +826,7 @@ pub(crate) mod tests {
         assert_eq!(report.tokens.total.measured_sessions, 1);
     }
 
-    /// Spec test 4 (tokens): silence is counted apart, never as a zero; no denominator, no ratio.
+    /// Tokens: silence is counted apart, never as a zero; no denominator, no ratio.
     #[tokio::test]
     async fn an_unmeasured_run_is_counted_apart_and_never_as_a_zero() {
         let pool = crate::testdb::fresh_pool().await;
@@ -878,7 +877,7 @@ pub(crate) mod tests {
 
     /* ----------------------------------------------------------- top runs -- */
 
-    /// Spec test 8: ten at most, by session cost, ties to the later run then the higher id, each
+    /// Ten at most, by session cost, ties to the later run then the higher id, each
     /// linking the session's LAST run; a session with an estimated run is marked.
     #[tokio::test]
     async fn the_costliest_sessions_come_ten_at_most_in_order() {

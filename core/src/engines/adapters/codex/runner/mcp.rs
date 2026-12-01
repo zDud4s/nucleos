@@ -126,7 +126,7 @@ pub fn codex_mcp_overrides(
             "mcp_servers.{name}.args={}",
             serde_json::to_string(&args).expect("serializing strings cannot fail")
         ));
-        // A registry server brings its own `env` object (spec §8.2): Codex is told only its NAMES
+        // A registry server brings its own `env` object: Codex is told only its NAMES
         // and reads the values from the child environment, where `codex_mcp_env` puts them. A
         // server without one (nucleos) forwards the run's own environment, by name as well.
         let own_env_names: Option<Vec<&String>> = server

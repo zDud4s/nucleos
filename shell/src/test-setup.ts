@@ -2,34 +2,21 @@ import { afterEach, vi } from "vitest";
 import { configure } from "@testing-library/dom";
 import { cleanup } from "@testing-library/react";
 
-// Testing Library gives a `findBy*` query one second to succeed, which is a
-// budget for the machine and not for the assertion. Every one of these queries
-// waits on react-query handing a mocked answer to a component, and on a loaded
-// machine — a full suite is minutes of environment time here — the timers and
-// MutationObserver callbacks that drive `waitFor` simply run late. The queries
-// that failed that way were correct: their DOM dumps showed the component alive
-// and still in its pre-data state, one tick short. Three seconds is slack for
+// Testing Library gives a `findBy*` query one second, a budget for the machine and not for the
+// assertion: on a loaded machine the timers and MutationObserver callbacks behind `waitFor` run
+// late, and the queries that failed were correct but one tick short. Three seconds is slack for
 // the scheduler, not permission for a slow assertion.
 //
-// Configured through `@testing-library/dom` on purpose: `@testing-library/react`
-// exports a `configure` of its own that wraps this one to intercept
-// `reactStrictMode`, but both write to the single DTL config object that backs
-// `screen` — react re-exports `*` from the same instance.
+// Configured through `@testing-library/dom` on purpose: `@testing-library/react`'s `configure`
+// wraps this one, but both write to the single DTL config object that backs `screen`.
 configure({ asyncUtilTimeout: 3000 });
 
-// The wait above only fits if the test is allowed to last long enough to hold
-// it. vitest charges its per-test timeout for the whole test, waits included,
-// and the default 5 seconds is not enough room on this machine: contention
-// dilates wall time roughly fourfold — a test that costs 756 ms in isolation
-// was reported at 3026 ms inside a loaded suite — so a dilated test that then
-// waits up to 3 seconds goes straight through the ceiling. That the ceiling is
-// the real limit and not the query budget is settled by a *synchronous* test,
-// with no async query in it at all, having been killed at 5000 ms.
-//
-// Raised here rather than in `vitest.config.ts` to keep the whole compensation
-// for this machine's load in one file, next to the reasoning for it. The two
-// numbers are a pair: raising the query budget alone would only trade an
-// informative "unable to find" dump for an opaque "test timed out".
+// The wait above only fits if the test may last long enough to hold it. vitest charges its
+// per-test timeout for the whole test, and contention dilates wall time roughly fourfold (756 ms
+// in isolation was 3026 ms in a loaded suite), so the 5 s default is the real ceiling, as a
+// *synchronous* test killed at 5000 ms showed. Raised here rather than in `vitest.config.ts` to
+// keep the compensation in one file; the two numbers are a pair, since raising only the query
+// budget would trade an informative "unable to find" dump for an opaque "test timed out".
 vi.setConfig({ testTimeout: 15000 });
 
 // Testing Library only self-registers its unmount hook when the runner injects

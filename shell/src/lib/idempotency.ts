@@ -1,5 +1,5 @@
 /**
- * Client idempotency (#19).
+ * Client idempotency.
  *
  * One key per *user intent*: the key is minted when the person asks for the action and reused by
  * every retry or double click of that same intent, so the daemon can collapse duplicates. A new
@@ -8,7 +8,7 @@
  *   const intent = newIntent();                // once per intent
  *   headers: idempotencyHeaders(intent.key)    // → { "Idempotency-Key": "…" }
  *
- * `data/client.ts` (branch `idem`) is what attaches the header; this module only mints keys.
+ * `data/client.ts` is what attaches the header; this module only mints keys.
  */
 export const IDEMPOTENCY_HEADER = "Idempotency-Key";
 

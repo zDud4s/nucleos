@@ -1,5 +1,5 @@
 //! The `calendar_week` cause: one row per ISO week, read from the owner's calendar and written as
-//! week-scoped observations (spec 2026-10-22 section 9, Phase 7).
+//! week-scoped observations.
 //!
 //! The dossier holds the owner's own event titles, hours and durations (only `human` events, never
 //! an agent's proposal) and, at most, the names of people the owner both titled an event with and

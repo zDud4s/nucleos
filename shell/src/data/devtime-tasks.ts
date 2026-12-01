@@ -3,7 +3,7 @@ import { apiFetch } from "./client";
 import type { AnalyticsDays } from "./analytics";
 
 /**
- * Devtime tasks and time metrics (spec 2026-10-04-devtime-design §4, §6). Shapes mirror
+ * Devtime tasks and time metrics . Shapes mirror
  * `core/src/analytics/devtime/{tasks,metrics}.rs`. `null` is absent, never zero. Corrections
  * (`join`, `split`, `rename`) are stored apart from the inference and are never overwritten by it.
  */
@@ -102,7 +102,7 @@ export function useTaskOverride() {
   });
 }
 
-/** What the owner may attribute a leak to; the inferred cause is overridden by this (spec §5). */
+/** What the owner may attribute a leak to; the inferred cause is overridden by this. */
 export const CAUSES = ["spec_gap", "scope_creep", "gate_skip", "infra", "taste"] as const;
 export type Cause = (typeof CAUSES)[number];
 

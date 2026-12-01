@@ -5,8 +5,8 @@
 //! there); and this process owns the one thing neither of them can do — reaching into whatever
 //! application the person was typing in.
 //!
-//! Every subtle decision in that job lives here as a pure function, because the three hazards the
-//! design named are all of the form "we are about to type into someone else's application" and none
+//! Every subtle decision in that job lives here as a pure function, because the three hazards
+//! are all of the form "we are about to type into someone else's application" and none
 //! of them can be tested through `GetForegroundWindow`, `GetAsyncKeyState` or `SendInput`. Those three
 //! ways to get it wrong -- pasting after the focus moved, pasting while the hotkey's own modifiers are
 //! still down, and restoring a clipboard the user has since changed -- are decisions, not syscalls,
@@ -31,10 +31,9 @@ pub enum PasteDecision {
 
 /// Decides whether the transcript may be typed into the foreground window.
 ///
-/// Transcription takes a second or two, which is long enough to alt-tab, and the paste is a
-/// synthesised keystroke that goes wherever focus happens to be. Getting this wrong types a sentence
-/// into a chat window, a terminal, or a password field -- so the only case that pastes is the one
-/// where the window is provably the same one.
+/// Transcription takes a second or two, long enough to alt-tab, and the paste is a synthesised
+/// keystroke that goes wherever focus is (a chat window, a terminal, a password field). So the only
+/// case that pastes is the one where the window is provably the same one.
 ///
 /// An unknown handle on either side holds. `GetForegroundWindow` returns null when a screen is locked
 /// or another desktop is in front, and "we could not tell" must never be treated as "yes": a wrong
@@ -61,18 +60,14 @@ pub enum ModifierWait {
 
 /// Waits for the modifiers the hotkey itself used to come back up.
 ///
-/// The hotkey is a chord -- something like Ctrl+Alt+Space -- and the paste is Ctrl+V sent with
-/// `SendInput`. If Alt is still physically down when that arrives, the target application does not
-/// receive Ctrl+V; it receives Ctrl+Alt+V, which is a different command in one editor and nothing at
-/// all in another. The keystroke has to wait for the person's fingers.
+/// The paste is Ctrl+V sent with `SendInput`; if Alt of the hotkey chord is still physically down,
+/// the target receives Ctrl+Alt+V, a different command. The keystroke has to wait for the person's
+/// fingers.
 ///
-/// Polling with a bounded count rather than waiting forever: a stuck modifier -- a key event lost to a
-/// remote desktop session, a chord released while another window had focus -- would otherwise hang the
-/// dictation with no way out. Exhausting the budget returns `StillHeld`, which the caller treats
-/// exactly like a moved focus: keep the text, do not type it.
-///
-/// The probe runs before the first wait, because the overwhelmingly common case is that the person let
-/// go while the model was still working and there is nothing to wait for.
+/// Polling with a bounded count, because a stuck modifier (a key event lost to a remote desktop
+/// session) would otherwise hang the dictation. Exhausting the budget returns `StillHeld`, treated
+/// exactly like a moved focus: keep the text, do not type it. The probe runs before the first wait,
+/// since usually the person already let go.
 pub fn wait_for_modifier_release(
     mut modifiers_down: impl FnMut() -> bool,
     mut wait: impl FnMut(),
@@ -97,15 +92,11 @@ pub fn wait_for_modifier_release(
 
 /// Whether the clipboard we overwrote may be put back.
 ///
-/// Pasting means borrowing the clipboard, and giving it back is the polite thing to do -- but only if
-/// it is still ours to give. Between our write and our restore the person may have copied something;
-/// if they did, the clipboard now holds *their* text and writing our saved value over it destroys work
-/// they can still see themselves having done.
-///
-/// So the test is not "did we save something" but "is what is there right now exactly what we put
-/// there". Anything else -- their copy, an image, a clipboard we cannot read -- means the borrow is
-/// over and the saved value is dropped. A clipboard left holding a transcript is a small cost; a
-/// clipboard that silently loses what someone just copied is not.
+/// Pasting borrows the clipboard, and giving it back is only right if it is still ours to give: if
+/// the person copied something meanwhile, writing our saved value over it destroys their work. So
+/// the test is "is what is there right now exactly what we put there"; anything else (their copy,
+/// an image, an unreadable clipboard) means the saved value is dropped. A clipboard left holding a
+/// transcript is a small cost.
 pub fn should_restore_clipboard(what_we_wrote: &str, clipboard_now: Option<&str>) -> bool {
     clipboard_now == Some(what_we_wrote)
 }
@@ -134,10 +125,10 @@ pub enum HotkeyAction {
 
 /// What a hotkey press means, given where we already are.
 ///
-/// A global shortcut fires on every press, including the repeats a held key generates, and the two
-/// presses that start and stop a dictation are the same chord. Without this, holding the hotkey for
-/// half a second starts and stops a recording several times, and a press arriving while the model is
-/// still working starts a second capture whose result races the first into the same window.
+/// A global shortcut fires on every press, including key repeats, and the presses that start and
+/// stop a dictation are the same chord. Without this, holding the hotkey starts and stops a
+/// recording several times, and a press during transcription starts a second capture that races the
+/// first into the same window.
 ///
 /// `Transcribing` therefore absorbs presses instead of queueing them. Dropping a press is recoverable
 /// by pressing again; two concurrent dictations typing into one window is not.

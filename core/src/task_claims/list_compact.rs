@@ -1,5 +1,4 @@
-//! The compact `task_list` (tickets-despacho spec D8, section 8). The MCP tool used to answer with
-//! every live task and its full context (~119k chars on 132 tasks); by default it now answers with
+//! The compact `task_list`. The full listing was ~119k chars on 132 tasks, so by default it answers with
 //! the incidents only, one short line each. `detail`, `id` and `include` give the rest.
 //!
 //! The shell's `GET /projects/{id}/tasks` keeps the full listing (`http::tasks::list_tasks`): this is

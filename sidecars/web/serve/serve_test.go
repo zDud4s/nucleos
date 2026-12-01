@@ -64,7 +64,7 @@ func TestSearchReturnsDestinationsAndNoContent(t *testing.T) {
 	if len(response.Results) != 1 || response.Results[0].URL != "https://docs.rs/tokio" {
 		t.Fatalf("results = %+v", response.Results)
 	}
-	// The contract of spec §3.2: a search hands back destinations, never content. If a field ever
+	// The contract: a search hands back destinations, never content. If a field ever
 	// carries page text, the trust decision stops happening before the fetch.
 	if strings.Contains(recorder.Body.String(), "markdown") {
 		t.Error("a search response carried content — trust can no longer be decided before fetching")
@@ -93,7 +93,7 @@ func TestSearchReportsAnUnconfiguredProviderSeparatelyFromAFailure(t *testing.T)
 	}
 }
 
-// The seam of spec §3.5. When this stops being 501, the threat model section has to be rewritten
+// The browser seam. When this stops being 501, the threat model section has to be rewritten
 // BEFORE, not after — so a change here is meant to make somebody read that sentence.
 func TestRenderIsNotImplemented(t *testing.T) {
 	recorder := post(t, &search.Fake{}, "/fetch", `{"url":"https://example.com","render":true}`, token)
