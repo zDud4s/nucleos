@@ -103,8 +103,7 @@ pub fn check_admission(
     }
 }
 
-/// Starts every refusal of the global leaf limit; `branch_start` reads it to tell the cap from a
-/// transient wait.
+/// Starts every refusal of the global leaf limit.
 pub const LEAF_LIMIT_REASON: &str = "max_live_leaves";
 
 /// Live leaves allowed across all of a project's trees when `speed.yaml` sets no
@@ -196,8 +195,10 @@ pub fn leaf_limit_verdict(
             "{LEAF_LIMIT_REASON}: {live} leaves are live across the project's trees, the limit is {limit}"
         ),
     );
+    // A leaf that ends frees the limit, so it alone is a wait; a refusal that was already not
+    // waitable (the per-tree cap) stays so.
+    admission.waitable = admission.admit || admission.waitable;
     admission.admit = false;
-    admission.waitable = false;
     admission.disk_only = false;
     admission
 }
@@ -561,8 +562,19 @@ mod tests {
         let verdict = leaf_limit_verdict(admitted(), "next", LAYER, live, 4);
 
         assert!(!verdict.admit);
-        assert!(!verdict.waitable);
+        assert!(verdict.waitable, "a leaf that ends frees the limit");
         assert!(verdict.reasons[0].starts_with(LEAF_LIMIT_REASON));
+    }
+
+    #[test]
+    fn the_global_limit_does_not_make_a_non_waitable_refusal_waitable() {
+        let mut refused = admitted();
+        refused.admit = false;
+        refused.waitable = false;
+
+        let verdict = leaf_limit_verdict(refused, "next", LAYER, 4, 4);
+
+        assert!(!verdict.waitable);
     }
 
     #[test]
@@ -592,7 +604,7 @@ mod tests {
         assert!(verdict.reasons.len() >= 2);
         assert!(verdict.reasons[0].starts_with(LEAF_LIMIT_REASON));
         assert!(names_slots(&verdict));
-        assert!(!verdict.waitable);
+        assert!(verdict.waitable);
     }
 
     #[tokio::test]
