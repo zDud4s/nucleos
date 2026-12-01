@@ -1,22 +1,20 @@
-//! Waking a run with the verdict of a verification it asked for.
-//!
-//! `verify::wake::spawn_watch` calls `deliver` once when a ticket asked for by `Caller::Run`
-//! finishes after the hold, or `abandon` when it never will. A run that is still listening gets the verdict as a mid-run turn; a run that already
-//! ended gets a continuation of its own session (`resume::resume_for_verify`). The bridge between
-//! the two is the `verify_wakes` row: a run that ends with an unseen ticket opens a `pending` wake
-//! (`open_for_exit`), which defers its judge-side work and keeps its worktree until the verdict is
-//! delivered or refused.
+//! Waking a run with the verdict of a verification it asked for. `verify::wake::spawn_watch` calls
+//! `deliver` once when a ticket asked for by `Caller::Run` finishes after the hold, or `abandon`
+//! when it never will. A run that is still listening gets the verdict as a mid-run turn; a run that
+//! already ended gets a continuation of its own session (`resume::resume_for_verify`). The bridge
+//! between the two is the `verify_wakes` row: a run that ends with an unseen ticket opens a
+//! `pending` wake (`open_for_exit`), which defers its judge-side work and keeps its worktree until
+//! the verdict is delivered or refused.
 
 use crate::state::AppState;
 use crate::verify::Caller;
 use crate::verify::plan::Ticket;
 
-/// Verdict wakes per lineage root: a task that keeps asking for verification after it ended is
-/// looping, and the owner is told when the fourth is refused.
+/// Verdict wakes per lineage root: a task that keeps asking after it ended is looping.
 pub(crate) const WAKES_PER_LINEAGE: i64 = 3;
 
-/// Verdict wakes per project in a rolling day, beside `judge::resolve::CORRECTIONS_PER_PROJECT_PER_DAY`
-/// (a wake is a launch too, but one the owner did not have to ask for, so the ceiling is looser).
+/// Verdict wakes per project in a rolling day (looser than the corrections ceiling: the owner did
+/// not have to ask for a wake).
 pub(super) const WAKES_PER_PROJECT_PER_DAY: i64 = 10;
 
 /// How long a wake that found every slot taken waits before it asks again, and how many times it
@@ -31,11 +29,8 @@ const ST_PENDING: &str = "pending";
 const ST_DELIVERED: &str = "delivered";
 const ST_REFUSED: &str = "refused";
 
-/// The text a run is woken with: the finished ticket as the CLI prints it, and the task the run
-/// was working on, because a session resumed long after may have lost the thread.
-///
-/// Framed as coming from the daemon and as subordinate to the task, for the reason
-/// `resume_instruction` gives: a bare instruction arriving out of nowhere reads as an injection.
+/// The text a run is woken with: the finished ticket as the CLI prints it, and the task the run was
+/// working on, because a session resumed long after may have lost the thread.
 pub fn verdict_prompt(ticket_id: i64, ticket: &serde_json::Value, original_task: &str) -> String {
     format!(
         "Verification ticket {ticket_id} finished.\n\n\
@@ -85,8 +80,6 @@ async fn settle(
     match seen {
         None => return Ok(()),
         // The run read the verdict itself: nothing to push, and a wake opened at its exit is over.
-        // That wake was holding the exit's judge-side work back, so it runs now, as a refusal's
-        // does; a wake that was not pending has nothing left to run.
         Some(Some(_)) => {
             if set_state(pool, ticket_id, ST_PENDING, ST_DELIVERED).await?
                 && !still_open(pool, run_id).await?
@@ -119,8 +112,7 @@ async fn settle(
     match status.as_str() {
         "running" => {
             // The same conditions `post_run_message` reads: only a run that asked to be steerable,
-            // never a triage or toolless one. A run that is not listening gets its verdict when it
-            // exits: `open_for_exit` opens the wake and `deliver_ready` delivers it.
+            // never a triage or toolless one.
             if steerable == 0
                 || mode == crate::integrations::email::TRIAGE_MODE
                 || super::tool_policy_for_mode(&mode) == crate::execution::runner::ToolPolicy::None
@@ -166,9 +158,7 @@ async fn settle(
 }
 
 /// Asks for the continuation again every `SLOT_RETRY` while the project has no free slot, and
-/// refuses the wake (running the exit's deferred work) after `SLOT_RETRIES` tries. Every other
-/// answer is final at once, exactly as in `settle`; a wake settled elsewhere meanwhile is
-/// `AlreadyHandled`.
+/// refuses the wake (running the exit's deferred work) after `SLOT_RETRIES` tries.
 async fn retry_for_slot(state: AppState, run_id: i64, ticket_id: i64, value: serde_json::Value) {
     let mut reason = String::from("no slot to run it in");
     for _ in 0..SLOT_RETRIES {
@@ -196,8 +186,8 @@ async fn retry_for_slot(state: AppState, run_id: i64, ticket_id: i64, value: ser
     }
 }
 
-/// A refused wake: recorded, said in the feed, and the judge-side work the exit deferred is run now,
-/// so the run ends exactly as it would have without a wake.
+/// A refused wake: recorded, said in the feed, and the judge-side work the exit deferred is run
+/// now, so the run ends exactly as it would have without a wake.
 async fn refuse(state: &AppState, run_id: i64, ticket_id: i64, reason: &str) -> sqlx::Result<()> {
     let pool = &state.pool;
     record(pool, run_id, ticket_id, ST_REFUSED).await?;
@@ -349,8 +339,8 @@ pub fn ended_listening(stdout: &str) -> bool {
         .is_some_and(|event| event.get("type").and_then(|kind| kind.as_str()) == Some("result"))
 }
 
-/// Whether run `id` asked for a verification whose verdict it has not read. An unreadable answer
-/// is `false`: the run is then recorded as its runner reported it.
+/// Whether run `id` asked for a verification whose verdict it has not read. An unreadable answer is
+/// `false`: the run is then recorded as its runner reported it.
 pub async fn awaits_verdict(pool: &sqlx::SqlitePool, id: i64) -> bool {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM verify_requests WHERE caller = ? AND seen_at IS NULL)",
@@ -362,12 +352,10 @@ pub async fn awaits_verdict(pool: &sqlx::SqlitePool, id: i64) -> bool {
 }
 
 /// Called by the terminal arm when run `id` ended `completed` and that write won: opens a `pending`
-/// wake for every ticket the run asked for and never saw the verdict of. Returns whether the run
-/// has a wake open, in which case the arm skips its judge-side work (`run_deferred_work` does it
-/// later if the wake is refused) and the worktree is kept (`GC_CANDIDATES_SQL`).
-///
-/// Only a worktree run outside a job is woken: a job node's run is driven by its job, and a second
-/// writer in its tree would race the job's own gate.
+/// wake for every ticket the run asked for and never saw the verdict of.
+/// Returns whether the run has a wake open, in which case the arm skips its judge-side work and the
+/// worktree is kept. Only a worktree run outside a job is woken: a job node's run is driven by its
+/// job, and a second writer in its tree would race the job's own gate.
 pub async fn open_for_exit(state: &AppState, id: i64) -> bool {
     match open(&state.pool, id).await {
         Ok(open) => open,
@@ -435,16 +423,17 @@ fn past_watch_limit(created_at: &str, now: chrono::DateTime<chrono::Utc>) -> boo
 }
 
 /// How long `rearm` still watches a ticket older than `WATCH_LIMIT`: the restart requeued its units
-/// (`verify::runs::requeue_interrupted`), so it may yet finish, but it is not given another full span.
+/// (`verify::runs::requeue_interrupted`), so it may yet finish, but it is not given another full
+/// span.
 #[cfg(not(test))]
 const RESTART_SPAN: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 #[cfg(test)]
 const RESTART_SPAN: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Re-arms the watcher of every pending wake after a restart: the tasks that were waiting died with
-/// the daemon, and the tickets themselves were requeued by `verify::runs::requeue_interrupted`.
-/// A wake whose ticket is already older than the watcher's span is delivered if the ticket finished
-/// while the daemon was down, and otherwise watched for `RESTART_SPAN` only, not a full span.
+/// the daemon, and the tickets themselves were requeued by `verify::runs::requeue_interrupted`. A
+/// ticket older than the watcher's span is delivered if it finished meanwhile, else watched for
+/// `RESTART_SPAN` only.
 pub async fn rearm(state: &AppState) {
     let pending: sqlx::Result<Vec<(i64, i64, Option<String>)>> = sqlx::query_as(
         "SELECT w.ticket_id, w.run_id, r.created_at
@@ -459,8 +448,8 @@ pub async fn rearm(state: &AppState) {
             for (ticket_id, run_id, created_at) in pending {
                 match created_at {
                     None => abandon(state, run_id, ticket_id, "its ticket no longer exists").await,
-                    // An old ticket that finished while the daemon was down is still delivered;
-                    // one that did not gets the requeue's chance, for a shorter span.
+                    // An old ticket that finished while the daemon was down is still delivered; one
+                    // that did not gets the requeue's chance, for a shorter span.
                     Some(created) if past_watch_limit(&created, now) => {
                         match crate::verify::wait_ticket(
                             &state.pool,
@@ -496,8 +485,8 @@ mod tests {
     use crate::execution::runs::testkit::test_state_with_runner;
     use crate::verify::plan::Progress;
 
-    /// A worktree run in `status` in a real repository, holding slot 0 and its tree. Returns the run
-    /// and the repository's container, which must outlive the test.
+    /// A worktree run in `status` in a real repository, holding slot 0 and its tree. Returns the
+    /// run and the repository's container, which must outlive the test.
     async fn seed_run(
         state: &AppState,
         status: &str,
@@ -741,7 +730,6 @@ mod tests {
     async fn rearm_watches_an_old_unfinished_wake_only_briefly() {
         let (state, _runner) =
             test_state_with_runner(Some(Duration::from_secs(5)), Duration::from_secs(600)).await;
-        // `seed_ticket` stamps 2026-09-27, long before any 3 h span ends.
         let (run, _repo) = seed_run(&state, "completed", 1, "sess-1", 0).await;
         let ticket = seed_ticket(&state, run, false).await;
         // A unit whose verify run is still running: the ticket is not done.
@@ -900,9 +888,9 @@ mod tests {
         assert_eq!(runs_count(&state).await, 2);
     }
 
-    /// Which CLI continues a session is decided by `resume_session_id` alone: the Codex runner turns
-    /// it into `codex exec resume <id>` (`runner/codex.rs`), so an origin whose session is a Codex
-    /// thread id takes the same route as a Claude one, with the id passed through untouched.
+    /// Which CLI continues a session is decided by `resume_session_id` alone: the Codex runner
+    /// turns it into `codex exec resume <id>` (`runner/codex.rs`), so an origin whose session is a
+    /// Codex thread id takes the same route as a Claude one, with the id passed through untouched.
     #[tokio::test]
     async fn codex_run_resumes_via_exec_resume_route() {
         let (state, runner) =

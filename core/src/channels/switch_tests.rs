@@ -3,7 +3,7 @@
 //! The data migrations of the switch (0234 conversation prefix, 0235 origin, 0236 routing
 //! watermark) are tested here against a fixture database built the way the owner's real one looked
 //! before the switch: migrated through 230, filled with old-shaped rows, then migrated the rest of
-//! the way. The helpers are shared so the later migrations append their tests to this file.
+//! the way.
 
 use sqlx::SqlitePool;
 
@@ -35,7 +35,7 @@ struct Case {
     after: Option<&'static str>,
 }
 
-/// The six shapes of the plan plus the numeric-but-in-`chats` one. The order is the insertion
+/// The six conversation shapes plus the numeric-but-in-`chats` one. The order is the insertion
 /// order, which is how `column_values` reads them back.
 static CASES: [Case; 8] = [
     Case {
@@ -278,7 +278,7 @@ fn telegram_shape(expr: &str) -> String {
 
 /// The inverse of the switch's data migrations. Not a migration: it lives here and in
 /// `C:\nucleos-dev\scratch\rollback-telegram-prefix.sql`, and is only meaningful on a database that
-/// held no `telegram:`-prefixed value before the switch (the real one held none).
+/// held no `telegram:`-prefixed value before the switch.
 fn rollback_sql() -> String {
     let mut sql = String::new();
     for (table, column, _) in CONVERSATION_COLUMNS {
@@ -736,7 +736,7 @@ async fn migration_0236_watermark_is_oldest_open_telegram_run_minus_one() {
     insert_switch_run(&pool, "42", "completed", "assistant", None).await;
     // An older open turn in a shell chat is not a Telegram turn.
     insert_switch_run(&pool, SHELL_UUID, "running", "assistant", None).await;
-    // Bare ids: 0234 prefixes them before 0236 looks, as on the owner's database.
+    // Bare ids: 0234 prefixes them before 0236 looks.
     let oldest_open =
         insert_switch_run(&pool, "42", "running", "assistant", Some("telegram")).await;
     insert_switch_run(&pool, "-100200:5", "completed", "assistant", None).await;

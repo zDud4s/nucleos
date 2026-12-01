@@ -294,7 +294,7 @@ pub fn plan_groups(map: &MapState, kind: Kind, names: &[String]) -> Result<Plan,
     })
 }
 
-/// A fix's re-gate, first step (spec A7): each `(group, test ids)` that failed before runs its
+/// A fix's re-gate, first step: each `(group, test ids)` that failed before runs its
 /// `select` narrowed to exactly those tests. A group the map lacks, or one that cannot be narrowed
 /// to ids (`test_select::recheck_argv`), contributes no unit: the full scope gate that follows a
 /// green recheck measures it anyway. No unit at all is an empty plan, which reads `nothing_ran`.

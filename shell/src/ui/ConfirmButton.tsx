@@ -59,12 +59,7 @@ const ARM_WINDOW_MS = 4000;
  * with the sentence instead of being a constant somebody has to guess right. It is an
  * allowance, not a claim about how fast anyone reads.
  *
- * The number this joins was 4 s flat, and it was set when the announcement was two words.
- * Three rounds later the roster's interlock says "armed: alpha acts on its own — 3 of its 4
- * proposal slots already in use, no approval — press again to confirm": twenty-three words,
- * about six and a half seconds at 180 wpm, inside a four-second window. The control expired
- * while it was still explaining itself, and then queued "disarmed: nothing changed" behind
- * the sentence it had interrupted.
+ * A flat 4 s window expired while a long announcement (about twenty words) was still being read.
  */
 const MS_PER_WORD = 400;
 
@@ -231,9 +226,8 @@ function isActivationKey(key: string): boolean {
  * moves the decision away from the control that caused it. Here the cost of the decision is
  * time, and it is paid on the control itself, in the place the finger already is.
  *
- * This replaced a two-click arm-then-confirm. The public props are unchanged on purpose, so
- * none of the call sites had to learn about it; `confirmLabel` is now what the button says WHILE
- * it is held, and `onArmedChange` is told `true` for as long as the hold lasts.
+ * `confirmLabel` is what the button says WHILE it is held, and `onArmedChange` is told `true` for
+ * as long as the hold lasts.
  *
  * Three ways in, one rule each:
  * - Pointer: `pointerdown` starts the hold with pointer capture; `pointerup`, `pointercancel`,
@@ -246,8 +240,8 @@ function isActivationKey(key: string): boolean {
  * The resting label is `label` alone, and not a label built from `confirmLabel` ("Hold to ...").
  * The `confirmLabel` strings are written to be read AFTER arming ("Really release — work
  * resumes", "Let this action happen"), so putting "Hold to" in front of them is either
- * ungrammatical or an essay at rest. A visible "hold" hint was tried and dropped at the owner's
- * call (2026-10-09): the fill that starts on press is the instruction. The accessible name
+ * ungrammatical or an essay at rest. No visible "hold" hint: the fill that starts on press
+ * is the instruction. The accessible name
  * stays `label`, and `aria-roledescription="hold button"` tells a screen reader how to operate it
  * (a description id would have changed `aria-describedby`, which callers own and tests read).
  */

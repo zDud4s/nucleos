@@ -1,27 +1,11 @@
 //! §spec fila-vcs
 //!
-//! The shared-state git/`gh` queue: at most one operation per repository, ever.
+//! The shared-state git queue: at most one operation per repository, ever.
 //!
-//! Two agents deciding to merge at the same moment is the problem this exists for. Git's index and
-//! refs are shared state with no lock a second process can wait on politely, so the serialization
-//! has to happen before anything reaches an argv: both requests are admitted, and they run one after
-//! the other instead of colliding.
-//!
-//! Exclusivity is the database's job, not a mutex's. A partial unique index over `status = 'running'`
-//! holds it, so it survives the daemon restart a mutex would not — and `reconcile_interrupted` is
-//! what releases a slot that restart found still held.
-//!
-//! **What that index is keyed on is the repository, not the project**, and the distinction is the
-//! whole of the promise rather than a detail of it. A project is a label somebody chose; a
-//! repository is what a merge actually touches, and two labels can name one. `ResolvedRepo` is the
-//! only way to obtain the key — git's own canonical common directory, one value for a main checkout
-//! and for every linked worktree of it — so a caller cannot lock one repository while running git in
-//! another.
-//!
-//! Requests are typed (`Op`), never command strings: parsing shell is the surface `classifier.rs`
-//! exists to keep closed, so the daemon builds every argv itself. This module decides WHEN an
-//! operation runs and records how it ended. It never decides whether the actor was allowed to ask
-//! (`autopilot.rs`, `budget.rs`, `wip.rs`, `proposals.rs`), and never what a merge should contain.
+//! Git's index and refs are shared state with no lock a second process can wait on politely, so the
+//! serialization happens before anything reaches an argv: concurrent requests are all admitted and
+//! run one after the other. Exclusivity is keyed on the repository (the git common dir held by
+//! `ResolvedRepo`), not on the project label, so two projects naming one repository still serialize.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -44,30 +28,6 @@ pub use self::repo::*;
 pub use self::tickets::*;
 
 /// What was asked for, as data.
-///
-/// Typed rather than a command string on purpose: a string would have to be parsed, and parsing
-/// shell is the surface `classifier.rs` exists to keep closed. The daemon builds every argv.
-///
-/// **Whoever adds the next variant here owes three things that `Merge` did not — and `Push` is what
-/// paying them looks like, so it is worth reading as the worked example rather than as prose.**
-///
-/// 1. `git_exec::run_git` justified having no process-tree kill with "nothing here hands git a
-///    shell". That was true of `merge`, and it stopped being true the moment `Push` landed and git
-///    started spawning ssh and credential helpers — the exact case spec §7's hung-command row was
-///    written about. That comment would have become wrong without anybody editing it, which is why
-///    the obligation was recorded here, where the change had to be made. **Paid:** `process_tree.rs`
-///    now holds the one `TreeKiller`, and `run_git` spawns through it.
-/// 2. `Merge`'s `source`/`target` reach argv without a `--end-of-options`, and get away with it by
-///    accident rather than design: a dashed string can set an option but cannot also name a commit,
-///    HEAD in the integration worktree is always detached so `merge`'s upstream fallback dies, and
-///    `update-ref` rejects a dashed ref name. A variant with a different argv shape does not inherit
-///    any of that. `Branch` is that accident turned into a rule for the two fields `Merge` has; a
-///    variant carrying a name of some other kind owes its own type. **Paid:** `Push` names its remote
-///    with `Remote`, and its argv carries an explicit `--end-of-options` rather than an argument
-///    about why it does not need one.
-/// 3. The operation names in `from_request` are matched as `&str`, so adding a variant here does NOT
-///    fail to compile there. Whoever adds one must also take its name out of the "not yet" arm by
-///    hand, or the queue will go on refusing an operation it has learned to perform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
@@ -75,131 +35,37 @@ pub enum Op {
         source: Branch,
         target: Branch,
     },
-    /// **The first operation that leaves the machine, and the only one so far that a human cannot
-    /// undo by reaching for the reflog.** A merge the queue got wrong is a local ref somebody moves
-    /// back; a push the queue got wrong is on a server other people have already fetched from. That
-    /// is the argument for it needing at least what a merge needs by way of consent, never less —
-    /// and `runs::queueable_operation` gives it exactly the merge's route, where a human's approval
-    /// IS the queueing.
-    ///
-    /// `branch` rather than a refspec, and no force of any kind. The queue builds
-    /// `<sha>:refs/heads/<branch>` itself from the sha the branch names when the operation runs, so
-    /// what is published is a value the row records rather than whatever the ref drifted to; a
-    /// non-fast-forward is then the remote's refusal to record, not ours to overrule.
+    /// Publishes `branch` to `remote`. It leaves the machine and cannot be undone from the reflog, so
+    /// it needs at least the consent a merge needs, never less.
     Push {
         remote: Remote,
         branch: Branch,
     },
-    /// **The last command on `classifier.rs`'s approval list that was still handed BACK to the
-    /// agent**, which is the whole reason it comes before `fetch` and `rebase` in a queue that has
-    /// seven operations left to learn. `git push` and `git merge` were the other two and are done;
-    /// `gh pr merge`, `npm publish`, `cargo publish` and `deploy` are not git and are not this
-    /// pillar's. So of every git command that pauses for a human today, this was the only one where
-    /// saying yes still meant the run performed it with its own hands.
-    ///
-    /// `at` is a BRANCH rather than a commit-ish, and that is a real restriction rather than a
-    /// modelling convenience: the executor resolves `refs/heads/<at>`, so `git tag v1 a1b2c3d` is
-    /// refused with a message naming the ref it could not resolve instead of being tagged. Accepting
-    /// a raw sha would make the type's name a lie — `Branch` would hold things that are not branches
-    /// — and the fallback for anyone who wants it is the one every unqueueable spelling gets.
-    ///
-    /// Lightweight only. `-a`/`-s` need a message, and a message is a quoted shell argument — which
-    /// is the one thing `merge_from_command` and its siblings exist to never parse.
+    /// Creates the tag `name` at the tip of `at`.
     Tag {
         name: TagName,
         at: Branch,
     },
     /// The only operation here that publishes nothing and can undo nothing.
-    ///
-    /// It is in the queue anyway, and the reason is the one the module header gives rather than a
-    /// wish to be complete: a fetch writes the ref store and the object database, which is the shared
-    /// state this pillar serialises. Two fetches racing a merge is the same class of collision as two
-    /// merges racing each other, and `.git/packed-refs` is not a file two processes negotiate over
-    /// politely.
-    ///
-    /// **`remote` and nothing else.** No branch, so the remote's own configured refspec decides what
-    /// arrives — which is what the person who ran `git remote add` chose, and not something the queue
-    /// should second-guess. No `--prune`, which deletes tracking refs; no `--tags`, which fetches a
-    /// namespace nobody asked about. Each of those is a different operation wearing this one's name.
     Fetch {
         remote: Remote,
     },
     /// Deleting a branch, in the one spelling that cannot destroy unmerged work.
-    ///
-    /// `--delete` and never `-D`. The difference is the whole reason this is queueable at all: `-d`
-    /// asks git to refuse when the branch holds commits no other branch has, and `-D` asks it not to
-    /// care. The safe spelling has a guard that is *git's own*, computed from the commit graph the
-    /// daemon does not have to model — so the queue can offer this without owning the question of
-    /// what is safe to lose.
-    ///
-    /// The sha the branch pointed at is recorded, and that is what makes the row an undo: `git branch
-    /// <name> <sha>` restores exactly what was removed. It is the one operation whose `result_sha`
-    /// describes something that no longer exists, which is precisely when a person needs it.
-    ///
-    /// **`rename` because `rename_all = "snake_case"` would spell this variant `branch_delete` while
-    /// `kind()` spells it `branch-delete`, and one row would then carry both.** What that costs is
-    /// legibility rather than correctness, and the distinction is worth stating exactly because the
-    /// first version of this comment got it wrong: `from_stored` re-derives `kind()` from the parsed
-    /// value rather than reading the payload's tag, so the mismatched row parses back perfectly well
-    /// — measured, by a mutation that removed this line and left the round-trip test green. What it
-    /// leaves behind is a row whose `op` column says one word and whose `args` payload says another,
-    /// for anyone reading the queue or filtering it by JSON path. The hyphen wins because it is the
-    /// spelling `from_request` takes from a caller.
-    ///
-    /// Every other variant is a single word, which is why this appears here first — and it will
-    /// appear again for whoever adds a second multi-word one.
     #[serde(rename = "branch-delete")]
     BranchDelete {
         branch: Branch,
     },
-    /// Replaying `branch` onto `onto`, and **the only operation here that this pillar's publish
-    /// model cannot carry all the way.**
-    ///
-    /// The model is: compute where nobody is standing, then publish with a command that REFUSES
-    /// rather than destroys. `compute_merge` earns the second half by construction — `--no-ff` makes
-    /// the old tip the merge's first parent, so `publish` is always a fast-forward, and
-    /// `merge --ff-only` in the holder's worktree declines on its own if anything is in the way.
-    ///
-    /// A rebase breaks that by definition. The rebased tip and the old tip are divergent, so no
-    /// fast-forward exists, and there is no git command that moves a checkout across a divergence
-    /// while refusing to destroy: `reset --hard` never refuses, and `checkout` refuses but does not
-    /// move the branch. **So when somebody holds the branch, this operation is `Blocked` rather than
-    /// implemented with a reset.** That is not a gap to be filled later — a queue that hard-resets a
-    /// directory a person may be standing in is a different promise from the one this pillar makes,
-    /// and `worktree.rs` guards its own deletes with `is_dangerous_removal_path` on exactly that
-    /// reasoning.
-    ///
-    /// What is left is the case that is both safe and common enough to be worth having: a branch
-    /// nobody has open, computed in the integration worktree and published by the compare-and-swap
-    /// `publish_by_update_ref` already performs. A run's own branch, held by its own paused
-    /// worktree, is refused — and refusing it is right rather than merely safe, since rewriting a
-    /// branch under a paused run is what would corrupt its state on resume.
-    ///
-    /// **One owned exception, off unless the project grants it.** `worktree` is the checkout the
-    /// REQUESTER asked from, recorded by the session hook (`hooks::session_git`) and by nothing
-    /// else — the flat tool parameters and `rebase_from_command` leave it `None`. When the project's
-    /// project has declared `rebase-own-worktree` ([`REBASE_OWN_WORKTREE`], in its git permissions)
-    /// and that checkout is the one holding `branch`, the executor rebases there, because the
-    /// requester owns that directory and asked for exactly this. Any other holder stays `Blocked`,
-    /// grant or not.
+    /// Replaying `branch` onto `onto`. The only operation here the queue's publish model cannot
+    /// carry all the way; `worktree` names the checkout it runs in, when it has to run in one.
     Rebase {
         branch: Branch,
         onto: Branch,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<String>,
     },
-    /// Undoing a merge that is already on `target` (spec 2026-10-05 §6.2, D4), **and the only
-    /// operation here that the daemon queues for itself**: the post-merge gate enqueues it when a
-    /// bisection confirms a culprit and the project's `revert_on_red` is on. It is not in
-    /// `GIT_OP_KINDS`, so no project declares it, and `from_request` refuses it, so no tool call
-    /// asks for it. It is not unreachable from outside, though: `POST /vcs/requests`
-    /// deserializes an `Op` directly, so a Run-scoped key can submit one (it is held at
-    /// `awaiting_approval`) and a Control or Admin key can submit one too.
-    ///
-    /// `-m 1` and nothing else: the queue's merges are always `--no-ff`, so the first parent is the
-    /// line the merge landed on. The revert is a new commit on top of `target`, which makes the
-    /// publish a fast-forward like any merge's, and the target moving meanwhile is requeued the
-    /// same way. `merge_sha` is an id and not a name, hence its own type.
+    /// Undoing a merge that is already on `target`. Daemon-only: the post-merge gate enqueues it when
+    /// a bisection confirms a culprit and `revert_on_red` is on. It is not in `GIT_OP_KINDS` and
+    /// `from_request` refuses it, so neither a project nor a tool call can ask for it.
     Revert {
         merge_sha: CommitSha,
         target: Branch,
@@ -214,7 +80,6 @@ pub enum Op {
     /// Fast-forwards `remote`'s `branch` to `sha`, the sha a project automation saw green
     /// (`automations::dispatch`). Daemon-only like `Promote`: not declarable, refused by
     /// `from_request`, refused at `admit` from a run or a job, and queued with `Origin::Automation`.
-    /// Never forced: the refspec is `<sha>:refs/heads/<branch>`, so a remote that moved is a refusal.
     #[serde(rename = "push-sha")]
     PushSha {
         remote: Remote,
@@ -222,11 +87,9 @@ pub enum Op {
         sha: CommitSha,
     },
     /// Throws a branch and/or its worktree away **after saving what is in them** under
-    /// `refs/nucleos/discarded/<name>-<unix secs>` (spec 2026-11-24 §4). At least one of the two is
-    /// named. The snapshot ref is created and verified BEFORE anything is deleted, so a refusal or
-    /// a failure part-way leaves the work reachable, and `git branch <name> <ref>` brings it back.
-    /// Never the master, integration or release branch, never a branch some live owner still
-    /// holds (§5) — the executor refuses those, this type only carries the names.
+    /// `refs/nucleos/discarded/<name>-<unix secs>`. At least one of the two is
+    /// named. The snapshot ref is created and verified BEFORE anything is deleted, so a failure
+    /// part-way leaves the work reachable (`git branch <name> <ref>` brings it back).
     Discard {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<Branch>,
@@ -234,29 +97,8 @@ pub enum Op {
         worktree: Option<PathBuf>,
     },
 }
-/// A branch name the daemon is willing to put on a git command line.
-///
-/// A newtype rather than a validating constructor on `Op`, because the validation has to hold on
-/// every route into the queue and there are three: the flat parameters an MCP tool call carries, a
-/// raw `POST /vcs/requests` body that deserializes an `Op` directly (`http.rs`), and `Op::from_stored`
-/// reading a row back. A `Deserialize` that validates covers all three; a checked constructor covers
-/// the first only, which is how `{"op":"merge","source":"--upload-pack=x"}` would have got through.
-///
-/// The leading-dash rule is the load-bearing one. `Op`'s own doc comment records that `Merge`'s
-/// arguments survive today by accident — a dashed string can set an option but cannot also name a
-/// commit, and the integration worktree's HEAD is always detached so `merge`'s upstream fallback
-/// dies. This is that accident replaced by a rule.
-///
-/// **This is an argv guard and not a ref validator, and the difference has to be said out loud
-/// because the name does not say it.** Empty, a leading `-`, whitespace, control characters — that
-/// is the whole list. `feat/x;rm -rf`, `..`, `@{u}`, `HEAD`, a name carrying `~ ^ : ? * [`, a name
-/// ending in `.lock`: every one of them passes here, and `git check-ref-format` rejects several. That
-/// is fine, and it is fine for a reason rather than by luck. `git_exec::run_git` builds an argv and
-/// spawns it with no shell anywhere in the path, so a `;` is not a separator — it is one more
-/// character in a ref name, git looks for a branch spelled that way, finds none, and the row records
-/// what it said. Git stays the authority on which names resolve; this type only decides which ones
-/// may be handed to it. Whoever wants the other guarantee wants `git check-ref-format --branch` or a
-/// character allowlist, and owes it its own check rather than a quiet widening of this one.
+/// A branch name the daemon is willing to put on a git command line. The constructor and
+/// `Deserialize` both enforce `argv_safe`, so a raw request body cannot smuggle a flag in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Branch(String);
 impl Branch {
@@ -269,12 +111,7 @@ impl Branch {
     }
 }
 /// PURE: the whole of the argv rule, shared by every name the queue puts on a git command line.
-///
-/// Shared as a function rather than by making one type serve two roles, and the difference is what a
-/// reader can conclude: `Branch` and `Remote` happen to be checked for the same three properties
-/// today, and nothing says they must stay that way — a remote is a config key and a branch is a ref,
-/// and they answer to different authorities. One type would have made "the queue accepts this
-/// remote" and "the queue accepts this branch" literally the same sentence.
+/// Refuses empty names, a leading `-` (it would read as a flag) and whitespace or control characters.
 fn argv_safe(value: &str, what: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() {
@@ -296,18 +133,6 @@ fn argv_safe(value: &str, what: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 /// A remote the daemon is willing to name on a git command line.
-///
-/// Its own type because `Op`'s doc comment says a variant carrying a name of some other kind owes
-/// one, and for the reason `argv_safe` gives about not collapsing two roles into one.
-///
-/// **An argv guard, not a remote validator.** `origin`, `upstream`, and equally a name no `git
-/// remote` in the repository has ever heard of, all pass here — git is the authority on which
-/// remotes exist, and a push to one that does not is a failed row carrying git's own message. What
-/// this refuses is a name that could act as an option. A URL passes too, and that is worth saying
-/// out loud rather than discovering: `git push https://…` is legal, so a caller can push to a
-/// destination the repository never configured. It is exactly as legal as the command the caller
-/// could have run by hand, and the queue's job here is serialization rather than policy — `wip.rs`
-/// and `proposals.rs` are where "may this actor ask for this" is decided.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Remote(String);
 impl Remote {
@@ -332,18 +157,6 @@ impl From<&str> for Remote {
     }
 }
 /// A tag name the daemon is willing to create.
-///
-/// The third type over `argv_safe`, and the one whose separateness is easiest to justify: `Branch`
-/// and `Remote` both name something that already EXISTS and that git will resolve or refuse. A tag
-/// name names something this operation brings into being, in a namespace nothing else here writes.
-/// One type for all three would have made "the queue accepts this tag" the same sentence as "the
-/// queue accepts this branch", and they answer to different authorities the day either rule moves.
-///
-/// **An argv guard, not a ref validator** — the sentence `Branch` writes out at length, and it holds
-/// here with one consequence worth naming rather than leaving to be discovered: `v1..2`, `a~1` and
-/// `x.lock` all pass, and `git tag` refuses each of them itself. The row then records git's own
-/// message. What this refuses is a name that could act as an option, which is the only thing a
-/// string reaching an argv can do that git cannot answer for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TagName(String);
 impl TagName {
@@ -368,11 +181,6 @@ impl From<&str> for TagName {
     }
 }
 /// A full commit id the daemon is willing to put on a git command line.
-///
-/// Its own type because the argv gains a sha and not a ref: `Branch` would accept `master`, a short
-/// id or anything not starting with a dash, and a revert of the wrong thing is not a failure git
-/// reports. Exactly 40 (SHA-1) or 64 (SHA-256) lowercase hex digits, validated on every route in —
-/// including `Deserialize`, which is how a stored or posted row arrives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommitSha(String);
 impl CommitSha {
@@ -440,7 +248,7 @@ fn named_tag(value: Option<&str>, operation: &str, which: &str) -> Result<TagNam
     };
     TagName::new(value).map_err(|reason| format!("{which}: {reason}"))
 }
-/// `vcs_requests.op` for a merge. The analytics buckets (§6.2 rule 5) compare against it.
+/// `vcs_requests.op` for a merge. The analytics buckets compare against it.
 pub const MERGE_KIND: &str = "merge";
 /// `vcs_requests.op` for a revert, which the post-merge gate's revert files as `origin = 'daemon'`.
 pub const REVERT_KIND: &str = "revert";
@@ -465,21 +273,6 @@ impl Op {
     }
 
     /// Builds an operation from the flat parameters a tool call carries.
-    ///
-    /// Flat rather than the tagged union `Op` serialises to, because the caller on the other side is
-    /// a language model reading a tool description: the union is the right wire shape and the wrong
-    /// prompt. It is a convenience over `Branch`, not a boundary — the boundary is the type.
-    ///
-    /// Every rejection names what is wrong, and the rejection for an operation the SPEC lists but
-    /// the executor cannot perform yet is deliberately different from the one for a word that is not
-    /// an operation at all. A caller told "unknown operation: rebase" would go looking for a typo in
-    /// its own request; a caller told "rebase is not queued yet" knows to wait or do something else.
-    ///
-    /// **`source` and `target` mean the same two things for both operations, and that is why the
-    /// push arm reads backwards at first glance.** `source` is what is being moved and `target` is
-    /// where it goes: for a merge, a branch into a branch; for a push, a branch to a remote. Naming
-    /// the fields after the operation instead would give the tool description two vocabularies for
-    /// one pair of parameters, which is the thing this flat shape exists to avoid.
     pub fn from_request(
         operation: &str,
         source: Option<&str>,
@@ -494,27 +287,20 @@ impl Op {
                 branch: named_branch(source, "push", "source")?,
                 remote: named_remote(target, "push", "target")?,
             }),
-            // The same reading of `source`/`target` the paragraph above sets out, and a tag is the
-            // case that shows it is a rule rather than a coincidence: what MOVES is the branch's tip,
-            // and where it GOES is a new name. A tag is a destination in the sense that matters here
-            // — a ref this operation writes — which is why it is the target and not the source.
+            // `source` is the branch whose tip moves, `target` the new tag name it goes to.
             "tag" => Ok(Op::Tag {
                 at: named_branch(source, "tag", "source")?,
                 name: named_tag(target, "tag", "target")?,
             }),
-            // The two that break the `source`/`target` pair rather than following it, and reading
-            // the missing half as an error is the point: a fetch names only where it fetches FROM,
-            // and a branch delete names only what goes. Inventing a second parameter to keep the
-            // shape symmetrical would give a caller a field it must leave empty and a tool
-            // description a word it must ignore.
+            // These two use one half of the pair: a fetch names only the remote it fetches FROM
+            // (`target`), a branch delete only what goes (`source`).
             "fetch" => Ok(Op::Fetch {
                 remote: named_remote(target, "fetch", "target")?,
             }),
             "branch-delete" => Ok(Op::BranchDelete {
                 branch: named_branch(source, "branch-delete", "source")?,
             }),
-            // `source`/`target` as everywhere else, and a rebase is the case where the pair is least
-            // obvious: what MOVES is the branch's commits, and where they GO is on top of `onto`.
+            // `source` is the branch whose commits move, `target` what they are replayed onto.
             "rebase" => Ok(Op::Rebase {
                 branch: named_branch(source, "rebase", "source")?,
                 onto: named_branch(target, "rebase", "target")?,
@@ -543,7 +329,7 @@ impl Op {
             // Neither unknown nor deferred: the daemon performs it, and only the daemon asks.
             "revert" => Err(
                 "revert is not something a caller asks for: the daemon's post-merge \
-                 gate queues it when a bisection confirms a culprit (spec 2026-10-05 §6.2)"
+                 gate queues it when a bisection confirms a culprit"
                     .to_owned(),
             ),
             "promote" => Err(
@@ -555,31 +341,8 @@ impl Op {
                 "push-sha is not something a caller asks for: an automation rule queues it"
                     .to_owned(),
             ),
-            // **What is left on the spec's list of nine is NOT a backlog, and this arm no longer
-            // pretends it is.** Every name below has been decided against, each on its own grounds,
-            // and the message says so — a caller told "not yet" waits for a version that is never
-            // coming, which is a worse answer than a refusal it can act on.
-            //
-            // - `pr-merge` is the only one of the nine that is not git. It would put a second binary
-            //   with its own authentication, its own network failures and its own release cadence
-            //   inside the executor — and it would buy none of what this queue is made of, since a
-            //   merge on GitHub's servers is not serialised by a lock held on this machine.
-            // - `pull` is `fetch` then `merge`, and this queue can already do both. Admitting it as
-            //   ONE row would have the queue promise an atomicity it does not have: the two halves
-            //   are separate git invocations, another request can be claimed between them only
-            //   because it cannot — but a single row that half-succeeded would be recorded as one
-            //   failure with no way to say which half. Two rows say exactly what happened, and the
-            //   second is `merge` with a source of `origin/<branch>`, which `Branch` already accepts
-            //   and `compute_merge` already resolves.
-            // - `worktree-add` and `worktree-remove` belong to `worktree.rs`, which owns that
-            //   lifecycle entire: the naming scheme `owner_from_dir_name` parses, the orphan sweeper,
-            //   the removal backoff, and `is_dangerous_removal_path`. `git_exec.rs` already refuses
-            //   to run `worktree prune` up front for this exact reason — "doing that on every merge
-            //   would quietly make this module a co-owner of a lifecycle it has no business in" — and
-            //   executing the other two here would be that same mistake, made deliberately.
-            //
-            // Nothing is deferred any more: the spec's nine are six this queue performs and three it
-            // has decided against, each on its own grounds.
+            // Not a backlog: each of these was decided against, and the message says so, because a
+            // caller told "not yet" would wait for a version that is never coming.
             other @ ("pull" | "worktree-add" | "worktree-remove" | "pr-merge") => Err(format!(
                 "{other} is not an operation this queue performs, and will not become one — see \
                  `Op::from_request` for why. It understands merge, push, tag, fetch, branch-delete \
@@ -610,17 +373,6 @@ impl Op {
     }
 }
 /// Every operation kind this queue can construct, as `Op::kind()` spells them.
-///
-/// A list rather than an `Op::all()`, because the variants carry data and a catalogue has no
-/// arguments to invent. What keeps the two honest is
-/// `every_op_kind_is_in_the_declarable_catalogue`, which builds one of each variant and asks: a
-/// seventh operation that never reached this list would be one the queue performs and no project
-/// can declare, and nothing else in the tree would say so.
-///
-/// **Seven entries, six of them operations.** [`REBASE_OWN_WORKTREE`] is a grant, not an `Op`: it
-/// widens what a `rebase` may do (rebase in the requester's own worktree) and is declared like an
-/// operation so the owner grants and withdraws it in the same place. It is listed in
-/// [`GRANT_ONLY_KINDS`], which is what the catalogue test subtracts.
 pub const GIT_OP_KINDS: [&str; 8] = [
     "merge",
     "push",
@@ -642,27 +394,12 @@ pub const GRANT_ONLY_KINDS: [&str; 1] = [REBASE_OWN_WORKTREE];
 /// other. `admit` refuses these kinds when they come from a run or a job origin.
 pub const DAEMON_OP_KINDS: [&str; 3] = ["revert", "promote", PUSH_SHA_KIND];
 /// One operation a project may declare, with the flag the shell draws it by.
-///
-/// `declarable` is always `true` today and the field is not decoration: the GitHub catalogue's
-/// `false` rows are how an operation this build refuses is drawn as a FACT rather than as a
-/// checkbox that cannot be ticked. Serving the shape now means the day a ceiling arrives is a
-/// change of value and not a change of wire.
-///
-/// **Not a reuse of `github::OpStanding`/`DeclarableOpView`**: those carry `half`, which separates
-/// a read that is in force from an action that is recorded and inert. These seven are the six writes the
-/// queue performs the same way, and a `half` here would be a field with no meaning.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DeclarableGitOp {
     pub kind: &'static str,
     pub declarable: bool,
 }
 /// PURE: `GIT_OP_KINDS`, wrapped for the wire a picker draws its checkboxes from.
-///
-/// The GitHub analogue, `github::every_op`, has to consult two ceilings and stamp a `half` per
-/// operation because its catalogue is bigger than what a project may ask for. This queue has no
-/// such gap: everything in `GIT_OP_KINDS` is something the queue performs and something a project
-/// may declare, in lockstep, so there is nothing here to compute — every row comes back
-/// `declarable: true`, and the day that stops being true is the day this stops being a `map`.
 pub fn declarable_git_ops() -> Vec<DeclarableGitOp> {
     GIT_OP_KINDS
         .iter()
@@ -672,25 +409,10 @@ pub fn declarable_git_ops() -> Vec<DeclarableGitOp> {
         })
         .collect()
 }
-/// The statuses a request can no longer leave.
-///
-/// A positive list rather than `NOT IN ('queued','running','awaiting_approval')`, and
-/// `council::prune` argues which way that mistake falls: a status added later and forgotten here
-/// simply never ages out and never ends a wait early — a caller kept waiting and a row too many,
-/// rather than a row swept while something was still writing to it.
-///
-/// **`rejected` is in this list and nothing writes it**, which is the one entry worth arguing.
-/// `Ticket`'s doc comment records that it is in the `status` column's CHECK constraint and that
-/// `cancelled` sat in exactly that position until `cancel_for_run` arrived. Both readers of this
-/// list want it there before that happens: a wait on a rejected row would otherwise run to the
-/// deadline on a row that can never change, and its tail would never age out. Neither is observable
-/// today, and both become wrong silently on the day the status is first written.
-/// **`escalated` is terminal, and that is a decision rather than a technicality.** A person owning
-/// a conflict is the END of this request: nothing resumes it, and what they decide arrives as a new
-/// one. Had it been non-terminal it would need excluding from the retention sweep and from
-/// `wait_for`, and the queue would have gained a second kind of liveness to reason about — one where
-/// a row is neither finished nor going to move without a human, which is exactly the state that
-/// accumulates unnoticed.
+/// The statuses a request can no longer leave. A positive list on purpose: a status added and
+/// forgotten here never ages out, rather than being swept while something still writes to it.
+/// `rejected` is listed though nothing writes it yet, and `escalated` is terminal because a person
+/// owning a conflict ends the request (their decision arrives as a new one).
 pub const TERMINAL_STATUSES: [&str; 7] = [
     "succeeded",
     "failed",
@@ -705,9 +427,7 @@ mod tests {
     // `a_real_merge_lands_through_the_queue` holds `worktree::test_env_lock()`'s `MutexGuard` across
     // every await in it, and that is the point rather than an oversight: the NUCLEOS_WORKTREE_ROOT
     // override it serialises is process-wide, so it has to be held for the whole test. These are
-    // `current_thread` tests with no multi-thread runtime to starve, so `await_holding_lock` is a
-    // false positive — the same one `job.rs`, `runs.rs`, `worktree.rs` and `git_exec.rs` each carry.
-    // An inner attribute, so it must precede every item in the module.
+    // `current_thread` tests with no multi-thread runtime to starve, so the lint is a false positive.
     #![allow(clippy::await_holding_lock)]
 
     use super::*;
@@ -719,16 +439,6 @@ mod tests {
     }
 
     /// An empty database with the schema exactly as it stood after migration `version`.
-    ///
-    /// **This is what makes a DATA migration testable at all in this repository.**
-    /// `sqlx::migrate!().run()` applies the whole chain against empty tables, so every `UPDATE` in
-    /// every migration has always been unreachable by the suite: delete one and nothing goes red.
-    /// `email.rs:812` records the same limitation, and the vcs pillar's own handoff carries it as the
-    /// one untested guarantee it could not close. Stopping the chain part-way and putting rows in the
-    /// gap is all it needed.
-    ///
-    /// Both helpers now live in `crate::testdb`, on the instruction the note here used to carry:
-    /// they are not vcs-specific, and `0129`'s backfill was the second module to need them.
     use crate::testdb::{apply_migrations_after, pool_migrated_through};
 
     fn repo() -> ResolvedRepo {
@@ -971,14 +681,10 @@ mod tests {
         // `repo_key` is bound to the same project this is given, for the reason `repo_for` states:
         // in tests the repository key is the project name. Left to the column's `''` default these
         // rows would be invisible to every `claim_next` and would collide with each other on the
-        // partial unique index — two failures with nothing to do with what any caller is testing.
         insert_keyed(pool, project, project, status, args).await
     }
 
     /// `insert` with its two identifying columns pulled apart.
-    ///
-    /// Every other caller wants them equal, which is why `insert` binds one string to both — and
-    /// which is exactly why a test about *which* of them the queue is keyed on cannot go through it.
     async fn insert_keyed(
         pool: &sqlx::SqlitePool,
         project: &str,
@@ -1029,18 +735,6 @@ mod tests {
     }
 
     /// **What the backstop is keyed on**, which is the half the test above structurally cannot see.
-    ///
-    /// It goes through `insert`, which binds `project_id` and `repo_key` to one string by design —
-    /// so it pins that the index is unique and never that it is unique *on the repository*.
-    /// Re-pointing the index at `project_id`, the column `0048` had it on and `0049` deliberately
-    /// moved it off, leaves it green. That is not a small drift: the whole of this module's promise
-    /// is that a project is a label somebody chose and a repository is what a merge actually
-    /// touches, so two labels naming one repository must not both run. Only two rows where those
-    /// two columns disagree can hold it.
-    ///
-    /// The assertion is on the *constraint*, not on `is_err()`. An insert that failed for any other
-    /// reason — a CHECK on `status`, a column list gone stale — satisfies a bare `is_err()` and
-    /// proves nothing about the index it claims to be about.
     #[tokio::test]
     async fn the_backstop_locks_on_the_repository_and_not_on_the_project() {
         let pool = test_pool().await;
@@ -1070,7 +764,6 @@ mod tests {
     /// which is why it is written onto the row rather than worked out when the queue gets there.
     /// Everything the resolver's safety rests on hangs off this boolean: a marked source is verified
     /// before it is merged, and an unmarked one is not, so a mark that failed to travel would let the
-    /// merge that most needs checking through unchecked.
     #[tokio::test]
     async fn only_a_landing_that_came_out_of_a_resolution_is_claimed_for_verification() {
         let pool = test_pool().await;
@@ -1364,8 +1057,7 @@ mod tests {
         assert!(Op::from_request("discard", Some("--x"), None).is_err());
     }
 
-    /// D4 of the post-merge gate: a revert is something the daemon queues, never something a
-    /// project declares. It must survive storage like any other operation, and it must sit in
+    /// A revert is something the daemon queues, never something a project declares. It must survive storage like any other operation, and it must sit in
     /// the daemon-only vocabulary and OUT of the declarable one the picker draws from.
     #[test]
     fn a_revert_round_trips_through_storage_and_is_not_declarable() {
@@ -1494,13 +1186,6 @@ mod tests {
     /// The column and the payload can disagree — a row edited by hand, or a bug that wrote one
     /// without the other. Trusting the payload would let a `merge` row execute as something else the
     /// moment a second variant exists.
-    ///
-    /// NOTE: with a single variant this refusal comes from serde's unknown-tag error, not from the
-    /// `kind` comparison — every payload that parses at all is a `Merge`, so that branch is
-    /// unreachable by construction today. The guard is written now because the moment Chunk 4 adds
-    /// `Push` it stops being unreachable and starts being the thing that prevents a merge row from
-    /// executing as a push. **Chunk 4 must add the case that actually covers it:**
-    /// `Op::from_stored("push", <a merge payload>)`.
     #[test]
     fn a_payload_that_contradicts_its_column_is_refused() {
         assert!(Op::from_stored("merge", r#"{"op":"rm_rf"}"#).is_err());
@@ -1519,11 +1204,6 @@ mod tests {
 
     /// The shell speaks for the human sitting in front of it, so its requests queue on the same
     /// terms rather than asking a second time.
-    ///
-    /// This is also the only thing that constructs `Origin::Shell` at all, and the `origin` column
-    /// is CHECK-constrained: an `as_str` that spelled this variant any other way would fail every
-    /// real shell submit at runtime, and nothing else here would notice. Reading the column back is
-    /// the half that proves it — the status assertion alone passes for any accepted spelling.
     #[tokio::test]
     async fn a_shell_request_carries_the_same_approval_a_human_s_does() {
         let pool = test_pool().await;
@@ -1552,11 +1232,6 @@ mod tests {
     }
 
     /// A job's id must not land in a column named `run_id`.
-    ///
-    /// The two ids come from different sequences, so a job written there reads as a run that
-    /// happens to share its number — wrong in the way that looks right. Neither admission test
-    /// above would notice: both assert only on `status`, so binding NULL always, or binding the
-    /// job id too, passes them. This test is the only thing holding that decision in place.
     #[tokio::test]
     async fn only_a_run_puts_its_id_in_run_id() {
         let pool = test_pool().await;
@@ -1610,8 +1285,6 @@ mod tests {
         // A live run, or `reap_requests_of_ended_runs` — `drain_once`'s own pull-half sweep, run
         // before every claim — reaps this request as belonging to a run whose row does not exist,
         // exactly as `a_deleted_runs_queued_git_op_is_reaped_with_the_already_ended_reason` pins.
-        // This test is about what a request that DOES get claimed and finished carries, so the run
-        // has to still be alive when the drain runs.
         insert_run(&pool, 7, "running").await;
         let repo = repo_for("alpha");
         submit_declared(&pool, &repo, &merge_op(), Origin::Run(7))
@@ -1683,8 +1356,6 @@ mod tests {
     /// work normally asked for this git op and should have it, exactly as this constant's own doc
     /// comment argues. The reaper is what proves that in code, because it is the one of the two
     /// retirement paths that reads run status at all: `cancel_for_run` takes no status and is never
-    /// called for a `completed` run in the first place — `runs.rs` gates that call on `ends_the_run`,
-    /// which shares this same list — so there is nothing for a `completed`-run test to exercise there.
     #[tokio::test]
     async fn a_completed_runs_declared_git_op_is_not_reaped() {
         assert!(
@@ -1756,10 +1427,6 @@ mod tests {
     }
 
     /// Two project ids, one repository. The queue's promise is per REPOSITORY, so the second waits.
-    ///
-    /// Before this chunk both were claimable at once: the unique index and the claim both filtered on
-    /// `project_id` while the git that would run used `project_root`. Inert only because nothing in
-    /// production built a request.
     #[tokio::test]
     async fn two_projects_naming_one_repository_cannot_both_be_running() {
         let pool = test_pool().await;
@@ -1781,14 +1448,6 @@ mod tests {
     }
 
     /// Migration 0049's data half, which until now nothing could reach.
-    ///
-    /// Both `UPDATE`s in that file could be deleted with the whole suite green, and it is the one
-    /// instruction in this pillar that runs exactly once, on a real database, with no rehearsal.
-    /// What it has to get right is a pair: the backfill must key every existing row, and every row
-    /// that was still LIVE must be retired — because a backfilled key is a project LABEL, so a
-    /// surviving `queued` row would be claimable under `alpha` while a new request for the same
-    /// repository holds its real key, which is two operations against one repository and the exact
-    /// defect the migration exists to remove.
     #[tokio::test]
     async fn migration_0049_keys_every_row_and_retires_the_live_ones() {
         let pool = pool_migrated_through(48).await;
@@ -1870,15 +1529,6 @@ mod tests {
 
     /// `--no-ff` is queued, and it is the only flag that is, because it is the only one that asks
     /// for what this queue performs anyway.
-    ///
-    /// `compute_merge` runs `git merge --no-ff` unconditionally, so the commit the queue publishes
-    /// is always a merge commit. Refusing this spelling handed the merge back to the agent to
-    /// perform by hand — the exact outcome the pillar exists to abolish — in exchange for nothing.
-    ///
-    /// Accepted on either side of the ref because both orders spell the same operation, and refused
-    /// anywhere else by shape: a flag cannot stand where the program or the subcommand goes, and a
-    /// `source` that ends up holding `--no-ff` is stopped by `Branch`, the argv guard, rather than
-    /// by this reader.
     #[test]
     fn a_no_ff_merge_is_queued_because_it_is_what_the_queue_already_does() {
         let expected = Some(Op::Merge {
@@ -1910,12 +1560,6 @@ mod tests {
     }
 
     /// The spellings that become a queued merge, and their neighbours that must not.
-    ///
-    /// Each rejection is a different operation wearing a similar command line, and queueing any of
-    /// them would perform something the caller did not write: `--squash` does not merge, `--abort`
-    /// unwinds, two refs is an octopus, and `--ff`/`--ff-only` both ask for a fast-forward where
-    /// this queue always writes a merge commit. `-X` is there to pin that `Branch` — the argv guard
-    /// — is actually applied, and not merely available.
     #[test]
     fn only_a_bare_git_merge_becomes_a_queued_operation() {
         assert_eq!(
@@ -1955,16 +1599,6 @@ mod tests {
     }
 
     /// **The merge that reached master without touching the queue, and the class it belongs to.**
-    ///
-    /// Not a hypothetical: `35ec73a` is in the history, written by an editor session that ran
-    /// `git merge --no-ff <branch> -m "..."`. Every layer above worked — the PreToolUse hook fired,
-    /// its filter matched the verb, the daemon was asked. `merge_from_command` reads three exact
-    /// token shapes and a message is not in any of them, so the parsers declined; and declining used
-    /// to mean falling out of `unqueueable_but_shared` as `None`, which the gate reads as ALLOW.
-    ///
-    /// The queue cannot perform this spelling and should not pretend to: `compute_merge` writes its
-    /// own message, so a parser that accepted `-m` would drop the caller's and still report success.
-    /// Refusing is the honest answer, and the message says which spelling is queueable.
     #[test]
     fn a_merge_spelling_the_queue_cannot_perform_is_refused_rather_than_allowed() {
         let escaped = concat!(
@@ -2072,7 +1706,6 @@ mod tests {
     /// pu\sh --force` (bash drops the backslash) and ``git pu`sh --force`` (PowerShell drops the
     /// backtick) all run the same forced push, and the raw tokens matched no arm, so each came back
     /// `None` — which the session gate reads as ALLOW. A quoted verb the parsers did not take falls
-    /// to the refusing arms like any other unread spelling, and a quoted read stays a read.
     #[test]
     fn a_quoted_or_escaped_git_word_is_read_as_the_word_git_receives() {
         for command in [
@@ -2108,17 +1741,6 @@ mod tests {
     }
 
     /// The bypass every parser in this file was open to, and it needed no cleverness to use.
-    ///
-    /// Each of them matches the whole token list as an exact shape, so a shell operator in front of
-    /// the git command makes the list longer and the match fail — `None`, which
-    /// `session_git_decision` reads as "not an operation this queue performs" and ALLOWS. A `cd` was
-    /// enough. Measured on the running daemon before this existed: `cd repo && git merge master`
-    /// came back `allow` from the route whose whole purpose is to refuse exactly that.
-    ///
-    /// The asserted cases are the shapes that actually occur — a directory change first, a chained
-    /// `&&`, one per line — plus an environment assignment, which breaks the match for a different
-    /// reason (`program` reads `FOO=bar`) and would otherwise be a second bypass wearing the same
-    /// clothes.
     #[test]
     fn a_git_command_behind_a_shell_operator_is_still_the_operation_it_names() {
         let wrapped = [
@@ -2133,7 +1755,6 @@ mod tests {
             // The defect itself, pinned rather than described: handed the whole command, the parser
             // still answers `None`. That is not a thing to fix in the parser — its exact-shape match
             // is what keeps `--squash` working directly — so this line must keep passing, and it is
-            // what makes the assertion below about the SPLIT rather than about merge parsing.
             assert_eq!(
                 merge_from_command(command, "master"),
                 None,
@@ -2173,14 +1794,6 @@ mod tests {
     }
 
     /// **The incident of 2026-08-27, pinned: a heredoc body is stdin, and stdin is not a command.**
-    ///
-    /// A session wrote a file with `python - <<'EOF' … EOF` whose body contained the words of a
-    /// merge command — as documentation, for a different agent to read. The old split saw a line of
-    /// that body as a segment, `session_git_decision` submitted it, and the queue merged 1016 lines
-    /// of unreviewed work into `master`. Nothing was ever executed by the shell.
-    ///
-    /// Each case below is a real heredoc spelling, and the assertion is the same for all of them:
-    /// no operation is found, because none was written.
     #[test]
     fn a_heredoc_body_is_never_a_command() {
         let bodies_that_mention_a_merge = [
@@ -2241,12 +1854,6 @@ mod tests {
 
     /// Quoted text is data for the same reason a heredoc body is: the shell does not run it, so a
     /// separator inside it separates nothing.
-    ///
-    /// **`sh -c "git merge feature"` is the case that shows this opens no bypass**, and it is in the
-    /// list deliberately. That spelling DOES execute a merge — and it was already invisible here
-    /// before this change, because the segment is `sh -c "…"` and `merge_from_command` matches
-    /// `[git, merge, source]` and nothing else. Skipping the quotes takes nothing away from a
-    /// detection that never existed; what it removes is the pretence of one.
     #[test]
     fn quoted_text_is_not_a_command() {
         for command in [
@@ -2273,11 +1880,6 @@ mod tests {
     }
 
     /// The two shapes a push may take, and the half the command line does not carry.
-    ///
-    /// `git push origin` names no branch, so the branch is the one the worktree stands on — the same
-    /// role the worktree's branch plays as a merge's TARGET, in the opposite position. The two cases
-    /// are asserted against different worktree branches on purpose: with both on `main`, an
-    /// implementation that ignored the command's second word would pass.
     #[test]
     fn a_push_takes_its_branch_from_the_command_or_from_the_worktree() {
         assert_eq!(
@@ -2336,11 +1938,6 @@ mod tests {
     }
 
     /// **`HEAD` is refused on BOTH routes into the branch, and only two assertions can tell that.**
-    ///
-    /// One arrives from the worktree (`rev-parse --abbrev-ref` says `HEAD` for a detached checkout)
-    /// and the other was typed. `git push origin HEAD` is a perfectly ordinary thing for a person to
-    /// write and means "whatever I am standing on right now" — which is a sentence with no meaning
-    /// left by the time a queued row runs, possibly several operations later.
     #[test]
     fn a_push_never_queues_the_word_head() {
         assert_eq!(push_from_command("git push origin", "HEAD"), None);
@@ -2392,10 +1989,6 @@ mod tests {
 
     /// The parsers are tried one after another in `runs::queueable_operation`, and this is why that
     /// order cannot matter: each insists on its own subcommand, so no command is more than one.
-    ///
-    /// Every pair rather than a sample: the property is about the SET, and a chain of `or_else` is
-    /// exactly the shape where adding a fourth parser that overlaps an existing one compiles, passes
-    /// its own tests, and silently steals commands from whichever came before it.
     #[test]
     fn a_command_is_never_two_operations_at_once() {
         for command in [
@@ -2421,12 +2014,8 @@ mod tests {
         }
     }
 
-    /// **What is left of the spec's nine is a set of refusals, not a backlog**, and the message has
+    /// **The operations this queue will not perform are refusals, not a backlog**, and the message has
     /// to say which — a caller told "not yet" waits for a release that is never coming.
-    ///
-    /// **Nothing is deferred any more**, and the absence of a "not yet" anywhere is the assertion.
-    /// The spec's nine are now six this queue performs and three it has decided against; a caller
-    /// told "not yet" would be waiting for a release that is never coming.
     #[test]
     fn the_operations_this_queue_will_never_perform_say_so_rather_than_saying_not_yet() {
         for closed in ["pull", "worktree-add", "worktree-remove", "pr-merge"] {
@@ -2599,11 +2188,6 @@ mod tests {
 
     /// **`-d` and `-D` differ by CASE alone and mean the safe and the unsafe thing**, which makes
     /// this the one parser where folding the flag would be a defect rather than a convenience.
-    ///
-    /// The other half is that the flag is mandatory: `git branch <name>` CREATES a branch, so a
-    /// shape that read the flag as optional would queue a deletion for a command that asked for the
-    /// opposite. `classifier.rs` pins that same ambiguity as its reason for listing `git branch` by
-    /// exact form only.
     #[test]
     fn deleting_a_branch_is_queued_only_in_the_spelling_that_refuses_unmerged_work() {
         for command in ["git branch -d feature", "git branch --delete feature"] {
@@ -2644,12 +2228,6 @@ mod tests {
 
     /// **The line that deleted a branch by hand on 2026-09-14**, and the chains that looked like its
     /// cause.
-    ///
-    /// They were not the cause: split, a chained `git branch -d <branch>` is the four tokens the
-    /// parser reads, and a chain is queued the way
-    /// `a_git_command_behind_a_shell_operator_is_still_the_operation_it_names` says every verb is.
-    /// What escaped was the redirection on the end. Both halves are pinned, because a deletion has
-    /// to land in one of them — read, or refused — and the escape was a line that landed in neither.
     #[test]
     fn a_branch_deletion_is_either_read_or_refused_and_never_neither() {
         let escaped = "git worktree remove C:/Projects/nucleos-espera && echo \"worktree removed\" \
@@ -2690,10 +2268,6 @@ mod tests {
     }
 
     /// The two shapes a tag may take, and the half the command line does not carry.
-    ///
-    /// Asserted against a worktree branch that is NOT the one named, for the reason the push twin
-    /// gives: with both spelled `main`, an implementation that ignored the command's third word
-    /// would pass.
     #[test]
     fn a_tag_takes_its_branch_from_the_command_or_from_the_worktree() {
         assert_eq!(
@@ -2766,10 +2340,6 @@ mod tests {
     }
 
     /// A tag name is checked as an argv token by its OWN type, on every route in.
-    ///
-    /// The JSON half is the one that matters: `Op` derives `Deserialize`, so a raw
-    /// `POST /vcs/requests` body reaches `TagName` without passing `from_request` at all. Giving
-    /// `Tag` a `String` name would leave every assertion in the flat-builder test green.
     #[test]
     fn a_tag_name_is_an_argv_token_on_every_route_in() {
         assert_eq!(TagName::new("  v1.0  ").unwrap().as_str(), "v1.0");
@@ -2787,17 +2357,6 @@ mod tests {
 
     /// **Every variant round-trips AND spells its name the same way in both columns**, checked as a
     /// set rather than one test per variant.
-    ///
-    /// The second half is the one that had to be added rather than assumed. `kind()` is written by
-    /// hand and the serde tag is derived, so the two can disagree — and the round trip does NOT
-    /// notice, because `from_stored` re-derives `kind()` from the parsed value instead of reading
-    /// the payload's tag. Measured: removing `#[serde(rename = "branch-delete")]` leaves the round
-    /// trip green and puts `branch_delete` in the `args` payload of a row whose `op` column says
-    /// `branch-delete`. The assertion that sees it is the one comparing the payload's own `op` field
-    /// to `kind()`.
-    ///
-    /// One test over the whole vocabulary catches the next multi-word variant on the day it is
-    /// added, where five separate tests would need somebody to remember to write a sixth.
     #[test]
     fn every_operation_round_trips_through_storage() {
         let all = [
@@ -2880,11 +2439,6 @@ mod tests {
     }
 
     /// A listing narrowed to a project shows the whole repository that project shares.
-    ///
-    /// The thing being pinned is that a reader asking "what is queued for alpha" is not shown a
-    /// view in which beta's merge into the same branch is invisible. They are in one queue, waiting
-    /// on one lock, competing for one set of refs — a listing that split them by label would be
-    /// most misleading exactly when it matters, which is when the two are about to collide.
     #[tokio::test]
     async fn a_listing_shows_the_whole_repository_and_not_just_the_project_named() {
         let pool = test_pool().await;
@@ -2922,11 +2476,6 @@ mod tests {
     }
 
     /// A project nothing has been queued for lists nothing — not everything.
-    ///
-    /// The subquery that finds the repository answers NULL for such a project, and `= NULL` is NULL
-    /// rather than true, so the row is not returned. Written down as a test because the failure
-    /// mode of getting that wrong is not an error: it is a listing that quietly shows every
-    /// repository on the machine to a caller who asked about one.
     #[tokio::test]
     async fn a_project_with_nothing_queued_lists_nothing_rather_than_everything() {
         let pool = test_pool().await;
@@ -2943,11 +2492,6 @@ mod tests {
     }
 
     /// A row nobody can execute must not take the repository down with it.
-    ///
-    /// The claim commits before the payload is parsed, so the obvious failure path — return the
-    /// error — leaves the row `running` and holds alpha's only slot until the daemon restarts. The
-    /// status assertion alone would not catch that: what proves the repository was actually freed
-    /// is that the *next* claim returns the following request instead of `None`.
     #[tokio::test]
     async fn a_row_that_cannot_be_parsed_frees_the_repository_instead_of_jamming_it() {
         let pool = test_pool().await;
@@ -3066,8 +2610,8 @@ mod tests {
         assert_eq!(reason, None);
     }
 
-    /// A successful command's output has somewhere to go. Chunk 1 could not record it: a merge that
-    /// succeeded with warnings — a renamed file resolved, a hook's advice — printed them into nothing.
+    /// A successful command's output is recorded: a merge that succeeded with warnings (a hook's
+    /// advice, say) must not print them into nothing.
     #[tokio::test]
     async fn a_successful_operation_keeps_what_it_printed() {
         let pool = test_pool().await;
@@ -3107,13 +2651,6 @@ mod tests {
     }
 
     /// A finished request past the window loses what git printed and keeps everything else.
-    ///
-    /// **Both halves are asserted, and the second is the one that matters.** Emptying the tail is
-    /// what the sweep is for; keeping the row is what the shape was chosen for —
-    /// `action_grants.queued_request_id` names these rows by id with no foreign key behind it, so a
-    /// DELETE would leave a takeover grant pointing at nothing and `matching_queued_request` would
-    /// go on telling a run that a request holds its work. A test that only checked the tail was gone
-    /// would pass against exactly that.
     #[tokio::test]
     async fn a_finished_request_loses_what_git_printed_and_keeps_the_row() {
         let pool = test_pool().await;
@@ -3251,11 +2788,6 @@ mod tests {
     }
 
     /// The three things the sweep must not touch, in one test because each is a different reason.
-    ///
-    /// A row inside the window is the ordinary case. A row that is still `running` is the dangerous
-    /// one — something is writing to it — and it is what a `NOT IN ('queued','running',…)` spelling
-    /// would get wrong the day a status is added. And `retain_days <= 0` is the typo guard every
-    /// other sweep in this crate carries: it must refuse rather than strip the whole table.
     #[tokio::test]
     async fn the_sweep_leaves_alone_what_is_recent_still_running_or_covered_by_a_zero_window() {
         let pool = test_pool().await;
@@ -3325,10 +2857,6 @@ mod tests {
     }
 
     /// The sweep reports what it did, not what it could have done.
-    ///
-    /// Run twice over one aged row: the second pass must report nothing. Without the
-    /// `output_tail IS NOT NULL` filter the UPDATE matches the same row every hour for ever, and the
-    /// log reports a constant instead of a count — which reads as a sweep that never converges.
     #[tokio::test]
     async fn a_second_sweep_over_the_same_rows_reports_nothing() {
         let pool = test_pool().await;
@@ -3365,12 +2893,6 @@ mod tests {
 
     /// **The trap the other three sweeps each pay for in their own doc comment**, pinned here on the
     /// boundary rather than by a coarse test that could not see it.
-    ///
-    /// `finished_at` is RFC 3339 (`2026-08-01T12:00:00+00:00`); SQLite's `datetime('now','-30 days')`
-    /// would produce `2026-07-13 12:00:00`. Compared as TEXT, `T` (0x54) sorts after the space
-    /// (0x20) — so within the cutoff's OWN day a row hours too old compares as newer and survives
-    /// every sweep for ever. A row aged exactly to the boundary is the only input that tells the two
-    /// spellings apart.
     #[tokio::test]
     async fn the_retention_boundary_is_exact_rather_than_to_the_day() {
         let pool = test_pool().await;
@@ -3453,7 +2975,6 @@ mod tests {
     /// (migration 0208) marks a request that never reached an argv. Both of these rows read `failed`,
     /// so without a structural discriminator anyone querying failures for execution diagnostics finds
     /// entries with no exit code and no output and no way to tell why. The NULL tail still holds, but
-    /// only until `prune_output_tails` empties every tail after 30 days; the marker outlives it.
     #[tokio::test]
     async fn a_request_that_never_ran_is_distinguishable_from_one_that_ran_and_failed() {
         let pool = test_pool().await;
@@ -3497,11 +3018,6 @@ mod tests {
     }
 
     /// Only the holder of a claim may end it.
-    ///
-    /// Task 5's restart reconciliation marks stranded rows `interrupted` and records why. A worker
-    /// whose future outlived that reconcile would otherwise flip the row to `succeeded` and NULL
-    /// the reason — reporting success for work nobody observed finish, and destroying the only
-    /// record that it was ever interrupted.
     #[tokio::test]
     async fn a_request_that_is_no_longer_running_cannot_be_finished() {
         let pool = test_pool().await;
@@ -3526,14 +3042,6 @@ mod tests {
     // NOTE: the rollback-on-drop half of the claim's cancellation safety is deliberately not tested
     // here, and the reason is narrower than "we lack a harness" — the crate has one. `TempDb`
     // (`storage.rs`, `#[cfg(test)]`) is file-backed with `max_connections(5)`, and its own doc
-    // comment advertises this very shape: "a handler parked on a pool while another connection
-    // watches it". What is actually missing is a way to stop a future at a *chosen* await:
-    // `Waker::noop()` does not give that deterministically, and against `test_pool`'s `:memory:`
-    // single connection every attempt ends in `PoolTimedOut` after 30s, because an abandoned claim
-    // never returns the one connection there is. So the test would be asserting `sqlx`'s documented
-    // guarantee rather than this module's logic: `sqlx-core-0.9.0/src/transaction.rs:265-280`,
-    // `impl Drop for Transaction` calls `start_rollback`, which runs "on the next asynchronous
-    // invocation of the underlying connection (including if the connection is returned to a pool)".
 
     /// The queue must never hand out work that cannot execute — a head blocked on a sleeping human
     /// blocks every agent behind it. That is the whole reason approval precedes admission.
@@ -3547,11 +3055,6 @@ mod tests {
     }
 
     /// Both branches of the filter, and the ordering, because neither is visible from one row.
-    ///
-    /// The HTTP test that exercises this route inserts a single request and passes no project, so
-    /// `WHERE ?1 IS NULL OR project_id = ?1` never takes its second path there and `ORDER BY id DESC`
-    /// cannot be told from `ASC`. `job::list` has the same `Option` filter and covers both — this is
-    /// that precedent applied.
     #[tokio::test]
     async fn a_listing_narrows_to_one_repository_and_puts_the_newest_first() {
         let pool = test_pool().await;
@@ -3608,9 +3111,7 @@ mod tests {
         );
         // The status and the "does not re-enter the queue" assertions above would both still pass
         // if `reconcile_interrupted` matched every row but wrote `failure_reason` and `finished_at`
-        // as NULL, or if it reported the wrong row count to its caller (Task 8 relies on the count
-        // to decide whether to log anything). `failure_reason` in particular is the only thing that
-        // will ever tell a human this was a restart rather than an ordinary failure.
+        // as NULL, or if it reported the wrong row count to its caller, which relies on the count.
         assert_eq!(reconciled, 1);
         let (failure_reason, finished_at): (Option<String>, Option<String>) =
             sqlx::query_as("SELECT failure_reason, finished_at FROM vcs_requests WHERE id = ?")
@@ -3655,15 +3156,6 @@ mod tests {
     }
 
     /// The reconcile and a late `finish` have to compose, not merely each be correct.
-    ///
-    /// `finish`'s `AND status = 'running'` guard was written for this exact collision — a worker
-    /// whose future outlived the reconcile — but until now nothing put the two real functions in
-    /// sequence: the guard's own test reaches `interrupted` by writing that status by hand. So the
-    /// claim held by inspection of two SQL statements and by nothing else, which is how a guard
-    /// gets dropped in a refactor that only reads one of them.
-    ///
-    /// What is actually protected is the audit record: if the late write landed, a row a restart
-    /// interrupted would read `succeeded`, and the reason it says so would be gone.
     #[tokio::test]
     async fn a_reconciled_request_cannot_be_finished_by_a_late_worker() {
         let pool = test_pool().await;
@@ -3815,13 +3307,8 @@ mod tests {
         assert!(claim_next(&pool, "alpha").await.unwrap().is_some());
     }
 
-    /// The return value is the only thing Chunk 2's loop can terminate on, and both tests above
+    /// The return value is the only thing the worker loop can terminate on, and both tests above
     /// discard it — so `true` unconditionally and `false` unconditionally each pass them.
-    ///
-    /// Neither is harmless. `true` always spins a `while drain_once(..).await {}` at 100% CPU;
-    /// `false` always drains one request per poll interval forever, which looks like a slow queue
-    /// rather than a bug. `#[must_use]` cannot stand in for this: on an `async fn` it marks the
-    /// future, which every caller already awaits.
     #[tokio::test]
     async fn a_drain_says_whether_it_found_anything_to_do() {
         let pool = test_pool().await;
@@ -3848,8 +3335,7 @@ mod tests {
         );
     }
 
-    /// Spec §6.4 step 5 ends "escreve `result_sha`, `succeeded`, **feed**", and spec §2.1 is why:
-    /// this pillar has no view of its own precisely because every transition writes to `feed.rs`,
+    /// This pillar has no view of its own because every transition writes to `feed.rs`,
     /// which the shell already shows. Without this row a merge the daemon performed is invisible to
     /// the person who asked for it.
     #[tokio::test]
@@ -3932,12 +3418,6 @@ mod tests {
 
     /// An escalation is the one outcome whose reason has to reach the feed, and the one whose
     /// reader did not ask for it.
-    ///
-    /// Every other status answers a question somebody is waiting on, so the id and the word send
-    /// them to the row. This one tells a person they now own something they never asked about and
-    /// are not watching for — and `vcs request 1 escalated` gives them no way to tell whether it is
-    /// theirs without going to look. Spec §2.1 leaves this module no view of its own, so if the
-    /// reason is not legible here it is legible nowhere.
     #[tokio::test]
     async fn an_escalation_carries_its_reason_into_the_feed_and_the_others_do_not() {
         let pool = test_pool().await;
@@ -3977,18 +3457,6 @@ mod tests {
     }
 
     /// Everything the daemon logged while `body` ran.
-    ///
-    /// Follows `logging.rs`'s own test rather than `init()`, which installs a *global* subscriber and
-    /// would panic the moment a second test did the same; `set_default` is scoped and thread-local,
-    /// which is sound here because `#[tokio::test]`'s default runtime polls on the thread that set
-    /// it.
-    ///
-    /// The writer is a synchronous in-memory buffer, not `tracing_appender::non_blocking`: dropping
-    /// that one's guard waits only ~1s for its worker thread to flush, so under heavy load the file
-    /// was read back empty with the line still in flight. A synchronous writer has nothing to race.
-    ///
-    /// Worth the machinery for exactly one reason: on the refused-write path the log line is not
-    /// commentary, it is the only place the outcome still exists.
     async fn logged_during<F: std::future::Future>(body: F) -> String {
         #[derive(Clone, Default)]
         struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -4022,16 +3490,6 @@ mod tests {
     }
 
     /// The outcome of a merge the row refuses has nowhere else to go.
-    ///
-    /// `finish` consumed the outcome before this branch existed, so a real `abc123` was dropped on
-    /// the floor: the row read `interrupted`, and a commit the daemon caused was recorded nowhere in
-    /// the system. The log line is the whole remedy, which makes it load-bearing rather than
-    /// commentary — and the previous version of it announced a jam that does not happen on this
-    /// path, sending a reader hunting a stuck queue that is actually fine.
-    ///
-    /// Asserting on log text is not this crate's habit and should stay rare. It is justified here
-    /// because both halves — that the sha survives, and that the message does not misdescribe the
-    /// state — are invisible to every other assertion available.
     #[tokio::test]
     async fn an_outcome_the_row_refuses_survives_in_the_log_and_is_not_called_a_jam() {
         let pool = test_pool().await;
@@ -4045,7 +3503,6 @@ mod tests {
                 // The reconcile has to land while the operation is running, and both edges of that
                 // window are named rather than timed: `entered` is the operation beginning, and it
                 // cannot end until `release`. This was a 10ms sleep inside a 100ms delay, which is
-                // the same sentence written as a wager on two SQLite writes.
                 executor.entered(1).await;
                 let reconciled = reconcile_interrupted(&pool).await.unwrap();
                 executor.release();
@@ -4066,16 +3523,6 @@ mod tests {
 
     /// A restart's reconcile landing while the operation is still running — the collision that makes
     /// `finish`'s refusal a real path rather than a defensive one, seen from the drain's side.
-    ///
-    /// `a_reconciled_request_cannot_be_finished_by_a_late_worker` covers `finish` refusing directly.
-    /// What only this can show is what `drain_once` does with the refusal: it must not treat a
-    /// terminal row as a jam, must not lose that the work happened, and must leave the interrupted
-    /// row exactly as the reconcile wrote it. The sha the executor produced survives only in a log
-    /// line from here — the row is entitled to refuse it, and does.
-    ///
-    /// The reconcile runs *during* the operation because that is when it really happens, and it can:
-    /// the drain holds no pooled connection while it awaits the executor, so a single-connection
-    /// pool still answers.
     #[tokio::test]
     async fn a_drain_whose_row_was_reconciled_out_from_under_it_does_not_overwrite_the_record() {
         let pool = test_pool().await;
@@ -4086,7 +3533,6 @@ mod tests {
         // The reconcile must land strictly inside the operation, so the operation is held open
         // around it rather than given a duration long enough to probably cover it. `reconciled == 1`
         // below is what would fail if that ever stopped being true — loudly, which is how the old
-        // 10ms-sleep-inside-100ms version was caught.
         let executor = FakeVcsExecutor::succeeding_until_released("abc123");
         let (drained, reconciled) = tokio::join!(drain_once(&pool, "alpha", &executor), async {
             executor.entered(1).await;
@@ -4125,9 +3571,7 @@ mod tests {
 
         // The feed append is conditional on the terminal write having succeeded, and this is the
         // only assertion in the module that says so. The row reads `interrupted`; an unconditional
-        // append would sit "vcs request 1 succeeded" beside it, in the one surface spec §2.1 says
-        // the user actually looks at — a contradiction, and one no status assertion can see because
-        // the row is already correct.
+        // append would sit "vcs request 1 succeeded" beside it, in the feed, where a request's outcome is announced.
         let announced: Vec<String> =
             sqlx::query_scalar("SELECT summary FROM feed WHERE kind = 'vcs_request_finished'")
                 .fetch_all(&pool)
@@ -4147,15 +3591,6 @@ mod tests {
     }
 
     /// The jam window `drain_once`'s doc comment admits to, composed with the thing that closes it.
-    ///
-    /// Two functions have to agree for that claim to hold, and inspecting either alone does not show
-    /// it — the same gap `a_reconciled_request_cannot_be_finished_by_a_late_worker` was written for.
-    ///
-    /// The NOTE above explains why the *claim's* rollback-on-drop cannot be tested here: an
-    /// abandoned claim never returns the single connection a `:memory:` pool has, so every attempt
-    /// ends in `PoolTimedOut`. That does not transfer to this case. `claim_next` commits and drops
-    /// its `Transaction` before returning, so while the drain is awaiting the executor it holds no
-    /// pooled connection at all — dropping it there leaves the pool free to answer the assertions.
     #[tokio::test]
     async fn a_drain_abandoned_mid_operation_jams_the_repository_until_a_restart_reconciles() {
         let pool = test_pool().await;
@@ -4173,21 +3608,6 @@ mod tests {
 
             // Polled until the executor has actually been ENTERED, and abandoned there — rather
             // than after a fixed slice of wall clock.
-            //
-            // This was `timeout(50ms, drain)`, which reads like the same thing and is not. Holding
-            // the executor open settles only the half AFTER the operation begins; before that,
-            // `drain_once` still has a reap and a claim to get through, and 50ms was a real-time
-            // budget for two SQLite writes. On a machine also compiling and running the other
-            // thousand tests that budget is occasionally missed, and the drain is then abandoned
-            // BEFORE the operation — a different scenario wearing this test's name, which is why
-            // the flake read `calls(): 0 != 1` rather than anything about jamming.
-            //
-            // Entering the executor is the property this test is about, so it is what is waited on.
-            // The `select!` is still needed to keep the drain being polled — nothing else drives
-            // it — and its first arm turns "the drain finished" into a message rather than a
-            // confusing later assertion. The outer timeout is not a budget: it is reached only if
-            // the drain never arrives at all, and it is there so that failure is a message rather
-            // than a hung suite.
             tokio::time::timeout(Duration::from_secs(60), async {
                 tokio::select! {
                     _ = &mut drain => {
@@ -4226,12 +3646,6 @@ mod tests {
     /// name — it is git's canonical common directory. Polling `DISTINCT project_id` here would hand
     /// `claim_next` a label that no row carries, and the queue would drain nothing, for ever, in
     /// silence.
-    ///
-    /// **Every other test in this module is structurally blind to that.** `repo_for` makes the key
-    /// equal the project name on purpose, so that moving the lock from label to key preserved each
-    /// existing assertion's meaning. The cost of that choice is exactly this blindness, and it is
-    /// not hypothetical: a mutation that polls `project_id` passed all 41 of the others. This is the
-    /// one place where the two must differ.
     #[tokio::test]
     async fn the_worker_looks_for_repositories_by_key_and_not_by_project_name() {
         let pool = test_pool().await;
@@ -4294,22 +3708,6 @@ mod tests {
 
     /// The loop keeps looping — the property the daemon's whole use of this worker rests on, and the
     /// one both tests around it are structurally blind to.
-    ///
-    /// They submit everything *before* the spawn, so a worker that polls exactly once and returns
-    /// passes them both. In production that worker drains nothing, ever: at startup the queue is
-    /// empty, and every request arrives afterwards. The failure would not be "wrong at an edge", it
-    /// would be "the pillar does nothing", with the suite green.
-    ///
-    /// **No timing assertion, and no sleep to let a poll go by.** The first request is what proves
-    /// the worker's first pass already happened — it cannot have succeeded otherwise — so the second
-    /// is submitted into a worker that is provably past that pass. The only wait is for the second to
-    /// finish, inside a budget 10x `WORKER_POLL_INTERVAL`, which is this file's documented margin.
-    ///
-    /// The second request goes to a **different repository** deliberately. A one-pass worker's
-    /// spawned task loops on the repository it was given, so a second request for `alpha` could be
-    /// swept up by a task that happened to still be draining — the test would then pass for a reason
-    /// that is not the property. `beta` was in no pass that worker ever made, so only another poll
-    /// can reach it.
     #[tokio::test]
     async fn a_request_submitted_after_the_worker_started_is_still_drained() {
         let pool = test_pool().await;
@@ -4399,20 +3797,6 @@ mod tests {
 
     /// And the other half, which the rendezvous cannot show: one repository's requests still run one at
     /// a time, in order.
-    ///
-    /// **What this holds, exactly, now that mutation has measured it.** Its ordering assertion is
-    /// redundant against `the_queue_is_served_in_arrival_order` and
-    /// `the_queue_is_drained_in_order_and_each_outcome_recorded` — reversing `claim_next`'s `ORDER BY`
-    /// reddens all three. It is kept because those two call `drain_once` by hand, twice, and this is
-    /// the only test where the *worker* is what reaches the second request: it pins that a spawned
-    /// task drains a repository rather than one request of it.
-    ///
-    /// It does not pin *when*. Draining one request per tick instead of until empty passes this
-    /// unchanged, because the tick is 500ms and the budget below is 5s. Closing that would take an
-    /// elapsed-time assertion against `WORKER_POLL_INTERVAL` with roughly 2x of margin, which is
-    /// under this file's convention and is the flaky bet
-    /// `separate_repositories_are_drained_concurrently` was written to avoid. The gap is named here
-    /// rather than papered over.
     #[tokio::test]
     async fn one_repository_is_still_drained_in_order_one_at_a_time() {
         let pool = test_pool().await;
@@ -4468,10 +3852,6 @@ mod tests {
         // What this still proves, and what it gave up. A loop that ignored `succeeded` and ran to
         // its deadline would report the same status and sha ten seconds later and still pass every
         // assertion above; a second is nowhere near either side of that. The bound used to be
-        // `WAIT_POLL_INTERVAL`, which also caught one stray poll before the first read, but one
-        // slow read on a loaded machine outlasts a poll as well, and that bound failed the sibling
-        // below with no defect to find (2026-09-13). No wall-clock bound tells "never slept" from
-        // "slept once" on a shared machine, so this no longer claims to.
         assert!(
             started.elapsed() < Duration::from_secs(300),
             "an already-finished request must end the wait, not run it out"
@@ -4524,9 +3904,6 @@ mod tests {
         // Without this, a `wait_for` that dropped `failed` from its terminal set would still
         // report the right content ten seconds later once the deadline forced an answer, and every
         // assertion above would still pass. This is what actually proves `failed` ends the wait as
-        // fast as `succeeded` does, rather than merely agreeing with it once time runs out. Seconds
-        // against one, not 50ms against `WAIT_POLL_INTERVAL`: on a loaded machine a single slow
-        // read outlasted the poll interval and failed this with nothing wrong (2026-09-13).
         assert!(
             started.elapsed() < Duration::from_secs(300),
             "a failed request must end the wait, not run it out"
@@ -4582,7 +3959,7 @@ mod tests {
         assert_eq!(status_of(&pool, queued).await, "cancelled");
     }
 
-    /// Spec §7 is explicit: an operation already in flight finishes. The queue could not stop it in any
+    /// an operation already in flight finishes. The queue could not stop it in any
     /// case — the git it spawned belongs to the daemon, not to the run whose context ran out.
     #[tokio::test]
     async fn cancelling_a_run_does_not_touch_an_operation_already_in_flight() {
@@ -4590,7 +3967,7 @@ mod tests {
         let id = submit(&pool, &repo(), &merge_op(), Origin::Run(7))
             .await
             .unwrap();
-        // Approved, then claimed — the shape Chunk 4 will produce.
+        // Approved, then claimed — the shape the approval flow produces.
         sqlx::query("UPDATE vcs_requests SET status = 'queued' WHERE id = ?")
             .bind(id)
             .execute(&pool)
@@ -4635,9 +4012,6 @@ mod tests {
     /// only NOT NULL columns without a default (`core/migrations/0002_runs.sql`). Written by hand
     /// rather than by spawning a run, because the one column the reaper reads is `status`, and going
     /// through `runs.rs` would drag a whole runner in to set it.
-    ///
-    /// The id is a parameter rather than returned, so a test can name the same number in the
-    /// request's `Origin::Run` and read as one fact what the reaper has to join on.
     async fn insert_run(pool: &sqlx::SqlitePool, id: i64, status: &str) {
         sqlx::query(
             "INSERT INTO runs (id, prompt, status, created_at)
@@ -4651,10 +4025,6 @@ mod tests {
     }
 
     /// Every run status the schema names — `0002_runs.sql`'s own comment, as data.
-    ///
-    /// Which of them are *ended* is not decided here: `runs::ENDED_RUN_STATUSES` decides, and the two
-    /// reaper tables partition this list by it. Kept separate so the reaper's two halves are provably
-    /// exhaustive over the vocabulary rather than over whichever cases somebody thought of.
     const EVERY_RUN_STATUS: &[&str] = &[
         "running",
         "completed",
@@ -4682,15 +4052,6 @@ mod tests {
 
     /// The push half cannot be complete — a run's terminal status is written elsewhere without going
     /// through `finalize_termination`. This is the half that does not depend on anybody remembering.
-    ///
-    /// **Driven by `runs::ENDED_RUN_STATUSES` itself, never by the statuses written out again here.**
-    /// That constant's doc comment names a second copy drifting from it as the precise failure it
-    /// exists to prevent, and a list retyped in this test would BE that second copy. It was one:
-    /// replacing the reaper's bind loop with four hard-coded strings, two of them nonsense, passed
-    /// the whole suite — because `timed_out` was the only status this SQL was ever handed, while
-    /// `cancelled`, `failed` and `interrupted` were covered on `ends_the_run`'s side only, and that
-    /// is the side the reaper exists because of. Iterating the constant is what stops the coverage
-    /// falling behind it again.
     #[tokio::test]
     async fn a_request_whose_run_died_by_some_other_door_is_reaped_before_the_next_claim() {
         assert!(
@@ -4702,7 +4063,6 @@ mod tests {
             // A database per status rather than one holding them all, so each iteration is exactly
             // the single-status case: one queued request, one drain. Sharing a pool would put every
             // request in one repository's FIFO, where a reaper that swept only the head would be
-            // indistinguishable from one that swept them all.
             let pool = test_pool().await;
             insert_run(&pool, 7, status).await;
             let id = queued_request_for_run(&pool, 7).await;
@@ -4731,17 +4091,6 @@ mod tests {
     }
 
     /// The run's row is gone, and the request has to go with it.
-    ///
-    /// No foreign key ties `vcs_requests.run_id` to `runs` (`0048_vcs_requests.sql`) and rows really
-    /// are deleted from `runs`, so this is an ordinary state rather than a corrupt one. It is also
-    /// the *only* state that tells the reaper's predicate apart from its inverse — `EXISTS(ended)`
-    /// and `NOT EXISTS(alive)` agree on every row whose run still exists. The version that kept such
-    /// a request would leave `drain_once` to claim it and execute a merge on behalf of a run that is
-    /// certainly not running, because it is not there.
-    ///
-    /// The run is inserted and then deleted rather than never written, so the row under test is the
-    /// one production produces — a request that named a real run whose record was later removed —
-    /// and not a request that named a number nothing ever used.
     #[tokio::test]
     async fn a_request_whose_run_row_is_gone_is_reaped_rather_than_kept_for_ever() {
         let pool = test_pool().await;
@@ -4830,16 +4179,6 @@ mod tests {
 
     /// The complement of the reaping table, derived rather than retyped, so the two are exhaustive
     /// between them and neither can quietly stop covering a status.
-    ///
-    /// What must survive is everything `runs::ENDED_RUN_STATUSES` does not name, and spelling those
-    /// out here would be a third copy of the list the constant exists to be the only one of. So the
-    /// schema's vocabulary is filtered *by* the constant: `running` is a run still working;
-    /// `completed` is a run that finished normally and asked for this merge, which is why
-    /// `runs.rs`'s exit-code-zero status is deliberately absent from the constant; and
-    /// `awaiting_approval` is the trap one level deeper — the case a filter written as
-    /// `status != 'running'` would lose. That one keeps its own named test above as well, because it
-    /// is the first thing to fail if the reaper's predicate is ever inverted the wrong way, and a
-    /// canary is worth having by name.
     #[tokio::test]
     async fn a_request_whose_run_is_still_alive_is_not_reaped() {
         let alive: Vec<&str> = EVERY_RUN_STATUS
@@ -4893,7 +4232,6 @@ mod tests {
     /// out. Every id in circulation came from `submit`, which hands one back only after its INSERT
     /// commits, and nothing in this module ever deletes a row — so a missing row can never later
     /// appear, and treating it like "not finished yet" would silently burn the whole wait on a
-    /// request that does not exist.
     #[tokio::test]
     async fn waiting_on_an_unknown_id_fails_immediately_rather_than_waiting_out_the_deadline() {
         let pool = test_pool().await;
@@ -4934,8 +4272,6 @@ mod tests {
     /// when `wait_for` starts but finishes partway through a generous deadline must be reported as
     /// soon as the next poll sees it — "if its turn comes, it gets the result" — not held until the
     /// deadline passes regardless. Neither test above exercises this: one starts already finished,
-    /// the other never finishes at all, so a `wait_for` that read the row once and then only ever
-    /// re-checked the clock would pass both.
     #[tokio::test]
     async fn a_request_that_finishes_mid_wait_is_reported_before_the_deadline() {
         let pool = test_pool().await;
@@ -4963,7 +4299,6 @@ mod tests {
         // The deadline is ten minutes and the bound is half of it: the operation takes ~25ms of
         // work, but under a loaded machine the wait itself has been seen at 11.9s (2026-11-07), so
         // no absolute number near the real cost is safe. A wait held to its deadline would take the
-        // full 600s, so anything well under that keeps the test's whole point.
         assert!(
             started.elapsed() < Duration::from_secs(300),
             "wait_for must return once the request finishes, not hold the caller to the full \
@@ -5014,19 +4349,6 @@ mod tests {
 
     /// The other half of that wiring, and the half a happy path structurally cannot see: `execute`
     /// has to report what `publish` *answered*, not merely that it called it.
-    ///
-    /// Measured, not assumed. Rewriting the merge arm to run `publish`, discard its `Outcome` and
-    /// return `Succeeded { sha: computed.new }` passes all 1059 other tests in this crate — the e2e
-    /// test above included, because on its happy path the publish does land and the two shas agree.
-    /// What that would ship is the worst row this pillar can write: `succeeded`, naming a sha that
-    /// is on no branch, announced in the feed to the person who asked for it. Only a publish that
-    /// refuses tells the two apart, so this drives one — the user is mid-edit on the very file the
-    /// merge brings in, which is `a_user_s_uncommitted_file_blocks_the_publish_and_survives_it_untouched`
-    /// seen from the queue's side rather than from `publish`'s.
-    ///
-    /// It also pins the feed's status as *derived* rather than canned, which is the whole reason
-    /// `Outcome::status()` exists as one function: the summary here reads `blocked`, so a hardcoded
-    /// "succeeded" cannot survive both this and `a_finished_request_is_reported_in_the_feed`.
     #[tokio::test]
     async fn a_merge_the_queue_could_not_publish_is_not_recorded_as_succeeded() {
         let _lock = crate::execution::worktree::test_env_lock();
@@ -5081,11 +4403,9 @@ mod tests {
         assert_eq!(summaries, vec![format!("vcs request {id} blocked")]);
     }
 
-    /// Design decision #4, and the land design's third test: the target moving once while a merge
-    /// is being computed is ordinary contention, not a reason to hand the row back to an asker who
-    /// is not watching for it. The SAME row goes back to `queued`, `attempts` becomes 1, and it
-    /// lands on the retry — proving the ticket a caller is holding survives the requeue rather than
-    /// silently becoming a different row.
+    /// The target moving once while a merge is being computed is ordinary contention, not a reason
+    /// to hand the row back to an asker. The SAME row goes back to `queued`, `attempts` becomes 1,
+    /// and it lands on the retry, so the ticket a caller holds survives the requeue.
     #[tokio::test]
     async fn a_target_that_moved_once_is_requeued_under_the_same_ticket_and_lands_on_retry() {
         let pool = test_pool().await;
@@ -5222,7 +4542,7 @@ mod tests {
         assert_eq!(rows, 1);
     }
 
-    /// F3-10: a revert is the daemon's own operation (spec 2026-10-05 §6.2). `admit` is the one
+    /// a revert is the daemon's own operation. `admit` is the one
     /// INSERT behind all four doors, so a run or job origin is refused there and writes no row.
     #[tokio::test]
     async fn a_revert_from_a_run_or_job_origin_is_refused_and_writes_no_row() {
@@ -5368,15 +4688,6 @@ mod tests {
 
     /// Whitespace and control characters go the same way; surrounding whitespace is trimmed rather
     /// than rejected, because a model that sends " master" meant `master`.
-    ///
-    /// **The two loops are separate because one of the two rules had no coverage at all.** `"a b"`,
-    /// `"a\tb"` and `"a\nb"` are each whitespace *and* control-or-not, so the whitespace half of the
-    /// predicate catches all three — deleting `|| character.is_control()` left the whole suite
-    /// green. The second loop is chosen so it cannot: NUL, BEL, ESC, DEL and the file separator are
-    /// `is_control()` and are not `is_whitespace()`, which the guard inside the loop asserts rather
-    /// than assumes, so a Unicode table that ever disagreed would say so instead of quietly turning
-    /// this back into a duplicate of the first loop. `Branch`'s doc comment calls its four rules
-    /// "the whole list"; this is the third of them being held.
     #[test]
     fn a_branch_name_is_trimmed_and_then_must_be_one_word() {
         assert_eq!(Branch::new("  feature  ").unwrap().as_str(), "feature");
@@ -5454,7 +4765,7 @@ mod tests {
             }
         );
 
-        // An operation the spec lists but this queue has decided against must say WHICH thing is
+        // An operation this queue has decided against must say WHICH thing is
         // wrong — "unknown operation: pull" would send a caller looking for a typo in its own
         // request, when what it needs to know is to ask for two operations instead of one.
         let error = Op::from_request("pull", Some("feature"), Some("origin")).unwrap_err();
@@ -5511,12 +4822,6 @@ mod tests {
     }
 
     /// A remote is checked as an argv token, exactly as a branch is, and by its OWN type.
-    ///
-    /// The second half is the one worth a test: `Op` derives `Deserialize`, so a raw
-    /// `POST /vcs/requests` body reaches `Remote` without passing `Op::from_request` at all — the
-    /// route `a_dashed_branch_cannot_arrive_as_json_either` exists for, on the field it does not
-    /// cover. Giving `Push` a `String` remote would leave every assertion in the flat-builder test
-    /// above green.
     #[test]
     fn a_remote_is_an_argv_token_on_every_route_in() {
         assert_eq!(Remote::new("  origin  ").unwrap().as_str(), "origin");
@@ -5725,7 +5030,6 @@ mod tests {
     /// Requests 688/689/699 in production: each resolution run `completed`, but its gate went red
     /// (or its worktree was gone), so the resolver never handed it to the queue — and the card
     /// still said "the queue lands it and this clears on its own". The card can only tell the
-    /// truth if the listing carries the two facts the resolver refuses on.
     #[tokio::test]
     async fn waiting_on_a_person_says_why_a_finished_resolution_will_not_land() {
         let pool = test_pool().await;

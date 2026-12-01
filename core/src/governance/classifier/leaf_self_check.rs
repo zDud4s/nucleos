@@ -8,15 +8,13 @@ use std::path::Path;
 use super::shell_shape::program_name;
 use super::write_guards::{heavy_wrapper_arguments, main_checkout_of, split_first_token};
 
-/// PURE: whether `command` is exactly one of the forms a leaf run may self-check with, each wrapped
-/// by `python scripts/heavy.py`: `cargo fmt -p <crate>`, `python scripts/check_invariants.py`, and
-/// (only with `self_check`) `cargo check -p <crate> --tests`. Anything with a shell metacharacter,
-/// a quote or another shape is `false`. Says nothing about whether the scripts are trustworthy:
-/// see `leaf_self_check_scripts_intact`.
+/// PURE: whether `command` is exactly one of the self-check forms, each wrapped by
+/// `python scripts/heavy.py`: `cargo fmt -p <crate>`, `python scripts/check_invariants.py`, and
+/// (only with `self_check`) `cargo check -p <crate> --tests`. Any metacharacter, quote or other
+/// shape is `false`. Script trust is `leaf_self_check_scripts_intact`'s job.
 pub fn leaf_self_check_form(command: &str, self_check: bool) -> bool {
-    // The harmless dressing a leaf puts around the call: a `timeout N` prefix, a `2>&1` fold, a
-    // `| tail -N` / `| head -N` cut and the `; echo rc=$?` / `; git status` tail. Each is parsed as
-    // a whole piece, never as a stray metacharacter, so the core below still sees none.
+    // Harmless dressing (`timeout N`, `2>&1`, `| tail -N`, `; echo rc=$?`) is parsed as whole
+    // pieces, so the core below still sees no metacharacter.
     let mut pieces = command.split(';');
     let main = pieces.next().unwrap_or("");
     let dressing_ok = pieces.all(|piece| {
@@ -102,9 +100,8 @@ fn leaf_self_check_core(command: &str, self_check: bool) -> bool {
     }
 }
 
-/// Whether the scripts a self-check line would run are byte-identical to the main checkout's. The
-/// worktree's copy is a file the run could have rewritten, so it is trusted only when it equals the
-/// copy the run cannot touch. Any failure to resolve or read is `false`.
+/// Whether the scripts a self-check would run are byte-identical to the main checkout's (the
+/// worktree's copy could have been rewritten by the run). Any failure to resolve or read is `false`.
 pub fn leaf_self_check_scripts_intact(cwd: &Path, command: &str) -> bool {
     let Some(main) = main_checkout_of(cwd) else {
         return false;

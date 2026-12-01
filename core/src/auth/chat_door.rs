@@ -12,10 +12,8 @@ pub struct ChatBrowser {
     pub chat_id: String,
 }
 
-/// The session routes a chat turn's run key may drive (owner decision of 2026-10-15: a chat's key
-/// drives the browser). POST only. The fixed scope tables stay pure and know nothing of this: the
-/// door is decided in `require_token` by `chat_browser_admits`, which reads the database, because
-/// whether a turn may touch a session depends on who owns that session.
+/// The session routes a chat turn's run key may drive. POST only. Decided in `require_token` by
+/// `chat_browser_admits`, which reads the database: it depends on who owns the session.
 pub(super) const CHAT_BROWSER_ROUTES: &[&str] = &[
     "/browser/open",
     "/browser/snapshot",
@@ -74,9 +72,8 @@ pub(super) async fn chat_browser_admits(
     }
 }
 
-/// The owner-tab routes a run key may reach (spec 2026-11-18): `GET /browser/tabs` and the POST
-/// verbs on one tab. Like the chat-browser door, decided in `require_token`; the handler re-resolves
-/// the caller and only ever serves tabs bound to it.
+/// The owner-tab routes a run key may reach: `GET /browser/tabs` and the POST verbs on one tab.
+/// Decided in `require_token`; the handler re-resolves the caller and only serves tabs bound to it.
 pub(super) const OWNER_TAB_ROUTES: &[(&str, bool)] = &[
     ("/browser/tabs", false),
     ("/browser/tabs/{tab}/snapshot", true),
@@ -104,20 +101,18 @@ pub(super) async fn owner_tab_admits(pool: &sqlx::SqlitePool, scope: &Scope) -> 
         .is_some()
 }
 
-/// The one assistant route a chat turn's key may reach (plan browser-agent-linked, D2): starting a
-/// linked browser agent. POST only. Like the chat-browser door, it is decided in `require_token`
-/// and the fixed scope tables know nothing of it; the handler still re-derives the sender from
-/// `RUN_ID_HEADER` and `relay::admit` still decides whether the task may travel.
+/// The one assistant route a chat turn's key may reach: starting a linked browser agent. POST only.
+/// The handler still re-derives the sender from `RUN_ID_HEADER` and `relay::admit` decides whether
+/// the task may travel.
 pub(super) const CHAT_BROWSER_AGENT_ROUTE: &str = "/assistant/browser-agents";
 
 /// Whether this request may start a browser agent through the chat-turn door: the bearer is a
 /// conversation's key (`chat:` family, never a run's own `runs.token`), and it resolved to a run
-/// that belongs to a conversation and is running now — between turns a `chat:` key can resolve to
-/// a background task's launcher, which is not a chat turn. False for every other scope and for
-/// every error.
+/// that belongs to a conversation and is running now (between turns it can resolve to a background
+/// task's launcher, which is not a chat turn). False for every other scope and for every error.
 ///
 /// The `chat:` key is NOT out of the turn's reach: `assistant::chat_key` hands it to a rooted
-/// turn's CLI as `NUCLEOS_DAEMON_TOKEN`, so a turn with a shell can read it and call this route directly,
+/// turn's CLI as `NUCLEOS_DAEMON_TOKEN`, so a turn with a shell can call this route directly,
 /// skipping the MCP tool's classification. `post_browser_agent` therefore refuses a sender that
 /// has read untrusted text itself; this door only decides who may knock.
 pub(super) async fn chat_browser_agent_admits(

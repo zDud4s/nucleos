@@ -1,4 +1,4 @@
-//! Canonical task keys (spec task-claims section 1, "Chaves").
+//! Canonical task keys.
 //!
 //! A fixed shape per kind -- no free text -- is what lets the daemon deduplicate: two agents that
 //! describe the same failing test write the same key. Pure string work, no filesystem access, so it

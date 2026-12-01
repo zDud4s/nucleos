@@ -27,10 +27,9 @@ export interface ProjectPickerProps {
 /**
  * Where a conversation runs, chosen before it says anything.
  *
- * A choice among the NucleOS projects — the daemon's roster, the same list the Projects page
- * draws — plus Root, the folder NucleOS itself lives in (`GET /home`, whatever the daemon was started from). Not a free-text folder: a conversation is about a
- * project this app already looks after, and a path typed by hand was one more way to point it
- * somewhere nothing else in the app knows about.
+ * A choice among the NucleOS projects (the daemon's roster, the same list the Projects page draws)
+ * plus Root, the folder NucleOS itself lives in (`GET /home`, whatever the daemon was started
+ * from). Not a free-text folder: a conversation is about a project this app already looks after.
  *
  * Dismissing it chooses nothing and loses nothing: a held message stays held, and the line the
  * conversation shows in the dialog's place opens it again.

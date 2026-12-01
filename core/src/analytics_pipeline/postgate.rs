@@ -1,5 +1,5 @@
-//! Metric 7, the post-merge gate (spec analytics-pipeline §6.1 "7. Pós-merge"). "Now" comes from
-//! `postgate_state` (D7: a stopped recorder must not make the screen lie about the present);
+//! Metric 7, the post-merge gate. "Now" comes from
+//! `postgate_state` (a stopped recorder must not make the screen lie about the present);
 //! "over the window" comes from `postgate_transitions`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -239,7 +239,7 @@ mod tests {
     use crate::analytics::tests::{at, now};
     use crate::analytics_pipeline::landing::tests::{Req, merged, request};
 
-    /// Spec §11: a red is clipped to the window, an open one counts until `to`, one that began
+    /// A red is clipped to the window, an open one counts until `to`, one that began
     /// before the window counts from its start.
     #[test]
     fn red_time_clips_to_the_window_and_counts_an_open_red_until_now() {
@@ -259,7 +259,7 @@ mod tests {
         );
     }
 
-    /// Spec §11: a red with no transition began before the table: `red_since` is null.
+    /// A red with no transition began before the table: `red_since` is null.
     #[tokio::test]
     async fn a_red_that_began_before_the_table_has_no_since_and_says_so() {
         let pool = crate::testdb::fresh_pool().await;

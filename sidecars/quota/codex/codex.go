@@ -27,15 +27,13 @@ import (
 const Name = "codex"
 
 // tailBytes bounds how much of a transcript is read looking for the last reading. A session file
-// grows without limit; the readings are appended, so the answer is always near the end. The same
-// trick, and roughly the same size, as `.ai/scripts/statusline-context.py`.
+// grows without limit; the readings are appended, so the answer is always near the end.
 const tailBytes = 256 << 10
 
 // defaultScanBufferCap and defaultMaxLineBytes bound the scanner used to read a transcript's tail:
 // the initial buffer and the point past which a single line is treated as unreadable rather than
-// buffered further. These live on Reader (below) rather than as package vars, so a test can build a
-// Reader with its own smaller values and exercise the "scan failed" path cheaply — without a shared
-// mutable that a future t.Parallel() test would race on.
+// buffered further. They live on Reader, not as package vars, so a test can shrink them without a
+// shared mutable that a t.Parallel() test would race on.
 const (
 	defaultScanBufferCap = 64 << 10
 	defaultMaxLineBytes  = 8 << 20
@@ -47,18 +45,13 @@ const (
 const maxDaysBack = 30
 
 // candidateBudget bounds how many rollout files one read may open, across every day directory
-// scanned. Codex's date-partitioned directories can hold hundreds of sessions, and a run of
-// meta-only sessions (started but with no token_count yet) must not turn a single poll into hundreds
-// of file opens.
+// scanned: a run of meta-only sessions (no token_count yet) must not turn a poll into hundreds of
+// file opens.
 const candidateBudget = 50
 
 // candidateDaysToScan bounds how many non-empty day directories are gathered before the first
-// mtime-ordered attempt. Listing a day directory is cheap — no file is opened — so scanning it costs
-// nothing; what candidateBudget guards against is opening and parsing files. Limiting the *gather*
-// to a few populated days, rather than every day up to maxDaysBack, keeps that gather itself bounded
-// on a machine with years of history, on the reasonable bet that the freshest reading is almost
-// always within the last day or two. freshestReading widens beyond this only if none of the
-// gathered candidates carries a usable reading.
+// mtime-ordered attempt, on the bet that the freshest reading is within the last day or two.
+// freshestReading widens beyond this only if no gathered candidate carries a usable reading.
 const candidateDaysToScan = 3
 
 // limits is the slice of the rollout's `rate_limits` object this package needs.
@@ -69,23 +62,20 @@ type limits struct {
 }
 
 type bucket struct {
-	// UsedPercent is a PERCENTAGE despite being a float: the 2026-09-19 capture carried 1.0 and 6.0
-	// meaning one and six per cent. The Anthropic endpoint's `utilization` in the same design is
-	// also a percentage despite its name reading like a fraction (see claude.go) — the same unit,
-	// two spellings. Dividing here, once, is the whole reason package reading exists.
+	// UsedPercent is a PERCENTAGE despite being a float: 1.0 and 6.0 mean one and six per cent.
+	// The Anthropic `utilization` is a percentage too (see claude.go). Dividing, once, is the whole
+	// reason package reading exists.
 	UsedPercent float64 `json:"used_percent"`
 	// WindowMinutes is how the window is named: 300 is the five-hour window, 10080 the seven-day
-	// one (the latter matching WEEKLY_WINDOW_MINUTES in `.ai/scripts/usage_split.py`).
+	// one.
 	WindowMinutes int `json:"window_minutes"`
 	// ResetsAt is epoch SECONDS here, where Anthropic sends an ISO string. Two providers, two
 	// spellings of an instant; both become a time.Time before leaving their package.
 	ResetsAt int64 `json:"resets_at"`
 	// ResetsInSeconds is how older Codex builds spelled the same fact: an offset from the moment
-	// the line was written rather than an absolute instant. Only usable together with the line's
-	// own timestamp, which is why it is resolved in Read rather than here. A float, not an int64:
-	// UsedPercent in this same struct is already a float, so a build that spells this one with a
-	// fraction (17999.5) is plausible, and an int64 field would fail to unmarshal the whole `limits`
-	// object over it — discarding an otherwise good reading rather than losing half a second.
+	// the line was written. Only usable with the line's own timestamp, so it is resolved in Read.
+	// A float, not an int64: a fractional value (17999.5) would otherwise fail to unmarshal the
+	// whole `limits` object and discard an otherwise good reading.
 	ResetsInSeconds *float64 `json:"resets_in_seconds"`
 }
 
@@ -111,8 +101,8 @@ type Reader struct {
 	maxLineBytes  int
 }
 
-// New builds a Reader for the default account, over <home>/.codex/sessions. Kept for callers that
-// have no account list (the pre-pool behaviour).
+// New builds a Reader for the default account, over <home>/.codex/sessions, for callers that have
+// no account list.
 func New(home string) *Reader {
 	return NewForDir(filepath.Join(home, ".codex"))
 }
@@ -217,22 +207,16 @@ type rolloutFile struct {
 // reading.
 //
 // The walk is mtime-major, not day-major: a session started on the 18th and still being appended
-// today lives in that day's directory with today's mtime, while a session started and abandoned
-// this morning lives in today's directory with an *older* mtime than the still-live one. Visiting
-// today's directory first and stopping at its newest file, as this used to, would hand back the
-// abandoned file's stale reading over the live one sitting a day back. Gathering candidates across
-// days and sorting by mtime before opening any of them is the fix.
+// today has an older directory but a newer mtime than a session abandoned this morning, so
+// stopping at today's newest file would return the abandoned file's stale reading. Candidates are
+// gathered across days and sorted by mtime before any is opened.
 //
-// A session that has only just started writes `session_meta` and nothing else — no token_count, no
-// rate_limits — so even the mtime-newest candidate can turn out to carry nothing usable; every
-// candidate is tried, newest first, until one does.
+// A just-started session writes only `session_meta` (no rate_limits), so every candidate is tried,
+// newest first, until one carries a reading.
 //
-// The gather itself stays bounded: candidateDaysToScan caps how many non-empty day directories
-// contribute candidates before the first attempt (listing a day is cheap; opening a file is not),
-// and candidateBudget caps how many files this call may actually open. Only if none of that first
-// batch yields a reading does the walk widen, one further day at a time in the original day-major
-// order, until maxDaysBack or the budget is exhausted — a machine idle for a fortnight should not
-// pay for an mtime sort across a month of history to learn that.
+// The gather stays bounded: candidateDaysToScan caps the day directories gathered first and
+// candidateBudget caps files opened. Only if that batch yields nothing does the walk widen, one
+// day at a time in day-major order, until maxDaysBack or the budget is exhausted.
 func (r *Reader) freshestReading(now time.Time) (*foundLimits, error) {
 	if _, err := os.Stat(r.sessions); err != nil {
 		return nil, fmt.Errorf("Codex has left no sessions on this machine")
@@ -255,9 +239,7 @@ func (r *Reader) freshestReading(now time.Time) (*foundLimits, error) {
 		return found, err
 	}
 
-	// Widen: the gathered days had no candidate that carried a usable reading. This is the rare
-	// path — a long run of meta-only sessions, or several abandoned days in a row — so falling back
-	// to the original day-major order here costs nothing in practice.
+	// Widen: the gathered days had no usable reading (rare: a long run of meta-only sessions).
 	for ; back < maxDaysBack; back++ {
 		files := dayFiles(r.sessions, now.AddDate(0, 0, -back))
 		if len(files) == 0 {
@@ -271,9 +253,7 @@ func (r *Reader) freshestReading(now time.Time) (*foundLimits, error) {
 	return nil, fmt.Errorf("no Codex session in the last %d days carries a rate-limit reading", maxDaysBack)
 }
 
-// dayFiles lists one date-partitioned day directory's rollout files, or nil if the directory does
-// not exist or holds none. Listing is a single ReadDir, not a file open, so calling it on empty or
-// missing days is cheap.
+// dayFiles lists one day directory's rollout files, or nil if it does not exist or holds none.
 func dayFiles(sessionsDir string, day time.Time) []rolloutFile {
 	dir := filepath.Join(sessionsDir, day.Format("2006"), day.Format("01"), day.Format("02"))
 	entries, err := os.ReadDir(dir)
@@ -294,10 +274,8 @@ func dayFiles(sessionsDir string, day time.Time) []rolloutFile {
 	return files
 }
 
-// sortRolloutFiles orders newest first, stably. sort.Slice is not stable, so two files sharing an
-// mtime — plausible given filesystem timestamp resolution — would pick an arbitrary winner on every
-// run. The tiebreak falls back to the filename: Codex rollout filenames embed the session's own
-// timestamp, so the later name is the later session when mtimes tie.
+// sortRolloutFiles orders newest first, stably. Ties on mtime fall back to the filename: Codex
+// rollout filenames embed the session timestamp, so the later name is the later session.
 func sortRolloutFiles(files []rolloutFile) {
 	sort.SliceStable(files, func(i, j int) bool {
 		if !files[i].modTime.Equal(files[j].modTime) {
@@ -308,9 +286,8 @@ func sortRolloutFiles(files []rolloutFile) {
 }
 
 // tryCandidates opens files in the given order, newest first, until one carries a usable reading or
-// the shared candidateBudget across the whole call is exhausted. opened is shared across multiple
-// calls (the initial gather and any widening pass) so the budget bounds the read as a whole, not
-// each batch separately.
+// the shared candidateBudget across the whole call is exhausted. opened is shared across calls so
+// the budget bounds the read as a whole.
 func (r *Reader) tryCandidates(files []rolloutFile, opened *int) (*foundLimits, error) {
 	for _, f := range files {
 		if *opened >= candidateBudget {
@@ -380,22 +357,17 @@ func (r *Reader) lastLimits(path string) (*foundLimits, error) {
 			continue
 		}
 		// Skip empty exhausted-quota snapshots — a `rate_limits` object that parses but carries
-		// neither bucket — so they do not clobber the last usable reading. The Python original
-		// (usage.py) draws the same line: null and {} are valid JSON and worthless readings.
+		// neither bucket — so they do not clobber the last usable reading.
 		if parsed.Primary == nil && parsed.Secondary == nil {
 			continue
 		}
 		found = &foundLimits{limits: parsed, lineTime: lineTimestamp(doc)}
 	}
 	if err := scanner.Err(); err != nil {
-		// In production this realistically fires only on a genuine I/O error: the scanner never
-		// sees more than tailBytes (256 KiB) of the file, well under maxLineBytes (8 MiB), so "line
-		// too long" cannot happen here outside a test that shrinks the buffer to exercise this path
-		// cheaply. Wording the message around a scan failure rather than a specific cause, and
-		// wrapping the underlying error, keeps it honest for whichever one actually fired. Silently
-		// keeping whatever was found before the failure would risk reporting a reading that is no
-		// longer the last one in the file, so the whole file is treated as unreadable and the
-		// caller moves on to an older candidate instead.
+		// In production this fires only on a genuine I/O error (tailBytes is well under
+		// maxLineBytes); only a test with a shrunken buffer sees "line too long". Keeping what was
+		// found before the failure could report a reading that is no longer the file's last, so the
+		// whole file is treated as unreadable and the caller moves to an older candidate.
 		return nil, fmt.Errorf("this Codex session could not be fully scanned: %w", err)
 	}
 	if found == nil {

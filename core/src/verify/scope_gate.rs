@@ -68,7 +68,7 @@ fn infra_units(ticket: &Ticket) -> impl Iterator<Item = &verify_plan::UnitReport
 }
 
 /// Translates a ticket into the outcome an item gate records. A failed ticket carries the tail of
-/// each failed unit, so the retry prompt still receives the end of the output as it does today.
+/// each failed unit, so the retry prompt still receives the end of the output.
 pub fn scope_outcome(ticket: &Ticket) -> ScopeVerdict {
     use crate::gate::GateOutcome;
 
@@ -177,7 +177,7 @@ pub fn scoped_final_note(subject: &str, verdict: &ScopeVerdict) -> String {
 /// Gates a job item over its worktree's diff from its recorded base: `scope` of kind `test`,
 /// cached, at autonomous priority. A ticket that does not finish within `wait` is an `Errored`
 /// outcome, never a pass; the units it queued keep running and may still fill the cache. A request
-/// that cannot be submitted at all is `Unavailable`, and the caller measures the old way instead.
+/// that cannot be submitted at all is `Unavailable`, and the caller measures without the daemon instead.
 /// `wait` counts from the submit, so time spent queued behind other work eats into it.
 pub async fn gate_job_scope(
     executor: &Arc<Executor>,
@@ -224,7 +224,7 @@ pub async fn gate_scope_ticketed(
         groups: None,
         force: false,
     };
-    // F3-12 (decision 3): the merge queue's integration worktree can vanish right after its ticket
+    // The merge queue's integration worktree can vanish right after its ticket
     // ends, so the confirmation is awaited here as well as detached in `submit`. Idempotent. The
     // tree is read before the submit, so it is the one the ticket is about to measure.
     let before = clean_tree(worktree, Instant::now() + OPERATION_TIMEOUT)

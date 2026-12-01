@@ -122,10 +122,8 @@ func TestSearchAboveAsksForTheTailStrictlyAfterTheWatermark(t *testing.T) {
 	}
 }
 
-// The UIDVALIDITY-changed path, which until now had never been executed by anything. It is the
-// branch that runs when the server renumbers the mailbox and the stored watermark becomes a
-// statement about a mailbox that no longer exists — the moment a wrong query silently re-reads or
-// silently skips everything.
+// The UIDVALIDITY-changed path: the server renumbered the mailbox and the stored watermark means
+// nothing, so a wrong query would silently re-read or skip everything.
 func TestSearchSinceAsksByDateForTheRenumberedMailbox(t *testing.T) {
 	server := newFakeServer(t)
 	conn := server.connect(t)

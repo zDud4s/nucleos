@@ -1,5 +1,4 @@
-//! Identities: list, forget, home conversation and the primary channel (Anexo D D.7, Anexo E
-//! E.3 and E.5).
+//! Identities: list, forget, home conversation and the primary channel.
 //!
 //! The `channel_identities` rows are the only source of "who may talk"; the channel yaml's
 //! `projects` mapping is the second, read-only one. Everything that deletes rows revokes what is no
@@ -86,7 +85,7 @@ pub async fn identity_counts(pool: &SqlitePool, channel: &str) -> sqlx::Result<(
     Ok((senders as u32, conversations as u32))
 }
 
-/// Anexo E, E.5: `identities` ordered by `sender_ref`, each with its `conversations` ordered by
+/// `identities` ordered by `sender_ref`, each with its `conversations` ordered by
 /// `created_at`; `covers_threads` is true for a `Group`; `projects` is the yaml's mapping, read-only.
 #[derive(Debug, serde::Serialize)]
 pub struct IdentitiesReadout {
@@ -195,8 +194,8 @@ type DoomedRow = (String, i64, Option<String>);
 /// One transaction: delete the rows (all of the sender's, or the one `conversation`); the home goes
 /// with its row (`home_cleared`); then revoke what is no longer allowed: pending or leased actions
 /// (`outbox::revoke_unallowed`) and unused button tokens (`tokens::purge_unallowed`) of
-/// conversations no longer covered by a remaining row, by the yaml `projects`, or (conservatively,
-/// there is no `parent` column on the outbox) by a deleted thread whose parent is still paired.
+/// conversations no longer covered by a remaining row, by the yaml `projects`, or (the outbox has
+/// no `parent` column) by a deleted thread whose parent is still paired.
 /// Removing the last identity is allowed.
 pub async fn forget(
     state: &AppState,
@@ -360,7 +359,7 @@ pub async fn set_home(
 }
 
 /// A channel that just gained a home becomes primary when nothing is primary yet, in the caller's
-/// transaction, with its cursors reset exactly as `set_primary` does (E.3). An existing primary is
+/// transaction, with its cursors reset exactly as `set_primary` does. An existing primary is
 /// never replaced. Returns whether it adopted. `channel` must be a compiled manifest id.
 pub(super) async fn adopt_primary_if_unset(
     conn: &mut sqlx::SqliteConnection,
@@ -379,7 +378,7 @@ pub(super) async fn adopt_primary_if_unset(
     Ok(adopted)
 }
 
-/// `PUT /channels/primary {channel}` (E.3). `None` clears it. Asking for the current primary is a
+/// `PUT /channels/primary {channel}`. `None` clears it. Asking for the current primary is a
 /// no-op (`reseeded: false`); an id that is not a compiled kind is `UnknownChannel`; a channel
 /// without a home is `NoHomeConversation`.
 pub async fn set_primary(
@@ -1100,7 +1099,7 @@ mod tests {
         .unwrap();
         assert_eq!(cursor, old, "the cursor sits at the newest line");
 
-        // Asking again is the no-op of E.3: no second reseed.
+        // Asking again is a no-op: no second reseed.
         let again = set_primary(&st, Some("telegram")).await.unwrap();
         assert_eq!((again.primary, again.reseeded), (Some("telegram"), false));
     }

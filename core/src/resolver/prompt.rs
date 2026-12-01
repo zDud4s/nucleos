@@ -1,6 +1,6 @@
 //! What the resolving agent is told, and which tools it is given.
 //!
-//! Two things a resolver run used to spend its budget on are settled here instead of by the agent:
+//! Two things a resolver run would otherwise spend its budget on are settled here instead of by the agent:
 //! finding out WHICH files conflict and where the two sides forked (it explored the whole branch
 //! diff), and running `cargo fmt` / the tests itself (the daemon formats and gates the result
 //! anyway). The prompt carries the first up front and forbids the second; the tool list keeps the

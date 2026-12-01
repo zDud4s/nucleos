@@ -155,11 +155,9 @@ func TestTheProxyCarriesAPostToAnOriginWithAWriteGrant(t *testing.T) {
 	}
 }
 
-// TestTheProxyRefusesAWebSocketHandshake is spec §11 test 3, at the layer that can actually see it.
-//
-// The spike measured Fetch never receiving a ws: url and Network.setBlockedURLs completing the
-// handshake anyway with ["*"] set. This is the mechanism that is left, so this test is the only
-// evidence that the channel is closed at all.
+// TestTheProxyRefusesAWebSocketHandshake runs at the layer that can actually see it: Fetch never
+// receives a ws: url and Network.setBlockedURLs completes the handshake anyway with ["*"] set. The
+// proxy is the mechanism that is left, so this test is the only evidence that the channel is closed.
 func TestTheProxyRefusesAWebSocketHandshake(t *testing.T) {
 	reached := make(chan struct{}, 1)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -200,9 +198,8 @@ func TestTheProxyRefusesAWebSocketHandshake(t *testing.T) {
 	}
 }
 
-// TestTheSameRequestWithoutTheUpgradePasses is the control §11 demands beside the test above. Three
-// spike results came back inverted because the control was missing, and "the handshake did not
-// arrive" is exactly the shape of claim that a broken proxy also produces.
+// TestTheSameRequestWithoutTheUpgradePasses is the control for the test above: "the handshake did
+// not arrive" is exactly the shape of claim that a broken proxy also produces.
 func TestTheSameRequestWithoutTheUpgradePasses(t *testing.T) {
 	reached := make(chan struct{}, 1)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -308,7 +305,7 @@ func TestAnAdmittedLoopbackTunnelGetsPastThePolicy(t *testing.T) {
 
 // TestAPlainHtmlDocumentGetsTheFenceCSP. Only plain http reaches this layer as a document — an https
 // one arrives inside a CONNECT tunnel the proxy cannot read, and gets its CSP from the CDP response
-// stage instead. The local-server tests of §11 run over plain http, so this is the path they take.
+// stage instead. The local-server tests run over plain http, so this is the path they take.
 func TestAPlainHtmlDocumentGetsTheFenceCSP(t *testing.T) {
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

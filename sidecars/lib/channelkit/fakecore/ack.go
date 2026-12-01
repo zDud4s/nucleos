@@ -8,7 +8,7 @@ import (
 	"nucleoschannelkit/contract"
 )
 
-// Retry backoff of the fake core (spec section 6.2): 2 s doubling per delivery,
+// Retry backoff of the fake core: 2 s doubling per delivery,
 // capped at 5 min. A retry_after_ms from the adapter wins when it is larger and
 // is never truncated (its own ceiling is contract.MaxRetryAfterMS).
 const (

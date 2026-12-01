@@ -1,32 +1,20 @@
 // §spec mapa-do-projeto
 
 /**
- * The sides of the product, and the seam between them — §16.4's L0.
+ * The sides of the product, and the seam between them.
  *
- * **A side is the pair `(which folder the file sits under, which reader understands it)`**, and
- * that pair is not a list somebody wrote down. It is read off the paths that are on disk, so the
- * day `sidecars/` holds Rust a fourth box appears without anybody editing this file. §16.2 spends
- * its length on why that matters: the thirteen subsystems the old diagrams drew came from a
- * hand-written array in a script, and a hand-written array rots in silence — a new
- * `core/src/telegram.rs` falls into a `rest` bucket and the picture still looks right.
+ * **A side is the pair `(which folder the file sits under, which reader understands it)`**, read
+ * off the paths on disk rather than a hand-written list, so the day `sidecars/` holds Rust a
+ * fourth box appears without editing this file (a hand-written array rots in silence).
  *
- * **The pair is also exactly the scope the núcleo's import resolver works in**, which is what makes
- * the boxes real rather than decorative: `project_map` keys Rust modules by `(top folder, stem)`
- * precisely so `crate::` cannot cross a crate. Measured over this repository, 2026-08-30:
+ * **The pair is also exactly the scope the núcleo's import resolver works in**: `project_map` keys
+ * Rust modules by `(top folder, stem)` precisely so `crate::` cannot cross a crate. So the sides
+ * (`core · rust`, `shell · typescript`, `shell · rust`) have zero imports leaving.
  *
- * | side | files | imports inside | imports leaving |
- * |---|---:|---:|---:|
- * | `core · rust` | 105 | 590 | **0** |
- * | `shell · typescript` | 162 | 464 | **0** |
- * | `shell · rust` (the Tauri host) | 6 | 1 | **0** |
- *
- * **And the zero is the one number here that must not be read as a result.** No import crosses,
- * and no import *could*: a Rust file cannot import a TypeScript module in either direction, and
- * the resolver refuses to look outside a file's own folder. Drawing three boxes with no lines
- * between them and calling it independence would be this map telling its owner something nobody
- * measured — §1's false confidence, now in pixels. What the three islands say is narrower and
- * true: **these sides share no source.** What passes between them is HTTP, and {@link crossing}
- * is a tripwire for the day somebody wires them together in the file system instead.
+ * **That zero must not be read as a result.** No import crosses, and no import *could*: a Rust file
+ * cannot import a TypeScript module, and the resolver refuses to look outside a file's own folder.
+ * The islands say only that **these sides share no source**. What passes between them is HTTP, and
+ * {@link crossing} is a tripwire for the day somebody wires them together in the file system.
  */
 
 import type { ForeignFile, MapImport, MapModule, Reader } from "../data/project-map";
@@ -42,12 +30,11 @@ export interface Side {
   /** Imports with both ends inside this side. */
   imports: number;
   /**
-   * Files naming at least one `§` — the only files §8's question applies to.
+   * Files naming at least one `§` — the only files the declared-header question applies to.
    *
    * **The same denominator {@link declaredCoverage} uses, and not this side's file count**, so the
-   * boxes add up to the header above them instead of quietly disagreeing with it. A module with no
-   * `§` anywhere has nothing to disambiguate, and counting it as undeclared would report a debt
-   * that does not exist and make the number fall whenever somebody adds an unrelated file.
+   * boxes add up to the header above them. A module with no `§` has nothing to disambiguate;
+   * counting it as undeclared would report a debt that does not exist.
    */
   citing: number;
   /** Of those, the ones carrying a `§spec` header. */
@@ -59,18 +46,17 @@ export interface Side {
 /**
  * A folder holding files no reader here understands.
  *
- * **Not a side, and never counted as one.** `sidecars/` is 168 Go files and is unmistakably part of
- * the product; `core/`'s 131 are its SQL migrations, which are part of a side that already has a
- * box. So this is reported per folder next to the sides rather than as a fourth box — a folder that
- * appears here *and* has no side is a piece of the product this map is blind to, and a folder that
- * appears in both is a side with something behind it.
+ * **Not a side, and never counted as one.** `sidecars/` is Go and part of the product; `core/`'s
+ * unread files are SQL migrations of a side that already has a box. Reported per folder next to
+ * the sides: a folder here *and* with no side is a piece of the product this map is blind to, and
+ * a folder in both is a side with something behind it.
  */
 export interface Unread {
   folder: string;
   files: number;
   /** Of those, the ones that name a `§` at all. */
   citing: number;
-  /** Of those, the ones that also say which document — the header §8 asks for. */
+  /** Of those, the ones that also say which document. */
   declared: number;
 }
 
@@ -83,18 +69,15 @@ export interface Sides {
   /**
    * The crossing imports themselves, `from → to`.
    *
-   * **A count that must be zero and is not is a bug report, and a bug report without the lines is
-   * half of one.** The panel drew *17 imports cross between sides* in red and named none of them,
-   * so whoever read it could neither check it nor fix it. The count stays for the sentence; these
-   * are what the sentence is about.
+   * **A count that must be zero and is not is a bug report, and one without the lines is half of
+   * one.** The count stays for the sentence; these are what the sentence is about.
    */
   crossings: MapImport[];
   /**
    * Imports with an end in no side at all.
    *
-   * Cannot happen while the núcleo only emits edges between modules it listed, which is exactly
-   * why it is counted: a number that must be zero and is not says the two halves have drifted, and
-   * that is worth finding here rather than in a drawing that quietly lost a line.
+   * Cannot happen while the núcleo only emits edges between modules it listed, which is why it is
+   * counted: non-zero says the two halves have drifted.
    */
   loose: number;
   /** The loose imports themselves, for the same reason {@link Sides.crossings} exists. */
@@ -120,12 +103,11 @@ export function sideOf(module: MapModule): string {
 /**
  * The sides, what each one hides, and how much passes between them.
  *
- * Named for the boxes rather than for the seam, because the seam itself is read by the núcleo
- * and arrives on the same answer as {@link ../data/project-map!Seam} — the routes are the boundary,
- * and these are the sides it runs between.
+ * The seam itself is read by the núcleo and arrives on the same answer as
+ * {@link ../data/project-map!Seam}; these are the sides it runs between.
  *
- * Everything here is counted off the answer the structure layer already sends. There is no second
- * walk and no second definition of a side — §16.3's fourth consequence, applied one level up.
+ * Everything is counted off the answer the structure layer already sends: no second walk and no
+ * second definition of a side.
  */
 export function buildSides(
   modules: MapModule[],
@@ -207,10 +189,9 @@ export function buildSides(
 /**
  * Whether a folder is a piece of the product nothing here can read.
  *
- * `sidecars/` answers yes: 168 files, not one of them a module, and 77 of them naming a `§`. That
- * combination is worth a sentence of its own, because the side this map is blindest to is also the
- * only one that has finished declaring: 77 citing files and 77 headers, where the núcleo and the
- * shell are still counting.
+ * `sidecars/` answers yes: Go files, none of them a module, many naming a `§`. That is worth a
+ * sentence of its own, because the side this map is blindest to can also be the one that has
+ * finished declaring.
  */
 export function isBlindSpot(sides: Sides, folder: string): boolean {
   return !sides.sides.some((side) => side.folder === folder);

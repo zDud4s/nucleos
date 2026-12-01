@@ -1,4 +1,4 @@
-//! Reports on a ticket (spec 2026-11-06-tickets-globais): a problem is reported first and the same key
+//! Reports on a ticket: a problem is reported first and the same key
 //! adds one more report to the same ticket. `store` re-exports [`report`] so callers keep one path.
 
 use super::store::{

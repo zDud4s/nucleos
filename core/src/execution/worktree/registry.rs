@@ -13,11 +13,8 @@ pub struct WorktreeRow {
 }
 
 impl WorktreeRow {
-    /// The typed owner behind the two stored columns.
-    ///
-    /// `None` for a kind the CHECK constraint should have made impossible. Callers treat that as
-    /// "not mine to touch" rather than guessing — the operations downstream of this delete
-    /// directories, so an unrecognised row is left alone instead of being collected on a guess.
+    /// The typed owner behind the two stored columns; `None` for an unrecognised kind, which callers
+    /// leave alone rather than guess, since downstream operations delete directories.
     pub fn owner(&self) -> Option<Owner> {
         match self.owner_kind.as_str() {
             "run" => Some(Owner::Run(self.owner_id)),
@@ -48,11 +45,8 @@ pub async fn record(
     // A run's id is minted with the run and a job records once, so for both of those this is the
     // plain INSERT it always was. For an item, a tree adopted on a retry writes the same row again,
     // and a tree recreated after the GC took the last one has to clear `removed_at` or the sweep
-    // would collect the new checkout on the strength of the old one's ending.
-    //
-    // `COALESCE(excluded.base_sha, base_sha)` and not a plain overwrite: an adopted tree reports no
-    // base, because where it STANDS is not where it was born, and letting a `None` erase the
-    // recorded base would turn every retry into `not measured` for collision.
+    // would collect the new checkout on the strength of the old one's ending. `base_sha` uses
+    // COALESCE so an adopted tree, which reports no base, cannot erase the recorded one.
     sqlx::query(
         "INSERT INTO worktrees
          (owner_kind, owner_id, project_id, project_root, path, branch, base_sha,
@@ -120,15 +114,10 @@ pub async fn mark_removed(pool: &SqlitePool, owner: Owner) -> sqlx::Result<()> {
 }
 
 pub async fn release(pool: &SqlitePool, run_id: i64) -> sqlx::Result<ReleaseOutcome> {
-    // Claim the run first, with the check inside the write. Read-then-write left a gap that this
-    // call then spent tens of seconds inside — `git worktree remove` retries on a backoff — and
-    // anything finalising the run in that gap (a cancel, or an approval that supersedes it and hands
-    // its worktree to a resume) would find `cancelled` stamped over its status and its worktree
-    // deleted. Claiming before touching anything means only the winner does the destructive part.
-    //
-    // The order also fails in the better direction: a crash between the claim and the removal leaves
-    // a `cancelled` run with a live worktree row, which the GC collects; the old order could leave a
-    // removed worktree pinned by an `awaiting_approval` run, which the GC never touches.
+    // Claim the run first, with the check inside the write: `git worktree remove` retries on a
+    // backoff, and anything finalising the run meanwhile (a cancel, or an approval handing its
+    // worktree to a resume) would find it deleted. Only the winner does the destructive part. A
+    // crash after the claim leaves a `cancelled` run with a live row, which the GC collects.
     let claimed = sqlx::query(
         "UPDATE runs SET status = 'cancelled', completed_at = ?
          WHERE id = ? AND status = 'awaiting_approval'",
@@ -149,7 +138,7 @@ pub async fn release(pool: &SqlitePool, run_id: i64) -> sqlx::Result<ReleaseOutc
         });
     }
 
-    // Spec A D14: the run is gone, so nobody can answer for it any more. After the claim, so a
+    // The run is gone, so nobody can answer for it any more. After the claim, so a
     // release that lost to an approval expires nothing; best-effort, because the run IS released
     // either way and `expire_orphaned_approvals` heals a lost write at the next start.
     if let Err(error) = crate::proposals::expire_for_run(
@@ -233,11 +222,8 @@ pub async fn release(pool: &SqlitePool, run_id: i64) -> sqlx::Result<ReleaseOutc
 
 /// Best-effort `git branch -d`, reporting whether the branch went away.
 ///
-/// Cleanup first commits every non-ignored, uncommitted path that fits the preservation ceiling;
-/// overflow or any preservation failure leaves the worktree in place. Always `-d`, never `-D`, then
-/// keeps that preservation commit (and any other unmerged work) on its branch. Together those two
-/// refusals ensure autonomous cleanup cannot destroy work the human has not seen. A discarded run
-/// with no commits remains the common branch this safely collects.
+/// Always `-d`, never `-D`: a branch with unmerged work, preservation commit included, is kept, so
+/// autonomous cleanup cannot destroy work the human has not seen.
 pub(super) async fn delete_branch_if_merged(project_root: &str, branch: &str) -> bool {
     git()
         .arg("-C")
@@ -250,12 +236,7 @@ pub(super) async fn delete_branch_if_merged(project_root: &str, branch: &str) ->
         .is_ok_and(|output| output.status.success())
 }
 
-/// What a feed line about this owner's worktree is about.
-///
-/// Not [`Owner::feed_run_id`], which answers a narrower question — which single run to blame — and
-/// has to say `None` for a job's tree. A subject has an answer for all three: a job's tree and an
-/// item's tree are both the job's story, and a run's tree is whatever [`feed::run_subject`] says the
-/// run belongs to. An item whose row cannot be read is the one owner with no exact key, and gets
+/// What a feed line about this owner's worktree is about; an item whose row cannot be read gets
 /// none rather than a guess.
 pub(super) async fn feed_subject(pool: &SqlitePool, owner: Owner) -> Option<feed::Subject> {
     match owner {
@@ -270,7 +251,7 @@ pub(super) async fn feed_subject(pool: &SqlitePool, owner: Owner) -> Option<feed
                 .flatten()
                 .map(feed::Subject::Job)
         }
-        // Never reached in practice: a wave owns no tree, so no feed line is ever about one.
+        // A wave owns no tree, so no feed line is ever about one.
         Owner::Wave(_) => None,
     }
 }

@@ -36,7 +36,7 @@ const GLYPH: Record<StateViewKind, ReactNode> = {
 };
 
 /**
- * M4: the three end states of a read or an action. Empty, error and success, one pattern.
+ * The three end states of a read or an action. Empty, error and success, one pattern.
  *
  * The glyph pops in with the T3 spring; an error also shakes once. Errors are `role="alert"`,
  * the others `role="status"`. When the shape of the content is known and the wait is short, use

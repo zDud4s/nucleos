@@ -1,7 +1,6 @@
 //! The daemon's verification executor: a persisted queue of verification units
 //! (`verify_runs`), scheduled by [`verify_sched::pick`] under a machine-wide weight capacity,
-//! each run with its project's warm state — spec
-//! `<state_dir>/specs/2026-10-05-selecao-de-testes-design.md` §4.6.
+//! each run with its project's warm state.
 //!
 //! [`Executor::submit`] queues (or joins) a unit and wakes the worker; [`run_executor`] is the
 //! worker loop; [`Executor::start_ready`] is one scheduling pass. Weight and in-use warm dirs are
@@ -81,7 +80,7 @@ fn seconds_to_ms(seconds: u64) -> i64 {
 }
 
 /// The floor of a `full`-scope unit's timeout. Under machine load every test takes ~15 s instead
-/// of 1-2 s and the core suite ran 3477 s (ticket #173), well past the 1800 s default.
+/// of 1-2 s and the core suite can take ~3500 s, well past the 1800 s default.
 pub const FULL_SCOPE_MIN_TIMEOUT_SECS: u64 = 7200;
 
 /// The timeout, in seconds, a unit of `scope` gets when its request names none: the configured

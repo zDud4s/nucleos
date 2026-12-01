@@ -86,7 +86,7 @@ function groupByProvider(accounts: PoolAccount[]): [string, PoolAccount[]][] {
 
 /**
  * The chat's account chip, beside the model chip. Auto lets the pool choose; picking an account pins
- * the chat to it until it is set back to Auto (spec R1). Shows nothing while the pool is empty.
+ * the chat to it until it is set back to Auto. Shows nothing while the pool is empty.
  */
 export function AccountChip({ chatId }: { chatId: string }) {
   const accounts = useAccounts();

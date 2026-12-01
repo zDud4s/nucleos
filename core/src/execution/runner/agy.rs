@@ -4,8 +4,8 @@
 //! `agy -p` runs one prompt and prints a single JSON object. Anything the CLI cannot honour is
 //! refused by name before it is started, exactly as `CodexCliRunner` does, and a reply that does not
 //! carry an exact `SUCCESS` status fails closed. `--dangerously-skip-permissions` is never emitted:
-//! `Permission::Bypass` is refused, not translated. The tests below drive a fake binary chosen by
-//! `NUCLEOS_AGY_BIN`; the real `agy` is never started by them.
+//! `Permission::Bypass` is refused, not translated. The tests drive a fake binary chosen by
+//! `NUCLEOS_AGY_BIN`.
 
 use super::*;
 use std::ffi::{OsStr, OsString};
@@ -350,7 +350,7 @@ impl CommandRunner for AgyCliRunner {
         let mut cmd = Command::new(&agy_bin);
         cmd.args(args);
         // The control token is never handed to agy, not from the request and not inherited: agy has
-        // no MCP config, so it has no use for one (E15 F1).
+        // no MCP config, so it has no use for one.
         const CONTROL_TOKEN: &str = "NUCLEOS_DAEMON_TOKEN";
         for (k, v) in &request.env {
             if k.eq_ignore_ascii_case(CONTROL_TOKEN) {
@@ -959,7 +959,7 @@ mod tests {
         );
     }
 
-    // ---- E15 F4: controls the runner cannot honour ------------------------------------------
+    // ---- controls the runner cannot honour ------------------------------------------
 
     #[test]
     fn build_args_refuses_steerable_fork_session_mcp_job_and_mcp_team_run() {
@@ -980,7 +980,7 @@ mod tests {
         }
     }
 
-    // ---- E16 F6: a prompt can never become a flag --------------------------------------------
+    // ---- a prompt can never become a flag --------------------------------------------
 
     #[test]
     fn a_prompt_starting_with_a_dash_is_staged_not_passed_as_an_argument() {

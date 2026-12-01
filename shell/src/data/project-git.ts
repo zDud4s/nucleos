@@ -5,9 +5,8 @@ import { keys } from "./keys";
 /**
  * A project's history, as git reports it.
  *
- * Read on demand and never polled, the same rule the rest of the inspect routes follow: these walk
- * somebody's repository with a subprocess, and putting that on a three-second timer would mean
- * spawning git forever in the background for an answer that changes when a person commits.
+ * Read on demand and never polled, like the other inspect routes: each walks the repository with a
+ * git subprocess, and the answer only changes when a person commits.
  */
 
 /** One commit, as the núcleo reports it. */
@@ -30,8 +29,7 @@ export interface BranchRow {
    * Whether the pair above was measured at all.
    *
    * `0/0` means identical to where work lands. `measured: false` means nobody knows — a detached
-   * root, or a git that refused. Drawing the second as the first would report every branch as up to
-   * date at exactly the moment the measurement stopped working.
+   * root, or a git that refused; drawing it as `0/0` would report every branch as up to date.
    */
   measured: boolean;
   last_commit_at: string;
@@ -74,8 +72,7 @@ export function useProjectLog(projectId: string | null, path = "", limit = 50) {
 /**
  * How a branch stands relative to where work lands.
  *
- * Named rather than left as two numbers, because the four cases want four different sentences and a
- * caller doing the comparison inline gets one of them wrong eventually — usually `diverged`, which
+ * Named rather than left as two numbers: callers comparing inline get `diverged` wrong, which
  * looks like `ahead` until somebody has to rebase.
  */
 export type BranchStanding = "integration" | "unmeasured" | "level" | "ahead" | "behind" | "diverged";
@@ -93,8 +90,7 @@ export function standingOf(row: BranchRow, integration: string | null): BranchSt
 export const STANDING_TONE: Record<BranchStanding, string> = {
   // Where work lands is not a state to be alarmed about, and not a success either.
   integration: "info",
-  // Not knowing is not a failure of the branch. It is a failure of the measurement, and the tone
-  // says "look at this" without saying "this is broken".
+  // Not knowing is a failure of the measurement, not of the branch.
   unmeasured: "off",
   level: "active",
   ahead: "pending",

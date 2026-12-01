@@ -1,4 +1,4 @@
-//! What a tree's end does to tickets (spec 2026-11-21-tickets-despacho-design, section 5).
+//! What a tree's end does to tickets.
 //!
 //! A LANDING on the project's integration branch closes, with `fixed by <tree id>`, every ticket it
 //! names:

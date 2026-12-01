@@ -1,4 +1,4 @@
-//! SQL, the compare-and-swap and `is_live` (spec task-claims section 1).
+//! SQL, the compare-and-swap and `is_live`.
 //!
 //! Every function that decides who owns a task runs in `BEGIN IMMEDIATE`: the write lock is taken up
 //! front, so two claimers cannot both read "free" and both write. Inside a transaction only `&mut tx`
@@ -300,7 +300,7 @@ pub async fn live_by_key(
 }
 
 /// The claims that gate a land: `claimed`, with a live holder, whose `guard_paths` cover some `changed`
-/// file. `open` and `probing` rows never gate (spec section 1).
+/// file. `open` and `probing` rows never gate.
 pub async fn guarding(
     pool: &SqlitePool,
     project_id: &str,
@@ -373,8 +373,8 @@ pub(super) async fn insert_event_on(
     Ok(id)
 }
 
-/// Public, pool-level twin of `record_event_on`: opens its own `BEGIN IMMEDIATE` transaction. Chunk 3
-/// writes the `override_land` event through it (there is no separate `record_override_land`).
+/// Public, pool-level twin of `record_event_on`: opens its own `BEGIN IMMEDIATE` transaction. The
+/// `override_land` event is written through it (there is no separate `record_override_land`).
 pub async fn record_event(
     pool: &SqlitePool,
     task_id: i64,

@@ -7,7 +7,7 @@ use super::*;
 
 pub(super) use crate::knowledge::{Kind, Layer};
 
-/// The most characters a dossier may hold before whole blocks start to go (spec §4.3).
+/// The most characters a dossier may hold before whole blocks start to go.
 pub const DOSSIER_CEILING: usize = 24_000;
 /// The most characters kept of one stdout or gate entry, tail first; applied when gathering.
 pub const ENTRY_CHARS: usize = 4_000;
@@ -52,7 +52,7 @@ fn present(s: &str) -> bool {
 }
 
 /// Break the dossier's own markers inside a text, so a block cannot close the dossier or pass for
-/// another block (spec `2026-10-07-fronteira-prompts-design.md` §5.1; the technique of
+/// another block (the technique of
 /// `judge::break_fence_markers`, with this prompt's markers). The heading `blocks` writes is added
 /// after, so it stays whole.
 fn break_dossier_markers(text: &str) -> String {
@@ -117,7 +117,7 @@ fn scrubbed(inputs: &DossierInputs) -> DossierInputs {
     }
 }
 
-/// Render the six blocks of spec §4.3 in order, each with the run ids it names. A block with
+/// Render the six blocks in order, each with the run ids it names. A block with
 /// nothing in it is omitted.
 fn blocks(inputs: &DossierInputs) -> Vec<(String, Vec<i64>)> {
     let scrubbed = scrubbed(inputs);

@@ -52,7 +52,7 @@ import "./contacts.css";
  * Two facts from `data/contacts.ts` shape everything below. **`GET /contacts`
  * is deliberately the unmerged view**: two rows sharing one `contact_id` ARE
  * a merge, and there is no second, already-joined shape to read instead — the
- * §6.13 badges (`urgent`, `noise`, `you write back`, `merged`) are all
+ * badges (`urgent`, `noise`, `you write back`, `merged`) are all
  * derived from the raw row, never from a daemon-side rollup. And **merge
  * decisions go through the ordinary proposal doors**, `/proposals/{id}
  * /approve|reject` — there is no `/contacts/merges/{id}/approve` — which is
@@ -227,10 +227,8 @@ function IdentityQuestion({
     onDecide(who);
     decide.mutate({ proposalId: suggestion.proposal_id, verdict });
   };
-  // The head is the question the two buttons answer — "Yes, one person" and "No,
-  // different people" had nothing on screen asking them. Which side stays and
-  // which is merged in is said once, in the headings over the two sides; the
-  // head used to say it a second time in parentheses.
+  // The head is the question the two buttons answer. Which side stays and
+  // which is merged in is said once, in the headings over the two sides.
   return (
     <Row className="contacts-question">
       <div className="contacts-question-main">
@@ -375,7 +373,7 @@ function IdentityRefusal({ error }: { error: unknown }) {
  * Tells the card that a mutation on it failed (`node`) or went through (`null`).
  * Each card owns its own note, drawn inside it, so the person who pressed Mute
  * sees the refusal where they pressed and a second failure elsewhere cannot
- * overwrite it (critique #17).
+ * overwrite it.
  */
 type ReportProblem = (node: ReactNode | null) => void;
 
@@ -683,7 +681,7 @@ function UnmergeError({ error }: { error: unknown }) {
   return <ErrorNote>The {DAEMON_NAME} is not responding: that address was not pulled apart</ErrorNote>;
 }
 
-// Warm the roster when the sidebar link is hovered (#7).
+// Warm the roster when the sidebar link is hovered.
 registerPrefetcher("/contacts", (qc) =>
   qc.prefetchQuery({ queryKey: keys.contacts.all, queryFn: () => apiFetch<Correspondent[]>("/contacts"), staleTime: 5_000 }),
 );

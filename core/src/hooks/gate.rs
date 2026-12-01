@@ -74,7 +74,7 @@ fn deny(reason: impl Into<String>) -> Json<PreToolUseAnswer> {
     })
 }
 
-/// Owner decision D8: a Codex wrapper has no way to wait for a person, so a call that would be
+/// A Codex wrapper has no way to wait for a person, so a call that would be
 /// asked about (`asking`) or parked for approval (`pending_approval`) is refused outright. Any
 /// other answer, and every answer for another engine, passes through unchanged.
 pub fn engine_answer(engine: &str, answer: PreToolUseAnswer) -> PreToolUseAnswer {
@@ -156,7 +156,7 @@ pub async fn node_gate(
     }
     let engine = request.engine;
     if crate::engines::adapters::engine_facts::gate_enforces_roles(&engine) {
-        // D4: Claude keeps its cockpit tool walls; an engine without them gets the role table here.
+        // Claude keeps its cockpit tool walls; an engine without them gets the role table here.
         let run_id = match &scope {
             Scope::Run(id) => *id,
             _ => request.run_id,
@@ -556,7 +556,7 @@ mod tests {
             "deny"
         );
         // A run with no node row is not a node run, so the role table does not apply: the codex
-        // answer is the base decision, except that D8 turns a question into a refusal.
+        // answer is the base decision, except that a question becomes a refusal.
         let plain = in_flight_run(&state).await;
         for tool in ["Bash", "Read"] {
             let base = gate_decision(&state, plain, "claude", tool).await;

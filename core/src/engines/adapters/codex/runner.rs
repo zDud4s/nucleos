@@ -559,7 +559,7 @@ fn schema_diet_note(request: &RunRequest) -> Option<String> {
 
 impl CodexCliRunner {
     /// Builds the runner used for a chat turn answered by Codex (`Assistants::cli_runner`).
-    /// The owner's 2026-09-14 decision pins chat turns read-only; an `McpOnly` turn is pinned
+    /// Chat turns are pinned read-only by owner decision; an `McpOnly` turn is pinned
     /// read-only by `codex_cli_args` too, whichever runner it goes through.
     /// KNOWN LIMITATION: a daemon whose primary runner is Codex uses its run runner through
     /// `assistant::runner_for_turn`, so it keeps the user's Codex config as before this branch.
@@ -643,13 +643,12 @@ impl CommandRunner for CodexCliRunner {
         // Every per-conversation control this launch surface has no counterpart for, refused in
         // one place and named individually so the message says which one.
         //
-        // These arrived with 0110–0113 and each was accepted and dropped here — the outcome the
-        // block above exists to prevent. They are not one kind of thing, and refusing them together
-        // is still right, because they fail the same way: the chat row says a conversation is
-        // pinned to a model, capped at a dollar a turn, barred from `Bash` and carrying standing
-        // instructions, the window draws all four, and none of them reached the process.
+        // They are not one kind of thing, but they fail the same way: the chat row says a
+        // conversation is pinned to a model, capped at a dollar a turn, barred from `Bash` and
+        // carrying standing instructions, the window draws all four, and none of them would reach
+        // the process.
         //
-        // Audit (2026-11-28): a tree node reaches the runner through `spawn_run`
+        // A tree node reaches the runner through `spawn_run`
         // (`runs/spawn.rs`, the request build), which sets every control below to its empty value for
         // each background run: `fallback_model: Vec::new()`, `max_budget_usd: None`,
         // `agents: Vec::new()`, `append_system_prompt: None`, `denied_tools: Vec::new()`. The node

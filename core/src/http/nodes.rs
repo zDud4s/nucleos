@@ -1,23 +1,15 @@
 //! Work-node routes (`/nodes*`): the HTTP face of `work_nodes`, the bounded tree of delegated work.
 //!
-//! The shapes are the fixed contract of the hierarchical-orchestration spec (section 13): the
-//! Claude Code bridge's `SessionStart` hook, the shell's rotation and the `node_*` MCP tools all
-//! call these routes, so they change only with that contract.
-//!
+//! The shapes are a fixed contract (the `SessionStart` hook, the shell, the `node_*` MCP tools).
 //! Every refusal is `{error}` with the status `NodeError::status_code` names. A field sent as
-//! `null` reads exactly as an absent one, because the MCP client sends every field it has.
+//! `null` reads as an absent one.
 //!
 //! **Who reaches them.** No route here is in any `auth.rs` table, so the control token and an
-//! Admin API key get in — the same reach as `/hooks/bundle`, whose caller (the hook forwarder in a
-//! person's own Claude Code session) is the main caller here too, alongside the MCP daemon client
-//! of such a session. The one exception is an autonomous tree run: `auth::tree_run_admits` lets a
-//! `Scope::Run` key use `PATCH /nodes/{id}` and `POST /nodes/{id}/close` for the node its run is
-//! bound to (`work_nodes.run_id`) and no other. It also admits `POST /nodes` for a run bound to an
-//! orchestrator node, and `post_node` then accepts only that node as `parent_id`: an orchestrator
-//! opens its own children, never a sibling's or an ancestor's, and a leaf run opens nothing.
-//! `GET /nodes/active` and the tree read stay out of a run key's reach, so a tree run cannot list
-//! nodes itself. So does `POST /nodes/scope`, the edit fence of an interactive session: a run is
-//! fenced daemon-side.
+//! Admin API key get in. A tree run is the exception (`auth::tree_run_admits`): a `Scope::Run` key
+//! may use `PATCH /nodes/{id}` and `POST /nodes/{id}/close` for its own bound node only, and
+//! `POST /nodes` from an orchestrator run, where `post_node` accepts only that node as `parent_id`.
+//! `GET /nodes/active`, the tree read and `POST /nodes/scope` (the interactive edit fence) stay out
+//! of a run key's reach.
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::routing::patch;
@@ -66,8 +58,7 @@ fn present(value: Option<String>) -> Option<String> {
     value.filter(|text| !text.trim().is_empty())
 }
 
-/// The limits of the project a node belongs to, read from that project's root; the defaults when
-/// the node has no project or its root cannot be found.
+/// The limits of the project a node belongs to, read from that project's root.
 async fn limits_for(state: &AppState, project_id: Option<&str>) -> NodeLimits {
     let Some(project_id) = project_id else {
         return NodeLimits::load(None);
@@ -160,11 +151,10 @@ async fn ancestor_chain(
 
 /// `POST /nodes`: opens a root (no `parent_id`) or a child under a running node.
 ///
-/// The project is best effort: a root opened by the owner has none (the body names no worktree),
-/// and a child inherits its parent's, which is also where its limits are read from.
+/// The project is best effort: an owner-opened root has none; a child inherits its parent's.
 ///
-/// A `Scope::Run` caller (an orchestrator run, admitted by `auth::tree_run_admits`) may only open
-/// children of the node its own run is bound to: any other `parent_id`, or none, is a 403.
+/// A `Scope::Run` caller (an orchestrator run) may only open children of the node its own run is
+/// bound to: any other `parent_id`, or none, is a 403.
 async fn post_node(
     State(state): State<AppState>,
     Extension(scope): Extension<crate::auth::Scope>,
@@ -231,7 +221,7 @@ async fn post_node(
         }
         None => (Vec::new(), None),
     };
-    // The ceiling counts OPEN nodes (G3); live admission counts the running ones.
+    // The ceiling counts OPEN nodes; live admission counts the running ones.
     let (tree_total, tree_live): (i64, i64) = match root_id.as_deref() {
         Some(root_id) => sqlx::query_as(
             "SELECT COALESCE(SUM(status IN ('planned', 'running')), 0), \
@@ -269,9 +259,7 @@ async fn post_node(
     let opened = work_nodes::open(&state.pool, None, &limits, &args)
         .await
         .map_err(refused)?;
-    // The Claude Code session that opened the node (its hook stamps `session_id` into the call), kept
-    // apart from the `session_id` binding `node_active` reads. A label: failing to write it does not
-    // fail the open.
+    // A label only: failing to write it does not fail the open.
     if let Some(session) = args
         .session_id
         .as_deref()
@@ -344,9 +332,8 @@ struct CloseBody {
 /// owner sentence is missing or over 300 characters (the refusal names each one). The sentences are
 /// required in every status and are checked before anything is written.
 ///
-/// A node of a tree job closes through `tree_job::close::close_node` instead, from `{report,
-/// checklist}` (the report falls back to the file at `handoff_path`); a 422 there carries every
-/// problem in `problems`.
+/// A node of a tree job closes through `tree_job::close::close_node` from `{report, checklist}`
+/// (the report falls back to `handoff_path`); a 422 there carries every problem in `problems`.
 async fn post_close(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -366,8 +353,8 @@ async fn post_close(
         .map_err(refused)?;
     if tree_job.is_some() {
         let closed = close_tree_node(&state, &id, body).await?;
-        // A report on a node that may not close yet is recorded and the node stays running: it is
-        // not a close, so there is no feed line, and the agent is told its work is done.
+        // A report on a node that may not close yet is recorded and the node stays running: not a
+        // close, so no feed line.
         if closed.closed_at.is_none() {
             let mut value = node_value(&closed)?;
             value["recorded"] = json!(true);
@@ -460,8 +447,7 @@ fn close_message(error: &crate::tree_job::close::CloseError) -> String {
 
 /// Leaves the feed line a close earns (`work_nodes::feed_line`), if any.
 ///
-/// Best effort, like the handoff `rework` record in `work_nodes::close`: the close is already
-/// committed and is the source of truth, so a feed failure is logged and never undoes it.
+/// Best effort: the close is already committed, so a feed failure is logged and never undoes it.
 async fn announce_close(pool: &sqlx::SqlitePool, node: &work_nodes::Node) {
     let root_title = if node.kind == "root" {
         node.title.clone()
@@ -550,8 +536,8 @@ struct ScopeBody {
     tool_name: Option<String>,
     #[serde(default)]
     tool_input: Value,
-    /// Who is calling, from the hook: the subagent id and its type, and whether the hook saw
-    /// subagent markers on a call with no usable id. The role policy reads them.
+    /// Who is calling, from the hook: subagent id and type, and whether markers were seen with no
+    /// usable id. The role policy reads them.
     agent_id: Option<String>,
     agent_type: Option<String>,
     #[serde(default)]
@@ -559,10 +545,9 @@ struct ScopeBody {
 }
 
 /// `POST /nodes/scope {session_id, cwd, tool_name, tool_input}`: whether the interactive session
-/// may make this edit, `{allowed: true}` or `{allowed: false, reason}`. The hook of a person's own
-/// Claude Code session asks it before a file-writing tool; the fence of an autonomous run is
-/// `node_scope::for_run` instead. Fail-open: a non-edit tool, a session bound to no running node,
-/// an unreadable `owned_paths` and any storage error all answer allowed.
+/// may make this edit, `{allowed: true}` or `{allowed: false, reason}`. Asked by the hook before a
+/// file-writing tool (an autonomous run is fenced by `node_scope::for_run`). Fail-open: a non-edit
+/// tool, an unbound session, unreadable `owned_paths` and any storage error all answer allowed.
 async fn post_scope(
     State(state): State<AppState>,
     body: Result<Json<ScopeBody>, JsonRejection>,
@@ -591,9 +576,8 @@ async fn scope_refusal(state: &AppState, body: ScopeBody) -> Option<String> {
     if !role_policy::policy(role).node_fence {
         return None;
     }
-    // A leaf and its orchestrator share the session id, so the session alone cannot say whose edit
-    // this is: the caller's own node (by the agent id the hook read) goes first, the session's
-    // newest running node is the fallback.
+    // A leaf and its orchestrator share the session id: the caller's own node (by agent id) goes
+    // first, the session's newest running node is the fallback.
     let own_node = match caller
         .agent_id
         .as_deref()
@@ -935,8 +919,8 @@ mod tests {
         assert_eq!(nodes_after, nodes_before, "a refused child opens no node");
     }
 
-    /// A node opened with a `session_id` also records it as `launching_session_id`, apart from the
-    /// `session_id` binding; one opened without a session, or with a malformed one, records none.
+    /// A node opened with a `session_id` also records it as `launching_session_id`; a missing or
+    /// malformed one records none.
     #[tokio::test]
     async fn node_open_records_the_launching_session() {
         let (app, pool) = app_and_pool().await;
@@ -1636,7 +1620,7 @@ mod tests {
         // The leaf owns core/src/a/** only; the session's newest node would have let this through.
         assert_eq!(edit(Some("a-leaf")).await, json!(false));
         assert_eq!(edit(Some("a-orch")).await, json!(true));
-        // No agent id: the old behaviour, the session's newest running node.
+        // No agent id: the session's newest running node.
         assert_eq!(edit(None).await, json!(true));
     }
 

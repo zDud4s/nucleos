@@ -16,35 +16,27 @@ import { dateKeyOf, groupByLocalDay, placementOf, type DragHandlers, type Slot }
 /**
  * The month: six weeks always, a heading row, and at most three chips a day.
  *
- * **The heading row is not decoration.** `monthMatrix` is Monday-first and the
- * grid it draws said so nowhere — seven unlabelled columns, and the only way
- * to know which one was Monday was to find today and count. That is the defect
- * this component was split out to fix, and it is why the labels come from
- * `weekdayLabels` in the reader's own locale rather than from a literal.
+ * **The heading row is not decoration.** `monthMatrix` is Monday-first, so
+ * the columns need labels; they come from `weekdayLabels` in the reader's own
+ * locale rather than from a literal.
  *
  * **Three chips and a count, because the six rows are a promise.**
- * `monthMatrix` returns six weeks even when five would do, and its own header
- * explains why: a grid that changes height as you page through the year makes
- * the whole view jump under the cursor. The cells then defeated that with an
- * unbounded list — a day with nine events grew its row and the month jumped
- * anyway, one row at a time. Capping the chips is what makes the promise the
- * arithmetic already keeps true on screen as well.
+ * `monthMatrix` returns six weeks even when five would do so the view does not
+ * jump as you page; an unbounded chip list would grow a row and defeat that.
  *
  * Pure and prop-driven — no query of its own — so the placement can be tested
  * without a daemon or a router behind it.
  */
 
-/** Three, per design §6.14 — on a window tall enough for six rows of three. */
+/** Three, on a window tall enough for six rows of three. */
 const MAX_CHIPS = 3;
 
 /**
  * The chip cap a window of this height can afford.
  *
- * The cell's height follows the window (`calendar.css`, `.calendar-day`), so that the six rows fit
- * on screen without scrolling the page, and a shorter cell holds fewer chips. Three on a tall
- * window, then two, then one; the rest is the count beside the date either way. Read through
- * `matchMedia` so a resized window re-renders, and three where there is none (jsdom), which is the
- * design's own number.
+ * The cell's height follows the window (`calendar.css`, `.calendar-day`), so a shorter cell holds
+ * fewer chips: three, then two, then one; the rest is the count beside the date. Read through
+ * `matchMedia` so a resized window re-renders; three where there is none (jsdom).
  */
 const CHIP_STEPS: readonly [query: string, cap: number][] = [
   ["(max-height: 720px)", 1],
@@ -81,9 +73,8 @@ export interface MonthGridProps {
   onSelect: (slot: Slot) => void;
   /**
    * A click (or Enter) on a day or an hour — the gesture that opens the day sheet.
-   * Called after `onSelect`. Kept apart from it because the arrow keys select too,
-   * and a sheet that opened on every arrow press would take the grid away from the
-   * keyboard one key at a time.
+   * Called after `onSelect`. Kept apart because the arrow keys select too, and a
+   * sheet opening on every arrow press would take the grid away from the keyboard.
    */
   onOpen?: (slot: Slot) => void;
   drag: DragHandlers;
@@ -141,15 +132,11 @@ export function MonthGrid({
   /**
    * The keyboard half of `role="grid"`.
    *
-   * The grid declared the role and implemented none of it: no click, no focus,
-   * no keys — a promise to assistive technology that the markup did not keep.
    * Arrow keys move a day and a week, `Home`/`End` go to the ends of the row.
    *
-   * **Clamped to the six weeks on screen**, rather than paging the month.
-   * Arrowing off the edge and having the whole grid change under you is a
-   * different gesture, and it belongs to `‹ Prev` / `Next ›` where a person can
-   * see it. The window already carries a few days of the neighbouring months,
-   * so the edges are reachable either way.
+   * **Clamped to the six weeks on screen**, rather than paging the month:
+   * changing the month belongs to `‹ Prev` / `Next ›`. The window already
+   * carries a few days of the neighbouring months, so the edges are reachable.
    */
   function onKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
     const at = days.findIndex((day) => dateKeyOf(day) === dateKeyOf(selected.day));
@@ -225,18 +212,14 @@ interface DayCellProps {
 /**
  * One day.
  *
- * **A button, not a div.** The grid used to be inert — it declared
- * `role="gridcell"` and had no click, no focus and no keyboard, which is a
- * promise to assistive technology that the markup did not keep. A cell is now
- * the control that selects its day, so the sheet below can carry the actions
- * instead of a list of every occurrence in the window.
+ * **A button, not a div:** a `role="gridcell"` must be focusable and
+ * clickable; the cell is the control that selects its day.
  *
  * **Four facts, four different shapes**, because they stack and a reader has
  * to tell which are true at once: outside the month is dimmed *ink*, a
  * non-working day is a sunken *surface*, today is a filled date *pill*, and
- * the selection is a *ring*. Two of them expressed the same way — which is
- * what an earlier draft did, dimming both the outside days and the weekends —
- * makes a Saturday in the next month indistinguishable from either.
+ * the selection is a *ring*. Two sharing one expression would make a Saturday
+ * in the next month indistinguishable from either.
  */
 function DayCell({ day, inMonth, occurrences, now, working, selected, onSelect, drag, maxChips }: DayCellProps) {
   const hours = dayHours(day);
@@ -338,21 +321,15 @@ function DayCell({ day, inMonth, occurrences, now, working, selected, onSelect, 
 /**
  * One occurrence in a month cell: the hour, then the title.
  *
- * **The hour first, and there had better be one.** The chips carried the title
- * alone, so a day with three of them was three names in no stated order at no
- * stated time — the one question a month grid is asked that it could not
- * answer. The clock comes out of `occurrence_local` as text, never through a
- * `Date`: see `clockOfStamp`.
+ * The clock comes out of `occurrence_local` as text, never through a `Date`:
+ * see `clockOfStamp`.
  *
- * A proposal is marked by tone rather than by an extra word. `shadow` is the
- * app's "deciding, not acting", which is exactly what an unapproved calendar
- * proposal is, and it means the chip does not have to spend a third of a
- * narrow cell on the label `PROPOSED`.
+ * A proposal is marked by tone rather than by an extra word: `shadow` is the
+ * app's "deciding, not acting", and the chip need not spend a third of a
+ * narrow cell on a label.
  *
- * A moved occurrence carries a mark of its own, because nothing else in the
- * app ever said so: the wire has no flag for it and `placementOf` is what
- * works it out. Knowing an event is not where its series put it is the
- * difference between "I misremembered" and "something moved this".
+ * A moved occurrence carries a mark of its own: the wire has no flag for it
+ * and `placementOf` works it out.
  */
 function Chip({ occurrence, drag }: { occurrence: EventOccurrence; drag: DragHandlers }) {
   const proposal = occurrence.source === "proposal";
@@ -402,14 +379,11 @@ function Chip({ occurrence, drag }: { occurrence: EventOccurrence; drag: DragHan
 /**
  * How far through today has already passed — absent on every other day.
  *
- * Exported because it is one of the components design §6.14 names, and tested
- * on its own. In the month it is a thin track under the date; the week draws
- * the same reading as a rule across the column (`WeekGrid`'s `NowRule`).
+ * In the month it is a thin track under the date; the week draws the same
+ * reading as a rule across the column (`WeekGrid`'s `NowRule`).
  *
- * **Not the accent.** It was, and the accent is the one brand colour — the
- * wordmark, links, the focus ring — never a state and never a reading. `info`
- * is the tone for "a fact with no verdict attached", which is precisely what
- * the time is.
+ * **Not the accent:** the accent is the one brand colour, never a state or a
+ * reading. `info` is the tone for "a fact with no verdict attached".
  */
 export function NowLine({ day, now }: { day: Date; now: Date }) {
   const fraction = nowFraction(now, day);

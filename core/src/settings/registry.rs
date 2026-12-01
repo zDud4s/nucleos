@@ -598,8 +598,7 @@ mod tests {
         );
     }
 
-    /// Ported from `machine_config`'s models door when that table was deleted. `local_engine`'s refusals
-    /// all deserialise perfectly, so a door that stopped at serde would accept the write and leave the
+    /// `local_engine`'s refusals all deserialise perfectly, so a door that stopped at serde would accept the write and leave the
     /// daemon to refuse the same document on its next start.
     #[test]
     fn the_models_document_refuses_a_local_engine_the_daemon_would_refuse_at_startup() {
@@ -644,7 +643,7 @@ mod tests {
         );
     }
 
-    /// Ported from `machine_config`'s channel door when that table was deleted: `stream_edits` is a bool
+    /// `stream_edits` is a bool
     /// or the write is refused, and absent means on.
     #[test]
     fn the_channel_document_takes_stream_edits_as_a_bool_and_absent_means_on() {
@@ -705,8 +704,7 @@ mod tests {
         .expect("channels/telegram is a registered document");
 
         let snapshot = crate::settings::global().snapshot();
-        // Contract request: the plan types `entry` as returning `&dyn Any`, but `Snapshot::entry` already
-        // returns `&Entry`. These tests use the new `entry_as::<T>` and `get_named::<T>` only.
+        // These tests use `entry_as::<T>` and `get_named::<T>` only.
         let config = snapshot
             .entry_as::<ChannelConfig>(&Scope::Machine, "channels/telegram")
             .expect("the published document is in the snapshot");

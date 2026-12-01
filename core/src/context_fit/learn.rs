@@ -1,4 +1,4 @@
-//! Closing the loop of the context-fit card (spec 2026-11-12, section 6, items 1 and 2): what the
+//! Closing the loop of the context-fit card: what the
 //! cards of past nodes say about the *next* node's context.
 //!
 //! * **Learned pointers.** Per layer, a file read outside the given set in at least
@@ -8,7 +8,7 @@
 //! * **Budget.** Per layer, the share of `split` nodes and of fits that peaked under 30% of their
 //!   ceiling suggests moving `leaf_budget` down or up. Never applied by this module.
 //!
-//! Shadow first (spec 6, criterion 10): the two `devtime_action_state` pairs
+//! Shadow first: the two `devtime_action_state` pairs
 //! (`context_fit`, `pointers`) and (`context_fit`, `budget`) default to `shadow`, where each
 //! suggestion is only logged in `devtime_shadow` and nothing reaches a node. `live` makes the
 //! pointers join a new node's list ([`with_learned`]) and the budget a `proposals` row of kind
@@ -33,7 +33,7 @@ pub const BUDGET_RULE: &str = "budget";
 /// `proposals.kind` of a live budget proposal.
 pub const BUDGET_KIND: &str = "context-fit-budget";
 
-/// Nodes that must agree before a pointer is suggested or retired (spec 6.1).
+/// Nodes that must agree before a pointer is suggested or retired.
 pub const MIN_NODES: usize = 3;
 /// Cards a layer needs before its budget is judged.
 const BUDGET_MIN_NODES: usize = 10;
@@ -41,7 +41,7 @@ const BUDGET_MIN_NODES: usize = 10;
 const SPLIT_SHARE: f64 = 0.3;
 /// Share of fits under [`SMALL_PEAK_PERCENT`] of the ceiling that proposes a larger budget.
 const SMALL_FIT_SHARE: f64 = 0.5;
-/// A fit whose peak stays under this percent of its ceiling used little of it (spec 6.2).
+/// A fit whose peak stays under this percent of its ceiling used little of it.
 const SMALL_PEAK_PERCENT: i64 = 30;
 /// The proposed budget as a percent of the current one, down and up.
 const STEP_DOWN_PERCENT: i64 = 75;

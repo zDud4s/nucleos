@@ -56,9 +56,9 @@ describe("quotaCadence", () => {
   });
 
   /**
-   * The finding this function exists for. `GET /quota` answers **200** with `source: "stored"`
-   * when the sidecar is down, so a query that only sped up on `isError` stayed at a minute through
-   * exactly the outage the plan wanted ten seconds for.
+   * `GET /quota` answers **200** with `source: "stored"` when the sidecar is down, so a query that
+   * only sped up on `isError` would stay at a minute through exactly the outage that wants ten
+   * seconds.
    */
   it("speeds up when the route fell back to the table, though the request succeeded", () => {
     const stored = report({ source: "stored", unreachable: "the quota sidecar is not running" });
@@ -75,10 +75,9 @@ describe("quotaCadence", () => {
   });
 
   /**
-   * **A rolled-over window is not by itself a reason to hurry**, and reading it as one is the bug
-   * this case exists for. On a machine that never runs Codex, the Codex 5h window is past its reset
-   * permanently: nothing a faster poll could fetch will change it, so treating it as degraded left
-   * the app on ten seconds forever and quietly deleted the minute `POLL.quota` is documented as.
+   * **A rolled-over window is not by itself a reason to hurry.** On a machine that never runs
+   * Codex, the Codex 5h window is past its reset permanently: nothing a faster poll could fetch
+   * will change it, so treating it as degraded would pin the app on ten seconds forever.
    */
   it("stays at a minute when the only stale thing is a window that rolled over", () => {
     const rolled = report({
@@ -131,10 +130,9 @@ describe("isDegraded", () => {
 /**
  * The wiring, which the cases above cannot see.
  *
- * `quotaCadence` was fully tested while `useQuota` still passed a plain `POLL.quota`: reverting the
- * option to the constant left every cadence case green, so the function existed and nothing used
- * it. Read off the query cache rather than off the source, the way `system-notify.test.tsx` does,
- * so this observes the options React Query was actually handed.
+ * Reverting the option to the constant `POLL.quota` would leave every cadence case green, so this
+ * reads the options React Query was actually handed off the query cache, the way
+ * `system-notify.test.tsx` does.
  */
 describe("useQuota", () => {
   it("hands react-query the cadence function, not a fixed interval", async () => {

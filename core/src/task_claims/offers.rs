@@ -1,5 +1,4 @@
-//! Offering a ticket to its most competent holder, and declining it (spec 2026-11-06-tickets-globais,
-//! "this ticket is yours").
+//! Offering a ticket to its most competent holder, and declining it ("this ticket is yours").
 //!
 //! An offer is not a status: an offered ticket is an `open` ticket whose `offered_to` names a holder.
 //! It is binding for interactive claimers while it is live (`assignment::check`, `OFFER_TTL_SECONDS`

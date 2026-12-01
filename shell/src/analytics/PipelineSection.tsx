@@ -9,10 +9,10 @@ import { pipelinePanel } from "./pipeline/panels";
 import "./analytics.css";
 
 /**
- * Pipeline health (spec analytics-pipeline §8): the landing queue, the gates, jobs and autopilot,
+ * Pipeline health: the landing queue, the gates, jobs and autopilot,
  * under F1's readout with the same window and project. Its own query, so a failure here never takes
  * the run analytics down, and the other way round. Within it each block fails alone: an `{error}`
- * block is a card that says so and leaves the others (D5).
+ * block is a card that says so and leaves the others.
  *
  * Same shape as F1: numbers-first cards, each a button opening its chart in the one panel under
  * them. Cards live in `pipeline/cards.ts`, panels in `pipeline/panels.tsx`.

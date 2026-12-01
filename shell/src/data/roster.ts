@@ -2,21 +2,16 @@ import type { ProjectForgets, ProjectHolds } from "./projects";
 import type { ProjectSummary } from "./system";
 
 /**
- * What the roster page has to decide before it can draw a row, kept pure so it can be argued with.
- *
- * The page's question is **"how are all of them doing"**, and with twenty-five projects the answer
- * is not a list of names — it is which ones need somebody. That is an ordering and a set of
- * readings, both of which are arithmetic, and arithmetic belongs where a test can reach it without
- * a browser.
+ * What the roster page decides before it can draw a row, kept pure so a test can reach it without
+ * a browser: an ordering (which projects need somebody) and a set of readings.
  */
 
 /**
  * What a project's folder is, in the three states the daemon can distinguish.
  *
- * **Never two.** `missing` is a folder that was named and is not there — something broke, and until
- * it is fixed nothing this project does can run. `unset` is a project nobody has pointed anywhere:
- * not broken, unfinished, and the fix is on the Autopilot page rather than on a disk. Collapsing
- * them puts a person hunting a moved folder into a settings screen, and vice versa.
+ * **Never two.** `missing` is a folder that was named and is not there (broken). `unset` is a
+ * project nobody has pointed anywhere (unfinished; the fix is on the Autopilot page). Collapsing
+ * them sends a person hunting a moved folder into a settings screen, and vice versa.
  */
 export type Folder = "ok" | "missing" | "unset";
 
@@ -29,9 +24,8 @@ export function folderOf(project: ProjectSummary): Folder {
 /**
  * What the last gate said, reduced to the four things it can mean.
  *
- * `none` is not a fourth kind of failure: `0032_run_gate.sql` spends its comment on exactly this —
- * a project with no gate command has no definition of green, so there is nothing to report and
- * saying "passed" would invent a check that never ran.
+ * `none` is not a fourth kind of failure: a project with no gate command has no definition of
+ * green, and saying "passed" would invent a check that never ran.
  */
 export type Gate = "passed" | "failed" | "errored" | "none";
 
@@ -51,11 +45,9 @@ export function gateOf(project: ProjectSummary): Gate {
 /**
  * How far up the page a project belongs.
  *
- * **The order IS the page's answer**, which is why it is fixed rather than left to whichever column
- * somebody clicked last. A roster sorted by name answers "where is X", and the sidebar already
- * answers that — alphabetically, one click away, on every page inside this area. What no other
- * surface answers is which of twenty-five projects is broken, and a table that hid that under `A`
- * for `ANSup` would be the wall of chips again with straighter edges.
+ * **The order IS the page's answer**, so it is fixed rather than left to a clicked column: the
+ * sidebar already answers "where is X" alphabetically; what no other surface answers is which
+ * project is broken.
  *
  * Five ranks, in the order somebody can act on them:
  *
@@ -66,13 +58,9 @@ export function gateOf(project: ProjectSummary): Gate {
  * 3. Everything else.
  * 4. **It is switched off**, which is nobody asking it for anything.
  *
- * **The last rank is checked first, and that is the point.** Every rank above it says *this needs
- * somebody now*, and none of them can be true of a project the owner turned off. The version this
- * replaces put a dormant project at the very top of the page for having no folder — which is not a
- * fault in something switched off, it is what switched off looks like — and pushed the one that was
- * acting, failing its gate and holding two decisions underneath it. Nothing is hidden by the move:
- * the row still carries every reading it carried before, in the same columns. Only the shouting
- * stops.
+ * **The last rank is checked first, and that is the point.** Ranks 0-2 say *this needs somebody
+ * now*, and none can be true of a project the owner turned off: a missing folder on a switched-off
+ * project is what switched off looks like, not a fault. The row still carries every reading.
  */
 export function rankOf(project: ProjectSummary): number {
   if (project.mode === "off") return 4;
@@ -85,9 +73,8 @@ export function rankOf(project: ProjectSummary): number {
 /**
  * The roster in the order the page draws it.
  *
- * Rank first, then the amount waiting descending — within "somebody must decide", the one with 736
- * decisions outstanding is not the same size of problem as the one with 2 — then the name, so the
- * order is total and a re-render never reshuffles equal rows.
+ * Rank first, then the amount waiting descending, then the name, so the order is total and a
+ * re-render never reshuffles equal rows.
  *
  * Copies rather than sorting in place: the array belongs to react-query's cache, and sorting it
  * would mutate what every other reader of that query sees.
@@ -105,20 +92,15 @@ export function inAttentionOrder(rows: ProjectSummary[]): ProjectSummary[] {
 /**
  * The line under the title: how many, and what is wrong with them.
  *
- * **It counts what the rows count.** The version this replaces counted projects with a *recorded
- * root* and called it "all with a folder", while every row beneath it probed the folder for real —
- * so the page could say "25 projects, all with a folder" above seven rows saying `folder gone`.
- * One source now answers both.
+ * **It counts what the rows count**, from the same folder probe the rows use, so the line can never
+ * say "all with a folder" above rows saying `folder gone`.
  *
- * Only non-zero facts are mentioned. "25 projects · 0 broken" makes somebody read a number to learn
- * nothing, and a page that reports its own good news gets skimmed.
+ * Only non-zero facts are mentioned: "25 projects · 0 broken" makes somebody read a number to learn
+ * nothing.
  *
- * **`rankOf` growing a fifth rank deliberately did not change this.** Off having stopped being a
- * reason to shout does not make a switched-off project's absent folder untrue, and the line and the
- * order are answering two different questions — one tallies what is out there, the other says who
- * needs somebody first. Filtering the folder counts to live projects was tried and reverted: it
- * would have made this line stop counting what the rows count, which is the one property the
- * paragraph above exists to defend. What the row says about that folder is the row's to soften.
+ * **Do not filter the folder counts to live projects.** `rankOf` ranks switched-off projects last,
+ * but this line tallies what is out there, not who needs somebody first; filtering would stop it
+ * counting what the rows count.
  */
 export function headline(rows: ProjectSummary[]): string {
   if (rows.length === 0) return "no project is registered";
@@ -146,15 +128,11 @@ export function headline(rows: ProjectSummary[]): string {
 /**
  * What a project has on record, as a phrase.
  *
- * **The checkbox is the reason this exists.** "Forget the history too" over no number is not a
- * decision somebody can take — it asks them to agree to lose an amount they cannot see. So the
- * counts come back from the daemon and are read out beside it, in the nouns the app's own screens
- * use.
+ * **The checkbox is the reason this exists.** "Forget the history too" over no number asks someone
+ * to lose an amount they cannot see, so the counts are read out beside it.
  *
- * Only non-zero facts, for the reason {@link headline} gives about itself: a phrase that walked
- * through seven zeros to reach one number would bury the number. `null` when there is genuinely
- * nothing, which is a different answer again — a project with no record has nothing to forget, and
- * the checkbox should not be offered at all.
+ * Only non-zero facts, as in {@link headline}. `null` when there is genuinely nothing: a project
+ * with no record has nothing to forget, and the checkbox should not be offered at all.
  */
 const RECORD_NOUNS: [keyof ProjectForgets, string, string][] = [
   ["runs", "run", "runs"],
@@ -176,11 +154,9 @@ export function onRecord(forgets: ProjectForgets): string | null {
 /**
  * What is still going on here, as a phrase — or `null` when the answer is nothing.
  *
- * **Read before the button is pressed, and that is the point.** The daemon refuses a removal while
- * work is in flight and writes its own sentence about it, in the past tense: *nothing was removed*.
- * This is the other moment — the control is open, the person has not pressed anything yet, and what
- * they need is why the button is off. Two sentences because they are two tenses; a shell that only
- * had the daemon's would have to let somebody press a button in order to be told they could not.
+ * **Read before the button is pressed.** The daemon refuses a removal while work is in flight and
+ * words it in the past tense (*nothing was removed*); this is the earlier moment, explaining why
+ * the button is off without making somebody press it.
  */
 export function heldBy(holds: ProjectHolds): string | null {
   const parts: string[] = [];

@@ -2,29 +2,21 @@
 //!
 //! Slot leases for the controller's execution waves.
 //!
-//! A wave's workers are local processes — they compile, write and load the machine — so they are
-//! bounded by the same slots as the daemon's own work (spec §2.1, invariant II). The controller that
-//! runs them is a Claude Code or codex session, which the daemon cannot sweep by a run or a job id.
-//! So a wave holds its slots on a LEASE, renewed by the controller and lapsed by its silence: a
-//! controller that dies mid-wave gives its slots back within `LEASE_SECONDS` and one sweep, never
-//! "when somebody notices".
+//! A wave's workers are local processes bounded by the same slots as the daemon's own work. The
+//! controller is a session the daemon cannot sweep by run id, so a wave holds its slots on a lease
+//! the controller renews; a silent controller gives them back within `LEASE_SECONDS` and one sweep.
 
 use crate::execution::concurrency::ClaimOutcome;
 use crate::execution::worktree::Owner;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-/// How long a wave's slots outlive its controller's last word.
-///
-/// Two minutes — the window `attention::HEARTBEAT_WINDOW_SECONDS` gives a person at the keyboard. A
-/// controller renewing every thirty seconds survives three missed beats; a dead one holds a machine's
-/// capacity for two minutes and one sweep at most.
+/// How long a wave's slots outlive its controller's last word; a dead controller holds capacity
+/// for this long and one sweep at most.
 pub const LEASE_SECONDS: i64 = 120;
 
-/// One spelling for every lease column and for every cutoff compared against one.
-///
-/// Fixed width, in UTC with `Z`, because the sweep compares these as TEXT: with every value the same
-/// length and the same zone, text order is time order without having to argue it.
+/// One spelling for every lease column and cutoff: fixed width, UTC with `Z`, so the sweep's TEXT
+/// comparison is a time comparison.
 pub fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
@@ -34,11 +26,7 @@ pub fn cutoff(now: DateTime<Utc>) -> String {
     stamp(now - chrono::Duration::seconds(LEASE_SECONDS))
 }
 
-/// The most workers one wave may ask for.
-///
-/// Four, because the planner emits at most four units (`.claude/skills/planner/SKILL.md:136`) and a
-/// wave never needs more workers than it has units. Above it is a caller's bug, refused at the
-/// route, rather than trimmed into a grant nobody asked for.
+/// The most workers one wave may ask for; more is a caller bug, refused at the route.
 pub const MAX_WORKERS: i64 = 4;
 
 /// What a grant came to.
@@ -57,14 +45,8 @@ pub struct Grant {
 
 /// Seats up to `workers` workers for a wave in `project_id`, one slot each.
 ///
-/// Sweeps first. A lapsed wave's slots are the likeliest thing between this request and room, and
-/// the job tick that would otherwise free them runs every thirty seconds at best — and not at all
-/// under the kill switch, or while a gate holds it.
-///
-/// Worker by worker through `concurrency::claim`, so each seat is taken on the primary key like any
-/// other slot, and the first refusal ends the grant: a wave of three that fits two runs as two.
-/// A database error halfway leaves the seats already taken under a fresh lease, which nobody will
-/// renew; they come back within `LEASE_SECONDS` and one sweep, like any silent controller's.
+/// Sweeps first, then claims worker by worker; the first refusal ends the grant. A database
+/// error halfway leaves the seats taken under a lease nobody renews, so they lapse by sweep.
 pub async fn grant(
     pool: &SqlitePool,
     project_id: &str,
@@ -131,9 +113,8 @@ pub enum Renewal {
 
 /// Extends a wave's lease by another `LEASE_SECONDS` from `now`.
 ///
-/// A lease past its time is NOT renewed back to life, even when no sweep has taken its slots yet:
-/// whether one has is a race the controller cannot see, and a slot the sweep freed may already be
-/// somebody else's. So it is released here, and the controller is told.
+/// A lapsed lease is NOT revived, even if no sweep has taken its slots yet: it is released here
+/// and the controller told.
 pub async fn renew(pool: &SqlitePool, wave_id: i64, now: DateTime<Utc>) -> sqlx::Result<Renewal> {
     let renewed = sqlx::query(
         "UPDATE waves SET renewed_at = ?
@@ -155,9 +136,7 @@ pub async fn renew(pool: &SqlitePool, wave_id: i64, now: DateTime<Utc>) -> sqlx:
 }
 
 /// Gives every slot a wave holds back, and marks it released. `false` when there is no such wave.
-///
-/// Idempotent — a controller's cleanup runs on every ending, and some endings run it twice. The
-/// first release's instant is kept.
+/// Idempotent; the first release's instant is kept.
 pub async fn release(pool: &SqlitePool, wave_id: i64, now: DateTime<Utc>) -> sqlx::Result<bool> {
     let known = sqlx::query("UPDATE waves SET released_at = COALESCE(released_at, ?) WHERE id = ?")
         .bind(stamp(now))
@@ -231,8 +210,7 @@ mod tests {
     }
 
     /// A wave gets what fits and is told which wall stopped it, never more than the project's
-    /// ceiling. That is invariant (II) for a wave: `fast` buys concurrency the machine has, and
-    /// never creates it.
+    /// ceiling: `fast` buys concurrency the machine has, and never creates it.
     #[tokio::test]
     async fn a_wave_is_granted_what_fits_and_told_which_wall_stopped_it() {
         let pool = test_pool().await;
