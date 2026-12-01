@@ -671,6 +671,8 @@ mod tests {
         let body = json!({
             "id": TREE,
             "goal": "Ship it",
+            "title": "Ship it",
+            "purpose": "Gets the feature shipped so people can use it.",
             "feature_branch": "feat/pending-refused",
             "project_root": path.to_string_lossy().replace('\\', "/"),
             "project_id": "project-0",

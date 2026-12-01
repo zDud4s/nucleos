@@ -76,6 +76,18 @@ impl DecisionKind {
         })
     }
 
+    /// The text [`DecisionKind::parse`] reads back.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GovernanceFile => "governance_file",
+            Self::WidenPaths => "widen_paths",
+            Self::BudgetRaise => "budget_raise",
+            Self::TicketOwnership => "ticket_ownership",
+            Self::StalledAfterDecisionRun => "stalled_after_decision_run",
+            Self::Ordinary => "ordinary",
+        }
+    }
+
     /// PURE: whether only the owner may answer this kind. See [`is_owner_only`].
     pub fn is_owner_only(self) -> bool {
         !matches!(self, Self::Ordinary)

@@ -24,7 +24,7 @@ use crate::governance::autopilot::{self, ActivationError, Mode, ProjectSummary, 
 use crate::governance::budget;
 use crate::governance::shadow::{self, ClassTally, ShadowDecision};
 use crate::health;
-use crate::hooks::{posttooluse_outcome, pretooluse_decision};
+use crate::hooks::posttooluse_outcome;
 use crate::inspect;
 use crate::notify_policy;
 use crate::presets;
@@ -72,6 +72,8 @@ mod tasks;
 mod tasks_session;
 mod team;
 mod themes;
+mod tree_diff;
+mod tree_overview;
 mod tuner_changes;
 mod workflow_params;
 mod workflows;
@@ -146,6 +148,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(chats::routes())
         .merge(commands::routes())
         .merge(context_fit::routes())
+        .merge(tree_diff::routes())
         .merge(email::routes())
         .merge(files::routes())
         .merge(fleet::routes())
@@ -176,10 +179,12 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::route_index::routes())
         .merge(team::routes())
         .merge(themes::routes())
+        .merge(tree_overview::routes())
         .merge(crate::tree_job::http::routes())
         .merge(crate::tree_job::open::routes())
         .merge(crate::spec_backlog::http::routes())
         .merge(crate::tree_cost::http::routes())
+        .merge(crate::tree_journal::http::routes())
         .merge(crate::conductor::http::routes())
         .merge(workflows::routes())
         // While the daemon drains for an update, the routes that start work answer 503
@@ -1090,6 +1095,13 @@ mod tests {
             "a human's own order carries its approval and queues at once"
         );
 
+        // The resolver's bookkeeping shows in both reads, the listing included.
+        sqlx::query("UPDATE vcs_requests SET resolution_attempts = 2 WHERE id = ?")
+            .bind(ticket.id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
         let fetched = app
             .clone()
             .oneshot(
@@ -1101,6 +1113,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fetched.status(), StatusCode::OK);
+        let detail: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(fetched.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(detail["status"], "queued");
+        assert!(detail["resolution_run_id"].is_null());
+        assert_eq!(detail["resolution_attempts"], 2);
 
         // The listing exists to answer a different question from the ticket — "what is this queue
         // doing", not "how did mine end" — so what it must carry is the operation and the project.
@@ -1128,6 +1149,7 @@ mod tests {
         assert_eq!(summaries[0].project_id, "alpha");
         assert_eq!(summaries[0].origin, "human");
         assert_eq!(summaries[0].status, "queued");
+        assert_eq!(summaries[0].resolution_attempts, 2);
 
         // `wait_for` answering `RowNotFound` is covered in `vcs.rs`; that it becomes a 404 rather
         // than a 500 is this layer's own translation, and nothing else exercises it.
@@ -21015,6 +21037,9 @@ mod tests {
                 steerable: false,
                 permission_mode: None,
                 account_choice: None,
+                phase: None,
+                engine: None,
+                parent_run_id: None,
             },
         )
         .await
@@ -26742,9 +26767,9 @@ mod tests {
         api_token_request(state.clone(), "POST", uri, "test-token", body).await
     }
 
-    /// `GET /analytics/devtime/actions`: one entry per configured pair (the defaults: inject D3 and
-    /// D6, propose F1 and F2), a pair with no row in shadow, a stored row's mode and owner shown, and
-    /// a zeroed report (never a 500) for a pair without decisions.
+    /// `GET /analytics/devtime/actions`: one entry per configured pair (here the default config's), a
+    /// pair with no row in shadow, a stored row's mode and owner shown, and a zeroed report (never a
+    /// 500) for a pair without decisions.
     #[tokio::test]
     async fn analytics_devtime_actions_lists_every_pair_with_its_state_and_report() {
         // The route reads the `devtime` document from the settings snapshot: own it, empty, so the
@@ -26769,16 +26794,21 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(
-            keys,
-            [
-                ("inject", "D3"),
-                ("inject", "D6"),
-                ("propose", "F1"),
-                ("propose", "F2")
-            ],
-            "{body}"
+        // No stored document, so the route reads the default config: map order (inject, then
+        // propose), rule ids in configured order.
+        let cfg = crate::config::DevtimeConfig::default();
+        let expected: Vec<_> = cfg
+            .actions
+            .pairs
+            .iter()
+            .flat_map(|(action, rules)| rules.iter().map(move |r| (action.as_str(), r.as_str())))
+            .collect();
+        // Non-empty, and the two pairs read by index below come first.
+        assert!(
+            expected.starts_with(&[("inject", "D3"), ("inject", "D6")]),
+            "{expected:?}"
         );
+        assert_eq!(keys, expected, "{body}");
         assert_eq!(pairs[0]["mode"], "live", "{body}");
         assert_eq!(pairs[0]["changed_by"], "owner", "{body}");
         assert_eq!(pairs[0]["since"], "2026-10-01T00:00:00.000Z", "{body}");

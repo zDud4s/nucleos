@@ -96,6 +96,9 @@ const WRITERS: { name: string; position: number }[] = [
 
 const FORWARDED: Record<string, Record<string, string[]>> = {
   "feed.rs": { kind: [] },
+  // `append` here writes a tree-journal row (its own table and kinds), not a feed line; a call that
+  // has fewer than four arguments reads as an empty one.
+  "tree_journal/mod.rs": { "": [] },
   "execution/job/spawn.rs": { kind: [] },
   "integrations/notify.rs": { kind: [] },
   "execution/runner/auth_watch.rs": {
@@ -210,6 +213,8 @@ function writtenFeedKinds(): { kinds: Set<string>; files: number; unresolved: st
         if (/fn\s+$/.test(body.slice(Math.max(0, match.index! - 8), match.index!))) continue;
         // `entries::append` writes a central context entry (memory/decision), not a feed line.
         if (body.slice(Math.max(0, match.index! - 9), match.index!) === "entries::") continue;
+        // `tree_journal::append` writes a tree-journal row (its own table and kinds), not a feed line.
+        if (body.slice(Math.max(0, match.index! - 14), match.index!) === "tree_journal::") continue;
         const argument = argumentAt(body, open, writer.position);
         if (argument === null) continue;
         if (argument.startsWith('"')) {

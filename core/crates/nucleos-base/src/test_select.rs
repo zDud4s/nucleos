@@ -1,5 +1,5 @@
 //! Which groups of a project's test map a set of changed paths activates — spec
-//! `.ai/specs/2026-10-05-selecao-de-testes-design.md` §3.2.
+//! `<state_dir>/specs/2026-10-05-selecao-de-testes-design.md` §3.2.
 //!
 //! [`select`] is pure: the map and the paths in, the units out. The one question that needs the
 //! filesystem — which paths are safe to hand a test runner as arguments — is [`vet`], which the

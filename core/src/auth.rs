@@ -185,6 +185,14 @@ const ASK_WAIT_ROUTE: &str = "/hooks/ask-wait";
 /// now completing the loop instead of opening it.
 const POSTTOOLUSE_ROUTE: &str = "/hooks/posttooluse";
 
+/// The engine-neutral twin of `HOOK_ROUTE`: an engine adapter asks the node gate about one tool
+/// call of its own run. Granted to a run key for exactly the reason `HOOK_ROUTE` is.
+const NODE_GATE_ROUTE: &str = "/hooks/node-gate";
+
+/// The engine-neutral twin of `POSTTOOLUSE_ROUTE`: the outcome of that same call, which also taints
+/// the run when the call read third-party text. Never a decision.
+const NODE_GATE_POST_ROUTE: &str = "/hooks/node-gate-post";
+
 /// The fourth door of the same tool call: it waits for machine capacity AFTER the gate allowed the
 /// call. It never decides anything, and the hook side fails open — a daemon that does not answer
 /// lets the command run.
@@ -605,6 +613,8 @@ fn grants(scope: &Scope, method: &Method, path: &str, target: Target) -> bool {
                 && (path == HOOK_ROUTE
                     || path == ASK_WAIT_ROUTE
                     || path == POSTTOOLUSE_ROUTE
+                    || path == NODE_GATE_ROUTE
+                    || path == NODE_GATE_POST_ROUTE
                     || path == ADMIT_ROUTE
                     || path == FINDING_ROUTE
                     || path == VERIFY_ROUTE
@@ -758,6 +768,7 @@ const REMOTE_DENIED_SEGMENTS: &[&str] = &[
     "daemon",
     "fs",
     "hooks",
+    "journal",
     "machine",
     "models",
     "nodes",
@@ -798,6 +809,7 @@ const REMOTE_OWNER_SEGMENTS: &[&str] = &[
     "remote",
     "channels",
     "browser",
+    "journal",
 ];
 
 /// First path segments no device reaches at any level, owner included, each with the reason. An
@@ -888,6 +900,8 @@ use chat_door::{
     chat_browser_agent_admits, owner_tab_admits, owner_tab_route,
 };
 use scoped_routes::{COUNCIL_ROUTES, TEAM_ROUTES};
+mod vcs_door;
+use vcs_door::{VCS_DOOR_BODY_LIMIT, VCS_REQUESTS_ROUTE, VCS_TICKET_ROUTE, vcs_tree_run_admits};
 
 fn is_param(segment: &str) -> bool {
     segment.starts_with('{') && segment.ends_with('}')
@@ -1442,6 +1456,34 @@ pub async fn require_token(
         allowed =
             tree_run_admits(&state.pool, &scope, req.method(), matched, req.uri().path()).await;
     }
+    // The tree-run vcs door: a tree node's run key queues a merge of its own branch and reads its
+    // own tickets. `POST /vcs/requests` is decided by the body, so it is read and put back.
+    if !allowed
+        && device.is_none()
+        && matches!(scope, Scope::Run(_))
+        && route
+            .as_deref()
+            .is_some_and(|r| r == VCS_REQUESTS_ROUTE || r == VCS_TICKET_ROUTE)
+    {
+        let (parts, body) = req.into_parts();
+        let bytes = match axum::body::to_bytes(body, VCS_DOOR_BODY_LIMIT).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(?scope, %error, "refused a vcs request whose body could not be read");
+                return Err(StatusCode::FORBIDDEN);
+            }
+        };
+        allowed = vcs_tree_run_admits(
+            &state.pool,
+            &scope,
+            &parts.method,
+            route.as_deref().unwrap_or_default(),
+            parts.uri.path(),
+            &bytes,
+        )
+        .await;
+        req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    }
     // The chat-browser door: a chat turn's run key on the session routes, for its own sessions.
     if !allowed
         && matches!(scope, Scope::Run(_))
@@ -1675,6 +1717,8 @@ mod tests {
             .route(HOOK_ROUTE, post(|| async { "decided" }))
             .route(ASK_WAIT_ROUTE, post(|| async { "waited" }))
             .route(POSTTOOLUSE_ROUTE, post(|| async { "recorded" }))
+            .route(NODE_GATE_ROUTE, post(|| async { "gated" }))
+            .route(NODE_GATE_POST_ROUTE, post(|| async { "gated-post" }))
             .route(FINDING_ROUTE, post(|| async { "noted" }))
             .route("/proposals/{id}/approve", post(|| async {}))
             .route("/worktrees/{run_id}/release", post(|| async {}))
@@ -1953,6 +1997,8 @@ mod tests {
         ("GET", "/fs/dirs"),
         ("POST", "/channels/{channel}/pairing"),
         ("GET", "/browser/sessions/{id}/live"),
+        ("GET", "/journal/briefing"),
+        ("POST", "/journal/seen"),
         ("POST", "/remote/pairing-codes"),
         ("GET", "/remote/devices"),
         ("DELETE", "/remote/devices/{id}"),
@@ -3530,6 +3576,169 @@ mod tests {
             status_with_json(&app, "POST", "/trees/no-such-tree/branch_start", &key).await,
             StatusCode::FORBIDDEN,
             "a tree that does not exist"
+        );
+    }
+
+    async fn seed_run_worktree(state: &AppState, run: i64, project: &str, branch: &str) {
+        sqlx::query(
+            "INSERT INTO worktrees (owner_kind, owner_id, project_id, project_root, path, branch,
+                                    created_at)
+             VALUES ('run', ?, ?, 'C:/p', 'C:/p/wt', ?, '2026-01-01T00:00:00Z')",
+        )
+        .bind(run)
+        .bind(project)
+        .bind(branch)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_vcs_ticket(state: &AppState, run: i64) -> i64 {
+        sqlx::query(
+            "INSERT INTO vcs_requests (op, args, project_id, project_root, origin, run_id, status,
+                                       created_at)
+             VALUES ('merge', '{}', 'p', 'C:/p', 'run', ?, 'queued', '2026-01-01T00:00:00Z')",
+        )
+        .bind(run)
+        .execute(&state.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid()
+    }
+
+    async fn post_vcs(app: &Router, key: &str, body: serde_json::Value) -> StatusCode {
+        app.clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/vcs/requests")
+                    .header("Authorization", format!("Bearer {key}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// A tree node's run key queues a merge of its OWN worktree branch and nothing else.
+    #[tokio::test]
+    async fn tree_run_key_may_queue_a_merge_of_its_own_branch_only() {
+        let state = test_state("owner-token").await;
+        let app = protected_router(state.clone());
+        seed_tree(&state, "tree-x", "root-x").await;
+        let (id, key) = running_run_with_token(&state).await;
+        seed_tree_node(&state, "leaf-x", "root-x", Some("tree-x"), Some(id)).await;
+        seed_run_worktree(&state, id, "p", "tree/x/leaf").await;
+        let merge = |project: &str, source: &str| {
+            serde_json::json!({
+                "project_id": project,
+                "operation": { "op": "merge", "source": source, "target": "master" },
+            })
+        };
+
+        assert_eq!(
+            post_vcs(&app, &key, merge("p", "tree/x/leaf")).await,
+            StatusCode::OK,
+            "its own branch"
+        );
+        assert_eq!(
+            post_vcs(&app, &key, merge("p", "tree/y/other")).await,
+            StatusCode::FORBIDDEN,
+            "another branch"
+        );
+        assert_eq!(
+            post_vcs(&app, &key, merge("q", "tree/x/leaf")).await,
+            StatusCode::FORBIDDEN,
+            "another project"
+        );
+        for operation in [
+            serde_json::json!({ "op": "push", "remote": "origin", "branch": "tree/x/leaf" }),
+            serde_json::json!({ "op": "branch-delete", "branch": "tree/x/leaf" }),
+            serde_json::json!({ "op": "rebase", "branch": "tree/x/leaf", "onto": "master" }),
+        ] {
+            assert_eq!(
+                post_vcs(
+                    &app,
+                    &key,
+                    serde_json::json!({ "project_id": "p", "operation": operation })
+                )
+                .await,
+                StatusCode::FORBIDDEN,
+                "an operation other than merge"
+            );
+        }
+        assert_eq!(
+            post_vcs(&app, &key, serde_json::json!("not an object")).await,
+            StatusCode::FORBIDDEN,
+            "a malformed body"
+        );
+        assert_eq!(
+            status_with_json(&app, "POST", "/vcs/requests/7/approve", &key).await,
+            StatusCode::FORBIDDEN,
+            "another vcs route"
+        );
+    }
+
+    /// A plain run (bound to no node) and a node whose worktree is gone get nothing; a tree node
+    /// reads only the tickets its own run submitted.
+    #[tokio::test]
+    async fn vcs_door_needs_a_node_binding_and_a_live_worktree_and_reads_own_tickets_only() {
+        let state = test_state("owner-token").await;
+        let app = protected_router(state.clone());
+        seed_tree(&state, "tree-x", "root-x").await;
+        let (loose, loose_key) = running_run_with_token(&state).await;
+        seed_run_worktree(&state, loose, "p", "feat/loose").await;
+        let body = serde_json::json!({
+            "project_id": "p",
+            "operation": { "op": "merge", "source": "feat/loose", "target": "master" },
+        });
+        assert_eq!(
+            post_vcs(&app, &loose_key, body.clone()).await,
+            StatusCode::FORBIDDEN,
+            "a run bound to no node"
+        );
+
+        let (id, key) = running_run_with_token(&state).await;
+        seed_tree_node(&state, "leaf-x", "root-x", Some("tree-x"), Some(id)).await;
+        seed_run_worktree(&state, id, "p", "tree/x/leaf").await;
+        sqlx::query("UPDATE worktrees SET removed_at = '2026-01-02T00:00:00Z' WHERE owner_id = ?")
+            .bind(id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let removed = serde_json::json!({
+            "project_id": "p",
+            "operation": { "op": "merge", "source": "tree/x/leaf", "target": "master" },
+        });
+        assert_eq!(
+            post_vcs(&app, &key, removed).await,
+            StatusCode::FORBIDDEN,
+            "a removed worktree"
+        );
+
+        let own = seed_vcs_ticket(&state, id).await;
+        let foreign = seed_vcs_ticket(&state, loose).await;
+        assert_eq!(
+            status_with_json(&app, "GET", &format!("/vcs/requests/{own}"), &key).await,
+            StatusCode::OK,
+            "its own ticket"
+        );
+        assert_eq!(
+            status_with_json(&app, "GET", &format!("/vcs/requests/{foreign}"), &key).await,
+            StatusCode::FORBIDDEN,
+            "another run's ticket"
+        );
+        assert_eq!(
+            status_with_json(&app, "GET", &format!("/vcs/requests/{own}"), &loose_key).await,
+            StatusCode::FORBIDDEN,
+            "a run bound to no node"
+        );
+        assert_eq!(
+            status_with_json(&app, "GET", &format!("/vcs/requests/{own}/wait"), &key).await,
+            StatusCode::FORBIDDEN,
+            "the wait route stays closed"
         );
     }
 
@@ -5256,6 +5465,30 @@ mod tests {
                     .any(|(_, mapped, path)| mapped == method && path == pattern),
                 "{method} {pattern} is reachable by a department and no tool it holds calls it — \
                  either the tool list is short or the route table is long"
+            );
+        }
+    }
+
+    /// The node gate pair is reachable with a run key, and with nothing narrower than the legacy
+    /// pair it mirrors: a run asks about, and reports on, its own tool calls.
+    #[tokio::test]
+    async fn a_run_key_reaches_the_node_gate_routes() {
+        let state = test_state("control-token").await;
+        let (_, run_token) = running_run_with_token(&state).await;
+        let app = protected_router(state);
+
+        for route in [NODE_GATE_ROUTE, NODE_GATE_POST_ROUTE] {
+            assert_eq!(
+                status_of(&app, "POST", route, &run_token).await,
+                StatusCode::OK,
+                "a run must reach {route} with its own key"
+            );
+            assert!(permits(&Scope::Run(1), &Method::POST, route));
+            assert!(!permits(&Scope::Run(1), &Method::GET, route));
+            assert_eq!(
+                status_of(&app, "POST", route, "not-a-key").await,
+                StatusCode::UNAUTHORIZED,
+                "{route} still needs a token"
             );
         }
     }

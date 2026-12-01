@@ -1,91 +1,104 @@
-//! The tree journal: an append-only, timestamped log per tree and branch (spec 2026-11-28 diario
-//! das arvores, sections 4.1, 4.3, 4.5 and 5(e)(f); migration 0353).
+//! The tree journal: an append-only, timestamped log per tree and branch, plus the owner's
+//! briefing built from it (migration 0356).
 //!
-//! This module owns the SQL of `tree_journal`, `journal_last_visit` and `journal_briefings` and
-//! nothing else: callers decide what to record and when. Rows are only inserted, never updated, and
-//! die with their `tree_jobs` row (`ON DELETE CASCADE`).
+//! This module owns the SQL of `tree_journal`, `journal_last_visit` and `briefing_snapshots`.
+//! Callers decide what to record and when. Rows are only inserted, never updated, and die with
+//! their `tree_jobs` row (`ON DELETE CASCADE`; nothing prunes `tree_jobs` today).
 //!
-//! API (kept small and stable):
-//! - [`append`]: insert one entry, assigning the next `seq` of the tree.
+//! API (small and stable):
+//! - [`append`]: insert one daemon fact, assigning the next `seq` of the tree.
+//! - [`append_agent`]: insert an agent entry after [`validate_agent_entry`] and the per-node cap.
 //! - [`list_tree`] / [`list_branch`]: entries in `seq` order.
-//! - [`count_node_kind`] / [`count_node_agent_entries`]: entries one node wrote (the per-node cap).
-//! - [`last_visit`] / [`set_last_visit`]: the single global last-visit mark.
-//! - [`save_snapshot`] / [`load_snapshot`] / [`list_snapshots`]: stored briefings.
+//! - [`last_visit`] / [`mark_seen`]: the single global last-visit mark; the first Seen wins.
+//! - [`save_snapshot`] / [`load_snapshot`] / [`find_snapshot`]: stored briefings.
+//! - [`briefing`]: the deterministic briefing builder (no LLM); [`http`]: the routes.
+//!
+//! All SQL here is literal text: no `format!`-built statements.
 
-use chrono::{DateTime, Utc};
+pub mod briefing;
+pub mod facts_runs;
+pub mod http;
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Serialize;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
 /// Longest text of an agent-written entry, and of each owner-summary field, in characters.
 pub const TEXT_MAX: usize = 300;
-/// Suggested cap of agent-written entries (`tentei`, `falhou`, `decidi`, `nota`) per node.
+/// Most agent-written entries (`tried`, `failed`, `decided`, `note`) one node may write.
 pub const NODE_LOG_CAP: i64 = 50;
 
-/// The closed vocabulary of entry kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// The closed vocabulary of entry kinds. The stored and wire name is the snake_case of the variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     // Written by agents through `node_update`'s `log`.
-    Tentei,
-    Falhou,
-    Decidi,
-    Nota,
+    Tried,
+    Failed,
+    Decided,
+    Note,
+    /// The closing line of a node.
+    Close,
     // Written by the daemon.
-    Launch,
-    BranchStart,
-    RunOpen,
-    RunClose,
+    Launched,
+    BranchStarted,
+    RunOpened,
+    RunClosed,
     Gate,
     Park,
+    Unpark,
     DecisionAsked,
     DecisionAnswered,
     WidenPaths,
     Brake,
     Merge,
     Abandon,
-    Fecho,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 17] = [
-        Kind::Tentei,
-        Kind::Falhou,
-        Kind::Decidi,
-        Kind::Nota,
-        Kind::Launch,
-        Kind::BranchStart,
-        Kind::RunOpen,
-        Kind::RunClose,
+    pub const ALL: [Kind; 18] = [
+        Kind::Tried,
+        Kind::Failed,
+        Kind::Decided,
+        Kind::Note,
+        Kind::Close,
+        Kind::Launched,
+        Kind::BranchStarted,
+        Kind::RunOpened,
+        Kind::RunClosed,
         Kind::Gate,
         Kind::Park,
+        Kind::Unpark,
         Kind::DecisionAsked,
         Kind::DecisionAnswered,
         Kind::WidenPaths,
         Kind::Brake,
         Kind::Merge,
         Kind::Abandon,
-        Kind::Fecho,
     ];
 
     /// The stored name.
     pub fn as_str(self) -> &'static str {
         match self {
-            Kind::Tentei => "tentei",
-            Kind::Falhou => "falhou",
-            Kind::Decidi => "decidi",
-            Kind::Nota => "nota",
-            Kind::Launch => "launch",
-            Kind::BranchStart => "branch_start",
-            Kind::RunOpen => "run_open",
-            Kind::RunClose => "run_close",
+            Kind::Tried => "tried",
+            Kind::Failed => "failed",
+            Kind::Decided => "decided",
+            Kind::Note => "note",
+            Kind::Close => "close",
+            Kind::Launched => "launched",
+            Kind::BranchStarted => "branch_started",
+            Kind::RunOpened => "run_opened",
+            Kind::RunClosed => "run_closed",
             Kind::Gate => "gate",
             Kind::Park => "park",
+            Kind::Unpark => "unpark",
             Kind::DecisionAsked => "decision_asked",
             Kind::DecisionAnswered => "decision_answered",
             Kind::WidenPaths => "widen_paths",
             Kind::Brake => "brake",
             Kind::Merge => "merge",
             Kind::Abandon => "abandon",
-            Kind::Fecho => "fecho",
         }
     }
 
@@ -94,17 +107,91 @@ impl Kind {
         Kind::ALL.into_iter().find(|k| k.as_str() == s)
     }
 
-    /// True for the four kinds an agent may write (`tentei`, `falhou`, `decidi`, `nota`).
+    /// True for the four kinds an agent may write: tried, failed, decided, note.
     pub fn is_agent(self) -> bool {
         matches!(
             self,
-            Kind::Tentei | Kind::Falhou | Kind::Decidi | Kind::Nota
+            Kind::Tried | Kind::Failed | Kind::Decided | Kind::Note
         )
     }
 }
 
+/// Why an agent entry or an owner sentence was refused. Nothing is ever truncated to fit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidationError {
+    /// The kind is not in the vocabulary at all.
+    UnknownKind(String),
+    /// The kind exists but only the daemon writes it.
+    NotAgentKind(Kind),
+    Empty {
+        field: &'static str,
+    },
+    /// `len` characters were given; the limit is [`TEXT_MAX`].
+    TooLong {
+        field: &'static str,
+        len: usize,
+    },
+    /// The node already wrote [`NODE_LOG_CAP`] entries.
+    CapReached,
+}
+
+impl std::fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ValidationError::UnknownKind(k) => write!(
+                f,
+                "unknown journal kind {k:?}; an agent may write tried, failed, decided or note"
+            ),
+            ValidationError::NotAgentKind(k) => write!(
+                f,
+                "kind {:?} is written by the daemon; an agent may write tried, failed, decided or note",
+                k.as_str()
+            ),
+            ValidationError::Empty { field } => write!(f, "{field} must not be empty"),
+            ValidationError::TooLong { field, len } => write!(
+                f,
+                "{field} is {len} characters; the limit is {TEXT_MAX} characters. Shorten it and send it again"
+            ),
+            ValidationError::CapReached => write!(
+                f,
+                "this node already wrote {NODE_LOG_CAP} journal entries, which is the limit per node"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
+fn check_text(field: &'static str, text: &str) -> Result<(), ValidationError> {
+    if text.trim().is_empty() {
+        return Err(ValidationError::Empty { field });
+    }
+    let len = text.chars().count();
+    if len > TEXT_MAX {
+        return Err(ValidationError::TooLong { field, len });
+    }
+    Ok(())
+}
+
+/// Checks an agent-submitted entry: the kind must be one of tried/failed/decided/note and the text
+/// at most [`TEXT_MAX`] characters. Returns the parsed kind; never shortens the text.
+pub fn validate_agent_entry(kind: &str, text: &str) -> Result<Kind, ValidationError> {
+    let parsed = Kind::parse(kind).ok_or_else(|| ValidationError::UnknownKind(kind.to_owned()))?;
+    if !parsed.is_agent() {
+        return Err(ValidationError::NotAgentKind(parsed));
+    }
+    check_text("text", text)?;
+    Ok(parsed)
+}
+
+/// Checks one owner sentence (`purpose`, `what_it_did`, `what_changes_for_you`): not empty and at
+/// most [`TEXT_MAX`] characters.
+pub fn validate_owner_field(field: &'static str, text: &str) -> Result<(), ValidationError> {
+    check_text(field, text)
+}
+
 /// One stored journal entry.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Entry {
     pub id: i64,
     pub tree_job_id: String,
@@ -116,6 +203,18 @@ pub struct Entry {
     pub author: String,
     pub text: String,
     pub payload: Option<Value>,
+}
+
+/// A fact to append. `node_id` is `None` for what belongs to the branch rather than a node.
+#[derive(Debug, Clone, Copy)]
+pub struct Fact<'a> {
+    pub tree_job_id: &'a str,
+    pub branch: &'a str,
+    pub node_id: Option<&'a str>,
+    pub kind: Kind,
+    pub author: &'a str,
+    pub text: &'a str,
+    pub payload: Option<&'a Value>,
 }
 
 type Row = (
@@ -131,8 +230,6 @@ type Row = (
     Option<String>,
 );
 
-const COLUMNS: &str = "id, tree_job_id, branch, node_id, seq, at, kind, author, text, payload";
-
 fn decode(e: impl std::error::Error + Send + Sync + 'static) -> sqlx::Error {
     sqlx::Error::Decode(Box::new(e))
 }
@@ -141,6 +238,11 @@ fn parse_time(s: &str) -> sqlx::Result<DateTime<Utc>> {
     Ok(DateTime::parse_from_rfc3339(s)
         .map_err(decode)?
         .with_timezone(&Utc))
+}
+
+/// The one stored form of a timestamp: RFC 3339, UTC, milliseconds.
+pub fn fmt_time(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn entry_from(r: Row) -> sqlx::Result<Entry> {
@@ -163,46 +265,89 @@ fn entry_from(r: Row) -> sqlx::Result<Entry> {
     })
 }
 
-/// Appends one entry stamped now and returns it. `seq` is the next number of the tree, taken in the
-/// same statement as the insert; a lost race on it trips the `(tree_job_id, seq)` unique index
-/// rather than duplicating. The text is stored as given: length rules belong to the caller.
-#[allow(clippy::too_many_arguments)]
-pub async fn append(
-    pool: &SqlitePool,
-    tree_job_id: &str,
-    branch: &str,
-    node_id: Option<&str>,
-    kind: Kind,
-    author: &str,
-    text: &str,
-    payload: Option<&Value>,
-) -> sqlx::Result<Entry> {
-    let payload = payload.map(Value::to_string);
-    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+/// Appends one fact stamped now and returns it. `seq` is the next number of the tree, taken in the
+/// same statement as the insert; a lost race trips the `(tree_job_id, seq)` unique index rather
+/// than duplicating. The text is stored as given: length rules are [`validate_agent_entry`]'s.
+pub async fn append(pool: &SqlitePool, fact: Fact<'_>) -> sqlx::Result<Entry> {
+    let row: Row = sqlx::query_as(
         "INSERT INTO tree_journal (tree_job_id, branch, node_id, seq, at, kind, author, text, payload) \
          VALUES (?1, ?2, ?3, \
            (SELECT COALESCE(MAX(seq), 0) + 1 FROM tree_journal WHERE tree_job_id = ?1), \
            ?4, ?5, ?6, ?7, ?8) \
-         RETURNING {COLUMNS}"
-    )))
-    .bind(tree_job_id)
-    .bind(branch)
-    .bind(node_id)
-    .bind(Utc::now().to_rfc3339())
-    .bind(kind.as_str())
-    .bind(author)
-    .bind(text)
-    .bind(payload)
+         RETURNING id, tree_job_id, branch, node_id, seq, at, kind, author, text, payload",
+    )
+    .bind(fact.tree_job_id)
+    .bind(fact.branch)
+    .bind(fact.node_id)
+    .bind(fmt_time(Utc::now()))
+    .bind(fact.kind.as_str())
+    .bind(fact.author)
+    .bind(fact.text)
+    .bind(fact.payload.map(Value::to_string))
     .fetch_one(pool)
     .await?;
     entry_from(row)
 }
 
+/// What [`append_agent`] can fail with.
+#[derive(Debug)]
+pub enum AppendError {
+    Invalid(ValidationError),
+    Db(sqlx::Error),
+}
+
+impl std::fmt::Display for AppendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AppendError::Invalid(e) => e.fmt(f),
+            AppendError::Db(e) => write!(f, "journal write failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for AppendError {}
+
+impl From<sqlx::Error> for AppendError {
+    fn from(e: sqlx::Error) -> Self {
+        AppendError::Db(e)
+    }
+}
+
+/// Appends an agent entry: validates the kind and text, refuses past [`NODE_LOG_CAP`] entries for
+/// the node, then appends. Nothing is shortened.
+pub async fn append_agent(
+    pool: &SqlitePool,
+    tree_job_id: &str,
+    branch: &str,
+    node_id: &str,
+    kind: &str,
+    text: &str,
+) -> Result<Entry, AppendError> {
+    let kind = validate_agent_entry(kind, text).map_err(AppendError::Invalid)?;
+    if count_node_agent_entries(pool, node_id).await? >= NODE_LOG_CAP {
+        return Err(AppendError::Invalid(ValidationError::CapReached));
+    }
+    Ok(append(
+        pool,
+        Fact {
+            tree_job_id,
+            branch,
+            node_id: Some(node_id),
+            kind,
+            author: node_id,
+            text,
+            payload: None,
+        },
+    )
+    .await?)
+}
+
 /// Every entry of a tree, in `seq` order.
 pub async fn list_tree(pool: &SqlitePool, tree_job_id: &str) -> sqlx::Result<Vec<Entry>> {
-    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM tree_journal WHERE tree_job_id = ?1 ORDER BY seq"
-    )))
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, tree_job_id, branch, node_id, seq, at, kind, author, text, payload \
+         FROM tree_journal WHERE tree_job_id = ?1 ORDER BY seq",
+    )
     .bind(tree_job_id)
     .fetch_all(pool)
     .await?;
@@ -215,9 +360,10 @@ pub async fn list_branch(
     tree_job_id: &str,
     branch: &str,
 ) -> sqlx::Result<Vec<Entry>> {
-    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM tree_journal WHERE tree_job_id = ?1 AND branch = ?2 ORDER BY seq"
-    )))
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, tree_job_id, branch, node_id, seq, at, kind, author, text, payload \
+         FROM tree_journal WHERE tree_job_id = ?1 AND branch = ?2 ORDER BY seq",
+    )
     .bind(tree_job_id)
     .bind(branch)
     .fetch_all(pool)
@@ -225,20 +371,11 @@ pub async fn list_branch(
     rows.into_iter().map(entry_from).collect()
 }
 
-/// Entries of `kind` that `node_id` wrote.
-pub async fn count_node_kind(pool: &SqlitePool, node_id: &str, kind: Kind) -> sqlx::Result<i64> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM tree_journal WHERE node_id = ?1 AND kind = ?2")
-        .bind(node_id)
-        .bind(kind.as_str())
-        .fetch_one(pool)
-        .await
-}
-
-/// Entries `node_id` wrote of any agent kind; the figure the per-node log cap compares to.
+/// Entries `node_id` wrote of any agent kind; the figure the per-node cap compares to.
 pub async fn count_node_agent_entries(pool: &SqlitePool, node_id: &str) -> sqlx::Result<i64> {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM tree_journal WHERE node_id = ?1 \
-         AND kind IN ('tentei', 'falhou', 'decidi', 'nota')",
+         AND kind IN ('tried', 'failed', 'decided', 'note')",
     )
     .bind(node_id)
     .fetch_one(pool)
@@ -254,26 +391,29 @@ pub async fn last_visit(pool: &SqlitePool) -> sqlx::Result<Option<DateTime<Utc>>
     at.as_deref().map(parse_time).transpose()
 }
 
-/// Sets the global last-visit mark (upsert of the single row).
-pub async fn set_last_visit(pool: &SqlitePool, at: DateTime<Utc>) -> sqlx::Result<()> {
-    sqlx::query(
+/// Marks the briefing seen at `at`. The first Seen wins: the mark only ever moves forward, so a
+/// second Seen of the same or an older briefing (another tab, a retry) changes nothing. Returns
+/// whether the mark moved.
+pub async fn mark_seen(pool: &SqlitePool, at: DateTime<Utc>) -> sqlx::Result<bool> {
+    let done = sqlx::query(
         "INSERT INTO journal_last_visit (id, visited_at) VALUES (1, ?1) \
-         ON CONFLICT (id) DO UPDATE SET visited_at = excluded.visited_at",
+         ON CONFLICT (id) DO UPDATE SET visited_at = excluded.visited_at \
+         WHERE julianday(excluded.visited_at) > julianday(journal_last_visit.visited_at)",
     )
-    .bind(at.to_rfc3339())
+    .bind(fmt_time(at))
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(done.rows_affected() > 0)
 }
 
-/// A stored briefing: the window it covers and its JSON.
-#[derive(Debug, Clone, PartialEq)]
+/// A stored briefing: the window it covers and its body.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Snapshot {
     pub id: i64,
-    pub from: DateTime<Utc>,
-    pub to: DateTime<Utc>,
-    pub json: Value,
+    pub window_from: DateTime<Utc>,
+    pub window_to: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+    pub body: Value,
 }
 
 type SnapRow = (i64, String, String, String, String);
@@ -281,54 +421,58 @@ type SnapRow = (i64, String, String, String, String);
 fn snapshot_from(r: SnapRow) -> sqlx::Result<Snapshot> {
     Ok(Snapshot {
         id: r.0,
-        from: parse_time(&r.1)?,
-        to: parse_time(&r.2)?,
-        json: serde_json::from_str(&r.3).map_err(decode)?,
-        created_at: parse_time(&r.4)?,
+        window_from: parse_time(&r.1)?,
+        window_to: parse_time(&r.2)?,
+        created_at: parse_time(&r.3)?,
+        body: serde_json::from_str(&r.4).map_err(decode)?,
     })
 }
-
-const SNAP_COLUMNS: &str = "id, window_from, window_to, json, created_at";
 
 /// Stores a briefing for the window `[from, to]` and returns its id.
 pub async fn save_snapshot(
     pool: &SqlitePool,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-    json: &Value,
+    body: &Value,
 ) -> sqlx::Result<i64> {
     sqlx::query_scalar(
-        "INSERT INTO journal_briefings (window_from, window_to, json, created_at) \
+        "INSERT INTO briefing_snapshots (window_from, window_to, created_at, body) \
          VALUES (?1, ?2, ?3, ?4) RETURNING id",
     )
-    .bind(from.to_rfc3339())
-    .bind(to.to_rfc3339())
-    .bind(json.to_string())
-    .bind(Utc::now().to_rfc3339())
+    .bind(fmt_time(from))
+    .bind(fmt_time(to))
+    .bind(fmt_time(Utc::now()))
+    .bind(body.to_string())
     .fetch_one(pool)
     .await
 }
 
 /// One stored briefing by id.
 pub async fn load_snapshot(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Snapshot>> {
-    let row: Option<SnapRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {SNAP_COLUMNS} FROM journal_briefings WHERE id = ?1"
-    )))
+    let row: Option<SnapRow> = sqlx::query_as(
+        "SELECT id, window_from, window_to, created_at, body FROM briefing_snapshots WHERE id = ?1",
+    )
     .bind(id)
     .fetch_optional(pool)
     .await?;
     row.map(snapshot_from).transpose()
 }
 
-/// The newest `limit` briefings, newest first.
-pub async fn list_snapshots(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<Snapshot>> {
-    let rows: Vec<SnapRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {SNAP_COLUMNS} FROM journal_briefings ORDER BY window_to DESC, id DESC LIMIT ?1"
-    )))
-    .bind(limit)
-    .fetch_all(pool)
+/// The newest snapshot of exactly this window, if one was already stored.
+pub async fn find_snapshot(
+    pool: &SqlitePool,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> sqlx::Result<Option<Snapshot>> {
+    let row: Option<SnapRow> = sqlx::query_as(
+        "SELECT id, window_from, window_to, created_at, body FROM briefing_snapshots \
+         WHERE window_from = ?1 AND window_to = ?2 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(fmt_time(from))
+    .bind(fmt_time(to))
+    .fetch_optional(pool)
     .await?;
-    rows.into_iter().map(snapshot_from).collect()
+    row.map(snapshot_from).transpose()
 }
 
 #[cfg(test)]
@@ -337,7 +481,7 @@ mod tests {
     use chrono::Duration;
     use serde_json::json;
 
-    async fn job(pool: &SqlitePool, id: &str) {
+    pub(crate) async fn job(pool: &SqlitePool, id: &str) {
         sqlx::query(
             "INSERT INTO tree_jobs (id, root_node_id, goal, state, manifest, created_at, updated_at) \
              VALUES (?1, ?1, 'g', 'running', '{}', 'now', 'now')",
@@ -348,14 +492,62 @@ mod tests {
         .unwrap();
     }
 
+    fn fact<'a>(tree: &'a str, branch: &'a str, node: Option<&'a str>, kind: Kind) -> Fact<'a> {
+        Fact {
+            tree_job_id: tree,
+            branch,
+            node_id: node,
+            kind,
+            author: "daemon",
+            text: "x",
+            payload: None,
+        }
+    }
+
     #[test]
     fn kinds_round_trip_and_unknown_is_refused() {
         for k in Kind::ALL {
             assert_eq!(Kind::parse(k.as_str()), Some(k));
+            assert_eq!(serde_json::to_value(k).unwrap(), json!(k.as_str()));
         }
         assert_eq!(Kind::parse("bogus"), None);
-        assert!(Kind::Decidi.is_agent());
+        assert!(Kind::Decided.is_agent());
         assert!(!Kind::Gate.is_agent());
+        assert!(!Kind::Close.is_agent());
+    }
+
+    #[test]
+    fn validation_names_the_limit_and_never_truncates() {
+        assert_eq!(validate_agent_entry("tried", "ok"), Ok(Kind::Tried));
+        let exactly = "a".repeat(TEXT_MAX);
+        assert_eq!(validate_agent_entry("note", &exactly), Ok(Kind::Note));
+        let too_long = "a".repeat(TEXT_MAX + 1);
+        let err = validate_agent_entry("note", &too_long).unwrap_err();
+        assert_eq!(
+            err,
+            ValidationError::TooLong {
+                field: "text",
+                len: TEXT_MAX + 1
+            }
+        );
+        assert!(err.to_string().contains("300"), "{err}");
+        // Counts characters, not bytes.
+        let wide = "é".repeat(TEXT_MAX);
+        assert_eq!(validate_agent_entry("failed", &wide), Ok(Kind::Failed));
+        assert!(matches!(
+            validate_agent_entry("gate", "x"),
+            Err(ValidationError::NotAgentKind(Kind::Gate))
+        ));
+        assert!(matches!(
+            validate_agent_entry("bogus", "x"),
+            Err(ValidationError::UnknownKind(_))
+        ));
+        assert!(matches!(
+            validate_agent_entry("note", "  "),
+            Err(ValidationError::Empty { .. })
+        ));
+        assert!(validate_owner_field("purpose", &too_long).is_err());
+        assert!(validate_owner_field("purpose", "fine").is_ok());
     }
 
     #[tokio::test]
@@ -364,31 +556,19 @@ mod tests {
         job(&pool, "t1").await;
         job(&pool, "t2").await;
         let p = json!({"k": 1});
-        let a = append(
-            &pool,
-            "t1",
-            "b1",
-            None,
-            Kind::BranchStart,
-            "daemon",
-            "s",
-            None,
-        )
-        .await
-        .unwrap();
+        let a = append(&pool, fact("t1", "b1", None, Kind::BranchStarted))
+            .await
+            .unwrap();
         let b = append(
             &pool,
-            "t1",
-            "b2",
-            Some("n1"),
-            Kind::Nota,
-            "n1",
-            "hi",
-            Some(&p),
+            Fact {
+                payload: Some(&p),
+                ..fact("t1", "b2", Some("n1"), Kind::Note)
+            },
         )
         .await
         .unwrap();
-        let c = append(&pool, "t2", "b1", None, Kind::Launch, "daemon", "go", None)
+        let c = append(&pool, fact("t2", "b1", None, Kind::Launched))
             .await
             .unwrap();
         assert_eq!((a.seq, b.seq, c.seq), (1, 2, 1));
@@ -400,41 +580,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn counts_per_node_and_kind() {
+    async fn the_journal_is_append_only_and_earlier_rows_never_change() {
         let pool = crate::testdb::fresh_pool().await;
         job(&pool, "t1").await;
-        for (k, n) in [
-            (Kind::Nota, "n1"),
-            (Kind::Nota, "n1"),
-            (Kind::Falhou, "n1"),
-            (Kind::Nota, "n2"),
-        ] {
-            append(&pool, "t1", "b", Some(n), k, n, "x", None)
+        let first = append(&pool, fact("t1", "b", None, Kind::Launched))
+            .await
+            .unwrap();
+        append(&pool, fact("t1", "b", None, Kind::Merge))
+            .await
+            .unwrap();
+        let again = list_tree(&pool, "t1").await.unwrap();
+        assert_eq!(again[0], first);
+        assert_eq!(
+            again.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2],
+            "seq grows by one and is never reused"
+        );
+        // The API has no update or delete; a duplicate seq is refused by the schema.
+        let dup = sqlx::query(
+            "INSERT INTO tree_journal (tree_job_id, branch, seq, at, kind, author, text) \
+             VALUES ('t1', 'b', 1, 'x', 'note', 'a', 't')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(dup.is_err());
+    }
+
+    #[tokio::test]
+    async fn agent_entries_stop_at_the_node_cap() {
+        let pool = crate::testdb::fresh_pool().await;
+        job(&pool, "t1").await;
+        for _ in 0..NODE_LOG_CAP {
+            append_agent(&pool, "t1", "b", "n1", "note", "x")
                 .await
                 .unwrap();
         }
-        append(
-            &pool,
-            "t1",
-            "b",
-            Some("n1"),
-            Kind::Fecho,
-            "daemon",
-            "x",
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(count_node_kind(&pool, "n1", Kind::Nota).await.unwrap(), 2);
-        assert_eq!(count_node_kind(&pool, "n1", Kind::Decidi).await.unwrap(), 0);
-        assert_eq!(count_node_agent_entries(&pool, "n1").await.unwrap(), 3);
+        // A daemon fact for the node does not count toward the cap.
+        append(&pool, fact("t1", "b", Some("n1"), Kind::Close))
+            .await
+            .unwrap();
+        assert_eq!(
+            count_node_agent_entries(&pool, "n1").await.unwrap(),
+            NODE_LOG_CAP
+        );
+        let err = append_agent(&pool, "t1", "b", "n1", "tried", "x")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AppendError::Invalid(ValidationError::CapReached)
+        ));
+        // Another node is unaffected, and a long text is refused, not cut.
+        append_agent(&pool, "t1", "b", "n2", "tried", "x")
+            .await
+            .unwrap();
+        let long = "a".repeat(TEXT_MAX + 1);
+        assert!(
+            append_agent(&pool, "t1", "b", "n2", "note", &long)
+                .await
+                .is_err()
+        );
+        assert_eq!(count_node_agent_entries(&pool, "n2").await.unwrap(), 1);
     }
 
     #[tokio::test]
     async fn entries_die_with_their_tree_job() {
         let pool = crate::testdb::fresh_pool().await;
         job(&pool, "t1").await;
-        append(&pool, "t1", "b", None, Kind::Launch, "daemon", "x", None)
+        append(&pool, fact("t1", "b", None, Kind::Launched))
             .await
             .unwrap();
         sqlx::query("DELETE FROM tree_jobs WHERE id = 't1'")
@@ -445,28 +658,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rows_are_append_only() {
-        let pool = crate::testdb::fresh_pool().await;
-        job(&pool, "t1").await;
-        append(&pool, "t1", "b", None, Kind::Launch, "daemon", "x", None)
-            .await
-            .unwrap();
-        let upd = sqlx::query("UPDATE tree_journal SET text = 'changed'")
-            .execute(&pool)
-            .await;
-        assert!(upd.is_err());
-        assert_eq!(list_tree(&pool, "t1").await.unwrap()[0].text, "x");
-    }
-
-    #[tokio::test]
-    async fn last_visit_is_one_global_row() {
+    async fn the_first_seen_wins_and_the_mark_never_moves_back() {
         let pool = crate::testdb::fresh_pool().await;
         assert_eq!(last_visit(&pool).await.unwrap(), None);
-        let t1 = Utc::now() - Duration::hours(2);
-        let t2 = Utc::now();
-        set_last_visit(&pool, t1).await.unwrap();
-        set_last_visit(&pool, t2).await.unwrap();
-        assert_eq!(last_visit(&pool).await.unwrap(), Some(t2));
+        let early = Utc::now() - Duration::hours(2);
+        let late = Utc::now();
+        assert!(mark_seen(&pool, late).await.unwrap());
+        assert!(!mark_seen(&pool, early).await.unwrap());
+        assert!(!mark_seen(&pool, late).await.unwrap());
+        let got = last_visit(&pool).await.unwrap().unwrap();
+        assert_eq!(fmt_time(got), fmt_time(late));
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM journal_last_visit")
             .fetch_one(&pool)
             .await
@@ -475,27 +676,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshots_save_load_and_list_newest_first() {
+    async fn snapshots_save_load_and_find_by_window() {
         let pool = crate::testdb::fresh_pool().await;
         let now = Utc::now();
-        let j1 = json!({"trees": 1});
-        let j2 = json!({"trees": 2});
-        let id1 = save_snapshot(
-            &pool,
-            now - Duration::hours(48),
-            now - Duration::hours(24),
-            &j1,
-        )
-        .await
-        .unwrap();
-        let id2 = save_snapshot(&pool, now - Duration::hours(24), now, &j2)
+        let (f1, t1) = (now - Duration::hours(48), now - Duration::hours(24));
+        let id1 = save_snapshot(&pool, f1, t1, &json!({"trees": 1}))
+            .await
+            .unwrap();
+        let id2 = save_snapshot(&pool, t1, now, &json!({"trees": 2}))
             .await
             .unwrap();
         let s = load_snapshot(&pool, id1).await.unwrap().unwrap();
-        assert_eq!(s.json, j1);
+        assert_eq!(s.body, json!({"trees": 1}));
         assert!(load_snapshot(&pool, 9999).await.unwrap().is_none());
-        let all = list_snapshots(&pool, 10).await.unwrap();
-        assert_eq!(all.iter().map(|s| s.id).collect::<Vec<_>>(), vec![id2, id1]);
-        assert_eq!(list_snapshots(&pool, 1).await.unwrap().len(), 1);
+        assert_eq!(
+            find_snapshot(&pool, t1, now).await.unwrap().unwrap().id,
+            id2
+        );
+        assert!(find_snapshot(&pool, f1, now).await.unwrap().is_none());
     }
 }

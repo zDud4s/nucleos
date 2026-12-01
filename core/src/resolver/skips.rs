@@ -1,16 +1,19 @@
-//! A row the resolver loop has set aside for a while (ticket #316).
+//! Rows the resolver loop passes over: for a while (ticket #316), or for one pass (ticket #392).
 //!
 //! `next_conflict_except` is `ORDER BY id LIMIT 1`, and `launch_once` starts at most one resolution a
-//! tick. A head row that is refused WITHOUT spending an attempt therefore stays the head for ever
-//! and no younger escalated merge is ever looked at.
+//! pass. A head row that is refused WITHOUT spending an attempt therefore stays the head for ever
+//! and, unless it is passed over, no younger escalated merge is ever looked at.
 //!
 //! Which refusals are the row's, and which are not:
 //! - **The row's own** — its stored operation does not parse, or parses as something other than a
 //!   merge. Nothing about the project, the disk or the plan will change that on the next tick, and
 //!   the next row is unaffected, so the row is skipped here for `SKIP_FOR`.
-//! - **Global** — `Busy`, `NoRoomOnDisk`, `AccountLimit`. They describe the project's slots, the
-//!   disk or the plan, so every other row would meet the same refusal: trying the next one is
-//!   pointless and skipping would only reorder the queue. Those are left alone.
+//! - **The project's** — `Busy`: no run can be admitted for it now (normally its slots are taken),
+//!   while another project may have room. The pass leaves out all of that project's rows
+//!   (`pass_over_project`) and forgets that when it ends, because a slot may be free by the next
+//!   one. `Busy` also answers for a full house or a draining daemon; then each project is asked once.
+//! - **Global** — `NoRoomOnDisk`, `AccountLimit`. They describe the disk or the plan, so every other
+//!   row would meet the same refusal: those end the pass and nothing is skipped.
 //!
 //! In memory on purpose: a restart re-examines the row once, which is cheap, and no migration is
 //! needed. The owner hears of a skipped row once per skip, in the feed.
@@ -48,6 +51,32 @@ fn skip_until(id: i64, until: Instant) -> bool {
 /// `[1,2,3]` for `json_each`, which is how a list of ids is bound to one placeholder.
 pub(super) fn as_json(ids: &[i64]) -> String {
     serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_owned())
+}
+
+/// Adds every escalated row of `project_id` to `skipped`, the list of ONE pass of `launch_once`;
+/// nothing here outlives it. `None` when the rows could not be read, so the pass ends rather than
+/// asking the same project again.
+pub(super) async fn pass_over_project(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+    skipped: &mut Vec<i64>,
+) -> Option<()> {
+    let rows: sqlx::Result<Vec<i64>> = sqlx::query_scalar(
+        "SELECT id FROM vcs_requests WHERE project_id = ? AND status = 'escalated'",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await;
+    match rows {
+        Ok(ids) => {
+            skipped.extend(ids);
+            Some(())
+        }
+        Err(error) => {
+            tracing::warn!(%error, project_id, "resolver: could not pass over a full project");
+            None
+        }
+    }
 }
 
 /// A refusal that is about the row itself: sets it aside, says why in the log, and — the first time
