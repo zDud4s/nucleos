@@ -10,6 +10,7 @@ use std::path::Path;
 
 use super::accounts::{self, DEFAULT_POOL_SIZE};
 use super::registry::{Change, InstallRegistry};
+use super::wfp;
 use crate::secrets::SecretStore;
 
 /// The local group every sandbox account belongs to.
@@ -38,6 +39,10 @@ pub trait SandboxOs {
     fn add_member(&self, group: &str, account: &str) -> Result<(), OsError>;
     fn remove_member(&self, group: &str, account: &str) -> Result<(), OsError>;
     fn revoke(&self, path: &str, principal: &str) -> Result<(), OsError>;
+    /// Creates every persistent WFP object of [`wfp::items`] for `group`, all or none.
+    fn add_wfp(&self, group: &str, ports: wfp::Ports) -> Result<(), OsError>;
+    /// Removes one WFP object by key.
+    fn remove_wfp(&self, item: wfp::Item) -> Result<(), OsError>;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,6 +88,39 @@ fn registered(
     }
 }
 
+/// Registers every WFP object (provider, sublayer, filters) on the list, saved, and only then
+/// creates them in one transaction. A crash in between leaves entries for objects that may not
+/// exist, which uninstall counts as reverted (`NotFound`).
+fn install_filters(
+    os: &dyn SandboxOs,
+    list: &mut InstallRegistry,
+    data_dir: &Path,
+) -> Result<(), InstallError> {
+    let ports = wfp::Ports::current();
+    for item in wfp::items(ports) {
+        list.append(Change::Other {
+            what: wfp::entry(item),
+        });
+    }
+    list.save(data_dir).map_err(list_err)?;
+    match os.add_wfp(GROUP, ports) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // The transaction is all or none: on AlreadyExists the objects are not ours, so the
+            // entries come back off and uninstall never touches them.
+            if error == OsError::AlreadyExists {
+                let keep = list.entries.len() - wfp::items(ports).len();
+                list.entries.truncate(keep);
+                list.save(data_dir).map_err(list_err)?;
+            }
+            Err(InstallError::Os {
+                step: "create the WFP filters".into(),
+                error,
+            })
+        }
+    }
+}
+
 /// Installs the group, `pool_size` pool accounts and the out-of-pool accounts. `password` makes
 /// a fresh password per account. Stops at the first failure; what was done stays on the list, so
 /// [`uninstall`] reverts it.
@@ -101,6 +139,7 @@ pub fn install(
         format!("create group {GROUP}"),
         || os.create_group(GROUP),
     )?;
+    install_filters(os, &mut list, data_dir)?;
     let mut names = accounts::pool_accounts(pool_size);
     names.extend(accounts::out_of_pool_accounts().map(String::from));
     for name in names {
@@ -174,11 +213,15 @@ pub fn uninstall(
                 format!("revoke {principal} on {path}"),
                 os.revoke(path, principal),
             ),
-            // Described in words only: nothing here can undo it, and it must not vanish silently.
-            Change::Other { what } => (
-                format!("revert `{what}`"),
-                Err(OsError::Other("no automatic revert".into())),
-            ),
+            Change::Other { what } => match wfp::parse_entry(what) {
+                Some(item) => (format!("remove `{what}`"), os.remove_wfp(item)),
+                // Described in words only: nothing here can undo it, and it must not vanish
+                // silently.
+                None => (
+                    format!("revert `{what}`"),
+                    Err(OsError::Other("no automatic revert".into())),
+                ),
+            },
         };
         match result {
             Ok(()) | Err(OsError::NotFound) => {}
@@ -324,6 +367,14 @@ impl SandboxOs for WindowsOs {
             "no revert for a grant of {principal} on {path}"
         )))
     }
+
+    fn add_wfp(&self, group: &str, ports: wfp::Ports) -> Result<(), OsError> {
+        wfp::install_filters(group, ports)
+    }
+
+    fn remove_wfp(&self, item: wfp::Item) -> Result<(), OsError> {
+        wfp::remove(item)
+    }
 }
 
 #[cfg(test)]
@@ -339,6 +390,7 @@ mod tests {
         groups: Mutex<BTreeSet<String>>,
         accounts: Mutex<BTreeSet<String>>,
         members: Mutex<BTreeSet<(String, String)>>,
+        wfp: Mutex<BTreeSet<String>>,
     }
 
     impl<'a> FakeOs<'a> {
@@ -349,6 +401,7 @@ mod tests {
                 groups: Default::default(),
                 accounts: Default::default(),
                 members: Default::default(),
+                wfp: Default::default(),
             }
         }
 
@@ -409,6 +462,29 @@ mod tests {
         fn revoke(&self, _: &str, _: &str) -> Result<(), OsError> {
             Ok(())
         }
+        fn add_wfp(&self, group: &str, ports: wfp::Ports) -> Result<(), OsError> {
+            assert_eq!(group, GROUP);
+            // Every object is on the list before the first one is made.
+            for item in wfp::items(ports) {
+                self.assert_listed(Change::Other {
+                    what: wfp::entry(item),
+                });
+                self.ops
+                    .lock()
+                    .unwrap()
+                    .push(format!("+wfp {}", wfp::entry(item)));
+                self.wfp.lock().unwrap().insert(wfp::entry(item));
+            }
+            Ok(())
+        }
+        fn remove_wfp(&self, item: wfp::Item) -> Result<(), OsError> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push(format!("-wfp {}", wfp::entry(item)));
+            self.wfp.lock().unwrap().remove(&wfp::entry(item));
+            Ok(())
+        }
     }
 
     #[test]
@@ -424,10 +500,19 @@ mod tests {
 
         install(&os, &secrets, dir.path(), 2, &mut password).unwrap();
 
-        // 1 group + (2 pool + 3 out of pool) x (account + membership).
+        // 1 group + the WFP objects (registered right after the group) + (2 pool + 3 out of pool)
+        // x (account + membership).
         let list = InstallRegistry::load(dir.path()).unwrap();
-        assert_eq!(list.entries.len(), 1 + 5 * 2);
+        let objects = wfp::items(wfp::Ports::current());
+        assert_eq!(list.entries.len(), 1 + objects.len() + 5 * 2);
         assert_eq!(list.entries[0], Change::Group { name: GROUP.into() });
+        assert_eq!(
+            list.entries[1],
+            Change::Other {
+                what: wfp::entry(objects[0])
+            }
+        );
+        assert_eq!(os.wfp.lock().unwrap().len(), objects.len());
         assert!(os.groups.lock().unwrap().contains(GROUP));
         assert_eq!(os.accounts.lock().unwrap().len(), 5);
         assert!(secrets.present(&secret_key("nucleos-sbx-1")).unwrap());
@@ -449,6 +534,7 @@ mod tests {
         assert!(os.groups.lock().unwrap().is_empty());
         assert!(os.accounts.lock().unwrap().is_empty());
         assert!(os.members.lock().unwrap().is_empty());
+        assert!(os.wfp.lock().unwrap().is_empty());
         assert!(!secrets.present(&secret_key("nucleos-sbx-1")).unwrap());
         assert!(
             InstallRegistry::load(dir.path())
@@ -502,6 +588,162 @@ mod tests {
                 .is_empty()
         );
         eprintln!("installed then uninstalled: no account, group or secret left");
+    }
+
+    // ---- WFP containment tests (gate group `sandbox`) ----
+    //
+    // They need an elevated session and the installed sandbox (its filters and an account, handed
+    // over by NUCLEOS_SANDBOX_TEST_USER / _PASSWORD / _SID). A probe child runs this same binary as
+    // the sandbox account and reports what the network allowed it to do.
+
+    fn probe_logon() -> super::super::launch::Logon {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        match (
+            var("NUCLEOS_SANDBOX_TEST_USER"),
+            var("NUCLEOS_SANDBOX_TEST_PASSWORD"),
+            var("NUCLEOS_SANDBOX_TEST_SID"),
+        ) {
+            (Some(user), Some(password), Some(sid)) => super::super::launch::Logon {
+                user,
+                domain: var("NUCLEOS_SANDBOX_TEST_DOMAIN"),
+                password,
+                sid,
+            },
+            _ => panic!(
+                "sandbox account not installed: set NUCLEOS_SANDBOX_TEST_USER, \
+                 NUCLEOS_SANDBOX_TEST_PASSWORD and NUCLEOS_SANDBOX_TEST_SID \
+                 (run --install-sandbox first)"
+            ),
+        }
+    }
+
+    /// Entry the WFP tests re-run inside the sandbox. In a normal run no probe is requested and
+    /// it does nothing: it is a helper, not a check. `NUCLEOS_WFP_PROBE` is `connect:<addr>`,
+    /// `listen:<addr>`, `own-server` or `http:<addr>`; the child prints `PROBE:result=<word>`.
+    #[test]
+    fn wfp_probe_child() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+        let Ok(kind) = std::env::var("NUCLEOS_WFP_PROBE") else {
+            return;
+        };
+        let timeout = Duration::from_secs(5);
+        let connect = |addr: &str| {
+            TcpStream::connect_timeout(&addr.parse().expect("socket address"), timeout)
+        };
+        let result = match kind.split_once(':') {
+            Some(("connect", addr)) => match connect(addr) {
+                Ok(_) => "connected".to_string(),
+                Err(e) => format!("denied ({e})"),
+            },
+            Some(("listen", addr)) => match TcpListener::bind(addr) {
+                Ok(_) => "listening".to_string(),
+                Err(e) => format!("denied ({e})"),
+            },
+            Some(("http", addr)) => match connect(addr).and_then(|mut s| {
+                s.set_read_timeout(Some(timeout))?;
+                s.write_all(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")?;
+                let mut first = [0u8; 16];
+                s.read(&mut first)
+            }) {
+                Ok(n) if n > 0 => "answered".to_string(),
+                Ok(_) => "denied (closed)".to_string(),
+                Err(e) => format!("denied ({e})"),
+            },
+            None if kind == "own-server" => {
+                let server = TcpListener::bind("127.0.0.1:0").expect("bind");
+                let addr = server.local_addr().unwrap().to_string();
+                match connect(&addr) {
+                    Ok(_) => server
+                        .accept()
+                        .map_or_else(|e| format!("denied (accept: {e})"), |_| "works".to_string()),
+                    Err(e) => format!("denied ({e})"),
+                }
+            }
+            _ => panic!("unknown probe {kind}"),
+        };
+        println!("PROBE:result={result}");
+    }
+
+    /// Runs the probe as the sandbox account and returns what it reported.
+    async fn run_probe(kind: &str) -> String {
+        use super::super::launch::{LaunchSpec, launch};
+        use tokio::io::AsyncReadExt;
+        let me = std::env::current_exe().expect("current_exe");
+        let test_name = {
+            let path = module_path!();
+            let rest = path.split_once("::").map_or(path, |(_, r)| r);
+            format!("{rest}::wfp_probe_child")
+        };
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let spec = LaunchSpec {
+            logon: probe_logon(),
+            program: me.to_string_lossy().into_owned(),
+            args: vec!["--exact".into(), test_name, "--nocapture".into()],
+            cwd: Some(std::path::PathBuf::from(format!("{root}\\System32"))),
+            env: [
+                ("SystemRoot".to_string(), root.clone()),
+                ("PATH".to_string(), format!("{root}\\System32")),
+                ("NUCLEOS_WFP_PROBE".to_string(), kind.to_string()),
+            ]
+            .into(),
+            executor: None,
+        };
+        let mut child = launch(&spec).expect("launch the probe");
+        let mut pipe = child.take_stdout().unwrap().unwrap();
+        let mut text = Vec::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            pipe.read_to_end(&mut text),
+        )
+        .await;
+        // A broken pipe at the child's exit is the end of the stream, like EOF.
+        let _ = read.expect("timed out reading the probe's output");
+        let out = String::from_utf8_lossy(&text).into_owned();
+        out.lines()
+            .find_map(|l| l.strip_prefix("PROBE:result="))
+            .unwrap_or_else(|| panic!("the probe printed no result; output was {out:?}"))
+            .trim()
+            .to_string()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an elevated session and the installed sandbox"]
+    async fn a_direct_connection_outside_loopback_is_denied() {
+        // A public address: nothing needs to answer, the filter must refuse before any packet.
+        let result = run_probe("connect:1.1.1.1:443").await;
+        assert!(result.starts_with("denied"), "got {result:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an elevated session and the installed sandbox"]
+    async fn a_loopback_listener_of_the_owner_is_denied() {
+        // The owner's listener, outside the group. If the accept layer cannot see the connecting
+        // group on loopback this fails, and the §2.3 channel is per group (see `wfp` module doc).
+        let owner = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = owner.local_addr().unwrap();
+        let result = run_probe(&format!("connect:{addr}")).await;
+        assert!(result.starts_with("denied"), "got {result:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an elevated session and the installed sandbox"]
+    async fn the_groups_own_loopback_server_works() {
+        let result = run_probe("own-server").await;
+        assert_eq!(result, "works");
+        // And it may not listen on the daemon port.
+        let ports = wfp::Ports::current();
+        let result = run_probe(&format!("listen:127.0.0.1:{}", ports.daemon)).await;
+        assert!(result.starts_with("denied"), "got {result:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an elevated session and the installed sandbox"]
+    async fn an_http_client_that_ignores_the_proxy_fails_closed() {
+        // No HTTPS_PROXY is set in the probe: the client goes straight out and gets nothing.
+        let result = run_probe("http:1.1.1.1:80").await;
+        assert!(result.starts_with("denied"), "got {result:?}");
     }
 
     /// Whether this process holds an elevated token.
