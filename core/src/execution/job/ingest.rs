@@ -735,7 +735,7 @@ pub(super) async fn open_the_next_round(
     // `jobs.replan_run_id` is the marker that says this replan was taken, and it is written last:
     // a crash between the items and the marker left the items queued and the replan untaken, and
     // the next pass opened the same round a second time.
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let next_ordinal: i64 = next_ordinal(&mut *tx, job.id, "implement").await?;
 
     for (offset, item) in planned.items.iter().enumerate() {

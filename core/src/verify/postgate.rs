@@ -533,7 +533,7 @@ pub async fn record_transition(
 /// (stored by `set_running_targets` at submit time) is copied into `green_targets`, so no later
 /// read of the rules can claim a target the gate did not run. NULL stays NULL.
 pub async fn finish_green(pool: &SqlitePool, project_id: &str, sha: &str) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
     let done = sqlx::query(
         "UPDATE postgate_state SET \
@@ -584,7 +584,7 @@ pub async fn finish_red(
     groups: &[String],
 ) -> sqlx::Result<bool> {
     let encoded = serde_json::to_string(groups).unwrap_or_else(|_| "[]".to_owned());
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
     let done = sqlx::query(
         "UPDATE postgate_state SET \
@@ -701,7 +701,7 @@ pub async fn mark_covered(
     target: &str,
     sha: &str,
 ) -> sqlx::Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
     sqlx::query(
         "INSERT INTO postgate_state (project_id, target, last_green_sha) VALUES (?, ?, ?) \
@@ -844,7 +844,7 @@ pub async fn seconds_since_last_start(
 /// project is in the flake-check phase for exactly that sha. Writes the `→ green` transition in
 /// the same transaction when the project was red.
 pub async fn flake_green(pool: &SqlitePool, project_id: &str, red_sha: &str) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let before = read_before(&mut tx, project_id).await?;
     let done = sqlx::query(
         "UPDATE postgate_state SET \
@@ -969,7 +969,7 @@ pub async fn record_probe(
     sha: &str,
     probe: Probe,
 ) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let stored: Option<String> = sqlx::query_scalar(
         "SELECT probes FROM postgate_state \
          WHERE project_id = ? AND red_phase = 'bisect' AND probe_sha = ?",
@@ -1042,7 +1042,7 @@ async fn report_inner(
     summary: &str,
     revert: bool,
 ) -> sqlx::Result<bool> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     let earlier: Option<Option<String>> = sqlx::query_scalar(
         "SELECT culprit_sha FROM postgate_state \
          WHERE project_id = ? AND red_phase IS NOT NULL AND red_sha = ?",
