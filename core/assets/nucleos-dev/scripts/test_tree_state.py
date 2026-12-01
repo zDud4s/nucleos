@@ -39,7 +39,7 @@ class BundleFiles(unittest.TestCase):
         for sub in ("### all", "### leaf", "### orchestrator", "### review"):
             self.assertIn(sub, rules)
         all_rules = rules[rules.index("### all"):rules.index("### leaf")]
-        self.assertIn("never `cargo check`, `test`, `build`, `clippy` or `--workspace`", all_rules)
+        self.assertIn("Never `cargo check`, `test`, `build`, `clippy` or `--workspace`", all_rules)
         self.assertIn("runs only `cargo fmt -p <crate>`", all_rules)
         report = text[text.index("## Report format"):]
         for sub in ("### all", "### file", "### message"):
