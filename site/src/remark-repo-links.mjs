@@ -58,14 +58,16 @@ function resolveLink(url, fromSource) {
 }
 
 // Images are dropped: the shell CSP `img-src` blocks external ones, and repo-relative ones are
-// not part of the site.
+// not part of the site. The one exception is an image the site itself serves, written as an
+// absolute `/docs/...` path (a file under site/public/).
 const IMAGE_TYPES = new Set(["image", "imageReference"]);
+const isSiteImage = (node) => node.type === "image" && typeof node.url === "string" && node.url.startsWith(`${DOCS_BASE}/`);
 
 function rewriteChildren(node, fromSource) {
   if (!node.children) return;
   const kept = [];
   for (const child of node.children) {
-    if (IMAGE_TYPES.has(child.type)) continue;
+    if (IMAGE_TYPES.has(child.type) && !isSiteImage(child)) continue;
     rewriteChildren(child, fromSource);
     if (child.type === "link" && child.children.length === 0) continue;
     if (child.type === "paragraph" && child.children.length === 0 && node.type !== "listItem") continue;
