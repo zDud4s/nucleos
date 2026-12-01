@@ -146,6 +146,9 @@ const VIA_PARENT: &[(&str, &str, &str)] = &[
     // A task claim's event log, owned through its task.
     ("task_claim_events", "task_id", "task_claims"),
     ("task_claim_reports", "task_id", "task_claims"),
+    // The append-only facts journal of a tree job (migration 0355): owned by the project through its
+    // tree job only, like the claim logs above.
+    ("tree_journal", "tree_job_id", "tree_jobs"),
 ];
 
 /// What a project has on record, in the nouns somebody would recognise.

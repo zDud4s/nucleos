@@ -140,7 +140,7 @@ pub(super) fn is_load_reason(reason: &str) -> bool {
 /// compile and that a process did not exit successfully, but neither rustc nor a test runner said
 /// anything about the code (no `error[..]` or other `error:` line, no failed or panicked test).
 /// Answers the reason to give the gate, which `is_load_reason` reads as load.
-pub(super) fn infrastructure_failure(output: &str) -> Option<String> {
+pub(crate) fn infrastructure_failure(output: &str) -> Option<String> {
     if !output.contains("could not compile") || !output.contains("process didn't exit successfully")
     {
         return None;
