@@ -986,18 +986,14 @@ pub async fn read_ticket_with(
     let Some(request) = verify_store::get_request(pool, id).await? else {
         return Ok(None);
     };
-    let mut live = HashMap::new();
-    for unit in &request.plan {
-        // A skipped or cached unit's report comes from the plan alone.
-        if unit.skipped.is_some() || unit.cached_from.is_some() {
-            continue;
-        }
-        if let Some(run_id) = unit.run_id
-            && let Some(state) = verify_runs::get(pool, run_id).await?
-        {
-            live.insert(run_id, state);
-        }
-    }
+    // One query for every unit; a skipped or cached unit's report comes from the plan alone.
+    let run_ids: Vec<i64> = request
+        .plan
+        .iter()
+        .filter(|unit| unit.skipped.is_none() && unit.cached_from.is_none())
+        .filter_map(|unit| unit.run_id)
+        .collect();
+    let live = verify_runs::get_many(pool, &run_ids).await?;
     let mut ticket = verify_plan::assemble(&request, &live);
     annotate_red_target(pool, &mut ticket).await;
     if classify {
