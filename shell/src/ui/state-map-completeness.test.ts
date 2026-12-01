@@ -214,6 +214,8 @@ function writtenFeedKinds(): { kinds: Set<string>; files: number; unresolved: st
         if (body.slice(Math.max(0, match.index! - 9), match.index!) === "entries::") continue;
         // `crate::tree_journal::append` (work_nodes.rs) journals tree events, not feed lines.
         if (body.slice(Math.max(0, match.index! - 14), match.index!) === "tree_journal::") continue;
+        // The tree journal's own `append` (two arguments, no feed line) is called by its `append_agent`.
+        if (name === "tree_journal/mod.rs") continue;
         const argument = argumentAt(body, open, writer.position);
         if (argument === null) continue;
         if (argument.startsWith('"')) {
