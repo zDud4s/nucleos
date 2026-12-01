@@ -26,8 +26,6 @@ Each project has one of three settings, shown on a switch on the **Autopilot** p
 - **Shadow**: autopilot decides and records what it would have done, and enforces none of it. This record is what earns the third setting.
 - **Acting**: autopilot acts on what it decides, within the project's permissions and its limit on open proposals.
 
-Shadow is not "on". Off is not "broken". They are different on purpose.
-
 ### Earning the right to act
 
 In shadow, the classifier's decisions appear in **Shadow decisions**. For each one you answer **Allow** or **Block**. Agreeing says the classifier read the action the way you would. Disagreeing says it did not. Both are evidence.
@@ -112,7 +110,7 @@ Waiting is the single queue for every decision. Relevant sections are **Action a
 
 A merge into the integration branch pauses and waits for you when it changes the test map, or a file that an integration step runs. The reason is shown on the request, for example "this merge changes … which an integration step runs; it lands once the owner approves it".
 
-In **Waiting** → **Git queue**, you can choose **Approve** or **Decline**. An approval covers exactly the content you saw: if the branch changes again, it asks again. Merges that undo one of these wait the same way. Only the owner reaches these routes, not other keys.
+In **Waiting** → **Git queue**, you can choose **Approve** or **Decline**. An approval covers exactly the content you saw: if the branch changes again, it asks again. Merges that undo one of these wait the same way.
 
 ## What you see while it runs
 
@@ -127,7 +125,7 @@ In **Waiting** → **Git queue**, you can choose **Approve** or **Decline**. An 
 From the widest to the narrowest:
 
 - **Emergency stop.** The kill switch in the app frame, visible on every page. While it is engaged, nothing autonomous starts.
-- **Budget.** A ceiling per day, week or month. When it is reached the banner says which ceiling and how much has been spent.
+- **Budget.** Spend limits, set on the **System** page. When one is reached the banner says which ceiling and how much has been spent.
 - **Trigger brakes.** One per source of work, as above.
 - **Project setting.** Off stops a single project.
 - **Proposal limit.** Each acting project has a ceiling on open proposals.

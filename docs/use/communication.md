@@ -5,7 +5,7 @@ description: A tour of the Chats, Channels, Mail, Voice, Feed, Contacts and Cale
 
 # Communication
 
-NucleOS talks to you, and to the outside world on your behalf, through a handful of screens. Most are in the **Pillars** group of the sidebar (Mail, Contacts, Calendar, Voice, Web, Files). **Chats** is in **Work**, **Feed** is in **Operate**, and **Channels** is a tab of **System**.
+NucleOS talks to you, and to the outside world on your behalf, through these screens. Most are in the **Pillars** group of the sidebar (Mail, Contacts, Calendar, Voice, Web, Files). **Chats** is in **Work**, **Feed** is in **Operate**, and **Channels** is a tab of **System**.
 
 Setting up an email account, Telegram or a voice engine is covered in [Integrations](integrations.md). This page assumes the connection exists and describes what you do with it.
 
@@ -99,8 +99,8 @@ The **Archive** drawer holds your memos, your dictations and the voice configura
 
 Below that:
 
-- **Trace.** One row per job, run or council on its lane, with a bar from its first line to its last, and a replay that walks the window back. Selecting a row opens its own lines.
-- **Record.** Every line grouped by day, routine lines folded, every exception a full row. Some lines link onward, for example to **Autopilot** or **Mail**.
+- A trace: one row per job, run or council on its lane, with a bar from its first line to its last, and a replay that walks the window back. Selecting a row opens its own lines.
+- A record: every line grouped by day, routine lines folded, every exception a full row. Some lines link onward, for example to **Autopilot** or **Mail**.
 
 Pick the window with **Since you looked**, **24 h** or **7 days**. The search box and kind, project and date filters live in the address, so a filtered view can be reloaded or shared. Any search freezes the live updates, because you are asking about the past, and the page says so. What you have seen is stored by the daemon: it moves when you leave the page.
 

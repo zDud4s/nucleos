@@ -25,11 +25,11 @@ end in `create_run_with`. The entry points differ in what they hand the run to s
 - a node or an item of a job, or a node of a tree, which inherit a worktree that already exists.
 
 What a run starts from is the `Provisioning` enum in `core/src/execution/runs/provisioning.rs`: a
-job node, a job item, a correction or a tree worktree. It is an enum, not a pair of options, so a
-run cannot be handed two starting points at once.
+job node, a conflict resolution, a job item, a correction or a tree worktree. It is an enum, not a
+pair of options, so a run cannot be handed two starting points at once.
 
-A run has a mode: `shadow` is plan-only, and `worktree` is an autonomous code run that requires a
-project and its root.
+A run has a mode. `shadow` is plan-only, and `worktree` is an autonomous code run that requires a
+project and its root. Other modes, such as `real`, are not autonomous code runs.
 
 ### Provisioning
 
@@ -46,9 +46,9 @@ A standalone `worktree` run is provisioned in a fixed order:
 4. **Environment and tool policy.** `run_env` assembles the one environment every launched session
    gets, and `core/src/execution/runs/policy.rs` decides what the run may do.
 
-A run stranded at `running` or `awaiting_approval` blocks every later worktree run in its project
-(`one_open_worktree_run_per_project`), which is why cleanup must not depend on code after an await;
-see the cancellation-safety rule in [Core invariants](../../core/AGENTS.md).
+A run stranded at `running` or `awaiting_approval` keeps its concurrency slot and counts against its
+project's limit, which is why cleanup must not depend on code after an await; see the
+cancellation-safety rule in [Core invariants](../../core/AGENTS.md).
 
 ### Phases
 
@@ -127,9 +127,9 @@ integrated tip" run.
 ### Healing and parking
 
 The driver prefers a bounded answer to a question for the owner. `core/src/tree_job/ladder.rs` is the
-single ladder behind every retry limit. For each kind of failure (a handoff chain, a dead run, a
-watchdog failure, a red gate, a conflict, a landing, a merge, a stall) it does three things in
-order: retry after a backoff, then start one diagnose-and-decide run
+single ladder behind every retry limit. For each kind of failure (among them a handoff chain, a dead
+run, a watchdog failure, a red gate, a conflict, a landing, a merge and a stall) it does three things
+in order: retry after a backoff, then start one diagnose-and-decide run
 (`core/src/tree_job/rescue.rs`), then park and ask the owner. Persisted counts mean a restart does
 not reset the allowance.
 

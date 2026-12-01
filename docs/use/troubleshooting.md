@@ -76,7 +76,7 @@ executable, or in the directory named by `NUCLEOS_SIDECAR_DIR` when that is set:
 scripts/build-sidecars.sh
 ```
 
-Then use the **Restart** button on the sidecar's row. It asks for a second click to confirm.
+Then use the **Restart** button that appears on the row of a sidecar that is down.
 
 ### The email, web, browser or quota features are empty.
 
@@ -160,7 +160,7 @@ a passkey says so and does nothing until you confirm.
 On the Waiting page, the **Git requests waiting on you** group lists them. Two statuses ask something
 of you:
 
-- `awaiting_owner`: the change touches the test map, so approve it to let it land.
+- `awaiting_owner`: the change touches the test map or a file an integration step runs, so approve it to let it land.
 - `blocked`: submit the request again.
 
 The page shows "Git queue clear" when nothing needs you.
@@ -187,15 +187,15 @@ the merge is reverted and becomes an incident that launches its own fix tree.
 
 The **System** page has two relevant panels.
 
-**Quota brake.** When the usage of a provider passes either configured level (the "Pause above ..." fields, one of them for the 5 hour window), new autonomous work waits until that window resets. Only that provider's windows count.
-The switch is "Enable quota brake", and the levels are the "Pause above ..." fields. The quota notch at
+**Quota brake.** When the usage of a provider passes either configured level (**Pause above 5h usage** or **Pause above 7d usage**), new autonomous work waits until that window resets. Only that provider's windows count.
+The switch is **Enable quota brake**. The quota notch at
 the top of the window shows the same readings. When the quota sidecar cannot be reached, the notch
 shows the last known figures and marks them stale rather than implying they are current.
 
 **Spend limits.** "Window limit" and "Hourly limit" are dollar ceilings; an empty field means no
 ceiling. The row shows what has been spent against each. A project that keeps stopping at its ceiling needs the limit raised or the window to move on.
 
-Teams carry their own ceilings as well (rounds, parallelism and a dollar budget). See [Teams](teams.md).
+Teams carry their own ceilings as well (tasks, actions waiting, rounds and parallel specialists). See [Teams](teams.md).
 
 ### The quota notch shows nothing for a provider.
 

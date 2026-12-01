@@ -66,7 +66,7 @@ Under **System** → **Machine** → **Brain** you control it:
 
 ### Questions
 
-When a job failed, a run was exhausted or a review blocked, the distiller can ask you what happened instead of guessing. The question appears under **Questions for you** in the Brain, is announced in the Feed. Answer in the row. A daily digest goes out at the hour you set.
+When a job failed, a run was exhausted or a review blocked, the distiller can ask you what happened instead of guessing. The question appears under **Questions for you** in the Brain, is announced in the Feed. Answer it in the row. A daily digest goes out at the hour you set.
 
 ### Embedding
 

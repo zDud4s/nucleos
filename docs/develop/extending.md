@@ -4,7 +4,7 @@ description: How to add an agent, a workflow skill, a daemon MCP tool or a sidec
 ---
 
 NucleOS has four extension points. Each one lives in a fixed place in the repository and is
-embedded or discovered by the daemon, so a new piece never needs a change to the shell. Read
+embedded or discovered by the daemon. Read
 [Architecture](architecture.md) first for the process layout, and [CONTRIBUTING.md](../../CONTRIBUTING.md)
 for the gates a change must pass. For how a node uses these pieces in a run, see
 [Lifecycle](lifecycle.md).
@@ -213,8 +213,8 @@ Adding the method is not enough. Three more places decide who may call it:
    in alphabetical position with a comment when the choice is not obvious.
 2. **The boxes.** `core/src/mcp_tools/boxes.rs` holds the tool lists that decide which kind of caller
    is offered which tool: `LOCAL_TOOLS`, `TEAM_TOOLS`, `WORKTREE_BOX_TOOLS` and others. An
-   interactive session, a team agent, a job node and a hosted model each get their own list, and
-   `McpBox` in `core/src/mcp_tools/server.rs` names them. `McpBox::All` means everything except the
+   interactive session, a team agent and a job node each get their own list, and `McpBox` in
+   `core/src/mcp_tools/server.rs` names the served boxes. `McpBox::All` means everything except the
    named job-node tools, so a new tool is served there by default but must be added to any narrower
    box that should see it. The tests in `core/src/mcp_tools.rs` hold the boxes apart, for example that a
    job node is never offered `create_run`.
@@ -239,8 +239,8 @@ Sidecars never open the database; they talk to the daemon over HTTP on localhost
 - `main.go` with a loopback listener (`127.0.0.1` and a fixed port) and a health route.
 - `lifeline.go`, copied unchanged. The daemon sets `NUCLEOS_LIFELINE` and holds the write end of the
   sidecar's stdin; when the daemon dies in any way, the read returns and `watchLifeline` ends the
-  process so it never sits on its port orphaned. Each sidecar carries its own copy of this file, and the
-  copies must stay identical.
+  process so it never sits on its port orphaned. Each of these sidecars carries its own copy of this
+  file, and the copies must stay identical.
 
 ### Channel adapters
 

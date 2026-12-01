@@ -44,9 +44,10 @@ The daemon is the `nucleos-core` executable, built by the `nucleos-daemon` packa
 `core/crates/nucleos-daemon`. Its entry point is `core/src/main.rs`, which is startup
 orchestration only. In order it:
 
-1. sets up logging and the autostart registration;
-2. takes an exclusive lock on the data directory (a second daemon over the same directory is
-   refused and exits with code 20);
+1. sets up logging;
+2. exits with code 20 if something already answers on its port, then takes an exclusive lock on the
+   data directory (a second daemon over the same directory is refused with the same code), and on the
+   primary instance registers the autostart entry;
 3. opens the database and runs migrations;
 4. reconciles whatever the last process left half done: runs still marked `running` become
    `interrupted`, approvals whose proposal is gone are resolved, orphaned worktrees are swept;
