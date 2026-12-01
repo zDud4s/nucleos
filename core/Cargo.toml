@@ -110,6 +110,10 @@ windows-sys = { version = "0.61.2", features = [
     # `sandbox::win::accounts` (phase 3a-install): `NetUserAdd`/`NetUserDel`/`NetUserSetInfo` create
     # and remove the pool's local accounts.
     "Win32_NetworkManagement_NetManagement",
+    # `sandbox::win::wfp` (phase 3a-wfp): persistent Windows Filtering Platform filters on the group.
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    # `sandbox::win::wfp`: `RPC_C_AUTHN_WINNT` for `FwpmEngineOpen0`.
+    "Win32_System_Rpc",
     # `sandbox::win` (phase 3a): the private desktop's DACL and the unit's security descriptors.
     "Win32_Security",
     "Win32_Security_Authorization",
