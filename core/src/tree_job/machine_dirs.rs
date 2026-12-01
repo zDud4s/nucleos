@@ -1,4 +1,4 @@
-//! This machine's dev home, the directory for dev-only state outside any project. Reached through
+//! This machine's dev home, outside any project. Nothing here creates a directory. Reached through
 //! `tree_job::open`, which re-exports it.
 
 use std::path::PathBuf;

@@ -33,9 +33,6 @@ use super::store::{self, StoreError, TreeJob};
 use crate::state::AppState;
 
 pub use super::machine_dirs::dev_home;
-pub use super::self_check::{
-    heavy_state_dir, heavy_state_dir_from, heavy_td_root, leaf_self_check_dirs,
-};
 
 /// Where a project's tree worktrees live, relative to its root.
 pub const WORKTREES_DIR: &str = ".claude/worktrees";
