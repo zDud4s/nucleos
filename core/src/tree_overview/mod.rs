@@ -1,5 +1,5 @@
 //! The trees overview: one read-only, structured view of every open tree (and the ones finished in
-//! the last week) for the shell's Trees screen. Spec 2026-11-28 sections 4.4 and 5 (d)(g)(h)(i).
+//! the last week) for the shell's Trees screen.
 //!
 //! Data only: the shell composes the strings. Sentences written by agents and owner sentences are
 //! passed through as written; the only text this module shapes is the old-tree title fallback and
@@ -395,7 +395,7 @@ mod tests {
         assert!(!p.is_widen_request);
         assert_eq!(p.question, "Which way?");
         assert_eq!(p.branch.as_deref(), Some("plain"));
-        // An answered decision no longer waits.
+        // An answered decision is not waiting.
         sqlx::query("UPDATE decisions SET status = 'answered' WHERE id IN ('d-widen', 'd-plain')")
             .execute(&pool)
             .await
