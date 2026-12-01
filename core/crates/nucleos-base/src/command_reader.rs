@@ -503,44 +503,48 @@ fn walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> {
 /// The PowerShell reading: splits on separators outside quotes only.
 ///
 /// Quotes follow PowerShell's rules (backtick escape outside quotes and in double quotes, `''` and
-/// `""` as doubled quotes). Here-strings are not modelled; an unterminated quote keeps the rest of
-/// the line as one piece that still holds its separators, which the caller refuses.
+/// `""` as doubled quotes). Here-strings are not modelled; a line with an unterminated quote is
+/// split at every separator, quoted or not.
 fn blind_walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> {
     let bytes = command.as_bytes();
     let mut segments = Vec::new();
     let (mut start, mut index) = (0, 0);
     let (mut single, mut double) = (false, false);
+    // A string left unclosed is not trusted: the whole line is then split at every separator, which
+    // is the safe direction for `segments` (`read` refuses such a line before this walk).
+    let unclosed = quote_left_open(bytes);
     while index < bytes.len() {
+        let byte = bytes[index];
         // Quote state, PowerShell's way: a backtick escapes the next character outside quotes and
         // inside double quotes (never inside single quotes), and a doubled quote (`''`, `""`) is
-        // two toggles that cancel out. A separator inside quotes is literal text. An unterminated
-        // quote leaves the rest of the line one piece that still holds its separators, which the
-        // caller's `has_shell_control` backstop refuses.
-        match bytes[index] {
-            b'`' if !single => {
-                index += 2;
-                continue;
+        // two toggles that cancel out. A separator inside quotes is literal text.
+        if !unclosed {
+            match byte {
+                b'`' if !single => {
+                    index += 2;
+                    continue;
+                }
+                b'\'' if !double => {
+                    single = !single;
+                    index += 1;
+                    continue;
+                }
+                b'"' if !single => {
+                    double = !double;
+                    index += 1;
+                    continue;
+                }
+                _ if single || double => {
+                    index += 1;
+                    continue;
+                }
+                _ => {}
             }
-            b'\'' if !double => {
-                single = !single;
-                index += 1;
-                continue;
-            }
-            b'"' if !single => {
-                double = !double;
-                index += 1;
-                continue;
-            }
-            _ if single || double => {
-                index += 1;
-                continue;
-            }
-            _ => {}
         }
         // Separators are ASCII, and every cut lands on one or just after one, so the slices below
         // are always on a character boundary. A UTF-8 continuation byte is >= 0x80 and falls
         // through to the step at the bottom.
-        let width = match bytes[index] {
+        let width = match byte {
             b'&' => {
                 if index > 0 && bytes[index - 1] == b'>' {
                     index += 1;
@@ -575,6 +579,22 @@ fn blind_walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> 
     }
     push_segment(&mut segments, &command[start..]);
     Ok(segments)
+}
+
+/// PURE: whether the same quote scan as `blind_walk` ends inside a string.
+fn quote_left_open(bytes: &[u8]) -> bool {
+    let (mut single, mut double) = (false, false);
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'`' if !single => index += 1,
+            b'\'' if !double => single = !single,
+            b'"' if !single => double = !double,
+            _ => {}
+        }
+        index += 1;
+    }
+    single || double
 }
 
 /// PURE: the loader variable this line assigns, lowercased, or `None`.
@@ -760,6 +780,31 @@ fn heredoc_opened_at(rest: &str) -> Option<(&str, bool, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `|` inside a PowerShell string is text; a line that leaves a string open is split at every
+    /// separator. The last two lines have an odd number of quotes, so `read` refuses them before the
+    /// walk: only `segments` shows how they split.
+    #[test]
+    fn powershell_keeps_a_quoted_pipe_in_one_segment() {
+        assert_eq!(
+            read(r#"rg -n "A|B" f.rs"#, Shell::PowerShell),
+            Reading::Sequence(vec![r#"rg -n "A|B" f.rs"#])
+        );
+        for command in [r#"rg -n "A|B f.rs"#, "echo don't | ls 'x'"] {
+            assert!(
+                matches!(read(command, Shell::PowerShell), Reading::Unreadable(_)),
+                "{command} should not be readable"
+            );
+        }
+        assert_eq!(
+            segments(r#"rg -n "A|B f.rs"#, Shell::PowerShell),
+            vec![r#"rg -n "A"#, r#"B f.rs"#]
+        );
+        assert_eq!(
+            segments("echo don't | ls 'x'", Shell::PowerShell),
+            vec!["echo don't", "ls 'x'"]
+        );
+    }
 
     fn posix(command: &str) -> Reading<'_> {
         read(command, Shell::Posix)
