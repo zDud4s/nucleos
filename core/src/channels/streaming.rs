@@ -161,7 +161,7 @@ async fn enqueue_progress(
     snippet: String,
     now: DateTime<Utc>,
 ) -> sqlx::Result<bool> {
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::storage::begin_write(&state.pool).await?;
     // Re-checked inside the transaction: an edit enqueued after the turn's "finished" edit would
     // overwrite it with a stale snippet.
     let open: Option<i64> = sqlx::query_scalar(
