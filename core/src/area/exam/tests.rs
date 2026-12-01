@@ -6,6 +6,8 @@ use chrono::{TimeZone, Utc};
 use serde_json::json;
 
 mod expiry;
+mod launch;
+mod launch_config;
 mod recurrence;
 mod rounds;
 mod tasks;
@@ -249,7 +251,11 @@ impl ExamRunner for ScriptedRunner {
             _ if principle.is_some() => task_prompt.replace("question", "answer"),
             _ => "no idea".to_string(),
         };
-        Ok(ExamOutput { text, run_id: None })
+        Ok(ExamOutput {
+            text,
+            run_id: None,
+            audit: None,
+        })
     }
 }
 

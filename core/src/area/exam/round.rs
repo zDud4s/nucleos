@@ -17,15 +17,42 @@ pub struct Principle {
 
 impl Principle {
     /// The single line the "with" condition adds to the agent's own prompt.
-    fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         let body: String = self.body.chars().take(AREA_PRINCIPLE_CHARS).collect();
         format!("Principle: {}. {}", self.title, body)
     }
 }
 
+/// What one answer was run with; written next to its result row.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LaunchAudit {
+    pub subject: String,
+    pub principle_id: Option<i64>,
+    pub principle_hash: Option<String>,
+    pub runner: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub prompt_hash: String,
+}
+
+/// The engine the pair's first answer ran on; the second answer is pinned to it, with no router fallback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PairPin {
+    pub runner: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 pub struct ExamOutput {
     pub text: String,
     pub run_id: Option<i64>,
+    /// `None` for a runner that does not launch real runs.
+    pub audit: Option<LaunchAudit>,
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 #[async_trait::async_trait]
@@ -38,6 +65,18 @@ pub trait ExamRunner: Send + Sync {
         principle: Option<&Principle>,
         task_prompt: &str,
     ) -> Result<ExamOutput, String>;
+
+    /// Like [`run`](Self::run), on the engine `pin` names when `Some`. A runner that launches no real run
+    /// has no engine to pin and ignores it.
+    async fn run_pinned(
+        &self,
+        subject: &str,
+        principle: Option<&Principle>,
+        task_prompt: &str,
+        _pin: Option<&PairPin>,
+    ) -> Result<ExamOutput, String> {
+        self.run(subject, principle, task_prompt).await
+    }
 }
 
 /// The production runner: every answer is a plan-only run of the subject agent in an empty folder.
@@ -53,46 +92,115 @@ impl ExamRunner for RunExamRunner<'_> {
         principle: Option<&Principle>,
         task_prompt: &str,
     ) -> Result<ExamOutput, String> {
-        use crate::agents::launch::{Pins, resolve_agent_launch};
-        use crate::execution::runs::create_run_inner;
+        self.run_pinned(subject, principle, task_prompt, None).await
+    }
 
-        let mut agent = crate::agent::get(&self.state.pool, subject)
+    async fn run_pinned(
+        &self,
+        subject: &str,
+        principle: Option<&Principle>,
+        task_prompt: &str,
+        pin: Option<&PairPin>,
+    ) -> Result<ExamOutput, String> {
+        use crate::agents::launch::{Pins, resolve_agent_launch};
+        use crate::engines::choice::{EngineChoice, EnginePin};
+        use crate::execution::job::node_launch;
+        use crate::execution::runs::{NodeLaunchRoute, create_run_routed};
+        use crate::models::route_advice::RunnerKind;
+
+        let agent = crate::agent::get(&self.state.pool, subject)
             .await
             .map_err(|e| format!("the subject agent cannot be read: {e}"))?
             .ok_or_else(|| format!("the subject agent {subject} is gone"))?;
-        if let Some(p) = principle {
-            agent.prompt.push_str("\n\n");
-            agent.prompt.push_str(&p.line());
-        }
         let pins = Pins {
             engine: agent.engine.clone(),
             model: agent.model.clone(),
         };
-        let launch = resolve_agent_launch(self.state, &agent, pins, task_prompt, "", None)
-            .await
-            .map_err(|e| e.to_string())?;
+        // The principle is a launch input, not a mutation of the agent: the launch never reads `agent.prompt`.
+        let line = principle.map(Principle::line);
+        let launch = resolve_agent_launch(
+            self.state,
+            &agent,
+            pins,
+            task_prompt,
+            "",
+            None,
+            line.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let prompt = launch.prompt.clone();
+        let tool_policy = launch.tool_policy;
+        let builtin_tools = launch.builtin_tools.clone();
+        let mut route = node_launch(launch, None, "exam")
+            .map_err(|e| e.reason().to_string())?
+            .route();
+        // The pair's second answer runs where the first did; an engine that cannot be had fails the
+        // run (infrastructure), the router never picks another.
+        if let (Some(p), None) = (pin, &route.pin) {
+            let runner = RunnerKind::parse(&p.runner)
+                .ok_or_else(|| format!("the pinned engine {} is unavailable", p.runner))?;
+            route = NodeLaunchRoute::from_choice(EngineChoice::Pin(EnginePin {
+                runner,
+                model: p.model.clone(),
+                effort: p.effort.clone(),
+            }));
+        }
         let dir = crate::sandbox::empty_dir::unique_empty_run_dir("exam")
             .ok_or_else(|| "no empty folder for the exam run".to_string())?;
-        let created = create_run_inner(
+        let created = create_run_routed(
             self.state,
-            launch.prompt,
+            prompt.clone(),
             None,
             Some(dir.to_string_lossy().into_owned()),
             "shadow",
             false,
+            route.clone(),
+            tool_policy,
+            builtin_tools,
         )
         .await;
         let result = match created {
-            Ok(run_id) => crate::area::agent_run::wait_for_reply(self.state, run_id)
-                .await
-                .map(|text| ExamOutput {
-                    text,
-                    run_id: Some(run_id),
-                })
-                .map_err(|e| match e {
-                    crate::area::agent_run::AgentRunError::Deferred(m)
-                    | crate::area::agent_run::AgentRunError::Failed(m) => m,
-                }),
+            Ok(run_id) => {
+                let reply = crate::area::agent_run::wait_for_reply(self.state, run_id).await;
+                // What the router actually chose is on the run row, once the run has been routed.
+                let used: sqlx::Result<Option<(Option<String>, Option<String>, Option<String>)>> =
+                    sqlx::query_as("SELECT runner, model, effort FROM runs WHERE id = ?")
+                        .bind(run_id)
+                        .fetch_optional(&self.state.pool)
+                        .await;
+                match used {
+                    Err(e) => Err(format!("the exam run's row cannot be read: {e}")),
+                    Ok(used) => {
+                        let (runner, model, effort) = used.unwrap_or_default();
+                        let fixed = route.pin.as_ref();
+                        reply
+                            .map(|text| ExamOutput {
+                                text,
+                                run_id: Some(run_id),
+                                audit: Some(LaunchAudit {
+                                    subject: subject.to_string(),
+                                    principle_id: principle.map(|p| p.id),
+                                    principle_hash: line.as_deref().map(sha256_hex),
+                                    // A run row nothing routed has no runner; elsewhere that means the
+                                    // daemon's own runner, recorded as `claude` (see `resume.rs`).
+                                    runner: Some(
+                                        runner
+                                            .or_else(|| fixed.map(|p| p.runner.as_str().to_string()))
+                                            .unwrap_or_else(|| "claude".to_string()),
+                                    ),
+                                    model: model.or_else(|| fixed.and_then(|p| p.model.clone())),
+                                    effort: effort.or_else(|| fixed.and_then(|p| p.effort.clone())),
+                                    prompt_hash: sha256_hex(&prompt),
+                                }),
+                            })
+                            .map_err(|e| match e {
+                                crate::area::agent_run::AgentRunError::Deferred(m)
+                                | crate::area::agent_run::AgentRunError::Failed(m) => m,
+                            })
+                    }
+                }
+            }
             Err(e) => Err(e.to_string()),
         };
         crate::sandbox::empty_dir::remove_run_dir(&dir);
@@ -273,6 +381,23 @@ pub async fn run_round(
                 "task {task_id} has an unreadable key"
             )));
         };
+        // Both conditions of the pair run on one engine: the one a row of this pair already used
+        // (a resumed round), else the one the first answer below gets routed to.
+        let used: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT runner, model, effort FROM area_exam_results
+             WHERE knowledge_id = ? AND task_id = ? AND round = ? AND runner IS NOT NULL
+             ORDER BY id LIMIT 1",
+        )
+        .bind(knowledge_id)
+        .bind(task_id)
+        .bind(round)
+        .fetch_optional(pool)
+        .await?;
+        let mut pin = used.map(|(runner, model, effort)| PairPin {
+            runner,
+            model,
+            effort,
+        });
         for (condition, with) in [("with", true), ("without", false)] {
             let done: Option<i64> = sqlx::query_scalar(
                 "SELECT id FROM area_exam_results
@@ -288,20 +413,37 @@ pub async fn run_round(
                 continue;
             }
             let output = match runner
-                .run(&subject, with.then_some(&principle), &prompt)
+                .run_pinned(&subject, with.then_some(&principle), &prompt, pin.as_ref())
                 .await
             {
                 Ok(output) => output,
                 Err(why) => return Ok(RoundOutcome::Infra(why)),
             };
+            let audit = output.audit.clone().unwrap_or_default();
+            if pin.is_none() {
+                pin = audit.runner.clone().map(|runner| PairPin {
+                    runner,
+                    model: audit.model.clone(),
+                    effort: audit.effort.clone(),
+                });
+                // A real run whose engine is unknown must not let the other condition run unpinned:
+                // fail the pair before any row is written.
+                if pin.is_none() && output.audit.is_some() {
+                    return Ok(RoundOutcome::Infra(format!(
+                        "the engine of task {task_id}'s first answer is unknown; the pair cannot be pinned"
+                    )));
+                }
+            }
             let score = match score_task(kind, &key, &output.text, exec).await {
                 Scored::Score(s) => s,
                 Scored::Infra(why) => return Ok(RoundOutcome::Infra(why)),
             };
             sqlx::query(
                 "INSERT INTO area_exam_results
-                   (knowledge_id, task_id, round, condition, score, run_id, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   (knowledge_id, task_id, round, condition, score, run_id, created_at,
+                    subject_agent_id, principle_knowledge_id, principle_hash,
+                    runner, model, effort, prompt_hash)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(knowledge_id)
             .bind(task_id)
@@ -310,6 +452,13 @@ pub async fn run_round(
             .bind(score)
             .bind(output.run_id)
             .bind(chrono::Utc::now().to_rfc3339())
+            .bind(output.audit.as_ref().map(|a| a.subject.clone()))
+            .bind(audit.principle_id)
+            .bind(audit.principle_hash)
+            .bind(audit.runner)
+            .bind(audit.model)
+            .bind(audit.effort)
+            .bind(output.audit.as_ref().map(|a| a.prompt_hash.clone()))
             .execute(pool)
             .await?;
         }
