@@ -519,7 +519,7 @@ async fn a_suspended_exam_records_rounds_but_neither_decides_nor_retires() {
         );
     }
     assert!(rounds >= 1, "the exam keeps running while suspended");
-    assert_eq!(round_gains(&pool, k).await.unwrap().len(), rounds as usize);
+    assert_eq!(round_gains(&pool, k).await.unwrap().len(), rounds);
     assert_eq!(row_state(&pool, k).await, ("active".to_string(), 1));
     assert_eq!(live_tasks(&pool, "research").await.unwrap().len(), 5);
 

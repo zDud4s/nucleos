@@ -5,7 +5,7 @@ use sqlx::SqlitePool;
 
 use super::{
     EXAM_K, EXAM_MARGIN, EXAM_MAX_ROUNDS, EXAM_MAX_UNINFORMATIVE, EXAM_ROUNDS,
-    NON_DISCRIMINATING_MIN_RESULTS, live_tasks, retire_task, valid_result_sql,
+    NON_DISCRIMINATING_MIN_RESULTS, live_tasks, retire_task,
 };
 
 /// The newest finished round of a row, and how many rounds it has finished.

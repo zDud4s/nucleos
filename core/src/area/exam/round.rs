@@ -5,7 +5,6 @@ use sqlx::SqlitePool;
 
 use super::{
     CodeExec, EXAM_K, EXAM_PROTOCOL_VERSION, Scored, TaskKind, live_tasks, retire_task, score_task,
-    valid_result_sql,
 };
 use crate::area::{AREA_PRINCIPLE_CHARS, AREA_TRIAL_CAP};
 use crate::state::AppState;
