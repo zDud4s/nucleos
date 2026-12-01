@@ -975,7 +975,7 @@ async fn return_unspawned_resume(
     proposal_id: i64,
 ) -> Result<bool, sqlx::Error> {
     let now = chrono::Utc::now().to_rfc3339();
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::storage::begin_write(pool).await?;
     // The paused run is the one the proposal names AND the one this resume continues; anything else
     // is a row this pass does not understand, and is left to the ordinary interrupt.
     let original: Option<i64> = sqlx::query_scalar(
