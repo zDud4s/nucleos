@@ -1,4 +1,6 @@
-//! Removing the lock files a killed git left in a daemon-owned worktree's admin directory.
+//! Removing the lock files a killed git left in a daemon-owned worktree's admin directory, in the
+//! common directory's loose refs, and on the common `packed-refs` and `config` (those two by name:
+//! the rest of the common directory, the main checkout's `index.lock` included, is not swept).
 //!
 //! A stale `HEAD.lock` made every merge into the integration worktree fail with "is a worktree but is
 //! not usable" for hours (114 consecutive failures, 2026-11-19): `reset --hard` cannot move HEAD past
@@ -42,6 +44,11 @@ fn is_stale(path: &Path, min_age: Duration) -> bool {
         .is_some_and(|age| age >= min_age)
 }
 
+/// Removes `path` if it is older than `min_age`, and says whether it did.
+fn remove_if_stale(path: &Path, min_age: Duration) -> bool {
+    is_stale(path, min_age) && std::fs::remove_file(path).is_ok()
+}
+
 /// Removes every `*.lock` file under `dir` older than `min_age`; `recurse` walks sub-directories
 /// (the loose refs). Returns what it removed. Best effort: anything unreadable is left alone.
 pub(super) fn sweep_locks(dir: &Path, min_age: Duration, recurse: bool) -> Vec<PathBuf> {
@@ -59,8 +66,7 @@ pub(super) fn sweep_locks(dir: &Path, min_age: Duration, recurse: bool) -> Vec<P
                 removed.extend(sweep_locks(&path, min_age, true));
             }
         } else if path.extension().is_some_and(|ext| ext == "lock")
-            && is_stale(&path, min_age)
-            && std::fs::remove_file(&path).is_ok()
+            && remove_if_stale(&path, min_age)
         {
             removed.push(path);
         }
@@ -68,9 +74,10 @@ pub(super) fn sweep_locks(dir: &Path, min_age: Duration, recurse: bool) -> Vec<P
     removed
 }
 
-/// Sweeps the stale locks of `worktree`: its admin directory (`HEAD.lock`, `index.lock`) and the
-/// common directory's loose refs. Does nothing while a git of ours runs against the worktree or the
-/// project, since a live sibling's lock is not stale.
+/// Sweeps the stale locks of `worktree`: its admin directory (`HEAD.lock`, `index.lock`), the
+/// common directory's loose refs, and the common `packed-refs.lock` and `config.lock`. Does nothing
+/// while a git of ours runs against the worktree or the project, since a live sibling's lock is not
+/// stale.
 pub(super) async fn clear_stale_worktree_locks(project_root: &Path, worktree: &Path) {
     use super::transport::in_flight;
     if in_flight::any(worktree) || in_flight::any(project_root) {
@@ -84,6 +91,12 @@ pub(super) async fn clear_stale_worktree_locks(project_root: &Path, worktree: &P
         let mut removed = sweep_locks(&admin, STALE_LOCK_AGE, false);
         if let Some(common) = common_dir(&admin) {
             removed.extend(sweep_locks(&common.join("refs"), STALE_LOCK_AGE, true));
+            removed.extend(
+                ["packed-refs.lock", "config.lock"]
+                    .into_iter()
+                    .map(|name| common.join(name))
+                    .filter(|path| remove_if_stale(path, STALE_LOCK_AGE)),
+            );
         }
         removed
     })
@@ -149,5 +162,36 @@ mod tests {
         clear_stale_worktree_locks(root.path(), &worktree).await;
 
         assert!(!admin.join("HEAD.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn old_common_locks_are_cleared_by_name_only() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let common = root.path().join("repo");
+        let admin = common.join("worktrees").join("integration-x");
+        std::fs::create_dir_all(&admin).expect("admin");
+        std::fs::write(admin.join("commondir"), "../..\n").expect("commondir");
+        let worktree = root.path().join("wt");
+        std::fs::create_dir_all(&worktree).expect("wt");
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .expect("gitfile");
+        let old = Duration::from_secs(900);
+        lock_aged(&common.join("packed-refs.lock"), old);
+        lock_aged(&common.join("config.lock"), old);
+        lock_aged(&common.join("index.lock"), old);
+
+        clear_stale_worktree_locks(root.path(), &worktree).await;
+
+        assert!(!common.join("packed-refs.lock").exists());
+        assert!(!common.join("config.lock").exists());
+        assert!(common.join("index.lock").exists(), "not swept");
+
+        lock_aged(&common.join("config.lock"), Duration::from_secs(5));
+        clear_stale_worktree_locks(root.path(), &worktree).await;
+
+        assert!(common.join("config.lock").exists(), "fresh lock kept");
     }
 }
