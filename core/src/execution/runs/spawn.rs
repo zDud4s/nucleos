@@ -200,6 +200,14 @@ pub async fn watch_model_request(
     Some(request_tx)
 }
 
+/// Whether a run can be a conflict resolution, decided from what the spawner already holds. A
+/// resolution is created never steerable (`NewRun::provisioned`) and its resume and handoff
+/// successors copy `steerable` from it, nothing ever sets it later, so a steerable run is never
+/// one, so it skips the `vcs_requests` lookup entirely.
+fn may_be_resolution(steerable: bool) -> bool {
+    !steerable
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_run(
     state: &AppState,
@@ -241,8 +249,10 @@ pub(super) fn spawn_run(
     let pool = state.pool.clone();
     // A conflict resolution gets six tools, not the whole built-in surface. Asked of the database
     // (the claim names this run id) and joined only where used, so it cannot delay the runner's
-    // first session write; a failed read leaves the run unrestricted.
-    let resolution_lookup = {
+    // first session write; a failed read leaves the run unrestricted. Asked only of a run that can
+    // be a resolution at all (`may_be_resolution`): any other run neither spawns the query nor
+    // awaits it.
+    let resolution_lookup = may_be_resolution(steerable).then(|| {
         let pool = pool.clone();
         tokio::spawn(async move {
             match sqlx::query_scalar::<_, i64>(
@@ -256,7 +266,7 @@ pub(super) fn spawn_run(
                 _ => Vec::new(),
             }
         })
-    };
+    });
     let feed_project_id = project_id.clone();
     let handoff_state = state.clone();
     let run_messages = state.run_messages.clone();
@@ -354,7 +364,9 @@ pub(super) fn spawn_run(
             tracing::warn!(run_id = id, %error, "could not record that a resume has launched");
         }
         let mut attempt: u32 = 1;
-        let mut resolution_lookup = Some(resolution_lookup);
+        // Joined later, after the steering sender is registered: a caller that steers right after
+        // creating a run must find that sender, and this read must not move its registration.
+        let mut resolution_lookup = resolution_lookup;
         let mut resolution_denials: Vec<String> = Vec::new();
         let mut account = account;
         // The launch env before the account added its own: a re-pick starts from this, so a switch
@@ -1165,6 +1177,17 @@ pub(super) async fn fail_provisioning(
         )
     })
     .await;
+}
+
+#[cfg(test)]
+mod resolution_scope_tests {
+    use super::may_be_resolution;
+
+    #[test]
+    fn a_steerable_run_never_does_the_resolution_lookup() {
+        assert!(!may_be_resolution(true));
+        assert!(may_be_resolution(false));
+    }
 }
 
 #[cfg(test)]
