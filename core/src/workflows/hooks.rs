@@ -13,11 +13,10 @@
 //! # The script runs from the library, never from the project
 //!
 //! The path that is executed is `<library>/<name>/<version>/<script>`, and nothing here ever copies
-//! it into a checkout. That is the whole integrity argument: a hook is very often a GATE on the
-//! agent whose session fires it (a `Stop` hook that refuses to let a session end with work open),
-//! and a gate that lives in the working tree is one the agent it watches can edit. `owns:` decides
-//! what a project is given; a hook script may sit outside it, and then no materialization ever
-//! puts a copy where an agent could reach it.
+//! it into a checkout. That is the integrity argument: a hook is often a GATE on the agent whose
+//! session fires it (a `Stop` hook refusing to let a session end with work open), and a gate in
+//! the working tree is one the watched agent can edit. A hook script may sit outside `owns:`, and
+//! then no materialization puts a copy where an agent could reach it.
 //!
 //! # Failing open
 //!
@@ -57,10 +56,9 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// How long one call of the route may spend running hooks, all of them together.
 ///
 /// Claude Code kills a command hook after sixty seconds unless the settings entry says otherwise,
-/// and the entry `ask_daemon.py` is registered under says nothing (it is the same entry for every
-/// event). So the daemon has to answer inside that, with room for the script's own start and the
-/// round trip; a later hook gets what is left rather than its full timeout. It is also the ceiling
-/// a declared `timeout_secs` is validated against, because a longer one could never be honoured.
+/// and the `ask_daemon.py` entry says nothing. So the daemon has to answer inside that, with room
+/// for the script's start and the round trip; a later hook gets what is left. It is also the
+/// ceiling a declared `timeout_secs` is validated against, since a longer one could not be honoured.
 pub const TOTAL_BUDGET: Duration = Duration::from_secs(50);
 
 /// How much of each stream is handed back. A hook's output becomes context in a conversation, and
@@ -110,9 +108,8 @@ impl HookDecl {
 /// Check a manifest's hooks against the files the bundle has. `is_file` answers for a normalised,
 /// bundle-relative path.
 ///
-/// Refused rather than skipped, because this runs where somebody can still fix the manifest —
-/// packaging, and the daemon reading a bundle — and a hook that silently never runs is a guard that
-/// is off while the manifest says it is on.
+/// Refused rather than skipped: a hook that silently never runs is a guard that is off while the
+/// manifest says it is on, and this runs where the manifest can still be fixed.
 pub fn validate(hooks: &[HookDecl], is_file: impl Fn(&str) -> bool) -> Result<(), String> {
     for hook in hooks {
         if !EVENTS.contains(&hook.event.as_str()) {
@@ -744,8 +741,8 @@ mod tests {
         );
     }
 
-    /// RED (4.2): `for_payload` loses its `machine_root` argument and reads the pins from the store by project id.
-    /// No pins file is written anywhere; a project with no stored document runs nothing.
+    /// `for_payload` reads the pins from the store by project id. No pins file is written anywhere;
+    /// a project with no stored document runs nothing.
     #[tokio::test]
     async fn bundle_hooks_follow_the_stored_pins() {
         if !python_available() {

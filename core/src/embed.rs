@@ -1,4 +1,4 @@
-//! Local (Ollama) embeddings of knowledge rows (spec 5.4, D6).
+//! Local (Ollama) embeddings of knowledge rows.
 //!
 //! Embeddings are always local: no text of a project goes to a hosted service for this. Nothing in
 //! this module logs a title, a body, a query or a vector.
@@ -15,9 +15,8 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 /// The deadline a briefing gives an embedding: past it the briefing goes without similarity.
 pub const EMBED_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Texts per batched embed request in a backfill. Measured 2026-11 on qwen3-embedding:0.6b with
-/// ~350-char texts: 20 per request was the fastest (1.8x over singles, 0.28 s a request); 50 gave
-/// no further gain and a 0.7 MB response.
+/// Texts per batched embed request in a backfill. Measured on qwen3-embedding:0.6b with ~350-char
+/// texts: 20 per request was the fastest; 50 gave no further gain and a 0.7 MB response.
 pub const EMBED_BATCH: usize = 20;
 
 /// The client's own timeout, long enough for a cold model load on a write or a backfill.
@@ -67,13 +66,13 @@ pub fn query_input(model: &str, query: &str) -> String {
 /// each use site takes the profile of the model its vectors were made with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Thresholds {
-    /// A new learning is the same as a stored one (spec 5.3).
+    /// A new learning is the same as a stored one.
     pub sim_same: f32,
-    /// A new learning resembles a stored one (spec 5.3).
+    /// A new learning resembles a stored one.
     pub sim_near: f32,
     /// Lessons cluster into a generalisation group (also the note floor).
     pub generalise_cluster: f32,
-    /// Rows cluster into a theme (spec 6.2).
+    /// Rows cluster into a theme.
     pub themes_cluster: f32,
     /// A note-to-note cosine counts as a relation.
     pub related_floor: f64,
@@ -81,7 +80,7 @@ pub struct Thresholds {
 
 impl Thresholds {
     /// The profile of `model`: the nomic-tuned values unless it is `qwen3-embedding*`, whose values
-    /// come from a 2026-11 synthetic PT/EN calibration.
+    /// come from a synthetic PT/EN calibration.
     pub fn for_model(model: &str) -> Self {
         if is_qwen3(model) {
             Self {

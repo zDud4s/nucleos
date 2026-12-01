@@ -2,9 +2,8 @@
 //! OWN worktree branch.
 //!
 //! A leaf whose gate is red only because its branch lacks fixes already on the base has exactly one
-//! cure: merge the base in. Without this the merge parked like any other (2026-11-14,
-//! `obsolete-auto-close-and-sweep`: "Merging master is refused by the autonomous-run hook"), and a
-//! person had to merge by hand through the queue.
+//! cure: merge the base in. Without this grant the merge would park like any other and a person
+//! would have to merge by hand through the queue.
 //!
 //! This is an implicit grant, narrower than a declared `merge` and independent of it, and it still
 //! goes THROUGH the queue: the caller submits the merge as a declared one, so the run is refused the

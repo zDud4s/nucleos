@@ -1,5 +1,5 @@
-//! Keeps a node run inside its own worktree (ticket #44): the checkout guard of the PreToolUse
-//! decision, with the lexical path helpers it needs.
+//! Keeps a node run inside its own worktree: the checkout guard of the PreToolUse decision, with
+//! the lexical path helpers it needs.
 
 use std::path::Path;
 
@@ -103,7 +103,7 @@ fn node_checkout_deny(what: &str) -> Json<Decision> {
     })
 }
 
-/// Keeps a node run inside its own worktree (ticket #44): a Write/Edit/NotebookEdit outside it, and
+/// Keeps a node run inside its own worktree: a Write/Edit/NotebookEdit outside it, and
 /// a mutating `git` aimed outside it (`-C`, `--git-dir`, `--work-tree`, `cd`) or run where HEAD is
 /// the integration branch, are refused before the classifier. The project's state directory (the
 /// node's handoff report, declared docs) stays writable. `None` for a run with

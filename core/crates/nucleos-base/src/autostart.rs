@@ -214,10 +214,10 @@ enum TaskPresence {
 
 /// PURE: what `ensure_registered` does about the task it found.
 ///
-/// A new registration used to overwrite the task with the login one, which would silently undo
-/// [`Mode::AtBoot`] on the next start. A boot task cannot be recreated here, because that needs
-/// the password NucleOS never keeps, so one that points at a moved executable only has its command
-/// changed and keeps its trigger and its credentials. A failed query changes nothing.
+/// Overwriting with the login task would silently undo [`Mode::AtBoot`]. A boot task cannot be
+/// recreated here (it needs the password NucleOS never keeps), so one pointing at a moved
+/// executable only has its command changed and keeps its trigger and credentials. A failed query
+/// changes nothing.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn registration_plan(task: TaskPresence) -> Registration {
     match task {
@@ -325,10 +325,9 @@ fn linger_verb(mode: Mode) -> &'static str {
 
 /// PURE: escapes a value for an XML text node.
 ///
-/// The task XML was built by interpolation, and `&` is legal in a Windows path — a repository under
-/// `C:\Dev & Ops\` produced malformed XML, `schtasks /Create` rejected it, and autostart degraded to
-/// a single warning line nobody reads. `<` is not reachable through a path today, which is exactly
-/// the sort of reasoning that stops being true when the next caller passes something else.
+/// The task XML is built by interpolation, and `&` is legal in a Windows path (`C:\Dev & Ops\`
+/// would produce malformed XML that `schtasks /Create` rejects). `<` is not reachable through a
+/// path today, but that stops being true when the next caller passes something else.
 #[cfg(any(windows, target_os = "macos", test))]
 fn xml_escape(value: &str) -> String {
     value
@@ -385,11 +384,10 @@ fn query_task_xml() -> TaskLookup {
 /// Whether the registered task, if any, is one that actually launches THIS executable, and its
 /// trigger.
 ///
-/// The name alone was the whole check, and the name is not a fact about the task: anything already
-/// called "NucleOS Daemon" satisfied it forever, whatever it ran. The benign version of that is an
-/// upgrade or a move leaving a task pointing at a path that no longer exists — silently, since
-/// nothing looked. The unpleasant version is a same-user process pre-creating that name and owning
-/// a logon-persistence slot this daemon would then refuse to correct.
+/// The name is not a fact about the task: anything called "NucleOS Daemon" would satisfy a name
+/// check, whatever it ran. Benign case: a move leaves a task pointing at a missing path. Bad case:
+/// a same-user process pre-creates that name and owns a logon-persistence slot this daemon would
+/// refuse to correct.
 #[cfg(windows)]
 fn task_state(exe_path: &Path) -> TaskPresence {
     match query_task_xml() {
@@ -534,8 +532,7 @@ fn register(exe_path: &Path) -> std::io::Result<()> {
 }
 
 /// PURE: the error for a failed `schtasks /Create`: the cause schtasks gave and, for a denial,
-/// what to do about it. The old text ("schtasks /create failed") hid the reason, so an unelevated
-/// "Acesso negado" looked like a random failure.
+/// what to do about it, so an unelevated "Acesso negado" does not look like a random failure.
 #[cfg(any(windows, test))]
 fn register_failure_message(code: Option<i32>, stderr: &str) -> String {
     let lower = stderr.to_lowercase();
@@ -835,7 +832,7 @@ fn desktop_quote(value: &str) -> String {
 /// Deliberately never `launchctl bootstrap`: the agent has `RunAtLoad`, so loading it now would
 /// start a second primary daemon beside this one, and that daemon marks this one's live runs
 /// `interrupted` (`runs::reconcile_orphaned_runs`) before it fails to bind the port. `schtasks
-/// /Create` does not start the Windows task either (portability spec, D5).
+/// /Create` does not start the Windows task either.
 #[cfg(target_os = "macos")]
 fn launch_agent_path() -> std::io::Result<PathBuf> {
     let base = directories::BaseDirs::new()
@@ -945,7 +942,7 @@ fn is_registered(exe_path: &Path) -> bool {
 }
 
 /// `enable` and never `enable --now`, for the reason `launch_agent_path` gives: starting the unit
-/// now would run a second primary daemon beside this one (portability spec, D5).
+/// now would run a second primary daemon beside this one.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn register(exe_path: &Path) -> std::io::Result<()> {
     let systemd = has_user_systemd();
@@ -1082,9 +1079,9 @@ mod tests {
     /// The daemon is a long-lived process: the task must never be killed by the default 72h limit.
     /// `<Hidden>true</Hidden>` hides the task in the Task Scheduler UI; the console window is
     /// suppressed separately, by the supervisor freeing its own console (the exe is the action, so
-    /// the supervisor is the root of the process tree). `RestartOnFailure` is gone: measured, it
-    /// restarts nothing here (the Task Scheduler ignored a non-zero exit code), and `--supervise` does the restarting now, so a block
-    /// that could one day start working would run two restart loops on top of each other.
+    /// the supervisor is the root of the process tree). No `RestartOnFailure`: measured, Task
+    /// Scheduler ignores a non-zero exit code so it restarts nothing, and `--supervise` does the
+    /// restarting; a block that started working would run two restart loops.
     #[test]
     fn task_xml_has_no_time_limit_is_hidden_and_leaves_restarting_to_the_supervisor() {
         let xml = task_xml(Path::new(
@@ -1295,7 +1292,7 @@ mod tests {
         assert!(!xml_matches_task(&forged, exe));
     }
 
-    /// Must pass today and after the fix: the XML this build generates counts as registered, also
+    /// The XML this build generates counts as registered, also
     /// with an apostrophe in the path (`task_xml` writes `&apos;`, as `schtasks /Query` echoes it).
     #[test]
     fn the_generated_task_xml_counts_as_registered_even_with_escapes() {
@@ -1314,9 +1311,8 @@ mod tests {
         );
     }
 
-    /// `&` is legal in a Windows path, and the XML was built by interpolation — a repository under
-    /// `C:\Dev & Ops\` produced a document `schtasks /Create` rejects, after which autostart
-    /// degraded to one warning line and never worked again.
+    /// `&` is legal in a Windows path, and the XML is built by interpolation: `C:\Dev & Ops\`
+    /// would yield a document `schtasks /Create` rejects.
     #[test]
     fn a_path_with_xml_syntax_in_it_still_produces_a_valid_document() {
         let xml = task_xml(Path::new(
@@ -1401,8 +1397,8 @@ mod tests {
         );
     }
 
-    // `is_registered`/`register` touch the real Windows Task Scheduler — no fake backend, same
-    // reasoning as the Credential Manager test in Chunk 4 Task 1. #[ignore]d for the same reason.
+    // `is_registered`/`register` touch the real Windows Task Scheduler; there is no fake backend,
+    // so these are #[ignore]d like the Credential Manager test.
     #[test]
     #[cfg(windows)]
     #[ignore = "touches the real Windows Task Scheduler; run with --include-ignored on a desktop session"]
@@ -1529,7 +1525,7 @@ mod tests {
         assert!(one_line(Path::new("/opt/n\r/nucleos-core")).is_err());
     }
 
-    /// Two Linux backends must never both be installed (review of P1-6): a daemon that once found
+    /// Two Linux backends must never both be installed: a daemon that once found
     /// no user bus writes an XDG entry, and if the systemd unit from an earlier start is still
     /// enabled both launch at login, so the second daemon marks the first's runs interrupted.
     #[test]
@@ -1645,9 +1641,8 @@ mod tests {
         }
     }
 
-    /// Registering again at every start used to overwrite the task with the login one. A boot task
-    /// that points at a moved executable only has its command changed; it is never recreated, which
-    /// would need the password nobody keeps.
+    /// A boot task that points at a moved executable only has its command changed; it is never
+    /// recreated, which would need the password nobody keeps.
     #[test]
     fn reregistering_keeps_at_boot_mode() {
         let moved_boot_task = TaskPresence::Present(TaskState {

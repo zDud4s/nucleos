@@ -1,20 +1,16 @@
-//! Pure, DB-free derivation logic for `GET /runs/{id}/stop` (spec
-//! `<state_dir>/specs/2026-08-29-porque-parou-design.md` §7): "porque parou" — why a run stopped.
-//!
-//! `runs.rs` is over 3900 lines and `http.rs` is over 11000; nothing about this report belongs in
-//! either. This module is responsible for the parts that take state and times in and hand a verdict
-//! out — deriving the response's `kind` from a run's `status`, deriving the timeout verdict from
-//! elapsed time and the two independent ceilings, and the response's own shapes. Reading the run row
-//! and the `shadow_decisions` rows stays in the HTTP handler, which calls the functions here to turn
-//! what it read into a response.
+//! Pure, DB-free derivation logic for `GET /runs/{id}/stop`: why a run stopped. It takes state and
+//! times in and hands a verdict out — deriving the response's `kind` from a run's `status`, the
+//! timeout verdict from elapsed time and the two independent ceilings, and the response's own
+//! shapes. Reading the run row and the `shadow_decisions` rows stays in the HTTP handler, which
+//! calls the functions here to turn what it read into a response.
 
 use serde::Serialize;
 
 use crate::execution::runs::{ENDED_RUN_STATUSES, TERMINAL_RUN_STATUSES};
 
-/// One `kind` per real run status (spec §5.1) — nothing invented. Six of the eight keep their
-/// status's own name; only `awaiting_approval` and `timed_out` read differently, because the report
-/// is naming what a caller of this route wants to know about the run rather than echoing the column.
+/// One `kind` per real run status. Six of the eight keep their status's own name; only `awaiting_approval` and `timed_out` read
+/// differently, because the report is naming what a caller of this route wants to know about the
+/// run rather than echoing the column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -28,16 +24,11 @@ pub enum Kind {
     Running,
 }
 
-/// PURE: derives the response's `kind` from a run's `status` column (spec §5.1's table).
-///
-/// Gated on [`ENDED_RUN_STATUSES`] and [`TERMINAL_RUN_STATUSES`] — the two lists `runs.rs` already
-/// keeps as the source of truth for which statuses exist and what they mean — rather than a third,
-/// hand-typed list of valid statuses here that could drift from either. `awaiting_approval` and
-/// `running` are the two live statuses in neither list, and are matched first for that reason.
-///
-/// Returns `None` for a status this route has never seen: an eighth real status appearing here means
-/// `runs.rs` grew a status this table does not know about yet, which is a bug to surface rather than
-/// a kind to guess at.
+/// PURE: derives the response's `kind` from a run's `status` column. Gated on
+/// [`ENDED_RUN_STATUSES`] and [`TERMINAL_RUN_STATUSES`] — the lists `runs.rs` keeps as the source
+/// of truth — rather than a third, hand-typed list that could drift. `awaiting_approval` and
+/// `running` are in neither list and are matched first. `None` for an unknown status: a bug to
+/// surface, not a kind to guess at.
 pub fn derive_kind(status: &str) -> Option<Kind> {
     if status == "awaiting_approval" {
         return Some(Kind::Gate);
@@ -60,17 +51,16 @@ pub fn derive_kind(status: &str) -> Option<Kind> {
         return Some(match status {
             "completed" => Kind::Completed,
             "superseded" => Kind::Superseded,
-            // Every other TERMINAL_RUN_STATUSES entry is also in ENDED_RUN_STATUSES and was
-            // handled above; only `completed` and `superseded` fall through to here.
+            // Every other TERMINAL_RUN_STATUSES entry is also in ENDED_RUN_STATUSES and was handled
+            // above; only `completed` and `superseded` fall through to here.
             _ => return None,
         });
     }
     None
 }
 
-/// Only ever `"silence"` or `"undetermined"` (spec §6). Never `"wall"`: affirming the wall clock
-/// fired would require knowing when the run actually started, and `runs` has no `started_at` column
-/// to answer that from.
+/// Only ever `"silence"` or `"undetermined"`. Never `"wall"`: affirming the wall clock fired would require knowing when the run actually
+/// started, and `runs` has no `started_at` column to answer that from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
@@ -78,11 +68,10 @@ pub enum Verdict {
     Undetermined,
 }
 
-/// The fixed literal `measured_from` reports (spec §5, §6): `elapsed_seconds` is always measured
-/// from `created_at`, because `runs` has no `started_at` to measure from instead.
+/// `elapsed_seconds` is always measured from `created_at`, because `runs` has no `started_at`.
 pub const MEASURED_FROM: &str = "created_at";
 
-/// The `timeout` object of the response (spec §5, §5.1).
+/// The `timeout` object of the response.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TimeoutPayload {
     pub elapsed_seconds: i64,
@@ -90,29 +79,17 @@ pub struct TimeoutPayload {
     pub silence_ceiling_seconds: i64,
     pub measured_from: &'static str,
     pub verdict: Verdict,
-    /// Seconds the run spent queued for heavy-command admission. They do not count toward the wall
-    /// clock, so the verdict's ceiling grows by this much; `wall_ceiling_seconds` stays the
-    /// configured one.
+    /// Seconds the run spent queued for heavy-command admission; they do not count toward the wall
+    /// clock.
     pub admission_wait_seconds: i64,
 }
 
-/// PURE: derives the timeout verdict from elapsed time and `mode` (spec §6).
-///
-/// The two ceilings come from `runs::run_timeout_for_mode` and `runs::progress_timeout_for_mode`
-/// (themselves built on `runs::runs_unattended`) rather than a second `base * multiplier` computed
-/// here — two copies of that arithmetic is exactly the divergence spec §6 says this feature exists
-/// to make visible, so there is only ever the one.
-///
-/// The verdict itself compares `elapsed_seconds` against the WALL ceiling only. `elapsed_seconds`
-/// includes any time the run spent queued, so it is always a majorant of how long the run actually
-/// ran. If even that majorant has not reached the wall ceiling, the real running time cannot have
-/// reached it either, and the wall clock is ruled out — `"silence"`. Once the majorant reaches or
-/// passes the wall ceiling, either clock could have fired, and nothing here can tell them apart —
-/// `"undetermined"`. There is no third case.
-///
-/// The wall ceiling is the configured one plus the time the run spent queued for admission (the
-/// wall clock does not charge that time); this function reports no wait (0), and
-/// [`RunStopResponse::with_admission_wait`] re-derives the verdict with the real one.
+/// PURE: derives the timeout verdict from elapsed time and `mode`. The ceilings come from
+/// `runs::run_timeout_for_mode` and `runs::progress_timeout_for_mode`, never a second copy of that
+/// arithmetic. The verdict compares `elapsed_seconds` against the WALL ceiling only;
+/// `elapsed_seconds` is a majorant of how long the run actually ran, so below the ceiling the wall
+/// clock is ruled out (`"silence"`), otherwise either clock could have fired (`"undetermined"`).
+/// Reports no admission wait; [`RunStopResponse::with_admission_wait`] re-derives with the real one.
 pub fn derive_timeout_verdict(elapsed_seconds: i64, mode: &str) -> TimeoutPayload {
     let wall_ceiling_seconds =
         crate::execution::runs::run_timeout_for_mode(crate::state::DEFAULT_RUN_TIMEOUT, mode)
@@ -137,39 +114,28 @@ pub fn derive_timeout_verdict(elapsed_seconds: i64, mode: &str) -> TimeoutPayloa
     }
 }
 
-/// PURE: whether this run's mode ever produces a `shadow_decisions` row at all (spec §5.3).
-///
-/// A read of `mode` rather than a `COUNT(*) FROM shadow_decisions` — `hooks.rs` only inserts a row
-/// for `mode == "shadow"` or `mode == "worktree"`, so a `real` run's classifier verdicts are never
-/// written. A zero-row count cannot tell "nothing was decided" from "everything was decided and none
-/// of it was ever written", and the second is what is actually true for a `real` run: the gate saw
-/// every tool call and recorded none of them. `decisions_recorded` exists so the UI can say that,
-/// instead of reading an empty `leading_up` as "this run's gate did nothing".
+/// PURE: whether this run's mode ever produces a `shadow_decisions` row at all. A read of `mode`
+/// rather than a `COUNT(*)` — `hooks.rs` only inserts a row for `mode == "shadow"` or
+/// `mode == "worktree"`, so a `real` run's classifier verdicts are never written. A zero-row count
+/// could not tell "nothing was decided" from "decided and never written".
 pub fn decisions_recorded(mode: &str) -> bool {
     mode != "real"
 }
 
-/// Whether `kind` is one of the two the response carries `leading_up` for (spec §5.1): only `gate`
-/// and `timeout` bring the decisions leading up to the stop; every other kind's `leading_up` is
-/// `null`, not an omitted field and not an empty array standing in for "not applicable".
+/// Whether `kind` carries `leading_up`: only `gate` and `timeout`; every other kind's is `null`.
 pub fn kind_shows_leading_up(kind: Kind) -> bool {
     matches!(kind, Kind::Gate | Kind::Timeout)
 }
 
-/// Whether `kind` is the one the response carries the `gate` object for (spec §5.1's table: only
-/// the `awaiting_approval` row lists "objecto `gate`" in its "traz" column — the `timed_out` row
-/// lists only "objecto `timeout` + `leading_up`"). A `timeout` stop was not caused by any one
+/// Whether `kind` carries the `gate` object: only `gate`. A `timeout` stop was not caused by any one
 /// decision the way a pending gate is, so nothing is singled out of `leading_up` for it: `gate`
-/// stays `null` and every fetched decision — not `leading_up.len() + 1` of them — lands in
-/// `leading_up`.
+/// stays `null` and every fetched decision lands in `leading_up`.
 pub fn kind_shows_gate(kind: Kind) -> bool {
     matches!(kind, Kind::Gate)
 }
 
-/// One `shadow_decisions` row as the response reports it (spec §5.2): the same columns the table
-/// holds, except `tool_input` — which can be a whole file — is truncated, and the truncation is
-/// declared by the sibling `tool_input_truncated` rather than folded into the field as a marker
-/// string a reader could mistake for real content.
+/// One `shadow_decisions` row as the response reports it. `tool_input` (possibly a whole file) is
+/// truncated, and the truncation is declared by `tool_input_truncated` rather than a marker string.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GateDecisionView {
     pub tool_name: String,
@@ -183,24 +149,20 @@ pub struct GateDecisionView {
     pub created_at: String,
 }
 
-/// The full `GET /runs/{id}/stop` response (spec §5).
-///
-/// Every kind-specific field is present and `None` rather than omitted for a kind that does not use
-/// it (spec §5.1: "os campos ausentes vão a null e não omitidos"), so the shell never has to tell
-/// "not applicable" apart from "the daemon stopped sending this field".
+/// The full `GET /runs/{id}/stop` response. Every kind-specific field is present and `None` rather
+/// than omitted for a kind that does not use it, so a reader never confuses "not applicable" with
+/// "not sent".
 #[derive(Debug, Clone, Serialize)]
 pub struct RunStopResponse {
     pub run_id: i64,
     pub status: String,
     pub kind: Kind,
-    /// A readable sentence, always present — even for `completed` and `running`, which are not a
-    /// stop in the sense the rest of the response describes (spec §5.1).
+    /// A readable sentence, always present, even for `completed` and `running`.
     pub summary: String,
     pub decisions_recorded: bool,
     pub gate: Option<GateDecisionView>,
     pub timeout: Option<TimeoutPayload>,
-    /// The `N` decisions before the last one, most recent first — only for `kind: gate` and
-    /// `kind: timeout` (spec §5.1, §5.2).
+    /// The decisions before the last one, most recent first; `kind: gate` and `kind: timeout` only.
     pub leading_up: Option<Vec<GateDecisionView>>,
     /// `kind: failed` only.
     pub exit_code: Option<i64>,
@@ -227,25 +189,18 @@ impl RunStopResponse {
     }
 }
 
-/// How much of a raw `tool_input` a [`GateDecisionView`] carries verbatim before it is cut (spec
-/// §5.2: "pode ser um ficheiro inteiro"). Not spec-fixed; chosen to keep one decision readable
-/// without making a `leading_up` list of a hundred of them heavy.
+/// How much of a raw `tool_input` a [`GateDecisionView`] carries verbatim before it is cut.
 const TOOL_INPUT_PREVIEW_CHARS: usize = 2000;
 
-/// How much of a failed run's `stderr` the report keeps, counted from the END (spec §5.1: "cauda do
-/// `stderr`"). Nothing upstream bounds this field — `runner.rs` drains the child's stderr pipe with
+/// How much of a failed run's `stderr` the report keeps, counted from the END, with the same ceiling
+/// as `TOOL_INPUT_PREVIEW_CHARS`. Nothing upstream bounds this field — `runner.rs` drains the child's stderr pipe with
 /// `read_to_string`, so what a subprocess wrote is what the `runs` row holds — and this route is a
 /// summary, not the detail view: `GET /runs/{id}` is where the whole of it stays readable.
-///
-/// The same ceiling as `TOOL_INPUT_PREVIEW_CHARS` beside it, deliberately. Both answer the same
-/// question — how much raw text one field of a summary may carry — and a second number here would
-/// be a second thing to justify, with nothing to justify it from: neither is spec-fixed.
 const STDERR_TAIL_CHARS: usize = TOOL_INPUT_PREVIEW_CHARS;
 
 /// PURE: the last [`STDERR_TAIL_CHARS`] characters of `value`, or all of it when it is already
-/// shorter. Counted in `chars` and not bytes, like the `tool_input` cut above: a byte-indexed slice
-/// of arbitrary subprocess output lands mid-character sooner or later, and the panic it raises would
-/// be reported as the stop route failing rather than as the encoding trap it is.
+/// shorter. Counted in `chars`, not bytes: a byte-indexed slice of subprocess output could land
+/// mid-character and panic.
 fn tail_of(value: String) -> String {
     let total = value.chars().count();
     if total <= STDERR_TAIL_CHARS {
@@ -255,7 +210,7 @@ fn tail_of(value: String) -> String {
 }
 
 /// PURE: builds one [`GateDecisionView`] from a `shadow_decisions` row's own columns, applying the
-/// §5.2 truncation. The HTTP handler reads the row; this is the shaping of it into the response.
+/// `tool_input` truncation. The HTTP handler reads the row; this is the shaping of it into the response.
 #[allow(clippy::too_many_arguments)]
 pub fn gate_decision_view(
     tool_name: String,
@@ -288,8 +243,7 @@ pub fn gate_decision_view(
     }
 }
 
-/// The one sentence every response carries (spec §5: "sempre presente"), one per `kind` — even
-/// `completed` and `running`, which are not a stop in the sense the rest of the response describes.
+/// The one sentence every response carries, one per `kind`.
 fn summary_for(kind: Kind) -> &'static str {
     match kind {
         Kind::Gate => "the run is paused, waiting for a human to approve or deny a tool call",
@@ -303,7 +257,7 @@ fn summary_for(kind: Kind) -> &'static str {
     }
 }
 
-/// PURE: assembles the full [`RunStopResponse`] (spec §5, §7's "montar a resposta") from `kind`
+/// PURE: assembles the full [`RunStopResponse`] from `kind`
 /// plus everything the HTTP handler read — the run's own columns and, for `gate` and `timeout`
 /// kinds, the `shadow_decisions` rows newest-first. `kind` arrives already derived rather than
 /// being derived again in here, because the handler needs it first anyway, to decide whether the
@@ -311,10 +265,9 @@ fn summary_for(kind: Kind) -> &'static str {
 ///
 /// `decisions` splits in one place: for `kind: gate` only, its first row (the most recent) becomes
 /// `gate` and the rest become `leading_up`; for `kind: timeout`, nothing is singled out — every row
-/// passed in becomes `leading_up` and `gate` stays `None` (spec §5.1's table credits `timed_out`
-/// with "objecto `timeout` + `leading_up`" only, not `gate`). Every other kind gets `None` for both,
-/// per spec §5.1's "os campos ausentes vão a null e não omitidos". Every other kind-specific field
-/// follows the same rule: present in the struct, `None` unless `kind` is the one kind that uses it.
+/// passed in becomes `leading_up` and `gate` stays `None`. Every other kind gets `None` for both.
+/// Every other kind-specific field follows the same rule: present in the struct, `None` unless
+/// `kind` is the one kind that uses it.
 ///
 /// Callers must size `decisions` to match: `leading + 1` rows for `kind: gate` (one becomes `gate`,
 /// `leading` remain), `leading` rows for `kind: timeout` (all become `leading_up`) — otherwise
@@ -420,9 +373,6 @@ mod tests {
         assert_eq!(derive_kind("not_a_real_status"), None);
     }
 
-    /// The worked example from spec §6: run 900383, 37 minutes elapsed against an autonomous run's
-    /// 120-minute wall ceiling. The measured elapsed time (a majorant of how long the run actually
-    /// ran) has not reached the ceiling, so the wall clock is ruled out.
     #[test]
     fn run_900383_thirty_seven_minutes_against_a_120_minute_ceiling_is_silence() {
         let elapsed_seconds = 37 * 60;
@@ -568,8 +518,8 @@ mod tests {
         }
     }
 
-    /// Spec §5.1: "os campos ausentes vão a null e não omitidos". A `cancelled` response uses only
-    /// `summary` — every other kind-specific field must still serialize as `null`, not disappear.
+    /// A `cancelled` response uses only `summary` — every other kind-specific field must still
+    /// serialize as `null`, not disappear.
     #[test]
     fn a_kind_specific_field_this_kind_does_not_use_serialises_as_null_not_as_an_omitted_key() {
         let response = RunStopResponse {
@@ -606,8 +556,6 @@ mod tests {
         }
     }
 
-    /// Spec §5.2: truncation is declared by the sibling boolean, not folded into `tool_input` as a
-    /// marker string a reader could mistake for real content.
     #[test]
     fn tool_input_truncation_is_a_sibling_boolean_not_a_marker_in_the_field_itself() {
         let view = GateDecisionView {
@@ -668,8 +616,6 @@ mod tests {
         assert!(!view.tool_input_truncated);
     }
 
-    /// Spec §5.1: only `gate` and `timeout` carry `gate`/`leading_up`; the other six kinds carry
-    /// neither, whatever `decisions` the handler happened to pass in.
     #[test]
     fn only_the_gate_kind_singles_out_a_gate_from_decisions() {
         let decisions = vec![decision(Some("most recent")), decision(Some("older"))];
@@ -715,8 +661,7 @@ mod tests {
         }
     }
 
-    /// Spec §5.1's table credits `timed_out` with "objecto `timeout` + `leading_up`" only — not
-    /// `gate`. A timeout was not caused by any one decision the way a pending gate is, so nothing is
+    /// A timeout was not caused by any one decision the way a pending gate is, so nothing is
     /// singled out: every row the caller passes in lands in `leading_up`, and `gate` stays `None`
     /// even though `shadow_decisions` rows exist for the run.
     #[test]
@@ -738,7 +683,6 @@ mod tests {
         assert_eq!(response.leading_up.map(|rest| rest.len()), Some(2));
     }
 
-    /// Spec §5.1: each kind-specific field is `Some` only for the one kind that uses it.
     #[test]
     fn kind_specific_fields_are_populated_only_for_their_own_kind() {
         let failed = build_response(
@@ -772,11 +716,8 @@ mod tests {
         assert_eq!(superseded.successor_run_id, Some(2));
     }
 
-    /// Spec §5.1 calls this field "cauda do `stderr`", and a run's `stderr` has no ceiling anywhere
-    /// before it: `runner.rs` drains the child's pipe with `read_to_string` into a `String` that
-    /// grows to whatever the subprocess wrote. A summary report that hands that back whole is a log
-    /// viewer wearing the wrong field name, so what survives the cut is the END — where a failure
-    /// says what it was.
+    /// A summary report that hands that back whole is a log viewer wearing the wrong field name, so
+    /// what survives the cut is the END — where a failure says what it was.
     #[test]
     fn a_stderr_past_the_ceiling_keeps_its_tail_and_not_its_head() {
         let huge = format!("{}THE ACTUAL ERROR", "x".repeat(STDERR_TAIL_CHARS * 2));

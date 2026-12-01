@@ -1,6 +1,6 @@
 //! Metrics 4, 5 and 6: the gate over `verify_runs` windowed by `started_at`, the flaky/suspect
 //! snapshot from `verify::flaky`, the cache hit rate and the bypass ratio from
-//! `verify::observe::deviation` (spec §6.1).
+//! `verify::observe::deviation`.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -41,7 +41,7 @@ pub(crate) struct Row {
     pub started_at: String,
 }
 
-/// Probes run on a red already known; counting them would bias the rate down (spec §6.1, 4).
+/// Probes run on a red already known; counting them would bias the rate down.
 fn is_probe(row: &Row) -> bool {
     row.requested_by == REQUESTED_BY_FLAKE_CHECK
         || row.requested_by == REQUESTED_BY_BISECT
@@ -278,7 +278,7 @@ pub(crate) fn flaky_groups(
         .collect()
 }
 
-/// A snapshot with no window (spec §6.1, 5): each project's latest runs, worst rate first.
+/// A snapshot with no window: each project's latest runs, worst rate first.
 async fn flaky(pool: &SqlitePool, project: Option<&str>) -> sqlx::Result<Vec<FlakyGroup>> {
     let projects: Vec<String> = match project {
         Some(id) => vec![id.to_owned()],
@@ -399,7 +399,7 @@ mod tests {
             .unwrap()
     }
 
-    /// Spec §11: cached, queued and running are outside the denominator; probes (flake-check,
+    /// Cached, queued and running are outside the denominator; probes (flake-check,
     /// bisect) are outside the rate entirely.
     #[tokio::test]
     async fn gate_pass_rate_excludes_cached_queued_running_and_probe_runs() {
@@ -471,7 +471,7 @@ mod tests {
         );
     }
 
-    /// Spec §11: per (project, sha, group) the oldest row is the first try, by `started_at`;
+    /// Per (project, sha, group) the oldest row is the first try, by `started_at`;
     /// a first try in the previous window makes this window's row a retry.
     #[tokio::test]
     async fn gate_first_pass_vs_retry_orders_by_started_at_per_sha_and_group() {
@@ -546,7 +546,7 @@ mod tests {
         );
     }
 
-    /// Spec §11: a NULL group is counted as legacy and never ranked as a group.
+    /// A NULL group is counted as legacy and never ranked as a group.
     #[tokio::test]
     async fn legacy_group_name_is_bucketed_and_never_ranked() {
         let pool = crate::testdb::fresh_pool().await;
@@ -576,7 +576,7 @@ mod tests {
         );
     }
 
-    /// Spec §6.1, 5: flaky comes from `flaky::group_rates` over each project's recent history;
+    /// Flaky comes from `flaky::group_rates` over each project's recent history;
     /// suspect is `observed >= MIN_OBSERVED` and `flaky*1000 >= observed*SUSPECT_PER_MILLE`.
     #[tokio::test]
     async fn flaky_groups_come_from_the_flaky_module_with_its_suspect_rule() {
@@ -622,7 +622,7 @@ mod tests {
         );
     }
 
-    /// Spec §6.1, 6: the bypass ratio sums `observed` and `verify_units` over the projects and
+    /// The bypass ratio sums `observed` and `verify_units` over the projects and
     /// divides once. Two projects at 1/1 and 0/9 are 0.1, not the 0.5 an average would say.
     #[tokio::test]
     async fn bypass_ratio_is_summed_then_divided_not_averaged() {

@@ -6,7 +6,7 @@
 //! sha256 prefix of the whitespace-collapsed command, closed outcome and error tokens, the hashes
 //! of edited text, and (parser v2) 8-hex hashes of the basenames and ids a call or result mentions.
 //! **What it never keeps** is message text, thinking, file contents, error text or the
-//! arguments of a command: the privacy line of the devtime spec (§3.1/§8) is drawn here, before
+//! arguments of a command: the privacy line of devtime is drawn here, before
 //! anything reaches a row. Paths stay absolute and are relativised by the ingestion packet.
 //!
 //! **Vocabulary (v2).** A [`ParseVocab`] (the config's `rules.vocab`) is matched against prompts and

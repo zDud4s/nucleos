@@ -1,14 +1,12 @@
 // §spec pilar-de-browser
 
-// Package fence is spec §6.2 as code: in agent mode the browser emits GET and HEAD over HTTP(S),
+// Package fence is the browser fence as code: in agent mode the browser emits GET and HEAD over HTTP(S),
 // and nothing else leaves the machine.
 //
 // # Three layers, and what each one really closes
 //
-// The spec's first version named one mechanism and assumed it covered everything. The spike of
-// 2026-08-15 measured that it did not, so the fence is three layers with different blind spots, and
-// this table is the only honest way to describe it. It is written here rather than in a design doc
-// because the blind spots are what a reader needs before they touch any of it.
+// No single mechanism covers everything (measured), so the fence is three layers with different
+// blind spots. Read the blind spots before touching any of it.
 //
 //	Layer                      Closes                                  Blind to
 //	-------------------------  --------------------------------------  ---------------------------
@@ -25,25 +23,21 @@
 //
 // WebRTC is closed by none of the three — not the CDP fence, not the CSP, not the proxy. It is
 // closed OUTSIDE this file, by a preference written into the profile before the browser starts
-// (spec §6.2b; see launch.applyWebRTCPolicy), which is worth knowing here: nothing you add to this
-// table will govern it.
+// (see launch.applyWebRTCPolicy): nothing you add to this table will govern it.
 //
-// # How narrow the proxy actually is, since it is easy to overrate
+// # How narrow the proxy actually is
 //
 // Almost all real traffic reaches it as CONNECT and passes through opaque. Its unique contribution is
-// plaintext `ws://`, which the CDP layer cannot see at all — and real sites use `wss://`, which it
-// cannot see either. So it is a thin layer that closes one measured hole and backstops the CSP on
-// plain-http documents, and the security of this pillar does not rest on it. Saying otherwise would
-// put weight on the layer least able to carry it.
+// plaintext `ws://`, which the CDP layer cannot see at all. It closes one measured hole and backstops
+// the CSP on plain-http documents; the security of this pillar does not rest on it.
 //
 // # Why wss: is layer 2's job and not layer 3's
 //
 // With a proxy configured, Chrome sends `ws://` through it as an ordinary absolute-form GET carrying
 // `Upgrade: websocket`, which the proxy reads and refuses. `wss://` it sends as `CONNECT host:443`,
 // byte-identical to the CONNECT for any https sub-resource on the same host. Refusing it would mean
-// refusing https. So the proxy does not pretend to close it, and `connect-src 'none'` does — which
-// is also what the spike measured containing a blob: document, because a blob: inherits its parent's
-// policy.
+// refusing https. So `connect-src 'none'` closes it, which also contains a blob: document, because a
+// blob: inherits its parent's policy.
 package fence
 
 import (
@@ -66,11 +60,11 @@ type ProfileKind string
 
 const (
 	// Ephemeral is a profile with no identity in it. There are no cookies to spend, so a document
-	// from any host costs nothing beyond rendering it — spec §5.3 routes exactly the off-list
-	// requests here.
+	// from any host costs nothing beyond rendering it, and exactly the off-list
+	// requests are routed here.
 	Ephemeral ProfileKind = "ephemeral"
 	// Project is a profile with live sessions. A document from an off-list host executes next to
-	// those cookies, so it is refused before it runs (spec §5.4).
+	// those cookies, so it is refused before it runs.
 	Project ProfileKind = "project"
 )
 
@@ -88,14 +82,13 @@ type Policy struct {
 	// Loopback is what this profile may reach ON THIS MACHINE, as "scheme://host:port". Empty means
 	// nothing, which is the normal case.
 	//
-	// A separate field rather than entries in Origins, and the separation is the point. Origins is
-	// about which sites the profile's cookies may meet; this is about which of OUR OWN services a
-	// page may address. They fail in opposite directions — a too-wide Origins spends the person's
-	// session on a stranger, a too-wide Loopback hands a stranger the núcleo — and one list would
-	// mean an entry added for the first reason silently doing the second.
+	// Separate from Origins on purpose: Origins is which sites the profile's cookies may meet; this is
+	// which of OUR OWN services a page may address. They fail in opposite directions (too-wide Origins
+	// spends the session on a stranger, too-wide Loopback hands a stranger the núcleo), and one list
+	// would let an entry added for the first reason silently do the second.
 	//
-	// It also accepts http://, which Origins never does: a local dev server on plain http is the
-	// ordinary case here, and there is no session on it to lose.
+	// It also accepts http://, which Origins never does: a local dev server on plain http has no
+	// session to lose.
 	Loopback []string
 	// ForbiddenPorts are loopback ports that no Loopback entry can open: the daemon's HTTP port,
 	// every sidecar's port, the shell's CDP ports. They are checked BEFORE Loopback, so a listed
@@ -103,36 +96,27 @@ type Policy struct {
 	ForbiddenPorts []int
 	// Writable are the origins this profile may submit a form to.
 	//
-	// A subset of Origins in practice and NOT by construction: reading a site and acting as the
-	// person on it are different sentences, and the second is never implied by the first. There are
-	// sites one wants an agent to read and on which one wants it to submit nothing — read the Jira
-	// and open no tickets, read the inbox and answer nothing — so the two lists are two lists.
+	// A subset of Origins in practice and NOT by construction: reading a site never implies acting as
+	// the person on it (read the Jira, open no tickets).
 	//
-	// Nothing enforces the subset here either, and that is deliberate rather than an omission: an
-	// entry that is writable and not admitted is inert, because [Decide] refuses the document for
-	// its origin a few lines below the write rule. Validating the relation would be a check that
-	// rejects a configuration nothing can act on, and the ordering that makes it inert is measured
-	// in the table test rather than asserted twice.
+	// The subset is deliberately not validated: a writable entry that is not admitted is inert,
+	// because [Decide] refuses the document for its origin below the write rule.
 	//
-	// Loopback entries are accepted here for the same reason Loopback itself accepts http: if a
-	// profile has business with a local service at all, whether it may be written to is the same
-	// question asked of the same list, and answering it somewhere else would be a second rule.
+	// Loopback entries are accepted here too: whether a local service may be written to is the same
+	// question asked of the same list.
 	Writable []string
 }
 
-// ErrNoProfileKind is [Policy.Validate]'s refusal to fence a profile nobody named. Spec §6.2a's rule
-// — a fence that is not there does not get to look like one that is — applied to configuration
-// rather than to attachment.
+// ErrNoProfileKind is [Policy.Validate]'s refusal to fence a profile nobody named: a fence that is
+// not there must not look like one that is.
 var ErrNoProfileKind = errors.New("fence: policy names no profile kind, refusing to build a fence with a default")
 
 // ValidateEmbedded is [Policy.Validate] for the shell's embedded agent environment, with one rule
 // changed: a project profile may have an empty origin list.
 //
-// The environment is prepared when the shell opens, before the project has admitted a single site,
-// and it must exist then or no agent tab can ever open. An empty list still admits nothing (see
-// [Decide]), so the fence stays closed; the reason Validate refuses it — a session that looks like a
-// broken browser — does not apply to an environment with no session in it yet. Every other rule
-// is Validate's.
+// The environment is prepared when the shell opens, before the project has admitted a site. An empty
+// list still admits nothing (see [Decide]), so the fence stays closed. Every other rule is
+// Validate's.
 func (p Policy) ValidateEmbedded() error {
 	return p.validate(true)
 }
@@ -187,7 +171,7 @@ func (p Policy) validate(emptyProject bool) error {
 
 // Verdict is one decision. Allow and Consequence are mutually exclusive by construction: a refusal
 // always names why, because the agent is shown the reason and "blocked" tells it nothing it can act
-// on (spec §6.2).
+// on.
 type Verdict struct {
 	Allow       bool
 	Consequence browser.Consequence
@@ -208,29 +192,25 @@ type Request struct {
 	Method string
 	URL    string
 	// ResourceType is CDP's: "Document", "XHR", "Image", "Script", … A document is the one that
-	// executes in the profile, which is why the allowlist applies to it and not to the rest (§5.5).
+	// executes in the profile, which is why the allowlist applies to it and not to the rest.
 	ResourceType string
 	Headers      map[string]string
 	// Armed is the origin an ACT has opened a write window for, and "" when no act is in flight.
 	//
-	// The fifth condition of the write rule lives here rather than in Policy because it is not
-	// configuration: it is a fact about this instant — that a click or a key press on something the
-	// reading showed is what caused this request. The driver arms it before the verb and disarms it
-	// when the verb returns (see chrome/write.go); this package only reads it, which keeps Decide a
-	// table test with no Chrome in it.
+	// Not configuration but a fact about this instant: a click or key press on something the reading
+	// showed caused this request. The driver arms it before the verb and disarms it when the verb
+	// returns (see chrome/write.go); this package only reads it, keeping Decide Chrome-free.
 	//
-	// Without it, "this origin may be written to" would be a blank cheque: hostile content INSIDE a
-	// granted origin — a comment on a forum, an issue title — could submit that origin's forms on
-	// its own, with the agent doing nothing at all.
+	// Without it, a write grant would be a blank cheque: hostile content INSIDE a granted origin
+	// (a forum comment, an issue title) could submit that origin's forms with the agent idle.
 	Armed string
 }
 
-// IsDocument reports whether this request would produce a document — top-level or in a frame. Spec
-// §5.4 makes no distinction between the two, and the version of the spec that did left the iframe
-// path open.
+// IsDocument reports whether this request would produce a document — top-level or in a frame. No
+// distinction is made between the two: treating iframes differently left that path open.
 func (r Request) IsDocument() bool { return strings.EqualFold(r.ResourceType, "Document") }
 
-// Decide is the request-stage rule. Pure, so the whole of §6.2 is a table test with no Chrome in it.
+// Decide is the request-stage rule. Pure, so the whole fence is a table test with no Chrome in it.
 //
 // The order of the checks decides which reason a refusal reports when more than one applies, and it
 // runs from the most fundamental outwards: a scheme we do not speak, then a channel that would carry
@@ -245,10 +225,8 @@ func Decide(policy Policy, request Request) Verdict {
 	switch strings.ToLower(parsed.Scheme) {
 	case "http", "https":
 	case "ws", "wss":
-		// Defence in depth that has never fired: the spike measured that Fetch never sees a ws: url
-		// at all, so if this branch ever does trigger, Chrome changed and the proxy is no longer the
-		// only thing standing between a page and a bidirectional socket. Worth keeping for that
-		// signal alone.
+		// Defence in depth: Fetch never sees a ws: url (measured), so if this branch fires, Chrome
+		// changed and the proxy is no longer the only thing between a page and a bidirectional socket.
 		return refuse(browser.ConsequenceChannel, "%s is not HTTP", parsed.Scheme)
 	default:
 		// file:, ftp:, chrome-extension: and anything else. data:/blob:/javascript: never reach
@@ -261,12 +239,10 @@ func Decide(policy Policy, request Request) Verdict {
 	}
 
 	if isServiceWorkerScript(request.Headers) {
-		// Spec §5.8. Everything else about this request is allowed — it is a GET for a script, often
-		// from a listed origin — and letting it through installs code that keeps running after the
-		// page closes and survives into the person's headful session. The spike measured that failing
-		// THIS request is what stops the registration, and that it only works with the interception
-		// on the browser session: on the page session the request never appears and the worker
-		// installs regardless.
+		// Otherwise this is an allowed GET for a script, but letting it through installs code that
+		// outlives the page and survives into the person's headful session. Failing THIS request stops
+		// the registration (measured), and only with interception on the browser session: on the page
+		// session the request never appears and the worker installs regardless.
 		return refuse(browser.ConsequenceServiceWorker, "a service worker would stay in this profile")
 	}
 
@@ -288,22 +264,17 @@ func Decide(policy Policy, request Request) Verdict {
 
 	// Loopback, for EVERY resource type and in both kinds of profile.
 	//
-	// This is the one place the fence protects us rather than the site on the other side, and it is
-	// the reason spec §5.5's "sub-resources are unrestricted" cannot be read literally. Agent mode is
-	// launched with --proxy-bypass-list=<-loopback> precisely so the fence sees loopback traffic; the
-	// consequence is that a page CAN address this machine's own services — the núcleo's API, the
-	// other sidecars, all of which answer on 127.0.0.1 (the browser itself does not: it has no
-	// debugging port, only a pipe). An
-	// allowlist entry is the only way in, so a profile that has business with a local service says so
-	// in configuration rather than by a page guessing a port.
+	// The one place the fence protects us rather than the site on the other side, so sub-resources
+	// are NOT unrestricted. Agent mode is launched with --proxy-bypass-list=<-loopback> so the fence
+	// sees loopback traffic; a page CAN therefore address this machine's own services (the núcleo's
+	// API, the other sidecars, all on 127.0.0.1; the browser itself has no debugging port, only a
+	// pipe). An allowlist entry is the only way in.
 	if isLoopbackURL(request.URL) {
 		if verdict := decideLoopback(policy, loopbackOriginOf(request.URL)); !verdict.Allow {
 			return verdict
 		}
-		// Admitted by name, so the site allowlist below does not also have to cover it — and could
-		// not, being https-only by design. This is what makes a local dev server on plain http
-		// reachable at all: it is not on the web, there is no session on it to spend, and the núcleo
-		// wrote its address down on purpose.
+		// Admitted by name, so the https-only site allowlist below does not have to cover it. This is
+		// what makes a local dev server on plain http reachable at all.
 		return allow()
 	}
 
@@ -321,18 +292,16 @@ func Decide(policy Policy, request Request) Verdict {
 // NeedsWriteWindow reports whether this request is the kind the write rule judges, and therefore
 // whether a driver has to go looking for an armed window before it calls [Decide].
 //
-// It lives here rather than in the driver so the two cannot drift. A driver that stopped filling
-// [Request.Armed] for a request Decide still judges would turn every form submission in the product
-// into a refusal saying nothing caused it — which is true of the field and false of the world, and
-// is the one refusal nobody could act on.
+// It lives here rather than in the driver so the two cannot drift: a driver that stopped filling
+// [Request.Armed] for a request Decide still judges would turn every form submission into a
+// refusal saying nothing caused it.
 func NeedsWriteWindow(request Request) bool {
 	return strings.EqualFold(strings.TrimSpace(request.Method), "POST") && request.IsDocument()
 }
 
 // decideWrite is the write rule: the five conditions under which a POST leaves this machine.
 //
-// Everything else about §6.2 is unchanged, and this is the whole of the exception. The conditions
-// are, in the order they are asked:
+// The conditions, in the order they are asked:
 //
 //  1. It produces a DOCUMENT. A POST from a script — fetch, XHR, a beacon — is the path hostile
 //     content would take without passing through any act at all, so the ferry stays GET-only and so
@@ -340,54 +309,41 @@ func NeedsWriteWindow(request Request) bool {
 //  2. It goes to an origin this file can name. A form aimed at something that is not an https
 //     origin (or a loopback service the profile was given) has no identity to check a grant against.
 //  3. An ACT caused it. See [Request.Armed].
-//  4. It goes back to the origin the act was on. A cross-origin write is the exfiltration §6.2
-//     exists to close, and no grant makes it something else.
+//  4. It goes back to the origin the act was on. A cross-origin write is exfiltration, and
+//     no grant makes it something else.
 //  5. That origin has a write grant in this profile — a person's decision, taken at the login.
 //
 // # Why the grant is asked LAST, and not first
 //
-// The order decides which reason a refusal reports when more than one applies, and only one of these
-// five points at a person. Refusing a script-driven POST with "ask for the wheel so someone can
-// grant this" would send a person to hand over a permission that changes nothing: the request would
-// still not leave, because nothing acted. So the conditions about THIS REQUEST are asked before the
-// condition about configuration, which is the same shape [Decide] already has — it ends on the
-// allowlist, having refused everything it can refuse for what the request itself is.
+// The order decides which reason a refusal reports, and only the grant points at a person. Refusing
+// a script-driven POST with "ask for the wheel" would send a person to grant a permission that
+// changes nothing, because nothing acted. So conditions about THIS REQUEST come before the one about
+// configuration, the same shape as [Decide].
 func decideWrite(policy Policy, request Request) Verdict {
 	origin := WriteOriginOf(request.URL)
 
-	// # The proxy asks this question too, and can answer less of it
+	// The proxy asks this question too, and can answer less of it. A caller with no ResourceType is
+	// the loopback proxy (see proxy.go's handle): it sees bytes on a socket, so it cannot tell a form
+	// submission from a scripted POST or know what any act is doing. It leaves the ALLOWLIST to the
+	// CDP fence for the same reason, and the write rule divides the same way. Both layers must agree:
+	// if the proxy answers 403 to a granted form the CDP fence allowed, the record says it left
+	// while the agent sees a refusal.
 	//
-	// A caller with no ResourceType is the loopback proxy (see proxy.go's handle): it sees bytes on a
-	// socket, not Chrome's classification, so it cannot tell a form submission from a scripted POST
-	// and it has no idea what any act is doing. It is already the layer that leaves the ALLOWLIST to
-	// the CDP fence for exactly that reason, and the write rule divides the same way.
-	//
-	// This was found by the gate rather than reasoned out, and the shape is worth recording: the CDP
-	// fence allowed a granted form, the driver wrote the submission down as having left, and the
-	// proxy answered 403 to the same request a layer later. The agent got a page saying
-	// "non-get-method" from a fence that had just decided otherwise — two layers of one rule
-	// disagreeing, with the record already written by the one that said yes.
-	//
-	// What is left here is the part the proxy CAN answer, and it is not nothing: a POST may pass only
-	// to an origin a person granted. Everything else about the rule is decided upstream, by the layer
-	// that sees which requests are documents and which act is in flight — and nothing reaches this
-	// point that the CDP fence did not already allow.
+	// What the proxy CAN answer: a POST may pass only to an origin a person granted. Nothing
+	// reaches this point that the CDP fence did not already allow.
 	if request.ResourceType == "" {
 		if origin == "" || !listedWritable(origin, policy.Writable) {
-			// Reported as the METHOD and never as a form, which is the only thing this layer can
-			// honestly claim. Naming the handoff here would tell an agent a person could grant this,
-			// and for a scripted POST that is false — and telling a form from a script is precisely
-			// what this layer cannot do. So it says what it knows: a POST has a consequence.
+			// Reported as the METHOD, never as a form: this layer cannot tell a form from a script,
+			// and naming the handoff would wrongly tell the agent a person could grant a scripted POST.
 			return refuse(browser.ConsequenceMethod, "POST has a consequence")
 		}
 		return allow()
 	}
 
-	// Before anything about origins, and the order matters for what gets REPORTED. Nothing on the
-	// page was submitted here — a script made a request — so the agent learning "POST has a
-	// consequence" is right, and "that button submits a form" would be a sentence about a button that
-	// does not exist. Asking about the origin first would put that sentence on every scripted POST to
-	// a plain-http host.
+	// Before anything about origins, for what gets REPORTED: a script made this request, so "POST has
+	// a consequence" is right and "that button submits a form" would describe a button that does not
+	// exist. Asking about the origin first would put that sentence on every scripted POST to a
+	// plain-http host.
 	if !request.IsDocument() {
 		return refuse(browser.ConsequenceMethod, "POST has a consequence")
 	}
@@ -464,11 +420,9 @@ func listedWritable(origin string, entries []string) bool {
 // is not terminating that TLS can say anything about them. So this does NOT try to police method or
 // content — the CDP layer does that, and it can, because it sees the request before it is encrypted.
 //
-// What was here first was a rule refusing any port but 443, and it was removed rather than kept for
-// comfort. It bought nothing — a page that wants to reach a host of its choosing does it on 443,
-// which was allowed — and it broke the case `core/src/browser_policy.rs` explicitly supports, an
-// origin with its own port such as https://jira.example.com:8443. A check that blocks legitimate
-// configuration while stopping nothing is worse than no check: it reads as a boundary.
+// There is deliberately no "443 only" rule: a page reaches a host of its choosing on 443 anyway, and
+// the rule would break an origin with its own port such as https://jira.example.com:8443, which
+// `core/src/browser_policy.rs` supports.
 //
 // What remains is the boundary that is real: loopback is this machine.
 func DecideTunnel(policy Policy, hostPort string) Verdict {
@@ -606,7 +560,7 @@ type Response struct {
 func (r Response) IsDocument() bool { return strings.EqualFold(r.ResourceType, "Document") }
 
 // DecideResponse is the response-stage rule, and it exists for one thing the request stage cannot
-// see: a download announces itself in the response, not in the request (spec §6.2, test 8).
+// see: a download announces itself in the response, not in the request.
 //
 // Browser.setDownloadBehavior("deny") is set as well. Two mechanisms rather than one because they
 // fail differently — the browser-level setting covers a download this function never sees, and this
@@ -708,7 +662,7 @@ func listed(origin string, entries []string) bool {
 
 // describeOrigin names the host in a refusal without echoing the whole url back.
 //
-// The url is attacker-controlled text on its way into the agent's context (spec §6.5). A path and a
+// The url is attacker-controlled text on its way into the agent's context. A path and a
 // query add nothing a caller can act on and give a page somewhere to write a sentence, so only the
 // origin travels — and when there is no origin, only the scheme.
 func describeOrigin(raw, origin string) string {

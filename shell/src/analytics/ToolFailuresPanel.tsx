@@ -7,7 +7,7 @@ import { classShares, errorClassLabel, programText, topTools } from "./tool-fail
 
 /**
  * Tool failures (metric 7, follow-up A): which tool calls of the owner's sessions failed, by class and
- * by tool. Programs only — never full arguments, a worktree or a session (spec analytics-devtime §8).
+ * by tool. Programs only — never full arguments, a worktree or a session.
  */
 export function ToolFailuresPanel({ failures }: { failures: DevtimeToolFailures }) {
   const tools = topTools(failures.by_tool);

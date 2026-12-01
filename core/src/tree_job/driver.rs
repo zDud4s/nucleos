@@ -123,7 +123,7 @@ pub async fn tick(state: &AppState) {
     };
     let gate = production_gate(state);
     let ids: Vec<String> = jobs.into_iter().map(|job| job.id).collect();
-    // Jobs advance side by side, a few at a time: one slow job (a gate, a git call) no longer holds
+    // Jobs advance side by side, a few at a time: one slow job (a gate, a git call) does not hold
     // the rest of the pass. Each pass still runs under its own job's lock, and `advance` shares
     // nothing else between jobs, so two jobs moving together cannot see each other's state.
     crate::conductor::sweep::for_each_bounded(
@@ -288,8 +288,8 @@ async fn pass(
     landing_step(state, &mut job, parks).await
 }
 
-/// A root whose run is over and reported `blocked` or `failed` gets the one rescue run a branch gets
-/// (spec B6); only when that is spent too is the owner asked, on the root itself. `park_or_ask` asks
+/// A root whose run is over and reported `blocked` or `failed` gets the one rescue run a branch gets;
+/// only when that is spent too is the owner asked, on the root itself. `park_or_ask` asks
 /// once while the decision is open, and the job stays unfinished and unlanded because the root is
 /// not `done`.
 async fn root_step(state: &AppState, job: &TreeJob, parks: &mut Vec<Park>) -> Result<(), String> {
@@ -460,7 +460,7 @@ async fn at_work(
     // The report is written by `node_close` while the run is still alive, so a run that is over
     // with no report died before closing (typically a daemon restart relaunched it and it died
     // within seconds). A node already closed `done` through another path is not that case.
-    // A run that wrote its `done` handoff file and exited without `node_close` (ticket #355) is
+    // A run that wrote its `done` handoff file and exited without `node_close` is
     // recorded through the close path, so its gate starts; any other file falls through to the rescue.
     let recovered = report.result.is_none()
         && report.run_id.is_some()
@@ -527,8 +527,8 @@ async fn at_work(
                         outcome
                     };
                     let suffix = rescue::stopped_suffix(ended, handoff.as_deref());
-                    // A rescue that cannot start is a rescue spent: an error here used to end the
-                    // pass for the branch every tick and never reach the owner question (#355).
+                    // A rescue that cannot start is a rescue spent: an error here would end the
+                    // pass for the branch every tick and never reach the owner question.
                     match rescue::attempt(state, &node, run, &suffix).await {
                         Ok(true) => return Ok(()),
                         Ok(false) => {}
@@ -733,8 +733,8 @@ async fn red(
         return persist(pool, job).await;
     }
 
-    // A red the machine caused (broker exit 75/76, pool timeout) measured nothing about the code
-    // (spec G2): no fix and no rescue is spent. It gates again after a backoff, and past the cap
+    // A red the machine caused (broker exit 75/76, pool timeout) measured nothing about the code,
+    // so no fix and no rescue is spent. It gates again after a backoff, and past the cap
     // the branch is parked with an explicit infrastructure reason.
     {
         let held = job
@@ -872,7 +872,7 @@ async fn merge(
         match settled {
             MergeSettlement::NotMerged { reason } => {
                 tracing::warn!(job = %job.id, branch = name, %reason, "the queue did not merge the branch");
-                // A passing cause backs off on the ladder; anything else asks the owner (B4).
+                // A passing cause backs off on the ladder; anything else asks the owner.
                 merge_recovery::on_not_merged(pool, job, name, node, &reason, claim, parks).await?;
             }
             MergeSettlement::Conflicted {
@@ -2912,7 +2912,7 @@ pub(super) mod tests {
         assert_eq!(fx.requests().await, 0, "nothing is queued");
     }
 
-    /// Guard: unlanded work with a root that is not done keeps waiting.
+    /// Unlanded work with a root that is not done keeps waiting.
     #[tokio::test]
     async fn an_integration_tree_not_yet_on_master_stays_open() {
         const JOB: &str = "drv-not-landed";
@@ -2929,8 +2929,7 @@ pub(super) mod tests {
         assert!(!job.manifest.extra.contains_key("land_sha"));
     }
 
-    /// Guard: this may pass before the empty-tree completion change, but work in flight must not
-    /// finish the job.
+    /// Work in flight must not finish the job.
     #[tokio::test]
     async fn a_branch_still_building_keeps_an_unmerged_tree_open() {
         const JOB: &str = "drv-empty-building";
@@ -3766,7 +3765,7 @@ pub(super) mod tests {
     }
 
     /// A work leaf whose branch has no commit over the feature branch is never gated, never merged,
-    /// and the owner is asked about it (seen live in vigia-1110-slash-ambient-mcp).
+    /// and the owner is asked about it.
     #[tokio::test]
     async fn a_work_leaf_with_no_commit_is_parked_as_no_change_instead_of_gated() {
         const JOB: &str = "drv-no-change-leaf";
@@ -3839,7 +3838,7 @@ pub(super) mod tests {
         assert_no_change(&fx, JOB, "ambient", NODE).await;
     }
 
-    /// The live failure end to end: the only work leaf changed nothing and the root changed nothing.
+    /// End to end: the only work leaf changed nothing and the root changed nothing.
     /// The job must not finish as if it had succeeded; it stays open on the owner's question.
     #[tokio::test]
     async fn a_tree_whose_only_leaf_changed_nothing_does_not_finish() {
@@ -3877,7 +3876,7 @@ pub(super) mod tests {
         assert!(fx.open_jobs().await.contains(&JOB.to_owned()));
     }
 
-    /// Guard: a branch with real commits keeps today's path, gate then merge, and carries no record.
+    /// A branch with real commits is gated then merged, and carries no record.
     #[tokio::test]
     async fn a_branch_with_commits_is_gated_and_merged_as_before() {
         const JOB: &str = "drv-change-kept";
@@ -3906,7 +3905,7 @@ pub(super) mod tests {
     /// A job with one branch `api` at work behind `api-node`, whose run ended with `outcome`.
     async fn job_whose_branch_reported(fx: &Fixture, job: &str, outcome: &str) {
         stopped_job(fx, job, outcome).await;
-        // The one rescue is already spent, so the branch parks as it did before rescues existed.
+        // The one rescue is already spent, so the branch parks.
         fx.save_launch_keyed("api-node", "rescue-0").await;
     }
 
@@ -4159,7 +4158,7 @@ pub(super) mod tests {
         assert_eq!(rows, 1, "repeated ticks asked nothing more");
     }
 
-    /// Guard: passes today and must keep passing. A run that is still live has not stopped, so its
+    /// A run that is still live has not stopped, so its
     /// report is not yet the node's last word.
     #[tokio::test]
     async fn a_blocked_branch_whose_run_is_still_live_does_not_park() {
@@ -4182,9 +4181,9 @@ pub(super) mod tests {
         assert!(fx.open_questions(JOB, "api-node").await.is_empty());
     }
 
-    /// The job's root tops no branch, so there is nothing for `decisions::park` to park: GREEN has
-    /// to give the root another way to ask. What the owner needs is pinned instead: one open
-    /// decision of this job, and the job neither finished nor landing.
+    /// The job's root tops no branch, so there is nothing for `decisions::park` to park, so the
+    /// root asks another way: one open decision of this job, and the job neither finished nor
+    /// landing.
     #[tokio::test]
     async fn a_root_reporting_blocked_parks_and_asks_the_owner() {
         const JOB: &str = "drv-root-blocked";
@@ -4259,8 +4258,7 @@ pub(super) mod tests {
         assert_eq!(fx.launches("api-node", "rescue-").await, 0);
     }
 
-    /// Guard: this passes today because the second park failure is only logged. It ensures that a
-    /// root which tops a branch still asks once and never starts a paid run.
+    /// A root which tops a branch still asks once and never starts a paid run.
     #[tokio::test]
     async fn a_blocked_root_that_tops_a_branch_parks_once_across_ticks() {
         const JOB: &str = "drv-root-branch-blocked-once";
@@ -4328,7 +4326,7 @@ pub(super) mod tests {
         assert_eq!(rows, 1, "the old report asked nothing a second time");
     }
 
-    /// Spec B6: the root gets the one rescue run a branch gets before the owner is asked.
+    /// The root gets the one rescue run a branch gets before the owner is asked.
     #[tokio::test]
     async fn a_blocked_root_gets_one_rescue_run_before_the_owner_is_asked() {
         const JOB: &str = "drv-root-rescue";
@@ -4420,7 +4418,7 @@ pub(super) mod tests {
         assert!(asked[0].to_lowercase().contains("budget"), "{:?}", asked[0]);
     }
 
-    // ---- gap 3: a start refused for disk alone is retried by the driver ---------------------------
+    // ---- a start refused for disk alone is retried by the driver ---------------------------
 
     /// A layer no real disk can hold, and the same layer measured at no cost.
     const SHORT_GB: f64 = 1e12;
@@ -4977,12 +4975,10 @@ pub(super) mod tests {
         assert_eq!(count_of(&fx, "decisions").await, decisions_before + 1);
     }
 
-    // ---- Fix J: a second disk refusal of the same branch is asked about again -----------------------
+    // ---- a second disk refusal of the same branch is asked about again -----------------------
     //
-    // The refusals below go through the real route (`start_pending` posts `/branch_start`), so the
-    // record, the ask and the id are written by the production code. Assumed seams:
-    // `pending_decision_id(job_id, name, generation)` and the manifest key
-    // `pending_start_generation`, which starts at 1 and grows when the replay drops a record.
+    // The refusals below go through the real route (`start_pending` posts `/branch_start`).
+    // `pending_start_generation` starts at 1 and grows when the replay drops a record.
 
     /// A job with no branch whose `PENDING_LAYER` the disk refuses, and no pending record yet.
     async fn job_the_disk_refuses(fx: &Fixture, job: &str) {
@@ -5150,7 +5146,7 @@ pub(super) mod tests {
         assert_eq!(announced, 1, "admitted is announced once");
     }
 
-    // ---- gap 4: a conflict is the resolver's before it is the owner's ------------------------------
+    // ---- a conflict is the resolver's before it is the owner's ------------------------------
 
     const CLASH_JOB: &str = "drv-clash";
     const CLASH_NODE: &str = "api-node";
@@ -5421,7 +5417,7 @@ pub(super) mod tests {
         assert_eq!(fx.requests().await, 1, "no further attempt was queued");
     }
 
-    /// Spec B4: an unclaimed conflict is not left to the owner while the node can be started
+    /// An unclaimed conflict is not left to the owner while the node can be started
     /// again: a resolve-conflict run starts in the tree and the branch goes back to `fixing`.
     #[tokio::test]
     async fn a_conflict_no_resolver_picks_up_starts_a_resolve_run_in_the_tree() {

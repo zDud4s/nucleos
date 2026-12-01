@@ -1,22 +1,15 @@
 /**
  * The house's own mark, small enough to sit inside a ring.
  *
- * **A mark rather than the provider's name.** The notch printed `claude` and `codex` beside their
- * rings, and at this size the word costs more room than the drawing it labels — two rings and two
- * captions, in a column that has to stay narrow enough to live on a screen edge. A mark is
- * recognised without being read, which is the whole difference at this size.
+ * **A mark rather than the provider's name:** at this size the word costs more room than the
+ * drawing, in a column that has to stay narrow enough to live on a screen edge.
  *
- * **Where the artwork comes from.** simple-icons 16.32.0 (`icons/claude.svg`, `icons/openai.svg`),
- * whose icon files are released under CC0-1.0 — a public-domain dedication, so nothing is owed for
- * carrying them here. The trademarks themselves remain Anthropic's and OpenAI's; a mark identifies
- * whose quota a ring is counting and claims nothing else. Kept as path data in this file rather
- * than as a dependency: two glyphs are not worth a package, and the package carries three thousand
- * more.
+ * **Artwork source.** simple-icons 16.32.0 (`icons/claude.svg`, `icons/openai.svg`), CC0-1.0. The
+ * trademarks remain Anthropic's and OpenAI's; a mark identifies whose quota a ring is counting and
+ * claims nothing else. Kept as path data here rather than as a dependency.
  *
- * **An unknown provider still draws.** The list is whatever the sidecar could read and it will
- * grow — `gemini` has a mark below, `agy` deliberately has none: no asset exists and none is
- * invented, so the Antigravity CLI draws the initial "A". A provider with no mark gets its
- * initial, which is legible at this size and reads as a stand-in, rather than vanishing and
+ * **An unknown provider still draws.** `gemini` has a mark below, `agy` deliberately has none (no
+ * asset exists and none is invented), so a provider with no mark gets its initial rather than
  * leaving a ring nobody can attribute.
  *
  * Hidden from assistive tech on purpose: the ring around it already carries a sentence that names
@@ -51,18 +44,10 @@ export interface ProviderMarkProps {
 /**
  * What fits inside the inner track of a ring at `Ring`'s default size, with air around it.
  *
- * **The hole is round and a glyph's box is square, and that is the whole arithmetic.** Three
- * attempts measured the wrong distance. Twelve pixels inside a 34px ring filled its 15px middle to
- * the edges; ten cleared the arc and was too small to read; the hole was what had run out, so
- * `Ring` grew to 44 and its middle to 22. Sixteen then looked right on paper — three pixels of air
- * on every side — and was still wrong, because a square's corners are further out than its edges.
- * Both glyphs here ink their whole 24x24 box (measured with `getBBox`: 23.98 and 23.67 wide, 24
- * tall), so a 16px box has a half-diagonal of 11.3 against a hole of radius 11, and Claude's
- * radiating strokes — which point at the corners — came out through the arc.
- *
- * What has to fit is the hole's inscribed square, `22 / sqrt(2)` = 15.5, and fourteen is that with
- * air: 9.9 diagonally against 11, four clear pixels at the edges, and 64% of the hole covered,
- * which is about where a mark inside a circle sits when somebody has drawn it on purpose.
+ * **The hole is round and a glyph's box is square.** Both glyphs ink their whole 24x24 box, so a
+ * 16px box has a half-diagonal of 11.3 against a hole of radius 11 and Claude's corner-pointing
+ * strokes come out through the arc. What has to fit is the hole's inscribed square,
+ * `22 / sqrt(2)` = 15.5; fourteen is that with air (9.9 diagonally against 11).
  */
 const SIZE = 14;
 

@@ -6,15 +6,8 @@ use super::*;
 // finished. `owner_kind` is load-bearing in both: the joins match on the bare id, and run ids and
 // job ids come from different sequences, so without the filters a job whose id happened to equal a
 // terminal run's would have its worktree collected mid-use. There is a test on exactly that
-// (`a_job_worktree_is_not_collected_by_a_run_of_the_same_id`).
-//
-// Both arms list terminal statuses explicitly rather than excluding live ones. A status added later
-// then defaults to *not collected* — a stale directory — instead of to deleting the worktree of
-// something still using it. That is the safe direction and still a leak, so each arm is held
-// against the module that writes those statuses:
-// `job::every_ending_a_job_can_have_is_an_ending_the_gc_collects` for the job arm, and
-// `runs::every_ending_a_run_can_have_is_an_ending_the_gc_collects` for the run arm. The run arm had
-// no such guard until `superseded` was found missing from it.
+// (`a_job_worktree_is_not_collected_by_a_run_of_the_same_id`). Both arms list terminal statuses
+// explicitly, so a status added later defaults to not collected rather than to deleting a live tree.
 pub const GC_CANDIDATES_SQL: &str =
     "SELECT w.owner_kind, w.owner_id, w.project_id, w.project_root, w.path, w.branch
          FROM worktrees w
@@ -308,10 +301,8 @@ pub async fn gc_pass(
                 feed_branch_outcome(pool, &worktree, branch_deleted).await;
             }
             // A directory that is no longer there is the outcome this pass wanted, however it got
-            // that way — a hand-deleted stale worktree, a `git worktree remove` that ran elsewhere,
-            // a volume that came back empty. `git worktree remove` still fails on a path git has
-            // forgotten, so without this the row stayed a candidate: same backoff, same failure,
-            // another feed row, every half hour forever.
+            // that way. `git worktree remove` fails on a path git has forgotten, so without this
+            // the row would stay a candidate and fail again every pass.
             Err(_) if !Path::new(&worktree.path).exists() => {
                 if let Err(error) = mark_removed(pool, owner).await {
                     tracing::warn!(
@@ -370,20 +361,10 @@ pub async fn gc_pass(
 /// worktree a live run is mid-way through creating.
 pub const ORPHAN_MIN_AGE: Duration = Duration::from_secs(3600);
 
-/// Worktree directories on disk that no LIVE `worktrees` row accounts for.
-///
-/// Two ways one appears, and the normal GC pass can reach neither, because it only ever walks rows
-/// that exist: a crash between `git worktree add` and the row INSERT leaves a directory nothing in
-/// the database knows about, and a removal that set `removed_at` but whose files never actually went
-/// away leaves a directory the GC now believes is gone. Both leak forever without this.
-///
-/// Fail-safe: a directory whose age cannot be determined is left alone, and anything not named
-/// `run-<id>` or `job-<id>` is not ours to touch.
 /// The owner a worktree directory name denotes, or `None` when the name is not ours to touch.
 ///
-/// Fail-safe by construction: an unparseable name yields `None` and the sweeper leaves the directory
-/// alone. Nothing here may split on `.` — the operations downstream delete directories, and a looser
-/// parse would let a sibling like `job-5.artifacts` be read as job 5 and taken with it.
+/// Nothing here may split on `.`: a looser parse would let `job-5.artifacts` be read as job 5 and
+/// deleted with it.
 pub(super) fn owner_from_dir_name(name: &str) -> Option<Owner> {
     if let Some(rest) = name.strip_prefix("run-") {
         return rest.parse::<i64>().ok().map(Owner::Run);
@@ -399,13 +380,8 @@ pub(super) fn owner_from_dir_name(name: &str) -> Option<Owner> {
     None
 }
 
-/// The orphans of one candidate root, appended onto `orphans`.
-///
-/// Factored out of `orphaned_worktrees` so the current default and the legacy sibling location are
-/// swept by exactly one body and cannot drift apart. A root that does not exist — the ordinary case
-/// for the legacy location on a daemon that never had one, or for either root before its first
-/// worktree — answers with no entries rather than an error: `orphaned_worktrees` only ever reports
-/// what a directory actually holds.
+/// The orphans of one candidate root, appended onto `orphans`; a root that does not exist yields
+/// none rather than an error.
 async fn orphans_under(
     root: &Path,
     live: &std::collections::HashSet<(String, i64)>,
@@ -440,6 +416,11 @@ async fn orphans_under(
     }
 }
 
+/// Worktree directories on disk that no LIVE `worktrees` row accounts for: a crash between
+/// `git worktree add` and the row INSERT, or a removal whose files never went away.
+///
+/// Fail-safe: a directory whose age cannot be determined is left alone, and anything not named
+/// `run-<id>`, `job-<id>` or `item-<id>` is not ours to touch.
 pub async fn orphaned_worktrees(
     pool: &SqlitePool,
     project_root: &Path,
@@ -459,12 +440,9 @@ pub async fn orphaned_worktrees(
     let root = worktree_root(project_root);
     orphans_under(&root, &live, min_age, &mut orphans).await;
 
-    // The legacy sibling root predates this task's move of the default inside the project. Swept
-    // unconditionally — not only when `root` is the legacy default — because `NUCLEOS_WORKTREE_ROOT`
-    // says where NEW worktrees are created, not where a tree left by a daemon that predates the
-    // override might still be sitting; a worktree already there before the override was ever set
-    // must stay collectable, override or not. Guarded against `root` only to avoid walking the same
-    // directory twice on the rare host where the two happen to coincide.
+    // The legacy sibling root is swept unconditionally, because `NUCLEOS_WORKTREE_ROOT` only says
+    // where NEW worktrees go: a tree left there before the override was set must stay collectable.
+    // Skipped only when it equals `root`, to avoid walking one directory twice.
     let legacy = legacy_worktree_root(project_root);
     if !paths_equal(&legacy, &root) {
         orphans_under(&legacy, &live, min_age, &mut orphans).await;
@@ -494,13 +472,9 @@ pub async fn orphaned_worktrees(
     Ok(ours)
 }
 
-/// Whether a directory under a worktree root is `project_root`'s to sweep.
-///
-/// Yes when this repository's `git worktree list` registers it, or when its `.git` file points into
-/// this repository's git directory (a registration gone stale). A directory with no `.git` at all is
-/// one `git worktree add` never finished, and holds no history anybody could lose. Anything else —
-/// a `.git` naming another repository, a `.git` directory, an answer git could not give — is not
-/// ours, and the sweep leaves it.
+/// Whether a directory under a worktree root is `project_root`'s to sweep: registered by its
+/// `git worktree list`, or a `.git` file pointing into its git directory, or no `.git` at all.
+/// Anything else (another repository, an unanswerable git) is left alone.
 async fn belongs_to_project(project_root: &Path, dir: &Path) -> bool {
     let dot_git = dir.join(".git");
     if tokio::fs::symlink_metadata(&dot_git).await.is_err() {
@@ -551,12 +525,9 @@ async fn belongs_to_project(project_root: &Path, dir: &Path) -> bool {
 
 /// The last resort for an orphan `git worktree remove` would not take: delete the directory here.
 ///
-/// Reached only when git no longer holds a row for the path, and that single condition is what
-/// makes the delete defensible. Git refuses removal for reasons that must be respected — a
-/// worktree someone locked needs `--force` twice, which `try_remove_once` deliberately does not
-/// pass — and every refusal leaves the row in place. So the row is the signal: finishing a removal
-/// git already began is repair, while deleting past one it declined is data loss. The failure's
-/// own message is not consulted, because it is localised and version-dependent.
+/// Reached only when git no longer holds a row for the path: git refuses removal (a locked
+/// worktree) while keeping the row, so the row is the signal, and deleting past a refusal would be
+/// data loss. The failure's own message is not consulted, being localised.
 pub(super) async fn collect_by_hand(project_root: &Path, orphan: &Path, cause: &io::Error) -> bool {
     if is_dangerous_removal_path(orphan, project_root) {
         tracing::warn!(

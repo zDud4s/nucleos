@@ -59,32 +59,18 @@ const CREATE_WHY = "new-team-why";
  * (`team/Bench.tsx`) and is a whole page rather than a panel added below this
  * one.
  *
- * The page this replaced served both routes at once in the `Council` pattern
- * and stacked six panels, three forms and two copies of the same eleven-field
- * editor — the editor opened before you could see which departments existed.
- * The split is the whole design: this altitude answers *what is there and how
- * is it doing*, and the bench answers *what do I do about this one*.
+ * This altitude answers *what is there and how is it doing*, and the bench
+ * answers *what do I do about this one*.
  *
- * **A strip and a table, and not a gallery of cards.** The first shape this
- * took was one card per department, and it failed for a reason only visible on
- * screen: a card carried a `work in flight` block only when that department had
- * work in flight, so every section below it — occupancy, ceilings, pulse — sat
- * at a different height in every card. Six cards side by side became six
- * documents to read one at a time rather than one thing to scan across, which
- * is the opposite of what a console is for. A table cannot have that defect:
- * the columns line up because they are columns.
+ * **A strip and a table, and not a gallery of cards**: per-card sections sat at
+ * different heights, so the departments could not be scanned across. A table's
+ * columns line up. The live work is lifted into a strip above the table, because
+ * "what is running right now" is a question about the whole organisation; it
+ * appears only when something is running.
  *
- * So the live work, which is what made the heights unequal, is lifted out into
- * a strip above the table — where it also belongs, because "what is running
- * right now" is a question about the whole organisation and never about one
- * department at a time. It appears only when something is running.
- *
- * **One shape per class of thing.** The cards drew a specialist's name, a
- * per-task ceiling, a granted power, a department's state and an armed routine
- * as five near-identical bordered pills, so no pill could be told from another
- * without reading it. Now: a filled `Badge` is a state and nothing else; a pill
- * outline is a person (`ui-who`, on the bench); a ceiling is plain tabular text
- * (`ui-limit`); a power is a mark plus a word; a routine is a diamond.
+ * **One shape per class of thing.** A filled `Badge` is a state and nothing else;
+ * a pill outline is a person (`ui-who`, on the bench); a ceiling is plain tabular
+ * text (`ui-limit`); a power is a mark plus a word; a routine is a diamond.
  *
  * Three readings this page deliberately does not draw, each because the daemon
  * does not answer it:
@@ -125,7 +111,7 @@ export function Teams() {
   const actionsKnown = actions.data !== undefined;
   const readFailed = runs.isError || triggers.isError || actions.isError;
 
-  // #3/#4: the palette's "New team" and the key it prints.
+  // The palette's "New team" and the key it prints.
   const openCreate = () => setCreating(true);
   usePaletteGroup({
     id: "teams-actions",
@@ -309,16 +295,10 @@ function ListError({ error, onRetry }: { error: unknown; onRetry: () => void }) 
 /**
  * Everything running right now, across every department.
  *
- * Above the table and not inside it, for two reasons. The shallow one is
- * alignment: a live task is the one block a department either has or has not,
- * and while it lived in a card it made every card a different height. The real
- * one is that this is a different question — "what is my organisation doing"
- * does not decompose per department, and you want the running tasks together
- * rather than found by reading six rows.
+ * Above the table and not inside it: "what is my organisation doing" does not
+ * decompose per department, and the running tasks want to be together.
  *
- * Nothing renders when nothing runs. The headline already says "none at work",
- * so an empty strip would be a second way of saying it and a permanent hole in
- * the page.
+ * Nothing renders when nothing runs; the headline already says "none at work".
  */
 function InFlight({ teams, runs }: { teams: TeamView[]; runs: TeamRun[] }) {
   const live = runs.filter((run) => teamRunIsAlive(run.state));
@@ -345,8 +325,7 @@ function InFlight({ teams, runs }: { teams: TeamView[]; runs: TeamRun[] }) {
  * Its own component so it owns its own `useTeamRun(id)` — the row-scoped hook
  * pattern. This is the one N+1 on the page and it is bounded by
  * `max_live_runs`, which the daemon caps at 4, and only for tasks that are
- * still alive. `cost_usd` exists nowhere else: the run LIST does not carry it,
- * which is why the old page had no cost column and was right not to invent one.
+ * still alive. `cost_usd` exists nowhere else: the run LIST does not carry it.
  *
  * `team` can be null. The run list is the newest hundred across every
  * department, so it can carry a run whose department is not in `GET /teams` —
@@ -666,9 +645,7 @@ function Headcount({ team }: { team: TeamView }) {
 /**
  * A reading against its ceiling, as a figure and not a bar.
  *
- * The cards drew these as meters, two per card, twelve on a screen. In a column
- * the comparison the bar was making is already made — the figures sit under each
- * other, tabular, and the eye does it. What a bar adds at that point is ink.
+ * In a column the figures sit under each other, tabular, so a bar would only add ink.
  *
  * At the ceiling it is marked, because `1 / 1` and `0 / 1` are one glyph apart
  * and mean entirely different things.
@@ -737,9 +714,8 @@ function OnItsOwn({ grants, triggers }: { grants: TeamGrant[]; triggers: TeamTri
  *
  * `TeamGrant.mode` is a bare `string` on the wire, so a mode this shell has
  * never heard of is possible and is its own answer — the same treatment
- * `StateBadge` gives an unmapped state. It used to fall through to "asks you",
- * which reads as a decision the daemon made rather than as a shell that is
- * behind its daemon.
+ * `StateBadge` gives an unmapped state. It must not fall through to "asks you",
+ * which would read as a decision the daemon made.
  */
 type Mode = "allow" | "propose" | "none" | "unmapped";
 

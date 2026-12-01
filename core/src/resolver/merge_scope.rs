@@ -1,7 +1,7 @@
 //! The resolution gate measures what the merge changed, not the whole project.
 //!
-//! A conflict resolution is a merge commit. Its gate used to be the project's full `gate_command`
-//! (run #24158 `core: test` took 936s, #24184 `shell: test` 785s) even when the merge touched a few
+//! A conflict resolution is a merge commit. Its gate must not be the project's full `gate_command`
+//! (minutes long) when the merge touched a few
 //! files. `scripts/gate-diff.sh` already runs only the targets (and `core` crates) a diff reaches; the
 //! diff it reads is the working tree against `git merge-base HEAD $NUCLEOS_GATE_BASE`. Pointing that
 //! base at the merge-base of the merge's two parents makes the diff exactly what the two sides

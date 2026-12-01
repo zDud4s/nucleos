@@ -4,13 +4,13 @@ import { keys } from "./keys";
 import type { AnalyticsDays, DayRange } from "./analytics";
 
 /**
- * Pipeline analytics (spec `analytics-pipeline` §5.2): landing, gate, post-gate, jobs, autopilot and
- * slot pressure, global or for one project, in one answer. The shapes are the núcleo's as built
+ * Pipeline analytics: landing, gate, post-gate, jobs, autopilot and slot pressure, global or for
+ * one project, in one answer. The shapes are the núcleo's as built
  * (`core/src/analytics_pipeline/*`), written by hand like `analytics.ts`.
  *
  * **`null` is absent, never zero** — a ratio with nothing measured, a median with no sample. Counts
  * that are zero are real zeros. A block that could not be computed arrives as `{ error }` instead
- * of its object (D5): test it with `isBlockError` before reading it.
+ * of its object: test it with `isBlockError` before reading it.
  *
  * Read when the view opens and not polled: a window does not move between two ticks.
  */

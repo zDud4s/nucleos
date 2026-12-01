@@ -10,8 +10,8 @@
 //
 // # Born disabled
 //
-// The pillar ships with `enabled: false` and stays there until the fence (spec §14.2 step E) and
-// the tools (step I) are green together. Until then the daemon does not start this process at all.
+// The pillar ships with `enabled: false` and stays there until the fence and the tools are green
+// together. Until then the daemon does not start this process at all.
 package main
 
 import (
@@ -40,18 +40,16 @@ func main() {
 
 	driver, shutdown, err := selectDriver(cfg)
 	if err != nil {
-		// Fatal, unlike the web sidecar's search provider. There, a missing API key still left
-		// /fetch working: two capabilities, one of them unaffected. Here there is one capability,
-		// and a browser sidecar with no browser has nothing left to answer — so it says so once at
+		// Fatal: a browser sidecar with no browser has nothing left to answer, so it says so once at
 		// startup instead of turning every request into a 503 nobody reads.
 		log.Fatalf("driver %q: %v", cfg.Driver, err)
 	}
 	defer shutdown()
 
-	// Spec §9.3: the process this sidecar spawns is not the browser, and a sidecar that exits
-	// without reaping leaves a Chrome running with our argv, holding the profile — which the next
-	// launch then inherits in silence. A signal handler is what makes the ordinary case (the daemon
-	// stopping us) go through the graceful path rather than the inherited one.
+	// The process this sidecar spawns is not the browser, and a sidecar that exits without reaping
+	// leaves a Chrome running with our argv, holding the profile, which the next launch then
+	// inherits in silence. A signal handler makes the ordinary case (the daemon stopping us) go
+	// through the graceful path.
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -60,7 +58,7 @@ func main() {
 		shutdown()
 		os.Exit(0)
 	}()
-	// The lifeline (spec D3): a daemon that is gone takes the same graceful path a signal takes.
+	// The lifeline: a daemon that is gone takes the same graceful path a signal takes.
 	// Non-blocking because a real signal may already fill the one-slot channel, and then that path
 	// is running anyway.
 	watchLifeline(os.Getenv, os.Stdin, func() {
@@ -75,9 +73,8 @@ func main() {
 
 // selectDriver builds the configured implementation, and returns how to take it down again.
 //
-// "fake" is not a placeholder that outstayed its welcome: spec §14.2 put the contract (step A)
-// before the implementation (step D) so that this switch could be written before anyone knew what
-// went in it, and the answer changed twice during the spike without this file moving.
+// "fake" is not a placeholder: it is the end-to-end test driver, and this switch does not change
+// when real drivers do.
 func selectDriver(cfg config.Config) (browser.Driver, func(), error) {
 	switch cfg.Driver {
 	case "fake":
@@ -97,11 +94,10 @@ func selectDriver(cfg config.Config) (browser.Driver, func(), error) {
 			return mustBuild(build)
 		}
 
-		// Spec §9.5: the download happens when the pillar is ACTIVATED, which is now — the daemon
-		// only starts this process once `~/.nucleos/browser.yaml` says so. It runs in the background and
-		// this process serves immediately, answering every request with a refusal that names the
-		// revision, the path and why the last attempt failed. That is §9.5's "unavailable, with the
-		// reason", and it is why this is not a fatal error the way an unknown driver is.
+		// The download happens when the pillar is ACTIVATED (the daemon only starts this process once
+		// `~/.nucleos/browser.yaml` says so). It runs in the background and this process serves
+		// immediately, answering every request with a refusal that names the revision, the path and
+		// why the last attempt failed, so this is not a fatal error the way an unknown driver is.
 		deferred := newDeferredDriver(notInstalled(install, "not downloaded yet"))
 		fetching, cancel := context.WithCancel(context.Background())
 		go fetchUntilInstalled(fetching, install, deferred, build)
@@ -120,7 +116,7 @@ func chromePool(cfg config.Config, install launch.Install, executable string) (d
 	store := profile.Store{Root: install.ProfilesDir()}
 	// Before anything opens. Every ephemeral profile on disk at this moment is a leftover from a
 	// crash, because this process is the only thing that creates them and it holds no state across
-	// restarts (spec §9.3).
+	// restarts.
 	if swept, err := store.SweepEphemeral(); err != nil {
 		log.Printf("sweeping orphaned profiles: %v", err)
 	} else if swept > 0 {

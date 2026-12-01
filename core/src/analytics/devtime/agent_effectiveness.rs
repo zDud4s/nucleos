@@ -1,4 +1,4 @@
-//! Metric 10 of the devtime overview (spec 2026-10-17-analytics-devtime §3 row 10, §6.1 and §8):
+//! Metric 10 of the devtime overview:
 //! the current window's agent attempts folded per agent type into outcomes, the rule engine's
 //! verification verdict, time and role.
 //!
@@ -10,7 +10,7 @@
 //!
 //! The role comes from the rules globs (`[devtime.rules.roles]`) at request time, not from the
 //! store: the owner can edit the globs, and a stored role would keep the old answer. No row carries
-//! a session, attempt or agent id (§8): the panel shows which kind of agent works, never which run.
+//! a session, attempt or agent id: the panel shows which kind of agent works, never which run.
 
 use std::collections::BTreeMap;
 

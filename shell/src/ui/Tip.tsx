@@ -52,8 +52,7 @@ export interface TipProps {
 /**
  * A tip: reasoning that opens beside the thing it explains, without moving anything.
  *
- * It opens on hover, on keyboard focus and on a press (touch has no hover, and the press is
- * what every older test already used). Escape closes it from anywhere, without taking focus
+ * It opens on hover, on keyboard focus and on a press (touch has no hover). Escape closes it from anywhere, without taking focus
  * off the trigger. A pinned tip also closes on a press elsewhere. The trigger is described
  * by the tip through `aria-describedby`, and the tip sits inside the root so the pointer can
  * travel from the trigger onto the text without the tip going away.

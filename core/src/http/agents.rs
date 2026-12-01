@@ -649,14 +649,9 @@ pub(super) async fn run_preset(
     // Delegate to the sole person-initiated run front door. It owns the fail-closed global kill
     // switch, uncancellable launch window, and conversion from run-domain errors to HTTP status.
     //
-    // **Which now includes the project's autopilot mode, and a preset is subject to it like any
-    // other request.** A preset stored with an unattended mode against a project since switched off
-    // is refused here rather than run — the alternative being a saved button that quietly does what
-    // the same request typed by hand would be refused for, which is the shape of hole this door was
-    // just closed against.
-    //
-    // The refusal's own sentence travels back out through this route rather than being flattened to
-    // a bare status, which is why this signature changed with the door's.
+    // The project's autopilot mode applies to a preset like any other request: one stored with an
+    // unattended mode against a project since switched off is refused, not run. The refusal's own
+    // sentence travels back out rather than a bare status.
     runs::create_run(
         State(state),
         Json(runs::CreateRunRequest {
@@ -664,10 +659,8 @@ pub(super) async fn run_preset(
             project_id: preset.project_id,
             cwd: preset.cwd,
             mode: preset.mode,
-            // A preset records what to run, not who may speak into it afterwards, and there is no
-            // column here that could say otherwise. Every preset already stored was written before
-            // steering existed, so `false` is the answer each of them was saved with — a preset must
-            // not become a way to obtain a listening run that its author never asked for.
+            // A preset records what to run, not who may speak into it afterwards: it must not become
+            // a way to obtain a listening run its author never asked for.
             steerable: false,
             permission_mode: None,
             account_choice: None,

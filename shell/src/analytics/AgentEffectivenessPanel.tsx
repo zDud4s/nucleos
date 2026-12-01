@@ -8,7 +8,7 @@ import { agentTypeText, checkedNote, medianText, passText, roleText, topAgentTyp
 /**
  * Agent effectiveness (metric 10, follow-up C): how the owner's subagent runs ended, by type, and how
  * often an implementer's work passed the next check. Types and counts only — never a session, an agent
- * id, a worktree or a prompt (spec analytics-devtime §8).
+ * id, a worktree or a prompt.
  */
 export function AgentEffectivenessPanel({ agents }: { agents: DevtimeAgents }) {
   const types = topAgentTypes(agents.by_type);

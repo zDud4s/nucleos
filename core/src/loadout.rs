@@ -1,4 +1,4 @@
-//! The one resolver every spawn site with an agent goes through (spec 2026-10-08 section 5).
+//! The one resolver every spawn site with an agent goes through.
 //!
 //! A spawn site hands over WHO is working (agent, team, project, job), WHAT the work is (task
 //! text, node kind, files) and gets back one [`Loadout`]: the knowledge `Brief` and the rendered

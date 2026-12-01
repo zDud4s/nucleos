@@ -1,15 +1,13 @@
 //! Somewhere to leave words for a job that is already in flight.
 //!
-//! A job is a sequence of runs over one worktree, and each of its nodes is born with a clean context
-//! window — so nothing said to one node ever reaches the next. The steering channel is not the way
-//! in either: `POST /runs/{id}/message` writes into an in-memory handle on a LIVE process's stdin,
-//! so it needs its target running and spawned `steerable`, and `create_job_node_run` passes `false`
-//! on purpose. An owner watching a night job therefore had nowhere to put "when you get to item 3,
-//! update the docs too": the words had to be said to a process that did not exist yet.
+//! A job is a sequence of runs over one worktree, and each node is born with a clean context
+//! window. The steering channel is not the way in: `POST /runs/{id}/message` writes into an
+//! in-memory handle on a LIVE process's stdin, so it needs its target running and spawned
+//! `steerable`, and `create_job_node_run` passes `false` on purpose.
 //!
-//! They are said to the JOB instead, and the next node reads them on its way to being started. That
-//! is the mechanism migration 0069 already built for `job_nodes.gate_output` — text stored on a row,
-//! carried into the next prompt — with a person at the writing end rather than the gate.
+//! Notes are said to the JOB instead, and the next node reads them on its way to being started —
+//! the mechanism of `job_nodes.gate_output` (text stored on a row, carried into the next prompt),
+//! with a person at the writing end rather than the gate.
 //!
 //! **This module owns the `job_notes` SQL and nothing else**, the way `runs.rs` and `job.rs` own
 //! theirs, so `storage.rs` stays table-agnostic. It does NOT decide when a node runs: `job.rs` holds
@@ -25,11 +23,9 @@ use sqlx::SqlitePool;
 
 /// The author written on a note left through the daemon's own front door.
 ///
-/// A constant rather than something read off the request, because the only scopes that reach the
-/// route are Control and Admin, and both of them ARE the person — there is no second identity to
-/// distinguish. `auth::Scope` carries no name to borrow, and inventing one from a token's label
-/// would attribute the words to a credential that can be revoked and reissued while the note it
-/// signed lives on.
+/// A constant rather than read off the request: the only scopes that reach the route are Control
+/// and Admin, and both ARE the person. `auth::Scope` carries no name, and a token's label would
+/// attribute the words to a credential that can be revoked while the note lives on.
 pub const OWNER: &str = "the owner";
 
 /// One thing an owner said to a job, and whether it has been said to anything yet.
@@ -72,12 +68,10 @@ pub async fn leave(pool: &SqlitePool, job_id: i64, body: &str, author: &str) -> 
 
 /// The notes this job has not been told yet, oldest first.
 ///
-/// **A read, and never a claim.** Selecting the rows and stamping them in one breath would look
-/// identical from the caller's side right up until the node they were read for never starts — the
-/// item was claimed by another pass, the project's slot was taken, the tree could not be provisioned
-/// — and the owner's words would be marked delivered to nothing, with nothing anywhere saying so.
-/// [`mark_delivered`] is the only thing that empties this queue, and `job::spawn_node` calls it only
-/// once a run exists.
+/// **A read, and never a claim.** Stamping the rows here would mark the owner's words delivered to
+/// nothing if the node never starts (item claimed by another pass, slot taken, tree not
+/// provisioned). [`mark_delivered`] is the only thing that empties this queue, and
+/// `job::spawn_node` calls it only once a run exists.
 pub async fn pending(pool: &SqlitePool, job_id: i64) -> sqlx::Result<Vec<Note>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {NOTE_COLUMNS} FROM job_notes
@@ -90,10 +84,8 @@ pub async fn pending(pool: &SqlitePool, job_id: i64) -> sqlx::Result<Vec<Note>> 
 
 /// Every note left on this job, delivered or not, oldest first.
 ///
-/// What `JobDetail` shows, and deliberately wider than [`pending`]: an owner needs to see the note
-/// while it waits — otherwise a queued note and a dropped one look the same, and the natural
-/// response to that is to leave it again — and needs to still see it afterwards, because the
-/// question then becomes which node was told and whether that was in time.
+/// What `JobDetail` shows, deliberately wider than [`pending`]: an owner must see the note while it
+/// waits (a queued and a dropped note would look the same) and afterwards (which node was told).
 pub async fn all(pool: &SqlitePool, job_id: i64) -> sqlx::Result<Vec<Note>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {NOTE_COLUMNS} FROM job_notes WHERE job_id = ? ORDER BY id"
@@ -106,9 +98,7 @@ pub async fn all(pool: &SqlitePool, job_id: i64) -> sqlx::Result<Vec<Note>> {
 /// Records that these notes reached `run_id`, which takes them out of the queue.
 ///
 /// Guarded by `delivered_at IS NULL` so a second call cannot rewrite which run was told first. Both
-/// columns are written together, because "it was delivered" and "it reached THAT node" are the two
-/// halves of the only question asked afterwards — whether the words arrived in time to change
-/// anything — and the run is what holds the prompt they were appended to.
+/// columns are written together: "it was delivered" and "it reached THAT node".
 pub async fn mark_delivered(pool: &SqlitePool, ids: &[i64], run_id: i64) -> sqlx::Result<()> {
     if ids.is_empty() {
         return Ok(());
@@ -130,23 +120,19 @@ pub async fn mark_delivered(pool: &SqlitePool, ids: &[i64], run_id: i64) -> sqlx
 
 /// PURE: the paragraph a node is given, or `None` when there is nothing to say.
 ///
-/// `None` and never `Some("")`. `spawn_node` appends what this returns to a brief it was handed, so
-/// an empty string — or a header with nothing under it — would put at least a blank line into the
-/// prompt of every plan, implement and review node in the house, on behalf of a feature none of them
-/// uses. A job with no notes has to produce the prompt it produces today, byte for byte.
+/// `None` and never `Some("")`: `spawn_node` appends this to a brief it was handed, so an empty
+/// string or a bare header would change every node's prompt. A job with no notes has to produce the
+/// same prompt byte for byte.
 ///
-/// The wording is this function's whole responsibility, and it is doing three things at once:
+/// The wording does three things:
 ///
-/// - it QUOTES. The body travels verbatim, because an owner who typed a sentence gets to have that
-///   sentence read rather than the daemon's summary of it.
-/// - it ATTRIBUTES. Unattributed text appended to a brief is indistinguishable from the brief, so a
-///   node could not weigh it, nor say where an instruction came from when the two disagree.
+/// - it QUOTES. The body travels verbatim.
+/// - it ATTRIBUTES. Unattributed text appended to a brief is indistinguishable from the brief.
 /// - it INTRODUCES rather than issues. The words never open the block: a node reading an
-///   unattributed imperative at the top of a paragraph does that thing in place of its own item.
+///   unattributed imperative at the top does that thing in place of its own item.
 ///
-/// The same reasoning bans a whole vocabulary from this text. A note ADDS to the node's brief; any
-/// phrasing that tells the node to drop what it was given turns one remark into a re-tasking, and
-/// the owner who typed one sentence did not ask for their item to be abandoned.
+/// The same reasoning bans a vocabulary from this text. A note ADDS to the node's brief; phrasing
+/// that tells the node to drop what it was given turns one remark into a re-tasking.
 pub fn render(notes: &[Note]) -> Option<String> {
     if notes.is_empty() {
         return None;
@@ -180,8 +166,7 @@ mod tests {
 
     /// A job for the notes to belong to.
     ///
-    /// `job_notes.job_id` references `jobs(id)`, and every question this module answers is asked
-    /// per job — so a test that left notes against an id nothing owns would be exercising a shape
+    /// `job_notes.job_id` references `jobs(id)`; notes against an id nothing owns would be a shape
     /// the daemon never produces.
     async fn seed_job(pool: &sqlx::SqlitePool) -> i64 {
         sqlx::query(
@@ -195,20 +180,15 @@ mod tests {
         .last_insert_rowid()
     }
 
-    /// The words an owner would actually leave, used by every test here so that what is asserted
-    /// about them is asserted about one thing.
+    /// The words an owner would actually leave, used by every test here.
     const NOTE: &str = "when you get to item 3, update the docs too";
     const OWNER: &str = "helena";
 
     /// `None` and not `Some("")`: the empty queue has to leave the prompt untouched byte for byte.
     ///
-    /// This is the assertion that keeps the feature invisible to every job that never uses it —
-    /// which, on the day it ships, is every job in the house. `spawn_node` appends what this returns
-    /// to a prompt it was handed, so a `Some` of an empty string, or of a header with nothing under
-    /// it, would put at least a blank line and at most a paragraph about notes into the brief of
-    /// every plan, implement and review node ever started. That is a change to every prompt in the
-    /// system, made to say nothing, and it would land where nobody is looking for it: prompts are
-    /// compared by eye, and a trailing newline is exactly the difference an eye does not catch.
+    /// This keeps the feature invisible to every job that never uses it: a `Some` of an empty string
+    /// or a bare header would change every node's prompt, and a trailing newline is exactly the
+    /// difference nobody catches by eye.
     #[test]
     fn an_empty_queue_leaves_a_prompt_exactly_as_it_was() {
         assert_eq!(
@@ -220,26 +200,16 @@ mod tests {
 
     /// The node is told what the owner said, and told whose words they are.
     ///
-    /// The wording itself is `render`'s to choose and this test does not pin it. What it pins is the
-    /// three properties that decide how a node reads the paragraph, and each of them is a way the
-    /// feature can be built wrong while looking finished:
+    /// The wording is `render`'s to choose; this test pins three properties that decide how a node
+    /// reads the paragraph:
     ///
-    /// - the words survive verbatim. A `render` that summarised or rephrased would deliver the
-    ///   owner's intent as the daemon understood it, which is the one thing a note must not become —
-    ///   an owner who typed a sentence gets to have that sentence read.
-    /// - the note is attributed. Anonymous text appended to a brief is indistinguishable from the
-    ///   brief, so a node cannot weigh it, cannot say where an instruction came from when the two
-    ///   conflict, and has no reason to treat "update the docs too" as an addition rather than as a
-    ///   correction of everything above it.
-    /// - the words are introduced rather than issued. `find(..) > 0` is the cheapest test of that:
-    ///   a `render` that returns the body alone, or the body first, has written a fresh imperative
-    ///   into the prompt, and a node reading an unattributed imperative at the top of a paragraph
-    ///   obeys it in place of its own item.
+    /// - the words survive verbatim (no summary or rephrasing).
+    /// - the note is attributed, or the node cannot weigh it against its brief.
+    /// - the words are introduced rather than issued. `find(..) > 0` is the cheapest test: a body
+    ///   first is a fresh imperative a node would obey in place of its own item.
     ///
-    /// The vocabulary check is the same property from the other side. A node still has its own
-    /// brief; a note adds to it. Wording that tells the node to ignore, disregard or replace what it
-    /// was given turns a remark into a re-tasking, and the owner who typed one sentence did not ask
-    /// for the item to be abandoned.
+    /// The vocabulary check is the same property from the other side: wording that tells the node to
+    /// ignore, disregard or replace what it was given turns a remark into a re-tasking.
     #[test]
     fn a_note_is_rendered_as_the_owners_words_rather_than_a_fresh_instruction() {
         let note = Note {
@@ -278,15 +248,9 @@ mod tests {
 
     /// The queue empties as it is read out, and `mark_delivered` is what empties it.
     ///
-    /// Without this, the obvious implementation of `pending` — every note of the job — would hand
-    /// the same words to every node of the night. An owner who wrote one sentence at midnight would
-    /// have it appended to item 4, item 5, the replan and the review, each of them reading it as
-    /// something newly said about the work in front of it.
-    ///
-    /// The run id is asserted for the same reason it is a parameter at all. A `mark_delivered` that
-    /// only stamped `delivered_at` would satisfy every other assertion here while leaving the note's
-    /// most useful column empty: afterwards the owner's question is not "was it delivered" but
-    /// "did it reach anything in time", and only the run holds the prompt that answers it.
+    /// Without this, `pending` returning every note of the job would hand the same words to every
+    /// node. The run id is asserted too: a `mark_delivered` that only stamped `delivered_at` would
+    /// pass every other assertion while leaving `delivered_to_run_id` empty.
     #[tokio::test]
     async fn a_note_is_delivered_once_and_then_never_again() {
         let pool = test_pool().await;
@@ -343,16 +307,10 @@ mod tests {
 
     /// Reading the queue is a read. It does not take the note out of it.
     ///
-    /// This is the half that cannot be seen from the delivery test, and it is the failure mode with
-    /// no symptom: a `pending` written as a claim — SELECT the rows, stamp them, return them — looks
-    /// identical from the caller's side right up until the node it was read for never starts. The
-    /// item was claimed by another pass, the project's slot was taken, the tree could not be
-    /// provisioned; the run is never created, the prompt is never used, and the owner's words are
-    /// marked delivered to nothing. Nothing in the feed says so, the note is gone from the queue,
-    /// and the owner finds out by watching the job finish without ever doing what they asked.
-    ///
-    /// So the note has to survive being looked at. `mark_delivered` is the only thing that consumes
-    /// it, and `spawn_node` calls that only once a run exists.
+    /// A `pending` written as a claim (SELECT, stamp, return) looks identical from the caller's side
+    /// until the node never starts; the words are then marked delivered to nothing with no symptom.
+    /// `mark_delivered` is the only thing that consumes a note, and `spawn_node` calls it only once
+    /// a run exists.
     #[tokio::test]
     async fn a_note_survives_a_node_that_never_started() {
         let pool = test_pool().await;

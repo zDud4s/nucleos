@@ -15,7 +15,7 @@ import { IdentitiesPanel } from "./IdentitiesPanel";
 
 const channel = { id: "telegram", label: "Telegram", state: "online", configured: true } as unknown as Channel;
 
-// The example of annex E.5.
+// A sample identities answer.
 const example: ChannelIdentities = {
   channel: "telegram",
   home: "-100123:5",

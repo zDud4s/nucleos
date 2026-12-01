@@ -793,7 +793,7 @@ fn watch_process_failures(webview: &tauri::Webview, app: &AppHandle, tab_id: &st
                         kind: process_failed_kind(kind.0),
                     };
                     let _ = app.emit_to(MAIN_LABEL, PROCESS_FAILED_EVENT, payload);
-                    // The association ends with the process (spec §7); the daemon ignores a tab
+                    // The association ends with the process; the daemon ignores a tab
                     // that has none.
                     crate::browser_bind::clear_binding_in_background(&app, &id);
                     Ok(())
@@ -934,7 +934,7 @@ fn ensure_env(app: &AppHandle, key: &EnvKey) -> Result<EnvInfo, String> {
     Ok(registry.ensure_env(key, || owner_env(data_dir(&base, key), port)))
 }
 
-/// Whether the owner environment exposes CDP (spec agente-nas-abas-do-dono §1). Windows only: the
+/// Whether the owner environment exposes CDP. Windows only: the
 /// args are fixed per WebView2 data directory and the other platforms have no CDP spike. The
 /// caller only reaches `ensure_env` when the browser feature is enabled (a tab is being created).
 const OWNER_CDP: bool = cfg!(windows);
@@ -1616,7 +1616,7 @@ pub fn browser_tab_close(app: AppHandle, tab_id: String) -> Result<(), String> {
     let retire = removed.is_some_and(|key| should_retire_none_agent(&registry, &key));
     drop(registry);
     if was_owner {
-        // An owner tab's association ends with the tab (spec agente-nas-abas-do-dono §2).
+        // An owner tab's association ends with the tab.
         crate::browser_bind::clear_binding_in_background(&app, &tab_id);
     }
     let closed = match app.get_webview(&label_for(&tab_id)) {

@@ -67,17 +67,14 @@ export function dense(count: number): boolean {
 /**
  * Why the agent says it wants this, with a way out of the clamp.
  *
- * A dense list clamps the reasoning to three lines (`waiting.css`), and a clamp with no
- * way past it hides the one thing the person is deciding on: model text that was cut at
- * the sentence that said what the action would actually touch. So the clamp is
- * honest — a "Show all" appears when, and only when, the text is really longer than what is
- * showing, measured on the element rather than guessed from a character count (the width
- * decides how many lines a sentence takes, and the width is not known until layout).
+ * A dense list clamps the reasoning to three lines (`waiting.css`); "Show all" appears when, and
+ * only when, the text is really longer than what is showing, measured on the element (the width
+ * decides how many lines a sentence takes and is not known until layout).
  *
- * `overflows` is **kept while expanded**: once the clamp is lifted the text no longer
- * overflows, and a button that vanished on the click that opened it could not close it
- * again. The measure is taken in a layout effect so the first paint already has the button
- * where it belongs, and it re-runs when the text changes under a poll.
+ * `overflows` is **kept while expanded**: once the clamp is lifted the text no longer overflows,
+ * and a button that vanished on the click that opened it could not close it again. The measure is
+ * taken in a layout effect so the first paint already has the button, and it re-runs when the text
+ * changes under a poll.
  */
 export function Reasoning({ children }: { children: string }) {
   const ref = useRef<HTMLParagraphElement>(null);
@@ -124,11 +121,7 @@ export function Reasoning({ children }: { children: string }) {
  * What a decision section is called, and what it is for.
  *
  * Kept in one table and not inside each section, because the page needs the title and the
- * reasoning of the sections that are **empty** — and an empty section renders nothing, so
- * the text cannot live in the component that did not render. The sentences are the ones the
- * one-line absences used to carry behind "why?", moved rather than cut: "nothing has
- * asked for browser access" alone reads as a list that failed to load, and the sentence
- * behind it is what makes the silence a fact instead of a gap.
+ * reasoning of the sections that are **empty**, and an empty section renders nothing.
  */
 export interface QueueText {
   title: string;
@@ -254,11 +247,9 @@ export const QUEUES = {
  * because there is something in it to work through.
  *
  * **Empty**, nothing at all: the page lists the empty sections' titles in one line
- * (`NothingWaiting`) and keeps their reasoning behind a disclosure there. The exception is a
- * section that was full a moment ago in this same visit — the last card was just decided.
- * That one keeps its heading and one line, because it carries the receipt of the decision
- * ("run 44 is going again"), which outlives the row it was made on, and because it is where
- * focus goes when the last card leaves.
+ * (`NothingWaiting`). The exception is a section that was full a moment ago in this visit: it
+ * keeps its heading and one line, because it carries the receipt of the decision ("run 44 is going
+ * again") and is where focus goes when the last card leaves.
  *
  * **Not answered yet, or not at all**, one line under its own heading, saying which. A failure
  * gets the daemon's own refusal rather than a sentence of ours.
@@ -349,7 +340,7 @@ export function Queue({
     target.focus();
   }, [count]);
 
-  // M1: a wait that ends within the delay draws nothing, and one that runs on draws rows.
+  // A wait that ends within the delay draws nothing, and one that runs on draws rows.
   const showSkeleton = useDelayedLoading(view.rows === undefined && view.error === null);
 
   let body: ReactNode = null;
@@ -419,10 +410,8 @@ function ListError({
 /**
  * What the decision doors say when they say no.
  *
- * The 409 is the one worth writing copy for: on this page it almost always means
- * somebody — or something — answered while the card sat on screen, and the row
- * is about to disappear on its own. "Something about this has already changed",
- * the shared floor's sentence, describes that correctly but leaves the person
+ * The 409 almost always means somebody or something answered while the card sat on screen, and
+ * the row is about to disappear on its own; the shared floor's sentence leaves the person
  * wondering whether they have to do anything.
  */
 const DECISION_SENTENCES: Record<string, string> = {

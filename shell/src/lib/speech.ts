@@ -8,21 +8,16 @@
  * and `DEFAULT_GATE` rather than thresholds of its own, because two opinions about what counts as
  * speech in one application is how a recording that opens a turn becomes one that is discarded.
  *
- * **The measurement it exists for.** On 2026-09-18 the dictation on the front door recorded 40 s with
- * one sentence in it and sent all 40 s to whisper. Whisper does not answer "nothing" to audio without
- * speech in it — it invents:
+ * **The measurement it exists for.** Whisper does not answer "nothing" to audio without speech in
+ * it — it invents. 40 s of silence came back as `Allah, iosha' mumu.` and as
+ * `[IMHA METALL [ ice / ice / ice / ice …`.
  *
- * | what was said | duration | what came back |
- * |---|---|---|
- * | nothing | 40.7 s | `Allah, iosha' mumu.` |
- * | nothing | 40.5 s | `[IMHA METALL [ ice / ice / ice / ice …` |
- *
- * Whisper's own switches do not fix it, and one of them makes it worse. Measured on 40 s of a quiet
- * room with `ggml-base` on 2026-09-19: plain gives `[música] [música]`, `--suppress-nst` gives
- * `O que você está fazendo? O que você está fazendo?` — a discardable marker turned into a plausible
- * sentence, which is the dangerous direction, because that one gets pasted into whatever box was
- * waiting for it. `--no-speech-thold 0.9` changed nothing. Whisper's `--vad` does suppress it, at
- * double the time (12.8 s → 32.5 s on the same file) and with worse text on the speech that IS there.
+ * Whisper's own switches do not fix it, and one makes it worse. On 40 s of a quiet room with
+ * `ggml-base`: plain gives `[música] [música]`, `--suppress-nst` gives `O que você está fazendo?
+ * O que você está fazendo?` — a discardable marker turned into a plausible sentence, the dangerous
+ * direction because it gets pasted into whatever box was waiting. `--no-speech-thold 0.9` changed
+ * nothing. Whisper's `--vad` suppresses it, at double the time (12.8 s → 32.5 s) and with worse
+ * text on the speech that IS there.
  *
  * So the audio is cut before it is sent, here, where it costs a pass over an array that is already in
  * memory — and the recording that turns out to hold no speech is never sent at all.
