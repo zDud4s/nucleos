@@ -17,6 +17,9 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
+# A daemon run exports this and the hook then returns early; the test that needs it sets it itself.
+os.environ.pop("NUCLEOS_RUN_ID", None)
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 HOOK = os.path.join(ROOT, "core", "hooks", "ask_daemon.py")
 
