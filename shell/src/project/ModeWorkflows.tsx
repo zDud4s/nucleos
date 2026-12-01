@@ -1,4 +1,7 @@
 import { Workflows } from "./Workflows";
+// The shared frame first, so this tab's own sheet always lands after it in the cascade.
+import "../pages/workspace.css";
+import "./mode-workflows.css";
 
 /**
  * "How does this get developed?"
@@ -21,6 +24,9 @@ export interface ModeWorkflowsProps {
 }
 
 export function ModeWorkflows({ projectId }: ModeWorkflowsProps) {
-  // No wrapper: a flex column around one child spaced nothing, and `Workflows` owns its own rhythm.
-  return <Workflows projectId={projectId} />;
+  return (
+    <div className="ws-page ws-flows">
+      <Workflows projectId={projectId} />
+    </div>
+  );
 }

@@ -32,8 +32,9 @@ use super::model::{Branch, JOB_TERMINAL_STATE};
 use super::store::{self, StoreError, TreeJob};
 use crate::state::AppState;
 
-mod self_check_dirs;
-pub use self_check_dirs::{heavy_state_dir, heavy_td_root, leaf_self_check_dirs};
+pub use super::machine_dirs::{
+    dev_home, heavy_state_dir, heavy_state_dir_from, heavy_td_root, leaf_self_check_dirs,
+};
 
 /// Where a project's tree worktrees live, relative to its root.
 pub const WORKTREES_DIR: &str = ".claude/worktrees";
@@ -84,27 +85,6 @@ pub fn target_dir(dev_home: &Path, tree_id: &str, branch: &str) -> PathBuf {
 /// The git branch a tree branch works on.
 pub fn git_branch_name(tree_id: &str, branch: &str) -> String {
     format!("tree/{tree_id}/{branch}")
-}
-
-/// Where this machine's dev-only state lives: `NUCLEOS_DEV_HOME`, else `<system drive>\nucleos-dev`
-/// on Windows, else `$XDG_DATA_HOME/nucleos-dev` or `~/.local/share/nucleos-dev`. It only names the
-/// directory: nothing here creates it, the cargo target dirs under it are made by cargo.
-pub fn dev_home() -> PathBuf {
-    if let Some(home) = std::env::var_os("NUCLEOS_DEV_HOME").filter(|home| !home.is_empty()) {
-        return PathBuf::from(home);
-    }
-    if cfg!(windows) {
-        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
-        return PathBuf::from(format!("{drive}\\")).join("nucleos-dev");
-    }
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|base| !base.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))
-        })
-        .unwrap_or_else(|| PathBuf::from(".local/share"));
-    base.join("nucleos-dev")
 }
 
 /// `check_id` of `tree_state.py`, tightened for git: letters, digits, `.`, `_` and `-`, starting

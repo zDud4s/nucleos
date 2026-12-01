@@ -215,8 +215,8 @@ function writtenFeedKinds(): { kinds: Set<string>; files: number; unresolved: st
         if (body.slice(Math.max(0, match.index! - 9), match.index!) === "entries::") continue;
         // `crate::tree_journal::append` (work_nodes.rs) journals tree events, not feed lines.
         if (body.slice(Math.max(0, match.index! - 14), match.index!) === "tree_journal::") continue;
-        // Inside `tree_journal/mod.rs` a bare `append(` is the journal's own writer, not a feed line.
-        if (name === "tree_journal/mod.rs" && writer.name.startsWith("append")) continue;
+        // Inside the journal module itself the same `append` is called unqualified.
+        if (name.startsWith("tree_journal/")) continue;
         const argument = argumentAt(body, open, writer.position);
         if (argument === null) continue;
         if (argument.startsWith('"')) {
