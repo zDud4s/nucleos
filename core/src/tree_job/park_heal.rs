@@ -121,7 +121,7 @@ pub(super) async fn heal_orphans(pool: &SqlitePool, job: &mut TreeJob) -> Result
     Ok(healed)
 }
 
-/// Starts again every `fixing`/`building` branch whose node has no run at all and is no longer
+/// Starts again every `fixing`/`building` branch whose node has no run at all and is not
 /// `running` (ticket #397): the watchdog only looks at `running` nodes and `at_work` waits for a run
 /// that never comes, so a node closed or failed before its run began stalled the branch for good. The
 /// key `heal-<node>` replays, so a tick never launches twice. A start that fails parks the branch
