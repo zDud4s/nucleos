@@ -85,10 +85,12 @@ pub async fn detail(pool: &SqlitePool, slug: &str) -> sqlx::Result<Option<AreaDe
     let Some(area) = super::get_area(pool, slug).await? else {
         return Ok(None);
     };
+    let valid_e = super::exam::valid_result_sql!("e");
     let sql = format!(
         "SELECT k.id, k.title, k.body, k.trial, k.source, k.evidence, k.trial_started_at,
                 k.shown_count, k.outcome_count, k.green_count,
-                COALESCE((SELECT MAX(e.round) FROM area_exam_results e WHERE e.knowledge_id = k.id), 0),
+                COALESCE((SELECT MAX(e.round) FROM area_exam_results e
+                          WHERE e.knowledge_id = k.id AND {valid_e}), 0),
                 {GAIN_SQL}
          FROM knowledge k
          WHERE k.scope_kind = 'area' AND k.scope_id = ? AND k.status = 'active'
