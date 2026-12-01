@@ -99,3 +99,20 @@ html:root .content-panel + .content-panel {
   border-top: 0;
   padding-top: 0;
 }
+
+/* The architecture diagram ships a light and a dark SVG; the theme picks one. */
+.sl-markdown-content .diagram img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0;
+}
+.sl-markdown-content .diagram img[src$='-dark.svg'] {
+  display: none;
+}
+:root[data-theme='dark'] .sl-markdown-content .diagram img[src$='-light.svg'] {
+  display: none;
+}
+:root[data-theme='dark'] .sl-markdown-content .diagram img[src$='-dark.svg'] {
+  display: block;
+}
