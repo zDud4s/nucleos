@@ -1015,11 +1015,21 @@ async fn root_is_done(pool: &SqlitePool, root_id: &str) -> Result<bool, String> 
     Ok(!report.live && report.result.as_deref() == Some("done"))
 }
 
-/// PURE: a tree with nothing to land. No branch was merged and every branch is `dropped` or a
-/// `done` docs branch, so nothing is in flight, parked or failed. `check_may_land` refuses such a
+/// PURE: whether a start is still waiting to be replayed. Its branch may not be in the tree yet.
+fn has_pending_starts(manifest: &Manifest) -> bool {
+    manifest
+        .extra
+        .get("pending_starts")
+        .and_then(Value::as_object)
+        .is_some_and(|pending| !pending.is_empty())
+}
+
+/// PURE: a tree with nothing to land. No start is pending, no branch was merged and every branch is
+/// `dropped` or a `done` docs branch, so nothing is in flight, parked or failed. `check_may_land` refuses such a
 /// tree on purpose; the driver finishes it held instead of leaving it open for ever.
 pub(super) fn is_empty_tree(manifest: &Manifest) -> bool {
-    !manifest.branches.is_empty()
+    !has_pending_starts(manifest)
+        && !manifest.branches.is_empty()
         && manifest
             .branches
             .values()
@@ -1049,6 +1059,10 @@ async fn landing_step(
     }
     // The resolve-conflict run of a conflicting landing is on: the landing waits for it.
     if super::land_conflict::resolver_running(pool, job).await? {
+        return Ok(());
+    }
+    // A pending start is work the tree has not done: nothing finishes or lands under it.
+    if has_pending_starts(&job.manifest) {
         return Ok(());
     }
     if !root_is_done(pool, &job.root_node_id).await? {
@@ -4809,6 +4823,86 @@ pub(super) mod tests {
         let stored = fx.job(JOB).await;
         assert_eq!(pending_starts(&stored), before, "the record is kept");
         assert!(!stored.manifest.branches.contains_key(PENDING_NAME));
+    }
+
+    /// A branch an earlier call added and left `queued`, replayed while a project-wide cap is full:
+    /// the open answers `queued`, so the record stays and no start is announced.
+    #[tokio::test]
+    async fn an_added_queued_branch_keeps_its_record_while_a_project_cap_is_full() {
+        const JOB: &str = "drv-pending-added-capped";
+        let fx = Fixture::new().await;
+        let mut filler = crate::tree_job::model::Branch::new("other", &[], PENDING_LAYER, None);
+        filler.state = "building".to_owned();
+        let late = crate::tree_job::model::Branch::new(
+            PENDING_NAME,
+            &["late/**".to_owned()],
+            PENDING_LAYER,
+            None,
+        );
+        fx.seed_job(JOB, vec![filler, late], None).await;
+        let workflow = fx.repo.join(".nucleos").join("workflow");
+        std::fs::create_dir_all(&workflow).unwrap();
+        std::fs::write(
+            workflow.join("speed.yaml"),
+            "tree:\n  base_branch: master\n  floor_gb: 0\n  max_live_branches: 12\n  \
+             max_live_branches_global: 1\n  max_live_leaves: 12\n",
+        )
+        .unwrap();
+        set_layer_cost(&fx, JOB, PENDING_LAYER, FREED_GB).await;
+        let mut stored = fx.job(JOB).await;
+        stored.manifest.extra.insert(
+            "pending_starts".to_owned(),
+            json!({ PENDING_NAME: {
+                "caller": root_node_of(JOB),
+                "goal": "Do the work",
+                "prompt": "Do not run.",
+                "paths": ["late/**"],
+                "layer": PENDING_LAYER,
+                "base": null,
+                "congestion": true,
+            }}),
+        );
+        store::update(&fx.state.pool, &stored).await.unwrap();
+
+        crate::tree_job::pending_start::retry_pending_starts(&fx.state, JOB)
+            .await
+            .unwrap();
+
+        let mut stored = fx.job(JOB).await;
+        assert!(
+            pending_starts(&stored)[PENDING_NAME].is_object(),
+            "the record is kept"
+        );
+        assert_eq!(stored.manifest.branches[PENDING_NAME].state, "queued");
+        assert_eq!(feed_lines_naming(&fx, "admitted automatically").await, 0);
+
+        stored.manifest.branches.get_mut("other").unwrap().state = "merged".to_owned();
+        store::update(&fx.state.pool, &stored).await.unwrap();
+        crate::tree_job::pending_start::retry_pending_starts(&fx.state, JOB)
+            .await
+            .unwrap();
+
+        let stored = fx.job(JOB).await;
+        assert_eq!(pending_starts(&stored), json!({}));
+        assert_ne!(stored.manifest.branches[PENDING_NAME].state, "queued");
+    }
+
+    /// A pending start is work not done yet, even when every branch in the tree is dropped.
+    #[tokio::test]
+    async fn a_tree_with_a_pending_start_is_not_empty() {
+        const JOB: &str = "drv-pending-not-empty";
+        let fx = Fixture::new().await;
+        fx.seed_job(JOB, vec![code_branch("root", "dropped", None)], None)
+            .await;
+        let mut manifest = fx.job(JOB).await.manifest;
+        assert!(is_empty_tree(&manifest));
+
+        manifest.extra.insert(
+            "pending_starts".to_owned(),
+            json!({ PENDING_NAME: { "congestion": true } }),
+        );
+
+        assert!(!is_empty_tree(&manifest));
     }
 
     // ---- pending start crash windows ---------------------------------------------------------------
