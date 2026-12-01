@@ -40,12 +40,11 @@ var killGroupFn = killGroup
 
 // ErrInheritedInstance means the launch did not start a browser of its own.
 //
-// SPIKE FINDING, and it cost a whole phase of the spike before anyone noticed. Starting Chromium
-// over a profile that another instance still holds does NOT fail: the new process hands off to the
-// survivor and exits, so the caller sees a successful spawn and then drives somebody else's
-// browser — one that may have no fence attached. With the DevTools pipe the signal is that the
-// launched process exits, and the pipe reads EOF, before the first successful reply: only a genuinely
-// new instance answers on the pipe it was given.
+// Starting Chromium over a profile that another instance still holds does NOT fail: the new process
+// hands off to the survivor and exits, so the caller sees a successful spawn and then drives
+// somebody else's browser, one that may have no fence attached. With the DevTools pipe the signal is
+// that the launched process exits, and the pipe reads EOF, before the first successful reply: only
+// a genuinely new instance answers on the pipe it was given.
 var ErrInheritedInstance = errors.New("launch: chromium did not start a new instance; the profile is held by a surviving process")
 
 // errNoPipeReply means the browser stayed up but never answered on the pipe within the wait.
@@ -84,7 +83,7 @@ func Start(ctx context.Context, opts Options, wait time.Duration) (*Process, err
 		return nil, fmt.Errorf("creating profile dir: %w", err)
 	}
 	// Before the browser starts, because a preference read at startup is only read at startup. This
-	// is the only thing that closes spec §6.2b — no command-line flag does — so a launch that could
+	// is the only thing that closes WebRTC egress — no command-line flag does — so a launch that could
 	// not write it is a launch with a hole in the fence, and refusing is the same answer ErrNoProxy
 	// gives for the same reason.
 	if err := applyWebRTCPolicy(opts.ProfileDir, opts.Mode); err != nil {
@@ -219,10 +218,10 @@ func (r pipeReader) Close() error { return r.closer() }
 
 // Stop reaps the whole process tree.
 //
-// SPIKE FINDING: killing the pid we launched is not enough. Chromium hands the session to processes
-// the launcher does not own, so the parent dies, the browser keeps running with our argv, the
-// profile stays locked, and the next launch silently inherits it (see ErrInheritedInstance). Spec
-// §9.3 says "kill the whole tree" and this is the line that has to mean it.
+// Killing the pid we launched is not enough. Chromium hands the session to processes the launcher
+// does not own, so the parent dies, the browser keeps running with our argv, the profile stays
+// locked, and the next launch silently inherits it (see ErrInheritedInstance). The whole tree must
+// be killed.
 func (p *Process) Stop() {
 	if p == nil {
 		return

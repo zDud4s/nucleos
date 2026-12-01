@@ -187,8 +187,8 @@ async fn retry_pending_start(
                 super::branch_start::heal_pending_decision(state, &job.id, name).await?;
             }
             // Disk or slot: either clears by itself later, so the record stays for the next sweep,
-            // and the records queued behind it stay too. Dropping it for a missing slot used to
-            // strand the whole subtree behind it.
+            // and the records queued behind it stay too: dropping it
+            // for a missing slot would strand the whole subtree behind it.
             return Ok(Replay::Refused);
         }
     }

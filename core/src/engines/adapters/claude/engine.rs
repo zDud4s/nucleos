@@ -1,5 +1,4 @@
-//! The Claude execution adapter: its capabilities (spec `2026-11-18-motor-por-contrato-design.md`
-//! §6.2) and how a hook command reaches the CLI.
+//! The Claude execution adapter: its capabilities and how a hook command reaches the CLI.
 
 use crate::engines::adapters::{
     EngineCapabilities, ExecutionAdapter, HookWiring, Support, WireRefusal,

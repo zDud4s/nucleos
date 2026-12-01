@@ -72,7 +72,7 @@ function FleetScreen() {
     if (panel !== null && store.getEntry(panel) === undefined) setPanel(null);
   }, [store, received, version, selected, panel]);
 
-  // #3/#4: the TopBar's three verbs in the palette, with the keys they print.
+  // The TopBar's three verbs in the palette, with the keys they print.
   const fit = () => setFitSignal((n) => n + 1);
   const toggleFollow = () => setFollow((v) => !v);
   const toggleActive = () => setOnlyActive((v) => !v);

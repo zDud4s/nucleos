@@ -132,7 +132,7 @@ describe("groupKinds", () => {
   });
 
   /**
-   * The union of §4.2. The feed is pruned at ninety days, so a rule written a
+   * The feed is pruned at ninety days, so a rule written a
    * year ago can name a kind that no longer appears in `observed`. Without this
    * the rule keeps silencing with no row on screen to undo it.
    */

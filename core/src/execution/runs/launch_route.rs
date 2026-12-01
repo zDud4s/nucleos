@@ -1,7 +1,7 @@
 //! The router-facing half of a node launch: what a launcher asked of the llm-router.
 
-/// The engine-side half of a node launch, as `create_run_with` copies it into the router query:
-/// a restriction of the runners the router may choose from, a pin that bypasses it, and whether the
+/// The engine-side half of a node launch, as `create_run_with` copies it into the router query: a
+/// restriction of the runners the router may choose from, a pin that bypasses it, and whether the
 /// run's answer will be validated later (which keeps the router's outcome report for after that).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NodeLaunchRoute {
@@ -15,9 +15,9 @@ pub struct NodeLaunchRoute {
 }
 
 impl NodeLaunchRoute {
-    /// The route a resolved engine choice implies. A pin carries the runner both as `pin` (the router
-    /// is bypassed) and as the only runner allowed, so nothing widens it; `Auto` leaves the router
-    /// free and is the default route.
+    /// The route a resolved engine choice implies. A pin carries the runner both as `pin` (the
+    /// router is bypassed) and as the only runner allowed, so nothing widens it; `Auto` leaves the
+    /// router free and is the default route.
     pub fn from_choice(choice: crate::engines::choice::EngineChoice) -> Self {
         match choice {
             crate::engines::choice::EngineChoice::Auto => Self::default(),

@@ -14,13 +14,13 @@ pub fn input_tokens_include_cache(engine: &str) -> bool {
 
 /// Whether the engine's hook can park a call until the owner answers (Claude's `ask`). An engine
 /// whose gate is a wrapper process (Codex) cannot wait, so an `asking` or `pending_approval`
-/// answer must be refused outright (owner decision D8).
+/// answer must be refused outright.
 pub fn gate_can_wait_for_owner(engine: &str) -> bool {
     engine != CODEX
 }
 
 /// Whether the engine's CLI has no tool walls of its own, so the node gate must apply the role
-/// table itself (D4). Claude keeps its cockpit tool walls.
+/// table itself. Claude keeps its cockpit tool walls.
 pub fn gate_enforces_roles(engine: &str) -> bool {
     engine == CODEX
 }

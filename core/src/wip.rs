@@ -1,6 +1,6 @@
 //! §spec agenticos-foundation-and-autopilot
 //!
-//! The work-in-progress brake (spec §8.4/§8.7).
+//! The work-in-progress brake.
 //!
 //! The budget bounds what autonomy costs; this bounds what it costs *you*. An unbounded approval
 //! queue turns autonomy into a second job — the system generates faster than the human reviews, and
@@ -58,7 +58,7 @@ pub async fn global_wip_limit(pool: &SqlitePool) -> sqlx::Result<Option<i64>> {
 /// through the same function in `hooks.rs` and say opposite things about the scarce resource this
 /// limit protects:
 ///
-/// - *Work done, waiting for you to look at it.* That is what §8.4 says the limit is for — the
+/// - *Work done, waiting for you to look at it.* That is what the limit is for — the
 ///   system generating faster than a person reviews — and it is what an action approval, a contact
 ///   merge and an unreviewed shadow decision all are.
 /// - *Work NOT done, waiting for you to decide whether it should be.* A skipped item cost nobody
@@ -460,7 +460,7 @@ mod tests {
     ///
     /// The two kinds share a table and arrive through the same function in `hooks.rs`, which is
     /// exactly why the distinction has to be pinned rather than trusted to a reader: one is work
-    /// DONE waiting to be looked at — what §8.4 says the scarce resource is — and the other is work
+    /// DONE waiting to be looked at — the scarce resource — and the other is work
     /// NOT done, waiting on a decision, which has consumed no attention and produced nothing to
     /// review.
     ///

@@ -13,9 +13,9 @@ pub(super) fn final_argv(prefix: &[String], argv: &[String]) -> Vec<String> {
 
 /// The broker a cargo unit runs behind when the machine configured no `broker_prefix`: the
 /// worktree's own `scripts/heavy.py`. WHY: a test unit reaches the broker through `gates.sh`, but a
-/// bare `cargo clippy`/`cargo check` unit has no such script, so with an empty prefix it ran outside
-/// the broker's admission (RAM, cores, target slots) and never showed in `heavy.py status`
-/// (seen live 2026-11-28). `None` when argv is not cargo or the worktree ships no broker (fail open).
+/// bare `cargo clippy`/`cargo check` unit has no such script, so with an empty prefix it would run
+/// outside the broker's admission (RAM, cores, target slots) and never show in `heavy.py status`.
+/// `None` when argv is not cargo or the worktree ships no broker (fail open).
 pub(super) fn default_broker_prefix(
     argv: &[String],
     worktree: &Path,
@@ -25,8 +25,8 @@ pub(super) fn default_broker_prefix(
         return None;
     }
     // WHY `--wait-max`: `--agent` caps the queue wait at 540 s (`AGENT_WAIT_MAX_S`), sized for an
-    // agent tool call limited to 600 s. A daemon unit has no such limit; seen 2026-11-29: 15 clippy
-    // units timed out in a burst without ever running. `--agent` stays, it labels the job.
+    // agent tool call limited to 600 s. A daemon unit has no such limit, and a burst of clippy
+    // units would time out without ever running. `--agent` stays, it labels the job.
     Some(
         ["python", "scripts/heavy.py", "--agent"]
             .iter()

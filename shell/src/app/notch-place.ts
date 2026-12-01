@@ -1,20 +1,16 @@
 import { useCallback, useEffect, useState } from "react";
 
 /**
- * Where the owner put the quota notch: which edge of the screen it hangs from, and how far along
- * that edge — 0 the top (or left) of the screen's work area, 1 the bottom (or right), one half the
- * middle it hung from before anybody moved it. The right edge until somebody drags it to another.
+ * Where the owner put the quota notch: which edge it hangs from, and how far along that edge
+ * (0 the top/left of the work area, 1 the bottom/right, default the middle of the right edge).
  *
- * **A fraction of the work area, not pixels,** because it has to mean the same place in both hosts
- * and across everything pixels do not survive: the floating window hangs from it (`notch.rs`,
- * `hang_along`, fed through `notch_fit`), and the contained notch hangs from the same line of the
- * same screen (`screen-line.ts`) — so docking or floating the notch does not move it, and neither
- * does a taskbar that moved or a resolution that changed.
+ * **A fraction of the work area, not pixels,** so it means the same place in both hosts and
+ * survives a moved taskbar or changed resolution: the floating window hangs from it (`notch.rs`,
+ * `hang_along`, fed through `notch_fit`) and the contained notch from the same line of the same
+ * screen (`screen-line.ts`).
  *
- * `localStorage` for the reasons `last-place.ts` gives: a property of this machine, readable before
- * the first request, and nothing a daemon still starting up should be able to move. Both windows
- * share the origin, so they share the value — and the `storage` event tells the one not being
- * dragged, which is how a notch moved while floating docks back in the same place.
+ * `localStorage` for the reasons `last-place.ts` gives. Both windows share the origin, so the
+ * `storage` event tells the one not being dragged.
  */
 
 const KEY = "nucleos.notch-along";
@@ -50,9 +46,8 @@ export function clampAlong(value: number): number {
 }
 
 /**
- * Where the owner last put the notch. Read from storage a person can edit, so checked rather than
- * trusted, and a storage that throws is the middle: a remembered position is a convenience, and
- * the notch in its old place is no worse than it was before this file existed.
+ * Where the owner last put the notch. Read from editable storage, so checked; a storage that
+ * throws is the middle.
  */
 export function readAlong(): number {
   try {
@@ -99,10 +94,9 @@ export function writePlace(place: NotchPlace): void {
 /**
  * The notch's place, and how to move it.
  *
- * `move(place, false)` while a drag is under way puts the notch there without writing anything —
- * a drag is sixty positions a second and only the last one is a decision. `move(place, true)`
- * is the drop, and the drop is what is remembered. Both keys are heard from the other window, so a
- * notch moved to another edge while floating docks back on that edge.
+ * `move(place, false)` mid-drag writes nothing (only the last of sixty positions a second is a
+ * decision); `move(place, true)` is the drop and is remembered. Both keys are heard from the
+ * other window.
  */
 export function useNotchPlace(): [NotchPlace, (place: NotchPlace, done: boolean) => void] {
   const [place, setPlace] = useState(readPlace);

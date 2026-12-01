@@ -1,5 +1,4 @@
-//! Import of MCP servers from the owner's Claude and Codex configs into the NucleOS registry
-//! (spec 2026-10-22 §8.3).
+//! Import of MCP servers from the owner's Claude and Codex configs into the NucleOS registry.
 //!
 //! Three sources, read in this order, and the first one to name a server wins:
 //! `~/.claude.json` (top-level `mcpServers`, then `projects[<cwd>].mcpServers`), `<cwd>/.mcp.json`,

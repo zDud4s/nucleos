@@ -6,12 +6,9 @@ import { Boundary } from "./Boundary";
 import type { ForeignFile, MapImport, MapModule, Seam } from "../data/project-map";
 
 /**
- * The seam, on its own, because it is no longer the picture's header.
- *
- * These moved out of `MapCanvas.test.tsx` unchanged in what they assert. They were always about
- * what this reading could not see rather than about the drawing, and they now render the component
- * that says it — which is also what stops them passing because some *other* part of the map
- * happened to print the same word.
+ * The seam, rendered on its own: these are about what the reading could not see, not the drawing,
+ * and rendering the component that says it stops them passing because some *other* part of the
+ * map printed the same word.
  */
 
 const mod = (path: string): MapModule => ({
@@ -95,8 +92,8 @@ describe("the sides of the product", () => {
   });
 
   it("says when a side that does have a box is still hiding files that name a section", () => {
-    // `core/`'s 131 unread files are its SQL migrations, and 15 of them name a `§`. That is §8 debt
-    // sitting behind a box, which is the one place a reader would never think to look for it.
+    // `core/`'s 131 unread files are its SQL migrations, and 15 of them name a `§`: debt sitting
+    // behind a box, where a reader would never look for it.
     draw([mod("core/src/a.rs")], [], {
       unread: ["core/db/0001.sql", "core/db/0002.sql"],
       foreign: [{ path: "core/db/0001.sql", cites: [{ section: "3", named: null }], spec: null }],
@@ -173,9 +170,7 @@ describe("the boundary between the two sides", () => {
 
 describe("an alarm with its proof", () => {
   /**
-   * "17 imports cross between sides" was drawn in red and named none of them: a bug report without
-   * a stack trace, to a reader who is also the person who fixes it. The count must come with the
-   * lines it counts.
+   * The count ("17 imports cross between sides") must come with the lines it counts.
    */
   it("lists every import that crosses, from and to", () => {
     draw(
@@ -220,9 +215,8 @@ describe("an alarm with its proof", () => {
 
 describe("a project this map can only read one side of", () => {
   it("says the boundary was not read, rather than showing a green nobody earned", () => {
-    // With no route found, nothing can fail to match and `unmatched` is empty — so the panel would
-    // announce that nothing asks for a route that does not exist, about a project whose daemon this
-    // map cannot read at all. That is a false green, which is the one thing it must never show.
+    // With no route found, nothing can fail to match and `unmatched` is empty, so the panel would
+    // announce a false green about a project whose daemon this map cannot read.
     draw([mod("shell/src/x.ts")], [], {
       seam: { served: [], calls: 7, matched: 0 },
     });
@@ -235,8 +229,8 @@ describe("a project this map can only read one side of", () => {
 describe("a daemon too old to have read the boundary", () => {
   it("says the boundary is unread rather than drawing one of zero routes", () => {
     // `apiFetch` is a cast: an older núcleo sends an answer with no `seam` and TypeScript hands it
-    // over as though there were one. Read as a real seam, that is a claim that this product has no
-    // routes; read as a crash, it takes the whole map screen down, which is what it first did.
+    // over as though there were one. Read as a seam it claims no routes; read as a crash it takes
+    // the whole map screen down.
     draw([mod("core/src/a.rs")], [], { seam: null });
     expect(screen.getByText("Boundary not reported")).toBeTruthy();
     expect(screen.queryByText(/the boundary is/)).toBeNull();

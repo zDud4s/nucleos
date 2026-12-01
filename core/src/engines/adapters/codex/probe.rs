@@ -13,7 +13,7 @@ use super::runner::codex_program;
 /// The first Codex version that ships the pretool hook.
 pub const PRETOOL_FROM_VERSION: (u32, u32, u32) = (0, 166, 0);
 
-/// How long `codex --version` may take (owner decision D11).
+/// How long `codex --version` may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What one probe found.

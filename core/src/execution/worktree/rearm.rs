@@ -1,4 +1,4 @@
-//! Arming the sandbox over trees that already exist (phase 2e): replacing a legacy
+//! Arming the sandbox over trees that already exist: replacing a legacy
 //! `git worktree add` tree by a per-run unit repo, releasing the base protection refs of dead runs,
 //! and recording which account a tree's unit repo runs as.
 
@@ -22,9 +22,8 @@ pub fn is_legacy_tree(path: &Path) -> bool {
     std::fs::symlink_metadata(path.join(".git")).is_ok_and(|meta| meta.is_file())
 }
 
-/// Replaces a tree created before the sandbox armed with a per-run unit repo at the same path
-/// (D11: recreated on arming, never inherited). The old tree's uncommitted work is preserved onto
-/// its branch by [`remove`], and the new repo is checked out at that branch's tip, so nothing of
+/// Replaces a tree created before the sandbox armed with a per-run unit repo at the same path.
+/// The old tree's uncommitted work is preserved onto its branch by [`remove`], and the new repo is checked out at that branch's tip, so nothing of
 /// the run is lost; what is not carried over is the worktree link, its config and its index.
 pub async fn rearm_tree(
     project_root: &Path,

@@ -1,4 +1,4 @@
-//! Live delivery of the automatic actions (actions design spec, section 7 step 5).
+//! Live delivery of the automatic actions.
 //!
 //! `propose`: a `live` `fire` row of `devtime_shadow` with no proposal yet becomes one row of
 //! `proposals` (`kind` from [`proposal_kind`]: `devtime-script`, `devtime-gotcha` or
@@ -6,7 +6,7 @@
 //! `close_propose_outcomes` reads the owner's answer from it. Reasons exist for F1, F2, E2, B6, B2
 //! and B3; `inject` lines for D3, D4, D5 and D6.
 //!
-//! `inject`: [`inject_deliveries`] returns the lines the sub-project 4 summary surface prints at
+//! `inject`: [`inject_deliveries`] returns the lines the summary surface prints at
 //! session start, and marks each row delivered (`delivered_ms` in `params`) so one decision is shown
 //! once. Nothing here is free text: a line is a closed template filled with counts and minutes.
 //!

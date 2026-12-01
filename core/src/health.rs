@@ -3,9 +3,8 @@
 //! Bounded, credential-safe readiness readout for the protected HTTP API.
 //!
 //! Sidecar entries report liveness: the supervisor publishes whether it started each child and
-//! whether it has since seen it exit, and these rows read that. One limit remains, and it is worth
-//! stating precisely because the previous one was overstated in the other direction — a child that
-//! is running but wedged reads `ok`, because the supervisor watches processes, not progress.
+//! whether it has since seen it exit, and these rows read that. Limit: a child that is running but
+//! wedged reads `ok`, because the supervisor watches processes, not progress.
 //!
 //! `cli_binary` and `voice_transcriber` name no resident process, so for them "alive" can only mean
 //! the program runs on this machine. They execute it, behind a cache: the shell polls this endpoint
@@ -108,10 +107,9 @@ pub const BREACH_INTENT_KIND: &str = "health_breach_intent";
 /// rules, and wiring this recorder into a trigger is an owner-approved follow-up. When enabled by
 /// the caller, one line is written to that project's feed, under [`BREACH_INTENT_KIND`].
 ///
-/// **The feed, and no longer `.ai/local/ledgers/intents.jsonl`.** That ledger is the AI dev
-/// workflow's, in the project's own `.ai/` folder, and the product has no business writing into it
-/// — the same line `project/state.rs` draws for the rules file. The feed is the daemon's own record
-/// of what happened to a project, it is where a person already looks, and it needed no new table.
+/// Written to the feed, never to `.ai/local/ledgers/intents.jsonl`: that ledger is the AI dev
+/// workflow's, in the project's own `.ai/` folder, and the product must not write into it — the
+/// same line `project/state.rs` draws for the rules file.
 #[cfg_attr(not(test), allow(dead_code))]
 pub async fn record_breach_intent(
     pool: &SqlitePool,
@@ -246,7 +244,7 @@ async fn collect_readout(state: AppState) -> HealthReadout {
     let voice_armed = probes_a_program(state.voice.armed, &stt_command);
     // `speaker.is_some()` and not `!tts_command.is_empty()`: `speaker_for` is the one place that
     // decides whether a command becomes a capability, and a probe that re-derives that condition is a
-    // second opinion about it. The transcriber probe learned this the hard way with `split_command`.
+    // second opinion about it.
     let voice_speaks = probes_a_program(state.voice.speaker.is_some(), &state.voice.tts_command);
     let tts_command = state.voice.tts_command.clone();
     let (
@@ -288,12 +286,10 @@ async fn collect_readout(state: AppState) -> HealthReadout {
             "web_sidecar",
             sidecar_probe("web_sidecar", crate::sidecar::WEB, web_enabled),
         ),
-        // Spec §9.4 asks for three states rather than one — Chromium downloaded, sidecar running,
-        // browser reachable — and this is the second of the three. The first belongs to the sidecar,
-        // which is the only process that knows where the binary is, and it reports it by refusing to
-        // start with a message naming the path. Collapsing them here would make a fresh installation
-        // that has not downloaded 300MB yet look like a fault, which is the readout teaching people
-        // to ignore it.
+        // Three states, not one — Chromium downloaded, sidecar running, browser reachable — and this
+        // is the second. The first belongs to the sidecar, the only process that knows where the
+        // binary is; it reports it by refusing to start with a message naming the path. Collapsing
+        // them here would make a fresh install that has not downloaded 300MB look like a fault.
         run_subsystem(
             "browser_sidecar",
             sidecar_probe("browser_sidecar", crate::sidecar::BROWSER, browser_enabled),
@@ -322,7 +318,7 @@ async fn collect_readout(state: AppState) -> HealthReadout {
             devtime_session_hook_probe(state.pool.clone()),
         ),
     );
-    // The channel rows sit where the old hand-written telegram row sat: after `echo_sidecar`.
+    // The channel rows sit after `echo_sidecar`.
     let mut subsystems = vec![pool, cli, credentials, disk, echo];
     subsystems.extend(channels);
     subsystems.extend([
@@ -522,7 +518,7 @@ struct DistillTally {
     failed_24h: i64,
     /// The newest `done` row's finish instant, as unix seconds; `None` before anything finished.
     last_done_unix: Option<i64>,
-    /// Capture requests still open, and when the oldest was opened (spec 11).
+    /// Capture requests still open, and when the oldest was opened.
     capture_open: i64,
     capture_oldest_unix: Option<i64>,
 }
@@ -660,14 +656,14 @@ fn hook_interpreter_row(resolved: Option<PathBuf>, wired_anywhere: bool) -> Subs
 /// Claude Code runs the command, gets 127, and treats every exit but 2 as non-blocking, so the tool
 /// call goes ahead unclassified.
 ///
-/// **`disabled`, not `down`, when no project in the roster wires the hook** (owner decision,
-/// 2026-09-14). Then no session runs the hook, so a missing interpreter harms nothing, and a `down`
-/// here would turn the whole readout `down` and, with `health_breach_intent` on, write a breach
-/// record for a hole nobody has. With the hook wired in at least one project the row is unchanged:
-/// `ok` when the interpreter resolves, `down`/`missing` when it does not.
+/// **`disabled`, not `down`, when no project in the roster wires the hook** (owner decision).
+/// Then no session runs the hook, so a missing interpreter harms nothing, and a `down` here would
+/// turn the whole readout `down` and, with `health_breach_intent` on, write a breach record for a
+/// hole nobody has. With the hook wired in at least one project: `ok` when the interpreter
+/// resolves, `down`/`missing` when it does not.
 ///
-/// The roster is read only when the interpreter does not resolve, so the common case costs what it
-/// always did. Both lookups run on the blocking pool, as `get_projects` does for the same roots.
+/// The roster is read only when the interpreter does not resolve. Both lookups run on the blocking
+/// pool, as `get_projects` does for the same roots.
 async fn hook_interpreter_probe(pool: SqlitePool) -> SubsystemReadout {
     let resolved = match tokio::task::spawn_blocking(|| {
         cached_lookup(&HOOK_INTERPRETER_LOOKUP, LOOKUP_CACHE_TTL, || {
@@ -725,13 +721,13 @@ async fn devtime_session_hook_probe(pool: SqlitePool) -> SubsystemReadout {
 
 /// Whether any `autopilot_state` row with a root has THIS daemon's classifier hook wired, asked of
 /// `autopilot::classifier_hook_is_wired` (the function activation and `runs.rs` ask) rather than
-/// restated. Not filtered by mode. Today only shadow/active rows keep a root, because
+/// restated. Not filtered by mode. Only shadow/active rows keep a root, because
 /// `set_project_mode` clears it on `off`, so an `off` project that still carries the hook is not
 /// seen here.
 ///
-/// An unreadable roster, or a check that panicked, answers `true`. That keeps the row as it was
-/// before it knew about projects, while `false` would turn a real hole into `disabled` exactly
-/// when nobody can check. The database fault itself is `sqlite_pool`'s row to report.
+/// An unreadable roster, or a check that panicked, answers `true`: `false` would turn a real hole
+/// into `disabled` exactly when nobody can check. The database fault itself is `sqlite_pool`'s row
+/// to report.
 async fn hook_wired_in_any_project(pool: &SqlitePool) -> bool {
     let Ok(roots) = sqlx::query_scalar::<_, String>(
         "SELECT project_root FROM autopilot_state WHERE project_root IS NOT NULL",
@@ -752,9 +748,8 @@ async fn hook_wired_in_any_project(pool: &SqlitePool) -> bool {
 
 /// PURE: whether a configured engine is a program this daemon would spawn, and so a program to grade.
 ///
-/// Both voice rows ask this, and they ask it together rather than each in its own words: the
-/// transcriber row learned once already, with `split_command`, what it costs when a probe reasons
-/// about its subject differently from the code that runs it.
+/// Both voice rows ask this, rather than each in its own words: a probe that reasons about its
+/// subject differently from the code that runs it raises false alarms (see `split_command`).
 ///
 /// **A resident engine answers `false`, and that is the whole point.** `stt_url` and `tts_url` arm
 /// their halves of the pillar with no program anywhere, so grading them as programs would resolve an
@@ -774,11 +769,8 @@ fn probes_a_program(configured: bool, command: &str) -> bool {
 /// configured transcriber as missing.
 ///
 /// It splits through `transcribe::split_command`, the same function that spawns the child, and that
-/// sharing is the point rather than a tidiness. This probe used its own `split_whitespace` until a
-/// quoted program path became supported — at which point it started looking for a program whose name
-/// began with a quote character, and reported a transcriber that worked perfectly as missing. A probe
-/// that parses its subject differently from the code under test is worse than no probe: it raises the
-/// alarm on exactly the configuration it was added to bless.
+/// sharing is the point: with its own whitespace split, a quoted program path would be looked up
+/// with the quote character in its name and a working transcriber reported missing.
 ///
 /// Absent config is `Ok`, not a failure. Voice being off is a state, not a fault.
 async fn voice_probe(armed: bool, command: String) -> SubsystemReadout {
@@ -806,15 +798,11 @@ async fn voice_probe_within(armed: bool, command: String, budget: Duration) -> S
 
 /// Whether the configured speaker is a program that runs here.
 ///
-/// The transcriber probe's twin, down to splitting through the same `split_command` for the same
-/// reason — a probe that parses its subject differently from the code that spawns it raises the alarm
-/// on exactly the configuration it was added to bless.
+/// The transcriber probe's twin, splitting through the same `split_command` for the same reason.
 ///
-/// One difference, and it is the whole reason this is a separate row rather than a second check
-/// inside `voice_probe`: a missing SPEAKER is not a missing pillar. Voice with no TTS still hears the
-/// question and still answers it, in writing. Folding the two together would paint a working
-/// conversation red for lacking a voice, and this module's header says what that costs — it teaches
-/// people to ignore the readout when it matters.
+/// A separate row rather than a second check inside `voice_probe`: a missing SPEAKER is not a
+/// missing pillar. Voice with no TTS still hears the question and still answers it, in writing;
+/// folding the two together would paint a working conversation red.
 ///
 /// Not configured is `Ok`. A núcleo that does not speak is a choice, not a fault.
 ///
@@ -847,32 +835,28 @@ async fn speaker_probe(configured: bool, command: String) -> SubsystemReadout {
 ///
 /// **`asked_for` is `enabled` AND the document existing, and both halves are load-bearing.**
 /// `GithubConfig::enabled` defaults to TRUE so that a machine with no stored `github` document is capable
-/// of everything and autonomous in nothing — which means `enabled` alone can no longer distinguish
-/// "the owner wants this" from "the owner has never heard of it". Grading on `enabled` alone would
-/// put a red row on every installation that has never touched GitHub, and this module's own header
-/// says what that costs: it teaches readers to ignore the readout when it matters.
+/// of everything and autonomous in nothing — so `enabled` alone cannot distinguish "the owner wants
+/// this" from "the owner has never heard of it", and grading on it would put a red row on every
+/// installation that never touched GitHub.
 ///
 /// Once it HAS been asked for, the two failures are kept apart, because they send a person to two
 /// different places:
 ///
 /// - no `gh` on PATH is `Missing` — a thing this computer cannot do;
-/// - no token is `PermissionDenied` — a thing it could do if somebody pasted a credential. Reported
-///   any other way it reads like a broken repository, and somebody loses an hour.
+/// - no token is `PermissionDenied` — a thing it could do if somebody pasted a credential.
 ///
-/// It probes the TOKEN and never `gh auth status`, and that is the whole point of asking this
-/// question here: the CLI's own login lives in the interactive session's keyring, so a green
-/// `gh auth status` would say healthy while the daemon — a scheduled task — could not act.
+/// It probes the TOKEN and never `gh auth status`: the CLI's own login lives in the interactive
+/// session's keyring, so a green `gh auth status` would say healthy while the daemon — a scheduled
+/// task — could not act.
 async fn github_probe(asked_for: bool, binary: String) -> SubsystemReadout {
     run_probe("github", async move {
         if !asked_for {
             return Ok(HealthState::Disabled);
         }
         // The two facts `execute` needs, in the order it needs them, and the CATEGORY comes from
-        // `github::Failure` rather than being chosen again here. One vocabulary, defined where the
-        // failures are, so the readout and the refusal a caller gets cannot come to disagree.
-        // The name off the runtime rather than the literal `gh`, so this probe and
-        // `github::execute` cannot be looking for two different files — the second chance to
-        // disagree that `cli_probe` refuses to take.
+        // `github::Failure` rather than being chosen again here, so the readout and the refusal a
+        // caller gets cannot disagree. The binary name comes off the runtime rather than the
+        // literal `gh`, so this probe and `github::execute` look for the same file.
         let failure =
             if tokio::task::spawn_blocking(move || resolve_program(std::ffi::OsStr::new(&binary)))
                 .await
@@ -956,10 +940,9 @@ async fn channel_rows_within(state: &AppState, budget: Duration) -> Vec<Subsyste
 /// not a fault, and must not be dragged into `down` by having no registry entry.
 ///
 /// `None` shares an arm with `Restarting` on purpose. Nothing ever supervised this name — either the
-/// daemon is still starting, which is honest for the seconds it lasts, or something refused to start
-/// it. The email sidecar is the case that matters: `main.rs` returns before `supervise` when the
-/// hook barrier cannot be proven, and this row used to stay green on the strength of an `.exe`
-/// sitting on disk while the pillar was silently off.
+/// daemon is still starting, or something refused to start it. The email sidecar is the case that
+/// matters: `main.rs` returns before `supervise` when the hook barrier cannot be proven, so the
+/// row must not go green on an `.exe` sitting on disk while the pillar is silently off.
 fn sidecar_row(
     name: &'static str,
     configured: bool,
@@ -1016,8 +999,7 @@ fn resolve_cli_binary() -> Option<PathBuf> {
 
 /// Finds `program` the way a shell would: as a path when it looks like one, else along `PATH`.
 ///
-/// Extracted from `resolve_cli_binary` when the voice transcriber became a second configured program
-/// needing the same lookup. Both probes report configuration readiness only — neither runs anything.
+/// Shared by the CLI and voice lookups. It reports configuration readiness only — it runs nothing.
 pub fn resolve_program(program: &std::ffi::OsStr) -> Option<PathBuf> {
     let path = PathBuf::from(program);
 
@@ -1096,8 +1078,7 @@ fn exec_verdict(outcome: ExecOutcome) -> ExecVerdict {
     match outcome {
         ExecOutcome::Exited { success: true } => Ok(HealthState::Ok),
         // Deliberately not `down`. `--help` and `--version` conventions differ between CLIs, and a
-        // probe that raises the alarm on a working install is worse than no probe — the lesson this
-        // module already learned from the quoted-path bug in its tests.
+        // probe that raises the alarm on a working install is worse than no probe.
         ExecOutcome::Exited { success: false } | ExecOutcome::TimedOut => Ok(HealthState::Degraded),
         ExecOutcome::SpawnFailed(kind) => Err(category_from_spawn(kind)),
     }
@@ -1118,9 +1099,8 @@ fn cached_verdict(entry: Option<(Instant, ExecVerdict)>, now: Instant) -> Option
 /// every three seconds and report `down: timeout` for any CLI that takes longer than a second to
 /// answer — which a Node CLI routinely does.
 ///
-/// A cold read answers `Ok`, because the caller only gets here once the path has resolved: that is
-/// precisely the check this probe used to do on its own, and it is honest about being a config
-/// check. The executed verdict replaces it one poll later.
+/// A cold read answers `Ok`, because the caller only gets here once the path has resolved, which
+/// makes it a config check. The executed verdict replaces it one poll later.
 async fn exec_probe(program: String, flag: &'static str) -> ExecVerdict {
     let entry = EXEC_CACHE
         .lock()
@@ -1196,12 +1176,10 @@ fn worktree_available_space() -> io::Result<u64> {
 
 /// How much room is left on the volume that would hold this project's worktrees.
 ///
-/// Takes the project root rather than reading the daemon's own directory, and that is the whole
-/// reason it is a function of its own. `worktree_root` lives INSIDE each project root by default —
-/// `<project>/.nucleos/worktrees`, not a sibling of it — so two projects can still sit on two
-/// volumes; a reading taken from wherever the daemon happens to be running answers about a third.
-/// The probe above keeps the old behaviour because a health readout is about the machine, not about
-/// one project.
+/// Takes the project root rather than reading the daemon's own directory: `worktree_root` lives
+/// INSIDE each project root by default — `<project>/.nucleos/worktrees` — so two projects can sit
+/// on two volumes, and a reading from wherever the daemon runs answers about a third. The health
+/// probe uses the daemon's directory because a readout is about the machine, not one project.
 ///
 /// Blocking, and deliberately not wrapped in `spawn_blocking` here: the underlying call —
 /// `GetDiskFreeSpaceExW` on Windows, `statvfs` on Unix — is a metadata read against an
@@ -1498,8 +1476,7 @@ url: http://127.0.0.1:{port}
         assert_eq!(counts.get("autopilot"), Some(&2), "one per scope");
     }
 
-    /// The per-file readability row is gone with the files: the settings live in the database, and
-    /// the `settings` row is the only one that speaks for them.
+    /// The settings live in the database, so the `settings` row is the only one that speaks for them.
     #[tokio::test]
     async fn health_has_no_machine_config_row_and_has_a_settings_row() {
         let state = crate::channels::testkit::state().await;
@@ -1529,7 +1506,7 @@ url: http://127.0.0.1:{port}
         assert_eq!(resolved.reason, None);
     }
 
-    /// Owner decision, 2026-09-14: nobody wires the hook, so a missing interpreter harms nothing.
+    /// Owner decision: nobody wires the hook, so a missing interpreter harms nothing.
     #[test]
     fn a_missing_interpreter_is_disabled_when_no_project_wires_the_hook() {
         let missing = hook_interpreter_row(None, false);
@@ -1652,7 +1629,7 @@ url: http://127.0.0.1:{port}
     }
 
     /// One feed line, on the project's own feed, naming what breached — and nothing written into
-    /// any project folder, which is where the old ledger used to be.
+    /// any project folder.
     #[tokio::test]
     async fn an_enabled_health_breach_writes_one_feed_line() {
         let pool = migrated_pool().await;
@@ -1742,14 +1719,14 @@ url: http://127.0.0.1:{port}
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, expected.status);
         assert_eq!(rows[0].reason, expected.reason);
-        // Configured but never launched or seen: not the `ok` a bare binary on disk used to give.
+        // Configured but never launched or seen: not `ok`.
         assert_ne!(rows[0].status, HealthState::Ok);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_telegram_sidecar_row_is_down_without_the_token() {
         // No token means no adapter to run: the row is not `ok`. It is `disabled`/`not_configured`
-        // (a state, not a fault), exactly what the retired probe said for a missing token.
+        // (a state, not a fault).
         let state = crate::channels::testkit::state().await;
         state
             .channels
@@ -1783,14 +1760,11 @@ url: http://127.0.0.1:{port}
 
     /// A resident transcriber has no program to look for, and must not be graded as if it had.
     ///
-    /// `speaker_probe`'s twin, arrived at the same way and for the same reason. The regression is
-    /// concrete: `stt_url` alone arms the pillar, so without this the row would resolve the empty
-    /// string as a program, fail, and paint `voice_transcriber` red on a machine configured entirely
-    /// correctly -- and configured for the FASTER path at that. An HTTP probe is not the answer
-    /// either: this module probes programs this daemon spawns, and a row that graded the operator's
-    /// whisper-server while saying nothing about their Ollama would be describing their setup rather
-    /// than this daemon's. The failure still surfaces where it is actionable -- `HttpTranscriber`
-    /// reports a refused connection, `voice.rs` turns it into a 502.
+    /// `speaker_probe`'s twin. `stt_url` alone arms the pillar, so without this the row would
+    /// resolve the empty string as a program, fail, and paint `voice_transcriber` red on a
+    /// correctly configured machine. An HTTP probe is not the answer either: this module probes
+    /// programs this daemon spawns. The failure still surfaces where it is actionable --
+    /// `HttpTranscriber` reports a refused connection, `voice.rs` turns it into a 502.
     #[test]
     fn a_resident_engine_is_not_probed_as_a_program() {
         // A command, on an armed pillar: there is a program, so it is graded.
@@ -1804,17 +1778,13 @@ url: http://127.0.0.1:{port}
 
     /// A working transcriber behind a quoted path must not be reported as missing.
     ///
-    /// The regression this pins: the probe used to split on whitespace while `transcribe.rs` split on
-    /// quotes, so a `stt_command` naming `"C:\Program Files\...\whisper-cli.exe"` made the probe
-    /// look for a program whose name STARTS WITH a quote character. It reported `down` for the exact
-    /// configuration that quoting was added to support — a probe raising the alarm on a working setup,
-    /// which is worse than no probe. Both now go through one function.
+    /// Pins that the probe and `transcribe.rs` split the command the same way: a `stt_command`
+    /// naming `"C:\Program Files\...\whisper-cli.exe"` must not make the probe look for a program
+    /// whose name STARTS WITH a quote character.
     ///
-    /// The assertion is `not Missing` rather than `== Ok` since the probe started executing the
-    /// program: a resolvable program can now answer `ok` or `degraded` depending on what IT does
-    /// with `--help`, which is the program's business and not this regression's. Pinning `== Ok`
-    /// would make a test about SPLITTING fail over an exit code — the same category of misdirected
-    /// alarm the bug itself was.
+    /// The assertion is `not Missing` rather than `== Ok`: a resolvable program can answer `ok` or
+    /// `degraded` depending on what IT does with `--help`, which would make a test about SPLITTING
+    /// fail over an exit code.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_quoted_transcriber_path_probes_the_program_and_not_the_quote() {
@@ -1829,7 +1799,7 @@ url: http://127.0.0.1:{port}
         );
     }
 
-    /// And the unquoted form, which every config written before quoting existed uses.
+    /// And the unquoted form.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_quoted_transcriber_path_probes_the_program_and_not_the_quote_on_unix() {
@@ -1891,7 +1861,7 @@ url: http://127.0.0.1:{port}
         assert_eq!(missing.reason, Some(FailureCategory::Missing));
     }
 
-    /// A row now reports what the supervisor saw, not what is sitting on disk.
+    /// A row reports what the supervisor saw, not what is sitting on disk.
     #[test]
     fn a_sidecar_row_reports_what_the_supervisor_saw() {
         let running = sidecar_row("echo_sidecar", true, Some(Liveness::Running));
@@ -1920,10 +1890,9 @@ url: http://127.0.0.1:{port}
         assert_eq!(refused.reason, Some(FailureCategory::PermissionDenied));
     }
 
-    /// The case that motivated the work. When the email hook barrier fails, `main.rs` returns before
-    /// `supervise` is ever called — so there is no registry entry at all. The row used to stay green
-    /// because the `.exe` was on disk, which is the readout being green precisely when it should
-    /// not be.
+    /// When the email hook barrier fails, `main.rs` returns before `supervise` is ever called — so
+    /// there is no registry entry at all, and the row must not be green because the `.exe` is on
+    /// disk.
     #[test]
     fn a_configured_sidecar_nobody_started_is_down_rather_than_green() {
         let row = sidecar_row("email_sidecar", true, None);
@@ -2036,7 +2005,7 @@ url: http://127.0.0.1:{port}
     }
 
     /// A spawn failure and a disk error carry the same `ErrorKind` and mean different things, which
-    /// is exactly the kind of shared vocabulary that gets collapsed by a later tidy-up.
+    /// is shared vocabulary that must not be collapsed.
     #[test]
     fn a_missing_program_and_a_missing_directory_are_not_the_same_answer() {
         assert_eq!(

@@ -7,16 +7,9 @@
 //! when the machine is full. Verify units take from the same pool (`try_take_verify`) and, when
 //! one is starved, hold new run grants back (`set_verify_demand`).
 //!
-//! Why it lives in memory. A grant describes a process that is alive right now; after a restart
-//! every such process is gone or unknown, so a persisted grant could only be wrong. `sweep` is the
-//! backstop for the rest: it frees grants of dead runs, grants older than their ttl, and waiters
-//! nobody has polled for a minute.
-//!
-//! Why it fails open. The book exists to protect the machine, never to stop work: a missing book,
-//! a disabled one, a wait past `max_wait` and a poisoned lock all let the command through. The
-//! worst outcome of a bug here is the load the machine had before the book existed.
-//!
-//! Time is `tokio::time::Instant`, so tests can pause and advance the clock.
+//! In memory only, since a grant describes a live process. It fails open: a missing or disabled
+//! book, a wait past `max_wait` and a poisoned lock all let the command through. Time is
+//! `tokio::time::Instant`, so tests can pause the clock.
 
 pub mod heavy;
 pub use heavy::weight_of_call;
@@ -398,7 +391,7 @@ impl AdmissionBook {
         let now = Instant::now();
         let mut inner = self.lock();
         // Verify may not take the last `run_reserve` units: a run or branch start needs one to
-        // begin, and verify grants alone used to hold all of them (ticket 356).
+        // begin.
         let ceiling = self.capacity - self.run_reserve();
         let weight = weight.min(ceiling);
         if inner.used() + weight > ceiling {

@@ -1,6 +1,6 @@
 //! `settle_moot`: the resolver pass that marks escalated merges and rebases that no longer want a
 //! person, which stops counting them and keeps `next_conflict` and `open_conflict_tickets` from
-//! acting on them. Moved out of `resolver.rs` (S7 of the tickets-despacho spec); the loop there only
+//! acting on them. The loop in `resolver.rs` only
 //! calls it.
 
 use crate::execution::git_exec::{branch_exists, is_ancestor};

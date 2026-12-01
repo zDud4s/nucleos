@@ -16,9 +16,8 @@ import (
 // This file exists because a fake browser answers everything.
 //
 // cdptest replies to any method it has no handler for, which is what makes the unit tests fast and
-// is also how a call that does not exist in real Chrome passes them. It happened: the sweep of spec
-// §5.8 was written against `ServiceWorker.enable` on the BROWSER session, the fake said yes, and the
-// first run of this group answered `'ServiceWorker.enable' wasn't found (-32601)`.
+// is also how a call that does not exist in real Chrome passes them (e.g. `ServiceWorker.enable` on
+// the BROWSER session answers `'ServiceWorker.enable' wasn't found (-32601)` in real Chrome).
 //
 // So the availability of every domain the fence hangs on is measured here, against the real browser,
 // on the session the fence actually uses. A method that moves is then a named failure rather than a
@@ -38,15 +37,15 @@ func TestTheDomainsTheFenceHangsOnExistWhereItHangsThem(t *testing.T) {
 
 	cases := []availability{
 		{"Fetch.enable", map[string]any{"patterns": []map[string]any{{"urlPattern": "*"}}, "handleAuthRequests": true}, "browser",
-			"the interception itself; spec §6.2 and the spike's central finding"},
+			"the interception itself, and the spike's central finding"},
 		{"Target.setAutoAttach", map[string]any{"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}, "browser",
-			"closes the TOCTOU window of spec §5.4"},
+			"closes the TOCTOU window"},
 		{"Browser.setDownloadBehavior", map[string]any{"behavior": "deny"}, "browser",
-			"spec §11 test 8"},
+			"refusing downloads"},
 		{"Target.getTargetInfo", nil, "browser",
-			"the final url, which spec §5.3's conjunction needs"},
+			"the final url, which the requested-and-final conjunction needs"},
 		{"ServiceWorker.enable", nil, "page",
-			"the sweep of spec §5.8 — NOT available on the browser session, measured"},
+			"the service-worker sweep — NOT available on the browser session, measured"},
 		{"Page.enable", nil, "page", "navigation"},
 		{"Accessibility.getFullAXTree", nil, "page", "the snapshot"},
 	}

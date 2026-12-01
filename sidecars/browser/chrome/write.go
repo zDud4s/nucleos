@@ -12,41 +12,28 @@ import (
 
 // The write window: how "an act caused this" becomes something the fence can check.
 //
-// # The problem this file exists for
+// The fence sees requests, and an act is not a request: a form submission arrives at
+// Fetch.requestPaused as a POST with nothing saying whether the agent pressed Send or the page
+// submitted by itself. Without this window a write grant would be a blank cheque: hostile content
+// inside a granted origin could submit that origin's forms with the agent doing nothing.
 //
-// The fence sees REQUESTS, and an act is not a request. A form submission arrives at
-// Fetch.requestPaused as a POST for a document, and there is nothing in that event to say whether
-// the agent pressed Send or whether the page submitted the form by itself while the agent was
-// reading it. Those two are the whole difference between the fifth condition of the write rule
-// holding and not holding, and without something like this file the grant would be a blank cheque:
-// hostile content inside a granted origin — a comment, an issue title, an email body — could submit
-// that origin's forms with the agent doing nothing at all.
+// The driver arms a window before a click or key press on something the reading showed, and the
+// fence consults it. Three load-bearing properties:
 //
-// So the driver arms a window before it runs a click or a key press on something the reading showed,
-// and the fence consults it. Three properties, and each one is load-bearing:
+//   - It lives exactly as long as the ACT: armed before the verb, disarmed when Act returns. No
+//     timeout to tune; a form that submits after a debounce still lands inside it because the act
+//     already waits for the page to react (see afterAct).
+//   - It is CONSUMED: one submission per act.
+//   - It carries the ORIGIN the act was on, so the fence can refuse a form aimed elsewhere.
 //
-//   - It lives exactly as long as the ACT does. Armed before the verb, disarmed when Act returns.
-//     There is no timeout to tune and no number to get wrong, and "this act caused it" is literally
-//     what the arrangement expresses. A form that submits after a 300ms debounce still lands inside
-//     it, because the act already waits for the page to react (see afterAct).
-//   - It is CONSUMED. One submission per act. A page that submits a second form on the same click
-//     finds the window shut.
-//   - It carries the ORIGIN the act was on, so the fence can refuse a form aimed somewhere else
-//     without knowing anything about pages.
-//
-// # Why the origin comes from the page and not from the session's url
-//
-// The document an element lives in is not always the document the session is on: a form in a
-// cross-site iframe is a separate origin in a separate process. Asking the page for its own
-// location.href, in the same question that finds the form, is the only spelling that is right for
-// both — and the answer goes through fence.WriteOriginOf, the same function the fence will use on
-// the request, so the two sides cannot disagree about what an origin is.
+// The origin comes from the page (location.href, asked in the same question that finds the form),
+// not from the session's url: a form in a cross-site iframe is another origin. The answer goes
+// through fence.WriteOriginOf, the same function the fence uses on the request, so both sides agree
+// on what an origin is.
 
 // writesRemembered bounds what one session accumulates before an act drains it.
 //
-// The same bound the refusal ring has and for the same reason, though it is far harder to reach:
-// one write per act, and an act drains them. A session that accumulated more than this has something
-// wrong with it that a longer list would not fix.
+// Same bound as the refusal ring; far harder to reach (one write per act, and an act drains them).
 const writesRemembered = 64
 
 // fieldsRemembered caps the NAMES kept from one form. browser.Write.FieldCount still reports the
@@ -69,29 +56,18 @@ type writeWindow struct {
 //
 // A raw string, so there is no backtick anywhere inside it.
 //
-// # Which elements count
+// `this.form` for any form control (also covers the `form` attribute, a control belonging to a form
+// it is not inside); then `closest('form')` for everything else. The broad half is deliberate: many
+// real submit controls are a div with a handler, and a rule that only knew <button> would refuse most
+// forms. Known limitation: a control OUTSIDE every form that submits by script arms nothing and its
+// submission is refused (the refusal says the page submitted this itself).
 //
-// `this.form` for anything that is a form control — a submit button, an input, a select — which also
-// covers the case the `form` attribute makes possible, a control belonging to a form it is not
-// inside. Then `closest('form')` for everything else, which is the broader half and is deliberate: a
-// great many real submit controls are a div with a handler, and a rule that only knew about <button>
-// would refuse most of the forms in the product while looking correct.
+// It reads `name` and never `value` (see browser.Write). Unnamed controls are skipped because they
+// are not submitted. Names are deduplicated (a radio group is one field) and the count counts
+// distinct names.
 //
-// The known limitation on the other side, and it is named rather than hidden: a control OUTSIDE
-// every form that submits one by script arms nothing, and its submission is refused. That is the
-// honest cost of tying the window to the element the agent acted on, and the agent is told about it
-// — the refusal says the page submitted this itself.
-//
-// # Names, never values
-//
-// It reads `name` and never `value`. See browser.Write for why that line is where it is. Unnamed
-// controls are skipped because a control with no name is not submitted at all, so its absence here
-// is its absence from the request. Names are deduplicated — a radio group is one field asked once,
-// not four — and the count counts distinct names for the same reason.
-//
-// The 256 is a bound on the ANSWER and not on the record: it stops a pathological form turning one
-// question into a megabyte of JSON. What the record keeps is fieldsRemembered, applied on the Go
-// side, so the two numbers are two different jobs and neither can drift into the other.
+// The 256 bounds the ANSWER (a pathological form must not become a megabyte of JSON); what the
+// record keeps is fieldsRemembered, applied on the Go side. Two numbers, two jobs.
 const formQuestion = `function() {
   const form = this.form
     || (this.tagName === 'FORM' ? this : (this.closest ? this.closest('form') : null));
@@ -119,16 +95,13 @@ type formSeen struct {
 
 // armWrite opens the window for one act, when the element it names is part of a form.
 //
-// It never fails the act. A page that cannot answer the question, an element in no form, a document
-// whose location has no origin the write list could be written in — every one of them leaves the
-// window shut, which means a submission that follows is refused and the agent is told why. That is
-// the right direction for all of them: the alternative to a refusal here would be a write nobody
-// asked for.
+// It never fails the act. A page that cannot answer, an element in no form, or a location with no
+// usable origin all leave the window shut: a following submission is refused and the agent told why.
+// That is the safe direction; the alternative is a write nobody asked for.
 //
-// It costs one CDP round trip on every click and every press that names something, including the
-// great majority that touch no form at all. Stated rather than left to be discovered, and paid
-// deliberately: folding the question into the click's own aim question would save it on clicks and
-// buy nothing on presses, at the price of one function answering two unrelated questions.
+// It costs one CDP round trip on every click and every press that names something, even on non-form
+// elements. Deliberate: folding it into the click's aim question would not help presses and would
+// make one function answer two unrelated questions.
 func (d *Driver) armWrite(ctx context.Context, entry *session, on cdp.SessionID, objectID string, action browser.Action) {
 	if objectID == "" {
 		// A refless press sends its key wherever focus happens to be, and the page can move focus
@@ -181,23 +154,17 @@ func (d *Driver) disarmWrite(entry *session) {
 
 // armedWrite finds the window a paused request belongs to, without consuming it.
 //
-// # Two ways of finding it, and why the second is not the first one guessed
+// By FRAME first, which is exact: a session's main frame id never changes, so it names one session.
+// If a session matched, its answer is final whether or not it has a window open; falling through
+// would credit another session's act for a request that provably belongs to this one.
 //
-// By FRAME first, which is exact: a session's main frame id is fixed when the session is created and
-// never reassigned, so it names one session and only one. If a session matched, its answer is final
-// whether or not it has a window open — falling through to the second rule there would credit
-// another session's act for a request that provably belongs to this one.
+// A form inside an IFRAME produces a request on the subframe's id, matching no session, so the
+// second rule applies: the one session with a window armed for this exact origin. Same imprecision
+// as recordRefusal, bounded more tightly (window open only mid-act, origin and grant must match);
+// worst case, two simultaneous acts on the same granted origin credit each other's submission.
+// It is what makes forms in frames (most login forms) work at all.
 //
-// A form inside an IFRAME produces a request on the subframe's id, which is no session's main frame,
-// so nothing matches and the second rule applies: the one session with a window armed for this exact
-// origin. It is the same imprecision recordRefusal already carries, bounded far more tightly — the
-// window is open only while an act is in flight, the origin still has to match, and the grant still
-// has to exist — so the worst case is two simultaneous acts on the same granted origin crediting
-// each other's submission. What it buys is that a form in a frame works at all, which is most login
-// forms and a good deal of everything else.
-//
-// Ambiguity refuses. Two sessions armed for the same origin at the same instant is a state with no
-// right answer, and inventing one would file a submission in the wrong session's record.
+// Ambiguity refuses: two sessions armed for the same origin has no right answer.
 func (d *Driver) armedWrite(frame, origin string) (*session, *writeWindow) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -232,10 +199,8 @@ func (d *Driver) armedWrite(frame, origin string) (*session, *writeWindow) {
 
 // takeWrite consumes the window and writes down what left.
 //
-// Called only after the fence has ALLOWED the request, and that is the whole distinction between
-// this record and the refusal record: what is written here is what an agent actually did as the
-// person. A submission that was stopped is a refusal and not a write, and conflating the two would
-// make the record of what happened include things that did not.
+// Called only after the fence has ALLOWED the request: this record is what an agent actually did as
+// the person. A stopped submission is a refusal, not a write; do not conflate them.
 func (d *Driver) takeWrite(entry *session, window *writeWindow, method, url string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -257,10 +222,9 @@ func (d *Driver) takeWrite(entry *session, window *writeWindow, method, url stri
 
 // drainWrites hands an act everything this session has sent and has not yet reported.
 //
-// Drained rather than accumulated, so a write is reported once. One recorded after this act finished
-// reaches the next act by simply still being here, which is the "this act or the next" contract the
-// refusal record already has — except that here the race barely exists: a submission produces a
-// document, and the act is already waiting for that very document to arrive.
+// Drained so a write is reported once. One recorded after this act finished reaches the next act
+// ("this act or the next", as with refusals), though the race barely exists here: the act already
+// waits for the document the submission produces.
 func (d *Driver) drainWrites(entry *session) []browser.Write {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -274,10 +238,8 @@ func (d *Driver) drainWrites(entry *session) []browser.Write {
 
 // whereItWent is the submitted url with the query taken off.
 //
-// Dropped and not shortened. A form's action can carry a token in it — the pattern is ordinary, and
-// `?token=…` is a value like any other — so keeping it would put a credential in the núcleo's
-// database through the one field nobody would think to look at. What is left is the origin and the
-// path, which is what ties a row to something a person can find on the page.
+// Dropped and not shortened: a form's action can carry a token (`?token=…`), and keeping it would
+// put a credential in the núcleo's database. Origin and path remain.
 func whereItWent(raw string) string {
 	if cut := strings.IndexAny(raw, "?#"); cut >= 0 {
 		return raw[:cut]

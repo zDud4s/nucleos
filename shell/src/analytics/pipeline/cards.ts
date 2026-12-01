@@ -7,9 +7,9 @@ import type { Metric } from "../sections";
 import { NO_DATA, clauses, humanSeconds, percentOr } from "./format";
 
 /**
- * One card per block of the pipeline report (spec §8), pure. A card is a number, one line about it
+ * One card per block of the pipeline report, pure. A card is a number, one line about it
  * and a sparkline; a block that arrived as `{error}` is a card that says so (`error: true`) and
- * nothing more, so one failed read never takes the others down (D5).
+ * nothing more, so one failed read never takes the others down.
  *
  * **Adding a card** (a seventh): extend `PipelineKey`, `ORDER`, `LABELS` and
  * `BUILDERS` here, then its panel in `panels.tsx`'s `PANELS`. Slot pressure is the sixth. Conflicts, owner-blocked, cache and
@@ -18,7 +18,7 @@ import { NO_DATA, clauses, humanSeconds, percentOr } from "./format";
 
 export type PipelineKey = "postgate" | "landing" | "gate" | "jobs" | "autopilot" | "pressure";
 
-/** Spec §8 order: the post-merge gate first, because red is what matters most. */
+/** Card order: the post-merge gate first, because red is what matters most. */
 export const ORDER: PipelineKey[] = ["postgate", "landing", "gate", "jobs", "autopilot", "pressure"];
 
 export const LABELS: Record<PipelineKey, string> = {

@@ -31,6 +31,6 @@ fn commits_with_an_empty_net_diff_add_nothing() {
 
 #[test]
 fn a_branch_with_no_commits_is_not_dropped() {
-    // Nothing was produced and nothing is on the base: today's park stands.
+    // Nothing was produced and nothing is on the base: the park stands.
     assert_eq!(present_on_base(0, false, "", true, "t"), None);
 }

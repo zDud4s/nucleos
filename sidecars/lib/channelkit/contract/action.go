@@ -6,7 +6,7 @@ import (
 	"strconv"
 )
 
-// ActionType discriminates an outbox action (T3).
+// ActionType discriminates an outbox action.
 type ActionType string
 
 const (
@@ -362,7 +362,7 @@ type sendWire struct {
 	Generation         uint64     `json:"generation,omitempty"`
 }
 
-// MarshalJSON encodes the action in its wire form, omitting defaults (T6).
+// MarshalJSON encodes the action in its wire form, omitting defaults.
 func (s Send) MarshalJSON() ([]byte, error) {
 	return json.Marshal(sendWire{s.ID, ActionSend, s.Conversation, s.ReplyTo, s.ReplyToPlatformRef, s.Parts, s.Buttons, s.Silent, s.Generation})
 }
@@ -437,7 +437,7 @@ type editWire struct {
 	Generation         uint64     `json:"generation,omitempty"`
 }
 
-// MarshalJSON encodes the action in its wire form, omitting defaults (T6).
+// MarshalJSON encodes the action in its wire form, omitting defaults.
 func (e Edit) MarshalJSON() ([]byte, error) {
 	return json.Marshal(editWire{e.ID, ActionEdit, e.Conversation, e.Target, e.TargetPlatformRefs, e.Parts, e.Buttons, e.Generation})
 }

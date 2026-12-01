@@ -11,7 +11,7 @@ use super::{launch_chat, store, usage, watch};
 use crate::quota::client::QuotaClient;
 
 /// Loads the accounts into the daemon's pool, then starts the usage feed and the auth watch.
-/// With no account rows the pool stays empty and every launch is today's.
+/// With no account rows the pool stays empty and every launch is a plain launch.
 pub fn start(db: SqlitePool, quota: Option<QuotaClient>, _data_dir: PathBuf) {
     let pool = PoolState::global();
     DAEMON_STARTED.store(true, Ordering::SeqCst);

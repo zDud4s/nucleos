@@ -101,7 +101,7 @@ func TestSentMessageForwardsRecipients(t *testing.T) {
 	}
 }
 
-// §11: a malformed address is not a reason to refuse the message; it is ingested and the núcleo
+// A malformed address is not a reason to refuse the message; it is ingested and the núcleo
 // ignores the address for contact purposes.
 func TestMalformedAddressesDoNotBlockIngestion(t *testing.T) {
 	raw := []byte("From: <<not an address\r\nTo: broken@@, , Maria <maria@example.test>\r\n" +

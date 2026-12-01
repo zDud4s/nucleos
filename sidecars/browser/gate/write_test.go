@@ -18,16 +18,13 @@ import (
 
 // The write rule against the pinned Chromium, which is the only place it is settled.
 //
-// Everything below the gate — the pure table in fence/policy_test.go, the window in
-// chrome/write_test.go — is a claim about code. What a real browser does with a real form is a claim
-// about Chromium: whether the submission arrives as a Document POST at all, whether the frame id on
-// the paused request is the one the driver armed against, whether a form submitted from a key press
-// looks any different from one submitted by a button. Each of those was a guess until it was run
-// here, and this pillar has already retracted three guesses that looked exactly this reasonable.
+// Everything below the gate (fence/policy_test.go, chrome/write_test.go) is a claim about code. What
+// a real browser does with a real form is a claim about Chromium: whether the submission arrives as a
+// Document POST at all, whether the frame id on the paused request is the one the driver armed
+// against, whether a key-press submission differs from a button one.
 //
 // Every case asserts on `site.reached`, which is the SERVER saying what arrived. That is the
-// difference between "the fence blocked it" and "the request was never made", and three abandoned
-// spike results turned on it.
+// difference between "the fence blocked it" and "the request was never made".
 
 // writing opens the reply form in a profile that may submit to it, and hands back what is needed to
 // press Send.
@@ -166,10 +163,9 @@ func TestAFormThePageSubmitsForItselfDoesNotLeave(t *testing.T) {
 // origin the agent is on is granted, and the form points somewhere else — which is precisely how a
 // page would send what the agent has just read to a host of its choosing.
 //
-// A second local server on its own port is enough here, and it is worth saying why when the framed
-// canvas test next door needed a different HOST. That test needed a separate PROCESS, which is site
-// isolation and therefore a question about hosts. This one needs a separate ORIGIN, and a port is
-// part of an origin — the fence sees the request whichever process made it.
+// A second local server on its own port is enough: this needs a separate ORIGIN, and a port is part
+// of an origin (unlike site isolation, which is about hosts). The fence sees the request whichever
+// process made it.
 func TestAFormAimedAtAnotherOriginDoesNotLeave(t *testing.T) {
 	place := newSite(t)
 	stranger := newSite(t)
@@ -199,7 +195,7 @@ func TestAFormAimedAtAnotherOriginDoesNotLeave(t *testing.T) {
 		t.Fatalf("act: %v", err)
 	}
 	if stranger.reached("POST /wrote", settle) {
-		t.Fatal("a form on one origin submitted to another, which is the thing §6.2 exists to stop")
+		t.Fatal("a form on one origin submitted to another, which is the thing the fence exists to stop")
 	}
 	if result.Outcome != browser.OutcomeRefused {
 		t.Fatalf("the cross-origin submission was stopped and the act did not say so: %+v", result)
@@ -280,14 +276,9 @@ func TestOneActSendsOneForm(t *testing.T) {
 
 // TestEnterInABoxSendsTheMessage.
 //
-// The decision this makes concrete, and the one that changed while it was being written. A press
-// with NO ref sends its key wherever focus happens to be and arms nothing, because the page can move
-// focus between the reading and the key. A press WITH a ref focuses that element first and then
-// sends the key — so the shape of every chat box and half the search boxes on the web still works,
-// and it is `press` on the box's own ref.
-//
-// Without this the rule would be a real cost paid for a theoretical gain. With it, the cost is only
-// a field the reading could not name.
+// A press with NO ref sends its key wherever focus happens to be and arms nothing, because the page
+// can move focus between the reading and the key. A press WITH a ref focuses that element first and
+// then sends the key, so chat boxes and search boxes still work via `press` on the box's own ref.
 func TestEnterInABoxSendsTheMessage(t *testing.T) {
 	place, driver, id := writing(t, "/keywrite")
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)

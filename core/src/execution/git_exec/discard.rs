@@ -1,5 +1,5 @@
 //! `Op::Discard`: throw a branch and/or a worktree away, after saving it under
-//! `refs/nucleos/discarded/` so nothing is lost for good (spec 2026-11-24-vcs-discard-design §4–§5).
+//! `refs/nucleos/discarded/` so nothing is lost for good.
 
 use super::*;
 use crate::execution::vcs::{Branch, ClaimedRequest, TERMINAL_STATUSES};
@@ -363,7 +363,7 @@ pub(super) async fn discard(
         return done("already_gone", None, None, 0, &name);
     }
 
-    // Ahead of the integration branch (spec §4.3): a warning, not a refusal.
+    // Ahead of the integration branch: a warning, not a refusal.
     let base = request
         .integration_branch
         .as_ref()

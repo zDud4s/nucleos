@@ -122,7 +122,7 @@ pub(super) const TRANSIENT_PREFIX: &str = "transient-";
 pub(super) const RESOLVE_PREFIX: &str = "resolve-";
 /// The relaunch of a run the watchdog ended for want of a sign of life (`wrap`'s `WATCHDOG` chain).
 pub(super) const WATCHDOG_PREFIX: &str = "watchdog-";
-/// The relaunch after the weekly quota reset (`wrap`, spec B10); it replays the prompt like the
+/// The relaunch after the weekly quota reset (`wrap`); it replays the prompt like the
 /// transient one and spends no allowance.
 pub(super) const QUOTA_PREFIX: &str = "quota-";
 const RESUME_PREFIX: &str = "resume-";
@@ -272,7 +272,7 @@ const CONTINUE_PROMPT: &str = "The daemon restarted while you were working, whic
     your run. Your session is continued as it was: carry on from where you stopped, do not start \
     over, and check the worktree for what you already did.";
 
-/// The relaunches that continue the previous run's session when it fits (spec F3): fix, rescue and
+/// The relaunches that continue the previous run's session when it fits: fix, rescue and
 /// wrap. Died, watchdog, transient and quota relaunches follow a failed run and start cold, except
 /// a died relaunch of an interrupted run (see [`resumes_interrupted`]).
 const CONTINUING_PREFIXES: [&str; 3] = [FIX_PREFIX, RESCUE_PREFIX, WRAP_PREFIX];
@@ -391,7 +391,7 @@ async fn branch_is_parked(
 /// (or the node has no tree row). The owner's answer relaunch does not ask: the owner decided.
 pub(super) async fn budget_refusal(pool: &SqlitePool, node_id: &str) -> Option<String> {
     match budget_gate(pool, node_id).await {
-        // A budget that could not be read is no limit: it is not a refusal to park on (B9).
+        // A budget that could not be read is no limit: it is not a refusal to park on.
         BudgetGate::Open | BudgetGate::Unreadable => None,
         BudgetGate::Refused(reason) => Some(reason),
     }
@@ -405,7 +405,7 @@ pub(super) enum BudgetGate {
     /// A real limit, with the reason it gave.
     Refused(String),
     /// The budget could not be read: no limit, so nothing to park on, but nothing to spend either.
-    /// The caller leaves the node alone and the next tick asks again (spec B9).
+    /// The caller leaves the node alone and the next tick asks again.
     Unreadable,
 }
 
@@ -574,7 +574,7 @@ pub(super) async fn relaunch_node(
             };
             // The relaunch of an interrupted node (`resume-` or `died-<dead run>`, no suffix)
             // continues its session, and so do the fix, rescue and wrap relaunches of a run that
-            // finished or was interrupted (spec F3): the session already holds the node packet, so
+            // finished or was interrupted: the session already holds the node packet, so
             // it is given only the relaunch's own sentence. Both need the transcript below half the
             // leaf budget, so a run that died at its context ceiling (or a failed one) starts cold.
             let resume = match prompt_suffix {
@@ -1265,7 +1265,7 @@ mod tests {
         }
     }
 
-    /// Spec F3: a fix, rescue or wrap relaunch continues a finished run's session when it fits, and
+    /// A fix, rescue or wrap relaunch continues a finished run's session when it fits, and
     /// starts cold when the transcript is at the context ceiling, unmeasured, or the run failed.
     #[tokio::test]
     async fn a_completed_run_resumes_for_a_fix_only_while_it_fits() {

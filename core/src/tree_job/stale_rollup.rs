@@ -1,22 +1,17 @@
 //! The stale-park rollup is the owner's only when the decisions under it are.
 //!
 //! `park_heal::surface_stale` opens one ownerless `stale-park-<job>` question when a job has had
-//! only parked branches for 24 hours. Every parked branch already has its own decision, and the
-//! decision runs (`auto_default::decision_run_tick`) work through them. So before the owner is told
-//! about the rollup, each parked branch is looked at:
+//! only parked branches for 24 hours. Each parked branch is classified first:
 //!
-//! - **Pending**: its open decision is still in the hands of the tree (a decision run is not yet
-//!   started, or in flight, and the caps and the flag allow it).
-//! - **Owner-bound**: nothing but the owner can move it (an owner-only kind, a failed or `OWNER`
-//!   run, the caps spent, a manual park, or a decision that is gone or closed).
-//! - **Neutral**: it waits for a sibling (`waits_for`); the sibling carries its own standing.
+//! - **Pending**: its open decision is still the tree's (a decision run not yet started or in
+//!   flight, and the caps and the flag allow it).
+//! - **Owner-bound**: only the owner can move it (an owner-only kind, a failed or `OWNER` run, the
+//!   caps spent, a manual park, or a decision that is gone or closed).
+//! - **Neutral**: it waits for a sibling (`waits_for`), which carries its own standing.
 //!
-//! The rollup goes to the owner only when some branch is owner-bound and none is still pending.
-//!
-//! An ordinary open decision with no decision run recorded is not pending for ever: once it is older
-//! than `UNANSWERED_GRACE_SECS` (5 minutes) it becomes owner-bound, so the launching session is
-//! woken even when decision runs are off (`past_grace` is the age test). A decision whose run is
-//! still live stays pending regardless of its age.
+//! The rollup goes to the owner only when some branch is owner-bound and none is pending. An open
+//! decision with no run recorded becomes owner-bound after `UNANSWERED_GRACE_SECS` (`past_grace`),
+//! so the launching session is woken even with decision runs off; a live run stays pending.
 
 use sqlx::SqlitePool;
 

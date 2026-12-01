@@ -55,9 +55,8 @@ impl Mode {
 pub enum ActivationError {
     NotAGitRepo,
     ProjectRootRequired,
-    /// Nobody onboarded this project: there is no marker in its state directory
-    /// (`crate::onboarding`). The one refusal the mode door names on the wire, as `not_onboarded`,
-    /// because it is the one the shell can act on with a single button.
+    /// No onboarding marker in the project's state directory (`crate::onboarding`). Named on the
+    /// wire as `not_onboarded`, the one refusal the shell can act on with a single button.
     NotOnboarded,
     HookNotRegistered,
     Database(sqlx::Error),
@@ -110,9 +109,8 @@ pub async fn project_mode(pool: &SqlitePool, project_id: &str) -> sqlx::Result<M
 
 /// Puts `project_id` into `mode`, after the prerequisites that mode needs.
 ///
-/// `machine_root` is `AppState::machine_config_root` — `~/.nucleos` in production, a temporary
-/// directory in a test — and is where the onboarding marker is looked for. `None` (no home
-/// directory) has no marker anywhere, so it refuses `shadow` and `active` as `NotOnboarded`.
+/// `machine_root` is `AppState::machine_config_root`, where the onboarding marker is looked for.
+/// `None` (no home directory) has no marker, so `shadow` and `active` are refused as `NotOnboarded`.
 pub async fn set_project_mode(
     pool: &SqlitePool,
     machine_root: Option<&Path>,
@@ -137,8 +135,7 @@ pub async fn set_project_mode(
     }
 
     let persisted_root = match mode {
-        // Stored in the spelling git can use: the shell registers the folder `GET /projects/detect`
-        // canonicalised, and the queue hands this root to `git worktree add`.
+        // Stored in the spelling git can use: the queue hands this root to `git worktree add`.
         Mode::Shadow | Mode::Active => project_root.map(|root| {
             crate::execution::git_exec::without_verbatim_prefix(root)
                 .to_string_lossy()
@@ -147,10 +144,8 @@ pub async fn set_project_mode(
         Mode::Off => None,
     };
 
-    // Spec A section 3: `enforce` was authorised on top of Active; leaving Active withdraws that
-    // authorisation and keeps measuring (`observe`), in the same write, so the columns are never
-    // out of step. Spec B D11 gives the resolver's `judge_resolve` the same rule, in this same
-    // statement. `off` stays `off`.
+    // `enforce` is authorised only on top of Active; leaving Active drops it to `observe` (keeps
+    // measuring) in the same write, for both `judge` and the resolver's `judge_resolve`. `off` stays `off`.
     sqlx::query(
         "INSERT INTO autopilot_state (project_id, mode, project_root) VALUES (?, ?, ?)
          ON CONFLICT(project_id) DO UPDATE SET
@@ -175,9 +170,9 @@ pub async fn set_project_mode(
 #[derive(Debug)]
 pub enum JudgeActivationError {
     UnknownProject,
-    /// D2: the judge only decides on top of Active.
+    /// The judge only decides on top of Active.
     NotActive,
-    /// D11: fewer than `READINESS_MIN_REVIEWED` distinct reviewed actions, or under
+    /// Fewer than `READINESS_MIN_REVIEWED` distinct reviewed actions, or under
     /// `READINESS_MIN_AGREE_PERCENT` agreeing.
     NotReady {
         reviewed: i64,
@@ -206,8 +201,8 @@ pub async fn autopilot_judge_mode(pool: &SqlitePool, project_id: &str) -> sqlx::
 }
 
 /// Whether interactive sessions in this project's worktrees may receive the `verify` tools
-/// (spec 2026-10-05 section 4.7; migrations 0178 and 0200). On unless the owner switched it off;
-/// a project with no row reads as off, since there is nothing to provision.
+/// (migrations 0178 and 0200). On unless the owner switched it off; a project with no row reads as
+/// off, since there is nothing to provision.
 pub async fn ide_verify_enabled(pool: &SqlitePool, project_id: &str) -> sqlx::Result<bool> {
     let stored: Option<i64> =
         sqlx::query_scalar("SELECT ide_verify_off FROM autopilot_state WHERE project_id = ?")
@@ -242,18 +237,16 @@ pub async fn set_ide_verify(
     Ok(done.rows_affected() == 1)
 }
 
-/// Spec A D2/D11: the project's judge setting, photographed onto its next runs. `observe` is an
-/// opt-in because it is a new policy of sending data off the machine: with a key in the keyring,
-/// observing by default would send every project's non-trivial input to TypeSafe unasked.
+/// The project's judge setting, photographed onto its next runs. `observe` is an opt-in because it
+/// sends data off the machine (every non-trivial input goes to TypeSafe when a key is in the keyring).
 pub async fn set_project_judge(
     pool: &SqlitePool,
     project_id: &str,
     judge: JudgeMode,
 ) -> Result<JudgeMode, JudgeActivationError> {
     if judge == JudgeMode::Enforce {
-        // One transaction, and the guarded write goes FIRST: it takes SQLite's write lock, so the
-        // mode check and the readiness read below cannot be overtaken by another writer (a mode
-        // change, a verdict) between the check and the write.
+        // One transaction, guarded write FIRST: it takes SQLite's write lock, so the mode check and
+        // readiness read below cannot be overtaken by another writer.
         let mut tx = pool.begin().await?;
         let enforced = sqlx::query(
             "UPDATE autopilot_state SET judge = 'enforce' WHERE project_id = ? AND mode = 'active'",
@@ -301,9 +294,9 @@ pub async fn set_project_judge(
 #[derive(Debug)]
 pub enum ResolveActivationError {
     UnknownProject,
-    /// D11: the resolver only decides on top of Active.
+    /// The resolver only decides on top of Active.
     NotActive,
-    /// D11: under the bar — fewer than `RESOLVE_MIN_REVIEWED` units, under
+    /// Under the bar: fewer than `RESOLVE_MIN_REVIEWED` units, under
     /// `RESOLVE_MIN_AGREE_PERCENT`, or any unit where the judge was less cautious.
     NotReady(crate::judge::resolve_review::ResolveReadiness),
     Database(sqlx::Error),
@@ -331,17 +324,16 @@ pub async fn autopilot_judge_resolve_mode(
     })
 }
 
-/// Spec B D11: the resolver's setting, photographed onto the project's next worktree runs (and
-/// read live by the E4). `enforce` needs Active and the bar, whatever door asks; the other settings
-/// are an opt-in because they send TypeSafe what spec A never sends.
+/// The resolver's setting, photographed onto the project's next worktree runs. `enforce` needs
+/// Active and the bar, whatever door asks; the other settings are an opt-in because they send
+/// TypeSafe more than the judge does.
 pub async fn set_project_judge_resolve(
     pool: &SqlitePool,
     project_id: &str,
     mode: JudgeMode,
 ) -> Result<JudgeMode, ResolveActivationError> {
     if mode == JudgeMode::Enforce {
-        // As `set_project_judge`: one transaction, the guarded write first, so the mode check and
-        // the readiness read cannot be overtaken by another writer between check and write.
+        // As `set_project_judge`: one transaction, guarded write first.
         let mut tx = pool.begin().await?;
         let enforced = sqlx::query(
             "UPDATE autopilot_state SET judge_resolve = 'enforce' WHERE project_id = ? AND mode = 'active'",
@@ -382,11 +374,9 @@ pub async fn set_project_judge_resolve(
     Ok(mode)
 }
 
-/// Review item E(ii): a project in `enforce` whose readiness no longer clears D11's bar drops to
-/// `observe`, with a feed line saying so. Answers whether it dropped. Guarded on `enforce` in the
-/// write, so a concurrent change of the setting keeps the last word; it only ever lowers `enforce`
-/// to `observe` and never raises anything. Runs already in flight keep the snapshot they launched
-/// with (D2): that is the snapshot's point, and the panel says it.
+/// A project in `enforce` whose readiness no longer clears the bar drops to `observe`, with a feed
+/// line saying so. Answers whether it dropped. Guarded on `enforce` in the write, so a concurrent
+/// change keeps the last word; it only ever lowers. Runs in flight keep the snapshot they launched with.
 pub async fn hold_judge_to_the_bar(
     conn: &mut sqlx::SqliteConnection,
     project_id: &str,
@@ -420,10 +410,9 @@ pub async fn hold_judge_to_the_bar(
     Ok(dropped)
 }
 
-/// Spec B D11, as `hold_judge_to_the_bar` does for spec A: a resolver in `enforce` that no longer
-/// clears the bar drops to `observe`, with a feed line; answers whether it dropped. Its own
-/// function: the readiness is the resolver's, and spec A's tests read that `bool` as "spec A's judge
-/// dropped". Guarded on `enforce` in the write, so a concurrent change keeps the last word.
+/// As `hold_judge_to_the_bar`, for the resolver: one in `enforce` that no longer clears the bar
+/// drops to `observe`, with a feed line; answers whether it dropped. Guarded on `enforce` in the
+/// write, so a concurrent change keeps the last word.
 pub async fn hold_judge_resolve_to_the_bar(
     conn: &mut sqlx::SqliteConnection,
     project_id: &str,
@@ -482,51 +471,41 @@ pub async fn autopilot_projects(pool: &SqlitePool) -> sqlx::Result<Vec<(String, 
 /// slashes because it is compared against a JSON command string, where that is the spelling.
 pub const HOOK_SCRIPT: &str = ".claude/hooks/ask_daemon.py";
 
-/// The timeout, in seconds, written onto the tool-event hook entries: thirty days. A shell command
-/// can wait for admission inside the hook (`admit_heavy`), far longer than the CLI's default, and a
-/// question put to a person (`wait_for_answer`) can stand for as long as the CLI lives. The script's
-/// own waits stay below this: the admission budget (`ADMIT_HOOK_BUDGET_SECONDS`, 3300) and the ask
-/// window plus half an hour. A hook the CLI cuts by timeout does not block the tool, so the hook
+/// The timeout, in seconds, written onto the tool-event hook entries: thirty days. A hook can wait
+/// for admission (`admit_heavy`) or for a person (`wait_for_answer`) far longer than the CLI's
+/// default. The script's own waits stay below this (`ADMIT_HOOK_BUDGET_SECONDS`, 3300, and the ask
+/// window plus half an hour): a hook the CLI cuts by timeout does not block the tool, so the hook
 /// must end first and give the answer itself.
 pub const HOOK_TIMEOUT_SECONDS: u64 = 2_592_000;
 
 /// This daemon's classifier hook, carried inside the binary so it can be installed anywhere.
 ///
-/// **Under `core/hooks/` and not under `.claude/`, which is where it used to live.** This is the
-/// source of an artefact the daemon SHIPS — it is written into every project that asks for tools —
-/// and `.claude/` is a directory this repository's own pre-commit guard refuses to let anything be
-/// staged into. A build input that cannot be changed is not a build input, and the contradiction was
-/// not theoretical: the daemon wiring THIS repository overwrites the copy under `.claude/`, which
-/// then shows as a modified tracked file that nothing is allowed to commit.
+/// The source lives under `core/hooks/`, not `.claude/`: this repository's pre-commit guard
+/// refuses staged changes under `.claude/`, and the daemon wiring this repository overwrites any
+/// copy there.
 ///
 /// `include_str!` rather than a path resolved at runtime: the daemon that ANSWERS the hook and the
-/// script that ASKS it are two halves of one protocol. A copy read off disk at install time could
-/// be any version — including one left behind by a daemon that is no longer running — and the two
-/// disagreeing is a gate that fails open or a session that cannot act, neither of which announces
-/// itself.
+/// script that ASKS it are two halves of one protocol, and a copy of another version means a gate
+/// that fails open or a session that cannot act, silently.
 const HOOK_SOURCE: &str = include_str!("../../hooks/ask_daemon.py");
 
 /// The interpreter the classifier hook is registered under, per platform.
 ///
 /// `python3` off Windows: macOS has shipped no `python` since 12.3 and Debian/Ubuntu ship only
-/// `python3`. A missing interpreter does not fail closed — the shell exits 127, Claude Code treats
-/// every exit but 2 as a non-blocking error, and the tool call goes ahead unclassified; all the
-/// fail-closed care inside `ask_daemon.py` never runs because the script never starts.
-/// `python` on Windows and NOT `python3`: on a default install `python3` is the Microsoft Store's
-/// App Execution Alias, which opens the Store instead of running the script — the same hole from
-/// the other side. Existing entries are recognised by script path, so changing this orphans none.
+/// `python3`. A missing interpreter does not fail closed: the shell exits 127, Claude Code treats
+/// every exit but 2 as a non-blocking error, and the tool call goes ahead unclassified.
+/// `python` on Windows and NOT `python3`: by default `python3` is the Microsoft Store's App
+/// Execution Alias, which opens the Store instead of running the script. Existing entries are
+/// recognised by script path, so changing this orphans none.
 pub const HOOK_INTERPRETER: &str = if cfg!(windows) { "python" } else { "python3" };
 
 /// How the hook is registered, spelled exactly as `classifier_hook_is_wired` looks for it.
 ///
 /// `${CLAUDE_PROJECT_DIR}` and not an absolute path: the same settings file is read from worktrees
-/// and from copies of the project, and a path baked in at install time would point at whichever one
-/// happened to be wired first.
+/// and copies of the project.
 ///
-/// The SAME entry is registered under every event `wire_classifier_hook` wires — `PreToolUse`,
-/// `PostToolUse`, `PostToolUseFailure` — because it is one script that reads `hook_event_name` out
-/// of its own payload to tell them apart (`core/hooks/ask_daemon.py`'s `main`). Nothing here needs
-/// to know which event it is being registered under.
+/// The SAME entry is registered under every event `wire_classifier_hook` wires (`PreToolUse`,
+/// `PostToolUse`, `PostToolUseFailure`): the script reads `hook_event_name` from its own payload.
 fn hook_entry() -> serde_json::Value {
     hook_entry_for("claude").unwrap_or_default()
 }
@@ -550,14 +529,13 @@ fn hook_entry_for(engine: &str) -> Option<serde_json::Value> {
     Some(entry)
 }
 
-/// The events that are not about a tool call, wired beside the three that are so that a pinned
-/// workflow bundle can declare a hook on them (`crate::workflows::hooks`). The daemon never
-/// classifies anything on these: they are forwarded, and fail open when nobody answers.
+/// The non-tool events, wired so a pinned workflow bundle can declare a hook on them
+/// (`crate::workflows::hooks`). Never classified: they are forwarded, and fail open when nobody answers.
 pub const SESSION_EVENTS: [&str; 3] = ["Stop", "SubagentStop", "UserPromptSubmit"];
 
 /// The entry for a [`SESSION_EVENTS`] event: the same command as [`hook_entry`], without a
-/// matcher, because Claude Code matches only tool events and a `"*"` here would read as if it
-/// filtered something. The command is identical, which is what keeps `wire_event`'s dedupe sound.
+/// matcher, because Claude Code matches only tool events. The command is identical, which keeps
+/// `wire_event`'s dedupe sound.
 fn session_hook_entry() -> serde_json::Value {
     serde_json::json!({
         "hooks": [{
@@ -567,11 +545,9 @@ fn session_hook_entry() -> serde_json::Value {
     })
 }
 
-/// The `SessionStart` entry: the same command, but with a `compact` matcher, because this event
-/// (unlike the other session events) does carry a matcher in Claude Code, over its `source`
-/// (`startup`, `resume`, `clear`, `compact`). Only `compact` is wired: a bundle's rehydration
-/// hook exists to restore what a compaction dropped, and a fresh or resumed session has its
-/// context (or the CLAUDE.md files) already. Widen it here if a bundle ever needs more.
+/// The `SessionStart` entry: the same command with a `compact` matcher over the event's `source`
+/// (`startup`, `resume`, `clear`, `compact`). Only `compact` is wired: a bundle's rehydration hook
+/// restores what a compaction dropped; fresh or resumed sessions already have their context.
 const SESSION_START_EVENT: &str = "SessionStart";
 const SESSION_START_MATCHER: &str = "compact";
 
@@ -612,22 +588,14 @@ fn set_auto_compact_window(object: &mut serde_json::Map<String, serde_json::Valu
 
 /// Registers one hook entry under `event_name` in `hooks`, deduped the same way for every event.
 ///
-/// A free function rather than the chain inlined three times, because `.entry("hooks")…
-/// .entry("PreToolUse")` used to CONSUME the map's `as_object_mut()` borrow to reach the one
-/// event's array — there is no way to chain a second `.entry(...)` off the end of that without
-/// borrowing `hooks` again from scratch. Re-`entry()`ing from `hooks` once per event, here, is
-/// what lets a second and third event be appended instead of only the first one ever landing.
-///
 /// Compared the way `classifier_hook_is_wired` compares: against the script's path anywhere in
-/// the entry. The invocation around it is the user's business — `python`, `py -3`, a venv — and
+/// the entry. The invocation around it is the user's business (`python`, `py -3`, a venv), and
 /// re-registering ours beside theirs would ask the daemon about every tool call twice.
 ///
-/// **This dedupe does not look at which event it is scanning, and that is only safe because
-/// `hook_entry()` returns the identical command for every event it is wired under.** If the
-/// command ever came to differ by event — say, a flag naming the event so the script did not have
-/// to sniff `hook_event_name` out of its own payload — a `PostToolUse` entry already on disk could
-/// satisfy this check while wiring `PreToolUse`, and the barrier that matters most would silently
-/// stop being (re-)registered. Splitting the check by event, at that point, is not optional.
+/// **This dedupe ignores which event it scans, which is safe only because `hook_entry()` returns
+/// the identical command for every event.** If the command ever differed by event, a `PostToolUse`
+/// entry on disk could satisfy the check while wiring `PreToolUse`, and the barrier would silently
+/// stop being registered; the check would then have to split by event.
 fn wire_event(
     hooks: &mut serde_json::Map<String, serde_json::Value>,
     event_name: &str,
@@ -652,17 +620,12 @@ fn wire_event(
 
 /// Puts this daemon's classifier hook into `dir`, so a conversation continued there may act.
 ///
-/// This is what stands between continuing a coding session and continuing it with a model that
-/// cannot open a file: `tool_policy_for` hands a turn the project's tools only where this gate is
-/// satisfied, and a directory without it — every fresh worktree, since `.claude/` is not committed
-/// — falls back to the MCP server alone.
+/// `tool_policy_for` hands a turn the project's tools only where this gate is satisfied; a
+/// directory without it (every fresh worktree) falls back to the MCP server alone.
 ///
-/// Idempotent, and deliberately narrow: it adds one entry and rewrites one script. Everything else
-/// in the settings file belongs to whoever wrote it and is carried across untouched.
-///
-/// Nothing is written until the existing settings have been read AND parsed. A file this cannot
-/// understand is somebody's work in progress, or a version of the CLI this daemon has never seen,
-/// and the cost of guessing at it is settings nobody asked to lose.
+/// Idempotent and narrow: it adds one entry and rewrites one script; everything else in the
+/// settings file is carried across untouched. Nothing is written until the existing settings have
+/// been read AND parsed, so a file this cannot understand is never overwritten.
 pub fn wire_classifier_hook(dir: &Path) -> Result<(), String> {
     wire_hook(dir, true)
 }
@@ -677,8 +640,8 @@ pub fn wire_classifier_hook_keeping_script(dir: &Path) -> Result<(), String> {
 const PROJECT_CLAUDE_PREFIX: &str = "${CLAUDE_PROJECT_DIR}/.claude/";
 
 /// Where the hook, its settings and the stop timer live for the unit working in `dir`: the unit's
-/// own config dir, outside the tree (sandbox plan D4, D12). Written through the crossing with the
-/// config dir as the only grant, so a unit never holds a hook it could rewrite.
+/// own config dir, outside the tree. Written through the crossing with the config dir as the only
+/// grant, so a unit never holds a hook it could rewrite.
 pub fn unit_config_dir(dir: &Path) -> std::path::PathBuf {
     crate::engines::unit_config::unit_config_dir(dir)
 }
@@ -715,21 +678,17 @@ fn wire_hook(dir: &Path, overwrite_script: bool) -> Result<(), String> {
         .as_object_mut()
         .ok_or_else(|| format!("{}: `hooks` is not an object", settings_path.display()))?;
 
-    // `PreToolUse` is the barrier `classifier_hook_is_wired` gates activation on, and it is wired
-    // first for that reason alone — order does not matter to the settings file, only to a reader
-    // of this diff. `PostToolUse` and `PostToolUseFailure` are the outcome half wired beside it:
-    // the CLI fires the first after a successful call and the second after a failed one, never
-    // both, so wiring only one of them would make this ledger blind to every tool call that did
-    // NOT succeed.
+    // `PreToolUse` is the barrier `classifier_hook_is_wired` gates activation on. `PostToolUse`
+    // and `PostToolUseFailure` fire after a successful and a failed call respectively, never both,
+    // so both are needed for the ledger to see every call.
     for event_name in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
         wire_event(hooks, event_name, hook_entry())
             .map_err(|error| format!("{}: {error}", settings_path.display()))?;
     }
-    // The session events a workflow bundle may hang a hook on (`workflows::hooks`). Wired always,
-    // not only when a pinned bundle declares one: pins change through the app at any time, and a
-    // settings file that had to be rewritten on every install and uninstall would be one more
-    // thing that drifts out of step with them. The daemon answers "nothing to run" in one lookup,
-    // and the script lets the session go on when it cannot reach the daemon at all.
+    // The session events a workflow bundle may hang a hook on (`workflows::hooks`), wired always:
+    // pins change at any time and the settings file should not need rewriting each time. The
+    // daemon answers "nothing to run" in one lookup; the script lets the session go on when it
+    // cannot reach the daemon.
     for event_name in SESSION_EVENTS {
         wire_event(hooks, event_name, session_hook_entry())
             .map_err(|error| format!("{}: {error}", settings_path.display()))?;
@@ -745,8 +704,7 @@ fn wire_hook(dir: &Path, overwrite_script: bool) -> Result<(), String> {
 
     let body = serde_json::to_string_pretty(&settings)
         .map_err(|error| format!("could not write the settings back: {error}"))?;
-    // The entries were built against `${CLAUDE_PROJECT_DIR}/.claude/`; the scripts are in the
-    // config dir now, named by an absolute path (a worktree's settings no longer ride along).
+    // The scripts live in the config dir, named by an absolute path.
     let config_prefix = format!("{}/", unit::command_path(&config));
     let body = body.replace(PROJECT_CLAUDE_PREFIX, &config_prefix);
 
@@ -802,29 +760,24 @@ fn matcher_covers_governed_tools(matcher: Option<&serde_json::Value>) -> bool {
 
 /// Whether THIS daemon's classifier hook is both registered in `dir` and executable there.
 ///
-/// Two callers ask this, and they must never diverge. Activation asks it before letting a project
-/// act autonomously at all. `runs.rs` asks it before opening the CLI's own permission surface for
-/// an unattended run — because the classifier is what governs that run's actions, and a run whose
-/// permissions are opened without one is the same mistake as a project activated without one.
+/// Two callers ask this and must never diverge: activation, before a project may act
+/// autonomously, and `runs.rs`, before opening the CLI's permission surface for an unattended run
+/// (the classifier is what governs that run's actions).
 ///
-/// `dir` is the directory the CLI will actually run in, which for a worktree run is the worktree
-/// and not the project root: settings are read from where the process starts.
+/// `dir` is the directory the CLI runs in (the worktree for a worktree run): settings are read
+/// from where the process starts.
 ///
-/// **Checks `PreToolUse` only, deliberately, even though `wire_classifier_hook` now registers two
-/// more events.** The barrier the gate exists to guarantee — a run cannot act without a tool call
-/// being classified first — is entirely the `PreToolUse` half; `PostToolUse`/`PostToolUseFailure`
-/// only ever RECORD an outcome after the tool has already run, and cannot be the thing standing
-/// between a stranger's text and a shell. Requiring all three here would also break every project
-/// already wired before this pair existed, refusing activation to a project whose actual barrier
-/// is intact until its `.claude/settings.json` happens to be rewritten. Do not "complete" this
-/// check without re-reading this paragraph first.
+/// **Checks `PreToolUse` only, deliberately.** The barrier (no action without a prior
+/// classification) is entirely the `PreToolUse` half; `PostToolUse`/`PostToolUseFailure` only
+/// RECORD an outcome after the tool ran. Requiring all three would also refuse activation to
+/// projects whose barrier is intact but not yet re-wired.
 pub fn classifier_hook_is_wired(dir: &Path) -> bool {
     // Claude Code merges the project's `.claude/settings.json` with its project-local
     // `.claude/settings.local.json`, so the answer comes from both: the wiring may live in either,
     // and `disableAllHooks` in either one switches every hook off. A missing or unparsable file
     // contributes nothing (it neither wires the hook nor disables it).
-    // The unit's own `--settings` file comes first (where `wire_classifier_hook` writes now); the
-    // tree's two files follow because the CLI still merges them and either may switch hooks off.
+    // The unit's own `--settings` file comes first (where `wire_classifier_hook` writes); the
+    // tree's two files follow because the CLI merges them and either may switch hooks off.
     let config = crate::engines::unit_config::unit_config_dir(dir);
     let read = |path: std::path::PathBuf| -> Option<serde_json::Value> {
         let text = std::fs::read_to_string(path).ok()?;
@@ -848,15 +801,11 @@ pub fn classifier_hook_is_wired(dir: &Path) -> bool {
     }) {
         return false;
     }
-    // "Some PreToolUse hook exists" was never the property worth checking: a formatter satisfied it
-    // just as well as ours, and activation then let a project act autonomously with nothing
-    // classifying its actions. What has to be true is that OUR hook script is the one wired up,
-    // and that it is actually on disk — a registered command that cannot execute classifies
-    // nothing either.
+    // OUR hook script must be the one wired up and actually on disk: another PreToolUse hook (a
+    // formatter) classifies nothing, and neither does a command that cannot execute.
     //
-    // Matching on the script's path rather than the whole command line, because the invocation
-    // around it is the user's business (`python`, `py -3`, a venv, extra flags) and only the
-    // script identifies the hook as this daemon's.
+    // Matched on the script's path, not the whole command line: the invocation around it is the
+    // user's business and only the script identifies the hook as this daemon's.
     let registered = files.iter().any(|settings| {
         settings
             .get("hooks")
@@ -1015,11 +964,10 @@ pub enum SeedRefusal {
     Failed(String),
 }
 
-/// Materializes the project's pinned workflows into a linked worktree — the same sync a job's or a
-/// run's fresh tree gets (`workflows::materialize::into_worktree`), but strict where that one is
-/// fail-soft, because here a person asked and is owed the answer — then wires the classifier hook:
-/// without it the conversation would still have no tools. `dir` is used exactly as given, never
-/// canonicalised.
+/// Materializes the project's pinned workflows into a linked worktree (as
+/// `workflows::materialize::into_worktree` does), but strict where that is fail-soft because a
+/// person asked, then wires the classifier hook so the conversation has tools. `dir` is used
+/// exactly as given, never canonicalised.
 pub async fn seed_workflow(
     dir: &Path,
     roster: &[Rostered],
@@ -1081,11 +1029,8 @@ pub async fn seed_workflow(
 /// What `shadow` and `active` both need: a person onboarded the project, and this daemon's
 /// classifier hook is wired at its root.
 ///
-/// **Onboarded, not "uses the AI workflow".** This used to look for `.ai/workflow/workflow.md` in
-/// the project, which made a harness one layer above a project's way of working depend on one
-/// particular way of working. The marker is the project's own decision to be brought under
-/// NucleOS, recorded by `crate::onboarding` — and a project that passed the old check was given
-/// one at startup, so nothing activatable before stopped being so.
+/// **Onboarded, not "uses the AI workflow".** The marker is the project's own decision to be
+/// brought under NucleOS, recorded by `crate::onboarding`.
 fn activation_prerequisites(
     machine_root: Option<&Path>,
     project_id: &str,
@@ -1170,8 +1115,8 @@ pub async fn list_scoped_kills(pool: &SqlitePool) -> sqlx::Result<Vec<ScopedKill
         .collect())
 }
 
-/// Fixtures the test module below uses and the binary's tests (`http.rs`) reach for too —
-/// lifted out of `mod tests` by the lib/bin split so the `testkit` feature can expose them.
+/// Fixtures shared by the test module below and the binary's tests (`http.rs`), exposed by the
+/// `testkit` feature.
 #[cfg(any(test, feature = "testkit"))]
 #[allow(unused_imports)]
 pub mod testkit {
@@ -1215,8 +1160,8 @@ pub mod testkit {
         let machine_root = container.path().join("machine");
         let library = container.path().join("library");
         fs::create_dir_all(&machine_root).unwrap();
-        // The pins live in the settings store now. The hold this takes is the thread's, so it
-        // outlives the guard dropped here; callers that open a pool do so after this returns.
+        // The hold this takes is the thread's, so it outlives the guard dropped here; callers that
+        // open a pool do so after this returns.
         drop(crate::project::rules::testing::Home::new());
         if workflow {
             let bundle_dir = library.join("dev").join("1.0");
@@ -1267,13 +1212,9 @@ pub mod tests {
 
     /// The script the daemon SHIPS knows the verdict the daemon GIVES.
     ///
-    /// `hooks.rs` answers `asking` for a tool call somebody has to allow, and comes back to
-    /// `/hooks/ask-wait` for the answer. A script that does not know either word fails closed on an
-    /// unrecognised verdict — a refusal with a worse message than the one it replaced, and no way
-    /// for anybody to say yes.
-    ///
-    /// The two halves live in different files and are only true together. Asserted here rather than
-    /// left to whoever next edits one of them.
+    /// `hooks.rs` answers `asking` for a tool call somebody has to allow, then `/hooks/ask-wait`
+    /// for the answer. A script that does not know either word fails closed on the unrecognised
+    /// verdict, leaving nobody able to say yes. The two halves live in different files.
     #[test]
     fn the_shipped_hook_knows_how_to_wait_for_an_answer() {
         assert!(
@@ -1288,8 +1229,8 @@ pub mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    /// RED (4.2): the NEW signature `materializable_pins(project_id)` reads the store, not a pins file, and still
-    /// leaves out an adopted pin (the project's own folder).
+    /// `materializable_pins(project_id)` reads the store and leaves out an adopted pin (the
+    /// project's own folder).
     #[test]
     fn materializable_pins_reads_the_store() {
         crate::project::rules::testing::publish_pins(
@@ -1459,8 +1400,8 @@ pub mod tests {
         assert!(!workflow_missing(&fixture.wt, &roster, machine));
     }
 
-    /// Spec B D11: observing is an opt-in per project, independent of spec A's; enforcing is
-    /// refused until the project clears the bar.
+    /// Observing is an opt-in per project, independent of the judge's; enforcing is refused until
+    /// the project clears the bar.
     #[tokio::test]
     async fn a_project_opts_into_the_resolver_observing() {
         use crate::judge::JudgeMode;
@@ -1483,7 +1424,7 @@ pub mod tests {
         assert_eq!(
             autopilot_judge_mode(&pool, "p").await.unwrap(),
             JudgeMode::Off,
-            "independent of spec A's judge"
+            "independent of the judge"
         );
         assert!(matches!(
             set_project_judge_resolve(&pool, "p", JudgeMode::Enforce).await,
@@ -1495,8 +1436,8 @@ pub mod tests {
         ));
     }
 
-    /// Spec B D11: `enforce` only on an Active project that cleared the resolver's bar; leaving
-    /// Active drops the resolver's `enforce` to `observe` in the same write as spec A's `judge`.
+    /// `enforce` only on an Active project that cleared the resolver's bar; leaving Active drops
+    /// the resolver's `enforce` to `observe` in the same write as the `judge`'s.
     #[tokio::test]
     async fn the_resolvers_enforce_needs_active_and_the_bar_and_leaves_with_active() {
         use crate::judge::JudgeMode;
@@ -1533,7 +1474,7 @@ pub mod tests {
         assert_eq!((judge.as_str(), resolve.as_str()), ("observe", "observe"));
     }
 
-    /// As spec A's `hold_judge_to_the_bar`, for the resolver: once in enforce, a review that drops
+    /// As `hold_judge_to_the_bar`, for the resolver: once in enforce, a review that drops
     /// the project below the bar drops it to observe, with a line saying so.
     #[tokio::test]
     async fn a_review_below_the_bar_drops_the_resolver_to_observe() {
@@ -1587,8 +1528,8 @@ pub mod tests {
         assert_eq!(kind, "judge_resolve_demoted");
     }
 
-    /// Spec A D11: observing is an opt-in per project; enforcing waits for the bar (plan Chunk 7)
-    /// and, at the route, for the shell's residual-risk warning (plan Chunk 9).
+    /// Observing is an opt-in per project; enforcing waits for the bar and, at the route, for the
+    /// shell's residual-risk warning.
     #[tokio::test]
     async fn a_project_opts_into_observation() {
         use crate::judge::JudgeMode;
@@ -1642,7 +1583,7 @@ pub mod tests {
         }
     }
 
-    /// Spec A D11: `enforce` only on an Active project that cleared the bar.
+    /// `enforce` only on an Active project that cleared the bar.
     #[tokio::test]
     async fn enforce_needs_an_active_project_that_cleared_the_bar() {
         use crate::judge::JudgeMode;
@@ -1677,9 +1618,8 @@ pub mod tests {
 
     /// The guarded enforce write lands inside a transaction: a refusal (not active, not ready)
     /// leaves the stored setting untouched, and a success leaves the invariant true. The race
-    /// itself (a mode change between the check and the write) cannot be interleaved
-    /// deterministically on one pool; what pins it is that the write is `AND mode = 'active'`
-    /// and that a refusal rolls it back, both asserted here.
+    /// itself cannot be interleaved deterministically on one pool; what pins it is that the write
+    /// is `AND mode = 'active'` and that a refusal rolls it back.
     #[tokio::test]
     async fn a_refused_enforce_writes_nothing_and_an_accepted_one_keeps_the_invariant() {
         use crate::judge::JudgeMode;
@@ -1724,7 +1664,7 @@ pub mod tests {
         );
     }
 
-    /// Spec A section 3 (and spec B D11): leaving Active drops `enforce` to `observe` in the same
+    /// Leaving Active drops `enforce` to `observe` in the same
     /// write; `off` stays `off`; the reviews already won keep counting.
     #[tokio::test]
     async fn leaving_active_drops_enforce_to_observe() {
@@ -1753,7 +1693,7 @@ pub mod tests {
         );
     }
 
-    /// Review item E(ii): enforcing is held to the bar, not only switched on by it. A review that
+    /// Enforcing is held to the bar, not only switched on by it. A review that
     /// takes the agreement under 95% drops the project back to observing, with a feed line.
     #[tokio::test]
     async fn a_bar_no_longer_met_drops_enforce_to_observe_and_says_so() {
@@ -1850,9 +1790,8 @@ pub mod tests {
         crate::testdb::fresh_pool().await
     }
 
-    /// The IDE verify switch (spec 4.7, migration 0203) is on for a new project until somebody
-    /// turns it off, and a project the roster has never heard of reads as off rather than as an
-    /// error.
+    /// The IDE verify switch is on for a new project until turned off; an unknown project reads
+    /// as off, not as an error.
     #[tokio::test]
     async fn ide_verify_is_on_for_a_new_project_and_off_for_an_unknown_one() {
         let pool = test_pool().await;
@@ -1931,8 +1870,8 @@ pub mod tests {
         fs::write(path, contents).unwrap();
     }
 
-    /// Settings wired to THIS daemon's hook, plus the script on disk — both of which activation
-    /// now requires. Anything less specific would pass a formatter off as the safety gate.
+    /// Settings wired to THIS daemon's hook, plus the script on disk, both of which activation
+    /// requires.
     fn write_nucleos_hook(root: &TempDir) {
         write_settings(
             root,
@@ -1956,8 +1895,8 @@ pub mod tests {
         assert!(command.ends_with(&format!("/{HOOK_SCRIPT}\"")), "{command}");
     }
 
-    /// A project wired by an older daemon is brought up at boot: its entry is raised from the old
-    /// hour to the new timeout and its script is replaced. One that never had the hook gains none.
+    /// A project wired by an older daemon is brought up at boot: its timeout is raised and its
+    /// script replaced. One that never had the hook gains none.
     #[tokio::test]
     async fn rewiring_at_boot_raises_an_old_project_and_its_script() {
         let pool = test_pool().await;
@@ -2197,11 +2136,8 @@ pub mod tests {
         );
     }
 
-    /// The LAST verdict, and the roster's whole gate column rests on it being the last one.
-    ///
-    /// Three runs, out of chronological insert order on purpose: a query that returned "some row
-    /// from the group" would pass this half the time, and the SQLite bare-column rule this leans on
-    /// is exactly what is being pinned.
+    /// The LAST verdict. Three runs, inserted out of chronological order on purpose, pin the SQLite
+    /// bare-column rule the query leans on.
     #[tokio::test]
     async fn project_roster_reports_the_newest_gate_verdict_and_not_an_older_one() {
         let pool = test_pool().await;
@@ -2236,8 +2172,7 @@ pub mod tests {
 
     /// A run that never reached its gate says nothing about the code, so it cannot be the answer.
     ///
-    /// The newest run here has no verdict at all, and the roster must still report the last one that
-    /// did — otherwise a project goes blank in the column the moment anything crashes early.
+    /// The newest run has no verdict; the roster must still report the last one that did.
     #[tokio::test]
     async fn project_roster_ignores_runs_that_never_reached_a_gate() {
         let pool = test_pool().await;
@@ -2266,8 +2201,7 @@ pub mod tests {
         );
     }
 
-    /// **No gate is not a pass.** `0032_run_gate.sql` spends its comment on this: a project with no
-    /// gate command has no definition of green, and a default verdict would invent a check.
+    /// **No gate is not a pass** (see `0032_run_gate.sql`): a default verdict would invent a check.
     #[tokio::test]
     async fn project_roster_reports_no_verdict_for_a_project_that_has_never_run_a_gate() {
         let pool = test_pool().await;
@@ -2428,12 +2362,8 @@ pub mod tests {
         );
     }
 
-    /// The roster's `open_review_items` and `wip::open_review_items` USED to be two hand-written
-    /// copies of the same query — nothing else stopped them drifting apart, and twice they did.
-    /// They are now one macro expanded twice, so this can no longer fail by drift alone. It is
-    /// kept, and kept comparing the two NUMBERS, because it is the test that says what the shared
-    /// text must MEAN: the absolute `2` below is what breaks when the filters themselves change,
-    /// in either copy or in the one text behind both.
+    /// The roster's `open_review_items` and `wip::open_review_items` share one macro. This compares
+    /// the two NUMBERS: the absolute `2` below breaks when the shared filters change.
     #[tokio::test]
     async fn the_roster_and_the_gate_count_the_same() {
         let pool = test_pool().await;
@@ -2452,13 +2382,8 @@ pub mod tests {
         .await
         .unwrap();
 
-        // Three proposals of the kinds `wip.rs` excludes: must count in NEITHER reader.
-        //
-        // This is the dimension the test was missing, and the omission is why the drift survived
-        // the guard written to stop it. Every fixture above varies `runs.mode`, which both copies
-        // of the sum already filtered identically; none varied `proposals.kind`, which is the one
-        // the copies disagreed about. A test that only exercises the axis where two queries agree
-        // reports that they agree.
+        // Three proposals of the kinds `wip.rs` excludes: must count in NEITHER reader. The fixtures
+        // above vary `runs.mode`; this varies `proposals.kind`.
         sqlx::query(
             "INSERT INTO proposals (kind, status, run_id, project_id, reasoning, created_at)
              VALUES ('skipped-item', 'pending', 1, 'project-a', 'test', '2026-08-24T00:00:00Z'),
@@ -2625,8 +2550,8 @@ pub mod tests {
         );
     }
 
-    /// Spec A D11: the judge's queue is NOT work in progress. Counting it would make every observed
-    /// call of an Active project pending work, and a busy project would brake its own autonomy.
+    /// The judge's queue is NOT work in progress: counting it would make a busy Active project
+    /// brake its own autonomy.
     #[tokio::test]
     async fn the_judges_queue_is_not_work_in_progress() {
         let pool = test_pool().await;
@@ -2745,9 +2670,8 @@ pub mod tests {
         assert!(matches!(error, ActivationError::NotOnboarded));
     }
 
-    /// The AI workflow's own file is no longer what "onboarded" means: a project that has it and
-    /// no marker is refused, and one with the marker and no `.ai/` at all is let in. (A project
-    /// that had the file before this changed was given a marker at startup — `onboarding.rs`.)
+    /// "Onboarded" means the marker, not the AI workflow's file: a project with the file and no
+    /// marker is refused, and one with the marker and no `.ai/` is let in.
     #[tokio::test]
     async fn the_ai_workflow_file_is_neither_needed_nor_enough() {
         let pool = test_pool().await;
@@ -2880,9 +2804,8 @@ pub mod tests {
         assert_eq!(project_mode(&pool, "project-a").await.unwrap(), Mode::Off);
     }
 
-    /// The prerequisite is supposed to prove that tool calls will be classified. It only proved
-    /// that SOME PreToolUse hook existed — so a formatter, a linter, or anything else at all
-    /// satisfied it, and autonomy was activated for a project whose actions nothing would gate.
+    /// The prerequisite must prove tool calls will be classified: some other PreToolUse hook (a
+    /// formatter, a linter) must not satisfy it.
     #[tokio::test]
     async fn a_pretooluse_hook_that_is_not_ours_rejects_shadow() {
         let pool = test_pool().await;
@@ -3192,12 +3115,8 @@ pub mod tests {
         );
     }
 
-    /// Wiring is asserted through the READER, never against the bytes it wrote.
-    ///
-    /// The gate that decides whether a session may act is `classifier_hook_is_wired`, and a writer
-    /// tested against its own output would pass just as happily while writing something that gate
-    /// rejects — which is the one failure that matters, and it fails silently: the conversation
-    /// simply continues with no tools and nobody is told why.
+    /// Wiring is asserted through the READER (`classifier_hook_is_wired`), never against the bytes
+    /// written: a writer tested against its own output could emit something the gate rejects.
     #[test]
     fn wiring_a_project_makes_the_gate_say_it_is_wired() {
         let root = TempDir::new().unwrap();
@@ -3215,8 +3134,8 @@ pub mod tests {
         );
     }
 
-    /// The PreToolUse entry now comes from the adapter's `wire_pretool`; Claude's must be the entry
-    /// this file always wrote, and Codex (no settings-file hook before 0.166.0) must get none.
+    /// The PreToolUse entry comes from the adapter's `wire_pretool`: Claude's is the standard
+    /// entry, and Codex (no settings-file hook before 0.166.0) gets none.
     #[test]
     fn hook_entry_comes_from_the_adapter_and_codex_gets_none() {
         let command =
@@ -3235,9 +3154,8 @@ pub mod tests {
         assert_eq!(hook_entry_for("local"), None);
     }
 
-    /// The outcome half of the ledger is wired the moment `PreToolUse` is: without `PostToolUse`
-    /// and `PostToolUseFailure` registered too, the CLI never reports what a tool call did, and
-    /// `shadow::record_outcome` has nothing arriving to complete.
+    /// The outcome half of the ledger is wired with `PreToolUse`: without `PostToolUse` and
+    /// `PostToolUseFailure`, `shadow::record_outcome` never receives anything.
     #[test]
     fn wiring_a_project_registers_all_three_events() {
         let root = TempDir::new().unwrap();
@@ -3382,9 +3300,7 @@ pub mod tests {
 
         let settings: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(settings_of(root.path())).unwrap()).unwrap();
-        // Somebody else's settings file. Taking the tools is not a licence to rewrite the rest of
-        // it, and a wiring that ate a person's PostToolUse hook would be a worse bug than the one
-        // it fixes.
+        // Somebody else's settings file: wiring must not rewrite the rest of it.
         assert_eq!(settings["model"], "opus");
         let post_tool_use = settings["hooks"]["PostToolUse"].as_array().unwrap();
         // Their entry survives...
@@ -3395,10 +3311,8 @@ pub mod tests {
                     && entry["hooks"].as_array().unwrap().is_empty()),
             "the user's own PostToolUse entry must survive: {post_tool_use:?}"
         );
-        // ...and gains ours BESIDE it, because `PostToolUse` is now one of the events this daemon
-        // wires too. A writer that treated an existing array as "already handled" and skipped it,
-        // or one that replaced it outright, would either leave this ledger blind or eat the
-        // user's own hook — the two failures this assertion tells apart.
+        // ...and gains ours BESIDE it: skipping the array would blind the ledger, replacing it
+        // would eat the user's hook.
         assert!(
             post_tool_use
                 .iter()
@@ -3408,9 +3322,8 @@ pub mod tests {
         assert!(classifier_hook_is_wired(root.path()));
     }
 
-    /// A project wired before `PostToolUse`/`PostToolUseFailure` existed has neither entry at
-    /// all, and the gate must still say it is wired: the barrier it guarantees was, and remains,
-    /// the `PreToolUse` one alone (see the doc comment on `classifier_hook_is_wired`).
+    /// A project with no `PostToolUse`/`PostToolUseFailure` entries still reads as wired: the
+    /// barrier is the `PreToolUse` one alone (see `classifier_hook_is_wired`).
     #[test]
     fn a_project_wired_before_the_outcome_pair_existed_still_passes_the_gate() {
         let root = TempDir::new().unwrap();
@@ -3433,9 +3346,7 @@ pub mod tests {
             .iter()
             .filter(|entry| serde_json::to_string(entry).unwrap().contains(HOOK_SCRIPT))
             .count();
-        // Idempotent because it will be pressed twice: the button says what is true now, and
-        // pressing it on a project already wired must be a no-op rather than a second hook that
-        // asks the daemon about every tool call all over again.
+        // Idempotent: wiring an already wired project must not add a second hook.
         assert_eq!(ours, 1, "{entries:?}");
     }
 
@@ -3447,9 +3358,7 @@ pub mod tests {
         let refused = wire_classifier_hook(root.path());
 
         assert!(refused.is_err());
-        // Untouched. A file this cannot parse is a file somebody is in the middle of editing, or
-        // one written by a version of the CLI this daemon has never seen — and replacing it would
-        // destroy settings nobody asked to lose in order to add one hook.
+        // Untouched: replacing a file this cannot parse would destroy settings to add one hook.
         assert_eq!(
             fs::read_to_string(settings_of(root.path())).unwrap(),
             "{ this is not json"
@@ -3484,7 +3393,7 @@ pub mod tests {
         assert!(classifier_hook_is_wired(bare.path()));
     }
 
-    /// Sandbox plan D12: the unit can write its tree, so the hook and the settings that name it
+    /// The unit can write its tree, so the hook and the settings that name it
     /// cannot live there. Wiring puts them in the unit's config dir, through the crossing.
     #[test]
     fn wiring_the_hook_writes_nothing_inside_the_tree() {
@@ -3542,8 +3451,7 @@ pub mod tests {
         fs::write(hooks_dir.join("ask_daemon.py"), "# hook").unwrap();
     }
 
-    /// A hook whose matcher does not cover the governed tools classifies nothing that matters,
-    /// yet used to open `Permission::Bypass`.
+    /// A hook whose matcher does not cover the governed tools must not open `Permission::Bypass`.
     #[test]
     fn a_matcher_that_misses_the_governed_tools_is_not_wired() {
         for matcher in ["Read", "Grep|Glob", "Notebook.*", "^Bash$x"] {

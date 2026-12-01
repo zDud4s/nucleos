@@ -376,7 +376,7 @@ pub async fn resolve_base(
 }
 
 /// The base a `cover` request diffs from: the post-merge gate's newest proof for the project's land
-/// target that the worktree descends from (F3-13).
+/// target that the worktree descends from.
 ///
 /// The candidates are `covered_sha` and `last_green_sha`; each must resolve here and be an ancestor
 /// of the worktree's `HEAD`. When both qualify the newer one wins. A diff from an older green is a

@@ -1,4 +1,4 @@
-//! Tree and land causes of the distiller (spec 2026-11-16-memoria-agentes-captura, F1): how a
+//! Tree and land causes of the distiller: how a
 //! finished tree, an answered tree decision, a recovered branch and a land of a branch nobody owns
 //! reach `distill_queue`, plus the pre-filter and the volume caps that keep the model calls few.
 

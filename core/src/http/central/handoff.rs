@@ -1,5 +1,5 @@
 //! `GET /central/handoff/export`, `POST /central/handoff/import`, `POST /central/handoff/demote`:
-//! changing the central machine (spec R11). Control token only, like the rest of `/central`; the
+//! changing the central machine. Control token only, like the rest of `/central`; the
 //! work is `crate::central::handoff`. The bundle holds no path, token or session.
 
 use super::*;

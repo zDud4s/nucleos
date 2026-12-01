@@ -11,7 +11,7 @@ mod tests {
 
     use crate::settings::{doc_type, documents};
 
-    /// The closed set of widget hints (spec §8).
+    /// The closed set of widget hints.
     const WIDGETS: [&str; 5] = [
         "model-picker",
         "local-model",

@@ -1,9 +1,8 @@
 //! One row per verification unit the daemon ran or skipped.
 //!
-//! Spec `2026-10-05-selecao-de-testes-design.md`, "Registo". F0 records the three gates the daemon
-//! already runs (a job item, a run, a gated merge) so that every later phase has a baseline to be
-//! measured against. Recording is best effort: a row that cannot be written is a warning, never a
-//! different verdict.
+//! Records the three gates the daemon already runs (a job item, a run, a gated merge) as a
+//! baseline to measure against. Recording is best effort: a row that cannot be written is a
+//! warning, never a different verdict.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -17,7 +16,7 @@ pub const ORIGIN_JOB_ITEM: &str = "job_item";
 pub const ORIGIN_JOB_NODE: &str = "job_node";
 pub const ORIGIN_RUN: &str = "run";
 pub const ORIGIN_MERGE: &str = "merge";
-/// A unit asked for through `verify`; `origin_id` is the `verify_requests` id (spec section 7).
+/// A unit asked for through `verify`; `origin_id` is the `verify_requests` id.
 pub const ORIGIN_VERIFY: &str = "verify";
 
 pub const SCOPE_FULL: &str = "full";
@@ -41,7 +40,7 @@ pub const STATUS_INFRA: &str = "infra";
 /// The words an infra unit's tail and the gate's reason start with; `tree_job::retry::is_load_reason`
 /// reads them as load, so the driver waits and re-submits instead of spending a fix.
 pub const INFRA_MARKER: &str = "infrastructure failure";
-/// A unit that did not run because a green with the same fingerprint is still fresh (spec section 5.3).
+/// A unit that did not run because a green with the same fingerprint is still fresh.
 pub const STATUS_SKIPPED_CACHED: &str = "skipped_cached";
 /// A queued unit that never ran because the same caller asked for the same group at a newer HEAD
 /// (`verify::supersede`). Terminal and not a failure: the ticket reads `superseded`, which is
@@ -50,7 +49,7 @@ pub const STATUS_SUPERSEDED: &str = "superseded";
 pub const STATUS_QUEUED: &str = "queued";
 pub const STATUS_RUNNING: &str = "running";
 
-/// Lower is served first (`verify_sched::pick`). The order is the autonomy-trees spec A7: a person
+/// Lower is served first (`verify_sched::pick`). The order: a person
 /// at the keyboard, then the re-gate of a fix (the branch is already late and a person's clock is
 /// running on it), then the gate of a new branch, then the daemon's own background measurements.
 pub const PRIORITY_INTERACTIVE: i64 = 0;
@@ -292,7 +291,7 @@ pub struct Claimed {
 
 /// What a reader sees of one row.
 pub struct State {
-    // Read from F2a-2 (verify); until then nothing reads it.
+    // Read by `verify`.
     pub id: i64,
     pub status: String,
     pub exit_code: Option<i64>,

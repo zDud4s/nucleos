@@ -1,5 +1,4 @@
-//! The Codex execution adapter: its capabilities (spec `2026-11-18-motor-por-contrato-design.md`
-//! §6.2) and the hooks it cannot be wired with yet.
+//! The Codex execution adapter: its capabilities and the hooks it cannot be wired with yet.
 
 use crate::engines::adapters::{
     EngineCapabilities, ExecutionAdapter, HookWiring, Support, WireRefusal,
@@ -8,7 +7,7 @@ use crate::execution::runner::Permission;
 
 pub struct CodexEngine;
 
-/// The codex-cli version the `PreToolUse` hook override was spiked on (2026-11-03 spec §4).
+/// The codex-cli version the `PreToolUse` hook override was spiked on.
 pub const PRETOOL_FROM_VERSION: &str = "0.166.0";
 
 /// The union over the models; each model narrows it in the models file.
@@ -16,7 +15,7 @@ const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
 
 const CAPABILITIES: EngineCapabilities = EngineCapabilities {
     pretool_hook: Support::FromVersion(PRETOOL_FROM_VERSION),
-    // To be verified (2026-11-03 §6.8): not claimed until it is.
+    // To be verified: not claimed until it is.
     posttool_hook: Support::No,
     permission_modes: &[Permission::Default],
     strict_mcp: false,

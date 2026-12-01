@@ -268,7 +268,7 @@ describe("Projects - a rules file that cannot be read", () => {
     await renderProjects("/projects/alpha/rules");
 
     // Loud, because the consequence is silent: a strict parse failure stops all
-    // autonomy for the project and used to reach only a log line.
+    // autonomy for the project, so it must not reach only a log line.
     const alert = await screen.findByRole("alert");
     expect(within(alert).getByText(/doing nothing on its own/)).toBeDefined();
 

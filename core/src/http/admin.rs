@@ -12,8 +12,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/system/shutdown", post(post_system_shutdown))
         // Restarts the daemon once running work has settled. Control and Admin only, by the `system` segment, like `/system/shutdown`.
         .route("/system/restart", post(super::restart::post_system_restart))
-        // Control token only, checked inside the handler (`require_control`) and not only by the
-        // `system` segment: a later device level must not open a route that takes a password.
+        // Control token only, checked in the handler (`require_control`), not just by the `system`
+        // segment: a device level must not open a route that takes a password.
         .route(
             "/system/autostart",
             get(get_system_autostart).put(put_system_autostart),
@@ -50,10 +50,9 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route("/backup", post(post_backup))
         .route("/backups", get(get_backups))
-        // In no `auth.rs` table on purpose, like `/settings`: it names the data directory's
-        // layout and sizes, which a read-only key has no use for.
+        // In no `auth.rs` table on purpose: it names the data directory's layout and sizes.
         .route("/system/storage", get(get_system_storage))
-        // Same reasoning, and the same default: it rewrites the database file on the next start.
+        // Same default: it rewrites the database file on the next start.
         .route("/system/storage/compact", post(post_system_storage_compact))
         .route("/backups/{name}/restore", post(post_backup_restore))
         .route("/api-tokens", get(list_api_tokens).post(create_api_token))
@@ -200,8 +199,7 @@ pub(super) async fn get_backups(
 }
 
 /// How long one folder may take to measure before the panel shows "unknown" instead of waiting.
-/// A files folder holding years of attachments is a tree of tens of thousands of entries, and a
-/// slow disk must not hold a poll that the shell repeats every few seconds.
+/// A slow disk must not hold a poll that the shell repeats every few seconds.
 const FOLDER_SIZE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Serialize)]
@@ -340,27 +338,19 @@ pub(super) fn backup_status(error: &backup::BackupError) -> StatusCode {
 
 /// Every supervised sidecar and what has happened to it.
 ///
-/// A sidecar that keeps failing to start was previously invisible: `sidecar.rs` restarts it with a
-/// backoff and writes one warning per attempt to a log nobody reads while using the app. For the
-/// email poller in particular that meant the Mail tab looked like a quiet mailbox — which is what an
-/// empty inbox looks like too.
+/// Surfaces what `sidecar.rs` otherwise only logs while it restarts a failing sidecar with backoff.
 pub(super) async fn get_sidecars() -> Json<Vec<crate::sidecar::SidecarState>> {
     Json(crate::sidecar::states())
 }
 
 /// Ask a sidecar's supervisor to stop waiting and start it now.
 ///
-/// **The kill switch covers this**, for [`delete_project_folder`]'s reason and with its wording:
-/// everything else the switch stops is autonomous and this is a person pressing a button, but the
-/// switch means *nothing that changes anything happens right now*, and spawning an operating-system
-/// process is a change. What it does NOT do is stop the supervisor's own retry loop, which the switch
-/// has never governed — so this refuses the button and says so, and the shell says the rest rather
-/// than implying the machine is frozen. Project brakes are not consulted: a sidecar belongs to no
-/// project, and `scoped_kill_engaged` wants a project id this route does not have.
+/// **The kill switch covers this**, as for [`delete_project_folder`]: the switch means nothing
+/// changes right now, and spawning a process is a change. It does NOT stop the supervisor's own
+/// retry loop. Project brakes are not consulted: a sidecar belongs to no project.
 ///
-/// `{name}` is the SUPERVISOR's key (`browser`), which is what `GET /sidecars` calls a sidecar. The
-/// health readout's row name (`browser_sidecar`) is the shell's to translate, and a wrong translation
-/// arrives here as `not_supervised` — a sentence in the row — rather than as silence.
+/// `{name}` is the SUPERVISOR's key (`browser`), as `GET /sidecars` reports; a wrong name arrives
+/// as `not_supervised`.
 pub(super) async fn post_sidecar_restart(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -383,9 +373,7 @@ pub(super) async fn post_sidecar_restart(
     match crate::sidecar::ask_to_restart(&name) {
         crate::sidecar::RestartOutcome::Asked => {
             tracing::info!(sidecar = %name, "a restart was asked for");
-            // 202 and not 200: what this promises is that the supervisor was told, not that the
-            // sidecar is up. The spawn happens in the supervisor's own task, and the readout is
-            // where the answer to "did it work" lives.
+            // 202, not 200: the supervisor was told; the spawn happens in its own task.
             Ok((
                 StatusCode::ACCEPTED,
                 Json(serde_json::json!({ "name": name, "asked": true })),
@@ -404,15 +392,12 @@ pub(super) async fn post_sidecar_restart(
 
 /// The email pillar's settings, minus everything secret.
 ///
-/// No password: it comes from Credential Manager, is handed to the sidecar process, and does not
-/// pass through here. The host and account are named because "which mailbox is this" is the question
-/// the rest of the panel's numbers are about.
+/// No password: it comes from Credential Manager, goes to the sidecar process, and never passes here.
 #[derive(serde::Serialize)]
 pub(super) struct EmailConfigView {
     pub(super) enabled: bool,
     /// True only once the hook barrier has been PROVEN at startup. Enabled but unarmed is a real
-    /// state — the pillar owns retention either way — and it is why triage can be stopped while
-    /// mail keeps arriving.
+    /// state: triage is stopped while mail keeps arriving.
     pub(super) armed: bool,
     pub(super) host: String,
     pub(super) username: String,
@@ -428,17 +413,15 @@ pub(super) struct EmailConfigView {
 
 /// The credentials this machine holds, by whether they are set — never by what they are.
 ///
-/// The listing carries no value and there is no route that serves one, which is enforced a layer
-/// down: [`crate::secrets::SecretStore`] has no method that returns a secret, so a future handler
-/// cannot serve one by accident. Presence is the only question a settings page has.
+/// No route serves a value, and [`crate::secrets::SecretStore`] has no method that returns one, so
+/// a future handler cannot serve one by accident.
 pub(super) async fn get_machine_secrets(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let rows = crate::machine_config::SECRETS
         .iter()
         .map(|secret| {
-            // A store that cannot answer is reported as unknown rather than as absent. "Not set"
-            // is a fact somebody would act on by pasting a credential they have already pasted.
+            // A store that cannot answer is reported as unknown, not absent.
             let present = state.secrets.present(secret.key).ok();
             serde_json::json!({
                 "key": secret.key,
@@ -453,9 +436,7 @@ pub(super) async fn get_machine_secrets(
 
 /// A credential on its way in. Deliberately derives no `Debug`.
 ///
-/// `Debug` is how a secret ends up in a log: one `tracing::warn!(?body, …)` written in a hurry by
-/// somebody debugging an unrelated failure, and the credential is on disk in the daemon's rotating
-/// log file. Not deriving it makes that line refuse to compile.
+/// `Debug` is how a secret ends up in a log; without it a `tracing::warn!(?body, …)` fails to compile.
 #[derive(Deserialize)]
 pub(super) struct SecretRequest {
     pub(super) value: String,
@@ -463,16 +444,12 @@ pub(super) struct SecretRequest {
 
 /// Stores one credential, or refuses.
 ///
-/// **Why the app may write these at all**, given that `--set-*` reads from stdin precisely to keep
-/// a token off a command line: that reasoning is about ARGV. A Windows command line is readable by
-/// any process running as the same user and is recorded verbatim in PSReadLine's history, so a
-/// token passed as an argument lands on disk in cleartext at the moment somebody was securely
-/// storing it. None of that is true of a request body over loopback to the one process that
-/// already holds every one of these credentials and hands them to the sidecars it starts.
+/// Writing over HTTP is safe where `--set-*` needs stdin: a command line is readable by any process
+/// of the same user and lands in shell history, whereas a loopback body reaches only the process
+/// that already holds these credentials.
 ///
-/// Admin, by appearing in no table in `auth.rs`, on the same default-deny footing as everything
-/// else under `/config`. The kill switch is consulted for the same reason the settings write
-/// consults it: the control token reaches here, and a credential is a capability.
+/// Admin, by appearing in no `auth.rs` table (default-deny, like everything under `/config`). The
+/// kill switch is consulted as for the settings write: a credential is a capability.
 pub(super) async fn put_machine_secret(
     State(state): State<AppState>,
     Path(key): Path<String>,
@@ -485,15 +462,12 @@ pub(super) async fn put_machine_secret(
         return Err(refusal(StatusCode::LOCKED, "kill_switch"));
     }
 
-    // `daemon-token` takes this path: it is not in the table, so it is `not_ours` like any other
-    // key nobody declared. That is deliberate rather than incidental — see `SECRETS`.
+    // `daemon-token` takes this path: not in the table, so `not_ours` like any undeclared key (see `SECRETS`).
     let Some(secret) = crate::machine_config::secret_for(&key) else {
         return Err(refusal(StatusCode::FORBIDDEN, "not_ours"));
     };
 
-    // An empty value is refused rather than stored. Storing one would leave a credential that
-    // exists and does not work, which reads as "configured" everywhere it is asked about — the
-    // worst of the three available states. Forgetting it is what DELETE is for.
+    // An empty value is refused: it would read as "configured" while not working. DELETE forgets.
     if body.value.is_empty() {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -533,9 +507,7 @@ pub(super) async fn put_machine_secret(
 
 /// Forgets one credential.
 ///
-/// Idempotent, because [`crate::secrets::delete_secret`] already treats a missing entry as done:
-/// a page that had to distinguish "forgotten" from "was not there" would be asking a question
-/// whose two answers call for the same next step.
+/// Idempotent: [`crate::secrets::delete_secret`] treats a missing entry as done.
 pub(super) async fn delete_machine_secret(
     State(state): State<AppState>,
     Path(key): Path<String>,
@@ -649,8 +621,8 @@ pub(super) struct IngestChatsRequest {
     project: Option<String>,
 }
 
-/// `POST /distill/chats/ingest`: the owner's explicit request to let the distiller read past chats
-/// (P8). Seeds, never asks a model; answers `{seeded, skipped}`. `chat_ids` and `project` together
+/// `POST /distill/chats/ingest`: the owner's explicit request to let the distiller read past chats.
+/// Seeds, never asks a model; answers `{seeded, skipped}`. `chat_ids` and `project` together
 /// are ambiguous: 400.
 pub(super) async fn post_ingest_chats(
     State(state): State<AppState>,
@@ -952,12 +924,11 @@ struct SystemShutdownQuery {
 
 /// `POST /system/shutdown`: stop the daemon once no run is live, without ever interrupting one.
 ///
-/// Answers 202 at once with the readiness it saw; the wait happens in a task. New work is refused
-/// from this moment on (`shutdown.rs`). When the wait ends with no run live the daemon leaves by
-/// the same graceful path as `/daemon/shutdown`, exit code 0, which on Windows is also what tells
-/// the `--supervise` loop not to relaunch it; see `shutdown.rs`. When it times out the daemon
-/// carries on and `GET /system/update-readiness` shows `draining: false` and the runs still live.
-/// A second request while one is draining changes nothing.
+/// Answers 202 at once with the readiness it saw; the wait happens in a task and new work is
+/// refused from then on (`shutdown.rs`). With no run live the daemon leaves by the graceful path of
+/// `/daemon/shutdown` (exit 0, which also stops the Windows `--supervise` loop relaunching it). On
+/// timeout it carries on and `GET /system/update-readiness` shows `draining: false`. A second
+/// request while draining changes nothing.
 async fn post_system_shutdown(
     State(state): State<AppState>,
     Query(query): Query<SystemShutdownQuery>,

@@ -404,7 +404,7 @@ pub async fn revert(pool: &SqlitePool, knowledge_id: i64, note: &str) -> sqlx::R
     .bind(&now)
     .execute(&mut *tx)
     .await?;
-    // A general lesson gives back the undecided rows it covered (spec 5.5).
+    // A general lesson gives back the undecided rows it covered.
     let reopened = super::cover::uncover_in(&mut tx, knowledge_id).await?;
     tx.commit().await?;
     if reopened > 0 {

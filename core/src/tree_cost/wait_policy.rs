@@ -1,9 +1,8 @@
 //! What a session should do during a long wait: park, keep its prompt cache warm, or rotate.
 //!
 //! Pure decision only, with no I/O: the `wait_policy` table and the `cache_waits` log live
-//! elsewhere. [`decide_wait`] is the ordered rule of spec 6.3 with the keep-warm inequality of
-//! spec 6.2, not a price comparison between the three actions. The inequality's formula is
-//! normative; the examples beside it in 6.2 are orders of magnitude and disagree with it on `n`.
+//! elsewhere. [`decide_wait`] is an ordered rule with a keep-warm inequality, not a price
+//! comparison between the three actions. The inequality's formula is normative.
 
 use axum::extract::State;
 use axum::response::IntoResponse;
@@ -423,8 +422,7 @@ mod tests {
     #[test]
     fn keep_warm_one_hour_ttl_three_hours_needs_p_above_a_tenth() {
         // n = ceil(10800 / 3240) - 1 = 3, so keep-warm needs 0.3 < 1.9 * P, P above about 0.158.
-        // The name comes from the plan and the spec's order-of-magnitude example; the formula is
-        // normative. The margins are deliberate: 0.05 and 0.20 stay on the same side of the
+        // The formula is normative, not the name. The margins are deliberate: 0.05 and 0.20 stay on the same side of the
         // threshold for any plausible rounding, so this pins the rule and not its float noise.
         let set = keep_warm_on();
         let wait = |p| input(SMALL_CONTEXT, 10_800, ONE_HOUR_S, Some(p), 2.0);

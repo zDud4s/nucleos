@@ -115,7 +115,7 @@ pub struct ModelsConfig {
     /// arriving here as a count instead of a flag.
     #[serde(default)]
     pub local_context_tokens: Option<usize>,
-    /// The Ollama model that embeds knowledge rows (spec 5.4, D6). Embeddings are always local:
+    /// The Ollama model that embeds knowledge rows. Embeddings are always local:
     /// no text of a project leaves the machine for this.
     #[serde(default = "default_embedding_model")]
     pub embedding_model: String,
@@ -140,7 +140,7 @@ pub struct ModelsConfig {
     /// When the vendors' price pages were last read (`YYYY-MM-DD`), or `None` when they never have
     /// been. Written by the daemon's own price refresh ([`crate::price_refresh`]), the only writer
     /// of the prices since `scripts/refresh-models.py` stopped writing them. Shown beside every
-    /// estimated cost so its age is visible (spec devtime §4.4).
+    /// estimated cost so its age is visible.
     #[serde(default)]
     pub prices_as_of: Option<String>,
     /// Whether the daemon refreshes `prices_as_of` and `model_prices` by itself: when they go stale,
@@ -153,12 +153,12 @@ pub struct ModelsConfig {
     #[serde(default = "default_auto_refresh_prices")]
     pub auto_refresh_prices: bool,
     /// Vendor-published prices, USD per million tokens, keyed by normalised model id. Written by the
-    /// daemon's price refresh, never by hand: there is no hand-kept price catalogue (owner,
-    /// 2026-10-17). Read per request like the rest of this document, so a refresh needs no restart.
+    /// daemon's price refresh, never by hand: there is no hand-kept price catalogue (owner decision).
+    /// Read per request like the rest of this document, so a refresh needs no restart.
     ///
     /// Any shape is accepted, and converted entry by entry: a wrong type in one price costs that
-    /// entry and never the document, because model routing must not depend on it (owner,
-    /// 2026-10-18). See [`PriceTable`].
+    /// entry and never the document, because model routing must not depend on it (owner decision).
+    /// See [`PriceTable`].
     #[serde(default)]
     #[schemars(with = "serde_json::Value")]
     pub model_prices: PriceTable,
@@ -328,7 +328,7 @@ pub struct ModelsConfigProblem {
 
 #[cfg(test)]
 impl ModelsConfigProblem {
-    /// The legacy file reader's problem (tests only, until chunk 6 removes the YAML loaders).
+    /// The legacy file reader's problem (tests only).
     fn new(error: &std::io::Error, path: &Path, kept_last_good: bool) -> Self {
         Self {
             path: path.display().to_string(),
@@ -356,7 +356,7 @@ pub fn models_config_problem() -> Option<ModelsConfigProblem> {
 
 /// A parsed file and the (path, length, mtime) it was parsed at.
 ///
-/// Legacy file reader, kept for its own tests only until the YAML loaders go (chunk 6).
+/// Legacy file reader, kept for its own tests only.
 #[cfg(test)]
 struct ModelsConfigCache {
     path: std::path::PathBuf,
@@ -407,7 +407,7 @@ fn cached_models_config(
     (config, problem)
 }
 
-/// The legacy file loader's decision, apart from the file so a test can drive it (chunk 6 removes it).
+/// The legacy file loader's decision, apart from the file so a test can drive it.
 #[cfg(test)]
 pub(super) fn resolve_models_config(
     loaded: std::io::Result<ModelsConfig>,
@@ -1030,7 +1030,7 @@ pub const MODELS_CONFIG_DISPLAY_PATH: &str = "~/.nucleos/nucleos-models.yaml";
 /// kind make the model "unpriced", never priced at zero.
 ///
 /// The top-level rates are the base tier, which is all `price_of` callers that predate tiers see.
-/// The rest is what the vendors' tables say beyond one flat rate (read 2026-10-18):
+/// The rest is what the vendors' tables say beyond one flat rate:
 /// - `tiers`: Anthropic prices Claude Haiku 5.5 at $0.10 in / $0.50 out up to 100,000 prompt tokens
 ///   and $0.50 / $2.50 above, cache rates scaling with it. The tier keys on ONE request's prompt
 ///   length (input + cache reads + cache writes) and the higher price applies to the whole request.
@@ -1122,7 +1122,7 @@ impl ModelPrice {
     /// Fast replaces input and output and scales the cache rates by the same factor; residency then
     /// multiplies everything. A mode the entry has no price for answers every rate `None`: billing a
     /// fast or US-resident request at the standard rate is a wrong cost, and a wrong cost is worse
-    /// than none (spec devtime §4.4).
+    /// than none.
     pub fn rates_for(&self, prompt_tokens: u64, fast: bool, geo_us: bool) -> Rates {
         let mut rates = Rates {
             input: self.input,
@@ -1250,14 +1250,14 @@ fn convert_model_prices(
         };
         // A wrong or unreadable price is a wrong cost. It drops that one model's entry (so the model
         // reads "unpriced") and nothing else: one bad line must not take model routing down with it
-        // (owner, 2026-10-18).
+        // (owner decision).
         tracing::warn!(model = %id, %reason, "model_prices entry unreadable; entry dropped");
         dropped.push(format!("{id}: {reason}"));
     }
     (prices, dropped)
 }
 
-/// The second lookup `price_of` tries, and the key the script writes (spec devtime §4.4): lowercase,
+/// The second lookup `price_of` tries, and the key the script writes: lowercase,
 /// no `[..]` context suffix, no `-YYYYMMDD`, no `-latest`, `.` -> `-` in `claude-*` ids. Mirrored by
 /// `normalise_id` in `scripts/refresh-models.py`; change both or neither.
 pub fn normalise_model_id(id: &str) -> String {
@@ -1284,7 +1284,7 @@ pub fn normalise_model_id(id: &str) -> String {
 
 impl ModelsConfig {
     /// Exact id, then normalised id. Never a prefix: a neighbour's price is a wrong cost, and a wrong
-    /// cost is worse than none (spec devtime §4.4). An unversioned alias (`sonnet`) has no price.
+    /// cost is worse than none. An unversioned alias (`sonnet`) has no price.
     pub fn price_of(&self, model: &str) -> Option<&ModelPrice> {
         self.model_prices
             .get(model)
@@ -1496,8 +1496,7 @@ mod snapshot_tests {
     }
 }
 
-/// What the chat menu and the router's allowed models offer of agy (plan Node 2, test 36). RED:
-/// `catalogue_scoped` does not add the agy rows yet, and `RunnerKind::Agy` does not exist.
+/// What the chat menu and the router's allowed models offer of agy.
 #[cfg(test)]
 mod agy_catalogue_tests {
     use super::*;
@@ -1564,7 +1563,7 @@ mod agy_catalogue_tests {
         assert!(allowed.iter().all(|id| !id.is_empty()), "{allowed:?}");
     }
 
-    /// RED (plan Node 3, test 5; contract E1/E22). The Gemini API rows are `gemini-api/<model>`,
+    /// The Gemini API rows are `gemini-api/<model>`,
     /// listed only while a key is stored, kept apart from the `agy/<model>` rows of the same models,
     /// and flagged with their route. The key is simulated through
     /// `engines::gemini_test_support::gemini_gate` (named by the engines.rs RED too), so the

@@ -59,22 +59,15 @@ import "./browser.css";
  * question, the sites a project has logged into, and the one health
  * reading this pillar has.
  *
- * **Wheel decisions are not decided here.** Taking or refusing a requested
- * wheel is `POST /proposals/{id}/approve|reject`, and `Waiting.tsx` already
- * renders and decides them — this page shows that a session is asking, with
- * a link, and stops there, so the buttons appear exactly once in the app.
+ * **Wheel decisions are not decided here.** `Waiting.tsx` renders and decides
+ * `POST /proposals/{id}/approve|reject`; this page links to it so the buttons appear once.
  *
- * **The chain dialogue is decided here, and nowhere else.** `POST
- * /browser/return` closes the session in the same call that produces the
- * candidate chain, so the session that question belongs to is already gone
- * from the next read of `GET /browser/sessions` by the time the question is
- * asked — the chain has to travel in the mutation's own response, held as
- * local state, rather than be read back from a list.
+ * **The chain dialogue is decided here, and nowhere else.** `POST /browser/return` closes the
+ * session in the same call that produces the candidate chain, so the session is already gone from
+ * `GET /browser/sessions`: the chain travels in the mutation's own response, held as local state.
  *
- * **Browser health is one subsystem, `browser_sidecar`.** `health.rs` says
- * outright that collapsing it with the Chromium download and page
- * reachability was rejected; this page renders the one state the daemon
- * actually measures and says so, rather than inventing three.
+ * **Browser health is one subsystem, `browser_sidecar`.** `health.rs` rejected collapsing it with
+ * the Chromium download and page reachability; this page renders only the state the daemon measures.
  */
 export function Browser({ embedded = false }: { embedded?: boolean } = {}) {
   const sessions = useBrowserSessions();
@@ -472,23 +465,18 @@ function ChainDialogue({
  * The one door into this pillar that no agent asked for, as the tab's own bar — the archive leads
  * with one field and so does this, so the two tabs read as one page.
  *
- * Deliberately plain — a picker, a field and a button, no proposal and no confirmation — and the
- * plainness is the argument. Every ceremony elsewhere on this screen defends against an AGENT
- * having chosen a destination while carrying a stranger's words; here the person typed the
- * address, so there is nobody to approve. Asking them to approve their own request is the
- * ceremony that teaches people to click through the one that matters.
+ * Deliberately plain, no proposal and no confirmation: every other ceremony here defends against an
+ * AGENT having chosen a destination while carrying a stranger's words; here the person typed the
+ * address, so asking them to approve it would teach clicking through the ceremonies that matter.
+ * What a session may GRANT is unchanged; the window records where it went and the chain still
+ * answers on the way out.
  *
- * What it is for: until it existed a profile could be repaired, never prepared — the only way to
- * log in was to wait for the agent to walk into the login first. What a session may GRANT is
- * unchanged; the window records where it went and the chain still answers on the way out.
+ * The sidecar's state shows here: down or not configured, the hint says so, with the last failure
+ * under it. The button stays live (disabled it would read as "an empty address is not allowed");
+ * the daemon's own refusal says the rest.
  *
- * The sidecar's state lives here and not in a panel of its own at the bottom of the page: down or
- * not configured, the hint says so where it bites, with the last failure under it. The button stays
- * live. Disabled, it read as "an empty address is not allowed" — the one thing the field promises
- * is — and the daemon's own refusal, rendered below, says the rest if it is pressed anyway.
- *
- * Its own project picker rather than one lifted out of `SiteGrants`: the two answer different
- * questions, and choosing which project's grants to read should not move where a window opens.
+ * Its own project picker rather than one lifted out of `SiteGrants`: choosing which project's
+ * grants to read should not move where a window opens.
  */
 /**
  * What a window opens on when nobody named an address: the address is optional, because the usual
@@ -637,10 +625,9 @@ function OpenBar({ health }: { health: ReturnType<typeof useBrowserHealth> }) {
 
 /**
  * Why the sidecar is down, in one line under the hint: the last failure in the daemon's own words,
- * how many times it has been restarted, and the door to the full record on System. It was a
- * disclosure of five mono facts, which put a status page's table on a page that only needs to know
- * whether a window can open. **One subsystem, `browser_sidecar`** — `health.rs` rejected folding
- * the Chromium download and page reachability into it, so this says nothing about either.
+ * how many times it has been restarted, and the door to the full record on System. **One
+ * subsystem, `browser_sidecar`**: `health.rs` rejected folding the Chromium download and page
+ * reachability into it.
  */
 function SidecarTrouble({ health }: { health: ReturnType<typeof useBrowserHealth> }) {
   const sidecar = health.data?.sidecar ?? null;
@@ -769,11 +756,8 @@ function SiteGrants() {
 /**
  * One granted origin, with both ways of taking something back.
  *
- * Two buttons and not one, because there are two permissions and a person may
- * want to end only the larger. Revoking removes the site outright — the agent
- * cannot even load it. Making it read-only leaves the reading and ends the
- * submitting, which is the answer to "this has been useful and I would rather
- * it stopped pressing Send".
+ * Two buttons because there are two permissions: revoking removes the site outright (the agent
+ * cannot even load it); read-only leaves the reading and ends the submitting.
  */
 function SiteRow({
   site,
@@ -826,15 +810,11 @@ function SiteRow({
 /**
  * What agents have actually submitted, under the grants above.
  *
- * It sits here rather than on a page of its own, and that placement is the
- * argument for the whole feature: a write grant works without asking anyone,
- * so the supervision it allows is necessarily afterwards — and supervision
- * that lives somewhere else is supervision nobody performs. On the screen
- * where the grant comes off, this is what it has been used for.
+ * It sits beside the grants on purpose: a write grant works without asking anyone, so supervision
+ * is afterwards, and must be on the screen where the grant comes off.
  *
- * Field names and never values. A form carries passwords, tokens and private
- * text, and the record deliberately cannot say what was typed — only that
- * something was.
+ * Field names and never values: a form carries passwords, tokens and private text, and the record
+ * deliberately cannot say what was typed.
  */
 function WriteRecord({ projectId, anyWritable }: { projectId: string; anyWritable: boolean }) {
   const writes = useBrowserWrites(projectId);

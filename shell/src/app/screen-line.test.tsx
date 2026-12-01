@@ -40,8 +40,7 @@ describe("useScreenLine", () => {
    * The same line `notch.rs` centres the floating notch on — the middle of the work area — measured
    * from where this window's page starts, in CSS pixels. A window whose content starts 60 physical
    * pixels down (a title bar) sees the middle 510 - 60 = 450 physical pixels below its top, which at
-   * 125% is 360 CSS pixels. Centred in its own page instead, as it was, the notch sat 30 CSS pixels
-   * lower than the floating one on the same screen.
+   * 125% is 360 CSS pixels.
    */
   it("answers the work area's middle, measured from this window's page", async () => {
     tauri.currentMonitor.mockResolvedValue(monitor());

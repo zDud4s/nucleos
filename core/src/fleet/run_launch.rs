@@ -1,4 +1,4 @@
-//! `run_launch`: an `EdgeSource` over "who launched this" columns (spec 2026-10-20 §4, item 5).
+//! `run_launch`: an `EdgeSource` over "who launched this" columns.
 //!
 //! - `runs.launched_by_chat_id` (migration 0195) links a run launched from a chat turn to that chat.
 //!   A chat has no node of its own: its turns are `runs` rows (`mode='assistant'`, `chat_id`) that
@@ -23,8 +23,7 @@ use super::model::{NodeKey, Timestamp};
 use super::source::{Edge, EdgeSource, SourceResult};
 use super::work_nodes_edges::{MAX_EDGE_ROWS, coarse_bound, in_window, run_keys};
 
-/// The harness label of a Claude Code subagent node, keyed by the bare `agentId` (= `chat_tasks.task_id`;
-/// contract amendment 5).
+/// The harness label of a Claude Code subagent node, keyed by the bare `agentId` (= `chat_tasks.task_id`).
 const CLAUDE_HARNESS: &str = "claude-code";
 
 fn task_key(task_id: &str) -> NodeKey {
@@ -43,7 +42,7 @@ struct LaunchRow {
     turn_session: Option<String>,
 }
 
-/// A chat task and the session of the run that launched it, joined in one query (contract amendment 12).
+/// A chat task and the session of the run that launched it, joined in one query.
 #[derive(sqlx::FromRow)]
 struct TaskRow {
     launched_by_run_id: i64,

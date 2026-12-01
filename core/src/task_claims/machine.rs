@@ -53,7 +53,7 @@ async fn open_machine_ticket_reporting(
     hint_paths: Vec<String>,
     now: DateTime<Utc>,
 ) -> sqlx::Result<TaskRow> {
-    // The daemon re-detects the same problem every tick: the gate holds back a repeat (spec §6).
+    // The daemon re-detects the same problem every tick: the gate holds back a repeat.
     if let Some(held) = report_gate::gate(pool, project_id, &key, &detail, now).await? {
         return Ok(held);
     }

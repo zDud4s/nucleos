@@ -1,7 +1,6 @@
 /**
  * Messaging channels: the types of the Control management routes
- * (`GET /channels`, pairing and identities). The shapes are fixed by annex E
- * of the channels design; they mirror the daemon's JSON field for field.
+ * (`GET /channels`, pairing and identities). They mirror the daemon's JSON field for field.
  */
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -125,7 +124,7 @@ const channelPath = (channel: string) => `/channels/${encodeURIComponent(channel
 /**
  * `GET /channels`. Thirty seconds, and only while an observer is mounted (the
  * channels page, the notifications scope selector): there is no permanent poll
- * for channels (E.9). A channel's state moves on the scale of minutes.
+ * for channels. A channel's state moves on the scale of minutes.
  */
 export function useChannels() {
   return useQuery({

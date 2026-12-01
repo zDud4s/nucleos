@@ -1,7 +1,7 @@
 //! Capability probes of the router: whether an engine can take a run of a given shape, answered
-//! from what its adapter declares (spec `2026-11-18-motor-por-contrato-design.md` §3.3, §6.2), never
-//! from the engine's name. `codex_refusal` stays in the parent as the named exception until the
-//! 2026-11-03 gate lands (§10 phase 3); the tests here pin that this probe agrees with it.
+//! from what its adapter declares, never from the engine's name. `codex_refusal` stays in the
+//! parent as the named exception until the gate lands; the tests here pin that this probe agrees
+//! with it.
 
 use super::{RunShape, RunnerKind};
 use crate::engines::adapters::{Support, capabilities_of, execution_of};

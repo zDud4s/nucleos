@@ -58,7 +58,7 @@ import { plural } from "../lib/plural";
  * different facts about a row, and `ui/state-map.ts`'s `email_class` domain is
  * what keeps the badge from saying the same thing for both.
  *
- * Layout (B2): the one action sits in the header, the search and the class filter share one
+ * Layout: the one action sits in the header, the search and the class filter share one
  * toolbar, and each message is one line. The account, the mailbox and the sync position are
  * settings and live in System, Settings.
  */
@@ -265,7 +265,7 @@ function MailSearchBar({
   onSearch: (q: string | undefined) => void;
 }) {
   // The text is held here and the input is controlled, so it is never remounted when the term
-  // that was searched changes — a `key` on the input did that and dropped the focus.
+  // that was searched changes (a `key` on the input would drop the focus).
   const [draft, setDraft] = useState(q ?? "");
   const clear = () => {
     setDraft("");
@@ -492,10 +492,8 @@ function MailRow({ row }: { row: QueuedEmail }) {
 
 /**
  * A standing decision about the sender, as the word it means rather than the
- * verb that set it. This was a chip, and `pin` wore Acting Green — the tone that
- * says "executing right now", which a sender preference never is. A condition
- * that is not one of the seven tones gets words (DESIGN.md, the Seven Tones
- * Rule). An unfamiliar value is shown as the daemon sent it, in the mono face.
+ * verb that set it. A condition that is not one of the seven tones gets words,
+ * not a chip (DESIGN.md, the Seven Tones Rule). An unfamiliar value is shown as the daemon sent it, in the mono face.
  */
 function SenderMark({ verdict }: { verdict: string }) {
   const said =
@@ -539,7 +537,7 @@ function ClassBadge({ triageClass }: { triageClass: string | null }) {
   );
 }
 
-// Warm the unfiltered queue when the sidebar link is hovered (#7).
+// Warm the unfiltered queue when the sidebar link is hovered.
 registerPrefetcher("/mail", (qc) =>
   qc.prefetchQuery({
     queryKey: keys.mail.queue(undefined),

@@ -22,18 +22,15 @@ pub(super) struct WorkflowSyncAnswer {
 /// Materialize a project's pinned workflows into a checkout somebody made by hand.
 ///
 /// **Which project is decided by the repository, not by the caller.** The checkout's git common
-/// directory (`git_exec::repo_key`) is compared against every rostered root's; the one that shares
-/// it is the project. A caller naming a project the repository does not match would be a caller
-/// able to put one project's workflow into another's checkout, so `project_id` is refused (400,
-/// `project_not_a_match`) unless it is one of the matches.
+/// directory (`git_exec::repo_key`) is compared against every rostered root's. A `project_id` the
+/// repository does not match is refused (400, `project_not_a_match`), so one project's workflow
+/// cannot be put into another's checkout.
 ///
-/// **More than one match is not guessed.** Two rostered projects can point at one repository, and
-/// the first row is not an answer: without a `project_id` the sync is refused with 409
-/// `ambiguous_project`, naming every candidate (id and root), and nothing is written.
+/// **More than one match is not guessed**: without a `project_id` the sync is refused with 409
+/// `ambiguous_project`, naming every candidate, and nothing is written.
 ///
-/// A worktree gets its own record under `~/.nucleos/projects/<id>/materialized/`, so a file edited
-/// in it is protected exactly as one edited in the main checkout; the main checkout itself, named
-/// here, uses the project's record.
+/// A worktree gets its own record under `~/.nucleos/projects/<id>/materialized/`; the main checkout
+/// uses the project's record.
 pub(super) async fn post_workflow_sync(
     State(state): State<AppState>,
     Json(body): Json<WorkflowSyncRequest>,
@@ -67,10 +64,8 @@ pub(super) async fn post_workflow_sync(
             .map_err(|detail| {
                 refusal_with_detail(StatusCode::UNPROCESSABLE_ENTITY, "not_a_checkout", detail)
             })?;
-        // Read before the roster, never after it. A repair writes the root and only then drops the
-        // lease, so a lease seen gone here means the roster read below has the new root. Read
-        // afterwards, a repair landing between the two looked like no repair at all, and the rows
-        // it had just replaced became a `no_project`.
+        // Read before the roster, never after it: a repair writes the root and only then drops the
+        // lease, so a lease seen gone here means the roster read below has the new root.
         let lease = super::projects::live_repair_wait(&state.pool)
             .await
             .map_err(|_| refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
@@ -193,10 +188,8 @@ pub(super) async fn post_workflow_sync(
 /// (`nucleos.integrationBranch`), where the `reference-transaction` hook reads which branch only the
 /// queue may move.
 ///
-/// **Fail-open, and only a branch that is known.** A sync that placed its files is not undone by a
-/// config write that failed, so every failure is a `warn!` and nothing more. A `Stale` or `Unknown`
-/// reading writes nothing: closing a branch is only right when it is the branch work actually lands
-/// on, and a wrong name would close the wrong one while leaving the real target open.
+/// **Fail-open, and only a branch that is known**: every failure is a `warn!`, and a `Stale` or
+/// `Unknown` reading writes nothing, since a wrong name would close the wrong branch.
 ///
 /// `integration_branch_reading` and not `integration_branch`: a sync must not pin the roster column
 /// as a side effect, for the reason that function's doc gives for a GET.

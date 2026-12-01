@@ -1,4 +1,4 @@
-//! Progress streaming of a running channel turn (the optimisation phase of the channel hub).
+//! Progress streaming of a running channel turn.
 //!
 //! While a turn runs, its ack message ("Working on it (turn N).") is edited, throttled, with the
 //! tail of the text the model has produced so far. When the turn ends the ack is edited once more

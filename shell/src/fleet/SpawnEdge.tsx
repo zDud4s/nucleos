@@ -7,7 +7,7 @@ export type FlowSpawn = Edge<{ childId: string }, "spawn">;
 /**
  * A curve from parent to child: dashed and animated while the child is busy, solid and quiet
  * after. The child's state is read here, from the store, so a state-only change redraws this edge
- * without touching the layout. An edge between harnesses looks like any other (spec §6).
+ * without touching the layout. An edge between harnesses looks like any other.
  */
 export function SpawnEdge({ id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data }: EdgeProps<FlowSpawn>) {
   const ui = useFleetUi();

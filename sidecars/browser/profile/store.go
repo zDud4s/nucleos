@@ -10,8 +10,8 @@ import (
 	"strings"
 )
 
-// Store is the profiles directory of spec §5.6, and the only thing in this process allowed to create
-// or remove one.
+// Store is the profiles directory, and the only thing in this process allowed to create or remove
+// one.
 //
 // Root is the "profiles" directory itself, not the install root — one level below launch.Install, so
 // that a bug in this package cannot reach the pinned Chromium next to it.
@@ -26,9 +26,8 @@ type Store struct {
 
 // Dir is where a profile lives.
 //
-// It validates first and checks the result afterwards. That is not belt-and-braces theatre: Validate
-// is a rule about IDs, and containment is a fact about paths. Keeping both means a future relaxation
-// of the rule — an ID format that allows a dot, say — cannot silently turn into an escape.
+// It validates first and checks the result afterwards: Validate is a rule about IDs, and containment
+// is a fact about paths, so a future relaxation of the rule cannot silently turn into an escape.
 func (s Store) Dir(ref Ref) (string, error) {
 	if s.Root == "" {
 		return "", errors.New("profile: no profiles directory configured")
@@ -62,10 +61,9 @@ func (s Store) Prepare(ref Ref) (string, error) {
 
 // Discard deletes an ephemeral profile, and refuses to delete anything else.
 //
-// The refusal is the point of the function. Spec §5.1 promises an ephemeral profile dies with its
-// run, so something has to delete a directory tree — and the same call with the wrong Kind would
-// delete every login the owner has made, with no undo and no backup behind it (§5.6 keeps profiles
-// out of backup.rs deliberately). A Kind check at the top is what stands between those two outcomes.
+// The refusal is the point of the function. An ephemeral profile dies with its run, so something has
+// to delete a directory tree, and the same call with the wrong Kind would delete every login the
+// owner has made, with no undo and no backup (profiles are kept out of backup.rs deliberately).
 func (s Store) Discard(ref Ref) error {
 	if ref.Persistent() {
 		return fmt.Errorf("%w: %s holds logins a person made", ErrPersistent, ref)
@@ -82,14 +80,11 @@ func (s Store) Discard(ref Ref) error {
 
 // Forget deletes a profile whatever its kind, and it is the ONLY way a project profile goes.
 //
-// Discard above refuses this on purpose, and the two functions exist as a pair rather than as one
-// with a flag: every routine caller — the end of a run, a pool releasing its last session, the
-// startup sweep — goes through Discard and cannot reach a person's logins by accident. This one is
-// reached from one place, spec §10's "Esquecer", where a person asked for it by name.
-//
-// It is the counterweight the whole design needs. A list that only grows by a human act would grow
-// for ever, and the thing given is a permanent right to load a host inside a profile holding live
-// session cookies. What is given has to be removable, in the same place and with the same certainty.
+// Discard above refuses this on purpose, and the two exist as a pair rather than one with a flag:
+// every routine caller (end of a run, a pool releasing its last session, the startup sweep) goes
+// through Discard and cannot reach a person's logins by accident. This one is reached only from
+// "Esquecer", where a person asked for it by name. It is the counterweight to the grants a person
+// gives, which must be removable with the same certainty.
 func (s Store) Forget(ref Ref) error {
 	dir, err := s.Dir(ref)
 	if err != nil {
@@ -101,9 +96,8 @@ func (s Store) Forget(ref Ref) error {
 	return nil
 }
 
-// Limits are spec §8's ceilings on the profiles directory. A zero field means no ceiling, which is
-// what a Store built without configuration gets: unbounded is the wrong default for a disk, but a
-// hard-coded number here would be a ceiling nobody chose and nobody could raise.
+// Limits are the ceilings on the profiles directory. A zero field means no ceiling, which is what a
+// Store built without configuration gets: a hard-coded number here would be a ceiling nobody chose.
 type Limits struct {
 	// MaxProjects caps persistent profiles. Ephemeral ones are not counted: they are bounded by the
 	// sweeper instead, and counting them would make a burst of runs look like too many projects.
@@ -122,14 +116,12 @@ var ErrDiskBudget = errors.New("profile: the profiles directory is over its disk
 
 // Admit decides whether a new profile may be created, and sweeps before it refuses.
 //
-// It runs only when the directory does not exist yet, and that is the honest scope: this checks the
-// COUNT of profiles against the space they take together. A single profile growing without end is a
-// different problem with a different answer — --disk-cache-size, applied per profile at launch — and
-// pretending one mechanism covers both would leave the expensive check running on every open while
-// still not catching the case it was supposed to.
+// It runs only when the directory does not exist yet: this checks the COUNT of profiles against the
+// space they take together. A single profile growing without end is covered by --disk-cache-size,
+// applied per profile at launch.
 //
-// Spec §8's order is kept: sweep first, refuse second. Refusing while a crashed run's leftovers are
-// still on disk would refuse for a reason that had already gone away.
+// Sweep first, refuse second: refusing while a crashed run's leftovers are still on disk would
+// refuse for a reason that had already gone away.
 func (s Store) Admit(ref Ref, limits Limits) error {
 	dir, err := s.Dir(ref)
 	if err != nil {
@@ -245,15 +237,10 @@ func (s Store) usage() (int64, error) {
 //
 // # Why it takes no list of live runs
 //
-// The obvious signature is SweepEphemeral(live map[string]bool), and it is wrong here. This process
-// is the only thing that creates ephemeral profiles and it holds no state across restarts (spec §4,
-// §9.1: the adapter is the parent, so its Chromes die with it). At the moment it starts, every
-// "run-*" directory on disk is therefore a leftover from a crash by construction — there is no live
-// run to protect, and a caller passing a list of them would be describing runs whose browsers no
-// longer exist.
-//
-// That is the §9.3 sweeper: it is what makes §5.1's promise true after a crash rather than only
-// during normal operation.
+// This process is the only thing that creates ephemeral profiles and it holds no state across
+// restarts (the adapter is the parent, so its Chromes die with it). At startup every "run-*"
+// directory on disk is therefore a leftover from a crash by construction. This sweeper is what makes
+// "ephemeral dies with its run" true after a crash, not only in normal operation.
 //
 // Failures are collected and the sweep continues. On Windows a profile whose browser is still being
 // reaped will refuse to delete, and stopping at the first one would leave the rest behind for a

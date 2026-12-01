@@ -47,11 +47,9 @@ impl Brain {
     /// An unreadable value reads as `Cloud`, matching the column default. A brain nobody can parse
     /// is a brain nobody chose, and the old path is the safe one to fall to.
     ///
-    /// `openrouter` is now one of the readable spellings: `core/migrations/0123_brain_openrouter.sql`
-    /// widened the CHECK constraint that used to admit only `cloud` and `local`, so a row can hold
-    /// it and this has to hand it back. Anything still unreadable — a typo, or a spelling from some
-    /// future fourth route this function does not know yet — keeps falling to `Cloud`, same as
-    /// before.
+    /// `openrouter` is a readable spelling (the CHECK constraint allows it), so this has to hand it
+    /// back. Anything else unreadable — a typo, or a future route this function does not know —
+    /// falls to `Cloud`.
     ///
     /// Not `std::str::FromStr`: that trait is for parsing that can fail, and this deliberately
     /// cannot. Naming it after the trait would promise an error case there is none of.
@@ -110,13 +108,11 @@ impl PermissionMode {
         }
     }
 
-    /// An unreadable value reads as `Auto`, which is what the row did before the column existed:
-    /// allow what the classifier recognises, ask about the rest.
+    /// An unreadable value reads as `Auto`: allow what the classifier recognises, ask about the
+    /// rest.
     ///
-    /// With `0129`'s CHECK in place only rows older than that migration can reach this fallback —
-    /// a write this application makes can no longer produce a spelling nobody parses. It is kept
-    /// anyway because falling to the behaviour a row already had is safe in this one direction and
-    /// costs a line.
+    /// With the column's CHECK in place only rows older than it can reach this fallback; it is kept
+    /// because falling to `Auto` is safe in this one direction and costs a line.
     ///
     /// Not `std::str::FromStr`, for the reason `Brain::from_wire` is not either: that trait is for
     /// parsing that can fail, and this deliberately cannot.
@@ -209,9 +205,8 @@ pub struct ChatSummary {
     /// Where this conversation's turns run, or `None` for the daemon's own directory.
     ///
     /// Set at creation for a conversation picked up from the editor, and by `set_cwd` for one that
-    /// is told afterwards which project it is about. It used to be the first of those alone, which
-    /// is why a conversation opened in the window could never have tools: `tool_policy_for` grants
-    /// them on a directory, and there was no way to give it one.
+    /// is told afterwards which project it is about. `tool_policy_for` grants tools only on a
+    /// directory, so a conversation without a cwd never has them.
     ///
     /// It travels to the list because the window has to show it: two conversations continued from
     /// two worktrees of the same repository are otherwise indistinguishable by anything a person
@@ -364,13 +359,9 @@ where
 /// and mean nothing apart: a row carrying one session's directory and another's id would resume a
 /// conversation somewhere it was never had, which the CLI does not refuse — it quietly starts a new
 /// session instead. Taking the pair as one value is what makes that pairing unable to be wrong.
-/// `#[cfg(test)]` because that is what it now is, and the compiler said so before anybody did.
 ///
-/// Production has exactly one caller and it names a rung, so the moment `create_chat` moved to
-/// `create_on` this became dead code outside the tests — 105 of which use it and mean `Auto`.
-/// Deleting it would have written that word 105 times; leaving it `pub` would have left a second
-/// door into the table, open, with nothing behind it. Naming it a test helper is the true statement
-/// of the two.
+/// Test-only: production names a rung and calls `create_on`. The ~105 test call sites mean `Auto`,
+/// and keeping this `pub` outside tests would leave a second door into the table.
 #[cfg(any(test, feature = "testkit"))]
 pub async fn create(
     pool: &SqlitePool,
@@ -387,15 +378,11 @@ pub async fn create(
 /// through every one of them would say the same thing a hundred times and bury the single caller
 /// that says something else. `create` delegating is that sentence written once.
 ///
-/// **Written INTO the row and not set afterwards, which is the whole point of this existing.** The
-/// front door already carries the model and the effort on its opening call, for the reason its own
-/// field documents -- there is nothing to PATCH until the call returns. Those two can be applied a
-/// step later and are: `create_chat` logs a failure and lets the conversation open on the
-/// configured model, because a preference that did not take is a preference, and the conversation
-/// is still usable. The rung cannot be treated that way. A `plan` that failed to write would open
-/// the conversation on `auto`, which is WIDER than what was asked for, and a permission that
-/// widens itself when a write fails is the one failure this feature must not have. `assistant.rs`
-/// refuses a whole turn over the same question -- see
+/// **Written INTO the row and not set afterwards.** The model and the effort are applied a step
+/// later, and `create_chat` only logs a failure there. The rung cannot be treated that way: a
+/// `plan` that failed to write would open the conversation on `auto`, which is WIDER than what was
+/// asked for, and a permission that widens itself when a write fails is the one failure this must
+/// not have. `assistant.rs` refuses a whole turn over the same question -- see
 /// `a_turn_whose_mode_could_not_be_recorded_is_refused_rather_than_widened` -- and this is the
 /// other half of it: born with the row, so there is no window in which the two disagree.
 pub async fn create_on(
@@ -486,12 +473,9 @@ pub struct Answering {
 
 /// Which model answers this conversation, and how hard it is asked to think.
 ///
-/// **Only tests call this**, and the `#[cfg(test)]` says so rather than letting the build carry a
-/// function nothing in it reaches. It used to be the turn path's own read; `answering` below took
-/// that over when the same query grew seven more columns, and every caller that mattered moved
-/// with it. What stayed behind is eight assertions in `http.rs` that are about these two columns
-/// and no others — `(Some("opus"), None)` is one thought, and the same eight reaching into an
-/// `Answering` for two of its nine fields is not.
+/// **Only tests call this.** The turn path reads through `answering` below. The `http.rs`
+/// assertions about these two columns read as one thought, `(Some("opus"), None)`, where reaching
+/// into an `Answering` for two of its nine fields would not.
 #[cfg(any(test, feature = "testkit"))]
 pub async fn model_of(
     pool: &SqlitePool,
@@ -508,10 +492,7 @@ pub async fn model_of(
 /// between. This runs before every single turn — the same reason `cwd_of` and `brain_of` give for
 /// reading with one query what could have been read with several.
 ///
-/// It grew out of `model_of`, which is now reached only from tests.
-///
-/// A row that is not there answers `Default` rather than failing — every conversation opened before
-/// these columns existed is in exactly that state, and it means what it always meant: the daemon's
+/// A row that is not there answers `Default` rather than failing, meaning: the daemon's
 /// configured model, at the CLI's own effort, reaching only its own directory, with no ceiling.
 /// The helpers a stored `agents` column names, as a list ordered by name.
 ///
@@ -910,9 +891,8 @@ pub async fn set_effort(
 
 /// Points a conversation at the project it is about.
 ///
-/// The second writer this column has ever had. The first is the pick-up, at creation, and until now
-/// it was the only one — so a conversation opened in the window had no directory and no way to be
-/// given one, which `tool_policy_for` reads as `McpOnly` for as long as it exists.
+/// The second writer of this column; the first is the pick-up, at creation. Without a directory
+/// `tool_policy_for` reads the conversation as `McpOnly`.
 ///
 /// The caller has already checked that this is a directory. Here it is a string going into a column,
 /// and a second check would be a second answer to a question the filesystem can change between them.
@@ -1208,8 +1188,8 @@ pub async fn opened_in(pool: &SqlitePool, chat_id: &str) -> sqlx::Result<Option<
 /// The app's conversations, most recently active first.
 ///
 /// The two correlated subqueries, and not a `LEFT JOIN` with aggregates: a chat with no turns yet is
-/// exactly the case this table was added for, and an inner join would hide it — reintroducing the
-/// old rule that a conversation is only real once it has answered.
+/// exactly the case this table exists for, and an inner join would hide it (a conversation must be
+/// real before it has answered).
 ///
 /// Ordered by `id` inside each subquery rather than by `created_at`, for the reason
 /// `get_assistant_chat` already gives: two turns of one conversation can share a timestamp to the
@@ -1335,8 +1315,7 @@ pub async fn get(pool: &SqlitePool, chat_id: &str) -> sqlx::Result<Option<ChatSu
 /// without the second, the
 /// sessions the daemon minted here would be missing from the answer this has always given.
 ///
-/// Archiving does not release one, which is the behaviour that was already there — the
-/// `assistant_sessions` row outlives the archive — and is stated the same way for both halves.
+/// Archiving does not release one: the `assistant_sessions` row outlives the archive.
 pub async fn picked_up(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar(
         "SELECT ide_session_id FROM chats WHERE ide_session_id IS NOT NULL
@@ -1351,7 +1330,7 @@ pub async fn picked_up(pool: &SqlitePool) -> sqlx::Result<Vec<String>> {
 ///
 /// The `None` is load-bearing and is why this returns an Option rather than defaulting to `Cloud`:
 /// `send_message` needs to tell "this chat chose cloud" apart from "nobody chose", because only the
-/// second falls through to the origin rule that has always been there.
+/// second falls through to the origin rule.
 pub async fn brain_of(pool: &SqlitePool, chat_id: &str) -> sqlx::Result<Option<Brain>> {
     let value: Option<String> =
         sqlx::query_scalar("SELECT brain FROM chats WHERE chat_id = ? AND archived_at IS NULL")
@@ -1985,11 +1964,10 @@ mod tests {
     /// A relay that landed counts twice over: as something waiting, and as something ANOTHER
     /// conversation put there.
     ///
-    /// The sidebar has one number, and until now a relay was indistinguishable from an answer to
-    /// something you asked. They are not the same event: one is your own conversation coming back
-    /// to you, the other is a different conversation pulling you into its subject. A single count
-    /// makes the second look like the first, which is exactly backwards — the one you did not
-    /// start is the one worth a second glance.
+    /// A relay and an answer to something you asked are different events: one is your own
+    /// conversation coming back to you, the other is a different conversation pulling you into its
+    /// subject. A single count makes the second look like the first, which is backwards — the one
+    /// you did not start is the one worth a second glance.
     ///
     /// A subset of `waiting` and not a separate axis: both are unseen settled turns, so a relay
     /// still being written is not yet something to come back to, for the same reason any other
@@ -2117,36 +2095,28 @@ mod tests {
         assert_eq!(brain_of(&pool, "-100200300").await.unwrap(), None);
     }
 
-    /// RED for the third route's read side. `from_wire` does not know `openrouter` yet — the
-    /// migration that lets a row carry the value does not exist either, so there is nothing for it
-    /// to read back today. This fails until both land, alongside `as_str` already naming the wire
-    /// spelling below.
+    /// `from_wire` reads the third route back from its wire spelling.
     #[test]
     fn from_wire_reads_the_third_brain_back_from_its_wire_spelling() {
         assert_eq!(Brain::from_wire("openrouter"), Brain::OpenRouter);
     }
 
-    /// Guards the existing behaviour while the enum grows: a value nobody can parse must keep
-    /// falling to `Cloud`, not to whichever variant was added most recently. Written now rather
-    /// than left implicit, so the day `from_wire` does learn `openrouter` this assertion is still
-    /// here to say a THIRD unreadable spelling still falls the same old way.
+    /// A value nobody can parse falls to `Cloud`, not to whichever variant was added most
+    /// recently.
     #[test]
     fn an_unreadable_brain_still_falls_to_cloud_as_the_enum_grows() {
         assert_eq!(Brain::from_wire("um valor qualquer"), Brain::Cloud);
     }
 
-    /// `as_str` has to name the third route on the wire before anything can even ATTEMPT to store
-    /// it — `create` and `set_brain` both bind this string straight into SQL, and the CHECK
-    /// constraint tests right below depend on it being the real spelling and not a placeholder.
+    /// `create` and `set_brain` bind `as_str` straight into SQL, and the CHECK constraint tests
+    /// below depend on it being the real spelling and not a placeholder.
     #[test]
     fn as_str_names_the_third_brain_openrouter_on_the_wire() {
         assert_eq!(Brain::OpenRouter.as_str(), "openrouter");
     }
 
-    /// The RED that matters: the enum can now NAME the third route, but the row still cannot HOLD
-    /// it. `0061_chats.sql`'s CHECK constraint only admits `cloud` and `local`, so `create` binds
-    /// `"openrouter"` and the INSERT is refused — the `.unwrap()` panics on that refusal. Writing
-    /// the migration is the next phase's job; this is what says the job is not done yet.
+    /// The row can HOLD the third route: the CHECK constraint must admit `openrouter`, or the
+    /// INSERT is refused and the `.unwrap()` panics.
     #[tokio::test]
     async fn a_chat_can_be_created_with_the_third_brain_and_read_back() {
         let pool = test_pool().await;
@@ -2201,9 +2171,6 @@ mod tests {
     /// replaced, so a filter reading only `assistant_sessions` puts the conversation's ORIGIN
     /// back on the list of things to pick up, and picking it up a second time puts two threads
     /// on one context.
-    ///
-    /// It used to happen on SIZE as well, which made this an every-long-conversation problem
-    /// rather than an occasional one. Rarer now, and no less wrong when it happens.
     #[tokio::test]
     async fn a_conversation_stays_picked_up_after_the_session_it_resumes_was_replaced() {
         let pool = test_pool().await;

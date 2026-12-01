@@ -4,10 +4,8 @@ use super::*;
 
 /// One turn's own numbers, out of a process that may answer more than once.
 ///
-/// `RunOutcome` describes a PROCESS — its exit code, its whole stdout, everything it spent. This
-/// describes one answer inside it, which is the unit a conversation is billed and recorded by. The
-/// two coincide exactly as long as a process serves one turn, and stop coinciding the moment one
-/// serves two.
+/// `RunOutcome` describes a PROCESS; this describes one answer inside it, the unit a conversation
+/// is billed and recorded by.
 // `cost_usd` is an `f64`, which is not `Eq`, for the reason `RunOutcome` gives above its own derive.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnOutcome {
@@ -15,20 +13,14 @@ pub struct TurnOutcome {
     /// What THIS turn added, never what the process has spent altogether.
     pub cost_usd: Option<f64>,
     pub usage: RunUsage,
-    /// Whether the CLI summarised its context while producing THIS turn.
-    ///
-    /// Per turn and not per process, like the cost above and for the same reason: a process that
-    /// serves six turns compacts during one of them, and a flag on the process would mark all six
-    /// as the turn where the conversation got shorter.
+    /// Whether the CLI summarised its context while producing THIS turn, not the process.
     pub compacted: bool,
 }
 
 /// What one line of a live process's stream means to whoever is recording turns.
 ///
-/// A process that serves one turn needs none of this — its stream IS the turn, and `RunOutcome`
-/// describes it. A process that serves several needs somebody to say where one answer ends and the
-/// next begins, because the CLI itself only says so in passing, with a `result` line that looks like
-/// any other line until it is parsed.
+/// A process serving several turns needs somebody to say where one answer ends: the CLI does so
+/// only with a `result` line that looks like any other until parsed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TurnEvent {
     /// One line belonging to the turn that has not ended yet.
@@ -39,17 +31,13 @@ pub enum TurnEvent {
 
 /// Splits one process's stdout into turns, a line at a time.
 ///
-/// It exists so the rule lives in one place that a test can reach without a subprocess: `execute`
-/// feeds it every line and reads back both what to forward and what the turn cost, and nothing else
-/// in the daemon has to know that a `result` is a boundary or that the cost on it is cumulative.
+/// Only this knows that a `result` is a boundary and that the cost on it is cumulative.
 pub struct TurnSplitter {
     pub(super) spent: f64,
     /// Belongs to the turn IN FLIGHT, and is cleared when that turn ends.
     ///
-    /// It is accumulated rather than read off the `result` line, because it is not on it: the CLI
-    /// decides to compact before it answers. Cleared at the boundary and not merely overwritten,
-    /// so a process serving six turns does not report the second one's compaction on the four
-    /// that follow it.
+    /// Accumulated, not read off the `result` line, because it is not on it. Cleared at the
+    /// boundary so a later turn does not inherit it.
     pub(super) compacted: bool,
 }
 
@@ -63,9 +51,8 @@ impl TurnSplitter {
 
     /// The events this line produces, in the order a consumer must see them.
     ///
-    /// A `result` line produces BOTH — it is the last line of the turn it ends, and it carries the
-    /// answer, so a consumer told the turn had ended before being given that line would close every
-    /// turn one line short of what it said.
+    /// A `result` line produces BOTH: it is the last line of the turn it ends, so the line is
+    /// delivered before the end.
     pub fn line(&mut self, line: String) -> Vec<TurnEvent> {
         self.compacted = compacted_from_line(&line, self.compacted);
         match turn_from_result(&line, self.spent) {
@@ -88,16 +75,10 @@ impl TurnSplitter {
 /// What one `result` line added, given what the process has already reported spending — and the new
 /// running total to carry into the next one. `None` for every line that does not end a turn.
 ///
-/// The two halves are read differently ON PURPOSE, and the reason is measured rather than assumed.
-/// Two turns fed down one stdin reported `total_cost_usd` 0.1046 and then 0.2024 — a running total
-/// over the process — while `num_turns` read 1 on both and `usage` described only the turn that had
-/// just ended. So the cost is differenced and nothing beside it is: differencing the counts would
-/// produce a negative number the first time a turn used fewer tokens than the one before it, and
-/// recording the cost verbatim would bill each turn for every turn that preceded it.
-///
-/// The session id is read here as well because a turn is where it becomes true: measured on the same
-/// two turns, a live process keeps ONE session across all of them, which is what lets a conversation
-/// still be resumed by it after the process is gone.
+/// Read differently on purpose: `total_cost_usd` is a running total over the process, so the cost
+/// is differenced, while `num_turns` and `usage` describe only the turn and are not (differencing
+/// counts could go negative). The session id is one for the whole live process, which is what lets
+/// a conversation resume by it afterwards.
 pub fn turn_from_result(line: &str, already_spent: f64) -> Option<(TurnOutcome, f64)> {
     let line = line.trim();
     let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
@@ -163,29 +144,10 @@ pub fn extract_usage(stdout: &str) -> RunUsage {
 
 /// PURE: what a stream that never reached a `result` still says it used.
 ///
-/// [`extract_usage`] reads the `result` event, and a headless run emits exactly one, at the very
-/// end. A run stopped before it — a turn ceiling, a progress deadline, a stream that broke — used to
-/// write NULL in every column, whatever it had burned: run 900463 was stopped at its ceiling after
-/// 125 responses and nearly ten million cache-read tokens, and recorded none of them.
-///
-/// Every `assistant` event carries its message's `usage`, and three of its fields are exact,
-/// because the input side is settled before the model writes a word. Summed once per message — the
-/// blocks of one message repeat the same figures, so summing events would count an answer once per
-/// block — they matched the `result` of run 900473 to the token: 28 input, 1,023,866 cache read,
-/// 68,996 cache creation.
-///
-/// `output_tokens` is not one of them and stays `None`. The figure on an `assistant` event is a
-/// count taken while the message was still being written: the same run's messages summed to 40
-/// against a `result` of 8,124. Written down, that would read as measured and be wrong by two
-/// orders of magnitude; unknown is the honest value, as it is everywhere else in [`RunUsage`].
-///
-/// `num_turns` is counted by the same [`TurnCounter`] the ceiling reads, so a run stopped at its
-/// ceiling records the number that stopped it. It is not the CLI's own `num_turns`, which counts
-/// something else (16 against 14 messages on 900473) and never arrived here anyway.
-///
-/// And no cost. Nothing here prices tokens, and the budget already charges a run with no cost by
-/// how long it ran (`budget::compute_spend`); a figure built from the input side alone would
-/// displace that estimate with a smaller one.
+/// Sums the input-side figures once per `assistant` message (its blocks repeat them); those are
+/// exact. `output_tokens` stays `None`: on an `assistant` event it is taken mid-write and far too
+/// small. `num_turns` is counted by the same [`TurnCounter`] the ceiling reads. No cost: the budget
+/// already charges a run with none by how long it ran (`budget::compute_spend`).
 pub fn usage_without_a_result(stdout: &str) -> RunUsage {
     let mut turns = TurnCounter::default();
     let mut usage = RunUsage::default();

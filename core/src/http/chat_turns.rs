@@ -9,41 +9,26 @@ pub(super) fn routes() -> Router<AppState> {
             post(post_assistant_message)
                 .layer(axum::middleware::from_fn(super::idempotency::guard)),
         )
-        // Answering a question a turn is being held on. Under `assistant` and not under `hooks`
-        // because this is the person speaking, not the CLI: the hook's own half carries a run's key
-        // and lives beside the gate.
+        // The person answering a held turn's question, so under `assistant`, not `hooks`; the
+        // hook's own half carries a run's key and lives beside the gate.
         .route("/assistant/asks/{ask_id}", post(post_ask_answer))
-        // What one turn's tools actually answered. Its own route, and a segment deeper than the
-        // turn, because the answers are large and the transcript is polled: see `ToolCall::result`
-        // for why they are stripped from the turn list and fetched only when somebody opens one.
+        // What one turn's tools answered: large, so fetched on demand (see `ToolCall::result`).
         .route("/assistant/turns/{turn_id}/tools", get(get_turn_tools))
-        // Stop on a chat turn: an interrupt that keeps the process and the session, falling back to
-        // the kill `/runs/{id}/cancel` performs. A route of the chat's own so that route stays as it
-        // is for Kill and for every other kind of run.
+        // Interrupt that keeps the process and session, falling back to the kill `/runs/{id}/cancel`
+        // performs; separate so that route stays as it is for every other kind of run.
         .route("/assistant/turns/{turn_id}/stop", post(post_stop_turn))
-        // Finding a sentence rather than a conversation. The window's own palette matches titles,
-        // which is the right first answer and a useless second one: what people come back for is
-        // something that was SAID, and a title is a summary written by a model.
+        // Searches what was SAID; the window's palette matches only titles.
         .route("/assistant/search", get(search_assistant))
-        // `{chat_id}` is the DESTINATION, matching every sibling route above: this acts on the
-        // conversation named in the URL, the same way `/seen` marks it read and `/title` renames
-        // it — here, the act is handing it a message. The sender is never in the URL or the body;
-        // `relay_send_to_chat` reads it off `RUN_ID_HEADER`, which only the run itself can have set
-        // (`daemon_client::send_to_chat`'s own doc says why that is trustworthy), so a caller
-        // cannot name a conversation to relay FROM any more than `POST /assistant/message` lets one
-        // name who is typing.
+        // `{chat_id}` is the DESTINATION. The sender is never in the URL or body:
+        // `relay_send_to_chat` reads it off `RUN_ID_HEADER`, which only the run itself can set (see
+        // `daemon_client::send_to_chat`), so a caller cannot name a conversation to relay FROM.
         .route("/assistant/chats/{chat_id}/relay", post(relay_send_to_chat))
         // Send now: text written into the turn that is running. See `assistant::say_now`.
         .route("/assistant/chats/{chat_id}/say-now", post(post_say_now))
-        // The same hop, asked for by the person instead of by the model. A route of its own and not
-        // a flag on the one above, because the two differ in the one thing that matters: where the
-        // sending turn's identity comes from. `/relay` reads it off a header this process wrote
-        // into a run's environment; this reads it off a body, because a person at a window is not
-        // a run and has no such header to send.
+        // The same hop asked for by the person. Separate from `/relay` because the sending turn's
+        // identity comes from the body: a person at a window has no run header.
         .route("/assistant/chats/{chat_id}/forward", post(forward_to_chat))
-        // The path a relayed turn travelled, asked for rather than carried. A segment deeper than
-        // the transcript because it is about ONE turn, and off the transcript because it is read
-        // when somebody hovers — not every second and a half, which is what the transcript costs.
+        // The path a relayed turn travelled, read on hover and not carried on the transcript.
         .route(
             "/assistant/chats/{chat_id}/turns/{turn_id}/chain",
             get(get_relay_chain),
@@ -60,10 +45,9 @@ pub(super) fn routes() -> Router<AppState> {
             "/assistant/chats/{chat_id}/link",
             get(get_chat_link).post(post_chat_link),
         )
-        // A turn in flight, as words. The literal is a segment deeper than `{turn_id}` above, so
-        // the two cannot shadow each other whatever a turn id looks like.
+        // A turn in flight, as words. The literal segment keeps it from shadowing `{turn_id}` routes.
         .route("/assistant/{turn_id}/live", get(get_assistant_live))
-        // The same state as a push stream. A literal deeper than `/live`, so it cannot shadow it.
+        // The same state as a push stream.
         .route(
             "/assistant/{turn_id}/live/stream",
             get(get_assistant_live_stream),
@@ -74,20 +58,17 @@ pub(super) fn routes() -> Router<AppState> {
 pub(super) struct AssistantMessageRequest {
     pub(super) chat_id: String,
     pub(super) text: String,
-    /// Which client is asking, so the daemon routes the turn without inferring it from the shape of
-    /// `chat_id`. Absent means the shell, which is what every caller written before this field
-    /// existed means too.
+    /// Which client is asking, so the turn is routed without inferring it from `chat_id`'s shape.
+    /// Absent means the shell.
     #[serde(default)]
     pub(super) origin: Option<String>,
     /// Whether this caller would rather wait than be refused while a turn is already running.
     ///
-    /// Opted into, never assumed. The Telegram sidecar gives up on a turn after a timeout and would
-    /// rather be told no than be answered ten minutes late into a conversation that has moved on;
-    /// the window in front of a person would rather keep the words. Absent means refuse, which is
-    /// what every caller written before this field existed expects.
+    /// Opt-in: the Telegram sidecar prefers a refusal to a late answer, a person's window prefers to
+    /// keep the words. Absent means refuse.
     #[serde(default)]
     pub(super) wait_if_busy: bool,
-    /// The pictures attached to this message. Empty for every caller that attaches none.
+    /// The pictures attached to this message.
     #[serde(default)]
     pub(super) images: Vec<ImageIn>,
 }
@@ -103,17 +84,13 @@ pub(super) async fn post_assistant_message(
     State(state): State<AppState>,
     Json(body): Json<AssistantMessageRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    // Uncancellable for the same reason `create_run` is: `send_message` writes the turn's `running`
-    // row and only then spawns the task that will finish it. A client that disconnects mid-request
-    // drops this future exactly the way `abort()` drops a run's, and a drop landing between those
-    // two leaves a `running` assistant row with no task and no abort handle — `/assistant/{id}`
-    // reports it running forever and `/cancel` answers 404. The Telegram sidecar is the caller, and
-    // it gives up on a turn after a timeout, so the disconnect is routine rather than theoretical.
+    // Uncancellable as `create_run` is: `send_message` writes the turn's `running` row and only then
+    // spawns its task. A client disconnect dropping this future between the two would leave a
+    // `running` row with no task or abort handle, reported running forever with `/cancel` 404.
     let wait = body.wait_if_busy;
     let outcome = uncancellable(async move {
         let origin = crate::assistant::Origin::from_wire(body.origin.as_deref());
-        // The window's shape becomes the runner's here, at the edge, so nothing inside the daemon
-        // has to know what a request body looks like.
+        // The request shape becomes the runner's here, at the edge.
         let images: Vec<crate::execution::runner::Attachment> = body
             .images
             .into_iter()
@@ -145,32 +122,23 @@ pub(super) async fn post_assistant_message(
         Ok(crate::assistant::Sent::Turn(turn_id)) => {
             Ok(Json(serde_json::json!({ "turn_id": turn_id })))
         }
-        // Not a turn id and not a refusal: the words were kept and will be sent without anybody
-        // pressing anything again. `queued` rather than a null id, because a caller has something
-        // different to do about each and a null says neither.
+        // Words kept and sent later with no further gesture; `queued`, not a null id.
         Ok(crate::assistant::Sent::Queued) => Ok(Json(serde_json::json!({ "queued": true }))),
-        // Clears by waiting, which is what makes it the one refusal here that needs no gesture from
-        // anybody — and what makes it dangerous to confuse with the one below.
+        // Clears by waiting, so no gesture is needed (unlike the refusals below).
         Err(msg) if msg == crate::assistant::TURN_IN_PROGRESS => {
             Err(refusal(StatusCode::CONFLICT, "turn_in_progress"))
         }
-        // Not a 500: nothing broke. The conversation asked to be answered on this machine and this
-        // machine has nothing that can — a fact about how it is configured, which the caller can
-        // act on by choosing the other model. A 500 would send them looking for a crash.
+        // Not a 500: nothing broke. This machine has no local model, which the caller can act on by
+        // choosing the other model.
         Err(msg) if msg == crate::assistant::NO_LOCAL_MODEL => {
             Err(refusal(StatusCode::SERVICE_UNAVAILABLE, "no_local_model"))
         }
-        // The hosted route's twin of the arm above, 503 for the same reason and with a slug of
-        // its own: both say "this machine cannot answer that", and what to DO about each is
-        // different — one is fixed by installing a model, this one by naming one in the config.
+        // The hosted twin: fixed by naming a model in the config rather than installing one.
         Err(msg) if msg == crate::assistant::NO_HOSTED_MODEL => {
             Err(refusal(StatusCode::SERVICE_UNAVAILABLE, "no_hosted_model"))
         }
-        // Half-configured rather than unconfigured: a hosted model IS named, and the key needed
-        // to reach it is not stored. `assistants::Refusal` keeps these two apart deliberately —
-        // telling somebody "no model configured" when the model is configured points them at
-        // the wrong half of the setup — and folding them together here would undo that at the
-        // one place a person actually reads it.
+        // A hosted model IS named but its key is not stored; `assistants::Refusal` keeps this apart
+        // from "no model configured" and so must this.
         Err(msg) if msg == crate::assistants::HOSTED_KEY_MISSING => Err(refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             "no_openrouter_key",
@@ -179,9 +147,8 @@ pub(super) async fn post_assistant_message(
         Err(msg) if msg == crate::assistants::GEMINI_KEY_MISSING => {
             Err(refusal(StatusCode::SERVICE_UNAVAILABLE, "no_gemini_key"))
         }
-        // The pictures themselves were refused before anything was spent: too many, too big, not
-        // an image the model reads, or a model that reads none. Something the sender changes, so
-        // a 422 that names which, never a 500 that sends them looking for a crash.
+        // Pictures refused before anything was spent (count, size, type, or a model that reads
+        // none): the sender can change it, so a 422 naming which.
         Err(msg) if picture_refusal(&msg).is_some() => Err(refusal(
             StatusCode::UNPROCESSABLE_ENTITY,
             picture_refusal(&msg).unwrap_or("picture_refused"),
@@ -202,10 +169,8 @@ fn picture_refusal(msg: &str) -> Option<&'static str> {
     }
 }
 
-/// The body `POST /assistant/chats/{chat_id}/relay` takes — nothing more than what a model chose
-/// when it called `send_to_chat`. Everything else `relay::admit` needs to decide (who is asking,
-/// and from where) comes off the request's own context rather than off anything a body could say;
-/// see the route's own comment in `build_router` and `sending_run_id_of` below.
+/// The body `POST /assistant/chats/{chat_id}/relay` takes: only what the model chose. Who is asking
+/// comes off the request's context, never the body; see `sending_run_id_of`.
 #[derive(Deserialize)]
 pub(super) struct RelayMessageRequest {
     pub(super) text: String,
@@ -214,44 +179,29 @@ pub(super) struct RelayMessageRequest {
 /// The body `POST /assistant/chats/{chat_id}/forward` takes: which turn is being forwarded, and
 /// what to say.
 ///
-/// `text` rather than the turn's own words re-read here, so the window can offer them for editing
-/// before they travel. What a person forwards is what they chose to forward, and a route that
-/// re-read the turn would quietly send something other than what they saw in the box.
+/// `text` is sent as given, not re-read from the turn, so it is what the person saw and edited.
 ///
-/// `from_turn_id` is what makes this a relay rather than a plain message. `chat_relays` requires a
-/// `sending_run_id` and a turn IS a run, so forwarding one fits the table exactly — and, more to
-/// the point, `relay::chain_of` can then walk back through it, so a person's forward is bounded by
-/// the same cycle and depth rules a model's is. Sending free-standing text would have needed that
-/// column to become nullable, which in SQLite means rebuilding the table, and would have left the
-/// forwarded message outside every brake.
+/// `from_turn_id` makes this a relay: `chat_relays` requires a `sending_run_id` and a turn IS a
+/// run, so `relay::chain_of` can walk back through it and a person's forward obeys the same cycle
+/// and depth rules a model's does.
 #[derive(Deserialize)]
 pub(super) struct ForwardRequest {
     pub(super) from_turn_id: i64,
     pub(super) text: String,
 }
 
-/// Which conversation `run_id` is answering, and which client sent the message it is answering —
-/// the two facts `relay::admit` needs about the SENDER and takes as parameters rather than reading
-/// for itself.
+/// Which conversation `run_id` is answering, and which client sent the message it is answering:
+/// what `relay::admit` needs about the SENDER. One read, since both come off the same row.
 ///
-/// One read for both, because they come off the same row and a second query could only race the
-/// first. `hooks::chat_of_run` makes the chat half of this read for its own purpose and stays where
-/// it is: each caller of "which chat is this run in" has so far needed it alongside something
-/// different, and a shared home would be a dependency between them that does not otherwise exist.
+/// Two absences are kept apart:
 ///
-/// Two different absences, deliberately kept apart rather than folded into one `Option`:
+/// * no row, or no `chat_id`: `None`. The run cannot be attributed to a conversation.
+/// * a NULL `origin`: `Some((chat, None))`. Nothing recorded where the message came from, which
+///   reads as "unknown", never "shell".
 ///
-/// * no row, or a row with no `chat_id` — `None`. The header named a run this daemon cannot
-///   attribute to any conversation, so there is no `from_chat_id` to relay from.
-/// * a row whose `origin` is NULL — `Some((chat, None))`. The run exists and belongs to a
-///   conversation, but nothing recorded where its message came from. See 0119 for why that reads
-///   as "unknown" and never as "shell".
-///
-/// `Origin::from_wire` is deliberately NOT used on the value read back, and this is the one reader
-/// of the column that departs from it. That function resolves an unknown spelling to `Shell` —
-/// right for a client that said nothing, since a caller stating no origin is the old shell path —
-/// but here the same leniency would answer the very question this gate exists to ask. The two
-/// spellings are matched exactly; anything else is unknown, and unknown is refused.
+/// `Origin::from_wire` is deliberately NOT used on the value read back: it resolves an unknown
+/// spelling to `Shell`, a leniency that would defeat this gate. The spellings are matched exactly
+/// and anything else is unknown, and unknown is refused.
 pub(super) async fn sending_turn_of(
     pool: &sqlx::SqlitePool,
     run_id: i64,
@@ -265,7 +215,7 @@ pub(super) async fn sending_turn_of(
             .flatten();
     let (chat_id, origin) = row?;
     let origin = match origin.as_deref() {
-        // The bare legacy spelling (migration 0235 rewrites stored rows to `channel:telegram`).
+        // The bare legacy spelling (stored rows are rewritten to `channel:telegram`).
         Some("telegram") => Some(crate::assistant::Origin::Channel(
             crate::channels::registry::TELEGRAM.id,
         )),
@@ -286,13 +236,10 @@ pub(super) async fn sending_turn_of(
     Some((chat_id?, origin))
 }
 
-/// `relay::admit`'s six refusals, turned into a status and a body that names which one fired —
-/// see `Refusal`'s own doc for what each means. 409 for the five the gate actually DECIDED (the
-/// destination is gone or archived, the sender is remote, the chain refuses the hop, the chain has
-/// spent its ceiling, the owner is away): a caller can read the slug and know why, the same way `post_assistant_message` already
-/// answers 409 for a chat mid-turn. 500 for `Unreadable` alone, because that
-/// variant is not a decision about the relay — the gate could not read enough to make one — and
-/// there is nothing about THIS relay for a caller to act on differently next time.
+/// `relay::admit`'s refusals as a status and a body naming which one fired (see `Refusal`).
+/// 409 for the five the gate DECIDED (destination gone or archived, remote sender, chain refuses
+/// the hop, chain over its ceiling, owner away); 500 for `Unreadable` alone, which is not a decision
+/// about the relay.
 pub(super) fn relay_refusal_response(
     cause: crate::relay::Refusal,
 ) -> (StatusCode, Json<serde_json::Value>) {
@@ -312,10 +259,8 @@ pub(super) fn relay_refusal_response(
             Json(serde_json::json!({ "refusal": "relay_cycle", "at": at })),
         ),
         Refusal::Chain(Verdict::TooDeep) => refusal(StatusCode::CONFLICT, "relay_too_deep"),
-        // `admit` constructs `Refusal::Chain` only from a `Verdict` that is not `Ok` (see its own
-        // body: the `Ok` case falls through to the INSERT instead). Reached only if that invariant
-        // is ever broken elsewhere, and 500 is the honest answer to a refusal that cannot say what
-        // it is refusing.
+        // `admit` builds `Refusal::Chain` only from a non-`Ok` verdict; reached only if that
+        // invariant breaks, and 500 is right for a refusal that cannot say what it refuses.
         Refusal::Chain(Verdict::Ok) => refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         Refusal::ChainOverBudget {
             spent_usd,
@@ -336,12 +281,8 @@ pub(super) fn relay_refusal_response(
     }
 }
 
-/// `assistant::send_relayed_message`'s refusals, mapped the same way `post_assistant_message` above
-/// already maps `send_message_with`'s — the two share every constant because a relayed turn is
-/// refused by the same brakes an ordinary one is (a chat mid-turn, neither route configured, an
-/// OpenRouter key missing, the kill switch). Kept as its own small match rather than a shared function with that
-/// route's: the two bodies are one line apart today, and a shared helper here would be reaching
-/// into `post_assistant_message` for four string constants it would have imported anyway.
+/// `assistant::send_relayed_message`'s refusals, mapped as `post_assistant_message` maps
+/// `send_message_with`'s: a relayed turn is refused by the same brakes as an ordinary one.
 pub(super) fn relayed_send_refusal(msg: String) -> (StatusCode, Json<serde_json::Value>) {
     match msg {
         _ if msg == crate::assistant::TURN_IN_PROGRESS => {
@@ -363,40 +304,24 @@ pub(super) fn relayed_send_refusal(msg: String) -> (StatusCode, Json<serde_json:
     }
 }
 
-/// What `admit` and `send_relayed_or_queue` can come back with, folded into one type so the
-/// `uncancellable` block below has exactly one thing to return and the match after it is one
-/// decision per line rather than a chain of `if let`.
+/// What `admit` and `send_relayed_or_queue` can come back with, as one type.
 pub(super) enum RelayAttempt {
-    /// `sending_run_id` names no run this daemon can find a chat for — a header that parsed as a
-    /// number but not as a live run, which `relay::admit` has no way to be asked about since it
-    /// takes `from_chat_id` already resolved.
+    /// `sending_run_id` names no run this daemon can find a chat for.
     UnknownSender,
-    /// The sending run exists and records no origin. Its own refusal rather than folded into
-    /// `UnknownSender` above, because the two are different failures wearing similar words: that
-    /// one means the daemon cannot say WHICH conversation is asking, this one means it knows
-    /// exactly which and cannot say where that conversation's message came from. Collapsing them
-    /// would send an operator looking for a bad run id when the answer is a row that predates 0119.
-    ///
-    /// Refused rather than defaulted, which is that migration's whole argument: a run whose origin
-    /// nobody wrote down is not a run known to be safe, and `relay::admit`'s remote-origin brake is
-    /// worth exactly as much as the honesty of what is handed to it.
+    /// The sending run exists and records no origin. Distinct from `UnknownSender` (which
+    /// conversation is unknown vs where its message came from). Refused, not defaulted: an
+    /// unrecorded origin is not known to be safe, and `relay::admit`'s remote-origin brake is only
+    /// as honest as what it is handed.
     UnknownOrigin,
     Refused(crate::relay::Refusal),
     NotSent(String),
 }
 
 /// `POST /assistant/chats/{chat_id}/relay`. Sequences `relay::admit` and, if it grants the hop,
-/// `assistant::send_relayed_or_queue` with the id it wrote — and does nothing else: every refusal
-/// either of those two can produce is already argued in `relay.rs` and `assistant.rs`, and
-/// reproducing any part of that argument here would be a second copy of a decision that belongs in
-/// one place. What this function owns is entirely transport: reading who is asking off the request,
-/// and turning what comes back into a status and a body.
+/// `assistant::send_relayed_or_queue` with the id it wrote; this function is only transport.
 ///
-/// `send_relayed_or_queue` rather than `send_relayed_message` directly: `admit` grants the HOP, not
-/// a guarantee that the destination has a turn free the instant this handler runs, and calling the
-/// plain send here would answer `turn_in_progress` for exactly the case — a busy destination — that
-/// an ordinary message already has a door for. See that function's own doc for the rest of the
-/// argument, and `assistant::drain_queued` for what happens when the wait ends.
+/// `send_relayed_or_queue`, not `send_relayed_message`: `admit` grants the HOP, not a free
+/// destination, so a busy one is queued (see `assistant::drain_queued`) rather than refused.
 pub(super) async fn relay_send_to_chat(
     State(state): State<AppState>,
     Path(chat_id): Path<String>,
@@ -407,10 +332,8 @@ pub(super) async fn relay_send_to_chat(
         return Err(refusal(StatusCode::BAD_REQUEST, "missing_run_id"));
     };
 
-    // Uncancellable for the reason `post_assistant_message` is, above: `send_relayed_message`
-    // writes the new turn's `running` row and only then spawns the task that finishes it, and a
-    // client that disconnects mid-request must not be able to strand that row by dropping this
-    // future between the two.
+    // Uncancellable as `post_assistant_message` is: a disconnect must not strand the new turn's
+    // `running` row between its write and the task spawn.
     let outcome = uncancellable(async move {
         let Some((from_chat_id, sending_origin)) =
             sending_turn_of(&state.pool, sending_run_id).await
@@ -421,21 +344,12 @@ pub(super) async fn relay_send_to_chat(
             return Err(RelayAttempt::UnknownOrigin);
         };
 
-        // The two origins below are different facts and only look like one argument passed twice.
-        //
-        // `admit` is asked about the SENDER: where the message asking for this relay came from,
-        // read off `runs.origin` above rather than asserted here. That read is what makes
-        // `relay::Refusal::RemoteOrigin` reachable at all — before 0119 the column did not exist,
-        // this handler had nothing truer than `Origin::Shell` to pass, and the brake was live in
-        // its own unit tests and dead everywhere else.
-        //
-        // `send_relayed_or_queue` is told about the message being DELIVERED, and that one is
-        // `Origin::Shell` unconditionally. `Origin` names which client sent a message; this one was
-        // sent by another conversation through this daemon, which is the shell path by definition,
-        // and never Telegram — a Telegram sender does not get past the line above. It matters
-        // because the destination routes on it: `send_message_inner`'s `wants_local` falls back to
-        // the origin for a conversation with no brain of its own, so passing the sender's origin
-        // through would let one conversation decide which model answers in another.
+        // The two origins differ. `admit` is asked about the SENDER's origin, read off
+        // `runs.origin` above, which is what makes `relay::Refusal::RemoteOrigin` reachable.
+        // `send_relayed_or_queue` gets the DELIVERED message's origin, always `Origin::Shell`
+        // (sent by a conversation through this daemon): the destination routes on it
+        // (`send_message_inner`'s `wants_local`), so the sender's origin must not decide which
+        // model answers in another conversation.
         match crate::relay::admit(
             &state.pool,
             &from_chat_id,
@@ -467,9 +381,8 @@ pub(super) async fn relay_send_to_chat(
 
 /// What either relay route answers, once the attempt has resolved.
 ///
-/// Shared because the two differ only in who is asking — a run, through a header it cannot forge,
-/// or a person, through a body — and not at all in what a granted, queued, or refused hop means.
-/// Two copies of this match is two places for the queued case to be forgotten in.
+/// Shared: the routes differ only in who is asking (a run via a header it cannot forge, or a person
+/// via a body), not in what a granted, queued, or refused hop means.
 pub(super) fn relay_outcome_response(
     outcome: Result<crate::assistant::Sent, RelayAttempt>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -477,16 +390,10 @@ pub(super) fn relay_outcome_response(
         Ok(crate::assistant::Sent::Turn(turn_id)) => {
             Ok(Json(serde_json::json!({ "turn_id": turn_id })))
         }
-        // Not a turn id and not a refusal: `send_relayed_or_queue` found the destination mid-turn
-        // and kept the words rather than losing them — see that function's own doc for why a relay
-        // gets the same try-then-queue door an ordinary message already has. `queued` matches the
-        // field `post_assistant_message` answers with for the identical outcome, so a caller reading
-        // either route learns the same shape.
+        // The destination was mid-turn and the words were kept; same shape as `post_assistant_message`.
         Ok(crate::assistant::Sent::Queued) => Ok(Json(serde_json::json!({ "queued": true }))),
         Err(RelayAttempt::UnknownSender) => Err(refusal(StatusCode::BAD_REQUEST, "unknown_sender")),
-        // 409 and not the 400 above it. A missing run id is a malformed request and the caller can
-        // fix it; a run whose origin was never recorded is a well-formed request this daemon
-        // declines to certify, which is the shape every other refusal here answers 409 for.
+        // 409, not 400: a well-formed request this daemon declines to certify.
         Err(RelayAttempt::UnknownOrigin) => Err(refusal(StatusCode::CONFLICT, "unknown_origin")),
         Err(RelayAttempt::Refused(cause)) => Err(relay_refusal_response(cause)),
         Err(RelayAttempt::NotSent(msg)) => Err(relayed_send_refusal(msg)),
@@ -495,29 +402,19 @@ pub(super) fn relay_outcome_response(
 
 /// `POST /assistant/chats/{chat_id}/forward`. A person hands a turn to another conversation.
 ///
-/// `chat_id` is the DESTINATION, matching `/relay` beside it and every other
-/// `/assistant/chats/{id}/...` route on this server. The source is derived from the turn rather
-/// than stated, because a turn belongs to exactly one conversation and asking the caller to name it
-/// too would be inviting the two to disagree.
+/// `chat_id` is the DESTINATION; the source is derived from the turn, which belongs to exactly one
+/// conversation.
 ///
-/// **The gate is the same gate, and reads the same facts.** `relay::admit` is asked about the
-/// origin of the TURN being forwarded, not about the person doing the forwarding — so forwarding a
-/// turn that arrived from a remote channel is refused, exactly as a model relaying from one would be.
-/// Passing `Origin::Shell` here because a human is at the window was the alternative, and it would
-/// have been telling the gate something untrue about the turn in order to get a different answer.
-/// One rule, read one way, from one column.
-///
-/// What this does NOT do is give the person a way past the chain: `sending_run_id` is the forwarded
-/// turn, so `chain_of` walks straight through it, and a forward that would close a cycle or exceed
-/// `MAX_RELAY_DEPTH` is refused like any other hop.
+/// `relay::admit` is asked about the origin of the TURN being forwarded, not the person forwarding,
+/// so forwarding a turn that arrived from a remote channel is refused as a model's relay would be.
+/// There is no way past the chain: `sending_run_id` is the forwarded turn, so a forward closing a
+/// cycle or exceeding `MAX_RELAY_DEPTH` is refused like any other hop.
 pub(super) async fn forward_to_chat(
     State(state): State<AppState>,
     Path(chat_id): Path<String>,
     Json(body): Json<ForwardRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    // Uncancellable for the reason `relay_send_to_chat` is: the send writes a `running` row and
-    // only then spawns the task that finishes it, and a window that closes mid-request must not be
-    // able to strand that row between the two.
+    // Uncancellable as `relay_send_to_chat` is: a disconnect must not strand the `running` row.
     let outcome = uncancellable(async move {
         let Some((from_chat_id, sending_origin)) =
             sending_turn_of(&state.pool, body.from_turn_id).await
@@ -539,9 +436,7 @@ pub(super) async fn forward_to_chat(
         )
         .await
         {
-            // `Origin::Shell` on the delivery for the reason `/relay` gives: the message is
-            // arriving through this daemon, which is the shell path by definition, and the
-            // destination routes its own brain on that value.
+            // `Origin::Shell` on the delivery, as in `/relay`.
             Ok(relay_id) => crate::assistant::send_relayed_or_queue(
                 &state,
                 &chat_id,
@@ -564,24 +459,17 @@ pub(super) async fn forward_to_chat(
 #[derive(Serialize)]
 pub(super) struct ChainStep {
     pub(super) chat_id: String,
-    /// Null on a conversation nobody has named. It keeps its place in the path regardless — a
-    /// chain with a hole in it is a chain that lies about its own length.
+    /// Null on an unnamed conversation, which keeps its place in the path.
     pub(super) title: Option<String>,
 }
 
 /// `GET /assistant/chats/{chat_id}/turns/{turn_id}/chain`. Where a turn came from, all the way back.
 ///
-/// The transcript already names the conversation that handed a turn over, and with
-/// `MAX_RELAY_DEPTH` at three that is a different question from "where did this start". "B spoke to
-/// me" hides that A began it, and A is the conversation somebody actually typed into.
-///
 /// `relay::chain_of` does the walk; this adds only the names. A turn nothing relayed answers a
-/// chain of one — its own conversation — which is honest rather than empty: that IS its whole path.
+/// chain of one, its own conversation.
 ///
-/// The `chat_id` in the path is checked against the turn's own, and it is not a security boundary:
-/// the control token permits every route. It catches a window bug — a stale turn id from a
-/// conversation the person has navigated away from — which would otherwise answer with somebody
-/// else's path under the title of the chat on screen.
+/// The path's `chat_id` is checked against the turn's own. Not a security boundary (the control
+/// token permits every route): it catches a stale turn id from a conversation navigated away from.
 pub(super) async fn get_relay_chain(
     State(state): State<AppState>,
     Path((chat_id, turn_id)): Path<(String, i64)>,
@@ -598,9 +486,7 @@ pub(super) async fn get_relay_chain(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    // A walk that cannot complete is a 500 and not an empty chain, for the reason `chain_of`'s own
-    // doc gives: a short chain reads as a safe one, and answering a shortened path here would be
-    // the same lie in a place a person reads rather than a gate.
+    // A walk that cannot complete is a 500, not a shortened chain (which reads as a safe one).
     let chain = crate::relay::chain_of(&state.pool, turn_id)
         .await
         .map_err(|error| {
@@ -608,9 +494,7 @@ pub(super) async fn get_relay_chain(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    // One read for the names, not one per hop: the chain is at most `MAX_RELAY_DEPTH + 1` long, so
-    // the difference is small — but a loop of queries here would be the shape that stops being
-    // small the day somebody raises that constant.
+    // One read for the names, not one per hop.
     let mut named = Vec::with_capacity(chain.len());
     let mut titles = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
         "SELECT chat_id, title FROM chats WHERE chat_id IN (",
@@ -626,8 +510,7 @@ pub(super) async fn get_relay_chain(
         .await
         .unwrap_or_default();
     for step in chain {
-        // A conversation with no `chats` row at all reads as unnamed rather than dropping out. The
-        // walk found it, so it is part of the path whatever the `chats` table has to say.
+        // A conversation with no `chats` row reads as unnamed rather than dropping out.
         let title = rows
             .iter()
             .find(|(id, _)| *id == step)
@@ -649,9 +532,7 @@ pub(super) struct AskAnswer {
 
 /// Answers a tool call a conversation is being held on.
 ///
-/// 404 when there was nothing to answer, which covers both ways that happens: the window is a poll
-/// behind and the turn has moved on, or the question timed out while somebody was reading it. The
-/// same answer on purpose — the caller's next read tells them which.
+/// 404 when there was nothing to answer: the turn moved on, or the question timed out.
 pub(super) async fn post_ask_answer(
     Path(ask_id): Path<String>,
     Json(body): Json<AskAnswer>,
@@ -716,15 +597,11 @@ pub(super) async fn post_say_now(
 
 /// What one turn's tools answered.
 ///
-/// A route of its own rather than a wider transcript, and the reason is arithmetic. The
-/// transcript is polled at a live turn's cadence — about once a second while something is
-/// running — and a tool answer is capped at two thousand characters. Twenty calls in a turn and a
-/// hundred turns in a conversation is four megabytes on the wire every second, paid forever, for
-/// something almost nobody has open. So `get_assistant_chat` strips the answers and this hands
-/// them over for one turn, when somebody asks.
+/// Its own route because the answers are large and the transcript is polled: `get_assistant_chat`
+/// strips them and this returns them for one turn on request.
 ///
-/// `404` for a turn that is not an assistant turn of this daemon's: a job's run id must not open a
-/// door into the chat transcript by guessing a number.
+/// `404` for a turn that is not an assistant turn: a job's run id must not open the chat
+/// transcript by guessing a number.
 pub(super) async fn get_turn_tools(
     State(state): State<AppState>,
     Path(turn_id): Path<i64>,
@@ -741,9 +618,7 @@ pub(super) async fn get_turn_tools(
     let Some(tools_used) = stored else {
         return Err(StatusCode::NOT_FOUND);
     };
-    // A column that will not parse reads as an empty list, exactly as the transcript treats it: a
-    // turn recorded before the column existed acted on nothing as far as anything here can tell,
-    // and that is a true statement about what is known rather than an error.
+    // A column that will not parse reads as an empty list, as in the transcript.
     Ok(Json(TurnToolsOut {
         did: tools_used
             .as_deref()
@@ -760,10 +635,8 @@ pub(super) struct TurnToolsOut {
 
 /// How many hits a search comes back with.
 ///
-/// Small on purpose. This answers "where did we talk about that", and a person scanning for the
-/// conversation they half remember reads the first few and refines the words if none of them is
-/// it. Two hundred hits is not a better answer to that question; it is the same answer with the
-/// useful part further down.
+/// Small on purpose: a person scanning for a half-remembered conversation reads the first few and
+/// refines the words.
 pub(super) const SEARCH_HITS: i64 = 40;
 
 /// The longest search acted on. Longer than this is a paste, not a search.
@@ -787,11 +660,6 @@ pub(super) struct SearchHit {
     /// The turn it was said in, so the window can scroll to it rather than merely open the chat.
     pub(super) turn_id: i64,
     /// `asked` or `answered`: which half of the exchange matched.
-    ///
-    /// Worth saying, because the two are found for different reasons. Somebody looking for
-    /// something they asked is retracing their own steps; somebody looking for something the model
-    /// said is looking for an answer they were given. A list that merged the two would make the
-    /// second kind hunt through the first.
     pub(super) side: &'static str,
     /// The words around the hit, with an ellipsis on whichever side was cut.
     pub(super) excerpt: String,
@@ -811,24 +679,16 @@ pub(super) struct SearchRow {
 
 /// Something that was SAID, across every conversation this app is holding.
 ///
-/// The window's palette matches titles, which is the right first answer and a useless second one:
-/// a title is a summary a model wrote, and what somebody comes back for is a sentence — the name
-/// of a function, the error they pasted, the decision they want to quote.
+/// Archived conversations are left out, as `chats::list` leaves them out.
 ///
-/// Archived conversations are left out, for the same reason `chats::list` leaves them out: this
-/// answers "which of my conversations", and archiving one is saying it is not among them.
-///
-/// Case is folded the way SQLite folds it, which is ASCII only — `Parser` finds `parser`, and `Ç`
-/// does not find `ç`. Deliberately not worked around here: the excerpt below matches the same way
-/// the query does, so what is highlighted is always what was actually found. A search that folded
-/// more than the query did would point at a word the query never matched.
+/// Case is folded as SQLite folds it, ASCII only (`Parser` finds `parser`, `Ç` does not find `ç`).
+/// The excerpt folds the same way so what it shows is always what the query matched.
 pub(super) async fn search_assistant(
     State(state): State<AppState>,
     Query(query): Query<AssistantSearchQuery>,
 ) -> Json<Vec<SearchHit>> {
     let needle = query.q.trim();
-    // Nothing, rather than every turn in the database. An empty search is a box somebody has not
-    // finished typing in, and `%%` matches all of it.
+    // Nothing, rather than every turn: `%%` would match all of them.
     if needle.is_empty() || needle.chars().count() > SEARCH_QUERY_MAX {
         return Json(Vec::new());
     }
@@ -849,9 +709,7 @@ pub(super) async fn search_assistant(
     .fetch_all(&state.pool)
     .await
     .unwrap_or_else(|error| {
-        // Nothing found rather than a 500. A search that cannot run is a search with no results
-        // from where the person is standing, and a page that refuses to draw because a LIKE went
-        // wrong loses them the conversation they still have open.
+        // Nothing found rather than a 500.
         tracing::warn!(%error, "searching the conversations failed");
         Vec::new()
     });
@@ -859,9 +717,7 @@ pub(super) async fn search_assistant(
     Json(
         rows.into_iter()
             .map(|row| {
-                // The question first when it matched, because that is the half a person owns. Only
-                // one hit per turn either way: a turn where both halves mention the word is one
-                // exchange, and two rows for it would push a different conversation off the list.
+                // The question first when it matched; one hit per turn either way.
                 let (side, text) = if find_ascii_ci(&chars(&row.asked), &chars(needle)).is_some() {
                     ("asked", row.asked.as_str())
                 } else {
@@ -882,9 +738,7 @@ pub(super) async fn search_assistant(
 
 /// A `LIKE` pattern that matches this text and nothing cleverer.
 ///
-/// `%` and `_` are wildcards in `LIKE`, so a search for `budget_usd` would otherwise match
-/// `budgetXusd` — and, worse, a search for `%` would match every turn ever recorded. Escaped, with
-/// the escape character escaped first.
+/// `%` and `_` are `LIKE` wildcards, so they are escaped, with the escape character escaped first.
 pub(super) fn like_pattern(text: &str) -> String {
     let mut out = String::from("%");
     for ch in text.chars() {
@@ -899,8 +753,7 @@ pub(super) fn like_pattern(text: &str) -> String {
 
 /// Where `pin` first occurs in `hay`, folding case the way SQLite's `LIKE` does — ASCII only.
 ///
-/// Deliberately the same folding as the query, so the excerpt always contains the thing that was
-/// matched. See `search_assistant`.
+/// Deliberately the same folding as the query. See `search_assistant`.
 pub(super) fn find_ascii_ci(hay: &[char], pin: &[char]) -> Option<usize> {
     if pin.is_empty() || pin.len() > hay.len() {
         return None;
@@ -915,11 +768,8 @@ pub(super) fn find_ascii_ci(hay: &[char], pin: &[char]) -> Option<usize> {
 
 /// The words around a hit, with an ellipsis on whichever side was cut.
 ///
-/// Around it and not from the top: a match nine hundred characters into an answer is not visible
-/// in the first line of that answer, and a list of first lines is a list that does not show what
-/// it found. Falls back to the head of the text when the hit cannot be located — which is only
-/// reachable if the query and this disagree about folding, and the head of the text is at least
-/// true.
+/// Centred on the hit, not taken from the top. Falls back to the head of the text if the hit cannot
+/// be located (only if the query and this disagree about folding).
 pub(super) fn excerpt_of(text: &str, needle: &str) -> String {
     let hay = chars(text);
     let pin = chars(needle);
@@ -939,18 +789,14 @@ pub(super) fn excerpt_of(text: &str, needle: &str) -> String {
 
 /// A turn while it is still being written: what has been said, and what is being done.
 ///
-/// The distilling happens in `runner.rs` beside `extract_reply`, because knowing the CLI's stream
-/// format is that module's job — and this route exists rather than pointing the window at
-/// `/runs/{id}/tail` for the same reason: the tail is the raw stream, and a chat bubble is not the
-/// place to learn what a `content_block_delta` is.
+/// Distilled in `runner.rs` beside `extract_reply`, which owns the CLI's stream format; the raw
+/// stream is `/runs/{id}/tail`.
 ///
-/// Read from byte zero on every poll, not from a cursor. What comes back is not a chunk to append
-/// but the turn's whole state — text superseded by completed messages, a tool that has since
-/// returned — and that can only be recomputed from the beginning. A turn's stream is small; a job's
-/// is not, which is why `/runs/{id}/tail` keeps its cursor.
+/// Read from byte zero on every poll, not from a cursor: the result is the turn's whole state
+/// (superseded text, returned tools), recomputable only from the start.
 ///
-/// `204` when nothing is writing. That is the run having ended or this daemon never having started
-/// it, and it is emphatically not "the turn said nothing" — see `read_tail`.
+/// `204` when nothing is writing (run ended or never started here), not "the turn said nothing";
+/// see `read_tail`.
 pub(super) async fn get_assistant_live(
     State(state): State<AppState>,
     Path(turn_id): Path<i64>,
@@ -971,16 +817,13 @@ pub(super) fn tail_len(tails: &crate::state::RunTails, run_id: i64) -> Option<us
 /// `get_assistant_live` as a Server-Sent Events stream: one `live` event per change of the turn's
 /// distilled state, then an `end` event when the run stops being written.
 ///
-/// SSE rather than a socket because the traffic is one-way and plain HTTP, so the bearer token
-/// travels in the header like on every other route and never in a URL. The events carry the
-/// distilled [`crate::execution::runner::LiveTurn`], never the CLI's raw lines, for the reason given on
-/// `get_assistant_live`: a chat bubble is not the place to learn what a `content_block_delta` is.
+/// SSE because the traffic is one-way plain HTTP, so the bearer token travels in the header and
+/// never in a URL. Events carry the distilled [`crate::execution::runner::LiveTurn`], never raw
+/// CLI lines.
 ///
-/// The tail is polled every 100 ms rather than waited on, so the writers (`runner.rs`) stay as
-/// they are and nothing has to learn about subscribers. Only the length is read per tick. When it
-/// grew, each subscriber reads just the new bytes from its own cursor and feeds the complete lines
-/// to its own `LiveStream`, so a long turn costs what was added and not what was written; an event
-/// goes out only if the state differs from the last one sent.
+/// The tail is polled every 100 ms so the writers (`runner.rs`) know nothing of subscribers. Only
+/// the length is read per tick; on growth each subscriber reads the new bytes from its own cursor
+/// into its own `LiveStream`, and an event goes out only if the state differs from the last one.
 ///
 /// `204` when no tail exists, same as `/live`: the run ended or this daemon never started it.
 pub(super) async fn get_assistant_live_stream(
@@ -996,8 +839,7 @@ pub(super) async fn get_assistant_live_stream(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Where this subscriber has read to, what it has distilled so far, and the line the tail
-        // has begun and not yet ended. Per subscriber: each tick reads only what is new.
+        // Per subscriber: where it has read to, what it has distilled, and the unfinished line.
         let mut cursor = 0usize;
         let mut first = true;
         let mut distilled = crate::execution::runner::LiveStream::default();
@@ -1020,9 +862,8 @@ pub(super) async fn get_assistant_live_stream(
                         let line: String = pending.drain(..=newline).collect();
                         distilled.push_line(&line);
                     }
-                    // A last line that is already whole JSON counts before its newline arrives,
-                    // as it did when the stream was re-read from byte zero. Read on a copy, so
-                    // the line is not pushed twice once it ends.
+                    // A last line that is already whole JSON counts before its newline arrives;
+                    // read on a copy so it is not pushed twice once it ends.
                     let whole = serde_json::from_str::<serde_json::Value>(pending.trim()).is_ok();
                     let live = if whole {
                         let mut view = distilled.clone();
@@ -1527,7 +1368,7 @@ mod tests {
         .await
     }
 
-    /// E25: a Gemini-pinned chat with no Google key answers 503 `no_gemini_key` through the real
+    /// A Gemini-pinned chat with no Google key answers 503 `no_gemini_key` through the real
     /// route, even when an OpenRouter key is stored, and writes no run row.
     #[tokio::test]
     async fn a_keyless_gemini_chat_gets_a_503_through_the_route() {
@@ -2109,7 +1950,7 @@ mod tests {
         assert_eq!(ids(&none), vec![panel_only.clone()]);
     }
 
-    /// Spec §5 through the panel's own list: a child whose mother was archived is still listed,
+    /// Through the panel's own list: a child whose mother was archived is still listed,
     /// with no parent; a child that was itself archived is not.
     #[tokio::test]
     async fn get_browser_agents_keeps_a_child_whose_mother_was_archived_and_drops_an_archived_child()

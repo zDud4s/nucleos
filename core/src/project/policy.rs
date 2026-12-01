@@ -250,7 +250,7 @@ pub async fn declared_shell_rules(
             // The migration's `CHECK (verdict IN ('allow', 'deny'))` should make this arm
             // unreachable -- but "should" is not "cannot": schema drift, an out-of-band write, or a
             // future migration loosening the constraint could still put an unrecognised word here.
-            // Dropping the row, as this used to do, is the PERMISSIVE answer: it silently discards a
+            // Dropping the row is the PERMISSIVE answer: it silently discards a
             // row that might have been exactly the refusal somebody wrote down. This module's own
             // header says every read here fails toward refusal, so a prefix nobody can read the
             // verdict of is one this module DENIES, not one it forgets.
@@ -316,7 +316,7 @@ pub async fn shell_rules(pool: &SqlitePool, project_id: &str) -> Result<ShellRul
 /// Stores the FOLDED prefix, not the typed one, so that what is written is what will be enforced —
 /// see `fold_prefix`, and `fold_path_prefix` for why a path is folded by a different function that
 /// keeps its case. Folding only on the way out would work for the classifier and lie to everything
-/// else: the table, and the page a later chunk builds on it, would go on showing a `Remove-Item`
+/// else: the table, and any page built on it, would go on showing a `Remove-Item`
 /// that is in fact enforced as `remove-item`.
 ///
 /// **What was validated before a row got here depends on the verdict, and the asymmetry is the
@@ -1088,8 +1088,8 @@ mod tests {
         assert_eq!(rules.allow, vec!["bash scripts/gates.sh".to_owned()]);
         assert_eq!(rules.deny, vec!["git push".to_owned()]);
 
-        // And forgetting one takes only that one. `forget_shell_rule` has a production caller now
-        // (the DELETE route), so this call is no longer what keeps it alive -- it is here because
+        // And forgetting one takes only that one. `forget_shell_rule` has a production caller
+        // (the DELETE route); this call is here because
         // withdrawing exactly one rule and leaving the rest is the behaviour, and nothing else
         // asserts it.
         assert!(

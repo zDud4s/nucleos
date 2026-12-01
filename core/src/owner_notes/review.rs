@@ -6,7 +6,7 @@
 //! one message through the channel outbox, and a marker in `schema_meta` keeps it to one per week
 //! across restarts. The clock is always passed in, so the tests never wait for a Monday.
 //!
-//! Boundary (second-brain §5): this is the owner-notes module, so it may read `owner_notes*`. The
+//! Boundary: this is the owner-notes module, so it may read `owner_notes*`. The
 //! message goes to the owner's own channel and the text of a note is never logged.
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};

@@ -1,16 +1,13 @@
-//! What a tree node does all day in its own worktree and the classifier used to park, so that the
-//! node closed `blocked` and raised an owner decision for an ordinary workspace command. Every
-//! function here answers for `Unrecognized::TreeNode` only: none of it widens an interactive
-//! session, a conversation or a job that was not asked for.
+//! Ordinary workspace commands a tree node runs in its own worktree. Every function here answers
+//! for `Unrecognized::TreeNode` only: none of it widens an interactive session, a conversation or
+//! a job that was not asked for.
 //!
 //! Everything is PURE but for the reads `leaf_self_check_scripts_intact` and `main_checkout_of` do.
-//! The shapes are small and each one names what it admits; a form not recognised here falls
-//! through to the rest of the classifier, which parks it as it always did.
+//! A form not recognised here falls through to the rest of the classifier.
 //!
-//! - the broker and the invariant checker run from the worktree's OWN `scripts/` (the form the
-//!   main-checkout unwrap in `write_guards::heavy_wrapper_inner` refuses, because the run could
-//!   have rewritten the script). The intent of that refusal is kept by comparing the copy with the
-//!   main checkout's, byte for byte, exactly as the leaf self-check does;
+//! - the broker and the invariant checker run from the worktree's OWN `scripts/` (the form
+//!   `write_guards::heavy_wrapper_inner` refuses, because the run could have rewritten the
+//!   script), admitted only when the copy is byte-identical to the main checkout's;
 //! - a redirect whose target is a file the Write chain would accept;
 //! - `sed -i` with several plain scripts, and a `python` body that stays in the workspace;
 //! - `git fetch` of a named remote, which updates remote-tracking refs and nothing else;
@@ -97,8 +94,7 @@ pub(super) fn own_heavy_inner(segment: &str, cwd: Option<&Path>) -> Option<Strin
     if !plain || !only_simple_variables(options) {
         return None;
     }
-    // The broker is trusted to run commands, not another script of the workspace: the only python
-    // script it wraps is the invariant checker, judged on its own.
+    // The broker may not wrap another workspace script: only the invariant checker, judged itself.
     let wrapped = shell_words(inner);
     if let [program, script, ..] = wrapped.as_slice()
         && is_python(program)
@@ -110,10 +106,9 @@ pub(super) fn own_heavy_inner(segment: &str, cwd: Option<&Path>) -> Option<Strin
     leaf_self_check_scripts_intact(cwd, segment).then(|| inner.to_owned())
 }
 
-/// Whether `segment` is a python run of the worktree's own broker or invariant checker. A line that
-/// is one of those and was not admitted above (the copy differs from the main checkout's, or the
-/// options are not plain) must not fall back to the confinement rule, which sees a script inside
-/// the workspace.
+/// Whether `segment` is a python run of the worktree's own broker or invariant checker. One not
+/// admitted above (copy differs from the main checkout's, or options not plain) must not fall back
+/// to the confinement rule, which sees a script inside the workspace.
 pub(super) fn runs_own_script(segment: &str, cwd: Option<&Path>) -> bool {
     let Some(cwd) = cwd else {
         return false;
@@ -349,8 +344,8 @@ pub(super) fn edit_verdict(
                 Some(files) if files.iter().all(|path| write_target_ok(path, cwd, rules)) => {
                     Some(Segment::ReadLocal)
                 }
-                // An in-place edit that is not the plain shape must not fall back to the
-                // confinement rule, which reads `s/a/b/e` or `-f script` as a path inside.
+                // A non-plain in-place edit must not fall back to confinement, which reads
+                // `s/a/b/e` or `-f script` as a path inside.
                 _ if in_place => Some(refused()),
                 _ => None,
             }
@@ -527,7 +522,7 @@ const PYTHON_NODE_FORBIDDEN: &[&str] = &[
 
 /// Whether a python program's text keeps to the workspace: none of `PYTHON_NODE_FORBIDDEN`, and no
 /// quoted literal that is an absolute path, a home path or a drive path. What it opens relative to
-/// its working directory is the file-system fence's business, which is the point of admitting it.
+/// its working directory is left to the file-system fence.
 fn python_body_stays_inside(code: &str) -> bool {
     if code.trim().is_empty() || PYTHON_NODE_FORBIDDEN.iter().any(|word| code.contains(word)) {
         return false;
@@ -726,9 +721,8 @@ mod tests {
         ] {
             allowed(&tree, command);
         }
-        // `MayBeConfined` already allows any script that lies in the workspace (the confinement
-        // rule, unchanged), so only an interactive session is asked, and the helper's second
-        // verdict is not a fit here.
+        // `MayBeConfined` already allows any script in the workspace, so only an interactive
+        // session is asked.
         let (decision, class) = judge(
             &tree,
             "python scripts/heavy.py -- cargo fmt -p core",

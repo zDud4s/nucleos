@@ -15,7 +15,7 @@ pub struct SpanDayRow {
     pub rule_id: Option<String>,
     pub lever: Option<String>,
     pub confidence: String,
-    /// `main` or `other` (every `agent:*` / `bg:*` lane): only `main` is active time (spec §6.3).
+    /// `main` or `other` (every `agent:*` / `bg:*` lane): only `main` is active time.
     pub lane_class: String,
     pub ms: i64,
 }

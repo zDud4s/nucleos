@@ -1,14 +1,10 @@
-//! The `renumber-sequence` factory step (spec 2026-11-09 passos de integracao §4): files that carry a
-//! sequential number in their name (migrations, say) that a branch added with a number already taken
-//! are renumbered after the target's highest one, and the references to their old names are
-//! rewritten.
+//! The `renumber-sequence` factory step: files that carry a sequential number in their name
+//! (migrations, say) that a branch added with a number already taken are renumbered after the target's highest one, and the references to their old names are
+//! rewritten. Idempotent: a candidate that no longer exists under its old name is dropped.
 //!
 //! It knows nothing about SQL. It runs in the integration worktree on the merged tree, between the
 //! merge and the gate, and leaves its changes in the worktree for the engine (`steps.rs`) to commit.
 //!
-//! Idempotent: the candidates come from `base..merge` and so carry the names the branch gave them,
-//! but a second run finds the worktree already renamed, so a candidate that no longer exists is
-//! dropped and nothing is left to do.
 
 use super::*;
 use regex::Regex;

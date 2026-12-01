@@ -1,6 +1,6 @@
-//! Kill switch and budget announcements to the primary channel (Anexo B B.6.2-B.6.3, Anexo D
-//! D.12). A port of `KillChanged` and `BudgetChanged` from the Telegram notifier, with the last
-//! observed state kept in `channel_routing_state` instead of in the process. These alerts never
+//! Kill switch and budget announcements to the primary channel. A port of `KillChanged` and
+//! `BudgetChanged` from the Telegram notifier, with the last observed state kept in
+//! `channel_routing_state`. These alerts never
 //! consult the notification policy: the switch and the budget stay unsilenceable.
 
 use chrono::{DateTime, Utc};

@@ -1,13 +1,8 @@
 //! Database fixtures the test suite shares.
 //!
-//! It exists because of one gap: `sqlx::migrate!().run()` applies the whole chain against empty
-//! tables, so every `UPDATE` in every migration is unreachable by a suite that only ever builds a
-//! fresh database — delete one and nothing goes red. Stopping the chain part-way and putting rows
-//! in the gap is all it takes to reach them, and that is what these two functions are for.
-//!
-//! They were written in `vcs.rs` for migration `0049`, with a note asking that the second module
-//! to need them move them somewhere neutral rather than copy them. `0129`'s backfill is the second
-//! module; this is that somewhere.
+//! `sqlx::migrate!().run()` applies the whole chain against empty tables, so every `UPDATE` in a
+//! migration is unreachable by a suite that only builds a fresh database. Stopping the chain
+//! part-way and putting rows in the gap reaches them; that is what these functions are for.
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteOwnedBuf, SqlitePoolOptions};
 use tokio::sync::OnceCell;
@@ -19,12 +14,8 @@ static MIGRATED_SCHEMA: OnceCell<Vec<u8>> = OnceCell::const_new();
 /// The migrator runs once per machine and migration set, not once per test: the migrated image is
 /// kept in the temp directory (`schema_cache_path`) and every later caller, in this process or any
 /// other, deserializes a copy of it. Each caller receives a separate writable SQLite allocation,
-/// including its own copy of `_sqlx_migrations`.
-///
-/// Measured 2026-10-07 (nextest, full suite on master): a test that migrated its own database paid
-/// ~1.8 s before its first assertion — the median test took 1.93 s, one with no database 0.03-0.1 s,
-/// and the ~2,500 tests that migrate held ~40% of the suite's test time. The disk copy is what
-/// makes this pay under nextest, which runs every test in a process of its own.
+/// including its own copy of `_sqlx_migrations`. The disk copy is what makes this pay under
+/// nextest, which runs every test in a process of its own.
 pub async fn fresh_pool() -> sqlx::SqlitePool {
     let schema = MIGRATED_SCHEMA.get_or_init(cached_schema).await;
 
@@ -52,13 +43,10 @@ pub async fn fresh_pool() -> sqlx::SqlitePool {
 /// file of its own under the temp directory and opened like `storage::open` opens the real one —
 /// WAL, foreign keys on.
 ///
-/// Cost per call, before: a listing of the whole pool directory (every test is its own process
-/// under nextest, so the once-per-process sweep ran for each one), a 2 MB read of the template
-/// into memory, a 2 MB `fs::write`, and a file left behind for good (2866 of them, ~6 GB). After:
-/// one `stat` on a sweep stamp, a 16-byte read to vet the template, one `fs::copy`, and the
-/// database (+ `-wal`/`-shm`) removed when the pool is dropped. A leftover (a crash, or a Windows
-/// handle still closing) is swept by a later process once the stamp is an hour old, and that sweep
-/// looks at a bounded number of entries.
+/// Per call: one `stat` on a sweep stamp, a 16-byte read to vet the template, one `fs::copy`, and
+/// the database (+ `-wal`/`-shm`) removed when the pool is dropped. A leftover (a crash, or a
+/// Windows handle still closing) is swept by a later process once the stamp is an hour old, and
+/// that sweep looks at a bounded number of entries.
 pub async fn fresh_shared_pool() -> sqlx::SqlitePool {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -611,10 +599,9 @@ async fn apply_migrations(pool: &sqlx::SqlitePool, wanted: impl Fn(i64) -> bool)
 
 /// Two migrations with one version number break every database, fresh or not. sqlx keys a
 /// migration by its number alone: on an empty database the second insert into `_sqlx_migrations`
-/// hits the primary key and the run fails; on one that already applied either file, the other's
-/// checksum disagrees and startup stops with `VersionMismatch`. Git sees nothing wrong — the file
-/// names differ — so two branches cut from the same tip can each take "the next number" and both
-/// land. That is how two `0159_*` files reached master on 2026-10-04.
+/// hits the primary key; on one that already applied either file, the other's checksum disagrees
+/// and startup stops with `VersionMismatch`. Git sees nothing wrong — the file names differ — so
+/// two branches cut from the same tip can each take "the next number" and both land.
 #[test]
 fn no_two_migrations_share_a_version() {
     let mut seen = std::collections::BTreeMap::new();

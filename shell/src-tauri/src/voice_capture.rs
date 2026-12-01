@@ -4,8 +4,8 @@
 //! talks to the loopback daemon. It is split the same way they are: every rule is a pure function with
 //! a test, and the two commands at the bottom only string them together.
 //!
-//! The microphone stays in the webview (`dictation.rs` says why `cpal` cannot be linked here). What
-//! changed is what crosses the boundary: the webview hands over the raw 16 kHz mono 16-bit PCM it
+//! The microphone stays in the webview (`dictation.rs` says why `cpal` cannot be linked here).
+//! The webview hands over the raw 16 kHz mono 16-bit PCM it
 //! captured as the BODY of an IPC call (`voice_submit`), which Tauri carries as bytes rather than as a
 //! JSON array, and this process frames it as WAV, posts it, and delivers the answer. The limits come
 //! from the daemon (`GET /voice/config`), never from a constant here, so the two sides cannot drift.

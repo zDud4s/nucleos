@@ -1,6 +1,6 @@
-//! Parks the tree on a handoff chain that cannot go on (autonomy-trees spec B7).
+//! Parks the tree on a handoff chain that cannot go on.
 //!
-//! - A chain that reached `MAX_CONTINUATIONS` carries the B2 default "split the rest of the node
+//! - A chain that reached `MAX_CONTINUATIONS` carries the default "split the rest of the node
 //!   into new nodes" (declared through `auto_default`, applied by nobody yet).
 //! - A budget refusal carries none: budget questions always wait for the owner.
 //! - The question goes to the nearest ancestor of the handed-off node that tops a branch (or is

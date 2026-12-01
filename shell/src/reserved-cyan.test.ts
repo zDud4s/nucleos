@@ -43,7 +43,7 @@ const ALLOWED = new Map<string, { reason: string; only?: string }>([
   ["b2.css:.nav-item-active .nav-icon", { reason: "B2 rail's current row icon: where you are is identity" }],
   ["b2.css:.nav-item-active::before", { reason: "B2 rail's current row marker bar" }],
   ["contacts.css:.contacts-avatar", { reason: "the contact's initials disc, the owner's call on 2026-10-05" }],
-  // B2 sidebar, the owner's call on 2026-11-22: cyan is the theme's identity, so the
+  // Sidebar: cyan is the theme's identity, so the
   // current row (icon and edge) wear it. Still never a status colour.
   ["b2.css:.nav-item-active .nav-icon", { reason: "the rail's current row: identity", only: "var(--accent)" }],
   ["b2.css:.nav-item-active::before", { reason: "the rail's current-row edge: identity", only: "var(--accent)" }],
@@ -51,7 +51,7 @@ const ALLOWED = new Map<string, { reason: string; only?: string }>([
     "b2.css:.nav-switch-wordmark-os",
     { reason: "the wordmark's OS: identity, the owner's choice W2 on 2026-11-22", only: "var(--accent)" },
   ],
-  // Sidebar count badges, the owner's decision of 2026-11-27: the counts stay in the accent.
+  // Sidebar count badges: the counts stay in the accent.
   ["app.css:.app-notify-count", { reason: "sidebar count badge, owner's decision 2026-11-27" }],
   ["app.css:.nav-collapsed .app-notify-count", { reason: "collapsed sidebar count badge, owner's decision 2026-11-27" }],
   ["app.css:.nav-collapsed .nav-badge", { reason: "collapsed sidebar count badge, owner's decision 2026-11-27" }],
@@ -125,8 +125,7 @@ describe("Reserved Cyan", () => {
   it("stylesheets spend Signal Cyan only on links", () => {
     const violations: string[] = [];
     // tailwind.css declares the --color-accent aliases; the TSX audit covers what they enable.
-    // app.css is read: its "here" fill is quiet-form-only, while round 9 moved the
-    // label, glyph, and bar off the accent.
+  // app.css is read: its "here" fill is quiet-form-only; the label, glyph, and bar are off the accent.
     for (const file of cssFiles(shellSource)) {
       const text = readFileSync(file, "utf8");
       for (const hit of text.matchAll(CSS_ACCENT)) {

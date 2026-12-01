@@ -1,8 +1,8 @@
-//! Shape conformance (Anexo C, C.11): every fixture of the shared tree is run through the
+//! Shape conformance: every fixture of the shared tree is run through the
 //! core's strict decoders. Valid ones must decode and re-encode to their canonical form; invalid
 //! ones must fail with the code and pointer the index names. The Go side reads the same files;
 //! the `go` overlay of an index entry is none of the core's business and is ignored here.
-//! (The `scenario` entries belong to the capability scenarios of I2, not to this file.)
+//! (The `scenario` entries belong to the capability scenarios, not to this file.)
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -225,7 +225,7 @@ fn every_fixture_conforms() {
     );
 }
 
-// ---- by hand: the tables of C.4-C.9 that name their file -----------------------------------
+// ---- by hand: the tables that name their file ----------------------------------------------
 
 fn value_of(shape: &str, rel: &str) -> Value {
     decode_as(shape, &read(rel))
@@ -264,7 +264,7 @@ fn compat_of(rel: &str) -> bool {
 
 #[test]
 fn compatible_follows_the_hello_fixtures() {
-    // C.4: same major, and not newer than ours in the minor.
+    // Same major, and not newer than ours in the minor.
     assert!(compat_of("hello/telegram-full.json"));
     assert!(compat_of("hello/compat-patch.json"));
     assert!(!compat_of("hello/compat-newer-minor.json"));
@@ -282,7 +282,7 @@ fn minimal_hello_decodes_to_false_flags_and_empty_lists() {
 
 #[test]
 fn the_contract_version_error_equals_its_fixture() {
-    // C.5: the 409 the core answers a future-major adapter with.
+    // The 409 the core answers a future-major adapter with.
     let hello = decode::<HelloShape>(&read("hello/compat-future-major.json")).expect("decodes");
     let body = serde_json::to_value(ErrorResponse::contract_version(&hello)).expect("encodes");
     assert_eq!(body, read_json("errors/contract-version.json"));
@@ -315,7 +315,7 @@ fn error_fixtures_decode_as_error_responses() {
 
 #[test]
 fn conversation_keys_are_channel_colon_reference() {
-    // C.7: the key of message-full, and its parent.
+    // The key of message-full, and its parent.
     let event = value_of("event", "events/message-full.json");
     let conv = &event["conversation"];
     let key = ConversationKey::new("telegram", conv["ref"].as_str().expect("a ref"));
@@ -327,7 +327,6 @@ fn conversation_keys_are_channel_colon_reference() {
 
 #[test]
 fn ack_fixtures_carry_their_fields() {
-    // C.9
     let ok = decode::<AckShape>(&read("acks/ok.json")).expect("ok");
     assert_eq!(ok.platform_refs.len(), 2);
     assert_eq!(ok.ok, Some(true));
@@ -355,7 +354,7 @@ fn ack_fixtures_carry_their_fields() {
 
 #[test]
 fn outbox_fixtures_carry_their_buttons_and_silence() {
-    // C.8: send-full has a row of two buttons.
+    // send-full has a row of two buttons.
     let send = value_of("action", "outbox/send-full.json");
     assert_eq!(send["buttons"][0].as_array().map(Vec::len), Some(2));
     assert_eq!(send["silent"], true);

@@ -589,7 +589,6 @@ button.ws-lead-door:hover {
   text-underline-offset: 3px;
 }
 
-
 /* A row that opens its proof: a chevron that turns, not the browser's triangle. */
 .ws-disclosure > summary {
   display: flex;

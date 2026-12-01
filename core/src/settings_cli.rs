@@ -1,6 +1,6 @@
 //! `nucleos-core --settings-reset <scope>/<name>` and `nucleos-core --settings-rollback <scope>/<name> <version>`:
 //! the recovery door for a settings document that passes validation and still leaves the system unusable
-//! (a `gate_command` that breaks every run, say) - spec 2026-10-11 section 6.
+//! (a `gate_command` that breaks every run, say).
 //!
 //! Both open the database DIRECTLY, with the data directory the daemon would use (`data_dir::data_dir`, the
 //! resolution startup shares), and write through `settings::Settings` with `written_by = "cli"`, so the change

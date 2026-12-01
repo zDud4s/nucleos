@@ -1,5 +1,6 @@
 //! Creating a run row: the entry points for each kind of run, and `create_run_with`, which provisions it.
 
+use super::disk_room::no_room_on_disk;
 use super::resolution::settle_missing_target;
 use super::*;
 
@@ -25,10 +26,10 @@ fn self_check_inputs() -> SelfCheckInputs {
         return inputs;
     }
     SelfCheckInputs {
-        heavy: crate::tree_job::open::heavy_state_dir(),
+        heavy: crate::tree_job::self_check::heavy_state_dir(),
         data_dir: crate::daemon_client::data_dir(),
         dev: crate::tree_job::open::dev_home(),
-        td_root: crate::tree_job::open::heavy_td_root(),
+        td_root: crate::tree_job::self_check::heavy_td_root(),
     }
 }
 
@@ -43,10 +44,9 @@ pub async fn create_run_inner(
     create_run_inner_with_mcp_box(state, prompt, project_id, cwd, mode, steerable, false).await
 }
 
-/// Starts a run with a transient worktree MCP box rooted at the directory the CLI will enter.
-///
-/// This is deliberately separate from [`create_run_inner`]: ordinary runs retain their exact MCP
-/// shape, while tree-node launches opt into the node protocol's box.
+/// Starts a run with a transient worktree MCP box rooted at the directory the CLI will enter. This
+/// is deliberately separate from [`create_run_inner`]: ordinary runs retain their exact MCP shape,
+/// while tree-node launches opt into the node protocol's box.
 pub async fn create_run_with_worktree_box(
     state: &AppState,
     prompt: String,
@@ -92,11 +92,8 @@ async fn create_run_inner_with_mcp_box(
 }
 
 /// Starts the one run that is given its work already staged: a merge conflict, put there by the
-/// daemon, in a worktree born on the branch the merge was going into.
-///
-/// Shape and shared reasoning in [`NewRun::provisioned`]. Its "never steerable" holds here for one
-/// reason of its own besides: the work is a conflict the queue found, and text typed into it
-/// mid-flight would change what gets published with nothing recording the substitution.
+/// daemon, in a worktree born on the branch the merge was going into. Shape and shared reasoning in
+/// [`NewRun::provisioned`].
 pub async fn create_resolution_run(
     state: &AppState,
     prompt: String,
@@ -117,10 +114,7 @@ pub async fn create_resolution_run(
 }
 
 /// Starts the correction run the post-merge gate opens over a reverted merge, in a worktree born on
-/// the `fix/` branch prepared for it.
-///
-/// Shape and shared reasoning in [`NewRun::provisioned`]. Nothing is claimed on the way in: the
-/// caller (`verify_postgate_worker::open_corrections`) claims the branch before it asks.
+/// the `fix/` branch prepared for it. Shape and shared reasoning in [`NewRun::provisioned`].
 pub async fn create_correction_run(
     state: &AppState,
     prompt: String,
@@ -140,12 +134,8 @@ pub async fn create_correction_run(
     .await
 }
 
-/// Starts one node of a job inside that job's existing worktree.
-///
-/// Shape and shared reasoning in [`NewRun::provisioned`]. Its `mode = "worktree"` is deliberate
-/// rather than a mode of its own: `plan_only`, the tool policy, `max_attempts` and migration 0009's
-/// exclusivity index all branch on `mode`, and a fourth value would have to be excluded from each
-/// of them. Missing one would be silent.
+/// Starts one node of a job inside that job's existing worktree. Shape and shared reasoning in
+/// [`NewRun::provisioned`].
 pub async fn create_job_node_run(
     state: &AppState,
     prompt: String,
@@ -165,13 +155,8 @@ pub async fn create_job_node_run(
     .await
 }
 
-/// Starts one item of a job in a worktree of its own.
-///
-/// The sibling of [`create_job_node_run`], and everything said there about `mode` and about
-/// steering holds here word for word. What differs is the checkout: this one provisions its own,
-/// born on the tip of the job's branch, and pays a concurrency slot for it — which is what lets two
-/// items of one job be in flight at the same time without either building on the other's unmeasured
-/// work.
+/// Starts one item of a job in a worktree of its own. The sibling of [`create_job_node_run`], and
+/// everything said there about `mode` and about steering holds here word for word.
 pub async fn create_job_item_run(
     state: &AppState,
     prompt: String,
@@ -187,13 +172,9 @@ pub async fn create_job_item_run(
 }
 
 /// Starts one run of a tree job, inside the worktree `tree_job::open` already made for its branch.
-///
 /// A `mode = "worktree"` run like every other autonomous code run, so it is not launched in plan
-/// mode and is governed by the classifier where the project wires one. It is NOT a
-/// [`create_job_node_run`]: that writes `runs.job_id`, which the old job chain would then try to
-/// finalise. `project_root` is the project checkout (where settings are inherited from) and `tree`
-/// the worktree the CLI starts in. The box is the worktree box, so the agent has `node_close` and
-/// `tree_branch_start`.
+/// mode and is governed by the classifier where the project wires one. Unlike
+/// [`create_job_node_run`] it writes no `runs.job_id`, so the job chain never sees the run.
 pub async fn create_tree_node_run(
     state: &AppState,
     prompt: String,
@@ -233,12 +214,6 @@ pub async fn create_tree_node_run_resuming(
 }
 
 /// Everything a new run IS, apart from the daemon it is created in.
-///
-/// **One argument and not seven, and the lint that asked for this was right about more than
-/// counting.** Four of the callers below pass the same five values in the same order, three of
-/// them pass a literal `"worktree"`, `false`, and a `None` carrying six lines of explanation
-/// apiece — repeated verbatim, three times, because there was nowhere else to put it. A struct
-/// gives the shared shape a name ([`NewRun::provisioned`]) and the shared reasoning one home.
 pub(super) struct NewRun<'a> {
     pub(super) prompt: String,
     pub(super) project_id: Option<String>,
@@ -252,21 +227,19 @@ pub(super) struct NewRun<'a> {
     /// The CLI session this run continues headless (`-p --resume <id>`), or `None` for a fresh one.
     pub(super) resume_session_id: Option<String>,
     /// Built-in tools whose schemas this run's CLI may be started without: a daemon hint, not a
-    /// permission (`RunRequest::schema_diet`). Empty for every run but a tree leaf, which drops the
-    /// schemas it never calls.
+    /// permission (`RunRequest::schema_diet`).
     pub(super) schema_diet: Vec<String>,
     /// The tree root a tree node run belongs to. Carried here because the node's `run_id` column is
-    /// only written after this run has been spawned, so the spawn cannot find the node by run id.
-    /// `None` falls back to that lookup.
+    /// written only after the spawn; `None` falls back to looking the node up.
     pub(super) tree_root_id: Option<String>,
     /// The run is a tree LEAF (not an orchestrator or root): only a leaf self-checks, so only it is
     /// granted the self-check directories.
     pub(super) tree_leaf: bool,
-    /// The engine route a standalone run was asked for (`POST /runs` with a `phase` or `engine`).
-    /// A provisioned run's own launch wins over it; `None` routes as before.
+    /// The engine route a standalone run was asked for (`POST /runs` with a `phase` or `engine`); a
+    /// provisioned run's own launch wins over it, and `None` routes as before.
     pub(super) launch: Option<NodeLaunchRoute>,
-    /// The phase the run is born with (already validated by the caller). Written in the INSERT so
-    /// the hook gate's phase wall never sees the row without it.
+    /// The phase the run is born with (already validated by the caller), written in the INSERT so
+    /// the hook gate never sees the row without it.
     pub(super) phase: Option<String>,
 }
 
@@ -275,18 +248,10 @@ impl NewRun<'static> {
     /// conflict resolution. All three agree on every field but the provisioning, and the agreement
     /// is not a coincidence -- each one is the daemon acting on a plan it already holds.
     ///
-    /// `mode = "worktree"` and nothing else, like every other autonomous run that touches code: it
-    /// carries the tool policy, the gate, and migration 0009's exclusivity, none of which a fourth
-    /// mode would inherit.
-    ///
-    /// Never steerable. Each is one step of a plan already agreed, and text typed into it mid-flight
-    /// would change what that step does with nothing recording the substitution -- the queue would
-    /// still claim the item it was given. Steering belongs to a run somebody started and is watching.
-    ///
-    /// No rung asked for. These are started by the daemon rather than by a caller who could have an
-    /// opinion -- and the park is the RIGHT answer for them: `a_park_here_would_only_destroy`
-    /// already refuses the cases where it is not, on evidence, and a blanket rung here would take
-    /// that judgement away from it.
+    /// `mode = "worktree"` and nothing else: the tool policy, the gate and migration 0009's
+    /// exclusivity branch on `mode`, and a new mode would have to be excluded from each. Never
+    /// steerable: text typed into a step of an agreed plan would change it with nothing recording
+    /// the substitution. No rung asked for: the park is the right answer for daemon-started runs.
     pub(super) fn provisioned(
         prompt: String,
         project_id: String,
@@ -320,12 +285,10 @@ pub(super) async fn create_run_with(
 }
 
 /// Starts a standalone run that launches with no tools at all (`ToolPolicy::None`), whatever its
-/// mode would otherwise grant, and never steerable.
-///
-/// A new function beside `create_run_inner` rather than a parameter on it: every existing caller
-/// goes on getting the policy its mode implies. The policy lands in the same `tool_policy` that
-/// `spawn_run` turns into the CLI's own deny list, so the restriction is the CLI's refusal and not
-/// a hook's cooperation, and a handoff successor inherits it from the same value.
+/// mode would otherwise grant, and never steerable. A new function beside `create_run_inner` rather
+/// than a parameter on it: every existing caller goes on getting the policy its mode implies. The
+/// policy lands in `tool_policy`, which `spawn_run` turns into the CLI's own deny list, and a
+/// handoff successor inherits it.
 pub async fn create_no_tools_run(
     state: &AppState,
     prompt: String,
@@ -356,8 +319,8 @@ pub async fn create_no_tools_run(
     .await
 }
 
-/// D7: a backend that exists but cannot start refuses the run rather than starting it uncontained.
-/// `NoBackend` and `Off` both run as today; nothing in the daemon arms the sandbox yet.
+/// A sandbox backend that exists but cannot start refuses the run rather than starting it
+/// uncontained. `NoBackend` and `Off` both run as today.
 pub fn sandbox_gate(status: &crate::sandbox::SandboxStatus) -> Result<(), CreateRunError> {
     if status.refuses_runs() {
         return Err(CreateRunError::Invalid(
@@ -396,9 +359,8 @@ async fn create_run_with_policy(
         .as_ref()
         .and_then(Provisioning::launch)
         .or(requested_launch.as_ref());
-    // The daemon-wide brake on claude runs (plan-limit pause, hourly cap), asked before anything
-    // is claimed or written so a refusal consumes no attempt. The engine is only known to be Codex
-    // when the node pins it here; everything else is routed later and is counted as claude.
+    // The daemon-wide brake on claude runs (plan-limit pause, hourly cap), asked before anything is
+    // claimed or written so a refusal consumes no attempt.
     let engine = if launch
         .and_then(|launch| launch.pin.as_ref())
         .is_some_and(|pin| pin.runner == crate::models::route_advice::RunnerKind::Codex)
@@ -422,8 +384,7 @@ async fn create_run_with_policy(
     let correction = provisioning.as_ref().and_then(Provisioning::correction);
     let tree = provisioning.as_ref().and_then(Provisioning::tree);
     // The house rule, asked once: everything but a job node brings a checkout of its own, and
-    // therefore claims a slot, records a row and is charged disk for it. `None` — a standalone
-    // run — brings one too.
+    // therefore claims a slot, records a row and is charged disk for it.
     let owns_a_tree = provisioning.as_ref().is_none_or(Provisioning::owns_a_tree);
     let standalone = provisioning.is_none();
     if mode == "worktree" && (project_id.is_none() || cwd.is_none()) {
@@ -431,16 +392,9 @@ async fn create_run_with_policy(
             "worktree mode requires project_id and cwd (the project root)",
         ));
     }
-    // Spec §5.5 asked here, where the run is MADE, and not only where it is later spoken to.
     // `http::post_run_message` refuses these same runs and that refusal stays — but it is a second
-    // barrier, not the first one. A run that must never gain a second author should never be created
-    // able to hear one: the flag on the row is what decides the argument vector, so a `steerable`
-    // triage run would be launched with a stdin open to whatever else can reach this process,
-    // leaving the endpoint's refusal as the only thing between a stranger's words and a live
-    // session.
-    //
-    // Two questions, asked separately for the reason the endpoint asks them separately: where the
-    // run came from, and what it may touch. They coincide only while there is one toolless mode.
+    // barrier, not the first one: the flag on the row decides the argument vector, so a steerable
+    // toolless run would be launched with a stdin open to whatever can reach this process.
     if steerable
         && (mode == crate::integrations::email::TRIAGE_MODE
             || tool_policy_for_mode(mode) == crate::execution::runner::ToolPolicy::None)
@@ -458,12 +412,8 @@ async fn create_run_with_policy(
         && owns_a_tree
         && let Some(project) = project_id.as_deref()
     {
-        // Swept first, and this is where the staleness that matters gets paid off. A run's slot is
-        // given back by the sweep rather than at each ending — `runs` has ten places that write a
-        // terminal status and no funnel like `job::retire`, so threading a release through all ten
-        // is a coverage claim that would be wrong the first time an eleventh appears. The release is
-        // derived from liveness instead, which cannot drift; the one moment the derivation has to be
-        // current is the moment it refuses somebody, which is here.
+        // Swept first: a run's slot is given back by this sweep, derived from liveness, rather than
+        // at each of the many places that write a terminal status.
         let _ = crate::execution::concurrency::reconcile_orphaned_slots(&state.pool).await;
         match crate::execution::concurrency::room_for(&state.pool, project).await {
             Ok(Some(_)) => return Err(CreateRunError::Busy),
@@ -474,16 +424,10 @@ async fn create_run_with_policy(
 
     let now = chrono::Utc::now().to_rfc3339();
     let session_id = crate::auth::generate_uuid_v4();
-    // `permission_mode` binds NULL for every caller that says nothing, which is every caller
-    // that existed before the field did. `0129` documents NULL on this column as "no CLI turn
-    // wrote one", and that reading survives: a run that ASKS for a rung is a run somebody
-    // deliberately gave one to, and the hook tells the two apart by `Option`, not by spelling.
-    // Spec A D2: the project's judge setting is photographed onto the run, so a run's rules do
-    // not change halfway through, the reason `permission_mode` is a snapshot. Only for the two
-    // modes the judge serves; every other run reads `off`, which is what it is.
-    // Spec B D11: `judge_resolve` is photographed like `judge`, for the same reason, but only for
-    // worktree runs: the B never acts anywhere else (D2), and a snapshot it can never read would
-    // be a value that looks like a setting and means nothing.
+    // `permission_mode` binds NULL for every caller that says nothing, which is every caller that
+    // existed before the field did; NULL means "no CLI turn wrote one". The project's judge setting
+    // is photographed onto the run so its rules do not change halfway through: `judge` for the two
+    // modes the judge serves, `judge_resolve` for worktree runs only; every other run reads `off`.
     let inserted = sqlx::query(
         "INSERT INTO runs (project_id, cwd, prompt, status, mode, session_id, steerable,
                            permission_mode, account_choice, phase, judge, judge_resolve, created_at)
@@ -536,9 +480,7 @@ async fn create_run_with_policy(
         )
     });
     let mut gate_config = GateConfig::NotConfigured;
-    // The project's ceiling, when it names one. Only a worktree run reads it, because that is the
-    // only mode with a project to read the file for - and it is the mode all autonomous work runs
-    // in. Everything else keeps the house ceiling, which is what `None` means here.
+    // The project's ceiling, when it names one; `None` keeps the house ceiling.
     let mut max_turns: Option<i64> = None;
     let mut node_artifacts: Option<std::path::PathBuf> = None;
 
@@ -547,24 +489,12 @@ async fn create_run_with_policy(
         let worktree_project_id = project_id
             .as_deref()
             .expect("worktree project_id validated above");
-        // A job node is not gated here, because the job gates it. Two reasons, either of which is
-        // enough: `gate_after_each_item: false` is a knob the job honours and this path cannot see,
-        // and the plan and review nodes change nothing, so gating them spends a whole suite run to
-        // re-measure the tree the previous gate already measured. The verdict also belongs to the
-        // item it measured, which is a row this path has no access to.
-        // An ITEM is gated elsewhere too, and for a sharper reason than a node is. Its work is
-        // measured after it lands on the job's branch, by the gate the merge runs; gating it here as
-        // well would spend a second cold build to reach a verdict about a tree nobody merges from,
-        // and the two verdicts could disagree — the tree it built in is not the tree the job ships.
+        // A job node is not gated here, because the job gates it; an ITEM is measured by the gate
+        // the merge runs after it lands on the job's branch, so a second verdict here could
+        // disagree with it.
         let rules = crate::project::rules::autopilot(worktree_project_id);
-        // Read OUTSIDE the gate's branch below, deliberately. A node and an item are not gated
-        // here, but they are still runs of this project's work, and the ceiling is what stops one
-        // that will not finish - the case this key exists for is a job item, which reaches this
-        // function down the very arm that skips the gate.
-        //
-        // An unreadable file leaves this `None` and the run on the house ceiling rather than
-        // refusing: the gate below already turns that into `Unreadable`, which stops the run with a
-        // reason. A second refusal here would report the same fault as a different one.
+        // Read OUTSIDE the gate's branch below, deliberately: nodes and items are not gated here
+        // but still need the ceiling. An unreadable file leaves `None` (the gate reports it).
         max_turns = rules.as_ref().ok().and_then(|rules| rules.max_turns);
         // A tree run is not gated here either: the tree job runs its own gates per branch.
         gate_config = if node.is_some() || item.is_some() || tree.is_some() {
@@ -572,18 +502,16 @@ async fn create_run_with_policy(
         } else {
             GateConfig::of_project(worktree_project_id, project_root)
         };
-        // A job node inherits its job's worktree; only a standalone run provisions one. Skipping
-        // both the `create` and the `record` is what lets a sequence of nodes accumulate work on one
-        // tree — and it is why nothing here writes a `worktrees` row for a node: the job already
-        // owns one, and a second row for the same directory would give the GC two owners to reconcile.
+        // A job node inherits its job's worktree; only a standalone run provisions one. A node
+        // writes no `worktrees` row: the job already owns one, and a second would give the GC two
+        // owners.
         let info = match (&node, tree) {
             (Some(node), _) => crate::execution::worktree::WorktreeInfo {
                 path: std::path::PathBuf::from(&node.worktree_path),
                 branch: node.branch.clone(),
                 // `None`, and it costs nothing: the base belongs to the tree, the job's own
                 // `worktrees` row already carries it, and nothing below this arm records a row for
-                // a node. Re-reading HEAD here would give the commit the *previous* node stopped
-                // on, which is not where the tree was born.
+                // a node.
                 base_sha: None,
             },
             // The tree job opened this worktree and owns its bookkeeping; same reasoning as a node.
@@ -600,14 +528,8 @@ async fn create_run_with_policy(
                     None => crate::execution::worktree::Owner::Run(id),
                 };
 
-                // Anything that brings a tree claims a slot. A job node inherits its job's worktree,
-                // and its job's slot with it — charging the node a second one would have a five-item
-                // job refuse itself at the second item — and a node never reaches this arm.
-                //
-                // The table was swept before the row was inserted, at the pre-check above, so this
-                // is the authoritative answer against an already-current count. `claim` is
-                // idempotent per owner, which is what lets an item's retry ask again for the slot it
-                // is already holding instead of leaking a second one.
+                // Anything that brings a tree claims a slot (a node never reaches this arm). `claim`
+                // is idempotent per owner, so an item's retry reuses the slot it already holds.
                 match crate::execution::concurrency::claim(&state.pool, worktree_project_id, owner)
                     .await
                 {
@@ -631,14 +553,9 @@ async fn create_run_with_policy(
                 }
 
                 // Checked after the slot and before the tree, which is the only order that reports
-                // the two walls apart. A refusal here is not a failure: the disk is a condition of
-                // the machine, the same shape as a full project, and a batch that cannot have its
-                // third item should come out smaller rather than fail. It is not `Busy` either, and
-                // that half was learned the hard way — see `CreateRunError::NoRoomOnDisk`.
-                //
-                // Only for an item, and not because the others are cheaper. A standalone run and a
-                // resolution are asked for one at a time by a person or by the queue; items are
-                // asked for several at once, and each of them grows a `target/` of its own.
+                // the two walls apart. A refusal is not `Busy` (see `CreateRunError::NoRoomOnDisk`):
+                // a batch that cannot have its third item should come out smaller. Only items are
+                // checked, since they are asked for several at once and each grows its own `target/`.
                 if item.is_some()
                     && let Some(refusal) = no_room_on_disk(std::path::Path::new(project_root)).await
                 {
@@ -648,16 +565,14 @@ async fn create_run_with_policy(
 
                 // A resolution's tree is born on the merge's TARGET and an item's on the tip of its
                 // job's branch; everything else starts where the project stands.
-                // `worktree::create_at` carries why that is not a preference.
                 let base = resolution
                     .map(|it| it.target.as_str())
                     .or_else(|| item.map(|it| it.base.as_str()))
                     .or_else(|| correction.map(|it| it.base.as_str()));
                 // An item's name comes back, so its checkout and its branch may already be there —
                 // from the attempt this one is retrying, or from a crash between creating the tree
-                // and recording it. `adopt_or_create_at` is the difference between a retry that
-                // continues and an item that fails every thirty seconds for ever on a name only it
-                // can use.
+                // and recording it; `adopt_or_create_at` lets a retry continue instead of failing for
+                // ever on a name only it can use.
                 let created = match item {
                     Some(_) => {
                         crate::execution::worktree::adopt_or_create_at(
@@ -681,18 +596,10 @@ async fn create_run_with_policy(
                     Err(error) => {
                         // A resolution whose tree cannot be made counts an attempt toward
                         // `MAX_RESOLUTION_ATTEMPTS` but leaves the row unclaimed, so
-                        // `next_conflict` retries it on the next tick while attempts remain. A
-                        // transient failure (index.lock, a timeout) gets another go; a permanent
-                        // one (request 513, target branch `aut/integ` never existed) spends at most
-                        // the cap and then goes to a person through the conflict ticket, instead
-                        // of minting a failed run every minute for ever. Best effort: the run is
-                        // failing either way.
-                        //
-                        // A target that is positively absent is neither: no retry can make the
-                        // branch appear, and the cap above only bounds ONE request. The same merge
-                        // asked again arrives as a fresh row with fresh attempts, which is how 39
-                        // `invalid reference: aut/integ` failures piled up. So that case settles the
-                        // request, and every open twin of it, and nothing retries.
+                        // `next_conflict` retries it on the next tick while attempts remain, so a
+                        // permanent failure spends at most the cap and then goes to a person. A
+                        // target that is positively absent settles the request instead (a retry
+                        // cannot make the branch appear). Best effort: the run is failing anyway.
                         if let Some(resolution) = resolution
                             && settle_missing_target(
                                 state,
@@ -725,11 +632,8 @@ async fn create_run_with_policy(
                 }
             }
         };
-        // Every exit from here on has to leave a terminal status behind. Past the INSERT the row is
-        // `running` with no task and no abort handle: `/cancel` answers 404, the GC skips it, and
-        // it holds one of the project's concurrency slots for as long as it reads live, and
-        // `running` is reconciled only by a restart, which no sweep can help. The `create`
-        // branch above compensated; these two propagated with `?` and stranded the run.
+        // Every exit from here on has to leave a terminal status behind: past the INSERT the row is
+        // `running` with no task or handle, so `/cancel` answers 404 and it holds a slot.
         let worktree_path = info.path.to_string_lossy().into_owned();
         if owns_a_tree
             && let Err(error) = crate::execution::worktree::record(
@@ -756,8 +660,8 @@ async fn create_run_with_policy(
             return Err(CreateRunError::Db(error));
         }
         // The node's identity lands in the same write as its cwd so a row can never be `running`
-        // inside a job's worktree while claiming to belong to no job — which would make it invisible
-        // to the chain that has to finalise it.
+        // inside a job's worktree while claiming to belong to no job — which would make it
+        // invisible to the chain that has to finalise it.
         let cwd_update = match (&node, item) {
             (Some(node), _) => {
                 sqlx::query("UPDATE runs SET cwd = ?, job_id = ?, stage = ? WHERE id = ?")
@@ -765,10 +669,8 @@ async fn create_run_with_policy(
                     .bind(node.job_id)
                     .bind(node.stage.as_str())
             }
-            // The same write, plus the item. `item_id` lands here rather than in the INSERT for the
-            // reason the node's identity does: until the tree exists there is nothing for the row to
-            // claim, and a row that named an item before it had a checkout would be found by the
-            // chain that finalises items and pointed at a directory nobody made.
+            // The same write, plus the item: `item_id` lands here, not in the INSERT, so a row never
+            // names an item before it has a checkout.
             (None, Some(item)) => sqlx::query(
                 "UPDATE runs SET cwd = ?, job_id = ?, stage = ?, item_id = ? WHERE id = ?",
             )
@@ -792,9 +694,8 @@ async fn create_run_with_policy(
             return Err(CreateRunError::Db(error));
         }
         // The project's pinned workflow, into a tree this run brought — never into a job's tree a
-        // node inherits, which got it when the job opened it. Fail-soft and said out loud: see
-        // `workflow_materialize::into_worktree`. Before a resolution stages its conflict, so the
-        // resolver reads the same rules every other agent in this project does.
+        // node inherits, which got it when the job opened it. Fail-soft and said out loud; before a
+        // resolution stages its conflict, so the resolver reads the same rules as every other agent.
         if owns_a_tree {
             crate::workflows::materialize::into_worktree(
                 &state.pool,
@@ -807,16 +708,10 @@ async fn create_run_with_policy(
         }
         // A conflict's one attempt is claimed HERE: after the row exists, because the claim IS this
         // run's id, and before the agent does, because the whole point is that no second agent can
-        // ever be minted against the same escalation. Losing the compare-and-set means something
-        // else got there first, and the run is retired rather than allowed to become that second
-        // agent — the failure migration 0081 describes as exploding rather than degrading.
-        //
-        // Claimed BEFORE the conflict is staged, and the order is not arbitrary. Staging can fail
-        // for two reasons and both should spend the attempt: the merge came out clean, so there is
-        // nothing left to resolve, or it could not run at all, which a second attempt would hit
-        // identically. The reverse order fails much worse — a staged conflict whose claim was then
-        // lost leaves a worktree of real work behind while another agent is already editing the
-        // same two branches.
+        // ever be minted against the same escalation. Losing the compare-and-set retires the run.
+        // Claimed BEFORE the conflict is staged: staging can fail in ways that should spend the
+        // attempt, and the reverse order could leave a staged tree while another agent edits the
+        // same branches.
         if let Some(resolution) = resolution {
             match sqlx::query(
                 "UPDATE vcs_requests SET resolution_run_id = ?,
@@ -871,11 +766,9 @@ async fn create_run_with_policy(
                 return Err(CreateRunError::Worktree(error));
             }
         }
-        // The handoff directory, and the exclusion that keeps it out of both the preservation commit
-        // and anything a node commits itself. Prepared per node rather than once per job because a
-        // node is the thing that writes there, and a failure here has to stop this node rather than
-        // be discovered later as an empty plan — which §5.2 of the design maps to `failed` with no
-        // way of telling a planner that found nothing from a directory that was never created.
+        // The handoff directory, and the exclusion that keeps it out of both the preservation
+        // commit and anything a node commits itself. Prepared per node, and a failure stops this
+        // node rather than surfacing later as an empty plan.
         if node.is_some() {
             match crate::execution::worktree::prepare_artifacts(&info.path).await {
                 Ok(path) => node_artifacts = Some(path),
@@ -904,8 +797,8 @@ async fn create_run_with_policy(
         1
     };
     let daemon_token = mint_run_token(&state.pool, id).await;
-    // Falling back toward the CLI preserves the operator's pre-feature behavior when no local
-    // model is configured; that direction is the ship-dark guarantee.
+    // Falling back toward the CLI preserves the operator's pre-feature behavior when no local model
+    // is configured; that direction is the ship-dark guarantee.
     let runner = if mode == crate::integrations::email::TRIAGE_MODE {
         state
             .triage_runner
@@ -915,15 +808,7 @@ async fn create_run_with_policy(
         state.runner.clone()
     };
     // Answered before the call, because `spawn_cwd` is moved into it. `spawn_cwd` and not `cwd`:
-    // for a worktree run the CLI starts in the worktree provisioned above, and settings are read
-    // from where the process starts — asking the project root would answer about a directory this
-    // run never enters.
-    //
-    // A node pinned to Codex is behind the gate like any run; the sandbox the pin carries (derived
-    // from the agent's capabilities) stays on top of it as defense in depth. Only when the daemon
-    // holds Codex, since otherwise the pin never reaches a Codex runner. This flag now only decides
-    // how a failed hook inheritance is handled below, because that runner does not read the Claude
-    // settings the hook lives in.
+    // settings are read where the CLI starts, which for a worktree run is the provisioned tree.
     let pinned_to_codex = launch.is_some_and(|launch| {
         launch
             .pin
@@ -939,10 +824,9 @@ async fn create_run_with_policy(
         if root != tree
             && let Err(reason) = inherit_classifier_hook(root, tree)
         {
-            // A node is unattended and would otherwise start under the CLI's `manual` barrier
-            // with nobody to answer it; stop it with the reason instead. A Codex pin fails closed
-            // too: `classifier_governs_tools` below reads the same settings, so without the hook
-            // the run would start with no gate and no governance at all.
+            // A node is unattended and would otherwise start under the CLI's `manual` barrier with
+            // nobody to answer it; stop it with the reason instead. A Codex pin fails closed too,
+            // else it would start with no gate and no governance.
             if inheritance_failure_refuses(node.is_some(), pinned_to_codex) {
                 fail_provisioning(state, id, project_id.as_deref(), &reason).await;
                 return Err(CreateRunError::Worktree(std::io::Error::other(reason)));
@@ -950,8 +834,7 @@ async fn create_run_with_policy(
         }
     }
     // A Codex pin does not exempt the run: it is behind the gate like any other. The Codex runner
-    // wires the gate hook for a governed run itself, and refuses the launch with the probe's reason
-    // when the gate is not ready (`resolved.refused`), never falling back to another engine.
+    // refuses the launch when the gate is not ready, never falling back to another engine.
     let governed_by_classifier = classifier_governs_tools(mode, tool_policy, spawn_cwd.as_deref());
     // An unattended, unrestricted run the classifier does not govern runs with nothing watching it
     // and the CLI's barrier still up; say so on the feed instead of leaving it to be discovered.
@@ -981,8 +864,7 @@ async fn create_run_with_policy(
         .as_ref()
         .map(|_| crate::execution::runner::RESOLVE_STAGE));
     // What the llm-router is told. Never for triage: mail text must not leave the machine. The
-    // item's history is read now, before `job.rs` points the item at this run and the attempt that
-    // failed it stops being reachable from there.
+    // item's history is read now, before `job.rs` points the item at this run.
     let route = if mode == crate::integrations::email::TRIAGE_MODE {
         None
     } else {
@@ -1005,8 +887,8 @@ async fn create_run_with_policy(
         };
         Some(crate::models::route_advice::RouteQuery {
             task: prompt.clone(),
-            // A resolution names its own stage, so the router knows a merge conflict from an
-            // ad-hoc run and can choose its model and effort like any job stage's.
+            // A resolution names its own stage, so the router knows a merge conflict from an ad-hoc
+            // run and can choose its model and effort like any job stage's.
             stage: node
                 .map(|node| node.stage.as_str())
                 .or(item.map(|item| item.stage.as_str()))
@@ -1026,10 +908,6 @@ async fn create_run_with_policy(
             codex_profile: launch.and_then(|launch| launch.codex_profile.clone()),
         })
     };
-    // Folded HERE, where both facts are in hand, rather than in `cli_args` where they used to be
-    // two fields and an `else if`. A shadow run is planning and stays planning even in a tree that
-    // wires the classifier — which is the old precedence, kept, but now as a value that cannot be
-    // two things at once rather than as an order two writes happen in.
     let permission = if plan_only {
         crate::execution::runner::Permission::Plan
     } else if governed_by_classifier {
@@ -1038,9 +916,8 @@ async fn create_run_with_policy(
         crate::execution::runner::Permission::Default
     };
     // Read here rather than in `spawn_run`: provisioned job nodes are already briefed, and that
-    // lower seam also launches handoff successors and approval resumes. Append to the prompt so
-    // Codex can receive it; its runner refuses an appended system prompt. Triage and provisioned
-    // runs stay untouched, while the row keeps the prompt exactly as the caller asked it.
+    // lower seam also launches handoff successors and approval resumes. Appended to the prompt so
+    // Codex can receive it; triage and provisioned runs stay untouched.
     let prompt = if standalone && mode != crate::integrations::email::TRIAGE_MODE {
         let context = crate::knowledge::Context::for_project(project_id.as_deref());
         match crate::brief::for_prompt(&state.pool, &context, &prompt, "run").await {
@@ -1089,8 +966,8 @@ async fn create_run_with_policy(
         })
     };
     // A tree node writes its handoff under `<state_dir>/nodes/<root_id>`, outside its worktree, so
-    // that directory is added to the launch (Codex also makes it a writable root). The root id was
-    // carried in; without one, the node row bound to this run is the fallback.
+    // that directory is added to the launch (Codex also makes it a writable root). Without a
+    // carried root id, the node row bound to this run is the fallback.
     let handoff_dir = if tree.is_some() {
         let root_id = match tree_root_id {
             Some(root_id) => Some(root_id),
@@ -1130,7 +1007,7 @@ async fn create_run_with_policy(
         .is_some_and(|pin| pin.runner != crate::models::route_advice::RunnerKind::Codex);
     let self_check_dirs = if tree.is_some() && tree_leaf && !pinned_to_claude {
         let inputs = self_check_inputs();
-        let dirs = crate::tree_job::open::leaf_self_check_dirs(
+        let dirs = crate::tree_job::self_check::leaf_self_check_dirs(
             inputs.heavy,
             inputs.data_dir.as_deref(),
             id,
@@ -1180,8 +1057,8 @@ async fn create_run_with_policy(
         run_timeout_for_mode(state.run_timeout, mode),
         progress_timeout_for_mode(state.progress_timeout, mode),
         governed_by_classifier,
-        // A job node's stage is what may be routed elsewhere, and so is a conflict resolution, under
-        // the stage name only it carries; every other run names no stage and so stays on the
+        // A job node's stage is what may be routed elsewhere, and so is a conflict resolution,
+        // under the stage name only it carries; every other run names no stage and so stays on the
         // runner's own model and the CLI's own effort.
         state.runner.model_for_stage(model_stage),
         state.runner.effort_for_stage(model_stage),
@@ -1531,8 +1408,6 @@ mod tests {
         );
     }
 
-    /// Governance no longer depends on the pin: `classifier_governs_tools` is the only question, and
-    /// it answers the same for a Codex-pinned job node as for any unattended, unrestricted run.
     #[test]
     fn a_codex_pinned_job_node_is_governed_by_the_gate() {
         let dir = tempfile::tempdir().unwrap();

@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// The invariant this whole pillar rests on (spec §3.1): the sidecar never modifies the mailbox.
+// The invariant this whole pillar rests on: the sidecar never modifies the mailbox.
 //
 // Asserted against the source rather than against a server, deliberately. A command-recording fake
 // server would only prove that today's code paths are clean; this fails the moment ANY mutating

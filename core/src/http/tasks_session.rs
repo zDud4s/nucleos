@@ -1,10 +1,9 @@
-//! What `POST /tasks/session` tells one session about tickets (spec 2026-11-21-tickets-despacho-design,
-//! section 3): only the tickets assigned to it, never a broadcast. A session sees a ticket if and only
-//! if it holds it (`claimed`, holder = the session) or it is `open` with a live offer to it
-//! (`assignment::offer_is_live`), plus the one `master-red` line every session gets. Parked tickets
-//! are invisible. Each ticket carries the `ticket_context` block, under a header that says what the
-//! session is expected to do. Nothing here looks at another session's tickets, so a change to B's
-//! claim, offer or lease cannot change what A is told (D9).
+//! What `POST /tasks/session` tells one session about tickets: only the tickets assigned to it,
+//! never a broadcast. A session sees a ticket if and only if it holds it (`claimed`, holder = the
+//! session) or it is `open` with a live offer to it (`assignment::offer_is_live`), plus the one
+//! `master-red` line every session gets. Parked tickets are invisible. Each ticket carries the
+//! `ticket_context` block under a header saying what the session is expected to do. Nothing here
+//! looks at another session's tickets.
 
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;

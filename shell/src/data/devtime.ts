@@ -4,9 +4,9 @@ import { machineParam, type AnalyticsDays, type DayRange } from "./analytics";
 import { keys } from "./keys";
 
 /**
- * Development time (spec `2026-10-17-analytics-devtime`): the owner's own Claude Code sessions, read
- * from the devtime tables. Shapes are the core plan's "JSON contract (pinned)", written by hand like
- * `analytics.ts`. Never summed with phase 1's run cost — different populations.
+ * Development time: the owner's own Claude Code sessions, read from the devtime tables. Shapes are
+ * the daemon's pinned JSON contract, written by hand like `analytics.ts`. Never summed with the
+ * run cost — different populations.
  *
  * **`null` is absent, never zero** (a ratio without a denominator, a cost with nothing priced).
  */
@@ -106,13 +106,13 @@ export interface DevtimeOverview {
   waste_by_rule: RuleWaste[];
   waste_by_lever: LeverWaste[];
   tokens: DevtimeTokens;
-  /** Metric 7 (follow-up A). Absent from a daemon older than it: the contract adds keys, never changes them. */
+  /** Metric 7. Absent from a daemon older than it: the contract adds keys, never changes them. */
   tool_failures?: DevtimeToolFailures;
-  /** Metric 9 (follow-up B). Absent from a daemon older than it: the contract adds keys, never changes them. */
+  /** Metric 9. Absent from a daemon older than it: the contract adds keys, never changes them. */
   turn_classes?: DevtimeTurnClasses;
-  /** Metric 9 (follow-up B): slow turns no rule explains. Absent from an older daemon. */
+  /** Metric 9: slow turns no rule explains. Absent from an older daemon. */
   unexplained?: DevtimeUnexplained;
-  /** Metric 10 (follow-up C). Absent from a daemon older than it: the contract adds keys, never changes them. */
+  /** Metric 10. Absent from a daemon older than it: the contract adds keys, never changes them. */
   agents?: DevtimeAgents;
 }
 
@@ -201,7 +201,7 @@ export function devtimeFindingsPath(projectId: string | undefined, days: Analyti
   return `${scoped(projectId)}/findings?${params.toString()}`;
 }
 
-/** Global: a finding's key names it everywhere (spec §5.3). `days` only picks the precision window. */
+/** Global: a finding's key names it everywhere. `days` only picks the precision window. */
 export function devtimeMarkPath(findingKey: string, days: AnalyticsDays): string {
   return `/analytics/devtime/findings/${encodeURIComponent(findingKey)}/mark?days=${days}`;
 }
@@ -349,7 +349,7 @@ export function useDevtime(projectId: string | undefined, days: AnalyticsDays, m
   });
 }
 
-/** Asked only while the findings disclosure is open (`enabled`), spec §4.6. */
+/** Asked only while the findings disclosure is open (`enabled`). */
 export function useDevtimeFindings(projectId: string | undefined, days: AnalyticsDays, query: FindingsQuery, enabled: boolean) {
   return useQuery({
     queryKey:

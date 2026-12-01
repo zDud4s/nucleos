@@ -1,4 +1,4 @@
-//! S4 RED: assignments and statement keywords. Values fixed against the pwsh 7 parser.
+//! Assignments and statement keywords. Values fixed against the pwsh 7 parser.
 //! Malformed keyword statements are parse errors in the oracle, hence `err`.
 
 use super::scanner_tests_common::{err, ok};
@@ -82,7 +82,7 @@ fn s4_foreach_malformed() {
 
 #[test]
 fn s4_for() {
-    // Oracle: a bareword on the right of `-lt` is a parse error (the plan guessed `["b"]`).
+    // Oracle: a bareword on the right of `-lt` is a parse error.
     err("for ($i=0; $i -lt n; $i++) { b }");
     ok("for ($i = 0; $i -lt (a); $i++) { b }", &["a", "b"]);
     ok("for (;;) { a }", &["a"]);

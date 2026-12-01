@@ -1,4 +1,4 @@
-//! Context files an agent or a team carries (equipamento §4.3).
+//! Context files an agent or a team carries.
 //!
 //! An owner (an agent or a team) can be given a short list of paths — a file or a directory — that
 //! its runs may read through the daemon-side `read_context` tool. This module owns the
@@ -390,7 +390,7 @@ pub async fn loadout_owner(
     Ok(row.unwrap_or((None, None)))
 }
 
-// Spawn-time resolution (equipamento §4.3). A ref is "re-validated on every spawn": what it named
+// Spawn-time resolution. A ref is "re-validated on every spawn": what it named
 // when it was saved says nothing about the disk today. A path that has vanished is not an error —
 // "missing paths appear in the index marked `(em falta)`; the run does not fail" — and
 // "`--add-dir` only for `dir` refs — a file ref would widen access to its parent".

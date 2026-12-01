@@ -15,12 +15,9 @@
  * widened `string[]` loses the literal types that let TypeScript catch a
  * typo'd key at the call site.
  *
- * **The whole Operate namespace lands at once**, ahead of the pages that read
- * most of it. Not speculation: the alternative is each page of the slice
- * editing this file as it arrives, and a file six pages edit in sequence is a
- * file where the seventh quietly spells `["jobs","live"]` as `["live-jobs"]`.
- * Declaring the namespace once, from the routes `core/src/http.rs` actually
- * mounts, makes the shape a decision rather than an accumulation.
+ * **A namespace is declared whole, ahead of the pages that read it**, from the routes
+ * `core/src/http.rs` actually mounts: a namespace grown page by page is one where a later
+ * page quietly spells `["jobs","live"]` as `["live-jobs"]`.
  */
 /** The machine filter as a key tail: nothing for every machine, so the unfiltered keys are unchanged. */
 const machineKey = (machine: string | undefined): string[] => (machine === undefined ? [] : [machine]);
@@ -48,14 +45,14 @@ export const keys = {
   /** How much of each assistant's usage window is gone — `GET /quota`. */
   quota: ["quota"] as const,
   /**
-   * Windowed series (spec analytics-fundacao §6). The window is part of the key: switching from 30
+   * Windowed series. The window is part of the key: switching from 30
    * to 7 days is a different answer, and keeping both cached makes switching back instant. A
    * project's analytics live under `projects` instead, beside its readings.
    */
   analytics: {
     global: (days: number, machine?: string) => ["analytics", "global", days, ...machineKey(machine)] as const,
     quota: (days: number, machine?: string) => ["analytics", "quota", days, ...machineKey(machine)] as const,
-    /** Pipeline blocks (spec analytics-pipeline §5.2). No `global` in it: F1's stale refetch matches on that word. */
+    /** Pipeline blocks. No `global` in it: the stale refetch matches on that word. */
     pipeline: (days: number) => ["analytics", "pipeline", days] as const,
     devtime: (days: number, machine?: string) => ["analytics", "devtime", days, ...machineKey(machine)] as const,
     /** Context fit per tree node (global only). */
@@ -89,7 +86,7 @@ export const keys = {
     judgeOpinions: (ids: readonly number[]) => ["autopilot", "judge-opinions", ids.join(",")] as const,
     /** Every verdict of one run (`GET /runs/{id}/judge-verdicts`). */
     runJudgeOpinions: (runId: number) => ["autopilot", "run-judge-opinions", runId] as const,
-    /** One project's resolver setting (`GET /autopilot/judge-resolve`) — spec B, apart from the judge's. */
+    /** One project's resolver setting (`GET /autopilot/judge-resolve`) — apart from the judge's. */
     judgeResolve: (projectId: string) => ["autopilot", "judge-resolve", projectId] as const,
     /** One project's resolver review queue (`GET /judge-resolutions/unreviewed`). */
     judgeResolutions: (projectId: string) => ["autopilot", "judge-resolutions", projectId] as const,
@@ -242,9 +239,9 @@ export const keys = {
     /** The decisions waiting to be read. A table, unlike `map`, which is derived. */
     mapDecisions: (projectId: string) => ["projects", projectId, "map", "decisions"] as const,
     /**
-     * Everything this project's triager has ever silenced (§6.2).
+     * Everything this project's triager has ever silenced.
      *
-     * Its own key because it is its own route, and its own route because §6.2 says the pile is
+     * Its own key because it is its own route, and its own route because the pile must be
      * *sempre acessível* — a pile reachable only as a slice of the map is one that disappears
      * whenever the map's own reading fails. It is a table, like the pile above and unlike `map`.
      */
@@ -591,18 +588,10 @@ export const keys = {
 
   /**
    * The Pillars namespace — mail, contacts, calendar, voice, web, browser,
-   * files — landing together for the reason the top of this file gives: seven
-   * pillars arrive across seven slices, and a namespace built one page at a
-   * time is a namespace where the seventh page spells its own key for a route
-   * the first page's slice already named.
+   * files — declared together for the reason the top of this file gives.
    *
    * Every child below was read off the route it will serve, whether or not a
-   * hook reads it yet in this slice. `mail` is filled in against
-   * `core/src/http.rs`'s `/email/*` routes for the slice that builds it here;
-   * `contacts.merges` and `browser.sessions` are two keys that already had a
-   * reader — `data/waiting.ts`'s local `WAITING_KEYS`, retired in this same
-   * slice in favour of these. The rest carry the shape their own route
-   * answers with and wait for the slice that reads them.
+   * hook reads it yet.
    */
   mail: {
     all: ["mail"] as const,
@@ -618,8 +607,7 @@ export const keys = {
   contacts: {
     all: ["contacts"] as const,
     /**
-     * `GET /contacts/merges` — already live, previously read through
-     * `WAITING_KEYS.contactMerges`. That constant is gone as of this slice.
+     * `GET /contacts/merges`.
      */
     merges: ["contacts", "merges"] as const,
   },
@@ -661,9 +649,8 @@ export const keys = {
   browser: {
     all: ["browser"] as const,
     /**
-     * `GET /browser/sessions` — already live, previously read through
-     * `WAITING_KEYS.wheelRequests`. The route answers every open session and
-     * the wheel-request filter still happens in `select`, at the call site.
+     * `GET /browser/sessions`. The route answers every open session and
+     * the wheel-request filter happens in `select`, at the call site.
      */
     sessions: ["browser", "sessions"] as const,
     sites: (projectId: string) => ["browser", "sites", projectId] as const,
@@ -676,12 +663,8 @@ export const keys = {
      */
     writes: (projectId: string) => ["browser", "writes", projectId] as const,
     /**
-     * Health used to live here as `browser.health`, its own cache entry. It is
-     * `keys.system.health` now — the ONE health query in the app, not one per
-     * pillar — the same retirement `WAITING_KEYS.contactMerges` and
-     * `WAITING_KEYS.wheelRequests` went through when `contacts.merges` and
-     * `sessions` above got their real homes: a route's local key retires in
-     * the slice that gives it a real home.
+     * There is no `browser.health`: `keys.system.health` is the ONE health query in the
+     * app, not one per pillar.
      */
   },
 

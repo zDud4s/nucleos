@@ -1,5 +1,4 @@
-//! HTTP routes for the owner tabs a person lends to the agent (spec
-//! `2026-11-18-agente-nas-abas-do-dono-design` §2, §3, §7). The state lives in [`super::owner_tabs`].
+//! HTTP routes for the owner tabs a person lends to the agent. The state lives in [`super::owner_tabs`].
 //!
 //! # Routes for the shell (control token only; the pillar must be on, else 409 `pillar_off`)
 //!
@@ -32,7 +31,7 @@
 //! `{"outcome":"refused","refusal":{"consequence":"owner_has_control",..}}` while the person holds
 //! the tab.
 //!
-//! # Sites (spec §4)
+//! # Sites
 //!
 //! A binding starts authorized for the tab's own eTLD+1. After each verb the daemon asks the sidecar
 //! for the cross-site top-level navigations it suspended:
@@ -291,7 +290,7 @@ async fn lease_for(state: &AppState, tab: &str, caller: &Caller) -> Result<Strin
 }
 
 // ---------------------------------------------------------------------------------------------
-// Sites (spec §4)
+// Sites
 // ---------------------------------------------------------------------------------------------
 
 /// How often a waiting approval looks at its verdict.

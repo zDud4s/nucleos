@@ -13,9 +13,8 @@ use crate::workflows::walk::Step;
 
 // ---- the walker drives --------------------------------------------------------------------------
 
-/// The finishing leg of the golden run (spec -> plan -> items -> gate -> review -> `more` false ->
-/// finished), seeded rather than spawned: a run needs a git repository, and what is compared here
-/// is the SAME state read by both drivers. The spawning legs are covered by the dispatch tests.
+/// The finishing leg of the golden run, seeded rather than spawned (a run needs a git repository),
+/// so both drivers read the SAME state.
 async fn finish_with(walker_drives: bool) -> (String, Vec<String>) {
     let (state, job, _dir) = planned_autopilot(&["passed"]).await;
     seed_node(&state.pool, job.id, "review", "completed").await;

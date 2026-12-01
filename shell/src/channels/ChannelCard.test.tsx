@@ -50,7 +50,7 @@ beforeEach(() => {
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
 const HOUR = 3_600_000;
 
-// The two channels of annex E.10, copied here so the test does not import the preview mock.
+// Two sample channels, copied here so the test does not import the preview mock.
 const telegram: Channel = {
   id: "telegram", kind: "telegram", label: "Telegram", health_row: "telegram_sidecar",
   configured: true, missing_secrets: [], settings_area: "channels/telegram",

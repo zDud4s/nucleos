@@ -1,13 +1,10 @@
 //! The kind of a tree decision, read from its STRUCTURE and not from the whole text.
 //!
 //! `decisions` has no kind column, and a question is `header` + optional `\n\nThe node's own
-//! report:\n...` suffix (`gate_summary::reason_suffix`). The old classifier searched the whole text
-//! for "budget" and the like, so a handoff that merely mentioned a budget sent an ordinary question
-//! to the owner with no decision run. Now:
+//! report:\n...` suffix (`gate_summary::reason_suffix`). The kind is decided by:
 //!
-//! 1. A call site that carries a [`tag`] prefix on its question (the tag wins). The tag exists, but
-//!    callers only use it where they choose to; an untagged question is classified by wording.
-//! 2. Otherwise a wording fallback runs over the HEADER only (the first paragraph), never over the
+//! 1. A [`tag`] prefix on the question (the tag wins); callers tag only where they choose to.
+//! 2. Otherwise a wording fallback over the HEADER only (the first paragraph), never over the
 //!    appended handoff or reason, for the budget/widen/ticket wording.
 //! 3. Governance is the exception: a question that names a governance path ANYWHERE (header or the
 //!    appended handoff) and would otherwise be `ordinary` is `governance_file`, owner-bound.

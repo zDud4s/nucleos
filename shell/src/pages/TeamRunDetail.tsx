@@ -65,7 +65,7 @@ export function TeamRunDetail() {
   const cancel = useCancelTeamRun();
   const del = useDeleteTeamRun();
 
-  // #3/#4: the way out of a team run, by key. Cancelling and deleting stay hold-to-confirm buttons.
+  // The way out of a team run, by key. Cancelling and deleting stay hold-to-confirm buttons.
   const toTeams = () => void navigate({ to: "/teams" });
   const toFleet = () => void navigate({ to: "/fleet" });
   usePaletteGroup({
@@ -199,11 +199,9 @@ export function TeamRunDetail() {
 /**
  * Where this page sits, and the way back out of it.
  *
- * Above the title rather than under the last panel, which is where "Back to the teams"
- * used to be: a way out reached only by reading the whole run is a way out for whoever
- * no longer needs one. It carries the page's KIND — "Team run", the words this page used
- * to spend its heading on — so that giving the heading to the request costs nothing a
- * reader had.
+ * Above the title rather than under the last panel: a way out reached only by reading the
+ * whole run is a way out for whoever no longer needs one. It carries the page's KIND — "Team
+ * run" — so that giving the heading to the request costs nothing a reader had.
  */
 function RunCrumb() {
   return (

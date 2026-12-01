@@ -10,7 +10,7 @@
 //! newline-terminated lines are consumed, so a line the CLI is still writing is left for the next
 //! cycle. Each chunk's events, its offset and its running counters commit in ONE transaction.
 //!
-//! Choices the spec leaves open:
+//! Choices:
 //! - An unmapped or daemon-worktree file keeps its offset untouched and only gets a status. An
 //!   unmapped cwd is looked at again after an hour (`devtime_map`), which is when a roster change
 //!   makes its sessions ingestible.
@@ -130,9 +130,8 @@ fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Agent files whose launch link already sits on its attempt row, by [`path_key`]. Such a file needs
-/// neither its meta read again nor the link re-applied, so it is checked like any other file. Without
-/// this every agent file re-read its meta and re-ran the UPDATE on every cycle: 1949 of 2125 on the
-/// owner's machine (2026-10-17), all of them already linked.
+/// neither its meta read again nor the link re-applied. Without this every agent file would re-read
+/// its meta and re-run the UPDATE on every cycle.
 fn settled_links() -> &'static Mutex<HashSet<String>> {
     static SETTLED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     SETTLED.get_or_init(Mutex::default)
@@ -1017,7 +1016,7 @@ pub async fn ingest_cycle(
 
 // ---- closing the actions' outcomes ----------------------------------------------------------
 
-/// The periodic closing step of the automatic actions (plan chunk 3.4), run in every ingestion
+/// The periodic closing step of the automatic actions, run in every ingestion
 /// cycle after the ingest itself: closes every due `pending` row of `devtime_shadow`, `inject` rows
 /// through `actions::outcome::close_inject_outcomes` and `propose` rows through
 /// `close_propose_outcomes`, both at `now_ms` (unix milliseconds). Returns how many rows left
@@ -1698,7 +1697,7 @@ mod tests {
         assert_eq!(dump(&h.pool).await, first);
     }
 
-    /// Spec §4: the derived tables outlive the transcript. The CLI deletes old transcripts; a cycle
+    /// The derived tables outlive the transcript. The CLI deletes old transcripts; a cycle
     /// that no longer finds one must leave every row it produced, offsets included, as it was.
     #[tokio::test]
     async fn derived_data_survives_the_deletion_of_its_transcript() {
@@ -2139,7 +2138,7 @@ mod tests {
         }
     }
 
-    // ---- rules end to end (sub-project 2) -------------------------------------------------------
+    // ---- rules end to end -------------------------------------------------------
     //
     // The transcripts below are built in code and carry structure only: placeholder words, no
     // project text. One session is a failing check, an edit, the same check passing (A1), then a

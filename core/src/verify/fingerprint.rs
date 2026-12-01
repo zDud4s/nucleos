@@ -1,4 +1,4 @@
-//! The fingerprint of a verification unit: what makes a green result reusable (plan §5.2).
+//! The fingerprint of a verification unit: what makes a green result reusable.
 //!
 //! A unit's fingerprint folds together the map's version, the group's own entry, the values of the
 //! environment variables the group declares, and the content of the files it reads. Two runs with

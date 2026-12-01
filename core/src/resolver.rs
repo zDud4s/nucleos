@@ -1,15 +1,13 @@
 //! The half of the conflict resolver that starts one: it finds an escalated merge, stages the
 //! conflict in a worktree of its own, and hands that to an agent.
 //!
-//! **It lives outside the queue's executor, and that is a finding rather than a filing decision.**
-//! The executor holds a pool, not an `AppState`, so it cannot start runs at all — which turns out to
-//! be exactly right: a resolution takes as long as an agent takes, and the queue's contract is that
-//! a repository is held for the length of a git command. Escalating releases the repository; this
-//! loop picks the conflict up afterwards, and every other project's merges carry on in between.
+//! **It lives outside the queue's executor on purpose.** The executor holds a pool, not an
+//! `AppState`, so it cannot start runs: a resolution takes as long as an agent takes, and the
+//! queue's contract is that a repository is held for the length of a git command. Escalating
+//! releases the repository; this loop picks the conflict up afterwards, and every other project's
+//! merges carry on in between.
 //!
 //! The other half is `git_exec::verify_resolution`, which refuses a resolution that threw work away.
-//! It landed first, deliberately: building the launcher before the check would have meant a window
-//! in which an agent can publish a resolution nothing verified.
 
 mod discards;
 mod finished;
@@ -38,7 +36,7 @@ use prompt::resolution_prompt;
 pub(crate) use prompt::denied_tools as resolver_denied_tools;
 use std::ops::ControlFlow;
 
-/// The one-off startup pass of the tickets-despacho migration (S13), best-effort and idempotent: it
+/// The one-off startup pass of the tickets migration, best-effort and idempotent: it
 /// settles the moot `vcs_requests` rows by the resolver's own rules, then closes with the note
 /// `legacy_cleanup` the `conflict:` tickets left with no unsettled row and the `direct-write:` ones
 /// older than the TTL. A failure is logged and never stops the daemon.
@@ -53,11 +51,9 @@ pub async fn legacy_cleanup(pool: &sqlx::SqlitePool) {
 
 /// How often the daemon looks for a conflict nobody has attempted.
 ///
-/// Much slower than the queue's own 500ms, and the difference is what each tick costs. The queue's
-/// poll is one index-covered query on an empty index, and a person is watching for the merge they
-/// asked for. A tick here can mint an agent, and nobody is waiting on it in that way — the asker has
-/// already been told, in the feed and on the row, that their merge did not happen. A minute's
-/// latency on a conflict costs nothing next to a launch nobody wanted.
+/// Much slower than the queue's own 500ms: the queue's poll is one cheap indexed query, while a
+/// tick here can mint an agent, and the asker has already been told their merge did not happen.
+/// A minute's latency costs nothing next to a launch nobody wanted.
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How often the loop looks for an escalated conflict nobody has picked up yet, between full ticks.
@@ -69,22 +65,19 @@ const LAUNCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 
 /// Looks for conflicts to resolve, forever. Spawned once by `main.rs`.
 ///
-/// Five passes on one tick, and they are separate because they are about different rows at
-/// different moments: one stops a resolution nobody needs any more, one starts a resolution, one
-/// hands a finished resolution to the queue (`land_finished`), and one says what an
-/// already-published one cost. A fifth, `settle_moot`, marks rows that no longer want a person,
-/// which both stops counting them and keeps `next_conflict` from launching on them. Sharing a tick
-/// is all they share — the last runs even when the
-/// others have been stopped, which is deliberate and argued at `record_discards`.
+/// Five passes on one tick, separate because they are about different rows at different moments:
+/// one stops a resolution nobody needs any more, one starts a resolution, one hands a finished
+/// resolution to the queue (`land_finished`), one says what an already-published one cost, and
+/// `settle_moot` marks rows that no longer want a person (which also keeps `next_conflict` from
+/// launching on them). Sharing a tick is all they share — the discards pass runs even when the
+/// others have been stopped, argued at `record_discards`.
 ///
-/// The tick also carries one pass that is not about conflicts: `scan_direct_writes`
-/// (`task_claims::direct_write::scan_all`) notices an integration branch that moved without the
-/// queue and opens its `direct-write:` ticket. It shares the tick for the cadence only, runs last,
-/// is bounded like the other row-local steps, and fails open.
+/// The tick also carries `scan_direct_writes` (`task_claims::direct_write::scan_all`), which
+/// notices an integration branch that moved without the queue and opens its `direct-write:`
+/// ticket. It shares the tick for the cadence only, runs last, is bounded, and fails open.
 ///
-/// Stopping comes before starting, and the order is the point rather than a preference: a tick that
-/// minted before it cancelled would be a tick that could spend on a project already at its ceiling
-/// because of work that is about to be cancelled for being pointless.
+/// Stopping comes before starting: a tick that minted before it cancelled could spend on a project
+/// already at its ceiling because of work that is about to be cancelled.
 pub async fn run_resolution_loop(state: AppState) {
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     let mut launch_interval = tokio::time::interval(LAUNCH_POLL_INTERVAL);
@@ -163,7 +156,7 @@ fn read_switch(read: sqlx::Result<bool>) -> SwitchReading {
 
 /// Total resolution runs one conflict may be given, the first included. An attempt that ended
 /// without a verdict is retried until this many have been spent; after that the row stays
-/// escalated for a person, as it always did.
+/// escalated for a person.
 pub(crate) const MAX_RESOLUTION_ATTEMPTS: i64 = 3;
 
 /// How much of a failed gate's output (its tail) is carried into the next attempt's prompt.
@@ -397,76 +390,53 @@ struct Candidate {
 
 /// The oldest conflict nobody has attempted, or `None`.
 ///
-/// **Five conditions and each excludes a different thing.** `resolution_run_id IS NULL` is the one
-/// attempt for this row: a value there means an agent has already had it, whether it succeeded, gave
-/// up, or crashed. `from_resolution = 0` is the loop brake: a landing that came out of a resolution
+/// **Each condition excludes a different thing.** `resolution_run_id IS NULL` is the one attempt
+/// for this row: a value there means an agent has already had it, whether it succeeded, gave up,
+/// or crashed. `from_resolution = 0` is the loop brake: a landing that came out of a resolution
 /// and conflicted anyway escalates to a person, because resolving it would produce another landing
 /// that can conflict, one agent per turn, for ever. `op = 'merge'` is the vocabulary — every other
 /// operation escalates for reasons an agent in a worktree cannot touch.
 ///
-/// **The fourth is the same conflict arriving twice, and it was missing.** The one-attempt rule was
-/// written per ROW, and a conflict is not a row: two people, or a person and a session's `--land`,
-/// can each queue `X into Y`, and each escalation carried its own NULL. Measured in production —
-/// request 30 (a human's) and request 31 (a session's) named the identical merge minutes apart, and
-/// the loop minted an agent for each, so two runs sat in two worktrees resolving the same two
-/// branches at once. That is the fleet migration 0081 says this brake exists to prevent, arriving by
-/// the one route the per-row check does not see.
+/// **The same conflict arriving twice.** The one-attempt rule is per ROW, and a conflict is not a
+/// row: two people, or a person and a session's `--land`, can each queue `X into Y`, each
+/// escalation carrying its own NULL. So a conflict is skipped while another resolution of the SAME
+/// operation is still live — `args` is the stored JSON, so comparing it compares source and target
+/// exactly, and `LIVE_RUN_STATUSES` is the same liveness the concurrency sweep derives slots from.
 ///
-/// So a conflict is skipped while another resolution of the SAME operation is still live — `args` is
-/// the stored JSON, so comparing it compares source and target exactly, and `LIVE_RUN_STATUSES` is
-/// the same liveness the concurrency sweep derives slots from.
+/// **Live, and not "ever attempted".** Blacklisting the branch pair for good would refuse an agent
+/// for ever to a branch that, after a cancelled attempt, moved on and genuinely conflicted again.
+/// Repetition against the SAME escalation is refused by `resolution_run_id IS NULL`; this only
+/// ensures two never run at once.
 ///
-/// **Live, and not "ever attempted", and that distinction was itself corrected in production.** The
-/// first version of this check blacklisted the branch pair for good, and the cost showed up within
-/// minutes: `feat/frontend-ponte` had had an attempt, that attempt was cancelled without resolving
-/// anything, the branch moved on and conflicted again — genuinely a new conflict — and the loop
-/// refused it an agent for ever. A pair that conflicts again next week is not the same wall an agent
-/// already failed at, and a resolver that stops helping the branches that live longest is one that
-/// stops helping where it is most needed. Repetition against the SAME escalation is still refused,
-/// by `resolution_run_id IS NULL` above; what this adds is only that two never run at once.
+/// **A conflict that has stopped being one** is the commonest case in practice. Somebody settles
+/// the merge another way — by hand, with the target brought in first, or by the resolution this
+/// loop minted landing under its own branch name — and the old escalated row stays behind,
+/// terminal, reading as an unattempted conflict. A later `succeeded` naming the same operation is
+/// what says so. Later by id, because a merge that succeeded BEFORE this escalation is a different
+/// event: the branches moved on and conflicted afterwards, which is how a conflict appears at all.
 ///
-/// **The fifth is a conflict that has stopped being one, and it is the commonest case in practice.**
-/// Somebody settles the merge another way — by hand, or with the target brought in first, or by the
-/// resolution this loop minted landing under its own branch name — and the old escalated row stays
-/// behind. It is terminal, so nothing tidies it, and to this loop it still reads as an unattempted
-/// conflict. It was commoner still while the escalation itself advised the asker to merge the other
-/// direction and ask again: that advice is gone (`git_exec::compute_merge` names the resolution
-/// instead), and the row it leaves behind is not.
-/// Watched three times on this repository in one evening: request 28 settled by 29, request 33
-/// settled by 34, each leaving bait. Once it started an agent that resolved a conflict which had
-/// already been settled another way, and that resolution's landing would have reopened what the
-/// other one decided.
-///
-/// A later `succeeded` naming the same operation is what says so. Later by id, because a merge that
-/// succeeded BEFORE this escalation is a different event entirely — the branches moved on and
-/// conflicted afterwards, which is the ordinary way a conflict appears at all.
-///
-/// It does not cover the same thing happening while a resolution is already RUNNING; that one needs
-/// a live run cancelled rather than a row skipped. It was named here as missing for exactly as long
-/// as it took to be rediscovered with a bill attached — `cancel_settled` is now that case, and it
-/// asks the settlement question in exactly these words so that a change to one is visibly a change
-/// to both. What the two do not share is which runs count as live, and `settled_resolutions` argues
-/// that difference where it is made: skipping is right for a resolution paused at
+/// The same thing while a resolution is already RUNNING needs a live run cancelled rather than a
+/// row skipped: that is `cancel_settled`, which asks the settlement question in exactly these words
+/// so that a change to one is visibly a change to both. What the two do not share is which runs
+/// count as live (see `settled_resolutions`): skipping is right for a resolution paused at
 /// `awaiting_approval`, and stopping one is not.
 ///
 /// **A row `settle_moot` or a person has settled is never launched either.** `settled_at` is set
 /// when git says the source is already in its target or is gone, or when somebody put the row away
-/// from the Waiting page; an agent started on any of those spends a run on nothing, and on a
-/// dismissed row it overrides a person's "nobody needs to act". The later-success subquery below
-/// stays: it covers the tick before `settle_moot` has run, which runs after this on the same tick.
+/// from the Waiting page; on a dismissed row an agent would override a person's "nobody needs to
+/// act". The later-success subquery below stays: it covers the tick before `settle_moot` has run,
+/// which runs after this on the same tick.
 ///
 /// **`resolution_attempts < MAX_RESOLUTION_ATTEMPTS` caps the retries of an unclaimed row.** A
 /// worktree that could not be made counts an attempt but leaves `resolution_run_id` NULL, so
 /// without the cap a permanent failure would be retried every tick for ever. For the normal path it
 /// is a no-op: `release_unfinished` only frees rows whose attempts are already under the cap.
 ///
-/// Separated from `launch_once` so the filter can be tested against a pool alone. It is the part
-/// that decides which conflicts a person never has to look at, and it should not need an agent
-/// runner to prove.
+/// Separated from `launch_once` so the filter can be tested against a pool alone.
 ///
-/// **`skipped` is the per-row escape from a head that cannot be started** (ticket #316): ids the
-/// loop has set aside for a while (`skips`), so a row whose own stored operation is unusable does
-/// not stay `ORDER BY id LIMIT 1` for ever in front of the younger ones.
+/// **`skipped` is the per-row escape from a head that cannot be started**: ids the loop has set
+/// aside for a while (`skips`), so a row whose own stored operation is unusable does not stay
+/// `ORDER BY id LIMIT 1` for ever in front of the younger ones.
 async fn next_conflict_except(
     pool: &sqlx::SqlitePool,
     skipped: &[i64],
@@ -523,23 +493,20 @@ struct Settled {
 
 /// Every running resolution whose conflict a later request has already settled.
 ///
-/// **`running`, and not `next_conflict`'s pair of live statuses**, and the difference is not an
-/// oversight in either place. That filter asks "is an attempt under way", and a resolution paused at
-/// `awaiting_approval` is one, so it must not be handed to a second agent. This one asks "is there
-/// something here to stop", and a paused run is not: `finalize_termination`'s status write is a
-/// compare-and-set on `running`, so calling it for a paused run would abort the task and leave the
-/// row saying `awaiting_approval` with its proposal still pending — stranded, holding its project's
-/// slot, and reachable by nothing afterwards, because `reconcile_stranded_approvals` heals such a
-/// row only at startup and only once its proposal has stopped being pending. That is a worse ending
-/// than leaving it paused, where at least a person can still answer it. A paused agent is also not
-/// spending anything, and spending is what this pass exists to stop.
+/// **`running`, and not `next_conflict`'s pair of live statuses**, on purpose. That filter asks "is
+/// an attempt under way", and a resolution paused at `awaiting_approval` is one, so it must not be
+/// handed to a second agent. This one asks "is there something here to stop", and a paused run is
+/// not: `finalize_termination`'s status write is a compare-and-set on `running`, so calling it for
+/// a paused run would abort the task and leave the row saying `awaiting_approval` with its proposal
+/// still pending — stranded, holding its project's slot, because `reconcile_stranded_approvals`
+/// heals such a row only at startup and only once its proposal has stopped being pending. A paused
+/// agent is also not spending anything, and spending is what this pass exists to stop.
 ///
 /// Ending one properly means rejecting the proposal and closing the run in the same transaction,
-/// which is `proposals`' to offer and is not offered yet.
+/// which `proposals` does not offer.
 ///
-/// Separated from `cancel_settled` for the reason `next_conflict` is separated from `launch_once`:
-/// it is the part that decides which agents get stopped, and it should not need a run runner to
-/// prove. The caller does the stopping.
+/// Separated from `cancel_settled` so the filter can be tested without a run runner; the caller
+/// does the stopping.
 async fn settled_resolutions(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec<Settled>> {
     sqlx::query_as(
         "SELECT conflict.id AS request_id,
@@ -570,30 +537,17 @@ async fn settled_resolutions(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec<Settle
 
 /// Stops resolutions whose conflict somebody else has already settled.
 ///
-/// **`next_conflict`'s fifth condition, for a run instead of a row, and it was named there as
-/// missing.** That filter skips an escalation once a later request has succeeded on the same
-/// operation, and its own comment says what it does not cover: "the same thing happening while a
-/// resolution is already RUNNING; that one needs a live run cancelled rather than a row skipped".
-/// This is that. A row skipped costs nothing; a run left alive costs an agent, a concurrency slot,
-/// and money, for a conflict that no longer exists.
-///
-/// **Measured, and the bill is why this exists rather than staying a note.** Requests 79 and 80
-/// escalated and each got a resolution. Both conflicts were then settled by hand and landed as
-/// request 85 — so from that moment the two agents were working on a merge that had already
-/// happened. Nothing stopped them. They were resumed once each the following morning, spent $3.01
-/// between them, and escalated again as requests 87 and 88, naming their own resolution branches
-/// against a master that had contained the answer for thirteen hours. One of them was watched
-/// rediscovering, with a `grep` for duplicate shot numbers, a collision the hand resolution had
-/// already fixed.
+/// **`next_conflict`'s "settled by a later success" condition, for a run instead of a row.** A row
+/// skipped costs nothing; a run left alive costs an agent, a concurrency slot, and money, for a
+/// conflict that no longer exists.
 ///
 /// **`args` is the comparison, exactly as in `next_conflict`**: it is the stored JSON, so comparing
 /// it compares source and target and nothing else. And `settled.id > conflict.id`, because a merge
-/// that succeeded BEFORE this conflict is a different event — the branches moved on and conflicted
-/// afterwards, which is the ordinary way a conflict comes to exist at all.
+/// that succeeded BEFORE this conflict is a different event.
 ///
 /// A run whose handle has gone answers `false` and is left alone rather than logged about every
-/// minute: its row is stuck `running` with nothing to abort, which is `reconcile_orphaned_runs`'s
-/// to fix at the next start and not this pass's to shout about.
+/// minute: its row is stuck `running` with nothing to abort, which `reconcile_orphaned_runs` fixes
+/// at the next start.
 async fn cancel_settled(state: &AppState) {
     let settled = match settled_resolutions(&state.pool).await {
         Ok(rows) => rows,
@@ -795,7 +749,7 @@ async fn settle_conflict_gone(pool: &sqlx::SqlitePool, request_id: i64) {
 /// so a backlog is drained in id order, one start at a time, rather than asked for all at once.
 ///
 /// A `Busy` answer starts nothing, so the pass goes on to the oldest conflict of a project it has
-/// not asked yet: a full project must not hold back the others (ticket #392). That is remembered
+/// not asked yet: a full project must not hold back the others. That is remembered
 /// only within the pass, because a slot may be free by the next one.
 async fn launch_once(state: &AppState) -> Option<i64> {
     if let Some(hold) = launch_hold(state).await {
@@ -1000,23 +954,17 @@ const COUNT_WRITE_TRIES: u32 = 5;
 
 /// Whether the branch a worktree is asking to land was produced by a conflict resolver.
 ///
-/// **It reads the run out of the BRANCH and then asks the database about that run**, and the two
-/// steps are in that order because of a defect a live conflict found. It used to join `worktrees` to
-/// `vcs_requests` on the tree's current owner, which is wrong the moment a resolution run pauses for
-/// approval: the resume is a NEW run id and the `worktrees` row is rewritten to it, so the tree no
-/// longer names the run the escalation recorded. Measured — a resolution whose inspection command was
-/// held for approval landed with `from_resolution = 0`, was published without being verified, and was
-/// never accounted for. The branch is opened once and never renamed, so it is the durable half.
-///
-/// Nothing is asked of the `worktrees` table at all now, which also means the answer survives the GC
-/// collecting the tree: the question is what PRODUCED this branch, and that does not stop being true
-/// when the directory goes away.
+/// **It reads the run out of the BRANCH and then asks the database about that run.** Joining
+/// `worktrees` to `vcs_requests` on the tree's current owner is wrong once a resolution run pauses
+/// for approval: the resume is a NEW run id and the `worktrees` row is rewritten to it, so the tree
+/// no longer names the run the escalation recorded, and the landing would be published unverified.
+/// The branch is opened once and never renamed, so it is the durable half; the answer also
+/// survives the GC collecting the tree.
 ///
 /// **The run the branch names is not always the run the escalation records.** A resolution that
 /// paused for approval resumes as a successor (`runs.rs` moves `resolution_run_id` and the worktree
 /// row to it) while the branch keeps the ORIGINAL run's name, so the lookup also matches the run
-/// that currently owns the worktree on this branch. Without that arm every resumed resolution
-/// landed unverified and unlinked.
+/// that currently owns the worktree on this branch.
 ///
 /// Scoped to the project, or two projects' branch names would decide each other's.
 pub async fn landing_is_a_resolution(
@@ -1064,7 +1012,7 @@ pub async fn landing_is_a_resolution(
 /// The same lookup `landing_is_a_resolution` makes, minus the boolean collapse — `land.rs` needs
 /// the ROW, to link `vcs_requests.resolved_by` at the moment the resolution is admitted, so the
 /// session still waiting on the original ticket follows the link instead of reading a terminal
-/// `escalated` and stopping (design decision #5).
+/// `escalated` and stopping.
 ///
 /// `None` on anything that keeps `landing_is_a_resolution` from answering `true` for the same
 /// branch — a branch this daemon never opened, one whose run never escalated anything, or a
@@ -1168,8 +1116,8 @@ const HANDOFF_GRACE: chrono::Duration = chrono::Duration::minutes(2);
 /// call and is not on its PATH anyway. This pass does what that command would have: `land::submit`
 /// with the escalation's own target, which still routes the branch through `verify_resolution`
 /// (`landing_is_a_resolution`) and links the escalation to the new row. That target is admitted even
-/// when the project's landing-target table does not list it (`escalated_target`): before that, every
-/// conflict on a merge between two feature branches was refused here and left for a person.
+/// when the project's landing-target table does not list it (`escalated_target`), so a conflict on
+/// a merge between two feature branches is not refused here.
 ///
 /// A resolution run that `failed`, or `completed` without a committed merge, is announced once per
 /// request (`RESOLUTION_FAILED_KIND`) and never handed over.
@@ -1789,7 +1737,7 @@ mod tests {
         );
     }
 
-    /// A head the loop has set aside does not hide the younger rows behind it (ticket #316), and
+    /// A head the loop has set aside does not hide the younger rows behind it, and
     /// once nothing is set aside the oldest row is the head again.
     #[tokio::test]
     async fn a_skipped_head_lets_the_next_conflict_be_chosen() {
@@ -1856,17 +1804,13 @@ mod tests {
         );
     }
 
-    /// **The fleet, arriving by the one route the per-row brake does not see.** A person queues
-    /// `X into Y`, it conflicts; a session's `--land` queues the same merge minutes later, and it
-    /// conflicts identically. Two escalations, each with its own NULL, each eligible — so two agents
-    /// end up in two worktrees resolving the same two branches at once.
+    /// **The same conflict arriving by two routes.** A person queues `X into Y`, it conflicts; a
+    /// session's `--land` queues the same merge minutes later. Two escalations, each with its own
+    /// NULL, each eligible — so two agents would resolve the same two branches at once. The attempt
+    /// has to be claimed against the conflict, not the row.
     ///
-    /// Measured in production before this test existed: requests 30 and 31 on `nucleos`, runs 900318
-    /// and 900319, both live. The attempt has to be claimed against the conflict, not the row.
-    ///
-    /// And the release at the end is the second correction: blacklisting the pair for good stopped
-    /// the resolver helping a branch that had had one cancelled attempt and then conflicted again for
-    /// a different reason. Two at once is the harm; having tried once is not.
+    /// The release at the end pins that the pair is not blacklisted for good: two at once is the
+    /// harm; having tried once is not.
     #[tokio::test]
     async fn the_same_conflict_queued_twice_gets_one_agent_and_not_two() {
         let pool = test_pool().await;
@@ -1938,10 +1882,6 @@ mod tests {
     /// **The conflict that stopped being one.** Somebody lands the merge another way and the
     /// escalated row stays behind: terminal, so nothing tidies it, and to the loop it still reads as
     /// work nobody has looked at.
-    ///
-    /// Watched three times in one evening on this repository. Once it minted an agent that resolved a
-    /// conflict already settled by another route, and that resolution's landing would have reopened
-    /// what the other one decided.
     #[tokio::test]
     async fn a_conflict_that_somebody_else_already_settled_is_not_work() {
         let pool = test_pool().await;
@@ -1970,10 +1910,9 @@ mod tests {
         );
     }
 
-    /// **`next_conflict`'s fifth condition, asked about a run instead of a row.** A row skipped costs
-    /// nothing; an agent left working on a merge that has already happened costs a concurrency slot,
-    /// an hour and money — $3.01 across requests 87 and 88, over a conflict that had been settled
-    /// the previous evening.
+    /// **`next_conflict`'s settled-by-later-success condition, asked about a run instead of a row.**
+    /// A row skipped costs nothing; an agent left working on a merge that has already happened costs
+    /// a concurrency slot, time and money.
     #[tokio::test]
     async fn a_live_resolution_whose_conflict_was_settled_elsewhere_is_named_for_stopping() {
         let pool = test_pool().await;
@@ -2074,10 +2013,10 @@ mod tests {
     /// The branch a resolution produced is recognised by the run the ESCALATION recorded, read out of
     /// the branch name — never by whoever owns the worktree now.
     ///
-    /// **The third assertion is the defect a live conflict found.** A resolution run that pauses for
-    /// approval resumes under a new run id and the `worktrees` row is handed to the successor, so the
-    /// old join — worktree's current owner against `resolution_run_id` — matched nothing. The landing
-    /// was published unverified and never accounted for. The branch is the half that does not move.
+    /// **The third assertion pins the resume case.** A resolution run that pauses for approval
+    /// resumes under a new run id and the `worktrees` row is handed to the successor, so a join on
+    /// the worktree's current owner would match nothing and the landing would go unverified. The
+    /// branch is the half that does not move.
     #[tokio::test]
     async fn a_landing_is_recognised_as_a_resolution_by_the_run_the_escalation_recorded() {
         let pool = test_pool().await;
@@ -2170,9 +2109,8 @@ mod tests {
             prompt.contains("ALREADY STAGED"),
             "an agent told to merge would go to the queue that refused this merge, and circle"
         );
-        // Measured, not guessed: three of the first four resolution runs stopped dead waiting for a
-        // person to approve a READ — `$(git merge-base ...)`, `cd x && grep ... | head`. The
-        // classifier is right to hold compound shell; the resolver is the one run that cannot afford
+        // Compound reads (`$(git merge-base ...)`, `cd x && grep ... | head`) stall a run waiting
+        // for approval. The classifier is right to hold compound shell; the resolver cannot afford
         // to be held, so it is told to spend the extra calls instead.
         assert!(
             prompt.contains("ONE simple shell command at a time"),
@@ -2388,7 +2326,7 @@ mod tests {
         .unwrap()
     }
 
-    /// **AC2.** The agent stops after committing and the daemon hands the commit over, once, and
+    /// The agent stops after committing and the daemon hands the commit over, once, and
     /// linked: the escalation points at the new row, the new row carries the resolution flag so
     /// `verify_resolution` still gates publication, and a later tick admits nothing more.
     #[tokio::test]
@@ -2456,7 +2394,7 @@ mod tests {
         assert_eq!(status, "queued", "the handover waits for no approval");
     }
 
-    /// **AC3.** Each of these leaves something a person or the agent still owns, or nothing to land.
+    /// Each of these leaves something a person or the agent still owns, or nothing to land.
     #[tokio::test]
     async fn a_resolution_without_a_finished_merge_is_never_handed_over() {
         for (status, progress, why) in [
@@ -3110,9 +3048,8 @@ mod tests {
         assert_eq!(attempts_of(&pool, scenario.request).await, spent);
     }
 
-    /// A resolution run that ended without a merge the queue could land used to vanish: not handed
-    /// over, and not announced either, so the escalation sat `resolving` with nobody told. It is
-    /// announced, once, however many ticks look at it afterwards.
+    /// A resolution run that ended without a merge the queue could land is announced, once, however
+    /// many ticks look at it afterwards, so the escalation does not sit `resolving` with nobody told.
     #[tokio::test]
     async fn a_resolution_that_ended_without_a_landable_merge_is_announced_once() {
         for (status, progress) in [
@@ -3281,13 +3218,10 @@ mod tests {
         assert_eq!(linked, Some(admitted[0]));
     }
 
-    /// **The escalation's own target is admitted, whatever the landing-target table says.** Measured
-    /// in production on 2026-10-09: run 900615 resolved `feat/agent-loadout-tools` into
-    /// `feat/agent-loadout-wave-b`, committed a two-parent merge and passed its gate, and the handoff
-    /// was refused because `project_land_targets` held only `master` — so every conflict on a merge
-    /// between two feature branches ended in "needs a person", and the session that queued the
-    /// original merge had to land the resolution by hand. That table guards where a `--land` may
-    /// publish; this target was chosen and admitted when the original merge was queued.
+    /// **The escalation's own target is admitted, whatever the landing-target table says.** A conflict
+    /// on a merge between two feature branches must not end in "needs a person" because
+    /// `project_land_targets` holds only `master`. That table guards where a `--land` may publish;
+    /// this target was chosen and admitted when the original merge was queued.
     ///
     /// What the exemption must not become: a resolution branch naming any OTHER unlisted branch is
     /// still refused, because the escalation chose one target and only that one.
@@ -3352,10 +3286,10 @@ mod tests {
         assert_eq!(linked, Some(admitted[0]));
     }
 
-    /// **AC4.** A resolution that paused for approval resumes under a new run id: the escalation's
+    /// A resolution that paused for approval resumes under a new run id: the escalation's
     /// `resolution_run_id` and the worktree row both move to the successor while the branch keeps
     /// naming the original run. Both lookups have to follow the run that owns the tree, or the
-    /// landing is published unverified and unlinked — which is what every resumed one did.
+    /// landing is published unverified and unlinked.
     #[tokio::test]
     async fn a_resumed_resolution_is_still_recognised_and_linked() {
         let pool = test_pool().await;
@@ -3397,13 +3331,9 @@ mod tests {
     }
 
     /// **A resolution that cannot be accounted for is still accounted for**, and the column is what
-    /// stops the pass from asking again every minute for ever. A repository that has moved away does
-    /// not come back by being polled, and a NULL left behind would have this loop reading the same
-    /// row, running the same git, and failing the same way until somebody noticed the log.
-    ///
-    /// It is also the honest answer: "could not be worked out" is a different thing from "nothing was
-    /// lost", and a reader who finds the second when the first is true has been told something
-    /// nobody checked.
+    /// stops the pass from asking again every minute for ever: a repository that has moved away does
+    /// not come back by being polled. "Could not be worked out" is a different answer from "nothing
+    /// was lost".
     #[tokio::test]
     async fn a_resolution_whose_repository_is_gone_records_that_rather_than_asking_for_ever() {
         let pool = test_pool().await;
@@ -3579,9 +3509,9 @@ mod tests {
         }
     }
 
-    /// Request 513 in the field: `master` into `aut/integ`, a target that never existed. Unsettled,
-    /// the resolver minted a run every tick that failed at `git worktree add` before its attempt
-    /// was claimed, so the cap of three never applied.
+    /// A merge into a target that never existed. Unsettled, the resolver would mint a run every tick
+    /// that failed at `git worktree add` before its attempt was claimed, so the cap of three never
+    /// applied.
     #[tokio::test]
     async fn a_merge_whose_target_is_gone_is_settled_as_target_gone() {
         let (_container, repo) = moot_repo("nucleos-settle-target-gone-");
@@ -3935,7 +3865,7 @@ mod tests {
         );
     }
 
-    /// Ticket #392: the oldest conflict is in a project with no free slot. It must not stand in
+    /// The oldest conflict is in a project with no free slot. It must not stand in
     /// front of a conflict of another project, and waiting costs it nothing.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "current_thread")]

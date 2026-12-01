@@ -1,4 +1,4 @@
-//! The devtime rule engine (sub-project 2): the registry of rules as data, the per-session facts the
+//! The devtime rule engine: the registry of rules as data, the per-session facts the
 //! rule families read, family dispatch with panic isolation, the projection of findings onto spans
 //! and attempts, the `rules_version` fingerprint, and the per-cycle rules pass.
 //!
@@ -84,7 +84,7 @@ impl Level {
     }
 }
 
-/// The time class a finding gives to the spans it claims (spec §3.4).
+/// The time class a finding gives to the spans it claims.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Waste {
     Useful,
@@ -138,7 +138,7 @@ pub struct Rule {
     pub level: Level,
     pub waste: Waste,
     pub source: Option<Source>,
-    /// A correlation, not a proof (spec §5.7).
+    /// A correlation, not a proof.
     pub hypothesis: bool,
 }
 
@@ -258,8 +258,8 @@ pub struct Finding {
     pub policy: SpanPolicy,
 }
 
-/// The three-valued verification result of an agent attempt (spec §3.5): a check that ran and passed,
-/// one that ran and failed, or no check to judge by. Never sent anywhere (spec §7.1).
+/// The three-valued verification result of an agent attempt: a check that ran and passed,
+/// one that ran and failed, or no check to judge by. Never sent anywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verified {
     Passed,
@@ -550,7 +550,7 @@ fn evaluate_with(
 }
 
 /// [`evaluate_with`], and how many families panicked. A panic is logged and the family contributes
-/// nothing; the others still run (spec §8: the ingest loop never dies).
+/// nothing; the others still run (the ingest loop never dies).
 fn evaluate_counted(
     facts: &SessionFacts,
     cfg: &DevtimeRulesConfig,
@@ -1399,7 +1399,7 @@ mod tests {
         assert_eq!(skipped, RulesPassStats::default());
     }
 
-    // --- whole-engine replays (spec §9): the real families, content-free scripts -----------------
+    // --- whole-engine replays: the real families, content-free scripts -----------------
 
     /// A content-free session: only program classes, hashes, outcomes and times, no prompt or output.
     /// It holds an A1 cycle (fail, edit, green) and an A3 (the same formatter failing then passing).
@@ -1542,7 +1542,7 @@ mod tests {
     }
 
     /// E2 exists only as an adapter on the opt-in permissions hook: without the hook the rule cannot be
-    /// detected, and the engine must say nothing rather than guess (the report states this, spec §3).
+    /// detected, and the engine must say nothing rather than guess (the report states this).
     #[test]
     fn e2_is_undetectable_without_the_permission_hook() {
         let cfg = DevtimeRulesConfig::default();

@@ -44,7 +44,7 @@ pub(crate) async fn form_groups(
     model: &str,
     now: DateTime<Utc>,
 ) -> sqlx::Result<Vec<Group>> {
-    // `k.trial = 0`: only the permanent is generalised (spec §7.2).
+    // `k.trial = 0`: only the permanent is generalised.
     let rows = sqlx::query(
         "SELECT k.id, k.scope_kind, k.scope_id, k.evidence, k.title, k.body FROM knowledge k
           WHERE k.source = 'distiller' AND k.created_at >= ? AND k.scope_kind <> 'machine'
@@ -131,7 +131,7 @@ pub(crate) struct NearNote {
 pub(crate) const MAX_NOTES_PER_GROUP: usize = 5;
 
 /// Notes close to a group, best first: ids and cosines only, never text. Best-effort: a failed lookup is a
-/// group without notes. The sanctioned read of the notes module (spec 2026-10-22 section 10).
+/// group without notes. The sanctioned read of the notes module.
 pub(crate) async fn notes_near(pool: &SqlitePool, group: &Group, model: &str) -> Vec<NearNote> {
     match crate::owner_notes::nearest_to_vector(
         pool,

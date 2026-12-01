@@ -4,10 +4,9 @@ use super::*;
 
 /// The channel-wide doctrine pushed onto a turn, by the door the message came in by.
 ///
-/// Written out per origin rather than swept up by a wildcard, so that the next origin — which will
-/// arrive over a network, as every origin after the first has — is a compile error here instead of
-/// silently inheriting the doctrine a Telegram channel was given. Voice sits with the shell: a
-/// spoken turn is somebody at this machine, which is the presence the exemption is about.
+/// Written out per origin, not by wildcard, so a new origin is a compile error here instead of
+/// silently inheriting a Telegram channel's doctrine. Voice sits with the shell: a spoken turn is
+/// somebody at this machine.
 fn doctrine_for(state: &crate::state::AppState, origin: Origin) -> Option<String> {
     match origin {
         Origin::Channel(id) => state.channels.config(id).and_then(|config| config.doctrine),
@@ -16,23 +15,19 @@ fn doctrine_for(state: &crate::state::AppState, origin: Origin) -> Option<String
 }
 
 /// Whether a chat with no declared brain is treated as one that wants the local model: the
-/// default of a remote origin, which has always been answered locally when it can be.
+/// default of a remote origin, answered locally when it can be.
 fn undeclared_brain_wants_local(origin: Origin) -> bool {
     origin.is_remote()
 }
 
 /// Sends a message, or keeps it until the conversation has a turn free.
 ///
-/// The wall this removes: a second message used to take `TURN_IN_PROGRESS` and vanish, so a person
-/// who had already thought of the next thing to say got a red note and an empty box.
+/// Opted into, not imposed: the Telegram sidecar gives up on a turn after a timeout and would
+/// rather be refused than answered late, so only a caller that can wait asks to.
 ///
-/// Opted into rather than imposed, because waiting is not always better than being told no. The
-/// Telegram sidecar gives up on a turn after a timeout and would rather refuse than answer ten
-/// minutes late into a conversation that has moved on — so only a caller that can wait asks to.
-///
-/// Written as a try-then-queue rather than a check-then-send: `is_busy` between the two would be a
-/// window in which the turn ends and the message queues behind nothing, waiting for a drain that
-/// has already run. Letting `send_message` refuse is what makes the two steps one decision.
+/// Try-then-queue, not check-then-send: an `is_busy` check between the two leaves a window where
+/// the turn ends and the message queues behind nothing, waiting for a drain that already ran.
+/// Letting `send_message` refuse makes the two steps one decision.
 pub async fn send_or_queue(
     state: &crate::state::AppState,
     chat_id: &str,
@@ -63,8 +58,7 @@ async fn send_or_queue_inner(
     images: &[crate::execution::runner::Attachment],
     origin: Origin,
 ) -> Result<Sent, String> {
-    // Refused before anything waits: a picture that cannot be sent now cannot be sent from the
-    // queue either, and finding that out at the drain is finding it out after the person left.
+    // Refused before anything waits: a picture that cannot be sent now cannot be sent from the queue.
     check_images(images)?;
     // A chat that moved to another machine takes no turn here, and a frozen one must not accept a
     // queue entry that the package has already passed.
@@ -79,9 +73,7 @@ async fn send_or_queue_inner(
     release_queue(chat_id);
     // The same moment re-arms the "queue paused" announcement for a channel conversation.
     crate::channels::replies::clear_queue_pause(state, chat_id).await;
-    // Serialised here rather than at the drain, because this is the only moment the bytes are in
-    // hand. A message that waits with its pictures is the whole of what was sent; one that waits
-    // without them is half of it, silently.
+    // Serialised here, the only moment the bytes are in hand, so a waiting message keeps its pictures.
     let carried = || {
         serde_json::to_string(
             &images
@@ -96,8 +88,7 @@ async fn send_or_queue_inner(
         )
         .unwrap_or_else(|_| "[]".to_string())
     };
-    // Behind what already waits, even when the chat is free: jumping the queue would answer the
-    // newest thing first.
+    // Behind what already waits, even when the chat is free, so the newest is not answered first.
     let waiting = crate::chats::queued(&state.pool, chat_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -152,9 +143,8 @@ fn spawn_drain_if_free(state: &crate::state::AppState, chat_id: &str) {
 
 /// [`spawn_drain_if_free`] choosing whether the drain respects a hold.
 ///
-/// A plain function and not an async one on purpose: `drain_inner` calls it, and spawning
-/// `drain_inner` from inside its own future would ask for that future's `Send` while it is still
-/// being defined — a cycle the compiler refuses.
+/// A plain function, not an async one: `drain_inner` calls it, and spawning `drain_inner` from
+/// inside its own future would need that future's `Send` while it is being defined (a cycle).
 fn spawn_drain_through(state: &crate::state::AppState, chat_id: &str, respect_hold: bool) {
     if is_busy(chat_id) {
         return;
@@ -172,13 +162,11 @@ fn spawn_drain_through(state: &crate::state::AppState, chat_id: &str, respect_ho
 
 /// Writes a turn's pictures where the window can ask for them again, answering their paths.
 ///
-/// Paths and not bytes on the row: `runs` is read on every transcript poll and on every list, and a
-/// column holding base64 screenshots would drag megabytes through queries that want a prompt and a
-/// status.
+/// Paths, not bytes, on the row: `runs` is read on every poll and list, and base64 screenshots
+/// would drag megabytes through those queries.
 ///
-/// A daemon with no files root keeps nothing and says so by answering an empty list. The turn still
-/// goes — the model sees the picture either way — and what is lost is being able to look at it
-/// afterwards.
+/// A daemon with no files root keeps nothing and answers an empty list; the turn still goes, but
+/// the picture cannot be looked at afterwards.
 pub(super) fn keep_images(
     state: &crate::state::AppState,
     id: i64,
@@ -216,9 +204,7 @@ pub(super) const CHAT_IMAGES: &str = "chats";
 
 /// The file extension for a claimed media type.
 ///
-/// The sender's claim, taken at face value and used only to name a file. Nothing here sniffs the
-/// bytes: a run reading the picture is reading it either way, and a daemon second-guessing the
-/// label would be deciding on behalf of a model that can see it.
+/// The sender's claim, taken at face value and used only to name a file; the bytes are not sniffed.
 pub(super) fn extension_of(media_type: &str) -> &'static str {
     match media_type {
         "image/jpeg" | "image/jpg" => "jpg",
@@ -230,8 +216,7 @@ pub(super) fn extension_of(media_type: &str) -> &'static str {
 
 /// Records where a turn's pictures were kept — `[]` for a turn that carried none.
 ///
-/// An empty list rather than NULL, deliberately: NULL is what a turn from before this column has,
-/// and "carried nothing" and "nobody asked" are different facts.
+/// An empty list rather than NULL: NULL means "nobody asked", which differs from "carried nothing".
 pub(super) async fn record_images(pool: &SqlitePool, id: i64, kept: &[String]) -> sqlx::Result<()> {
     let stored = serde_json::to_string(kept).unwrap_or_else(|_| "[]".to_string());
     sqlx::query("UPDATE runs SET prompt_images = ? WHERE id = ?")
@@ -245,27 +230,22 @@ pub(super) async fn record_images(pool: &SqlitePool, id: i64, kept: &[String]) -
 /// Sends whatever waited, once the conversation has a turn free for it.
 ///
 /// Called from ONE place: the release of an armed `ChatSlot` (`ChatSlot::drain_on_release`) spawns it
-/// as a task of its own, after the slot has already been removed from the busy set — the drain goes
-/// back through `send_message`, which takes the same chat slot, so it must run after that slot is
-/// free and outside any run task a Stop could abort. `drain_waiting_queues` calls it once at start-up
-/// for what a previous daemon left waiting.
+/// as its own task after the slot left the busy set, since the drain goes back through
+/// `send_message`, which takes the same slot, and must be outside any run task a Stop could abort.
+/// `drain_waiting_queues` calls it once at start-up for what a previous daemon left waiting.
 ///
-/// Respects the hold: after a Stop (`hold_queue`), after a send that failed, or while the newest
-/// assistant run of the chat is `cancelled`, nothing is sent until the person sends again.
+/// Respects the hold: after a Stop (`hold_queue`), after a failed send, or while the chat's newest
+/// assistant run is `cancelled`, nothing is sent until the person sends again.
 ///
-/// One message per turn, not the whole queue: each drained message becomes a turn that will drain
-/// again when it ends. Sending them all at once would only refuse every one after the first.
+/// One message per turn: each drained message becomes a turn that drains again when it ends.
 ///
-/// Boxed because this and `send_message` call each other — a real cycle, and the compiler needs the
-/// indirection to size the future. A message a person typed that cannot be sent goes back to the
-/// FRONT of the queue under its old id (`chats::requeue`); if the refusal was only that another turn
-/// took the slot first, nothing was tried and that turn's drain sends it, otherwise the queue is held
-/// and a notice says so. A relay-born message that cannot be sent is dropped, as before; a linked
-/// child's reply also leaves a notice in its parent (`linked::refused_after_queue`).
+/// Boxed because this and `send_message` call each other. A person's message that cannot be sent
+/// goes back to the FRONT of the queue under its old id (`chats::requeue`); if another turn merely
+/// took the slot first, that turn's drain sends it, otherwise the queue is held and a notice says
+/// so. A relay-born message that cannot be sent is dropped; a linked child's reply also leaves a
+/// notice in its parent (`linked::refused_after_queue`).
 ///
-/// A relay-born message gets a second look here that a person's own message does not — see
-/// `linked::queued_relay_still_goes` for why the gap between `relay::admit` deciding and this drain
-/// spending the turn is the one place its answer can go stale.
+/// A relay-born message gets a second look here (see `linked::queued_relay_still_goes`).
 pub(super) async fn drain_queued(state: &crate::state::AppState, chat_id: &str) {
     drain_inner(state, chat_id, true).await;
 }
@@ -322,16 +302,15 @@ async fn drain_inner(state: &crate::state::AppState, chat_id: &str, respect_hold
             return;
         }
     };
-    // `relay_id` is the relay this message travelled on, or `None` for one a person typed — see
-    // `take_queued`'s own doc. It decides which of the two doors below the resend goes back
-    // through, so a message that waited still produces a run recording where it came from.
+    // `relay_id` is the relay this message travelled on, or `None` for one a person typed
+    // (`take_queued`). It picks which door below the resend goes through, so the run records its origin.
     let text = taken.text.clone();
     let model_text = taken.model_text.clone();
     let origin = Origin::from_wire(taken.origin.as_deref());
     let carried = taken.images.clone();
     let relay_id = taken.relay_id;
-    // A conversation that was archived while the message waited does not get it: falling back to
-    // the cloud for a chat that no longer exists would spend money on words nobody is reading.
+    // A conversation archived while the message waited does not get it, rather than falling back to
+    // the cloud and spending money on words nobody reads.
     let archived: Option<bool> =
         sqlx::query_scalar("SELECT archived_at IS NOT NULL FROM chats WHERE chat_id = ?")
             .bind(chat_id)
@@ -350,9 +329,8 @@ async fn drain_inner(state: &crate::state::AppState, chat_id: &str, respect_hold
         return;
     }
     let sent = match relay_id {
-        // No pictures on this branch: `send_relayed_message` never takes any, for the reason its
-        // own doc gives — a relay carries `chat_relays.body`, plain text, never an attachment — so
-        // `carried` is not even parsed here.
+        // No pictures on this branch: a relay carries plain text (`send_relayed_message`), so
+        // `carried` is not parsed here.
         Some(relay_id) => {
             // A relay's admission expires while it waits: ask again right before spending the turn.
             if !super::linked::queued_relay_still_goes(state, chat_id, relay_id).await {
@@ -364,9 +342,8 @@ async fn drain_inner(state: &crate::state::AppState, chat_id: &str, respect_hold
             .await
         }
         None => {
-            // A queue row that will not parse is sent without its pictures rather than not sent at
-            // all: the words are the part somebody is waiting on an answer to, and refusing the
-            // whole turn over an unreadable column would lose those too.
+            // A queue row that will not parse is sent without its pictures rather than not at all:
+            // the words are what somebody awaits.
             let images: Vec<crate::execution::runner::Attachment> = carried
                 .as_deref()
                 .and_then(|stored| serde_json::from_str::<Vec<serde_json::Value>>(stored).ok())
@@ -409,12 +386,10 @@ async fn drain_inner(state: &crate::state::AppState, chat_id: &str, respect_hold
 
 /// Puts a refused message back at the front under its old id, then decides who sends it next.
 ///
-/// On `TURN_IN_PROGRESS` the slot's holder drains on release — but only if it releases AFTER the
-/// row is back. The row was deleted before the send was tried, so a holder that released in
-/// between found the queue empty, and nothing would ever drain the restored row. So the slot is
-/// asked again here, as `send_or_queue` does after its own enqueue. It cannot spin: a drain is
-/// spawned only when the slot is free, and a free slot is exactly what a refusal of this kind
-/// did not see — the next attempt either sends, or meets a new holder that drains on release.
+/// On `TURN_IN_PROGRESS` the slot's holder drains on release, but only if it releases AFTER the row
+/// is back; a holder that released in between found the queue empty. So the slot is asked again
+/// here, as `send_or_queue` does after its own enqueue. It cannot spin: a drain is spawned only
+/// when the slot is free, and the next attempt either sends or meets a new holder that drains.
 async fn put_back_refused(
     state: &crate::state::AppState,
     chat_id: &str,
@@ -430,8 +405,7 @@ async fn put_back_refused(
     // Somebody else holds the slot: they drain it when they release, so there is nothing to report.
     // Unless they already released, between this drain taking the row and putting it back.
     if refusal == TURN_IN_PROGRESS {
-        // The same door this drain came through: a drain that respected a hold must not become
-        // one that ignores it just because it lost a race.
+        // The same door this drain came through, so a drain that respected a hold keeps doing so.
         spawn_drain_through(state, chat_id, respect_hold);
         return;
     }
@@ -472,8 +446,7 @@ pub async fn drain_waiting_queues(state: crate::state::AppState) {
 
 /// How many pictures one turn may carry.
 ///
-/// A ceiling on what a person can attach in one go, not on what the model can read. Past a handful
-/// the question stops being about the pictures and the cost of the turn stops being predictable.
+/// A ceiling on what a person can attach in one go, keeping the turn's cost predictable.
 pub const MAX_IMAGES: usize = 5;
 
 /// The largest a single picture may be, as base64 characters. Roughly 5MB of bytes, which is what
@@ -545,9 +518,8 @@ pub async fn send_message(
     send_message_with(state, chat_id, text, &[], origin).await
 }
 
-/// The pin of a HOSTED chat, read fresh and without swallowing a failure: a read error comes back
-/// as the refusal text, so the turn is refused instead of answered by the route's default model
-/// (which may belong to another provider than the one the chat was pinned to).
+/// The pin of a HOSTED chat, read fresh. A read error comes back as the refusal text, so the turn
+/// is refused instead of answered by a default model of possibly another provider.
 pub(super) async fn hosted_pin(
     pool: &sqlx::SqlitePool,
     chat_id: &str,
@@ -567,18 +539,12 @@ pub(super) async fn hosted_pin(
     }
 }
 
-/// The conversation's pinned model (`chats::Answering::model`), read fresh rather than cached
-/// across a turn, for the LOCAL branch.
+/// The conversation's pinned model (`chats::Answering::model`), read fresh, for the LOCAL branch.
 ///
-/// A failure to read it must NOT refuse a local turn: this returns `None` — the route's own
-/// configured default — and logs a warning instead of propagating the error. `recent_exchanges`
-/// takes the same posture when history cannot be read, and `chats::answering`'s own doc makes the
-/// same argument for a missing row answering `Default`. The hosted branch reads through
-/// `hosted_pin` instead and refuses.
+/// A failed read must NOT refuse a local turn: it returns `None` (the route's configured default)
+/// and logs a warning. The hosted branch reads through `hosted_pin` instead and refuses.
 ///
-/// Called from inside the local branch of `send_message_with`, never above the branches: a cloud
-/// turn reaches neither, and hoisting the call would add this query to the busiest path — the
-/// cloud turn — to serve a branch that returns before the cloud path even starts.
+/// Called inside the local branch only: hoisting it would add this query to the cloud turn's path.
 pub(super) async fn pinned_model(state: &crate::state::AppState, chat_id: &str) -> Option<String> {
     match crate::chats::answering(&state.pool, chat_id).await {
         Ok(answering) => answering.model,
@@ -595,18 +561,11 @@ pub(super) async fn pinned_model(state: &crate::state::AppState, chat_id: &str) 
 
 /// Sends a message, with whatever pictures were attached to it.
 ///
-/// The pictures travel INSIDE the message rather than as paths for the model to go and read: they
-/// are part of what was said. Measured against the CLI before any of this was built — a `user` line
-/// whose content is an array with an `image` block is accepted, and a solid magenta square asked
-/// about came back "Magenta".
+/// The pictures travel INSIDE the message (an `image` block in a `user` line), not as paths. That
+/// forces the stdin path, since an argument vector has nowhere for bytes; `steerable` and `images`
+/// are decided together below.
 ///
-/// Which forces the stdin path, because an argument vector holds a string and there is nowhere in
-/// it for bytes to go. `steerable` and `images` are therefore decided together, below, at the one
-/// place that can see both.
-///
-/// Never carries a relay id — this is the door every message a person (or Telegram, or the IDE)
-/// actually sent comes in through, and `send_message_inner` below is what keeps that true rather
-/// than trusting every one of ITS callers to pass `None` correctly.
+/// Never carries a relay id: `send_message_inner` keeps that true instead of trusting its callers.
 pub async fn send_message_with(
     state: &crate::state::AppState,
     chat_id: &str,
@@ -619,11 +578,9 @@ pub async fn send_message_with(
 
 /// Sends a message that arrived by relay from another conversation, recording which relay bore it.
 ///
-/// The one caller of `send_message_inner` allowed to pass a relay id. `relay.rs`'s header explains
-/// why that matters: `chain_of` walks `runs.from_relay_id`, and a run born from a relay that did not
-/// record so would read back as a turn a person wrote — the chain resets to zero exactly where the
-/// cycle brake needs it not to. No images: a relay carries `chat_relays.body`, plain text, never an
-/// attachment — the same reason `spawn_local_turn` never takes any either.
+/// The one caller of `send_message_inner` allowed to pass a relay id: `chain_of` walks
+/// `runs.from_relay_id`, and an unrecorded relay would read as a person's turn, resetting the cycle
+/// brake. No images: a relay carries plain text (`chat_relays.body`).
 pub async fn send_relayed_message(
     state: &crate::state::AppState,
     chat_id: &str,
@@ -646,23 +603,13 @@ pub async fn send_relayed_message(
 
 /// Sends a relayed message, or keeps it until the destination has a turn free.
 ///
-/// The relay path's counterpart to `send_or_queue`, above, and built the same try-then-queue way for
-/// the same reason: asking `is_busy` first would leave a window between "the destination looked
-/// busy" and "the message was queued" in which the turn it meant to wait behind ends and the message
-/// queues behind nothing, waiting for a drain that has already run. Letting `send_relayed_message`
-/// itself refuse is what makes the two steps one decision, exactly as it is for a message a person
-/// typed.
+/// The relay counterpart to `send_or_queue`, built try-then-queue for the same reason: an `is_busy`
+/// check first would leave a window where the turn ends and the message queues behind nothing.
 ///
-/// Before this door existed, a relay into a busy conversation had no second chance at all:
-/// `TURN_IN_PROGRESS` reached the caller as an ordinary refusal, the words were never queued, and a
-/// relay into a conversation that happened to be mid-turn was simply lost. `relay::admit` having
-/// granted the hop is not the same fact as the destination being free to receive it *right now* —
-/// those are two different moments, and only one of them was ever handled.
+/// `relay::admit` granting the hop is not the same fact as the destination being free right now.
 ///
-/// `chats::enqueue_relayed`, not `enqueue`: the relay id has to travel with the waiting message, or
-/// `drain_queued` would have no way to tell a relay-born wait from one a person typed — and, per its
-/// own comment, that distinction is what decides whether the brakes are re-checked before the turn
-/// is spent.
+/// `chats::enqueue_relayed`, not `enqueue`: the relay id must travel with the waiting message so
+/// `drain_queued` can tell it from a typed one and re-check the brakes before spending the turn.
 pub async fn send_relayed_or_queue(
     state: &crate::state::AppState,
     chat_id: &str,
@@ -691,13 +638,10 @@ pub async fn send_relayed_or_queue(
 
 /// The shared body behind `send_message_with` and `send_relayed_message`.
 ///
-/// `relay_id` is written into the `INSERT INTO runs` below in the same statement that creates the
-/// row — never by an `UPDATE` once the id is known. That is the property 0122 exists for: an INSERT
-/// followed by an UPDATE has a window in which a relay-born run sits with `from_relay_id IS NULL`,
-/// and `relay::chain_of` cannot tell that window apart from a turn a person actually wrote — it
-/// would stop its walk there and hand `relay::admits` a chain that reads as one hop shorter than it
-/// is. A failure between the two statements would make that misreading permanent rather than a race
-/// that usually loses.
+/// `relay_id` is written in the same `INSERT INTO runs` that creates the row, never by a later
+/// `UPDATE`: in the gap a relay-born run has `from_relay_id IS NULL`, `relay::chain_of` would stop
+/// its walk there, and `relay::admits` would see a chain one hop short (permanently, if the
+/// second statement failed).
 ///
 /// `force_mcp_only` withholds the machine's tools whatever `tool_policy_for` would answer: for a
 /// turn nobody at the keyboard asked for, which keeps its `origin` for all else the origin decides.
@@ -712,7 +656,7 @@ pub(super) async fn send_message_inner(
     relay_id: Option<i64>,
     force_mcp_only: bool,
 ) -> Result<i64, String> {
-    // What the model reads. `runs.prompt` keeps `text`, the words that were typed (spec D1).
+    // What the model reads. `runs.prompt` keeps `text`, the words that were typed.
     let model_text = model_text.unwrap_or(text);
     // Refused before the slot is taken, so a turn nobody can send costs nothing and leaves the
     // conversation answerable.
@@ -735,32 +679,20 @@ pub(super) async fn send_message_inner(
         }
     }
 
-    // Who answers this conversation. Two steps, in order of how specific the fact is: the chat's
-    // own row, then the origin — every Telegram conversation with no row lands on the last one.
-    //
-    // Precedence and not a combination, because these are not the same kind of fact. A row is a
-    // choice somebody made about THIS topic; the origin is a guess about the sender, and a guess
-    // must not outrank a choice.
+    // Who answers this conversation: the chat's own row, then the origin. Precedence, not a
+    // combination: a row is a choice about THIS topic, the origin only a guess about the sender.
     let chosen = crate::chats::brain_of(&state.pool, chat_id)
         .await
         .map_err(|e| e.to_string())?;
-    // Whether this chat's brain is `openrouter`. Resolved and acted on BEFORE `wants_local` below,
-    // and unlike it, never falls through to the block that follows: the only way to reach the
-    // hosted route is a `chats` row that says so directly.
+    // Whether this chat's brain is `openrouter`. Acted on BEFORE `wants_local` and never falls
+    // through: the hosted route is reached only by a `chats` row that says so.
     let wants_hosted = chosen == Some(crate::chats::Brain::OpenRouter);
 
-    // This replaces the PLACEHOLDER `(None, Some(Brain::OpenRouter)) => false` arm that used to
-    // live inside `wants_local`'s own match, and answers it the opposite way the placeholder's own
-    // comment warned about: an `openrouter` turn is never handed to the cloud CLI. It either goes
-    // to the hosted model or it is refused outright — see `NO_HOSTED_MODEL`'s doc comment for why
-    // there is no fallback here the way `wants_local` below has one: falling through would put a
-    // conversation that asked to stay off the CLI onto the bill, and the person would find out from
-    // the invoice.
+    // An `openrouter` turn is never handed to the cloud CLI: it goes to the hosted model or is
+    // refused (see `NO_HOSTED_MODEL`), since falling through would bill a chat that asked to stay off it.
     if wants_hosted {
-        // The conversation's pinned model, read inside the branch (see `pinned_model`'s doc for
-        // why). Unlike the local branch, a failed read REFUSES: answering with the route's default
-        // model would hand a chat pinned to one provider's model to another model, and possibly
-        // another provider, without a word.
+        // The pinned model, read inside the branch. Unlike the local branch, a failed read REFUSES
+        // rather than silently answering with another model or provider.
         let pinned_model = hosted_pin(&state.pool, chat_id).await?;
         let cost_unknown = state
             .assistants
@@ -769,8 +701,7 @@ pub(super) async fn send_message_inner(
             .assistants
             .assistant_for(crate::chats::Brain::OpenRouter, pinned_model.as_deref())
         {
-            // A hosted turn carries text only: sent anyway, the pictures would be dropped without
-            // a word and the answer would be about a message nobody wrote.
+            // A hosted turn carries text only; pictures would be silently dropped.
             Ok(_) if !images.is_empty() => Err(IMAGES_NEED_CLOUD.to_string()),
             Ok(assistant) => {
                 let mut slot = slot;
@@ -799,13 +730,11 @@ pub(super) async fn send_message_inner(
         Some(crate::chats::Brain::Cloud) | Some(crate::chats::Brain::OpenRouter) => false,
         None => undeclared_brain_wants_local(origin),
     };
-    // Whether local was CHOSEN or merely inferred, which is what decides the refusal below: a
-    // `chats` row saying `local` is somebody's word about where this work stays.
+    // Whether local was CHOSEN or merely inferred, which decides the refusal below.
     let local_was_chosen = chosen == Some(crate::chats::Brain::Local);
 
     if wants_local {
-        // The conversation's pinned model — same reason and posture as the hosted call site above;
-        // see `pinned_model`'s own doc.
+        // The pinned model (see `pinned_model`).
         let pinned_model = pinned_model(state, chat_id).await;
         match state
             .assistants
@@ -829,16 +758,12 @@ pub(super) async fn send_message_inner(
                 )
                 .await;
             }
-            // A conversation that SAYS `local` and has no local model refuses. Falling through to
-            // the cloud would be the worst possible way to find that out: on the bill, for a chat
-            // that said it was staying on the machine. The refusal comes before any row is
-            // inserted, so nothing was spent and nothing has to be explained away afterwards.
+            // A conversation that SAYS `local` and has no local model refuses; falling through
+            // would bill the cloud for a chat meant to stay on the machine. Refused before any row.
             Err(refusal) if local_was_chosen => {
                 return Err(refusal.message(crate::chats::Brain::Local).to_string());
             }
-            // The origin path keeps its old shape on purpose: a Telegram chat with no local model
-            // has always simply gone to the cloud, and has never claimed otherwise. Refusing here
-            // would take the bot off the air to enforce a promise nobody made.
+            // The origin path keeps going to the cloud: refusing would take the bot off the air.
             Err(_) => {}
         }
     }
@@ -848,18 +773,13 @@ pub(super) async fn send_message_inner(
         .map_err(|e| e.to_string())?;
     // Where this conversation runs, and — through `tool_policy_for` — how much it may do there.
     //
-    // Read for EVERY turn and not only for the elevated ones, because the working directory is also
-    // how the CLI finds a session at all: it keys its transcripts by the directory they were had in,
-    // so a `--resume` launched from the wrong place does not fail, it silently starts a new session.
-    // That would strand a Telegram message to an IDE-rooted chat in a fresh context while the window
-    // went on showing the conversation it thought it was continuing.
+    // Read for EVERY turn: the CLI keys transcripts by working directory, so a `--resume` from the
+    // wrong place silently starts a new session.
     let cwd = crate::chats::cwd_of(&state.pool, chat_id)
         .await
         .map_err(|e| e.to_string())?;
-    // A conversation rooted in a git worktree with no workflow of its own gets one before the
-    // policy below reads the hook — otherwise it would answer `McpOnly` with nothing saying why
-    // (decision of 2026-10-11; `chats::seed` has the rule). A failure is logged and the turn goes
-    // on as it would have: the seed is a convenience, and the policy still reads what is on disk.
+    // A conversation rooted in a git worktree with no workflow gets one before the policy reads the
+    // hook (`chats::seed`). A failure is logged and the turn goes on.
     if let Some(dir) = cwd.clone() {
         let seeded = tokio::task::spawn_blocking(move || {
             crate::chats::seed::seed_if_empty(std::path::Path::new(&dir))
@@ -900,25 +820,16 @@ pub(super) async fn send_message_inner(
             cwd.as_deref(),
             origin,
             hook_wired,
-            // Whether another conversation handed this turn over, and if so whether it may keep the
-            // tools: the first hop out of a typed turn, from a sender that read nothing untrusted
-            // (decision of 2026-10-11). Read here, as the turn starts, so a relay that waited in
-            // the queue is judged by what its sender has read by now.
+            // Whether a relay may keep the tools: the first hop out of a typed turn, from a sender
+            // that read nothing untrusted. Read as the turn starts, so a queued relay is judged late.
             crate::relay::handover_of(&state.pool, relay_id).await,
         )
     };
-    // The configured Telegram doctrine, resolved HERE and not inside the spawned task below,
-    // because `origin` is what decides it and `origin` does not survive to that task: the task
-    // reads `chats::answering` instead, which knows the chat's own instructions and nothing about
-    // which door the message came in by. `None` for every other origin, so a shell turn — sitting
-    // at this machine, with a person watching — never has a channel-wide doctrine pushed onto it.
+    // The configured Telegram doctrine, resolved HERE because `origin` does not survive to the
+    // spawned task. `None` for every other origin, so a shell turn never gets a channel-wide doctrine.
     //
-    // Voice sits with the shell here, and by decision rather than by omission: a spoken turn is
-    // somebody at this machine talking into its microphone, which is the same presence the
-    // exemption is about — the argument `tool_policy_for` makes at length. Written out rather than
-    // swept up by a wildcard, so that the next origin — which will arrive over a network, as every
-    // origin after the first has — is a compile error here instead of silently inheriting the
-    // doctrine a Telegram channel was given.
+    // Voice sits with the shell by decision (somebody at this machine; see `tool_policy_for`), and
+    // origins are written out so a new one is a compile error.
     let doctrine = doctrine_for(state, origin);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe = exe.to_string_lossy().to_string();
@@ -942,35 +853,21 @@ pub(super) async fn send_message_inner(
     // or a future dropped at any await below, removes it rather than leave it in the temp dir.
     let mcp_file = UnclaimedMcpConfig(Some(mcp_path));
 
-    // Assigned by the daemon and persisted with the row, exactly as `runs::create_run_inner` does
-    // it, so an assistant turn is not the one kind of run that can exist without a session id. A
-    // first turn had neither `--resume` nor `--session-id`, so its id existed only if the CLI's
-    // stream happened to announce one — and `budget.rs` keys spend on `session_id`, so a turn whose
-    // stream carried no `init` event was money charged against nothing. Continuing a chat keeps the
-    // session being resumed rather than minting a rival id for the same conversation.
-    //
-    // Writing it at INSERT rather than waiting for the stream also closes the read-untrusted
-    // barrier's blind spot: `get_session` refuses to resume a session any run READ mail in, and a
-    // turn killed before its stream reported an id used to leave a row with no session to match on.
+    // The session id is assigned by the daemon and persisted with the row, as `runs::create_run_inner`
+    // does: `budget.rs` keys spend on it, and `get_session`'s read-untrusted barrier needs a session
+    // to match even if the turn dies before its stream reports one. A continuing chat keeps the
+    // session being resumed.
     let session_id = resume.clone().unwrap_or_else(crate::auth::generate_uuid_v4);
-    // `chat_id` alongside the session, because they answer different questions and diverge on
-    // purpose. The session is what the NEXT turn resumes, and this module drops it whenever a turn
-    // read third-party text — so a conversation that has read mail once is spread across several
-    // sessions, and no amount of joining on `session_id` reassembles it. The chat is the thread.
+    // `chat_id` is the thread: sessions are dropped whenever a turn read third-party text, so
+    // `session_id` alone cannot reassemble a conversation.
     //
-    // `answered_by` alongside them, written at INSERT for the same reason `session_id` is: a turn
-    // that is cancelled before it produces a word still has to say who was answering it. It is a
-    // literal here rather than a parameter because everything that reaches this line is on the CLI
-    // path — the branch above is where the other answer is given.
+    // `answered_by` is written at INSERT so a turn cancelled before its first word still says who
+    // answered; a literal because every path reaching this line is the CLI.
     //
-    // `from_relay_id` alongside them for the reason this function's own doc comment gives: it is
-    // `relay_id` unchanged, in the same statement, so a relay-born run can never exist without it.
+    // `from_relay_id` is `relay_id` unchanged, in the same statement (see the doc comment).
     //
-    // `origin` alongside those, and written HERE rather than derived later, because there is
-    // nowhere later to derive it from: it is what the client said when it sent this message, and
-    // this INSERT is the last moment anything holds that word. 0119 exists for one reader —
-    // `relay::admit`, deciding whether the turn asking for a relay was a Telegram turn — and a
-    // reader that has to guess is the failure that migration is fixing.
+    // `origin` is written HERE because nothing later can derive it; `relay::admit` reads it to tell
+    // a Telegram turn.
     let id = sqlx::query(
         "INSERT INTO runs (prompt, status, mode, session_id, chat_id, answered_by, from_relay_id,
                            origin, created_at)
@@ -986,11 +883,9 @@ pub(super) async fn send_message_inner(
     .await
     .map_err(|e| e.to_string())?
     .last_insert_rowid();
-    // A relay whose sender read third-party text hands this turn that text as its prompt, so the
-    // run is marked here, before the turn is spawned: `handover_of` above only keeps THIS turn
-    // `McpOnly`, and an unmarked row would let it leave a resumable session that the next typed turn
-    // picks up with full tools. A mark that fails ends the run as failed and returns the refusal;
-    // the slot and the MCP file are released by their own drops, as for every early return here.
+    // A relay whose sender read third-party text is marked here, before the spawn: `handover_of`
+    // only keeps THIS turn `McpOnly`, and an unmarked row would leave a resumable session the next
+    // typed turn picks up with full tools. A failed mark ends the run as failed and refuses.
     inherit_relay_taint(&state.pool, id, relay_id).await?;
     crate::chats::stamp_project(&state.pool, id, chat_id).await;
     // A channel conversation sees "working" as soon as its turn exists. A no-op for any other chat.
@@ -998,27 +893,17 @@ pub(super) async fn send_message_inner(
 
     // The relay learns which turn answered it, now that the turn has an id to learn.
     //
-    // After the INSERT and not inside it, because the run's id does not exist until the run does —
-    // which is exactly why this pointer and `runs.from_relay_id` are not equally trusted. That one
-    // is written in the same statement as the run and is what `relay::chain_of` walks; this one is
-    // a second write that can fail on its own, and 0122's header says plainly that nothing
-    // security-critical may read it.
-    //
-    // A warning and not a refusal, therefore. The turn is already under way; undoing it because an
-    // audit pointer would not write would be trading the thing somebody is waiting for against the
-    // record of it.
+    // After the INSERT, since the run's id does not exist before it. So this pointer is less
+    // trusted than `runs.from_relay_id`: a second write that can fail alone, never to be read by
+    // anything security-critical. A warning, not a refusal; the turn is already under way.
     if let Some(relay_id) = relay_id
         && let Err(error) = crate::relay::mark_delivered(&state.pool, relay_id, id).await
     {
         tracing::warn!(%error, id, relay_id, "the relayed turn started but was not stamped onto its relay");
     }
 
-    // Written after the row exists, because the turn's own id is what names the files — which is
-    // what makes two people pasting the same screenshot two different files rather than a race.
-    //
-    // A failure here is not a failed turn. The pictures are already in memory and on their way to
-    // the model; what is lost is the window's ability to show them afterwards, which is worth a
-    // warning and not worth refusing a turn somebody is waiting for.
+    // Written after the row exists: the turn's id names the files, so identical screenshots never
+    // race. A failure is a warning, not a failed turn; only showing them afterwards is lost.
     let kept = {
         let state = state.clone();
         let images = images.to_vec();
@@ -1033,19 +918,11 @@ pub(super) async fn send_message_inner(
     let prompt = model_text.to_string();
     // The conversation so far, for a turn that has no session to hold it.
     //
-    // `resume` is `None` on a first turn — where there is nothing to replay and this adds nothing —
-    // and on the three cases where a session was deliberately let go of: a turn that read
-    // third-party text, somebody asking for a fresh context, and a picked-up conversation too large
-    // for any window a model has. Size on its own is no longer one of them; the CLI compacts inside
-    // the session instead, so an ordinary long conversation never reaches this branch at all.
-    //
-    // What is left is genuinely a new context, and this is what stops it beginning as a stranger
-    // while the transcript above it reads as one unbroken conversation.
-    //
-    // The same answer the LOCAL path has always given, for the same reason and through the same
-    // function: no session to resume, so the exchanges are read back instead. A failure to read
-    // them is not a failure of the turn — a model answering without the history is worse than one
-    // answering with it, and better than one that refuses.
+    // `resume` is `None` on a first turn (nothing to replay) and where a session was deliberately
+    // dropped: a turn that read third-party text, a fresh-context request, or a conversation too
+    // large for any model window. Those start a new context, and this keeps it from beginning as a
+    // stranger. Same as the LOCAL path: the exchanges are read back, and a failed read does not
+    // fail the turn.
     let prompt = match &resume {
         Some(_) => prompt,
         None => match rotated_prompt(&state.pool, chat_id, id, &prompt).await {
@@ -1056,18 +933,15 @@ pub(super) async fn send_message_inner(
             // A done `/compact` floors the window and its handoff leads the summary.
             None => match super::compaction::replay_window(&state.pool, chat_id).await {
                 Ok((handoff, older, tail)) => {
-                    // What no longer fits verbatim is summarised rather than dropped (spec P6 (ii)).
-                    // Only here, on the rotation of a CLI conversation: the local path replays on
-                    // EVERY turn and must not pay a model call for each of them.
+                    // What no longer fits verbatim is summarised, not dropped. Only on a CLI rotation:
+                    // the local path replays EVERY turn and must not pay a model call for each.
                     let rolled = rolled_up(state.runner.as_ref(), &older).await;
                     let summary = super::compaction::joined(handoff, rolled);
                     if !tail.is_empty() || summary.is_some() {
                         replayed_after(summary.as_deref(), &tail, &prompt)
                     } else {
-                        // Nothing of our own to replay. On an ordinary new conversation that is the
-                        // truth and the prompt stands alone — but a chat picked up from the editor has
-                        // a past that simply is not in our runs, and beginning it blank is the
-                        // complaint this feature answers.
+                        // Nothing of our own to replay: right for a new conversation, but a chat
+                        // picked up from the editor has a past that is not in our runs.
                         match handed_over(&state.pool, chat_id).await {
                             history if !history.is_empty() => replayed(&history, &prompt),
                             _ => prompt,
@@ -1081,16 +955,13 @@ pub(super) async fn send_message_inner(
             },
         },
     };
-    // A browser agent's reply that could not be delivered is said to the model once, in front of
-    // whatever else this turn sends (resumed or replayed alike); `runs.prompt` keeps what the person
-    // typed, so a later replay of the history cannot repeat it. A read failure sends no prefix.
-    // The bodies are the browser agent's own output, web text it read included, so the turn that
-    // sees them is marked `read_untrusted` before it is spawned; a mark that fails sends no prefix.
+    // An undelivered browser-agent reply is said to the model once, in front of this turn's prompt;
+    // `runs.prompt` keeps the typed text, so a replay cannot repeat it. A read failure sends no prefix.
+    // The bodies include web text, so the turn is marked `read_untrusted` before the spawn; a failed
+    // mark sends no prefix.
     //
-    // Peek, mark, THEN take: taking stamps the notices consumed by this run, so taking before the
-    // mark would lose them whenever the mark failed — consumed by a turn that never saw them. A
-    // failed mark leaves them unconsumed for the next turn. A notice posted between the peek and
-    // the take is taken too, which is safe: the run is already marked by then.
+    // Peek, mark, THEN take: taking stamps the notices consumed, so taking first would lose them
+    // when the mark fails. A notice posted between peek and take is taken too, safely (already marked).
     let pending = crate::chats::notices::has_unconsumed(
         &state.pool,
         chat_id,
@@ -1411,7 +1282,7 @@ mod tests {
         panic!("turn {id} never settled");
     }
 
-    // --- E25: hosted pin read, Gemini routing and cost ---
+    // --- Hosted pin read, Gemini routing and cost ---
 
     /// What a loopback provider stub saw: the `Authorization` header and the JSON body.
     type Seen = Arc<std::sync::Mutex<Vec<(Option<String>, serde_json::Value)>>>;
@@ -1500,7 +1371,7 @@ mod tests {
         (cost, openrouter_seen, gemini_seen)
     }
 
-    /// E25: an unpinned chat whose route default is a `gemini-api/` model goes to Google and
+    /// An unpinned chat whose route default is a `gemini-api/` model goes to Google and
     /// records an unknown cost.
     #[tokio::test]
     async fn a_gemini_default_model_with_no_pin_records_unknown_cost() {
@@ -1518,7 +1389,7 @@ mod tests {
         assert_eq!(cost, None, "Google's price is unknown, not free");
     }
 
-    /// E25 through `send_message_with`: only the pin read (`chats::answering`) fails, while
+    /// Through `send_message_with`: only the pin read (`chats::answering`) fails, while
     /// `brain_of` succeeds, so the refusal comes from the pin read alone. The turn starts no run
     /// and the chat's slot is left free.
     #[tokio::test]
@@ -1560,7 +1431,7 @@ mod tests {
         assert!(again.is_err(), "the slot was released: {again:?}");
     }
 
-    /// E25: a hosted turn whose pin cannot be read is refused rather than answered by the route's
+    /// A hosted turn whose pin cannot be read is refused rather than answered by the route's
     /// default model. On a closed pool the read fails. (Does not cover the `send_message_with`
     /// path; see `a_failed_pin_read_refuses_the_turn_through_send`.)
     #[tokio::test]
@@ -1576,7 +1447,7 @@ mod tests {
         );
     }
 
-    /// E25: a `gemini-api/` pin on an `openrouter`-brain chat goes to Google with the Google key,
+    /// A `gemini-api/` pin on an `openrouter`-brain chat goes to Google with the Google key,
     /// never to OpenRouter, and its cost is unknown (NULL), not zero.
     #[tokio::test]
     async fn a_gemini_pinned_chat_reaches_google_and_records_unknown_cost() {
@@ -2791,7 +2662,7 @@ mod tests {
         assert!(!handed.contains(typed), "{handed:?}");
     }
 
-    // --- Rotation summary (chats-dev-env spec P6 (ii)) ---
+    // --- Rotation summary ---
 
     async fn seed_turn(pool: &SqlitePool, chat: &str, asked: &str, answered: &str, untrusted: i64) {
         sqlx::query(

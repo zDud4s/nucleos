@@ -1,4 +1,4 @@
-//! Per week / project / aggregate metrics (spec 2026-10-04-devtime-design §6), each with its case
+//! Per week / project / aggregate metrics, each with its case
 //! count and confidence, and first-pass success by model × subagent type × effort.
 //!
 //! * avoidable fraction = (rework + avoidable inefficiency) / active time;

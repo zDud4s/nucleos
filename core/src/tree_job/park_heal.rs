@@ -1,17 +1,13 @@
-//! Parks nobody can answer (ticket #341: green branches that never land).
+//! Parks nobody can answer.
 //!
-//! Two leaks kept green work from landing and trees open for ever:
-//!
-//! 1. **Orphan park.** A branch parked from `green` records the decision it waits on
-//!    (`park.decision_id`). Only an answer to that very decision resumes it, and `branch_step` does
-//!    nothing for `parked`. When the decision was closed another way (obsolete, answered after a
-//!    newer park) the branch stayed parked for good although its gate had passed.
-//!    [`heal_orphans`] puts such a branch back to `green`, so the driver merges it. A park with no
-//!    `decision_id` is a manual one and is left alone, and only `green` is healed: any other state
-//!    resumed here would need its node launched again.
-//! 2. **A tree that only waits.** A job whose every unfinished branch is parked, unchanged for
-//!    [`STALE_PARK_SECS`], is surfaced with exactly one ownerless decision (`stale-park-<job>`,
-//!    insert-or-ignore, so it is never asked twice, answered or not). Nothing is closed for them.
+//! 1. **Orphan park.** A branch parked from `green` records its decision (`park.decision_id`); only
+//!    an answer to that decision resumes it, and `branch_step` ignores `parked`. If the decision was
+//!    closed another way, [`heal_orphans`] puts the branch back to `green` so the driver merges it.
+//!    A park with no `decision_id` is manual and left alone; only `green` is healed, since any
+//!    other state would need its node launched again.
+//! 2. **A tree that only waits.** A job whose unfinished branches are all parked, unchanged for
+//!    [`STALE_PARK_SECS`], gets exactly one ownerless decision (`stale-park-<job>`, insert-or-ignore,
+//!    so it is never asked twice). Nothing is closed for it.
 
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;

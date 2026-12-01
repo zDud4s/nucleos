@@ -562,11 +562,9 @@ describe("System - health readout", () => {
     await renderSystem();
 
     // Found by its own opening words, and then checked to BE a live region.
-    //
-    // It used to be `findByRole("status")`, on the argument that the page headline also says
-    // "timed out" and a bare `findByText` would throw on two matches. Both halves still hold;
-    // what changed is that `ConfirmButton` now renders a polite region of its own — empty at
-    // rest — so "the only status on the page" is no longer a way to name anything.
+    // Not `findByRole("status")`: `ConfirmButton` renders a polite region of its own, empty at
+    // rest, so "the only status on the page" names nothing. The headline also says "timed out",
+    // so a bare `findByText` would match twice.
     const notice = await screen.findByText(/^The readout timed out\.$/);
     expect(notice.closest("[role=status]")).not.toBeNull();
     expect(notice.textContent).toMatch(/timed out/i);

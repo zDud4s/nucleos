@@ -1,15 +1,14 @@
 //! A red branch catches up with the integration branch before it is fixed, and a red that keeps
 //! repeating outside the fix's diff is not fixed again.
 //!
-//! A branch opened early can gate red on a failure a sibling already fixed on the feature branch.
-//! A fix run cannot own that failure and burns an attempt on it. So `red()` first asks whether the
-//! feature branch's head is an ancestor of the branch's; if not, the feature branch is merged into
-//! the branch through the VCS queue (the path every driver merge takes), no fix is counted, and the
-//! branch is re-gated. A conflicting catch-up goes to `merge_recovery::resolve_in_tree`.
+//! A branch can gate red on a failure a sibling already fixed on the feature branch. So `red()`
+//! first asks whether the feature branch's head is an ancestor of the branch's; if not, the feature
+//! branch is merged into the branch through the VCS queue, no fix is counted, and the branch is
+//! re-gated. A conflicting catch-up goes to `merge_recovery::resolve_in_tree`.
 //!
-//! Item two: each red records the sorted ids of its failed tests. The same ids twice in a row, with
-//! the fix's diff touching none of those tests' files or modules, mean the fixes are not reaching
-//! the failure; a further fix would be spent for nothing, so the owner is asked instead.
+//! Each red also records the sorted ids of its failed tests. The same ids twice in a row, with the
+//! fix's diff touching none of those tests' files or modules, mean the fixes are not reaching the
+//! failure, so the owner is asked instead of spending another fix.
 
 use std::path::Path;
 use std::time::Duration;

@@ -43,28 +43,22 @@ import "../pages/projects.css";
 /**
  * What a project does on its own, and the two brakes on it.
  *
- * Everything the inspector's `rules` view used to draw, lifted out whole so it can live where a
- * person goes to change how a project behaves. The inspector is a stop-gap for reading the tree —
- * `router.tsx` says the Código mode replaces it — and this is the one part of it that nothing
- * replaces: the rules that start work with nobody asking, the gate that measures it, the post-merge gate, the judge that
- * answers for you on Auto, and the ceiling that stops it piling up, and the IDE verify switch beside them. Safety controls found only by
- * a link from a file browser are safety controls nobody finds.
+ * The rules that start work with nobody asking, the gate that measures it, the post-merge gate, the
+ * judge that answers for you on Auto, the ceiling that stops work piling up, and the IDE verify
+ * switch. These are safety controls and live where a person goes to change how a project behaves.
  *
  * **Self-contained on purpose.** It takes a project id and reads the rules itself. React Query
- * shares the read with any page that already made it — the inspector reads the same key for its
- * header and its concerns strip — so mounting this somewhere else costs no second request and
- * needs no prop threading.
+ * shares the read with any page that already made it (the inspector reads the same key), so
+ * mounting this elsewhere costs no second request and needs no prop threading.
  *
- * **It writes, and says so.** Two of the panels below change the núcleo's database: the judge and
- * the ceiling. Neither changes the project's `autopilot` settings document, which is edited in the
- * workspace's "Autopilot rules" panel (`project/AutopilotRules.tsx`). This component links to that
- * editor rather than growing a second one.
+ * **It writes.** Two panels change the núcleo's database: the judge and the ceiling. Neither changes
+ * the project's `autopilot` settings document, which is edited in `project/AutopilotRules.tsx`;
+ * this component links to that editor rather than growing a second one.
  *
  * **It says when it was read.** The rules are read on open and on window focus, not on a timer
- * (`data/projects.ts` says why), so the time of the read is on the page with a way to ask again —
- * and when a later read fails, what is shown is labelled as the last good one rather than passed off
- * as current. The two writes are withdrawn while that is so: a control that acts beside a reading
- * nobody can vouch for is a control acting on a guess.
+ * (`data/projects.ts` says why), so the read time is on the page with a way to ask again. When a
+ * later read fails, what is shown is labelled as the last good one, and the two writes are
+ * withdrawn: a control acting beside a reading nobody can vouch for acts on a guess.
  */
 export interface OnItsOwnProps {
   projectId: string;
@@ -131,9 +125,7 @@ export function OnItsOwn({ projectId }: OnItsOwnProps) {
  * When a read landed, as the wall clock says it.
  *
  * A clock time and not "12s ago": nothing re-renders this line on a timer, so a relative phrase
- * would say "just now" for as long as the page stayed open — a claim of currency that grows less
- * true every second it is on screen. `14:02` stays exactly as true as it was. Same reading
- * `StaleNote` gives, so the two agree when both are on the page.
+ * would keep saying "just now". Same reading `StaleNote` gives, so the two agree on one page.
  *
  * Nothing at all for a read that has not landed: zero is "never", and formatting it would date the
  * page to 1970.
@@ -154,10 +146,8 @@ export function ReadAt({ at }: { at: number }) {
 /**
  * A panel's reasoning, one line up front and the rest behind "why?".
  *
- * Every panel here used to open with a full paragraph of justification — good help for somebody
- * new, and four paragraphs re-read on every visit by somebody who is not. The lead keeps the fact;
- * the reasoning is one click away and costs no pixels until asked for. `Quiet` has this shape but
- * means "nothing here", which these panels are not, so the disclosure is its own.
+ * The lead keeps the fact; the reasoning is one click away. `Quiet` has this shape but means
+ * "nothing here", which these panels are not, so the disclosure is its own.
  */
 export function Why({ lead, children }: { lead: ReactNode; children: ReactNode }) {
   const [open, setOpen] = useState(false);
@@ -195,17 +185,13 @@ export function Why({ lead, children }: { lead: ReactNode; children: ReactNode }
  * project gets only once somebody writes rules for it, and a project with no file
  * simply does nothing on its own.
  *
- * **Where the file is comes from the daemon** (`rules_path`), because the page
- * carried `.ai/autopilot.yaml` as a literal and was wrong the day the file moved.
+ * **Where the file is comes from the daemon** (`rules_path`), never a literal path.
  *
- * `unreadable` is the row that has to be loud. `config.rs` parses with
- * `deny_unknown_fields` precisely so a typo is an error rather than a silently
- * empty ruleset — but that error used to reach only a log line, so writing
- * `schedule:` for `schedules:` stopped all autonomy for the project and looked
- * exactly like nothing happening. The daemon's own message is the whole content
- * of that finding, so it is shown verbatim and first — and beside it the one
- * gesture that ends it, the editor, which the alert used to leave the person to
- * find on their own.
+ * `unreadable` is the row that has to be loud. `config.rs` parses with `deny_unknown_fields`
+ * precisely so a typo is an error rather than a silently empty ruleset; writing `schedule:` for
+ * `schedules:` stops all autonomy for the project and looks exactly like nothing happening. The
+ * daemon's own message is the whole content of that finding, so it is shown verbatim and first,
+ * beside the one gesture that ends it, the editor.
  *
  * **Not a `Panel` and not a `Badge`.** A file reads as a file: its name, its state
  * beside it, and where it is. The line also carries when it was read and a way to
@@ -288,21 +274,15 @@ const CLOCK_SAID: Record<AutonomyRule["clock"], string> = {
 /**
  * Everything that starts work here without you, as one table.
  *
- * Two panels became one for the reason the Teams console became a table: a
- * project with two schedules and one trigger read as two half-empty lists
- * rather than as *three things run here on their own*, and a card whose blocks
- * appear only sometimes starts the next row at a different height every time. A
- * table cannot have that defect, because the columns line up by being columns.
+ * One table rather than two lists, so a project with two schedules and one trigger reads as *three
+ * things run here on their own* and the columns line up.
  *
- * **Not drawn at all when the file will not parse.** The two lists it replaces
- * printed "nothing is scheduled" and "no commit starts anything here" directly
- * under an alert that had just said every rule below was absent because none
- * could be loaded.
+ * **Not drawn at all when the file will not parse**: a "nothing is scheduled" under an alert that
+ * says no rule could be loaded would contradict it.
  *
- * **Empty is one line, not a lesson.** It was a `Teach` block — the primitive for
- * when the emptiness *is* the screen — spending four hundred pixels inside a panel
- * with three more below it. `Quiet` keeps the sentence, puts the reasoning behind
- * "why?", and keeps the one gesture that would fill the space in plain sight.
+ * **Empty is one line, not a lesson.** `Teach` is for when the emptiness *is* the screen; here
+ * `Quiet` keeps the sentence, puts the reasoning behind "why?", and keeps the one gesture that
+ * would fill the space in plain sight.
  */
 function Autonomy({ projectId, rules }: { projectId: string; rules: ProjectRules }) {
   if (rules.rules_file === "unreadable") return null;
@@ -426,9 +406,8 @@ function RuleRows({ rule }: { rule: AutonomyRule }) {
 /**
  * What makes a rule go, drawn as what it is.
  *
- * A cron expression is a literal and gets a box; a branch is a name and does
- * not. They used to share one chip, so `0 3 * * *` and `main` — a schedule and
- * a git ref, which have nothing in common — wore identical clothes.
+ * A cron expression is a literal and gets a box; a branch is a name and does not, so a schedule and
+ * a git ref do not wear identical clothes.
  */
 function Trigger({ rule }: { rule: AutonomyRule }) {
   if (rule.clock === "commit") {
@@ -485,12 +464,10 @@ function Today({ today }: { today: AutonomyRule["today"] }) {
 /**
  * What measures this project's work, and when.
  *
- * **Out of `variant="dim"`.** `dim` means "present but not the thing you came
- * for", and this panel carries the most consequential sentence on the page: a
- * queue set to wait for a gate that does not exist refuses every merge, over a
- * key in an unreviewed file. It is an `ErrorNote` — the ladder's full red box —
- * with the key in the mono face because it is a key, the sentence around it in
- * the body face because a person wrote it, and the way to the editor inside it.
+ * **Not `variant="dim"`.** `dim` means "present but not the thing you came for", and this panel
+ * carries the most consequential sentence on the page: a queue set to wait for a gate that does
+ * not exist refuses every merge. It is an `ErrorNote` (the full red box) with the key in the mono
+ * face, the sentence in the body face, and the way to the editor inside it.
  */
 function GatePanel({
   projectId,
@@ -569,35 +546,28 @@ function reachOf(value: string, route: JudgeRoute | null): number {
 /**
  * Who answers for a conversation on `auto`.
  *
- * A project-level answer to a per-conversation question, and that is deliberate: the rung belongs
- * to the chat window, but WHO may say yes on your behalf belongs to the codebase being worked in.
- * A judge you trust on a scratch repository is not one you want on the thing that pays the rent.
+ * A project-level answer to a per-conversation question, deliberately: the rung belongs to the chat
+ * window, but WHO may say yes on your behalf belongs to the codebase being worked in.
  *
- * **Three states, and the middle one is the reason this is not a checkbox.** The default is the
- * local brain — every project has it without anybody deciding anything, and it should follow the
- * default wherever the default moves. Switched off is somebody having decided the opposite ON
- * PURPOSE, and it has to survive a change to what the default is. A two-state control would fuse
- * them and quietly re-enable a judge somebody had turned off.
+ * **Three states, and the middle one is why this is not a checkbox.** The default is the local
+ * brain and follows the default wherever it moves. Switched off is somebody having decided the
+ * opposite ON PURPOSE, and it has to survive a change to what the default is; a two-state control
+ * would fuse them and quietly re-enable a judge somebody had turned off.
  *
- * **The menu is a draft, and nothing is written until somebody says so.** It used to write on
- * `change` — and on Windows, Tab onto a closed select and one press of ↓ fires `change` without
- * opening the list, so looking at the options was enough to hand approval to a different model.
- * Now the menu only moves a draft; "Use this judge" appears when the draft differs, and a change
- * that WIDENS who answers — from nobody to anybody, or to a hosted model — takes the two-click
- * interlock. A narrowing change is one click, because taking authority away is never the dangerous
- * direction. After the write the panel says what it replaced, with an undo, in a live region: the
- * sentence above used to change silently after a refetch, which a screen reader never heard.
+ * **The menu is a draft, and nothing is written until somebody says so.** On Windows, Tab onto a
+ * closed select and one press of ↓ fires `change` without opening the list, so writing on `change`
+ * would hand approval to a different model by merely looking at the options. "Use this judge"
+ * appears when the draft differs, and a change that WIDENS who answers (from nobody to anybody, or
+ * to a hosted model) takes the two-click interlock. A narrowing change is one click. After the
+ * write the panel says what it replaced, with an undo, in a live region so a screen reader hears it.
  *
- * The menu is the daemon's own — `GET /assistant/models`, the same read the chat window's picker
- * draws — narrowed to the two routes that can judge. `cloud` is absent because it answers through
- * the CLI, and a CLI launched to answer a hook would re-enter that hook; the daemon refuses it
- * either way, and this is the half that stops anybody having to find that out.
+ * The menu is the daemon's own (`GET /assistant/models`, the chat picker's read) narrowed to the two
+ * routes that can judge. `cloud` is absent because it answers through the CLI, and a CLI launched
+ * to answer a hook would re-enter that hook; the daemon refuses it either way.
  *
- * **A model that declares no tool calling is not marked here, unlike in the chat picker.** A judge
- * is shown a request and a call and answers with one word; it is handed no tools and would have
- * nowhere to use them. `installed` is the mark that matters instead: a local model this machine has
- * not pulled cannot answer anything, so it is listed — seeing it is how somebody learns it can be
- * had — and not selectable.
+ * **A model that declares no tool calling is not marked here, unlike in the chat picker**: a judge
+ * is handed no tools. `installed` is the mark that matters: a local model this machine has not
+ * pulled is listed (so somebody learns it can be had) and not selectable.
  */
 function JudgePanel({
   projectId,
@@ -858,27 +828,21 @@ function ceilingSaid(limit: number | null): string {
 /**
  * The WIP ceiling — one of the two writes this component makes, the judge being the other.
  *
- * `null` is the brake **off** and is never drawn as `0`: the daemon compares
- * `open >= limit`, so a ceiling of zero would mean *never start anything again*
- * while reading like a number somebody chose. The two are one keystroke apart in
- * a form and opposite in effect, so the form keeps them apart — a number field
- * for a ceiling, a separate control for turning the brake off.
+ * `null` is the brake **off** and is never drawn as `0`: the daemon compares `open >= limit`, so a
+ * ceiling of zero would mean *never start anything again* while reading like a number somebody
+ * chose. The form keeps them apart: a number field for a ceiling, a separate control for turning
+ * the brake off.
  *
- * Plain buttons rather than the two-click interlock, for every ceiling but one: a
- * ceiling is a number that can be typed again in five seconds, and `ConfirmButton`
- * exists for what cannot be undone. **Zero is the exception.** It stops every new
- * piece of autonomous work in the project, it was accepted in silence and behind
- * the green button, and nothing about the field said so; now the page says what it
+ * Plain buttons rather than the two-click interlock, for every ceiling but one: a ceiling can be
+ * typed again in five seconds, and `ConfirmButton` exists for what cannot be undone. **Zero is the
+ * exception.** It stops every new piece of autonomous work in the project, so the page says what it
  * will do before it is set, and setting it takes the interlock.
  *
- * "Set the ceiling" is `ghost`, not `approve`: `approve` is the one affirmative fill
- * in the system, and spending it on a number field teaches that green means "click
- * here" rather than "yes, let it happen".
+ * "Set the ceiling" is `ghost`, not `approve`: `approve` is the one affirmative fill in the system
+ * and is not spent on a number field.
  *
- * The reading above the form is a `Meter`: a count against a ceiling with a state
- * of full, which is the exact thing that primitive draws — including the one
- * distinction this panel exists to defend: `ceiling: null` is a dashed rail reading
- * "no ceiling", which cannot be mistaken for either an empty bar or a full one.
+ * The reading above the form is a `Meter`; `ceiling: null` is its dashed "no ceiling" rail, which
+ * cannot be mistaken for an empty or a full bar.
  */
 function WipPanel({
   projectId,

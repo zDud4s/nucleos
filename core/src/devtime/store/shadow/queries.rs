@@ -66,12 +66,12 @@ pub async fn proposal_status(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<
         .await
 }
 
-/// Days a closed shadow row is kept before the maintenance sweep deletes it (spec §3.2).
+/// Days a closed shadow row is kept before the maintenance sweep deletes it.
 pub const SHADOW_RETENTION_DAYS: i64 = 180;
 
 /// Deletes the closed (`resolved`, `expired` or `void`) rows older than `cutoff`, judged by
 /// `resolved_at` (the decision time when a row never got one, as a `void_stale` row). `pending`
-/// rows are never touched. Simple delete: the spec's "aggregated, then deleted" is not done, the
+/// rows are never touched. Simple delete, with no aggregation first: the
 /// promotion report only reads rows inside its own window. Returns the rows deleted.
 pub async fn prune_closed_before(pool: &SqlitePool, cutoff: &str) -> sqlx::Result<u64> {
     let res = sqlx::query(

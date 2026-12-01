@@ -1,4 +1,4 @@
-//! The land gate of repeated migration numbers (spec 2026-11-06 tickets-globais). A branch that adds
+//! The land gate of repeated migration numbers. A branch that adds
 //! `core/migrations/NNNN_x.sql` when the target already has a different file numbered NNNN is refused
 //! with a `migration:<target>:<NNNN>` ticket, owned by whoever renumbers. Fail-open like `claim_gate`:
 //! a git or database error lets the landing through.

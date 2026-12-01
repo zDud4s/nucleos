@@ -2,18 +2,13 @@
 //!
 //! Put a pinned bundle's files where agents read them, and never over a file somebody edited.
 //!
-//! [`crate::workflows`] keeps the library, the pins and the drift between them, and until this
-//! module nothing ever put a bundle's files into a project. A workflow was pinned and then read by
-//! nobody: agents read `.ai/workflow/`, `.claude/skills/` and the like in the checkout they work
-//! in, and those were placed there by hand — in this repository by a gitignored script that copied
-//! the main checkout's core over every worktree, overwrote blindly, and on 2026-09-19 took a
-//! worktree's own edits with it, with no history to bring them back from.
+//! [`crate::workflows`] keeps the library, the pins and the drift between them; this module puts a
+//! bundle's files into the checkout agents read them in, without ever overwriting an edit.
 //!
 //! # What a bundle provides is its `owns:` list
 //!
-//! The manifest already declared the project files a workflow authors, for the ownership fence
-//! (`ownership.rs`). That list is what is materialized, and nothing else in the bundle: the graph,
-//! the manifest and anything else are the library's to keep. An entry is a relative path in the
+//! The manifest's `owns:` list (also the ownership fence, `ownership.rs`) is what is materialized,
+//! and nothing else in the bundle: the graph, the manifest and anything else are the library's. An entry is a relative path in the
 //! spelling [`crate::ownership::normalise`] accepts — no `..`, nothing absolute, no backslash — and
 //! it names either a FILE in the bundle or a DIRECTORY of it, in which case every file under it is
 //! provided. A trailing slash is accepted and changes nothing. The bundle directory mirrors the
@@ -52,11 +47,10 @@
 //!
 //! # The managed block in `AGENTS.md`
 //!
-//! `AGENTS.md` is the project's file — its own notes, gotchas and invariants — but its top carries
-//! the workflow's entry point between two marker lines, and that region used to be kept by hand.
-//! A manifest may name one bundle file as `agents_block:`; that file is the whole region, verbatim,
-//! its first line the begin marker and its last the end marker — the installer's own
-//! `agents-block.md` has always been written that way. Only the region is ever written:
+//! `AGENTS.md` is the project's file, but its top carries the workflow's entry point between two
+//! marker lines. A manifest may name one bundle file as `agents_block:`; that file is the whole
+//! region, verbatim, its first line the begin marker and its last the end marker. Only the region
+//! is ever written:
 //! replaced where the markers are, prepended with one blank line where they are not, and the whole
 //! file created where there is none. Everything outside the markers is never touched, and the
 //! file's own line endings are kept. The bundle never owns `AGENTS.md` as a whole file, so a
@@ -144,14 +138,13 @@ fn render_record(record: &Record) -> String {
 
 /// The record for one worktree of a project, under the project's state directory.
 ///
-/// Named after the worktree's directory, for a person looking at the folder, and a hash of its
-/// full path, because two hand-made worktrees called `feature` in two different parents are two
-/// checkouts and must not share one record.
+/// Named after the worktree's directory, plus a hash of its full path, because two worktrees called
+/// `feature` in different parents are two checkouts and must not share one record.
 ///
-/// The path is hashed in one spelling whoever names it: the daemon names a tree it opened by the
-/// path it built, and `POST /workflows/sync` by a canonical one, which on Windows carries a `\\?\`
-/// prefix and may differ in case. Hashed as given, one tree would get two records, and a file
-/// edited in it before a hand-run sync would read as untracked rather than edited.
+/// The path is hashed in one spelling whoever names it: the daemon uses the path it built and
+/// `POST /workflows/sync` a canonical one, which on Windows carries a `\\?\` prefix and may differ
+/// in case. Hashed as given, one tree would get two records and an edited file would read as
+/// untracked.
 pub fn worktree_record(state_dir: &Path, worktree: &Path) -> PathBuf {
     let spelled = worktree.to_string_lossy().replace('\\', "/");
     let spelled = match spelled.strip_prefix("//?/") {
@@ -1149,9 +1142,9 @@ pub const WORKFLOW_DIR: &str = ".nucleos/workflow";
 ///
 /// The workflow's state (plans, specs, loops, memory) lives in `~/.nucleos/projects/<id>/`, outside
 /// every checkout so it can never enter git, and its scripts live in the library. Neither path can
-/// be written into the bundle — it is the same bytes for every project on every machine — so the
-/// daemon writes it here, per checkout, every time it materializes. Not in the record: it is not
-/// the bundle's file, and recording it would make every sync see its own pointer as an edit.
+/// be written into the bundle (same bytes for every project), so the daemon writes the pointer per
+/// checkout on every materialization. Not in the record: recording it would make every sync see
+/// its own pointer as an edit.
 pub const PROJECT_POINTER: &str = ".nucleos/workflow/project.json";
 
 /// The directories a workflow writes its task instances into, made under the state directory so
@@ -1233,12 +1226,12 @@ pub async fn into_worktree(
     let (Some(machine_root), Some(library_root)) = (machine_root, library_root) else {
         return;
     };
-    // `integration-*` trees are never synced, by decision rather than by omission. They are the
-    // daemon's own merge-computation checkouts (`git_exec::integration_worktree`): no agent runs
-    // in one, `prepare_integration_worktree` resets and cleans it before every operation, and the
-    // gate that measures a merge there must measure the merge commit as it is, not the commit plus
-    // untracked rules this module put beside it. No caller passes one today — they are opened by
-    // `git_exec`, never by `worktree::create_at` — and this guard keeps it that way if one ever does.
+    // `integration-*` trees are never synced, by decision. They are the daemon's own
+    // merge-computation checkouts (`git_exec::integration_worktree`): no agent runs in one,
+    // `prepare_integration_worktree` resets and cleans it before every operation, and the gate
+    // measuring a merge there must see the merge commit as it is, not plus untracked rules this
+    // module put beside it. No caller passes one today (`git_exec` opens them, never
+    // `worktree::create_at`); this guard keeps it that way.
     // `postgate-*` is the post-merge gate's tree (`git_exec::prepare_postgate_worktree`), same
     // reasons: the daemon resets it itself and the gate must measure the commit as it is.
     if worktree.file_name().is_some_and(|name| {
@@ -1464,7 +1457,7 @@ mod tests {
         );
     }
 
-    /// The 2026-09-19 loss, as a test: an edited file survives a new version, and says so.
+    /// An edited file survives a new version, and says so.
     #[test]
     fn an_edited_file_is_never_overwritten_and_an_unchanged_one_is() {
         let (temp, checkout, record) =
@@ -1951,8 +1944,8 @@ mod tests {
         );
     }
 
-    /// RED (4.2): the NEW signature `sync(checkout, project_id, state_dir, library_root, record_path, only, mode)`.
-    /// The pins come from the store, the pointer goes under the `state_dir` argument.
+    /// The pins come from the store (`sync(checkout, project_id, state_dir, library_root,
+    /// record_path, only, mode)`); the pointer goes under the `state_dir` argument.
     #[tokio::test]
     async fn sync_reads_pins_from_the_store_and_places_the_pointer_under_the_state_dir() {
         let _home = crate::project::rules::testing::Home::new();
@@ -1992,7 +1985,7 @@ mod tests {
         );
     }
 
-    /// RED (4.2): a project with no stored `workflow_pins` has nothing pinned, so a sync places nothing.
+    /// A project with no stored `workflow_pins` has nothing pinned, so a sync places nothing.
     #[test]
     fn sync_is_a_no_op_when_no_pins_document_is_stored() {
         let _home = crate::project::rules::testing::Home::new();
@@ -2022,7 +2015,7 @@ mod tests {
         assert!(!record.exists());
     }
 
-    /// RED (4.2): a stored-but-unreadable pins document stops the sync with an error; it is never read as "no pins".
+    /// A stored-but-unreadable pins document stops the sync with an error; it is never read as "no pins".
     #[test]
     fn an_unreadable_pins_document_refuses_instead_of_defaulting() {
         let _home = crate::project::rules::testing::Home::new();
@@ -2152,8 +2145,8 @@ mod tests {
         assert_eq!(again.conflicts[0].kind, ConflictKind::Edited);
     }
 
-    /// Today's hand-kept AGENTS.md: the block is already there, never recorded, and exactly what
-    /// the bundle would write — so it is adopted, not reported. The source is LF and the checkout
+    /// A hand-kept AGENTS.md: the block is already there, never recorded, and exactly what the
+    /// bundle would write — so it is adopted, not reported. The source is LF and the checkout
     /// CRLF, as the installer's template and this repository's AGENTS.md are: still identical.
     #[test]
     fn an_unrecorded_block_identical_to_the_bundles_is_adopted_and_a_different_one_is_not() {

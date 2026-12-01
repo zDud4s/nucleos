@@ -280,7 +280,7 @@ pub async fn propose_action(
     };
     // The ceiling check, inside the write transaction. The proposal insert above took SQLite's write
     // lock, so no other proposal can commit between this count and the action insert below — two
-    // concurrent proposals can no longer both pass at `ceiling - 1`. The proposal just created has
+    // concurrent proposals cannot both pass at `ceiling - 1`. The proposal just created has
     // no action row yet, so it is not counted. Returning drops the transaction: it rolls back.
     if let Some(ceiling) = ceiling {
         let open: i64 = sqlx::query_scalar(OPEN_ACTIONS_SQL)

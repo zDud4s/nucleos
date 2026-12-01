@@ -31,8 +31,8 @@ import {
  * the rest, and opens the folder in a panel over the canvas.
  *
  * **A canvas and not a column of the page.** The drawing is wider and taller than any page it sits
- * in, and laid inline it was cut, wrapped and scrolled past. It now fills the screen below the tabs
- * and moves instead: drag to pan, scroll to zoom, and it opens fitted to the frame.
+ * in, so it fills the screen below the tabs and moves instead: drag to pan, scroll to zoom, and it
+ * opens fitted to the frame.
  */
 export function Atlas({ data, atlas }: { data: ProjectMap; atlas: AtlasModel }) {
   const seam = seamSummary(data.seam);

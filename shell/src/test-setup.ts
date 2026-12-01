@@ -2,40 +2,30 @@ import { afterEach, vi } from "vitest";
 import { configure } from "@testing-library/dom";
 import { cleanup } from "@testing-library/react";
 
-// Testing Library gives a `findBy*` query one second to succeed, which is a
-// budget for the machine and not for the assertion. Every one of these queries
-// waits on react-query handing a mocked answer to a component, and on a loaded
-// machine — a full suite is minutes of environment time here — the timers and
-// MutationObserver callbacks that drive `waitFor` simply run late. The queries
-// that failed that way were correct: their DOM dumps showed the component alive
-// and still in its pre-data state, one tick short. The slack is for the
+// Testing Library gives a `findBy*` query one second, a budget for the machine and not for the
+// assertion: on a loaded machine the timers and MutationObserver callbacks behind `waitFor` run
+// late, and the queries that failed were correct but one tick short. The slack is for the
 // scheduler, not permission for a slow assertion.
 //
-// It was 3 seconds until ticket #536: on a loaded machine a gate with no shell
-// change failed 8 tests, among them a `findByRole` over the whole app in
-// `Workflows.test.tsx`. Load as the cause is inferred, not reproduced. Ten
-// seconds costs nothing on a passing query; a failing one reports later.
+// It was 3 seconds until ticket #536: on a loaded machine a gate with no shell change failed 8
+// tests, among them a `findByRole` over the whole app in `Workflows.test.tsx`. Load as the cause
+// is inferred, not reproduced. Ten seconds costs nothing on a passing query; a failing one reports
+// later.
 //
-// Configured through `@testing-library/dom` on purpose: `@testing-library/react`
-// exports a `configure` of its own that wraps this one to intercept
-// `reactStrictMode`, but both write to the single DTL config object that backs
-// `screen` — react re-exports `*` from the same instance.
+// Configured through `@testing-library/dom` on purpose: `@testing-library/react`'s `configure`
+// wraps this one, but both write to the single DTL config object that backs `screen`.
 configure({ asyncUtilTimeout: 10_000 });
 
-// The wait above only fits if the test is allowed to last long enough to hold
-// it. vitest charges its per-test timeout for the whole test, waits included,
-// and the default 5 seconds is not enough room on this machine: contention
-// dilates wall time roughly fourfold — a test that costs 756 ms in isolation
-// was reported at 3026 ms inside a loaded suite. The ceiling is a limit of its
-// own, apart from the query budget: a *synchronous* test, with no async query
-// in it at all, was killed at 5000 ms. Ticket #536 later saw a whole-app test
+// The wait above only fits if the test may last long enough to hold it. vitest charges its
+// per-test timeout for the whole test, and contention dilates wall time roughly fourfold (756 ms
+// in isolation was 3026 ms in a loaded suite). The 5 s default is a ceiling apart from the query
+// budget, as a *synchronous* test killed at 5000 ms showed. Ticket #536 later saw a whole-app test
 // in `Workspace.test.tsx` killed at 15000 ms.
 //
-// The two numbers are a pair: 45 seconds holds several slow waits of up to 10
-// each, so a query that never succeeds still ends in an informative "unable to
-// find" dump rather than an opaque "test timed out". `vitest.config.ts` carries
-// the same value; change them together. A test that passes its own, smaller
-// timeout keeps that one.
+// The two numbers are a pair: 45 s holds several slow waits of up to 10 s each, so a query that
+// never succeeds still ends in an informative "unable to find" dump rather than an opaque "test
+// timed out". `vitest.config.ts` carries the same value; change them together. A test that passes
+// its own, smaller timeout keeps that one.
 vi.setConfig({ testTimeout: 45_000 });
 
 // Testing Library only self-registers its unmount hook when the runner injects

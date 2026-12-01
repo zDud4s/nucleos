@@ -23,7 +23,7 @@ fn leaf_self_check_enabled(cwd: &Path) -> bool {
         })
 }
 
-/// Whether this call is a tree leaf's self-check (S2): an `unrecognized` shell line that is exactly
+/// Whether this call is a tree leaf's self-check: an `unrecognized` shell line that is exactly
 /// one of the broker-wrapped forms `classifier::leaf_self_check_form` admits, run by a `Leaf`, with
 /// the broker scripts byte-identical to the main checkout's. The cheap pure parse goes first, and
 /// the role is read only once it matched. Never lifts a `deny` or a destructive class.
@@ -53,7 +53,7 @@ pub(super) async fn leaf_self_check_admitted(
     let caller = crate::role_policy::Caller {
         agent_id: payload.agent_id.clone(),
         agent_type: payload.agent_type.clone(),
-        // A call with subagent markers but no usable `agent_id` must not resolve to a leaf (D12).
+        // A call with subagent markers but no usable `agent_id` must not resolve to a leaf.
         subagent: payload.subagent,
     };
     matches!(
