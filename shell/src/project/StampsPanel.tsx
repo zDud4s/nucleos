@@ -11,7 +11,7 @@ import {
   type Watch,
 } from "../data/project-map";
 import { pluralWord } from "../lib/plural";
-import { Inset, RelativeTime, SectionTitle, Tip } from "../ui";
+import { Panel, RelativeTime, Tip } from "../ui";
 import { GiveStamp } from "./GiveStamp";
 
 /**
@@ -114,12 +114,27 @@ interface Stood<S extends Standing = Standing> {
 type Green = Stood<Extract<Standing, { state: "settled" }>>;
 
 /** A pile's heading, with the sentence that explains it behind an ⓘ that stays in the document. */
-function Titled({ about, tip, children }: { about: string; tip: ReactNode; children: ReactNode }) {
+function Titled({
+  about,
+  tip,
+  title,
+  count,
+  children,
+}: {
+  about?: string;
+  tip?: ReactNode;
+  title: string;
+  count?: number;
+  children: ReactNode;
+}) {
   return (
-    <div className="flex items-center gap-2">
-      <SectionTitle>{children}</SectionTitle>
-      <Tip name={about} persist tip={tip} />
-    </div>
+    <Panel
+      title={title}
+      aside={count === undefined ? undefined : <span className="ws-figure">{count}</span>}
+      tip={about === undefined ? undefined : <Tip name={about} persist tip={tip} />}
+    >
+      {children}
+    </Panel>
   );
 }
 
@@ -171,10 +186,7 @@ export function StampsPanel({
   const watching = (watch: Watch) => green.filter((pair) => pair.standing.watch === watch);
 
   return (
-    <section aria-label="Your stamps" className="flex flex-col gap-6">
-      <SectionTitle level={2}>
-        What you said, and whether it still holds
-      </SectionTitle>
+    <section aria-label="Your stamps" className="ws-map-stack">
 
       {/*
         §5.3's header, written as ONE sentence and not as four figures with captions. The words are
@@ -195,30 +207,9 @@ export function StampsPanel({
         false confidence manufactured by the arithmetic of its own cure, on the one line that
         exists to be uncomfortable.
       */}
-      <div className="flex items-center gap-2">
-        <p className="font-display text-2xl text-text">
-          {`${stamps.settled} stamped · ${stamps.partial} part-way · ${triageCounts.unseen} never looked at · ${triageCounts.waiting} on your desk`}
-        </p>
-        {/* Said once here rather than under every row that can be stamped: 350 copies is a wall. */}
-        {stamps.decisions > 0 ? (
-          <Tip
-            name="About these numbers"
-            persist
-            tip={
-              <>
-                <span>
-                  The third number is debt, and it is meant to be uncomfortable. On day one it is
-                  nearly all of them, because history does not get stamped (§10).
-                </span>{" "}
-                <span>
-                  Three verdicts, and the middle one always carries a note: §5.2 makes the note the
-                  whole of amber, so its button waits until you have written one.
-                </span>
-              </>
-            }
-          />
-        ) : null}
-      </div>
+      <p className="sr-only">
+        {`${stamps.settled} stamped · ${stamps.partial} part-way · ${triageCounts.unseen} never looked at · ${triageCounts.waiting} on your desk`}
+      </p>
 
       {gitWouldNotAnswer ? <GitSilent /> : null}
 
@@ -290,7 +281,7 @@ export function StampsPanel({
  */
 function GitSilent() {
   return (
-    <p className="max-w-prose rounded-md border border-tone-pending-border bg-tone-pending-bg p-2 text-xs text-text-muted">
+    <p className="ws-map-notice" data-tone="pending">
       Git would not answer when this map was read, so no stamp below could be checked. Read it
       again in a moment.
     </p>
@@ -306,9 +297,9 @@ function GitSilent() {
  */
 function NothingApproved() {
   return (
-    <p className="max-w-prose text-sm text-text-muted">
-      No decision approved yet.
-    </p>
+    <Panel title="Your stamps">
+      <p className="ws-map-quiet">No decision approved yet.</p>
+    </Panel>
   );
 }
 
@@ -321,9 +312,9 @@ function NothingApproved() {
  */
 function DayOne({ never }: { never: number }) {
   return (
-    <p className="max-w-prose text-sm text-text-muted">
-      Nothing here is stamped. On day one that is all {never} of it.
-    </p>
+    <Panel title="Your stamps">
+      <p className="ws-map-quiet">Nothing here is stamped. On day one that is all {never} of it.</p>
+    </Panel>
   );
 }
 
@@ -355,13 +346,8 @@ function OnYourDesk({
   const { shown, hidden } = capped(rows);
 
   return (
-    <div className="flex flex-col gap-2">
-      <Titled
-        about="About this pile"
-        tip={`${total} ${pluralWord(total, "stamp", "stamps")} you gave stopped being true. §7 puts the diff between what you stamped and what is there now on the row: re-stamping is one click when it is cosmetic, and it is the right moment to look when it is not.`}
+    <Titled about="About this pile" title="On your desk" count={total} tip={`${total} ${pluralWord(total, "stamp", "stamps")} you gave stopped being true. §7 puts the diff between what you stamped and what is there now on the row: re-stamping is one click when it is cosmetic, and it is the right moment to look when it is not.`}
       >
-        On your desk
-      </Titled>
       {/*
         §5.3's `J` is two halves and this panel draws one of them, so the header's number is larger
         than this pile. Said out loud rather than left to be noticed: a count above a list that
@@ -370,11 +356,11 @@ function OnYourDesk({
         stale and the other a model asking.
       */}
       {flagged > 0 ? (
-        <p className="max-w-prose text-xs text-text-muted">
+        <p className="ws-map-note">
           The other {flagged} on your desk are the triager's, on its panel below.
         </p>
       ) : null}
-      <ul aria-label="Stamps that stopped being true" className="flex flex-col gap-2">
+      <ul aria-label="Stamps that stopped being true" className="ws-list">
         {shown.map(({ row, standing }) => (
           <Line key={row.decision_id} row={row} at={standing.stamped_at}>
             <Why why={standing.why} />
@@ -383,7 +369,7 @@ function OnYourDesk({
         ))}
       </ul>
       {hidden > 0 ? <Hidden count={hidden} /> : null}
-    </div>
+    </Titled>
   );
 }
 
@@ -404,7 +390,7 @@ function OnYourDesk({
 function Why({ why }: { why: Lapse }) {
   if (why.kind === "unreadable") {
     return (
-      <p className="max-w-prose text-xs text-text-muted">
+      <p className="ws-map-note">
         Could not read what this stamp watches, so it cannot say whether the code moved.
       </p>
     );
@@ -413,7 +399,7 @@ function Why({ why }: { why: Lapse }) {
   if (why.kind === "stale") {
     return (
       <div className="flex flex-col gap-1">
-        <p className="max-w-prose text-xs text-text-muted">
+        <p className="ws-map-note">
           Your note is older than thirty days. Is it still true?
         </p>
         <p className="max-w-prose text-sm text-text">{why.note}</p>
@@ -465,14 +451,9 @@ function PartWay({
   const { shown, hidden } = capped(rows);
 
   return (
-    <div className="flex flex-col gap-2">
-      <Titled
-        about="About this pile"
-        tip={`${total} ${pluralWord(total, "decision", "decisions")} you stamped with a note. The note is on the row and never on a hover. §5.2 makes it the whole of amber. This verdict does not expire when the code moves; it expires by time, because what rots is the note.`}
+    <Titled about="About this pile" title="Part-way, and you know it" count={total} tip={`${total} ${pluralWord(total, "decision", "decisions")} you stamped with a note. The note is on the row and never on a hover. §5.2 makes it the whole of amber. This verdict does not expire when the code moves; it expires by time, because what rots is the note.`}
       >
-        Part-way, and you know it
-      </Titled>
-      <ul aria-label="Stamps you gave with a note" className="flex flex-col gap-2">
+      <ul aria-label="Stamps you gave with a note" className="ws-list">
         {shown.map(({ row, standing }) => (
           <Line key={row.decision_id} row={row} at={standing.stamped_at}>
             <p className="max-w-prose text-sm text-text">{standing.note}</p>
@@ -481,7 +462,7 @@ function PartWay({
         ))}
       </ul>
       {hidden > 0 ? <Hidden count={hidden} /> : null}
-    </div>
+    </Titled>
   );
 }
 
@@ -522,21 +503,16 @@ function Withdrawn({
   }
 
   return (
-    <div className="flex flex-col gap-3">
-      <Titled
-        about="About this pile"
-        tip={`${total} ${pluralWord(total, "decision", "decisions")} you changed your mind about. Withdrawing is a statement and not a forgetting: it stops the map asking without the line disappearing in silence. They are grouped by the document that still claims them, because the document is the thing to change, and this map does not change one (§12).`}
+    <Titled about="About this pile" title="Withdrawn, and the document has not caught up" count={total} tip={`${total} ${pluralWord(total, "decision", "decisions")} you changed your mind about. Withdrawing is a statement and not a forgetting: it stops the map asking without the line disappearing in silence. They are grouped by the document that still claims them, because the document is the thing to change, and this map does not change one (§12).`}
       >
-        Withdrawn, and the document has not caught up
-      </Titled>
       {Array.from(bySlug.entries()).map(([slug, held]) => {
         const { shown, hidden } = capped(held);
         return (
           <div key={slug} className="flex flex-col gap-2">
-            <p className="max-w-prose text-xs text-text">
+            <p className="ws-map-note" data-ink="">
               {`${slug} still claims ${held.length} ${pluralWord(held.length, "decision", "decisions")} you have withdrawn.`}
             </p>
-            <ul aria-label={`Withdrawn under ${slug}`} className="flex flex-col gap-2">
+            <ul aria-label={`Withdrawn under ${slug}`} className="ws-list">
               {shown.map(({ row, standing }) => (
                 <Line key={row.decision_id} row={row} at={standing.stamped_at}>
                   {standing.note === null ? null : (
@@ -550,7 +526,7 @@ function Withdrawn({
           </div>
         );
       })}
-    </div>
+    </Titled>
   );
 }
 
@@ -588,13 +564,8 @@ function NeverExpires({
   noRepository: Green[];
 }) {
   return (
-    <div className="flex flex-col gap-3">
-      <Titled
-        about="About this pile"
-        tip={`${stamps.unwatched} of your greens are standing on something that cannot move, so nothing will ever expire them. §7 says such a stamp is to be shown rather than enjoyed, and the three reasons below want three different repairs: one of which is nothing.`}
+    <Titled about="About this pile" title="Stamped, and it will never come back to ask" count={stamps.unwatched} tip={`${stamps.unwatched} of your greens are standing on something that cannot move, so nothing will ever expire them. §7 says such a stamp is to be shown rather than enjoyed, and the three reasons below want three different repairs: one of which is nothing.`}
       >
-        Stamped, and it will never come back to ask
-      </Titled>
 
       <Silence
         projectId={projectId}
@@ -614,7 +585,7 @@ function NeverExpires({
         rows={noRepository}
         sentence={`${stamps.no_repository} of them: this project's folder is not a git repository, so there is nothing here that could ever move. That is an honest answer rather than a fault, and there is nothing to repair.`}
       />
-    </div>
+    </Titled>
   );
 }
 
@@ -638,7 +609,7 @@ function Silence({
         {label}
         <Tip name={`About ${label.toLowerCase()}`} persist tip={sentence} />
       </p>
-      <ul aria-label={label} className="flex flex-col gap-2">
+      <ul aria-label={label} className="ws-list">
         {shown.map(({ row, standing }) => (
           <Line key={row.decision_id} row={row} at={standing.stamped_at}>
             <GiveStamp projectId={projectId} row={row} />
@@ -681,15 +652,7 @@ function Guessed({
   const { shown, hidden } = capped(guessed);
 
   return (
-    <div className="flex flex-col gap-2">
-      {/*
-        Named for the question rather than for the doubtful half, because both sentences below live
-        under it and one of them is the reassuring one. A heading that said only "guessed" would
-        make the certain count read as a footnote to a complaint.
-      */}
-      <Titled
-        about="About this pile"
-        tip={
+    <Titled about="About this pile" title="What your greens are watching" count={stamps.settled} tip={
           <>
             <span>
               {`${stamps.guessed} of your greens are watching files matched by section number alone. Code names the section and never says which document the section belongs to, so such a stamp will expire, and it may expire because an unrelated file that happens to write the same §N about a different document changed.`}
@@ -700,11 +663,14 @@ function Guessed({
           </>
         }
       >
-        What your greens are watching
-      </Titled>
+      {/*
+        Named for the question rather than for the doubtful half, because both sentences below live
+        under it and one of them is the reassuring one. A heading that said only "guessed" would
+        make the certain count read as a footnote to a complaint.
+      */}
       {guessed.length > 0 ? (
         <>
-          <ul aria-label="Greens over a guessed anchor" className="flex flex-col gap-2">
+          <ul aria-label="Greens over a guessed anchor" className="ws-list">
             {shown.map(({ row, standing }) => (
               <Line key={row.decision_id} row={row} at={standing.stamped_at} paths={row.modules}>
                 <GiveStamp projectId={projectId} row={row} />
@@ -714,7 +680,7 @@ function Guessed({
           {hidden > 0 ? <Hidden count={hidden} /> : null}
         </>
       ) : null}
-    </div>
+    </Titled>
   );
 }
 
@@ -742,10 +708,7 @@ function NeverLooked({
   const { shown, hidden } = capped(rows);
 
   return (
-    <div className="flex flex-col gap-2">
-      <SectionTitle>
-        Nobody has looked at these
-      </SectionTitle>
+    <Titled title="Nobody has looked at these" count={total}>
       {/*
         The ordering is disclosed rather than left to be inferred, and this is the pile where it
         matters: §10 asks for recency of the anchor code's last change — *"o que é que se mexeu
@@ -769,11 +732,11 @@ function NeverLooked({
         the queue and never whether it has been looked at.
       */}
       {silenced > 0 ? (
-        <p className="max-w-prose text-xs text-text-muted">
+        <p className="ws-map-note">
           {silenced} of them the triager silenced. Nobody has looked at them.
         </p>
       ) : null}
-      <ul aria-label="Decisions nobody has stamped" className="flex flex-col gap-2">
+      <ul aria-label="Decisions nobody has stamped" className="ws-list">
         {shown.map(({ row }) => (
           <Line key={row.decision_id} row={row} at={null}>
             <GiveStamp projectId={projectId} row={row} />
@@ -781,7 +744,7 @@ function NeverLooked({
         ))}
       </ul>
       {hidden > 0 ? <Hidden count={hidden} /> : null}
-    </div>
+    </Titled>
   );
 }
 
@@ -807,11 +770,11 @@ function Line({
   const named = capped(paths, 4);
 
   return (
-    <Inset as="li">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <span className="text-xs text-text-muted">{row.section}</span>
-        <span className="truncate font-mono text-xs text-text-faint">{row.spec_slug}</span>
-        <span className="ml-auto text-xs text-text-faint">
+    <li className="ws-li ws-map-line">
+      <div className="ws-map-line-head">
+        <span className="ws-map-line-section">{row.section}</span>
+        <span className="ws-map-line-slug">{row.spec_slug}</span>
+        <span className="ws-map-line-end">
           {at === null ? row.kind : <RelativeTime at={at} />}
         </span>
       </div>
@@ -823,7 +786,7 @@ function Line({
         </p>
       ) : null}
       {children}
-    </Inset>
+    </li>
   );
 }
 
@@ -835,7 +798,7 @@ function Line({
  */
 function Hidden({ count }: { count: number }) {
   return (
-    <p className="text-xs text-text-faint">
+    <p className="ws-map-more">
       {count} more not shown.
     </p>
   );
