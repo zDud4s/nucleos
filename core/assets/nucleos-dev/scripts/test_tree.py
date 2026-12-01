@@ -261,7 +261,7 @@ class PromptGoalFile(CliCase):
 
 
 class Prompt(CliCase):
-    NO_CARGO = "never `cargo check`, `test`, `build`, `clippy` or `--workspace`"
+    NO_CARGO = "Never `cargo check`, `test`, `build`, `clippy` or `--workspace`"
     FMT_EXCEPTION = "runs only `cargo fmt -p <crate>`"
 
     def setUp(self):
