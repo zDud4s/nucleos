@@ -23,12 +23,16 @@ pub enum ItemState {
     GateErrored,
     /// This item asked for a decision, so the job put it down and moved on.
     Skipped,
-    /// The item's own branch is being merged into the job's branch. Not terminal.
+    /// The item's own branch is being merged into the job's branch.
+    ///
+    /// Arrives from `Implemented`; leaves for `Passed` (merged and gated green), `Conflicted`
+    /// (git refused) or `Reverted` (merged and gated red). Not terminal.
     Merging,
     /// The merge stopped on a conflict, and the conflict is staged in the item's own tree.
     Conflicted,
     /// The gate went red and the reset of the job's branch is owed; a crash before the reset is
-    /// finished by `Next::SettleRevert`.
+    /// finished by `Next::SettleRevert`. Leaves for `GateRetriable` if the item still has an attempt
+    /// to spend, `GateFailed` if it does not.
     Reverted,
     /// The gate said no and the job's branch could not be put back, so the rejected work is still
     /// on it.
