@@ -58,8 +58,15 @@ pub enum Scan {
     },
 }
 
-/// Scans every project with a folder. Fail-open: a failed project is logged and the next one runs.
+/// The resolver loop's step: `scan_projects`, then the stale tickets, which are closed even when
+/// the projects cannot be listed.
 pub async fn scan_all(pool: &SqlitePool) {
+    scan_projects(pool).await;
+    super::autoclose::close_stale(pool).await;
+}
+
+/// Scans every project with a folder. Fail-open: a failed project is logged and the next one runs.
+async fn scan_projects(pool: &SqlitePool) {
     let projects: Vec<(String, String)> = match sqlx::query_as(
         "SELECT project_id, project_root FROM autopilot_state WHERE project_root IS NOT NULL",
     )
@@ -77,7 +84,6 @@ pub async fn scan_all(pool: &SqlitePool) {
             tracing::warn!(project = %project_id, %error, "direct writes: scan failed");
         }
     }
-    super::autoclose::close_stale(pool).await;
 }
 
 /// Closes `direct-write:<target>` when `scan` of it was clean; fail-open, like the scan itself.
