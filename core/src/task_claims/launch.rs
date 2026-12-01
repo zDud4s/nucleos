@@ -11,6 +11,9 @@
 //! touched here. Nor is a ticket whose tree job `ticket-<id>-<k>` has not finished, whatever its claim
 //! says.
 //!
+//! A due ticket whose subject is gone (`vanished::close_if_vanished`) is closed with that reason
+//! instead of launched.
+//!
 //! A launch is a single flight on `launch_attempts`: the attempt is counted before the launcher runs,
 //! and a launch that fails still counts.
 
@@ -25,6 +28,7 @@ use sqlx::SqlitePool;
 use super::competence;
 use super::store;
 use super::store::assignment::reserved_tree;
+use super::vanished;
 use super::{MASTER_RED_KEY, Status, TaskRow};
 use crate::execution::wave::stamp;
 use crate::state::AppState;
@@ -267,6 +271,9 @@ async fn step(
         // The project already holds its limit of live leaves across all trees: this automatic launch
         // waits its turn, without counting an attempt.
         Due::Launch if global_leaves_full_for(pool, &task.project_id).await => Ok(()),
+        // A ticket whose subject is gone is closed with that reason instead of getting a tree. The
+        // check fails open: what it cannot tell still launches.
+        Due::Launch if vanished::close_if_vanished(pool, &task, now).await? => Ok(()),
         Due::Launch => launch(pool, launcher, &task, now).await,
         Due::Park => park(pool, &task, now).await,
     }
@@ -1028,6 +1035,60 @@ mod tests {
         assert!(launcher.calls().is_empty());
         assert_eq!(task(&pool, id).await.launch_attempts, 0);
         assert!(events(&pool, id).await.is_empty());
+    }
+
+    fn git(repo: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    #[tokio::test]
+    async fn a_ticket_whose_file_is_gone_is_closed_instead_of_launched() {
+        use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
+        let pool = crate::testdb::fresh_pool().await;
+        let container = space_free_tempdir("nucleos-launch-vanished-");
+        let repo = container.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        initialize_repo(&repo);
+        git(&repo, &["branch", "-M", "master"]);
+        std::fs::create_dir_all(repo.join("core")).unwrap();
+        for name in ["core/a.rs", "core/b.rs"] {
+            std::fs::write(repo.join(name), name).unwrap();
+            git(&repo, &["add", "--", name]);
+        }
+        git(&repo, &["commit", "-q", "-m", "add"]);
+        git(&repo, &["rm", "-q", "core/a.rs"]);
+        git(&repo, &["commit", "-q", "-m", "drop"]);
+        sqlx::query(
+            "INSERT INTO autopilot_state (project_id, mode, project_root, integration_branch)
+             VALUES ('alpha', 'active', ?, 'master')",
+        )
+        .bind(repo.to_string_lossy().into_owned())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let gone = open_ticket(&pool, "file:core/a.rs", t0() - mins(11)).await;
+        let live = open_ticket(&pool, "file:core/b.rs", t0() - mins(11)).await;
+        let launcher = FakeLauncher::default();
+
+        tick(&pool, &launcher, t0()).await.unwrap();
+
+        assert_eq!(launcher.calls(), [(live, LaunchKind::Leaf, 1)]);
+        let closed = task(&pool, gone).await;
+        assert_eq!(closed.status, Status::Done);
+        assert_eq!(closed.launch_attempts, 0, "closing costs no attempt");
+        let note = closed.close_note.unwrap_or_default();
+        assert!(
+            note.contains("vanished: core/a.rs no longer exists on master"),
+            "note was {note:?}"
+        );
+        assert!(events(&pool, gone).await.iter().all(|e| e.0 != "launched"));
     }
 
     #[tokio::test]
