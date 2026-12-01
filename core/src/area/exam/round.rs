@@ -391,11 +391,12 @@ pub async fn run_round(
         };
         // Both conditions of the pair run on one engine: the one a row of this pair already used
         // (a resumed round), else the one the first answer below gets routed to.
-        let used: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        let used: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(concat!(
             "SELECT runner, model, effort FROM area_exam_results
-             WHERE knowledge_id = ? AND task_id = ? AND round = ? AND runner IS NOT NULL
-             ORDER BY id LIMIT 1",
-        )
+             WHERE knowledge_id = ? AND task_id = ? AND round = ? AND runner IS NOT NULL AND ",
+            valid_result_sql!(),
+            " ORDER BY id LIMIT 1"
+        ))
         .bind(knowledge_id)
         .bind(task_id)
         .bind(round)
