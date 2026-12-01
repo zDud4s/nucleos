@@ -57,15 +57,30 @@ irreversible calls reach you, in the app, on Telegram or in your terminal.
 
 The **Fleet** view shows every agent across your projects, live.
 
-<p align="center"><img src=".github/readme/fleet.png" width="800" alt="The Fleet view with two demo projects. One shows an orchestrate-tdd run with finished children collapsed and two running executors, one on Claude Code and one on Codex with a type error in its output. The other shows chats, one waiting for the owner, and a nightly triage job running on a local Ollama model."></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/fleet-dark.png">
+    <img src=".github/readme/fleet-light.png" width="800" alt="The Fleet view with two demo projects. One shows an orchestrate-tdd run with finished children collapsed and two running executors, one on Claude Code and one on Codex with a type error in its output. The other shows chats, one waiting for the owner, and a nightly triage job running on a local Ollama model.">
+  </picture>
+</p>
 
 **Waiting** is where decisions queue up: held tool calls, team actions, recruitment, contact merges and the git queue.
 
-<p align="center"><img src=".github/readme/waiting.png" width="800" alt="The Waiting page showing 11 items waiting on a decision. The first section lists action approvals, each with the reason it was held, the exact command, recent commands from the run, and Approve, Decline (run continues) and Decline (stop run) buttons."></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/waiting-dark.png">
+    <img src=".github/readme/waiting-light.png" width="800" alt="The Waiting page showing 11 items waiting on a decision. The first section lists action approvals, each with the reason it was held, the exact command, recent commands from the run, and Approve, Decline (run continues) and Decline (stop run) buttons.">
+  </picture>
+</p>
 
 **Autopilot** sets, per project, whether NucleOS stays off, watches in shadow mode or acts, and shows the brakes and the daily spend.
 
-<p align="center"><img src=".github/readme/autopilot.png" width="800" alt="The Autopilot page for the project bravo, with the Let it act mode selected, a stack of project cards, a daily spend bar at 4.10 of 5.00 dollars, Hold buttons for each trigger type and a running job."></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/readme/autopilot-dark.png">
+    <img src=".github/readme/autopilot-light.png" width="800" alt="The Autopilot page for the project bravo, with the Let it act mode selected, a stack of project cards, a daily spend bar at 4.10 of 5.00 dollars, Hold buttons for each trigger type and a running job.">
+  </picture>
+</p>
 
 *Screenshots use the shell's preview mode with a fictional demo project.*
 
