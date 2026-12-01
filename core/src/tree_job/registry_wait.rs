@@ -1,5 +1,4 @@
-//! A tree waits for a project registry repair instead of failing on `no_project` (spec
-//! `2026-10-29-orquestracao-em-arvore-fase-2-design.md` R9, lessons L12 and L33).
+//! A tree waits for a project registry repair instead of failing on `no_project`.
 //!
 //! The daemon is the source of the project (its roster, repaired by `POST /projects/{id}/repair`),
 //! never a copied `project.json`. `workflow_sync` answers `no_project` while the roster row is
@@ -63,8 +62,8 @@ where
     }
 }
 
-/// `open::workflow_sync` of `worktree`, waiting out a registry repair (R9). Not called until the
-/// call sites in `open.rs` and `root.rs` switch to it (ticket `topic:registry-wait-wiring`).
+/// `open::workflow_sync` of `worktree`, waiting out a registry repair. Not called until the
+/// call sites in `open.rs` and `root.rs` switch to it.
 #[allow(dead_code)]
 pub(super) async fn workflow_sync_waiting(worktree: &str) -> String {
     sync_waiting(

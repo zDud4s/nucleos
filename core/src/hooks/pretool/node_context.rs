@@ -119,7 +119,7 @@ pub(super) async fn warn_hint(state: &AppState, run_id: i64) -> Option<String> {
     }
 }
 
-/// The forced split (spec §4.2). A run behind a work node whose context reached its wrap limit
+/// The forced split. A run behind a work node whose context reached its wrap limit
 /// may do nothing but wind the node down: `allowed_for_node` names what is left (closing or
 /// updating the node, writing its own handoff, and opening a child for an orchestrator). It
 /// answers before the classifier, so a refusal never terminates the run or mints a proposal, and

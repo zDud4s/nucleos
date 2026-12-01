@@ -1,7 +1,7 @@
-//! The OS sandbox's single door (spec `2026-09-14-sandbox-de-so-design`, D3, D5, D7, D12).
+//! The OS sandbox's single door.
 //!
 //! Every agent and gate process is meant to start here and nowhere else, so the containment has one
-//! place to live. Phase 1 builds the door and nothing behind it: with no backend, [`spawn`] starts
+//! place to live. With no backend, [`spawn`] starts
 //! the child exactly as the runners do today (own process group, a [`TreeKiller`] that drops before
 //! the child) and the [`SandboxStatus`] says so (`NoBackend`), so the shell can show the banner.
 //!
@@ -53,7 +53,7 @@ pub use crossing::{
     write_crossing,
 };
 
-/// The one environment variable a sandbox never receives: the daemon's control token (D5).
+/// The one environment variable a sandbox never receives: the daemon's control token.
 const CONTROL_TOKEN_VAR: &str = "NUCLEOS_DAEMON_TOKEN";
 
 /// Points git's global config at an empty file inside the unit, so the owner's `~/.gitconfig`
@@ -72,13 +72,13 @@ pub enum Egress {
     Allow(Vec<String>),
 }
 
-/// What a contained unit is granted. Every other path is out of reach (D4).
+/// What a contained unit is granted. Every other path is out of reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
     pub writable: Vec<PathBuf>,
     pub readable: Vec<PathBuf>,
     pub egress: Egress,
-    /// The clean environment of the unit (D5), built from an allow-list. A sandbox never inherits.
+    /// The clean environment of the unit, built from an allow-list. A sandbox never inherits.
     pub env: BTreeMap<String, String>,
     /// Whether [`spawn`] / [`spawn_prepared`] give the child exactly `env` and nothing else. Off in
     /// [`profile_for`]: a runner that builds its own environment keeps it until its wiring turns
@@ -94,7 +94,7 @@ impl Profile {
     }
 }
 
-/// The kind of unit being started: the row of the D4 table, independent of the engine behind it.
+/// The kind of unit being started: the row of the profile table, independent of the engine behind it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
     /// A job node or item working in its tree folder.
@@ -128,9 +128,9 @@ pub struct RunScope {
     pub tree_caches: Vec<PathBuf>,
     /// Directories holding the toolchain; become `PATH` and are readable.
     pub toolchain: Vec<PathBuf>,
-    /// API domains of the engine, taken from its descriptor (D6).
+    /// API domains of the engine, taken from its descriptor.
     pub api_domains: Vec<String>,
-    /// Registry domains for gate profiles: crates.io, npm, the Go proxy, github (D6).
+    /// Registry domains for gate profiles: crates.io, npm, the Go proxy, github.
     pub registry_domains: Vec<String>,
     /// `NUCLEOS_*` variables of the run. The control token is dropped if it is here.
     pub run_env: BTreeMap<String, String>,
@@ -150,7 +150,7 @@ fn sorted_unique(mut items: Vec<String>) -> Vec<String> {
     items
 }
 
-/// The clean environment of D5: an allow-list, with the home and temp folders inside the unit.
+/// The clean environment: an allow-list, with the home and temp folders inside the unit.
 fn clean_env(scope: &RunScope) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for (key, value) in &scope.inherit {
@@ -212,7 +212,7 @@ fn clean_env(scope: &RunScope) -> BTreeMap<String, String> {
     env
 }
 
-/// The profile of a run, from its mode and provision (D3, D4). No engine is consulted.
+/// The profile of a run, from its mode and provision. No engine is consulted.
 pub fn profile_for(scope: &RunScope) -> Profile {
     let mut writable = vec![scope.unit_dir.clone()];
     let mut readable = Vec::new();
@@ -267,7 +267,7 @@ pub fn profile_for(scope: &RunScope) -> Profile {
     }
 }
 
-/// How the sandbox stands, for the shell to show (D7).
+/// How the sandbox stands, for the shell to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxStatus {
     /// Phases 1-3a: the door exists, nothing contains yet.
@@ -548,7 +548,7 @@ impl Contained {
 
 /// Gives `command` exactly the profile's environment: everything else is cleared, and the control
 /// token is dropped even if the caller had set it. Folders the env names (home, temp) and the empty
-/// global git config are created here, best effort, because the scope itself creates nothing (D13).
+/// global git config are created here, best effort, because the scope itself creates nothing.
 fn apply_profile_env(command: &mut Command, profile: &Profile) {
     for key in ["HOME", "TEMP", "TMPDIR"] {
         if let Some(dir) = profile.env.get(key) {
@@ -587,7 +587,7 @@ fn launch(mut command: Command, profile: &Profile) -> io::Result<Contained> {
     Ok(Contained { killer, child })
 }
 
-/// The Windows launch (D9): the child starts suspended in its kill-on-close job and is resumed
+/// The Windows launch: the child starts suspended in its kill-on-close job and is resumed
 /// there. Not reached from production: [`launch`] never calls it until the backend is armed.
 /// A failed logon is returned as it is and never retried.
 #[cfg(windows)]

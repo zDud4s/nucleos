@@ -1,4 +1,4 @@
-//! Task boundaries (spec 2026-10-04-devtime-design §4): a task is a run of turns of one session.
+//! Task boundaries: a task is a run of turns of one session.
 //!
 //! * **Hard markers** (`clear`, `commit`, `land`, `chat_start`, `task_named`) open a task on their
 //!   own, `exact`, and always win: a `join` correction cannot remove one.
@@ -12,7 +12,7 @@
 //! * **Inference precision** is read from the corrections: a soft boundary the owner joined is a
 //!   false positive; a `split` where no boundary was inferred is a miss.
 //!
-//! Stores a turn position and a short owner label only; never message text (spec §8).
+//! Stores a turn position and a short owner label only; never message text.
 
 use std::collections::{BTreeMap, BTreeSet};
 

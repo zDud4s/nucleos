@@ -36,30 +36,22 @@ pub(super) fn routes() -> Router<AppState> {
         // How much of each assistant's usage limit is gone. The notch draws this read; the
         // separate quota-brake route owns settings for acting on it.
         //
-        // Registered here BEFORE anything in the shell calls it, which is the order
-        // `map::seam::no_screen_in_this_repository_asks_for_a_route_the_daemon_does_not_serve`
-        // enforces: a screen asking for a route the daemon does not serve fails that assertion,
-        // while a route served with no caller is explicitly allowed.
+        // Registered before any shell caller, as the seam test
+        // `map::seam::no_screen_in_this_repository_asks_for_a_route_the_daemon_does_not_serve` requires.
         .route("/quota", get(get_quota))
-        // The fleet canvas's authority: how much fits, and who is inside it. Beside `/projects`
-        // because it answers about the same set — the roster — seen through capacity rather than
-        // through mode.
+        // The fleet canvas's authority: how much fits, and who is inside it.
         .route("/concurrency", get(get_concurrency))
-        // The heavy-command budget the runs and verify share: who holds it, who waits. Beside
-        // `/concurrency` because it is the same picture seen per command. Control/Admin by being in
-        // no table in `auth.rs`.
+        // The heavy-command budget the runs and verify share: who holds it, who waits. Control/Admin
+        // by being in no table in `auth.rs`.
         .route("/admission", get(get_admission))
         // A controller's wave asks here for the slots its workers will hold, keeps them by renewing,
-        // and gives them back (perfil-de-velocidade spec §4.6). Beside `/concurrency` because they
-        // spend what that route reads. Admin by default, by being in no table in `auth.rs`: taking
-        // capacity is not something a read-only key buys.
+        // and gives them back. Admin by being in no table in `auth.rs`: a read-only key must not
+        // take capacity.
         .route("/concurrency/waves", post(post_wave))
         .route("/concurrency/waves/{id}", delete(delete_wave))
         .route("/concurrency/waves/{id}/renew", post(post_wave_renew))
-        // Beside `/concurrency` because it is about the same picture: that route says how much fits,
-        // this one asks that two of the things inside it not be there at once. Admin by default, by
-        // being in no table in `auth.rs` — it files a request that changes how the fleet schedules,
-        // which is not something a read-only key buys.
+        // Asks that two jobs not run at once. Admin by being in no table in `auth.rs`: it files a
+        // request that changes how the fleet schedules.
         .route(
             "/fleet/exclusions",
             get(get_fleet_exclusions).post(post_fleet_exclusion),
@@ -109,8 +101,7 @@ pub(super) struct BudgetRequest {
     pub(super) hourly_limit_usd: Option<f64>,
     pub(super) per_run_reserve_usd: f64,
     pub(super) time_cost_per_hour_usd: f64,
-    /// Absent leaves the relay chain ceiling as it is, so a client written before it existed
-    /// keeps saving the house budget without resetting a field it never saw.
+    /// Absent leaves the relay chain ceiling unchanged.
     #[serde(default)]
     pub(super) relay_chain_limit_usd: Option<f64>,
 }
@@ -183,10 +174,10 @@ pub(super) struct AutopilotJudgeRequest {
 pub(super) struct AutopilotJudgeResponse {
     pub(super) project_id: String,
     pub(super) judge: crate::judge::JudgeMode,
-    /// Review item G: `Some` when this project's `autopilot.yaml` cannot be read, which leaves
-    /// the judge without effect (every call falls back to the classifier, D7/D10).
+    /// `Some` when this project's `autopilot.yaml` cannot be read, which leaves the judge without
+    /// effect (every call falls back to the classifier).
     pub(super) rules_error: Option<String>,
-    /// D11: how far the project is from being allowed to enforce, with the classes beside it.
+    /// How far the project is from being allowed to enforce, with the classes beside it.
     pub(super) readiness: crate::judge::JudgeReadiness,
 }
 
@@ -211,9 +202,7 @@ pub(super) async fn judge_status(
     })
 }
 
-/// Spec A: one project's judge setting. Its own route beside `/autopilot/state` rather than a
-/// field on the roster: the panel reads one project at a time, and a field on `ProjectSummary`
-/// would touch nine literals and the CLI's deserialiser for nothing the roster shows.
+/// One project's judge setting, on its own route rather than a roster field.
 ///
 /// Admin-only, by appearing in no table in `auth.rs` (not in `READ_ONLY_ROUTES`): it reveals and
 /// changes what a model may decide for a project, and default-deny is the safe side of that.
@@ -269,7 +258,7 @@ pub(super) struct JudgeResolveResponse {
     pub(super) readiness: crate::judge::resolve_review::ResolveReadiness,
 }
 
-/// Spec B D11: one project's resolver setting. Admin-only like `/autopilot/judge`, by appearing
+/// One project's resolver setting. Admin-only like `/autopilot/judge`, by appearing
 /// in no table in `auth.rs`.
 pub(super) async fn get_autopilot_judge_resolve(
     State(state): State<AppState>,
@@ -294,8 +283,7 @@ pub(super) async fn post_autopilot_judge_resolve(
 ) -> Result<Json<JudgeResolveResponse>, (StatusCode, Json<serde_json::Value>)> {
     let mode = crate::judge::JudgeMode::from_db_str(&body.judge_resolve)
         .ok_or_else(|| refusal(StatusCode::BAD_REQUEST, "invalid"))?;
-    // `enforce` is accepted now that the shell shows its residual risk (spec D11). The bar is
-    // enforced by `set_project_judge_resolve`, whatever door asks.
+    // The bar for `enforce` is applied by `set_project_judge_resolve`, whatever door asks.
     match autopilot::set_project_judge_resolve(&state.pool, &body.project_id, mode).await {
         Ok(judge_resolve) => {
             let readiness = crate::judge::resolve_review::readiness(&state.pool, &body.project_id)
@@ -372,9 +360,8 @@ pub(super) async fn post_autopilot_kill_scoped(
 
 /// The quota readings, live from the sidecar or — when it cannot be reached — from the table.
 ///
-/// Never an error: a sidecar that is down is an answer about the sidecar, and `quota::report`
-/// carries it in the body as `source: "stored"` plus the reason. Returning a 5xx would have the
-/// shell draw nothing, which looks exactly like a quota that has not been touched.
+/// Never an error: a sidecar that is down is reported in the body (`source: "stored"` plus the
+/// reason), since a 5xx would make the shell draw nothing.
 pub(super) async fn get_quota(State(state): State<AppState>) -> Json<crate::quota::QuotaReport> {
     Json(crate::quota::report(&state.quota, &state.pool, chrono::Utc::now()).await)
 }
@@ -390,8 +377,8 @@ pub(super) async fn post_autopilot_budget(
     Json(body): Json<BudgetRequest>,
 ) -> Result<Json<budget::BudgetSnapshot>, StatusCode> {
     let period = budget::BudgetPeriod::from_db_str(&body.period).ok_or(StatusCode::BAD_REQUEST)?;
-    // Refused before anything is written, so a bad ceiling never lands half a request. Zero is a
-    // valid answer — it refuses every relay — and a negative or non-finite one is not a ceiling.
+    // Refused before anything is written. Zero is valid (it refuses every relay); a negative or
+    // non-finite value is not a ceiling.
     if body
         .relay_chain_limit_usd
         .is_some_and(|limit| !limit.is_finite() || limit < 0.0)
@@ -483,11 +470,9 @@ pub(super) async fn budget_response(
 
 /// The mode door's refusals on the wire.
 ///
-/// Three of the four prerequisites are still the bare 422 they always were, and the shell's copy
-/// for that answer names all of them. `NotOnboarded` alone carries a name, `not_onboarded`, because
-/// it is the one refusal the shell can resolve in place — by running onboarding
-/// (`POST /projects/{id}/onboard`) — and a status shared with three other causes could not tell it
-/// to. The name is opaque on purpose: it says what is missing, never where a file would have been.
+/// Three of the four prerequisites are a bare 422. `NotOnboarded` alone carries a name,
+/// `not_onboarded`, because the shell can resolve it in place (`POST /projects/{id}/onboard`). The
+/// name says what is missing, never where a file would have been.
 pub(super) fn activation_status(error: ActivationError) -> axum::response::Response {
     match error {
         ActivationError::NotOnboarded => {
@@ -504,22 +489,20 @@ pub(super) fn activation_status(error: ActivationError) -> axum::response::Respo
 pub(super) struct ExclusionRequest {
     pub(super) job_a: i64,
     pub(super) job_b: i64,
-    /// The files that motivated the request, as `collision.rs` reported them. Optional, and kept
-    /// rather than acted on — see the migration.
+    /// The files that motivated the request, as `collision.rs` reported them. Optional; kept, not acted on.
     #[serde(default)]
     pub(super) paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct ExclusionQuery {
-    /// Absent means every project, which is what the canvas asks for.
+    /// Absent means every project.
     pub(super) project_id: Option<String>,
 }
 
 /// The rules in force, for the canvas to draw.
 ///
-/// Only the live ones. A revoked rule is kept in the table so the decision stays readable, but a
-/// screen that drew it would be showing a constraint that is not constraining anything.
+/// Only the live ones; revoked rules stay in the table for history but are not drawn.
 pub(super) async fn get_fleet_exclusions(
     State(state): State<AppState>,
     Query(query): Query<ExclusionQuery>,
@@ -535,11 +518,8 @@ pub(super) async fn get_fleet_exclusions(
 
 /// The requests waiting on an answer.
 ///
-/// `/proposals` cannot carry these: it serves `action-approval` alone, deliberately, because
-/// approving one of those resumes a paused run and approving one of these resumes nothing — the
-/// argument `list_pending` and `get_contact_merges` both make at length. So this follows the door
-/// `contact-merge` opened, which also puts the question where the context is: whether two jobs
-/// should be serialised is decided while looking at the fleet.
+/// `/proposals` cannot carry these: it serves `action-approval` alone, since approving one of
+/// those resumes a paused run and approving one of these resumes nothing.
 pub(super) async fn get_fleet_exclusion_requests(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<crate::proposals::Proposal>>, StatusCode> {
@@ -554,9 +534,7 @@ pub(super) async fn get_fleet_exclusion_requests(
 
 /// Lifts a rule.
 ///
-/// 409 and not 404 when it is already revoked: the row is there, and the difference between "no such
-/// rule" and "somebody lifted this before you" is the difference between a stale screen and a wrong
-/// id.
+/// 409, not 404, when already revoked: "no such rule" and "lifted before you" differ.
 pub(super) async fn delete_fleet_exclusion(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -573,15 +551,11 @@ pub(super) async fn delete_fleet_exclusion(
 
 /// Asks that two jobs of one project not run at the same time.
 ///
-/// It answers 201 with a PROPOSAL id, not with a rule id, and the difference is the design. Drawing
-/// this edge changes nothing about how the fleet schedules until somebody approves it in the same
-/// queue every other decision passes through. An edge that took effect on being drawn would be a way
-/// to change scheduling without passing through approval, which is exactly the property this
-/// pillar's canvas was meant not to copy from october.dev.
+/// Answers 201 with a PROPOSAL id, not a rule id: the edge changes nothing about scheduling until
+/// somebody approves it in the same queue as every other decision.
 ///
-/// Every refusal carries a sentence, following `post_proposal_approve`: three of the five mean
-/// different things a person can act on — a pair already asked about, a pair already excluded, and
-/// two jobs that share no project — and a bare 409 tells them apart from nothing.
+/// Every refusal carries a sentence (as in `post_proposal_approve`), since several 409s mean
+/// different things: a pair already asked about, already excluded, or two jobs sharing no project.
 pub(super) async fn post_fleet_exclusion(
     State(state): State<AppState>,
     Json(body): Json<ExclusionRequest>,
@@ -658,8 +632,7 @@ pub(super) async fn get_admission() -> Json<crate::execution::admission::Snapsho
 
 #[derive(Deserialize)]
 pub(super) struct WaveRequest {
-    /// Where the controller stands. The project is resolved from it the way the session hook
-    /// resolves one, so a controller never has to know an id the daemon made up.
+    /// Where the controller stands; the project is resolved from it as the session hook does.
     pub(super) cwd: String,
     pub(super) workers: i64,
 }
@@ -687,9 +660,9 @@ pub(super) async fn post_wave(
                 format!("{} is not inside a git checkout: {error}", body.cwd),
             )
         })?;
-    // 404 and not 400: the request is well formed, and the answer is that this daemon cannot vouch
-    // for that repository's capacity — not on its roster, or the roster could not be read. Both fail
-    // the safe way: the controller reads either as `no_capacity_authority` and runs one worker.
+    // 404, not 400: the request is well formed but this daemon cannot vouch for that repository's
+    // capacity (not on its roster, or unreadable); the controller reads it as
+    // `no_capacity_authority` and runs one worker.
     let project_id = vcs::project_for_worktree(&state.pool, &root, deadline)
         .await
         .map_err(|error| (StatusCode::NOT_FOUND, error))?;

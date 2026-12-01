@@ -1,4 +1,4 @@
-//! Metric 1, the landing queue (spec analytics-pipeline §6.1 "1. Fila", §6.2), over
+//! Metric 1, the landing queue, over
 //! `vcs_requests` windowed by `created_at`; metric 2, conflicts, over the rows that ended in the
 //! window; metric 3, what waits for a person now.
 //!
@@ -23,7 +23,7 @@ pub(crate) const LANDING_ROWS_SQL: &str = "SELECT status, op, origin, created_at
   WHERE created_at >= ?1 AND created_at < ?2 AND (?3 IS NULL OR project_id = ?3)
   ORDER BY id";
 
-/// Metric 2's read, windowed by when a row stopped mattering (spec §6.1, 2): `settled_at` when the
+/// Metric 2's read, windowed by when a row stopped mattering: `settled_at` when the
 /// person it waited for was let off, else `finished_at`. A row with neither is still open and is
 /// not in it. Current window only: conflicts carry no previous figure.
 ///
@@ -46,7 +46,7 @@ pub(crate) const LANDING_SETTLED_SQL: &str = "SELECT status, op, origin, created
     AND (?3 IS NULL OR project_id = ?3)
   ORDER BY id";
 
-/// Metric 3's read (spec §6.1, 3): the ticket module's own predicates for "wants a person",
+/// Metric 3's read: the ticket module's own predicates for "wants a person",
 /// interpolated and never copied, plus the merges a person has yet to approve. No window: it is
 /// the queue now.
 pub(crate) fn owner_blocked_sql() -> String {
@@ -91,7 +91,7 @@ pub(crate) async fn rows(
         .await
 }
 
-/// §6.2's buckets.
+/// The failure buckets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Bucket {
     Conflict,
@@ -102,7 +102,7 @@ pub(crate) enum Bucket {
     Other,
 }
 
-/// §6.2's `LIKE` patterns, lower-cased and matched case-insensitively, as SQLite's `LIKE` matches
+/// The `LIKE` patterns, lower-cased and matched case-insensitively, as SQLite's `LIKE` matches
 /// ASCII. Pinned to real messages by
 /// `failure_like_patterns_match_the_messages_the_queue_really_writes`.
 pub(crate) const CONFLICT_MARK: &str = "conflict";
@@ -115,12 +115,12 @@ fn reason_has(row: &Row, mark: &str) -> bool {
 }
 
 /// A failed row carrying the marker. Rows written before migration 0208 default to 0 and are not
-/// unexecutable: they fall to `other` (owner decision 1, no backfill).
+/// unexecutable: they fall to `other` (no backfill).
 pub(crate) fn is_unexecutable(row: &Row) -> bool {
     row.status == "failed" && row.unexecutable
 }
 
-/// The first §6.2 rule that matches; `None` for a row that did not go wrong.
+/// The first bucket rule that matches; `None` for a row that did not go wrong.
 pub(crate) fn bucket(row: &Row) -> Option<Bucket> {
     match row.status.as_str() {
         "escalated" => Some(Bucket::Conflict),
@@ -194,7 +194,7 @@ pub struct WorkLost {
 /// Metric 2 over the rows that ended in the window.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Conflicts {
-    /// Rows in the conflict bucket of §6.2 (escalated, or failed on git's CONFLICT).
+    /// Rows in the conflict bucket (escalated, or failed on git's CONFLICT).
     pub count: i64,
     /// `count` over the rows that ended in the window.
     pub rate: Option<f64>,
@@ -435,7 +435,7 @@ pub(crate) mod tests {
         pub(crate) finished: Option<&'static str>,
         pub(crate) tail: Option<&'static str>,
         pub(crate) reason: Option<&'static str>,
-        /// `vcs_requests.unexecutable`, the marker `Outcome::Unexecutable` writes (Task 0.2).
+        /// `vcs_requests.unexecutable`, the marker `Outcome::Unexecutable` writes.
         pub(crate) unexecutable: bool,
     }
 
@@ -500,7 +500,7 @@ pub(crate) mod tests {
         read(pool, None, window, now()).await.unwrap()
     }
 
-    /// Spec §11: `wait_s` needs `started_at`, `run_s` needs both ends; a human's request counts
+    /// `wait_s` needs `started_at`, `run_s` needs both ends; a human's request counts
     /// in `wait_s` and not in `wait_s_machine`.
     #[tokio::test]
     async fn landing_wait_needs_started_at_and_run_needs_finished_at() {
@@ -551,7 +551,7 @@ pub(crate) mod tests {
         assert_eq!(block.run_s, run);
     }
 
-    /// Spec §11: an unexecutable row (failed, `unexecutable = 1`) is counted apart, not as bad
+    /// An unexecutable row (failed, `unexecutable = 1`) is counted apart, not as bad
     /// work.
     #[tokio::test]
     async fn landing_bad_share_excludes_unexecutable_from_failed() {
@@ -578,8 +578,7 @@ pub(crate) mod tests {
         assert_eq!(block.status_mix.succeeded, 6);
     }
 
-    /// Owner decision 1: unexecutable is the `vcs_requests.unexecutable` marker (migration 0208,
-    /// Task 0.2), never a NULL tail. `prune_output_tails` empties the tail of every finished row
+    /// Unexecutable is the `vcs_requests.unexecutable` marker (migration 0208), never a NULL tail. `prune_output_tails` empties the tail of every finished row
     /// after 30 days, so a failed row with no tail and no marker (a row from before the migration,
     /// or an ordinary failure whose tail was pruned) is NOT unexecutable and is bad work; a marked
     /// row older than 30 days with its tail pruned still IS unexecutable.
@@ -620,7 +619,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Spec §11 and §6.2: status first, then op, then the text; one row per bucket.
+    /// Status first, then op, then the text; one row per bucket.
     #[tokio::test]
     async fn failure_bucket_follows_status_then_op_then_like() {
         let pool = crate::testdb::fresh_pool().await;
@@ -657,7 +656,7 @@ pub(crate) mod tests {
         assert_eq!(got, expected, "rows come back in insertion order (id)");
     }
 
-    /// Spec §11: the patterns are pinned to text the queue really writes, so a reworded message
+    /// The patterns are pinned to text the queue really writes, so a reworded message
     /// fails here instead of silently moving its rows to `other`. Conflicts on a merge normally
     /// arrive as `escalated` (rule 1); rule 3 catches git's own CONFLICT line on other ops.
     #[tokio::test]
@@ -692,7 +691,7 @@ pub(crate) mod tests {
         assert_eq!(buckets.conflict, 1, "{buckets:?}");
     }
 
-    /// Spec §11 and §9: the reason is read to bucket a row and never serialised.
+    /// The reason is read to bucket a row and never serialised.
     #[tokio::test]
     async fn the_failure_reason_text_never_reaches_the_json() {
         let pool = crate::testdb::fresh_pool().await;
@@ -757,7 +756,7 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    /// Spec §6.1, 2: a conflict is an escalation or a failure on git's CONFLICT; it resolved
+    /// A conflict is an escalation or a failure on git's CONFLICT; it resolved
     /// itself when a landing the daemon filed settled it as `resolved`; `merged` went away with a
     /// person in it; work lost splits `nothing` from a list of what is missing. The window is
     /// `settled_at`, else `finished_at`.
@@ -901,7 +900,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Spec §6.1, 3: what the Waiting page counts (`WANTS_A_PERSON_SQL`, `OWNER_DECISION_SQL`,
+    /// What the Waiting page counts (`WANTS_A_PERSON_SQL`, `OWNER_DECISION_SQL`,
     /// interpolated) plus `awaiting_approval`, with no window, aged from `created_at` to now.
     #[tokio::test]
     async fn owner_blocked_reuses_the_ticket_predicates_and_ages_from_created_at() {

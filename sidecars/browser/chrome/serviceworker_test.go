@@ -15,8 +15,7 @@ import (
 	"nucleosbrowser/cdp/cdptest"
 )
 
-// TestAServiceWorkerScriptIsRefused is the first half of spec §11 test 6: a register() must not
-// install. The request is a GET for a script from a LISTED origin — everything else about it passes
+// TestAServiceWorkerScriptIsRefused: a register() must not install. The request is a GET for a script from a LISTED origin — everything else about it passes
 // the fence — so the Service-Worker header is the only thing that distinguishes it.
 func TestAServiceWorkerScriptIsRefused(t *testing.T) {
 	fake, conn := dial(t)
@@ -51,8 +50,8 @@ func TestTheSameScriptWithoutTheHeaderPasses(t *testing.T) {
 //
 // The INTERCEPTION goes on the browser session: on a page session a worker's script fetch never
 // appears at all. The SWEEP goes on a page session: ServiceWorker.enable does not exist on the
-// browser session — real Chrome answers -32601, measured in gate/domains_test.go after this file's
-// first version asserted the opposite and passed, because a fake browser answers everything.
+// browser session (real Chrome answers -32601; see gate/domains_test.go, since a fake browser
+// answers everything).
 func TestTheSweepRunsOnAPageSessionAndTheFenceOnTheBrowserSession(t *testing.T) {
 	fake, conn := dial(t)
 	autoAttachOnCreate(fake)
@@ -127,7 +126,7 @@ func TestARegisteredWorkerIsSweptBeforeAnythingOpens(t *testing.T) {
 	}
 }
 
-// TestASweepThatFailsRefusesToOpen. Spec §6.2a's rule, applied to the one part of the fence that
+// TestASweepThatFailsRefusesToOpen: the fail-closed rule applied to the one part of the fence that
 // cleans up rather than blocks: a browser that could not clear the profile is a browser about to
 // navigate with somebody else's code already running in it.
 func TestASweepThatFailsRefusesToOpen(t *testing.T) {

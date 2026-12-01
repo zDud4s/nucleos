@@ -61,8 +61,8 @@ describe("layout", () => {
   });
 
   it("breaks an edge that skips a layer into bends, and stacks them exactly vertically", () => {
-    // This is the whole reason Brandes–Köpf is here. Measured over the núcleo before it, 73% of
-    // the crooked segments were the bends of a long edge; after it, every one of them is straight.
+    // The whole reason Brandes–Köpf is here: most crooked segments were the bends of a long edge,
+    // and with it every one of them is straight.
     const drawn = layout(["a", "b", "c", "d"], links("a>b", "b>c", "c>d", "a>d"));
     const bends = Object.values(drawn.bends);
     expect(bends.length).toBe(2);

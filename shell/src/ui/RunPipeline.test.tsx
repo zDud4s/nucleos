@@ -9,7 +9,7 @@ import { readState } from "./state-map";
 /**
  * The two ways a picture of a run lies, and the one thing on it that moves.
  *
- * A diagram is where §7's distinctions are easiest to lose: a stage has one box whatever it
+ * A diagram is where state distinctions are easiest to lose: a stage has one box whatever it
  * means, so an absent gate and a failed gate are one rectangle apart, and a run that was killed
  * before it reached the gate looks exactly like a run whose project has no suite. Both of those
  * are decided in `runStages`, which is why it is pure and asserted here without rendering.

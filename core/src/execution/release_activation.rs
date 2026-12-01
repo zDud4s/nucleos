@@ -1,4 +1,4 @@
-//! Switching a project to the release-branch flow (spec 2026-11-11 D1-activation, D8): create the
+//! Switching a project to the release-branch flow: create the
 //! integration branch from the tip of the lote branch, point the roster row and the git config at
 //! it, and seed the postgate for the new target. Nothing here runs at startup; an owner command
 //! calls it once, on a quiet project.

@@ -6,7 +6,7 @@ import (
 	"strconv"
 )
 
-// Limits of annex C.2 (T8) on the capabilities of an adapter.
+// Limits of annex C.2 on the capabilities of an adapter.
 const (
 	minMaxText = 1
 	maxMaxText = 1_000_000
@@ -36,7 +36,7 @@ func (k *MediaKind) UnmarshalJSON(b []byte) error {
 }
 
 // Capabilities is what an adapter declares in its hello. Optional fields at
-// their default value are omitted when encoding (T6); MaxText is required.
+// their default value are omitted when encoding; MaxText is required.
 type Capabilities struct {
 	Buttons  bool        `json:"buttons,omitempty"`
 	Edit     bool        `json:"edit,omitempty"`

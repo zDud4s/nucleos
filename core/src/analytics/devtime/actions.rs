@@ -1,10 +1,9 @@
-//! The automatic actions' owner-facing reads and writes (actions design spec; plan chunk 3.4): the
+//! The automatic actions' owner-facing reads and writes: the
 //! per-pair report with its state, the "what the system would have said" list of shadow decisions,
-//! the owner's `useful` / `noise` mark on one of them, and the manual shadow-to-live promotion (D2).
+//! the owner's `useful` / `noise` mark on one of them, and the manual shadow-to-live promotion.
 //! The HTTP layer (`http/analytics.rs`) only parses and maps [`ActionError`] to status codes.
 //!
-//! Contract (the GREEN step implements exactly this; where the plan was ambiguous the choice below
-//! is the one the tests pin):
+//! Contract (the choices below are the ones the tests pin):
 //! - [`action_pairs`]: one [`ActionPair`] per `(action, rule)` of `cfg.actions.pairs` (map order:
 //!   `inject` then `propose`, rules in the listed order). `mode` is the EFFECTIVE mode, as
 //!   `actions::pair_mode` reads it: the stored row's, and `shadow` when the pair has no row (a pair

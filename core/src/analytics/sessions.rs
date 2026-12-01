@@ -33,7 +33,7 @@ pub struct RunRow {
 }
 
 impl RunRow {
-    /// The UTC day this run lands on: the day it COMPLETED (spec §4.2).
+    /// The UTC day this run lands on: the day it COMPLETED.
     pub fn day(&self) -> &str {
         day_of(&self.completed_at)
     }
@@ -98,7 +98,7 @@ pub async fn finished_runs(
 }
 
 /// One run with what it cost: its reported cost, or — when it reported none — the time
-/// approximation the spend ceiling uses, marked so the page can show it apart (spec §4.4).
+/// approximation the spend ceiling uses, marked so the page can show it apart.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Priced<'a> {
     pub row: &'a RunRow,

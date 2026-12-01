@@ -1,35 +1,27 @@
 //! Somewhere for one member of a department to leave words for another.
 //!
-//! A department is a director that plans and specialists that answer, and between them there is no
-//! channel. What one specialist found reaches the next by DISK and by ROUND: the answer is filed
-//! into the folder, the folder index goes into the next node's prompt, and the director replans
-//! between rounds. A specialist that discovers, half way through, something that changes what a
-//! colleague should be doing has no way to say it.
+//! A department is a director that plans and specialists that answer; what one specialist found
+//! reaches the next by DISK and by ROUND (the answer is filed into the folder, the folder index
+//! goes into the next node's prompt, the director replans between rounds).
 //!
-//! **The steering channel is not the way in, and the refusal here is structural rather than
-//! political.** `notes.rs` declines it because a job node is one step of a plan and must not be
-//! re-tasked mid-flight. This module declines it because there is nothing on the other end:
-//! `team::spawn_agent` passes `messages: None`, so the runner's steering task writes the opening
-//! prompt and closes stdin. Making a specialist listen would be worse than useless — a CLI on
-//! `--input-format stream-json` reads until stdin closes, so a node left listening does not finish
-//! by having answered, it finishes by TIMEOUT and is recorded `timed_out`, a failure status, for
-//! having been left to listen. And the registry of live channels is a `HashMap` in memory, against a
-//! module whose opening line is that everything a run needs to be resumed is in the database and
-//! nothing is in memory.
+//! **The steering channel is not the way in, and the refusal here is structural.** `notes.rs`
+//! declines it because a job node must not be re-tasked mid-flight. This module declines it
+//! because there is nothing on the other end: `team::spawn_agent` passes `messages: None`, so the
+//! runner's steering task writes the opening prompt and closes stdin. A node left listening on
+//! `--input-format stream-json` would finish by TIMEOUT and be recorded `timed_out`. And a registry
+//! of live channels would be in-memory state, against the rule that everything a run needs to be
+//! resumed is in the database.
 //!
 //! So the mechanism is `notes.rs`', with the author changed: text waits on a row, and the NEXT
-//! node's prompt carries it. That module's header reserved this exact question and declined to
-//! answer it — *"A run that could leave notes for another run is a separate change with a governance
-//! question attached, and this module is deliberately not built toward it."*
+//! node's prompt carries it.
 //!
-//! **The answer, in one sentence: writing is `WritesOwn` and reading taints.** Six of the eight
-//! `TEAM_TOOLS` are `ReadsUntrusted`, so grading the note-writing tool `Acts` would mean a
-//! specialist that read one web page could no longer tell a colleague what it found — the tool
-//! would fire only for specialists that read nothing. a sibling tool once made exactly this trade
-//! for exactly this reason. The safety is not given up, it MOVES: the untrusted text travels with
-//! the words, and a node that receives a note is born marked `read_untrusted`, so it may read on and
-//! may no longer ask. The blast radius is bounded by `TEAM_TOOLS` itself — a note lands on another
-//! node of the same department, holding the same eight narrow tools, whose only power is to ask.
+//! **Writing is `WritesOwn` and reading taints.** Six of the eight `TEAM_TOOLS` are
+//! `ReadsUntrusted`, so grading the note-writing tool `Acts` would mean a specialist that read one
+//! web page could no longer tell a colleague what it found. The safety MOVES instead: the
+//! untrusted text travels with the words, and a node that receives a note is born marked
+//! `read_untrusted`, so it may read on and may no longer ask. The blast radius is bounded by
+//! `TEAM_TOOLS` itself — a note lands on another node of the same department, holding the same
+//! eight narrow tools, whose only power is to ask.
 //!
 //! **This module owns the `team_notes` SQL and nothing else**, the way `notes.rs` and `team.rs` own
 //! theirs, so `storage.rs` stays table-agnostic. It does NOT decide when a node runs: `team.rs`
@@ -40,15 +32,12 @@ use sqlx::SqlitePool;
 
 /// How many notes one run of one department may leave, all members together.
 ///
-/// A ceiling and not a rate: what it protects against is a department that talks instead of working,
-/// and the shape of that failure is a total rather than a burst. The number is
-/// `MAX_ITEMS_PER_ROUND` — eight, the widest round a plan may queue — times three rounds of genuine
-/// back-and-forth. A department past that is not coordinating; and unlike the rounds themselves,
-/// which end when the work dries up, nothing about a conversation makes it stop on its own.
+/// A ceiling and not a rate: it guards against a department that talks instead of working, a
+/// total rather than a burst. The number is `MAX_ITEMS_PER_ROUND` (eight) times three rounds of
+/// genuine back-and-forth.
 ///
-/// It is a belt rather than the brake. The real brake is that delivery happens when a prompt is
-/// built, so a reply requires a whole new round, and rounds are already bounded by `max_rounds`
-/// (ceiling six) and by `DRY_ROUNDS_TO_STOP`.
+/// It is a belt rather than the brake: delivery happens when a prompt is built, so a reply requires
+/// a whole new round, and rounds are bounded by `max_rounds` (ceiling six) and `DRY_ROUNDS_TO_STOP`.
 pub const MAX_NOTES_PER_RUN: i64 = 24;
 
 /// One thing a member of a department said to another, and whether it has been said yet.
@@ -75,11 +64,8 @@ const NOTE_COLUMNS: &str = "id, team_run_id, from_agent_id, from_run_id, to_agen
 
 /// Files the words. Nothing else happens: no node is woken, no round is nudged.
 ///
-/// The wait is the design rather than a limitation, and it is `notes.rs`' argument with one addition
-/// of its own. There, no node is interrupted because interrupting one would re-task it. Here, no
-/// node COULD be interrupted — and what falls out of that is the property this whole module rests
-/// on: the words arrive at the top of a fresh context window, as part of a brief, where the run they
-/// arrive in can be marked as having read them before it has read anything else.
+/// The wait is the design: the words arrive at the top of a fresh context window, as part of a
+/// brief, where the run they arrive in can be marked as having read them before anything else.
 pub async fn leave(
     pool: &SqlitePool,
     team_run_id: &str,
@@ -106,8 +92,7 @@ pub async fn leave(
 
 /// How many notes this run has left so far, delivered or not.
 ///
-/// Counted rather than tracked on a column, because the only reader is the ceiling check and a
-/// counter kept beside the rows is a second answer to a question the rows already answer.
+/// Counted rather than tracked on a column: a counter beside the rows is a second answer.
 pub async fn count_for_run(pool: &SqlitePool, team_run_id: &str) -> sqlx::Result<i64> {
     sqlx::query_scalar("SELECT COUNT(*) FROM team_notes WHERE team_run_id = ?")
         .bind(team_run_id)
@@ -117,10 +102,8 @@ pub async fn count_for_run(pool: &SqlitePool, team_run_id: &str) -> sqlx::Result
 
 /// The notes waiting for one member of one run, oldest first.
 ///
-/// **A read, and never a claim.** Selecting the rows and stamping them in one breath would look
-/// identical from the caller's side right up until the node they were read for never starts — the
-/// agent was deleted between the plan and the launch, the launch failed, the daemon died here — and
-/// a colleague's words would be marked delivered to nothing, with nothing anywhere saying so.
+/// **A read, and never a claim.** Stamping the rows here would mark a colleague's words delivered
+/// to nothing if the node never starts (agent deleted, launch failed, daemon died).
 /// [`mark_delivered`] is the only thing that empties this queue, and `team.rs` calls it only once a
 /// run exists.
 pub async fn pending(
@@ -141,10 +124,8 @@ pub async fn pending(
 /// Everything this run left that nobody was ever told, oldest first.
 ///
 /// What the delivery node is shown, and what the folder index says at the end. A note whose
-/// addressee never ran again is the ordinary way for this to happen — the round ended, the plan did
-/// not queue that agent again, the run finished — and it must be REPORTED rather than dropped in
-/// silence. `job::PlannedItems::dropped` is the precedent and the sentence is its: a queue quietly
-/// truncated reads downstream as the whole of what was found.
+/// addressee never ran again is the ordinary case, and must be REPORTED rather than dropped in
+/// silence (as `job::PlannedItems::dropped` does).
 pub async fn undelivered(pool: &SqlitePool, team_run_id: &str) -> sqlx::Result<Vec<TeamNote>> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {NOTE_COLUMNS} FROM team_notes
@@ -158,9 +139,7 @@ pub async fn undelivered(pool: &SqlitePool, team_run_id: &str) -> sqlx::Result<V
 /// Records that these notes reached `run_id`, which takes them out of the queue.
 ///
 /// Guarded by `delivered_at IS NULL` so a second call cannot rewrite which run was told first. Both
-/// columns are written together, because "it was delivered" and "it reached THAT node" are the two
-/// halves of the only question asked afterwards — whether the words arrived in time to change
-/// anything — and the run is what holds the prompt they were appended to.
+/// columns are written together: "it was delivered" and "it reached THAT node".
 pub async fn mark_delivered(pool: &SqlitePool, ids: &[i64], run_id: i64) -> sqlx::Result<()> {
     if ids.is_empty() {
         return Ok(());
@@ -183,10 +162,8 @@ pub async fn mark_delivered(pool: &SqlitePool, ids: &[i64], run_id: i64) -> sqlx
 
 /// Drops every note of a run that is being deleted.
 ///
-/// Called by `team::delete_team_run`, beside the `team_items` delete it already does, and for the
-/// same reason: a note is the run's working material rather than a ledger entry, so it goes when the
-/// run goes. `runs.team_run_id` is the deliberate exception there — a run's cost stays in the ledger
-/// after the department that spent it is gone — and a colleague's aside is not a cost.
+/// Called by `team::delete_team_run`, beside the `team_items` delete: a note is the run's working
+/// material rather than a ledger entry, so it goes when the run goes (unlike a run's cost).
 pub async fn delete_for_run(pool: &SqlitePool, team_run_id: &str) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM team_notes WHERE team_run_id = ?")
         .bind(team_run_id)
@@ -197,30 +174,22 @@ pub async fn delete_for_run(pool: &SqlitePool, team_run_id: &str) -> sqlx::Resul
 
 /// PURE: the paragraph a node is given, or `None` when there is nothing to say.
 ///
-/// `None` and never `Some("")`. `team.rs` appends what this returns to a prompt it already built, so
-/// an empty string — or a header with nothing under it — would put a blank line into the prompt of
-/// every specialist in the house on behalf of a feature none of them uses. A department with no
-/// notes has to produce the prompt it produces today, byte for byte.
+/// `None` and never `Some("")`: `team.rs` appends this to a prompt it already built, so an empty
+/// string or a bare header would change every specialist's prompt. A department with no notes has
+/// to produce the same prompt byte for byte.
 ///
-/// The wording is this function's whole responsibility, and it does four things — `notes.rs`' three,
-/// plus one this module needs and that one does not:
+/// The wording does four things:
 ///
-/// - it QUOTES. The body travels verbatim, because a colleague who wrote a sentence gets to have
-///   that sentence read rather than the daemon's summary of it.
-/// - it ATTRIBUTES. Unattributed text appended to a brief is indistinguishable from the brief, so a
-///   node could not weigh it, nor say where an instruction came from when the two disagree.
+/// - it QUOTES. The body travels verbatim.
+/// - it ATTRIBUTES. Unattributed text appended to a brief is indistinguishable from the brief.
 /// - it INTRODUCES rather than issues. The words never open the block: a node reading an
-///   unattributed imperative at the top of a paragraph does that thing in place of its own item.
-/// - it WARNS. This is the addition, and it is the honest half of the trade this module makes. The
-///   sender may have read a web page, and grading the writing tool `WritesOwn` is what let it say so
-///   at all — so the receiving node is told that these are a colleague's words and not a fact the
-///   department has established. It is told rather than merely marked, because the marking governs
-///   what the node may CALL and this governs what it should BELIEVE, and no flag in a database is
-///   read by a model.
+///   unattributed imperative at the top does that thing in place of its own item.
+/// - it WARNS. The sender may have read a web page, so the receiving node is told these are a
+///   colleague's words and not an established fact. The marking governs what the node may CALL;
+///   this governs what it should BELIEVE, and no database flag is read by a model.
 ///
-/// The same reasoning bans a vocabulary from this text. A note ADDS to the node's brief; any
-/// phrasing that tells the node to drop what it was given turns one remark into a re-tasking, and a
-/// colleague who wrote one sentence did not get to re-plan the round.
+/// The same reasoning bans a vocabulary from this text. A note ADDS to the node's brief; phrasing
+/// that tells the node to drop what it was given turns one remark into a re-tasking.
 pub fn render(notes: &[TeamNote]) -> Option<String> {
     if notes.is_empty() {
         return None;
@@ -256,9 +225,8 @@ mod tests {
 
     /// A department and one run of it, for the notes to belong to.
     ///
-    /// Seeded through SQL rather than through `team::create` because what is under test is this
-    /// module, and a fixture that went through the team's own validation would fail for reasons
-    /// belonging to a file these tests do not touch.
+    /// Seeded through SQL rather than `team::create`, so the fixture does not fail for reasons
+    /// belonging to another file.
     async fn seed_run(pool: &SqlitePool) -> String {
         let now = chrono::Utc::now().to_rfc3339();
         for (id, speciality) in [("scout", "reads the web"), ("writer", "writes it up")] {
@@ -301,9 +269,8 @@ mod tests {
 
     /// The queue is what is not yet delivered, and it is per ADDRESSEE.
     ///
-    /// The second half is the one that would be easy to get wrong and impossible to notice: a
-    /// `pending` keyed only by the run would hand every node every colleague's mail, so a note
-    /// written for the writer would arrive in the scout's prompt as well — and both would act on it.
+    /// A `pending` keyed only by the run would hand every node every colleague's mail, so a note
+    /// written for the writer would arrive in the scout's prompt as well.
     #[tokio::test]
     async fn a_note_waits_for_the_colleague_it_names_and_for_nobody_else() {
         let pool = test_pool().await;
@@ -326,9 +293,8 @@ mod tests {
 
     /// Delivery empties the queue, and says which node was told.
     ///
-    /// Both halves asserted, because a `delivered_at` written without `delivered_to_run_id` would
-    /// pass the first and leave the only question anybody asks afterwards — did the words arrive in
-    /// time to change anything — with no way to be answered.
+    /// Both halves asserted: a `delivered_at` written without `delivered_to_run_id` would pass the
+    /// first.
     #[tokio::test]
     async fn a_delivered_note_leaves_the_queue_and_says_which_node_was_told() {
         let pool = test_pool().await;
@@ -352,9 +318,8 @@ mod tests {
 
     /// A second delivery cannot rewrite which node was told first.
     ///
-    /// The guard is `delivered_at IS NULL` in the UPDATE, and without it a re-launched item would
-    /// silently claim a colleague's note that a node three rounds ago actually read — which is the
-    /// one fact `delivered_to_run_id` exists to hold.
+    /// The guard is `delivered_at IS NULL` in the UPDATE; without it a re-launched item would
+    /// silently claim a note an earlier node actually read.
     #[tokio::test]
     async fn the_node_that_was_told_first_is_the_one_on_record() {
         let pool = test_pool().await;
@@ -379,9 +344,8 @@ mod tests {
 
     /// What nobody was ever told is still findable when the run ends.
     ///
-    /// This is what stops the ordinary case — the addressee never ran again — from being a silent
-    /// loss. `undelivered` is per RUN and not per addressee, because the reader is the delivery node
-    /// and the folder, and both are asking about the department rather than about one member.
+    /// This stops the ordinary case — the addressee never ran again — from being a silent loss.
+    /// `undelivered` is per RUN, not per addressee: its readers ask about the department.
     #[tokio::test]
     async fn a_note_nobody_was_ever_told_is_reported_rather_than_lost() {
         let pool = test_pool().await;
@@ -402,9 +366,7 @@ mod tests {
 
     /// The ceiling counts every note of the run, whoever wrote it and whether or not it landed.
     ///
-    /// Delivered notes are counted on purpose: what the ceiling protects against is a department
-    /// that talks instead of working, and words that were read are exactly the ones that already
-    /// cost a prompt.
+    /// Delivered notes are counted on purpose: words that were read already cost a prompt.
     #[tokio::test]
     async fn the_ceiling_counts_what_was_read_as_well_as_what_waits() {
         let pool = test_pool().await;
@@ -443,10 +405,8 @@ mod tests {
 
     /// The words travel verbatim, attributed, and never open the block.
     ///
-    /// The last of those is the one worth a test rather than a comment: a node that reads an
-    /// unattributed imperative at the top of a paragraph does that thing INSTEAD of its own item, and
-    /// the failure looks like a model being disobedient rather than like a prompt that was built
-    /// wrong.
+    /// The last of those is the one worth a test: the failure looks like a disobedient model rather
+    /// than a wrongly built prompt.
     #[test]
     fn a_note_is_quoted_attributed_and_introduced() {
         let note = TeamNote {

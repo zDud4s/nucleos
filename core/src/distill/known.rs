@@ -1,6 +1,5 @@
-//! What the distiller already knows about a project, so the model is not asked to repeat it
-//! (spec 2026-11-16-memoria-agentes-captura, F3 C4): the live titles, and the titles of lessons
-//! that were thrown away.
+//! What the distiller already knows about a project, so the model is not asked to repeat it: the
+//! live titles, and the titles of lessons that were thrown away.
 
 use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;

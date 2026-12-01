@@ -30,7 +30,7 @@ pub struct Rule {
     pub enabled: bool,
 }
 
-/// The whole policy, split by scope the way the table is (§5.1): family rules match by prefix,
+/// The whole policy, split by scope the way the table is: family rules match by prefix,
 /// kind rules match the literal and win over any family.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
@@ -139,7 +139,7 @@ pub fn validate(policy: &Policy) -> Result<(), ValidationError> {
                 });
             }
             // A kind selector that matches no kind this machine has ever observed is NOT
-            // refused here on purpose (spec §5.2): the feed is pruned and `email_<class>` is
+            // refused here on purpose: the feed is pruned and `email_<class>` is
             // built at runtime, so validating against what has been seen would make a refusal
             // depend on data that changes, and would delete a legitimate rule for a kind that
             // simply has not shown up in the last 90 days.
@@ -149,7 +149,7 @@ pub fn validate(policy: &Policy) -> Result<(), ValidationError> {
 }
 
 /// Reads the stored policy. A fresh database has no rows and this returns the empty `Policy` —
-/// the same shape a brand-new install's `GET /notifications/policy` answers, by design (§5.1):
+/// the same shape a brand-new install's `GET /notifications/policy` answers, by design:
 /// an absent row means "passes", not "yes".
 pub async fn load(pool: &sqlx::SqlitePool) -> sqlx::Result<Policy> {
     let families: Vec<Rule> = sqlx::query_as(
@@ -205,7 +205,7 @@ pub async fn replace(pool: &sqlx::SqlitePool, policy: &Policy) -> sqlx::Result<(
 /// **These are the kinds of the retention window, not of all time.** `feed::prune` deletes
 /// anything past `feed::DEFAULT_RETENTION_DAYS` (90, overridable by `NUCLEOS_FEED_RETENTION_DAYS`)
 /// once an hour, so a rare kind can be absent here even though a family prefix still covers it —
-/// see spec §4.2 for why that gap does not open a hole: a family switch matches future rows by
+/// that gap does not open a hole: a family switch matches future rows by
 /// prefix regardless, and a stored kind rule that has fallen off the window is reunited with this
 /// list on the shell side, not here.
 ///

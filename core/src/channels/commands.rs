@@ -1,16 +1,14 @@
-//! Chat commands (flow D, Anexo D D.8): the port of `shortcuts/router.go`. P0 holds the `Intent`
-//! type; A2 owns the real routing and `execute`.
+//! Chat commands: the port of `shortcuts/router.go`. `Intent` is what a message asks for, `route`
+//! parses typed text and `execute` runs it.
 //!
-//! `execute`, `answer_capture` and `capture_target` take `ingest::Inbound` and `contract::InMessage`
-//! as annex D says. In A1 the placeholder `route` only ever yields `Pair` and `Chat`, and
-//! `capture_target` finds nothing, so `execute` and `answer_capture` are unreachable until A2.
+//! `execute`, `answer_capture` and `capture_target` take `ingest::Inbound` and `contract::InMessage`.
 
 use super::strings::{self, Text};
 use super::{access, contract, ingest, media, outbox};
 use crate::state::AppState;
 use crate::tree_job::decisions::{self, Decision, DecisionError};
 
-/// The one channel whose owner may answer a tree decision (D7): e-mail and Fleet do not approve.
+/// The one channel whose owner may answer a tree decision: e-mail and Fleet do not approve.
 const DECISION_CHANNEL: &str = "telegram";
 
 /// What a message asks for. Port of `shortcuts.Intent` plus the channel-only commands.
@@ -188,8 +186,7 @@ fn has_prefix_fold(s: &str, prefix: &str) -> bool {
 }
 
 /// Runs a command and enqueues its answer in the same conversation, through service functions only
-/// (no HTTP). C2a covers help, budget, proposals, projects and a refused voice command; the rest
-/// arrive with C2b (mail, inbox, note) and C3 (kill, cancel, approve, reject), and C4 (cap).
+/// (no HTTP).
 pub async fn execute(
     state: &AppState,
     at: &ingest::Inbound<'_>,
@@ -287,7 +284,7 @@ async fn run_note(state: &AppState, at: &ingest::Inbound<'_>, text: &str) -> Str
         return strings::render(&Text::NoteUsage);
     }
     let origin = crate::assistant::Origin::Channel(at.channel).as_wire();
-    // A secret pasted into a note is replaced by its label before anything is written (S10).
+    // A secret pasted into a note is replaced by its label before anything is written.
     let text = crate::governance::redact::redact_secrets(text);
     match crate::owner_notes::create(&state.pool, &text, origin).await {
         Ok(id) => strings::render(&Text::Noted { id }),
@@ -527,8 +524,7 @@ pub enum CaptureTarget {
 }
 
 /// Which capture request a message answers, if any: a reply to a capture request or a digest this very
-/// conversation was sent, else the typed `/cap <N> <text>` form. The "open captures" hint of the
-/// Telegram v1 is left out on purpose (Q14).
+/// conversation was sent, else the typed `/cap <N> <text>` form.
 pub async fn capture_target(
     state: &AppState,
     at: &ingest::Inbound<'_>,

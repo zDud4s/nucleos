@@ -1,4 +1,4 @@
-//! Pairing codes: mint, status, cancel and redeem (Anexo D D.7, Anexo E E.4).
+//! Pairing codes: mint, status, cancel and redeem.
 //!
 //! A code is six digits from the system RNG, valid for `PAIR_TTL`, and stored only as
 //! `sha256(channel + code)`. A channel has at most one live code (the schema enforces it), so
@@ -27,7 +27,7 @@ pub enum PairOutcome {
     Refused,
 }
 
-/// What `POST /channels/{channel}/pairing` answers (201, E.4). The code leaves the núcleo only here.
+/// What `POST /channels/{channel}/pairing` answers (201). The code leaves the núcleo only here.
 #[derive(Debug, serde::Serialize)]
 pub struct MintedCode {
     pub code: String,
@@ -47,7 +47,7 @@ pub struct PairedIdentity {
     pub home: bool,
 }
 
-/// `GET /channels/{channel}/pairing` (E.4): the state of the channel's most recent code.
+/// `GET /channels/{channel}/pairing`: the state of the channel's most recent code.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PairingStatus {

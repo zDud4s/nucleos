@@ -60,7 +60,7 @@ pub struct Admission {
 /// Whether a new branch of `layer` may start: the book needs a free slot and the disk must keep
 /// at least `floor_gb` after the layer's cost. Takes no slot. Docs are always admitted.
 ///
-/// The wave 6 caller subtracts the growth of live branches from `free_disk_gb` and applies
+/// The caller subtracts the growth of live branches from `free_disk_gb` and applies
 /// `max_live_branches`; book units are not live-branch slots.
 pub fn check_admission(
     book: &AdmissionBook,

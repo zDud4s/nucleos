@@ -10,7 +10,7 @@ pub const MIN_BUCKET_SAMPLES: u32 = 20;
 /// The miss rate at which a bucket counts as past the TTL.
 pub const JUMP_MISS_RATE: f64 = 0.5;
 
-/// A wait only counts for P(resume) above this floor: spec 6.1 looks at gaps over 5 min.
+/// A wait only counts for P(resume) above this floor: only gaps over 5 min matter.
 const MIN_WAIT_S: i64 = 300;
 
 /// One `devtime_messages` row, already filtered to the main lane by the caller.
@@ -24,7 +24,7 @@ pub struct Turn {
     pub cache_creation_tokens: i64,
 }
 
-/// The gap between two turns of a session, in the spec's six ranges.
+/// The gap between two turns of a session, in six ranges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GapBucket {
     Under5,

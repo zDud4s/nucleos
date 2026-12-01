@@ -5,8 +5,7 @@
 //!
 //! Same discipline as the rest of `map/items`: it reads the **masked** copy of the source, so a
 //! comment or a string never produces a member, and it is not a parser — a member list is a
-//! comma-split of a body, and a `use` tree is flattened by a token walk. What it cannot read it
-//! leaves out rather than invents.
+//! comma-split of a body. What it cannot read it leaves out rather than invents.
 
 use super::{body_of, ident_at, line_at, skip_space, word_start};
 use serde::Serialize;

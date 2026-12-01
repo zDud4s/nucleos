@@ -1,19 +1,14 @@
 //! The calendar pillar's domain: the events themselves, and the one question they answer.
 //!
 //! Owns every statement touching `calendar_events` and `calendar_exceptions`, the `/calendar/*`
-//! handlers, and two policy questions — [`busy_at`] ("may this person be interrupted right now")
-//! and [`next_free_slot`] ("where could an hour of work go"). Expanding a recurrence rule is not
-//! here: that is pure, and lives in `recurrence.rs`.
+//! handlers, [`busy_at`] ("may this person be interrupted right now") and [`next_free_slot`].
+//! Recurrence expansion is pure and lives in `recurrence.rs`.
 //!
-//! **This is not a brake.** `budget.rs`, `wip.rs` and `attention.rs` fail closed, because a brake
-//! that fails open is not a brake. The calendar governs a *notification*, and the failure modes are
-//! not symmetric: an unwanted ping costs an interruption, a missing one costs a message that never
-//! arrived and whose absence nobody notices. So every read here fails OPEN — an unreadable calendar
-//! means "not busy", and the notification goes out. See [`busy_at`].
+//! **This is not a brake.** It governs a *notification*, so every read here fails OPEN: an
+//! unreadable calendar means "not busy" and the notification goes out. See [`busy_at`].
 //!
-//! It also never touches a triage class. "I am in meetings until 18h" does not make a message less
-//! important, it makes me unreachable, and `priority.rs` deliberately has no idea this module
-//! exists.
+//! It never touches a triage class: being busy makes someone unreachable, not a message less
+//! important.
 
 use std::collections::BTreeMap;
 
@@ -33,20 +28,14 @@ use crate::state::AppState;
 /// travels in its own column so that a recurring time keeps its wall clock across a DST change.
 pub const LOCAL_FORMAT: &str = "%Y-%m-%dT%H:%M:%S";
 
-/// How far ahead [`next_free_slot`] will look before admitting there is no room.
-///
-/// A bound rather than a search to the end of time: if a fortnight of working hours has no gap for
-/// one task, the honest answer is "nowhere soon", not a slot in November.
+/// How far ahead [`next_free_slot`] looks before answering "no room".
 const SLOT_SEARCH_DAYS: i64 = 14;
 
 /// The granularity proposed slots snap to. Nobody wants a meeting proposed for 14:07.
 const SLOT_ALIGNMENT_MINUTES: i64 = 15;
 
-/// When the agent is allowed to propose work, which is NOT the same as when you are busy.
-///
-/// Busy comes only from real events. This window exists because `next_free_slot` without bounds
-/// proposes 03:14 — it says where a proposal may land, and has no say in whether a notification
-/// goes out.
+/// When the agent may propose work, which is NOT when you are busy (busy comes only from real
+/// events). It bounds where a proposal may land and has no say in whether a notification goes out.
 #[derive(Debug, Clone)]
 pub struct WorkingHours {
     pub start: NaiveTime,
@@ -71,9 +60,6 @@ impl Default for WorkingHours {
 }
 
 /// The calendar's process-wide settings, resolved once at startup.
-///
-/// Same shape and same reasoning as `EmailRuntime` and `VoiceRuntime`: read together, changed
-/// together, and a `Default` that every test which does not care about calendars can ignore.
 #[derive(Debug, Clone)]
 pub struct CalendarRuntime {
     /// The zone an event is assumed to be in when the caller does not say.
@@ -81,11 +67,8 @@ pub struct CalendarRuntime {
     pub working_hours: WorkingHours,
     /// Whether an `action`-class message may file a proposal asking for time.
     ///
-    /// **Off by default**, like every other part of this system that acts rather than reports —
-    /// the email pillar, the voice pillar and the budget all ship dark for the same reason. The
-    /// calendar itself is inert and useful the moment it exists; this switch is the one part that
-    /// generates work for a person to review, and a backlog nobody asked for is exactly what
-    /// `wip.rs` exists to stop. Turn it on with `propose_time_for_actions: true`.
+    /// **Off by default**: it is the one part of the calendar that generates review work, and an
+    /// unrequested backlog is what `wip.rs` exists to stop. Enable with `propose_time_for_actions: true`.
     pub propose_for_actions: bool,
 }
 
@@ -101,9 +84,8 @@ impl Default for CalendarRuntime {
 
 /// The zone this machine is set to, or UTC when it cannot be established.
 ///
-/// Asked of the OS rather than defaulted to a name, because a wrong default here is invisible: the
-/// times still render, they are just all wrong by a fixed offset, which reads as "the calendar is
-/// broken" rather than "the zone is unset".
+/// Asked of the OS rather than defaulted to a name: a wrong default renders times off by a fixed
+/// offset, which nobody traces back to an unset zone.
 fn system_tz() -> Tz {
     match iana_time_zone::get_timezone() {
         Ok(name) => name.parse().unwrap_or_else(|_| {
@@ -163,13 +145,10 @@ impl CalendarRuntime {
             propose_for_actions: config.propose_time_for_actions,
             working_hours: WorkingHours {
                 // A window that ends before it starts would make every slot search fail silently.
-                // Reverting to the default is louder than proposing nothing forever.
                 start: if start < end { start } else { defaults.start },
                 end: if start < end { end } else { defaults.end },
-                // An empty list is NOT read as "every day". It is read as a mistake, because the
-                // only thing it could otherwise mean is "never propose anything", and a config
-                // that silently disables a feature is the failure `notify_classes` was hardened
-                // against. An explicit off switch would be its own key.
+                // An empty list is read as a mistake, not "every day": it would otherwise silently
+                // disable proposals.
                 weekdays: if weekdays.is_empty() {
                     defaults.weekdays
                 } else {
@@ -193,9 +172,8 @@ pub struct EventOccurrence {
     pub ends_at: DateTime<Utc>,
 }
 
-/// The longest event the calendar accepts: 31 days. A multi-week trip is a handful of events, and
-/// nothing in a personal calendar is longer. The bound exists because chrono panics on overflow, so
-/// an unbounded `duration_minutes` stored by one request would crash the busy check on every notify.
+/// The longest event the calendar accepts: 31 days. chrono panics on overflow, so an unbounded
+/// `duration_minutes` would crash the busy check on every notify.
 pub const MAX_DURATION_MINUTES: i64 = 31 * 24 * 60;
 
 /// The largest repeat interval accepted: 1000 units, i.e. ~2.7 years of daily or ~83 of monthly.
@@ -216,8 +194,7 @@ struct StoredEvent {
 
 /// The `calendar_events` row exactly as SQLite hands it over, before anything is trusted.
 ///
-/// Every recurrence column arrives as `Option<String>` because that is what the schema holds; they
-/// are turned into a [`Rule`] only after each one has been checked, so a bad row can be dropped
+/// Recurrence columns become a [`Rule`] only after each is checked, so a bad row is dropped
 /// rather than panicking the read.
 #[derive(sqlx::FromRow)]
 struct EventRow {
@@ -236,8 +213,7 @@ struct EventRow {
 
 /// How a caller describes a repeat when creating an event.
 ///
-/// A named struct rather than a tuple because five positional fields, three of them optional, is a
-/// call site nobody can read — and swapping `until` for `count` would still compile.
+/// A named struct so swapping `until` for `count` cannot still compile.
 pub struct RecurrenceSpec<'a> {
     pub freq: &'a str,
     pub interval: u32,
@@ -252,9 +228,8 @@ fn parse_local(raw: &str) -> Option<NaiveDateTime> {
 
 /// Reads every event and its exceptions.
 ///
-/// Loading the whole table is deliberate. A personal calendar is hundreds of rows, and a recurring
-/// rule cannot be filtered by start date in SQL without expanding it first — the row for a weekly
-/// meeting begun in 2024 is exactly the row a query about next Tuesday needs.
+/// Loads the whole table on purpose: a recurring rule cannot be filtered by start date in SQL
+/// without expanding it first.
 async fn load_events(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec<StoredEvent>> {
     let rows: Vec<EventRow> = sqlx::query_as(
         "SELECT id, title, source, starts_at_local, tz, duration_minutes,
@@ -280,10 +255,7 @@ async fn load_events(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec<StoredEvent>> 
                  until_local,
                  count_n,
              }| {
-                // A row that cannot be understood is skipped, not fatal. One unparseable zone —
-                // a hand-edited database, a zone dropped by a tzdata update — must not blind the
-                // calendar to every other event, the same isolation the email sidecar applies per
-                // mailbox.
+                // An unparseable row (e.g. a zone dropped by a tzdata update) is skipped, not fatal.
                 let Some(starts_at_local) = parse_local(&starts_at_local) else {
                     tracing::warn!(event_id = id, "calendar: unparseable local start, skipping");
                     return None;
@@ -388,14 +360,11 @@ pub async fn recurrence_of(
 
 /// Whether an event is running at `at`.
 ///
-/// **Fails open.** A read error answers `false` — not busy — and the caller notifies. This inverts
-/// the rule `budget.rs` and `wip.rs` follow, and the inversion is the point: those guard an agent
-/// that could spend money or start work unattended, so their unreadable state must stop things.
-/// This guards whether a phone buzzes. Silence caused by a database error is a message that
-/// vanished, and nobody notices the notification that never came.
+/// **Fails open.** A read error answers `false` (not busy) and the caller notifies. This inverts
+/// `budget.rs` and `wip.rs`, which guard unattended spending; here a database error must not
+/// silently swallow a notification.
 pub async fn busy_at(pool: &sqlx::SqlitePool, at: DateTime<Utc>) -> bool {
-    // A one-second window: overlap with [at, at+1s) is the same as "running at `at`", and reusing
-    // the overlap logic keeps one definition of what it means for an event to be happening.
+    // A one-second window: overlap with [at, at+1s) is "running at `at`", reusing the overlap logic.
     match occurrences(pool, at, at + Duration::seconds(1)).await {
         Ok(found) => !found.is_empty(),
         Err(error) => {
@@ -414,8 +383,8 @@ fn within_working_hours(local: NaiveDateTime, hours: &WorkingHours, duration: i6
 
 /// The earliest working-hours slot of `duration_minutes` with no event in it, at or after `after`.
 ///
-/// Used only to propose; never to decide whether you are busy. `None` means a fortnight of working
-/// hours had no room, which is a real answer and better than proposing a slot in November.
+/// Used only to propose; never to decide whether you are busy. `None` means the search horizon
+/// had no room.
 pub async fn next_free_slot(
     pool: &sqlx::SqlitePool,
     runtime: &CalendarRuntime,
@@ -518,8 +487,7 @@ pub async fn insert_event(
 
 /// How long a block proposed for an `action` message lasts, absent anything better to go on.
 ///
-/// A guess, and deliberately a modest one: the person moves or resizes it when approving, and a
-/// proposal that asks for too much of the day is one that gets rejected rather than adjusted.
+/// Deliberately modest: the person can resize it when approving.
 const PROPOSED_ACTION_MINUTES: i64 = 45;
 
 /// How much of a subject line is carried into an event title.
@@ -527,9 +495,8 @@ const MAX_TITLE_CHARS: usize = 80;
 
 /// Builds the title an `action` message's block would carry.
 ///
-/// A subject is text a stranger wrote, so it is bounded here rather than trusted. It reaches the
-/// database only after a human has read the proposal and approved it — which is the whole reason
-/// the agent proposes instead of writing.
+/// A subject is untrusted text, so it is bounded here. It reaches the database only after a human
+/// approves the proposal.
 fn title_for_action(subject: Option<&str>) -> String {
     let subject = subject.unwrap_or("").trim();
     if subject.is_empty() {
@@ -603,9 +570,8 @@ impl From<sqlx::Error> for DecisionError {
 
 /// Approving a proposed block: the event and the decision commit together, or neither does.
 ///
-/// One transaction, and the compare-and-set on the proposal's status inside it, exactly as
-/// `contacts::approve_merge` does. Two decisions racing means one loses at the status check and
-/// rolls back rather than writing a second copy of the same meeting.
+/// One transaction with a compare-and-set on the proposal's status (as `contacts::approve_merge`):
+/// of two racing decisions, one loses at the status check and rolls back.
 pub async fn approve_proposed_event(
     pool: &sqlx::SqlitePool,
     proposal_id: i64,
@@ -675,8 +641,7 @@ pub async fn approve_proposed_event(
     Ok(event_id)
 }
 
-/// Rejecting one leaves no trace on the calendar, which is the point: a refused suggestion is not
-/// a cancelled meeting.
+/// Rejecting one leaves no trace on the calendar.
 pub async fn reject_proposed_event(
     pool: &sqlx::SqlitePool,
     proposal_id: i64,
@@ -779,8 +744,7 @@ pub async fn create_event(
         },
     };
 
-    // Both a COUNT and an UNTIL is not a stricter rule, it is two answers to one question. Refusing
-    // is better than silently picking one and having the series end somewhere nobody chose.
+    // Both COUNT and UNTIL are refused rather than silently picking one.
     if request.count.is_some() && request.until_local.is_some() {
         return (
             StatusCode::BAD_REQUEST,
@@ -946,8 +910,7 @@ async fn upsert_exception(
         Ok(Some(_)) => {}
     }
 
-    // Upsert, because moving an occurrence twice must relocate it rather than fail. The identity
-    // is the ORIGINAL local start, which is exactly what makes that possible.
+    // Upsert keyed on the ORIGINAL local start, so moving an occurrence twice relocates it.
     let written = sqlx::query(
         "INSERT INTO calendar_exceptions
              (event_id, occurrence_local, kind, moved_to_local, moved_duration_minutes)
@@ -1119,8 +1082,7 @@ mod tests {
         );
     }
 
-    /// The inversion that distinguishes this module from every brake in the tree. A database that
-    /// cannot be read must not turn into silence.
+    /// An unreadable database must not turn into silence.
     #[tokio::test]
     async fn an_unreadable_calendar_reports_free_so_the_notification_still_goes_out() {
         let pool = test_pool().await;
@@ -1402,8 +1364,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_utc_offset_helper_is_used_rather_than_assumed() {
-        // Pins the assumption the tests above lean on, so a tzdata change fails here first with a
-        // clear message instead of failing five busy assertions with confusing ones.
+        // Pins the assumption the tests above lean on, so a tzdata change fails here first.
         let at = LISBON
             .with_ymd_and_hms(2026, 8, 3, 9, 0, 0)
             .single()
@@ -1465,8 +1426,7 @@ mod tests {
         .expect("proposals to be countable")
     }
 
-    /// The ship-dark default. Everything in this tree that generates work for a person to review
-    /// starts off, and this is the only part of the calendar that does.
+    /// Proposing time for actions ships off by default.
     #[tokio::test]
     async fn no_time_is_proposed_while_the_feature_is_off() {
         let state = state_with(test_pool().await, false).await;
@@ -1498,8 +1458,7 @@ mod tests {
         assert_eq!(pending_calendar_proposals(&state.pool).await, 1);
     }
 
-    /// Two messages are two pieces of work, so the dedupe must key on the message and not merely
-    /// on there being a calendar proposal open.
+    /// The dedupe keys on the message, not on any calendar proposal being open.
     #[tokio::test]
     async fn a_different_message_still_gets_its_own_proposal() {
         let state = state_with(test_pool().await, true).await;
@@ -1547,8 +1506,7 @@ mod tests {
         assert_eq!(status, "approved");
     }
 
-    /// The compare-and-set inside the transaction is what makes this safe; without it a double
-    /// click would book the same block twice.
+    /// Without the compare-and-set a double click would book the same block twice.
     #[tokio::test]
     async fn approving_the_same_proposal_twice_books_only_one_event() {
         let state = state_with(test_pool().await, true).await;
@@ -1686,7 +1644,7 @@ mod tests {
         );
     }
 
-    /// A row stored before the bounds existed (or by hand) must not take the notifier loop down.
+    /// An out-of-bounds row (e.g. hand-edited) must not take the notifier loop down.
     #[tokio::test]
     async fn an_already_stored_extreme_row_does_not_panic_the_busy_check() {
         let pool = test_pool().await;

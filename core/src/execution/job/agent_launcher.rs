@@ -1,14 +1,6 @@
-//! B2 of the agent packages (spec agentes-agnosticos sections 6, 7 and 13): the launcher that gives
-//! a node with `agent:` its catalogue agent.
-//!
-//! The prompt of such a node has the agent's own layers (body, knowledge, context, output shape)
-//! first, in the cache-friendly order of the agent spec, then the engine's protocol and the node's
-//! `body` as the task. The engine pin and the model follow section 6's order (node pin, agent pin,
-//! router restricted to the runners the agent can be translated for). This module only translates
-//! `resolve_agent_launch`'s answer into the dispatcher's vocabulary; it decides nothing of its own,
-//! so a team member and a graph node cannot disagree about how an agent launches.
-//!
-//! A node WITHOUT `agent:` goes to [`ProtocolAndBody`], untouched.
+//! The launcher that gives a node with `agent:` its catalogue agent: the agent's own prompt layers,
+//! then the engine's protocol and the node's `body`, with the engine pinned by node, agent, then router.
+//! It only translates `resolve_agent_launch`'s answer; a node WITHOUT `agent:` goes to [`ProtocolAndBody`].
 use std::sync::Arc;
 
 use crate::agents::capabilities::{CodexSandbox, Engine, is_registered, pins_sandbox};

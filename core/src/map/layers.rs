@@ -2,9 +2,9 @@
 //!
 //! Layers of a project's modules: derived from the import graph, frozen once, judged afterwards.
 //!
-//! **Pure** — paths and imports in, layers out; no SQL and no HTTP. Owner decision 2026-10-11,
-//! "camadas geradas e congeladas": the layering is computed from the tree the first time the map
-//! is read, kept as a baseline, and every later import that climbs a layer is a violation.
+//! **Pure** — paths and imports in, layers out; no SQL and no HTTP. The layering is computed from
+//! the tree the first time the map is read, kept as a baseline, and every later import that
+//! climbs a layer is a violation.
 
 use crate::map::Import;
 use serde::Serialize;

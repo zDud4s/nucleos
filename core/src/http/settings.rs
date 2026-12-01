@@ -1,4 +1,4 @@
-//! The settings documents over HTTP (`/settings*`, spec `2026-10-11-configuracao-na-base-de-dados` section 5).
+//! The settings documents over HTTP (`/settings*`).
 //!
 //! These routes are in no scope table of `auth.rs`, so only the control token and an Admin key reach them. There
 //! is no `DELETE`: removing a document belongs to the recovery CLI alone.
@@ -84,9 +84,8 @@ async fn readable_document(
     Ok((scope, doc))
 }
 
-/// The first gate of every write: the stop wins over everything, even over a request it cannot parse. A stop
-/// that cannot be read counts as engaged. The global stop is asked before the scope is parsed, because only the
-/// stop of one project needs a valid scope.
+/// The first gate of every write: the stop wins over everything, even a request it cannot parse. A
+/// stop that cannot be read counts as engaged. The global stop is asked before the scope is parsed.
 pub(super) async fn writable_scope(state: &AppState, scope: &str) -> Result<Scope, Refused> {
     let locked = || refusal(StatusCode::LOCKED, "kill_switch");
     if autopilot::kill_switch_engaged(&state.pool)
@@ -116,8 +115,8 @@ fn owned_document(caller: &Caller, scope: &Scope, name: &str) -> Result<&'static
         .ok_or_else(|| refusal(StatusCode::FORBIDDEN, "not_ours"))
 }
 
-/// The role is a machine-wide control decision. Its settings document stays registered for storage
-/// and startup, but the generic settings door is never another way for an Admin token to change it.
+/// The role is a machine-wide control decision: the generic settings door is never a way for an
+/// Admin token to change it.
 fn control_only_machine_document(
     caller: &Caller,
     scope: &Scope,
@@ -138,9 +137,8 @@ fn stored_version(snapshot: &Snapshot, scope: &Scope, name: &str) -> Option<i64>
     })
 }
 
-/// `http:<token-id>` is not available: the control token is one shared secret and `auth::Scope` keeps only the
-/// level of an API key, so neither carries an id. The name of the kind of token is what can be said, except for a
-/// paired remote device, which `auth.rs` identifies: `remote:<id>`.
+/// Neither the control token nor an API key (`auth::Scope` keeps only its level) carries an id, so
+/// the kind of token is named; a paired remote device is `remote:<id>`.
 fn written_by(caller: &Caller, device: Option<&RemoteDevice>) -> String {
     if let Some(device) = device {
         return format!("remote:{}", device.id);
@@ -153,9 +151,8 @@ fn written_by(caller: &Caller, device: Option<&RemoteDevice>) -> String {
     kind.to_owned()
 }
 
-/// A paired device is the owner on another machine, but it never changes a command the host will run: `new` is
-/// refused when any command field of `name` differs from `current`. A document that is absent or unreadable has
-/// no commands, so a device may only create it without any.
+/// A paired device never changes a command the host will run: `new` is refused when any command
+/// field of `name` differs from `current`. An absent or unreadable document has no commands.
 /// Whether `device` is held to [`refuse_command_change`]: every device is, except an owner device whose
 /// request carries a fresh step-up (`stepped_up`). An owner without the step-up keeps the refusal.
 fn command_change_is_gated(device: &RemoteDevice) -> bool {
@@ -288,7 +285,7 @@ async fn read_history(
     Ok(Json(Value::Array(rows)))
 }
 
-/// `PUT /settings/{scope}/{name}`, refused in the order of the spec: 423, 403, 422, 409. The store checks the body
+/// `PUT /settings/{scope}/{name}`, refused in this order: 423, 403, 422, 409. The store checks the body
 /// before the version and writes the `config_written` line inside its own transaction.
 async fn write_document(
     State(state): State<AppState>,
@@ -323,11 +320,9 @@ async fn write_document(
     Ok(Json(json!({ "version": version })))
 }
 
-/// A published `devtime` document changes the thresholds the pending shadow rows were decided under:
-/// those rows are voided at once, from the snapshot the store has already swapped (the ingest loop reads
-/// the same `actions` from the next cycle). Rows the owner already judged are left alone. A failure is
-/// logged and never fails the write, which is already committed; the startup sweep catches up on the
-/// next start.
+/// A published `devtime` document changes the thresholds the pending shadow rows were decided
+/// under: those rows are voided at once. Rows the owner already judged are left alone. A failure is
+/// logged and never fails the committed write; the startup sweep catches up.
 async fn void_stale_after(state: &AppState, scope: &Scope, name: &str) {
     if !matches!(scope, Scope::Machine) || name != "devtime" {
         return;
@@ -348,10 +343,9 @@ async fn void_stale_after(state: &AppState, scope: &Scope, name: &str) {
     }
 }
 
-/// A published `channels/<id>` document applies at once: the hub re-reads its configuration from the snapshot,
-/// which the store has already swapped by the time a write returns. `reload` cannot fail (a poisoned lock
-/// keeps the old map and the next publish retries), so the write's success is never in question here. Its root
-/// argument is ignored since the configuration lives in the settings store.
+/// A published `channels/<id>` document applies at once: the hub re-reads its configuration from
+/// the snapshot. `reload` cannot fail (a poisoned lock keeps the old map and the next publish
+/// retries), so the write's success is never in question. Its root argument is ignored.
 fn reload_channels_after(state: &AppState, scope: &Scope, name: &str) {
     if matches!(scope, Scope::Machine) && name.starts_with("channels/") {
         let root = state
@@ -364,8 +358,8 @@ fn reload_channels_after(state: &AppState, scope: &Scope, name: &str) {
 
 /// `POST /settings/{scope}/{name}/rollback/{version}`: the body of an earlier version, written as a new one.
 ///
-/// The current version the client saw goes to the store, which checks it under its write lock: the 409 is the
-/// store's `Stale`. A device is refused first when the target version carries another command than the stored one.
+/// The client's current version goes to the store, which checks it under its write lock (409 is
+/// `Stale`). A device is refused first when the target carries another command than the stored one.
 async fn rollback_document(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -422,8 +416,7 @@ mod tests {
     use crate::settings::{self as store, Scope};
     use crate::state::AppState;
 
-    /// An empty snapshot owned by this test (these tests publish, so the shared hold of `test_state` is not
-    /// enough) and two projects on the roster.
+    /// An empty snapshot owned by this test and two projects on the roster.
     async fn fixture() -> (Home, AppState) {
         let home = Home::new();
         let state = test_state().await;
@@ -500,8 +493,7 @@ mod tests {
         serde_json::to_value(AutopilotRules::default()).unwrap()
     }
 
-    /// A hub that already holds the `channels/telegram` document as it stands in the snapshot, the way
-    /// `main.rs` builds it at startup. The reads of a running turn go through `state.channels.configs`.
+    /// A hub that already holds the `channels/telegram` document as it stands in the snapshot.
     fn seed_channel_hub(state: &mut AppState) {
         state.channels = std::sync::Arc::new(crate::channels::ChannelsRuntime::load(Some(
             std::path::Path::new("."),
@@ -516,7 +508,7 @@ mod tests {
             .unwrap_or_else(|| panic!("`{name}` is not listed in {rows}"))
     }
 
-    /// Task 5.3: the reads.
+    /// The reads.
     mod get {
         use super::*;
 
@@ -694,11 +686,8 @@ mod tests {
             assert!(rows[0]["written_at"].is_string(), "{}", rows[0]);
         }
 
-        /// The shell encodes scope and name with `encodeURIComponent`, so the channel family arrives as one segment.
-        ///
-        /// The plain `/settings/{scope}/{name}` route with `Path<(String, String)>` is the form that works: axum
-        /// matches the raw path, where `%2F` is not a separator, and `Path` decodes the segment afterwards. The
-        /// fallback the plan allowed, a second `/settings/{scope}/channels/{id}` route, was not needed.
+        /// The shell encodes scope and name with `encodeURIComponent`, so a channel name arrives as
+        /// one segment: axum matches the raw path, where `%2F` is not a separator.
         #[tokio::test]
         async fn an_encoded_slash_in_the_name_reaches_the_handler() {
             let (_home, state) = fixture().await;
@@ -773,7 +762,7 @@ mod tests {
         }
     }
 
-    /// Task 5.4: the optimistic write, refused in the order of spec section 5 (423, 403, 422, 409).
+    /// The optimistic write, refused in the order 423, 403, 422, 409.
     mod put {
         use super::*;
 
@@ -1074,7 +1063,7 @@ mod tests {
             );
         }
 
-        /// Spec section 11: the client's version predates a write by the daemon itself.
+        /// The client's version predates a write by the daemon itself.
         #[tokio::test]
         async fn a_put_after_an_internal_write_with_the_old_version_is_409() {
             let (_home, state) = fixture().await;
@@ -1146,7 +1135,7 @@ mod tests {
             assert_eq!(read["body"]["capacity"], 9);
         }
 
-        /// Each refusal wins over the ones after it in spec section 5.
+        /// Each refusal wins over the ones after it.
         #[tokio::test]
         async fn put_refuses_in_the_order_of_the_spec() {
             let (_home, state) = fixture().await;
@@ -1245,7 +1234,7 @@ mod tests {
         }
     }
 
-    /// Task 5.5: rollback, and no deletion over HTTP.
+    /// Rollback, and no deletion over HTTP.
     mod rollback {
         use super::*;
 
@@ -1478,8 +1467,8 @@ mod tests {
         }
     }
 
-    /// A paired remote device is the owner on another machine, but it never changes a command the host will
-    /// run: the request carries the `RemoteDevice` extension that `auth.rs` inserts after the token check.
+    /// A paired remote device never changes a command the host will run; the request carries the
+    /// `RemoteDevice` extension that `auth.rs` inserts after the token check.
     mod remote {
         use axum::body::Body;
         use axum::http::Request;

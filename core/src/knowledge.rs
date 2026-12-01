@@ -1,19 +1,12 @@
 //! What the agent knows, and what a run is told because of it.
 //!
-//! The gap this closes was named from outside this repository: 87 migrations and no table for
-//! anything the agent learned, so every run started from the same prompt with the same blind spots
-//! for ever. `0088_refinements.sql` carried the first half of the design and
-//! `0143_knowledge.sql` carries this one: ONE store, read in four layers, where the layer is the
-//! nature of the knowledge rather than four tables behind a facade.
+//! ONE store (`0143_knowledge.sql`), read in four layers, where the layer is the nature of the
+//! knowledge rather than four tables behind a facade.
 //!
 //! **Split the way `classifier.rs` is split from `hooks.rs`.** [`render`] is pure and holds the
 //! only interesting question — what does a node see, in what order, and how much of it — so it is
-//! table tests with no database. The storage below is deliberately dumb.
-//!
-//! This is the phase that moves the store; it deliberately changes no behaviour. The block a node
-//! reads after this file lands is the block it read before, over the table's new name and under the
-//! old rules. Selection, the five signals and the budget arrive next, and the pool-facing half of
-//! them lands in `brief.rs` rather than here.
+//! table tests with no database. The storage below is deliberately dumb. The pool-facing half of
+//! selection lives in `brief.rs` rather than here.
 
 #[cfg(test)]
 use self::history::fetch;
@@ -57,11 +50,9 @@ pub const RENDER_CHARS: usize = 4_000;
 /// One item's share of the room when it got in on its score.
 pub const PER_ITEM_CHARS: usize = 600;
 
-/// And one FLOOR item's share, which is half of it, because five floors at 600 would eat 3,000 of the
-/// ~3,400 useful characters and leave less than one whole item behind. The five signals would then
-/// decide WHICH row fills each floor and nothing else, which is the blindness this module exists to
-/// end. At 300 the floors cost ~1,500, three whole items fit in what is left, and the scoring layer
-/// decides something again.
+/// And one FLOOR item's share, which is half of it: five floors at 600 would eat 3,000 of the
+/// ~3,400 useful characters, leaving the five signals to decide only WHICH row fills each floor.
+/// At 300 the floors cost ~1,500 and three whole scored items still fit.
 pub const FLOOR_ITEM_CHARS: usize = 300;
 
 const PREAMBLE: &str = "\n\nEarlier work left the notes below under the two named admission rules. \
@@ -321,7 +312,7 @@ pub struct Context {
     pub node: Option<NodeKind>,
     /// The normalised signature of the red gate, when there is one.
     pub gate: Option<String>,
-    /// Whether this briefing has a query vector (spec 5.2): absence is per briefing, not per row.
+    /// Whether this briefing has a query vector: absence is per briefing, not per row.
     /// Set only by `brief`.
     pub query_embedded: bool,
     /// The agent doing the work, when there is one: its own memory joins the chain.
@@ -333,7 +324,7 @@ pub struct Context {
 }
 
 impl Context {
-    /// Every context outside a job inherits only this chain (spec sections 3.4 and 6).
+    /// Every context outside a job inherits only this chain.
     pub fn for_project(project_id: Option<&str>) -> Self {
         let mut chain = vec![Scope::Machine];
         if let Some(project_id) = project_id {
@@ -889,7 +880,7 @@ mod tests {
         );
     }
 
-    /// Unknown vocabulary is an invisible row, never a counted one (D10). Written by direct SQL,
+    /// Unknown vocabulary is an invisible row, never a counted one. Written by direct SQL,
     /// which is the only writer that skips the Rust constants.
     #[tokio::test]
     async fn a_row_written_by_direct_sql_with_an_unknown_layer_reaches_no_brief() {
@@ -921,8 +912,8 @@ mod tests {
 
         // The row exists, is `active`, is in scope, and still reaches nothing. That is the whole of
         // what "no CHECK constraints" costs and the whole of what the Rust constants buy.
-        // Rendering now groups by the reading context; the assertion remains about the unknown
-        // layer, so it supplies the project context without changing what it proves.
+        // Rendering groups by the reading context, so the project context is supplied here; the
+        // assertion is about the unknown layer.
         let block =
             render(&read, &project_context_for("mine")).expect("the known layer still renders");
         assert!(
@@ -935,9 +926,8 @@ mod tests {
         );
     }
 
-    /// The mirror carries the corpus that predates it. The assertion the spec did not ask for:
-    /// without the backfill the first of the five signals is dead on every row that existed before
-    /// today.
+    /// The mirror carries the corpus that predates it: without the backfill the first of the five
+    /// signals is dead on every row that existed before.
     #[tokio::test]
     async fn a_row_that_existed_before_the_mirror_is_still_findable_by_its_words() {
         let pool = crate::testdb::pool_migrated_through(BEFORE).await;
@@ -1206,8 +1196,8 @@ mod tests {
         assert!(recalled.is_empty(), "recall answered a live row");
     }
 
-    /// Recall used to search only the oldest `MAX_READ` rows of a scope, so a row past them was
-    /// never found however well it matched.
+    /// Recall must not search only the oldest `MAX_READ` rows of a scope: a row past them would
+    /// never be found however well it matched.
     #[tokio::test]
     async fn recall_finds_a_row_newer_than_the_first_max_read() {
         let pool = test_pool().await;
@@ -1933,7 +1923,7 @@ mod tests {
         assert_eq!(observations(&pool, 0).await.unwrap().len(), 0);
     }
 
-    /// Spec 4.6, in the four cases that matter: what the distiller wrote reaches a node exactly
+    /// In the four cases that matter: what the distiller wrote reaches a node exactly
     /// when it is `active` -- an episode on trial, or a rule a person approved -- and never while a
     /// rule is `proposed` or once an episode has expired.
     #[test]
@@ -2013,8 +2003,8 @@ mod tests {
         for row in &mut after {
             row.s_fts = 1.0;
         }
-        // Rendering now needs the scope chain that the store read represented; approval remains
-        // the assertion under test rather than the new grouping.
+        // Rendering needs the scope chain the store read represented; approval is the assertion
+        // under test, not the grouping.
         assert!(
             render(&after, &project_context_for("mine")).is_some(),
             "an active lesson renders nothing"
@@ -2296,7 +2286,7 @@ mod tests {
         );
     }
 
-    /// D6 is this test and nothing else. Without the `id` tail, two rows of the same scope with the same
+    /// Without the `id` tail, two rows of the same scope with the same
     /// files and rank 0 tie, two distributions become indistinguishable, and "deterministic" is a word.
     /// `render`'s `sort_by_key` carries the reason in the house's own words: "what a node reads first
     /// is a property of the store, never of the order rows happened to come back from SQLite."
@@ -2306,7 +2296,7 @@ mod tests {
         higher_score.layer = Layer::Working.as_str().into();
         higher_score.s_fts = 1.0;
 
-        // `one()` rows now count as matched (s_fts 1.0); the losers are put back to an unmatched 0.0
+        // `one()` rows count as matched (s_fts 1.0); the losers are put back to an unmatched 0.0
         // so the ordering this test pins stays the original one.
         let mut tied_second = one(20, "memory", "tied-second", "m2");
         tied_second.s_fts = 0.0;
@@ -2357,7 +2347,7 @@ mod tests {
         let mut highest_score = one(50, "subagent", "highest score", "working");
         highest_score.layer = Layer::Working.as_str().into();
         highest_score.s_fts = 0.5;
-        // `one()` rows now count as matched (s_fts 1.0); all but the winner are put back to 0.0.
+        // `one()` rows count as matched (s_fts 1.0); all but the winner are put back to 0.0.
         let mut memory = one(40, "memory", "memory", "semantic");
         memory.s_fts = 0.0;
         let mut prompt = one(30, "prompt", "prompt", "procedural");
@@ -2462,7 +2452,7 @@ mod tests {
         assert_eq!(traced, expected);
     }
 
-    /// Spec 5.2: the six weights (with similarity) and today's five (without) are two tables, and each
+    /// The six weights (with similarity) and today's five (without) are two tables, and each
     /// must sum to 1.0 so a score stays on the unit scale. Without similarity the FTS weight absorbs
     /// the similarity share, so every score a briefing without a query vector produced stays as it was.
     #[test]
@@ -2535,7 +2525,7 @@ mod tests {
         );
     }
 
-    /// Absence is per briefing, not per row (spec 5.2): without a query vector the similarity column
+    /// Absence is per briefing, not per row: without a query vector the similarity column
     /// weighs nothing, so rows that differ only in it score alike.
     #[test]
     fn without_a_query_vector_similarity_weighs_nothing() {
@@ -2565,7 +2555,7 @@ mod tests {
 
     /// A new row does not compete from the bottom as if it had failed: the selection treats absence as
     /// absence, and what that is worth as a NUMBER is decided here and tested in a table. Without this,
-    /// whoever implements it picks a value by taste and D6's table tests that taste.
+    /// whoever implements it picks a value by taste and the table tests that taste.
     ///
     /// The utility component of a row with no outcome is the MEDIAN of the candidates that have one,
     /// floored at the neutral constant, and the neutral constant when none of them does.
@@ -2806,7 +2796,7 @@ mod tests {
     /// by scope interleaves layers, so a per-layer heading has nowhere to sit.
     #[test]
     fn the_headings_and_the_notices_come_off_the_top_before_any_floor_is_reserved() {
-        // The preamble no longer claims every item was approved because §4.5 names two exceptions;
+        // The preamble does not claim every item was approved, because there are two exceptions;
         // the structural reservation still measures those exact bytes before choosing any item.
         let preamble = PREAMBLE;
         assert!(preamble.contains("two named admission rules"));
@@ -3405,9 +3395,8 @@ mod tests {
 
     /// Saying no, kept as a refusal rather than as an absence.
     ///
-    /// Written after finding the layer shipped able to approve and unable to refuse — a queue with
-    /// one button is a queue where everything is eventually approved, and what is being approved
-    /// here is what every later run is told.
+    /// A queue able to approve but not to refuse is one where everything is eventually approved,
+    /// and what is approved here is what every later run is told.
     #[tokio::test]
     async fn a_refused_lesson_is_kept_as_a_refusal_rather_than_deleted() {
         let pool = test_pool().await;
@@ -4128,7 +4117,7 @@ mod tests {
         }
     }
 
-    /// Lessons on trial (spec §2 D1, E1, E4, E5): active and admissible, kept or withdrawn by the
+    /// Lessons on trial : active and admissible, kept or withdrawn by the
     /// owner.
     mod trial {
         use sqlx::SqlitePool;

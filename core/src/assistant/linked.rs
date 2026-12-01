@@ -6,7 +6,7 @@
 //! turn; it becomes a `browser_reply` notice the parent's next turn sees once, and every delivery
 //! that was attempted leaves a `chat_link_deliveries` row for the panel.
 
-/// How every delivered reply opens (spec 4.4): `[agente de browser · <name>] <reply>`.
+/// How every delivered reply opens: `[agente de browser · <name>] <reply>`.
 const REPLY_PREFIX: &str = "[agente de browser · ";
 
 /// What became of a linked child's reply.
@@ -234,22 +234,17 @@ pub(super) async fn refused_after_queue(pool: &sqlx::SqlitePool, relay_id: i64, 
 /// The drain's second look at a relayed message that had to queue: `false` means it was dropped,
 /// already logged and, for a linked child's reply, noticed.
 ///
-/// `relay::admit` certified this hop once, at the moment it was asked for — but a message that had
-/// to queue is sent LATER, by a drain that can run minutes after that certificate was issued. The
-/// owner it saw present can have walked away and the destination can have been archived, so the
-/// time-sensitive brakes are asked again, right before the turn they would gate is actually spent.
+/// `relay::admit` certified this hop when asked, but a queued message is sent LATER by a drain, after
+/// the owner may have left or the destination been archived, so the time-sensitive brakes are asked
+/// again right before the turn is spent.
 ///
-/// A message a person typed is never re-checked this way. Re-confirming "is anyone there" before
-/// delivering someone their own words, in their own conversation, would be refusing them their own
-/// conversation for having stepped away; the presence brake gates autonomy. A relay was admitted on
-/// ANOTHER conversation's say-so, which is exactly the case the brake exists to catch.
+/// A message a person typed is never re-checked: the presence brake gates autonomy, and a relay was
+/// admitted on ANOTHER conversation's say-so.
 ///
-/// The house budget is deliberately left uncounted here, matching `relay::admit`'s own choice:
-/// `budget.rs` already counts every relay-born run on its own terms. The chain's OWN ceiling is
-/// asked again, because turns of the same chain can have spent while this waited.
+/// The house budget is left uncounted, as in `relay::admit` (`budget.rs` counts relay-born runs).
+/// The chain's OWN ceiling is asked again, since its turns may have spent while this waited.
 ///
-/// A brake that catches something drops the message rather than retrying it: `take_queued` has
-/// already deleted its row, so there is nothing left to retry.
+/// A brake that catches something drops the message: `take_queued` already deleted its row.
 pub(super) async fn queued_relay_still_goes(
     state: &crate::state::AppState,
     chat_id: &str,
@@ -596,7 +591,7 @@ mod tests {
         );
     }
 
-    /// Spec 4.4's ceiling, walked in full: the task `[M, F]`, the first reply `[M, F, M]`, the
+    /// The depth ceiling, walked in full: the task `[M, F]`, the first reply `[M, F, M]`, the
     /// mother's follow-up `[M, F, M, F]`, and the second reply is one hop too deep.
     #[tokio::test]
     async fn the_second_reply_of_a_linked_pair_is_too_deep_and_falls_to_a_notice() {

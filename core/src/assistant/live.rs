@@ -6,18 +6,15 @@ use crate::execution::runner::track_open_tools;
 
 /// How long a conversation's process waits for a turn that may never come.
 ///
-/// Short on purpose. What it buys is a BURST — the turns somebody takes while they are working on
-/// something — and a process idle longer than this is one whose next turn is minutes away, where
-/// fourteen seconds of start-up is not what anybody is waiting on. A CLI holds a few hundred
-/// megabytes while it waits, and a desktop app is the wrong place to spend that on a conversation
-/// nobody came back to.
+/// Short on purpose: it buys a BURST of turns, and a CLI holds a few hundred megabytes while it
+/// waits, which a desktop app should not spend on a conversation nobody came back to.
 pub(super) const LIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(90);
 /// How long a DEVELOPMENT conversation's process waits: one whose last turn called `Agent`/`Task` or
-/// ran longer than [`DEV_TURN`] (spec 4.2 item 3; owner 2026-10-05: derived, never a toggle).
+/// ran longer than [`DEV_TURN`] (derived, never a toggle).
 pub(super) const DEV_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 /// A turn longer than this marks its conversation as development work.
 pub(super) const DEV_TURN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-/// At most this many conversation processes alive at once, kept or mid-turn (owner 2026-10-05).
+/// At most this many conversation processes alive at once, kept or mid-turn.
 pub(super) const LIVE_CAP: usize = 5;
 /// How long after a visible view's last poll a chat still counts as open: three times the shell's
 /// blurred cadence (`BLURRED_CADENCE`, `shell/src/app/pacing.ts`), since a visible but unfocused
@@ -75,9 +72,8 @@ impl Drop for LiveCount {
 ///
 /// Left out on purpose: the prompt and pictures (they travel per turn), the environment (the chat
 /// key is minted at spawn and must not rotate on a kept turn), the session name (cosmetic), and
-/// `append_system_prompt` — it folds a knowledge briefing chosen from each turn's own text into the
-/// chat's instructions, so comparing it would retire the process on almost every turn. A change to
-/// the instructions themselves retires it at the edit instead (`patch_chat`).
+/// `append_system_prompt` (it folds in a per-turn knowledge briefing, so comparing it would retire
+/// the process almost every turn; a change to the instructions retires it at the edit, `patch_chat`).
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct SpawnShape {
     tool_policy: crate::execution::runner::ToolPolicy,
@@ -120,9 +116,9 @@ impl SpawnShape {
 
     /// The same shape, as if the process had been given `mcp_config` instead.
     ///
-    /// For a process warmed ahead of its first turn, which reads its own copy of the config so that
-    /// a turn starting meanwhile cannot have its file removed: the contents are the same, only the
-    /// name differs, and the name is what a turn's shape is compared on.
+    /// For a process warmed ahead of its first turn, which reads its own copy of the config so a
+    /// turn starting meanwhile cannot have its file removed; only the name differs, and shapes
+    /// compare on the name.
     pub(super) fn with_mcp_config(mut self, mcp_config: Option<std::path::PathBuf>) -> Self {
         self.mcp_config = mcp_config;
         self
@@ -153,68 +149,50 @@ impl SpawnShape {
 
 /// One conversation's living CLI, kept between turns instead of started again for each.
 ///
-/// **Measured before it was built**, on the real CLI, two turns down one stdin against a fresh spawn
-/// that resumes: `init` at 1.5s against 5.8s, the first shell command running at 6.7s against 26.4s,
-/// the whole turn finishing in 12.0s against 26-32s. None of the four `SessionStart` hooks fire on
-/// the second turn at all, and the shell the `Bash` tool uses is started once rather than once per
-/// turn — which is the larger half, and the one nothing in the daemon could otherwise reach.
+/// Keeping it saves wall-clock only (no `SessionStart` hooks on later turns, one `Bash` shell for
+/// the process's life), never money: the prompt cache lives at the API, not in the process.
 ///
-/// **None of it is money.** Turn two's cost came out inside the noise of a resumed spawn's, and the
-/// `cache_read` figures were identical to the token: the prompt cache lives at the API, not in the
-/// process. What is bought here is wall-clock and nothing else, which is worth saying plainly
-/// because the opposite was assumed twice before it was measured.
-///
-/// The process keeps ONE session across every turn it serves — measured — so a conversation whose
-/// process is gone can still be resumed by that id. Losing the process costs speed, never continuity.
+/// The process keeps ONE session across every turn it serves, so a conversation whose process is
+/// gone can still be resumed by that id. Losing the process costs speed, never continuity.
 pub(super) struct LiveChat {
     /// Where a later turn is written.
     ///
-    /// Dropping this closes the CLI's stdin, which ends the process *after* it finishes whatever
-    /// turn it is on — measured; it is not a way to interrupt one. That is what `abort` is for.
+    /// Dropping this closes the CLI's stdin, which ends the process *after* it finishes its current
+    /// turn; it does not interrupt one (that is `abort`).
     pub(super) messages: tokio::sync::mpsc::UnboundedSender<crate::execution::runner::LaterTurn>,
     /// Everything the process says, already split into turns by `runner::TurnSplitter`.
     pub(super) events: tokio::sync::mpsc::UnboundedReceiver<crate::execution::runner::TurnEvent>,
     /// The session every turn of this process shares, once its first `init` has said what it is.
     ///
-    /// Shared rather than owned because it becomes known DURING the first turn, from a task reading
-    /// the runner's session channel, while this struct is already in the first turn's hands.
+    /// Shared because it becomes known DURING the first turn, from a task reading the runner's
+    /// session channel.
     pub(super) session_id: std::sync::Arc<Mutex<Option<String>>>,
     /// How the process is stopped for real, for the turn that was cancelled and cannot wait for a
     /// closed stdin to be honoured.
     pub(super) abort: tokio::task::AbortHandle,
     /// Why the process stopped, once it has, or `None` while it is still standing.
     ///
-    /// The one thing a turn served this way could not say. A turn that ANSWERED has no failure to
-    /// explain, but one whose process died mid-answer has exactly one useful fact and it is in the
-    /// process's stderr — and the case that actually happens is the tool-policy barrier, whose
-    /// message names the offending tools. Without this the conversation showed "the process ended"
-    /// and the reason went to a log nobody reading the chat can see.
+    /// A turn whose process died mid-answer reports this (typically the tool-policy barrier's
+    /// message naming the offending tools) instead of a bare "the process ended".
     ///
-    /// A `watch` and not a shared cell: the supervisor sets it at the same moment the stream closes,
-    /// so a turn noticing the close has to be able to WAIT briefly for it rather than read whatever
-    /// happens to be there.
+    /// A `watch`, not a shared cell: the supervisor sets it as the stream closes, so a turn noticing
+    /// the close must be able to WAIT briefly for it.
     pub(super) stopped_because: tokio::sync::watch::Receiver<Option<String>>,
     /// Which rung the process was started on, fixed when it was spawned.
     ///
-    /// `--permission-mode` is an argument, so a process started to act cannot be asked to stop
-    /// acting — and one started to plan cannot be let loose. Kept so it can be COMPARED, exactly as
-    /// `cwd` is: a conversation that changed its mind gets a new process rather than a wrong one.
-    ///
-    /// The whole rung and not a boolean, since `0129`: a conversation can move between five modes,
-    /// and a process spawned on one of them is the wrong process for any of the other four whose
-    /// command line differs.
+    /// `--permission-mode` is an argument, so a process cannot change mode. Kept to be COMPARED, like
+    /// `cwd`: a conversation that changed its mind gets a new process rather than a wrong one. The
+    /// whole rung, not a boolean, since a conversation moves between five modes.
     pub(super) permission: crate::execution::runner::Permission,
     /// Where the process is standing, fixed when it was spawned.
     ///
-    /// Kept so it can be COMPARED. A conversation's working directory is resolved per turn, so it can differ from the one this process was started
-    /// in, and a turn spoken down it would then run in the wrong directory with nothing anywhere
-    /// saying so.
+    /// Kept to be COMPARED: the working directory is resolved per turn, and a turn written down a
+    /// process started elsewhere would run in the wrong directory silently.
     pub(super) cwd: Option<std::path::PathBuf>,
     /// Everything else on its command line that the conversation can change between two turns.
     ///
-    /// Kept so it can be COMPARED, like `cwd` and `permission`. A tool the owner has just denied or
-    /// a directory just taken away is an argument this process was spawned with, so a turn written
-    /// down it would still run with the reach the owner removed.
+    /// Kept to be COMPARED, like `cwd` and `permission`: a tool just denied or a directory just
+    /// removed is still an argument of a process spawned earlier, which would keep the old reach.
     pub(super) shape: SpawnShape,
     /// When it last finished a turn, which is what the reaper measures.
     pub(super) idle_since: std::time::Instant,
@@ -226,17 +204,17 @@ pub(super) struct LiveChat {
     /// before the channel, so nothing read early is lost or reordered.
     pub(super) carried: std::collections::VecDeque<crate::execution::runner::TurnEvent>,
     /// Background tasks seen starting in this process and not yet seen ending. Non-empty pins the
-    /// process against the reaper (spec 4.2 item 2, before `chat_tasks` exists).
+    /// process against the reaper.
     pub(super) background: HashSet<String>,
     /// When this process last said something about its background tasks, or when it was created.
     /// The silence clock of [`worth_keeping`]: no client poll moves it.
     pub(super) last_task_signal: std::time::Instant,
     /// The between-turns reader that owns this process, by token; 0 for none.
     pub(super) watcher: u64,
-    /// The fingerprint of the chat's settings this process was spawned with (K1), compared before a
+    /// The fingerprint of the chat's settings this process was spawned with, compared before a
     /// later turn is written to it. The per-turn briefing never enters it.
     pub(super) spawned_with: String,
-    /// The session this process was spawned to resume, if any (K2).
+    /// The session this process was spawned to resume, if any.
     pub(super) resumed: Option<String>,
     /// Tool calls the current turn has opened and not yet seen answered. While any is open the
     /// silence deadline does not apply: a long command is not a hung process.
@@ -287,10 +265,9 @@ impl LiveChat {
 }
 
 impl Drop for LiveChat {
-    /// A dropped `LiveChat` is a conversation that moved on, was stopped, or was reaped — and in
-    /// every one of those a process still working is working for nobody. Closing stdin would let it
-    /// finish the turn it is on first, so the abort is the honest instrument: it drops the runner's
-    /// future, whose `TreeKiller` takes the process and everything it spawned down with it.
+    /// A dropped `LiveChat` is a conversation that moved on, was stopped or reaped, so a process
+    /// still working is working for nobody. Closing stdin would let it finish its turn; the abort
+    /// drops the runner's future, whose `TreeKiller` takes the process and its children down.
     fn drop(&mut self) {
         self.abort.abort();
         if let Ok(mut ended) = ENDED_TASKS.lock() {
@@ -340,25 +317,23 @@ pub(super) fn note_served_by_kept(
 
 /// Background tasks each kept process has seen END, by `LiveChat::process_key`.
 ///
-/// Kept beside the struct rather than in it. A task id is unique within a process and never starts
-/// again once it ended, so a start line naming one that already ended is a replay and not new work:
-/// without this, such a line would pin the process against the reaper for good.
+/// Kept beside the struct. A task id never restarts once ended, so a start line naming an ended one
+/// is a replay; without this it would pin the process against the reaper for good.
 pub(super) static ENDED_TASKS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<usize, HashSet<String>>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// What happened when a conversation's living process was spoken to.
 ///
-/// The three are told apart because two of them are safe to start over from and one is not.
+/// Told apart because two are safe to start over from and one is not.
 pub(super) enum LiveTurn {
     /// It answered.
     Answered(crate::execution::runner::TurnOutcome),
-    /// Nothing was written: the process was already gone. The turn can be started fresh, because
-    /// as far as anything outside is concerned it never happened.
+    /// Nothing was written: the process was already gone, so the turn can be started fresh.
     NotWritten,
     /// It was written, and the process died before answering, with whatever the process said on
-    /// its way out. The turn is lost and must NOT be quietly started again — whatever it had already
-    /// done, a command run or a file written, would be done a second time.
+    /// its way out. The turn is lost and must NOT be started again: a command run or file written
+    /// would happen twice.
     DiedMidTurn(Option<String>),
     /// No event arrived for that long. The turn is lost like `DiedMidTurn`, and the caller drops
     /// the process.
@@ -410,12 +385,11 @@ impl LiveChat {
         transcript: &std::sync::Arc<Mutex<String>>,
         silence: Option<std::time::Duration>,
     ) -> LiveTurn {
-        // A process whose stdin is already closed, or that the supervisor has recorded as stopped
-        // while its stream is still open, is not written to: the turn never happened, so it can be
-        // started fresh. A recorded stop whose stream has ALSO closed falls through to the write and
-        // reads as `DiedMidTurn` with its reason, which is what a conversation shows. In production
-        // the supervisor records a reason only after the runner has dropped both ends, so the
-        // closed stdin is what decides there.
+        // A process whose stdin is closed, or recorded as stopped while its stream is still open,
+        // is not written to, so the turn can be started fresh. A recorded stop whose stream has ALSO
+        // closed falls through to the write and reads as `DiedMidTurn` with its reason. In
+        // production the reason is recorded only after the runner dropped both ends, so the closed
+        // stdin decides.
         let recorded_stop = self.stopped_because.borrow().is_some();
         if self.messages.is_closed() || (recorded_stop && !self.events.is_closed()) {
             return LiveTurn::NotWritten;
@@ -450,8 +424,8 @@ impl LiveChat {
         self.gather(transcript, silence).await
     }
 
-    /// Gathers the turn the process was STARTED with, which travelled in its opening line rather
-    /// than down this channel — so there is nothing to send, only an answer to wait for.
+    /// Gathers the turn the process was STARTED with (it travelled in its opening line): nothing to
+    /// send, only an answer to wait for.
     pub(super) async fn opening(
         &mut self,
         transcript: &std::sync::Arc<Mutex<String>>,
@@ -462,10 +436,9 @@ impl LiveChat {
 
     /// Reads one turn's worth of the stream into `transcript`, stopping at its own end.
     ///
-    /// Stops at its own `Ended` and not a line later. Reading past it would swallow the opening of
-    /// the turn after this one; stopping short would hand that turn the tail of this one. Both fail
-    /// the same way from outside — a conversation whose answers are quietly somebody else's — which
-    /// is why the boundary is drawn in `runner::TurnSplitter`, where a test can reach it.
+    /// Stops at its own `Ended`, not a line later: reading past it would swallow the next turn's
+    /// opening, stopping short would hand that turn this one's tail. The boundary is drawn in
+    /// `runner::TurnSplitter`.
     pub(super) async fn gather(
         &mut self,
         transcript: &std::sync::Arc<Mutex<String>>,
@@ -518,9 +491,8 @@ impl LiveChat {
 
     /// Reads whatever the process said since the last turn into `carried`, without waiting.
     ///
-    /// Returns whether that includes an answer begun: an assistant or stream-event line, or the end
-    /// of an answer. The CLI also echoes user lines, announces itself and reports limits between
-    /// turns, and none of that is something a turn of its own should be started on.
+    /// Returns whether that includes an answer begun (an assistant or stream-event line, or an
+    /// answer's end). Echoed user lines, announcements and limit reports are not.
     pub(super) fn drain_idle(&mut self) -> bool {
         let was_working = !self.background.is_empty();
         while let Ok(event) = self.events.try_recv() {
@@ -557,10 +529,9 @@ impl LiveChat {
         }
     }
 
-    /// Whether the first segment of `carried` — up to and including its first `Ended`, or all of it
-    /// when none has arrived — holds an answer line. That segment is what `turn` would set aside;
-    /// one with no answer line in it is not an answer the CLI began, and setting it aside would
-    /// record a spontaneous turn that says nothing.
+    /// Whether the first segment of `carried` (up to its first `Ended`, or all of it) holds an
+    /// answer line. One without is not an answer the CLI began; setting it aside would record a
+    /// spontaneous turn that says nothing.
     fn answer_carried(&self) -> bool {
         for event in &self.carried {
             match event {
@@ -576,9 +547,7 @@ impl LiveChat {
 
     /// What the process said on its way out, if it manages to say it in time.
     ///
-    /// Bounded, because this is a diagnosis and not the answer: the stream closing and the
-    /// supervisor recording the reason are the same instant from two sides, so waiting is right and
-    /// waiting long is not. A turn that has already failed must not also hang.
+    /// Bounded: this is a diagnosis, and a turn that already failed must not also hang.
     pub(super) async fn why_it_stopped(&mut self) -> Option<String> {
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -591,10 +560,8 @@ impl LiveChat {
 
 /// Takes a conversation's living process out of the registry for the length of one turn.
 ///
-/// Taken OUT rather than borrowed in place, and the ownership is the point. A turn holds the only
-/// handle while it runs, so if its task is aborted — `/cancel`, a dropped request, a panic — the
-/// handle is dropped with it and `Drop` takes the process down. Nothing has to remember to clean up
-/// on a path where nothing gets the chance to run.
+/// Taken OUT rather than borrowed: a turn holds the only handle, so if its task is aborted
+/// (`/cancel`, a dropped request, a panic) `Drop` takes the process down with no cleanup to remember.
 pub(super) fn take_live(chat_id: &str) -> Option<LiveChat> {
     relock(&LIVE_CHATS).remove(chat_id)
 }
@@ -652,9 +619,8 @@ pub(super) fn idle_for_turn(stdout: &str, lasted: std::time::Duration) -> std::t
 }
 
 /// How long a process idles after a SPONTANEOUS turn: the later of what it already had and what the
-/// turn earns. A background answer is usually a short plain reply, and must not drop a development
-/// chat back to [`LIVE_IDLE`] right after its background `Agent` finished. Human turns do not use
-/// this: the last turn decides.
+/// turn earns, so a short background answer does not drop a development chat back to [`LIVE_IDLE`].
+/// Human turns do not use this: the last turn decides.
 pub(super) fn idle_after_spontaneous(
     current: std::time::Duration,
     stdout: &str,
@@ -667,8 +633,8 @@ pub(super) fn idle_after_spontaneous(
 /// least recently used within each group, and returns them for the caller to drop. Never one with a
 /// background task, nor one with a question standing for a person (`chat_has_open_ask`: evicting it
 /// would cut the hook's call and let the tool through), nor one whose `carried` still holds an
-/// answer no turn has claimed yet (evicting it would lose that answer). The one being kept goes only when nothing else can (spec 4.2 item 3:
-/// when every other is busy, the new one is not kept).
+/// answer no turn has claimed yet (evicting it would lose that answer). The one being kept goes
+/// only when nothing else can: when every other is busy, the new one is not kept.
 pub(super) fn make_room(
     kept: &mut HashMap<String, LiveChat>,
     alive: usize,
@@ -772,9 +738,8 @@ pub fn has_a_kept_process(chat_id: &str) -> bool {
 
 /// Starts the one task that stops processes nobody came back to.
 ///
-/// A task rather than a check at the start of the next turn, because the conversation this is about
-/// is precisely the one where there is no next turn. Started on the first process kept rather than
-/// at boot, so a daemon that never has a rooted conversation never has the task either.
+/// A task, not a check at the next turn, because the conversation concerned has no next turn.
+/// Started on the first process kept, so a daemon with no rooted conversation never runs it.
 pub(super) fn reap_idle_live_chats() {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     if STARTED.set(()).is_err() {
@@ -791,8 +756,7 @@ pub(super) fn reap_idle_live_chats() {
 
 /// Drops every kept process that is no longer worth keeping.
 ///
-/// Its own function, called by the ticker, so the rule can be asserted without waiting fifteen
-/// seconds for a task to decide to run.
+/// Its own function so the rule can be asserted without waiting for the ticker.
 pub(super) fn reap_now() {
     let now = std::time::Instant::now();
     // A poll older than the longest idle window can no longer move any anchor, so it is forgotten.
@@ -811,28 +775,23 @@ pub(super) fn worth_keeping(
     seen: Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
-    // A closed stdin is the runner's future having ended — it owns the far end — so the process
-    // behind this handle is already gone. Kept entries like that are not merely useless: the
-    // next turn survives finding one, because writing to it fails and it starts a process
-    // instead, but on a conversation nobody returns to it sits there for good.
+    // A closed stdin means the runner's future (which owns the far end) ended: the process is gone,
+    // and on a conversation nobody returns to the entry would sit there for good.
     let still_standing = !live.messages.is_closed();
-    // A background task that has started and not reported its end is work the process is still
-    // doing for the conversation (spec 4.2 item 2; spike 2026-10-05 (c): the CLI answers on its
-    // own when it ends), so such a process is kept past its idle window — but only while the
-    // process keeps reporting on its tasks: after `background_silence()` without a word, a task that
-    // never reports its end would pin it for good. That clock is the process's own and no poll
-    // moves it, because the work does not stop when nobody is looking.
+    // A background task that has started and not reported its end is work the process still does
+    // for the conversation, so it is kept past its idle window, but only while the process keeps
+    // reporting: after `background_silence()` without a word, a task that never reports its end
+    // would pin it for good. That clock is the process's own; no poll moves it.
     let silent_for = now.saturating_duration_since(live.last_task_signal);
     let pinned = !live.background.is_empty() && silent_for < background_silence();
-    // A question put to a person is work with no cap: it stands as long as the CLI lives, and
-    // reaping the process would cut the hook's call and let the tool fall through to the CLI's own
-    // permission flow. The barrier is what says which conversation this process belongs to.
+    // A question put to a person has no cap: reaping the process would cut the hook's call and let
+    // the tool fall through to the CLI's own permission flow. The barrier says which conversation
+    // this process belongs to.
     let asking = relock(&PROCESS_BARRIERS)
         .get(&live.process_key())
         .is_some_and(|barrier| crate::hooks::chat_has_open_ask(&barrier.chat_id));
-    // The idle time is the chat's own, derived from its last turn, and it counts from the later of
-    // that turn's end and the last time the chat was polled by a visible view: an idle process has
-    // no work, so a poll only moves latency.
+    // The idle time is derived from the chat's last turn and counts from the later of that turn's
+    // end and the last poll by a visible view.
     let anchor = seen.map_or(live.idle_since, |s| s.max(live.idle_since));
     let since = now.saturating_duration_since(anchor);
     still_standing && (pinned || asking || since < live.idle_for)
@@ -921,9 +880,8 @@ mod tests {
         }
     }
 
-    /// Between turns the kept process's stream carries more than answers: the CLI echoes the user
-    /// lines it was written, announces itself, reports limits. None of that is an answer, and a turn
-    /// of its own started on one is a turn that answers nothing.
+    /// Between turns the stream carries non-answers (echoed user lines, announcements, limits); a
+    /// turn started on one would answer nothing.
     #[tokio::test]
     async fn between_turns_only_an_answer_line_starts_a_turn_of_its_own() {
         let quiet = [

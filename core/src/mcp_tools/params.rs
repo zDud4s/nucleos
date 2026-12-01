@@ -49,9 +49,9 @@ pub(super) struct TreeLaunchParams {
     pub(super) session_id: Option<String>,
 }
 
-/// What `tree_launch` sends when the caller names no landing mode. Owner, 2026-11-04: a tree must
-/// carry the work to the end, so the conductor's tree lands unless asked to hold. Sent explicitly,
-/// because the route's own default stays `hold` (a body that does not say so never moves master).
+/// What `tree_launch` sends when the caller names no landing mode: a tree carries the work to the
+/// end, so the conductor's tree lands unless asked to hold. Sent explicitly, because the route's own
+/// default stays `hold` (a body that does not say so never moves master).
 pub(super) const TREE_LAUNCH_DEFAULT_LAND: &str = "integration";
 
 impl TreeLaunchParams {

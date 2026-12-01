@@ -229,7 +229,7 @@ func guardProblems(caps contract.Capabilities, sc []fixtures.Scenario) []string 
 }
 
 // noButtonsOutput returns the visible text the no-buttons scenario expects (read as
-// English, Q3=C) and a problem for every Portuguese word found in it.
+// English) and a problem for every Portuguese word found in it.
 func noButtonsOutput(sc []fixtures.Scenario) ([]string, []string) {
 	for _, s := range sc {
 		if s.Name != "no-buttons" {
@@ -308,7 +308,7 @@ func executeValid(ctx context.Context, ad kit.Adapter) (executed int, skipped, p
 
 // executeOne executes a and returns its error, except for the one refusal the contract
 // allows: a permanent edit_unsupported_shape on an edit whose number of parts differs from
-// its number of target_platform_refs (spec section 6.2, decision Q8: an adapter edits only
+// its number of target_platform_refs (an adapter edits only
 // when the shapes match and otherwise refuses, and the core re-sends as a new send). The
 // kit cannot render, so parts stand for pieces; an adapter that refuses an edit whose
 // shapes match still fails.

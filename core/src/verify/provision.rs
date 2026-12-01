@@ -1,11 +1,10 @@
-//! Makes the `verify` box available to the IDE worktrees of a project (spec 2026-10-05 section
-//! 4.7.1; F2c-2).
+//! Makes the `verify` box available to the IDE worktrees of a project.
 //!
 //! With a project's `ide_verify` switch on, [`reconcile`] writes a daemon-owned `.mcp.json` and the
 //! Claude Code approval (`enabledMcpjsonServers`) into each of its IDE worktrees and hides both
 //! through `info/exclude`; with it off, [`reconcile`] removes exactly that and nothing else.
 //!
-//! The switch is on by default (migration 0203, plan 2026-10-17 F1): the final verification of a
+//! The switch is on by default: the final verification of a
 //! task goes through `verify`, so every session in a rostered project needs the box, the main
 //! checkout's included. [`run_reconcile_loop`] therefore reconciles every project whose switch is
 //! on at startup and every [`RECONCILE_EVERY`], which is what reaches a worktree somebody added by
@@ -982,7 +981,7 @@ mod tests {
         );
     }
 
-    /// Plan 2026-10-17 F1: a project rostered with nothing said about the switch is on, so the
+    /// A project rostered with nothing said about the switch is on, so the
     /// background pass provisions it, worktree added by hand included; a project switched off is
     /// not walked at all.
     #[tokio::test]

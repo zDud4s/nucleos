@@ -1,4 +1,4 @@
-//! The offer sweep (spec 2026-11-21-tickets-despacho-design, section 4.4-4.5): what `launch::tick`
+//! The offer sweep: what `launch::tick`
 //! does to the offers of the `open`, unparked tickets before it decides any launch.
 //!
 //! For every such ticket without a live tree reservation:

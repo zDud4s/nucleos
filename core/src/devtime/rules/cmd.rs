@@ -3,14 +3,14 @@
 //! which paths are external or code. No I/O, no SQL, no rule: it answers "what is this program" and
 //! the families decide what that means.
 //!
-//! Matching follows the spec §5 "Comandos de teste e build" and "Papéis de subagente": every list
+//! Matching covers test and build commands and subagent roles: every list
 //! comes from `DevtimeRulesConfig`, so a new test runner or subagent role is a config line.
 
 use crate::config::{DevtimePathsConfig, DevtimeRolesConfig, DevtimeRulesConfig};
 use crate::devtime::rules::Role;
 
 /// What kind of check a shell call is. A program matching none of them is simply not classified, and
-/// stays out of every rule that needs a check (spec §5, "fica fora").
+/// stays out of every rule that needs a check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdClass {
     Test,
@@ -154,7 +154,7 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 /// A subagent's role by case-insensitive glob (`*` only) over its `agentType`; the reviewer patterns
-/// are tried first, then the implementer ones. `None` when nothing matches (spec §5: an `agentType`
+/// are tried first, then the implementer ones. `None` when nothing matches (an `agentType`
 /// with no role takes no part in the role rules).
 pub fn role_of(agent_type: &str, roles: &DevtimeRolesConfig) -> Option<Role> {
     let any = |patterns: &[String]| {

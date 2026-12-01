@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn tool_in_flight_inside_policy_clock_is_healthy() {
-        // The plan's name says healthy; plan line 84 and spec line 80 say Waiting, asserted here.
+        // The test's name says healthy, but the contract is Waiting, asserted here.
         let obs = Observation {
             status: Some(SubjectStatus::Busy),
             started_at: Some(minutes_ago(60)),

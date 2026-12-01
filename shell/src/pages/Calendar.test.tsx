@@ -76,7 +76,7 @@ describe("useMinuteClock", () => {
    * The page had no clock of its own: `now` was a bare `new Date()` evaluated
    * during render, so the "now" reading advanced only when something else
    * re-rendered the page — in practice the busy poll, which ran at 3 s and was
-   * therefore acting as an undeclared clock. Design §6.14 asks for 60 s.
+   * therefore acting as an undeclared clock. The design asks for 60 s.
    */
   it("advances on its own, without anything else re-rendering the page", () => {
     vi.useFakeTimers();

@@ -3,11 +3,11 @@ package kit
 import "nucleoschannelkit/contract"
 
 // ReasonUnsupportedCapability is the failure reason of an action that uses a
-// capability the adapter did not declare in its hello (grammar T7).
+// capability the adapter did not declare in its hello.
 const ReasonUnsupportedCapability = "unsupported_capability"
 
-// Guard is the defensive capability check (D-B7). The core degrades an action to
-// what the hello declared (S 6.5), so a violation means a core bug or a stale
+// Guard is the defensive capability check. The core degrades an action to
+// what the hello declared, so a violation means a core bug or a stale
 // hello: the action is acked as a permanent failure instead of reaching Execute.
 // It returns nil when the action is fine. A text longer than max_text is not a
 // violation: chunking belongs to the adapter. It matches Runner.Guard.

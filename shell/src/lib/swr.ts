@@ -2,7 +2,7 @@ import { keepPreviousData, useQuery, useQueryClient, type QueryKey } from "@tans
 import { useCallback } from "react";
 
 /**
- * useSWR-style cache hook over the app's react-query client (#2).
+ * useSWR-style cache hook over the app's react-query client.
  *
  *   const { data, isLoading, isValidating, refresh, mutate } = useSWR({ queryKey, queryFn });
  *

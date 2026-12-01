@@ -2,21 +2,14 @@
 /**
  * The navigation, as data.
  *
- * No JSX in this file, on purpose. The sidebar is the one surface every page is
- * reached through, and the questions worth asking about it — is Teams still in
- * the list, does Waiting still carry the pending badge, did anything quietly
- * fall out of Pillars — are questions about a *table*, not about a render. A
- * test that reads this module answers them without mounting a router.
+ * No JSX in this file, on purpose: tests read this table without mounting a router.
  *
  * It is also the single list of routes: `router.tsx` builds one route per entry
- * here, so a page cannot be added to the app without appearing in the sidebar,
- * and cannot appear in the sidebar without being reachable.
+ * here, so a page cannot be added without appearing in the sidebar, nor appear
+ * there without being reachable.
  *
- * The one import is `lucide-react`, for the icon each row draws. A component
- * reference is not a render — nothing here returns JSX, and the table tests
- * still read this module without mounting anything — and putting the icon
- * beside the label is what makes it impossible to add a page that arrives in
- * the rail with no mark on it.
+ * The icon (a `lucide-react` component reference, not a render) sits beside the
+ * label so no page can reach the rail without a mark.
  */
 import {
   Activity,
@@ -43,23 +36,17 @@ import {
 } from "lucide-react";
 
 /**
- * The groups of the rail, in reading order — the design's §3.1.
- *
- * There was a fourth, `projects`, filled at runtime from the daemon's roster.
- * It went on 2026-10-02: the rail is a fixed list of destinations, and a list
- * whose length belongs to the daemon does not fit in one. The switcher at the
- * top of the rail is now the one list of projects; the rail keeps a single
- * `Projects` row, under Operate, that goes to the roster page.
+ * The groups of the rail, in reading order. The rail is a fixed list of
+ * destinations: the project roster (daemon-sized) lives in the top switcher, and
+ * the rail keeps one `Projects` row under Operate.
  */
 export type NavGroupId = "operate" | "work" | "pillars";
 
 /**
  * Where an item's count comes from.
  *
- * A *name*, not a number: the sidebar does not know how to count unread mail,
- * and the AppShell does not know which item wants the count. This is the seam
- * between them, and it is what lets a badge be declared here in the slice that
- * builds the nav and filled in by the slice that builds the pillar.
+ * A *name*, not a number: the sidebar cannot count, and the AppShell does not
+ * know which item wants the count. This is the seam between them.
  */
 export type NavBadge = "proposals" | "chats" | "captures";
 
@@ -70,21 +57,11 @@ export interface NavItem {
   /** The route path. Exactly one route is built per item. */
   path: string;
   /**
-   * The mark beside the label, and the whole of the row when the rail is
-   * collapsed to icons.
+   * The mark beside the label, and the whole row when the rail is collapsed.
    *
-   * This replaced a two-letter monogram on 2026-09-05. The monogram was chosen
-   * against an *icon font*, and the argument was the CSP: remote assets are
-   * forbidden, so a font that arrives over the network cannot be used. Lucide
-   * is not that — it compiles to inline SVG in the bundle, fetches nothing, and
-   * scales at any zoom for the same reason letters did. The other half of the
-   * argument — four items start with C, so derived monograms collide — is not
-   * an argument for letters, it is an argument against *deriving*, and this
-   * field is spelled out one row at a time exactly as `glyph` was.
-   *
-   * Required, and typed as the component rather than as a name: a row that
-   * reaches the rail with nothing to draw is a compile error here rather than a
-   * blank column on screen.
+   * Lucide compiles to inline SVG (the CSP forbids remote assets such as an icon
+   * font). Spelled out per row, never derived from the label. Required and typed
+   * as the component, so a row with nothing to draw is a compile error.
    */
   icon: LucideIcon;
   badge?: NavBadge;
@@ -100,10 +77,8 @@ export interface NavGroup {
 /**
  * The sidebar, top to bottom.
  *
- * Operate is the state of the machine right now, Work is the things you and the
- * agents are doing together, Pillars are the outside world the núcleo reaches
- * into. The split is not cosmetic: it is the order in which someone opening the
- * window at 9am wants to be told things.
+ * Operate is the state of the machine now, Work is what you and the agents do
+ * together, Pillars are the outside world the núcleo reaches into.
  */
 export const NAV: NavGroup[] = [
   {
@@ -121,7 +96,7 @@ export const NAV: NavGroup[] = [
       { id: "autopilot", label: "Autopilot", path: "/autopilot", icon: Gauge },
       { id: "waiting", label: "Waiting", path: "/waiting", icon: Hourglass, badge: "proposals" },
       { id: "runs", label: "Runs", path: "/runs", icon: Activity },
-      /** Trends over the runs above: cost, tokens, gate, deliveries, quota — by UTC day (spec analytics-fundacao). */
+      /** Trends over the runs above: cost, tokens, gate, deliveries, quota — by UTC day. */
       { id: "analytics", label: "Analytics", path: "/analytics", icon: ChartColumnStacked },
       { id: "feed", label: "Feed", path: "/feed", icon: Rss },
       /**
@@ -167,8 +142,7 @@ export const NAV: NavGroup[] = [
 /**
  * System sits under the rule, with the connection line and the kill switch.
  *
- * Not a fourth group: it is where you go when something in the footer above it
- * told you to, and grouping it with the pillars would put "the machine is
+ * Not a fourth group: grouping it with the pillars would put "the machine is
  * broken" in the same list as "read your mail".
  */
 export const SYSTEM_ITEM: NavItem = {

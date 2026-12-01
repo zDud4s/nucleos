@@ -27,82 +27,61 @@ import (
 //
 // # The problem the CSP cannot express
 //
-// `connect-src 'none'` closes fetch, XHR, EventSource and beacons, and it cannot be narrowed to an
-// allowlist. CSP3's scheme matching makes `https:` match `wss:` too, so no source expression admits
-// a fetch while refusing a socket — and `wss:` is invisible to the other two layers: the CDP
-// interception never sees it, and to the proxy it is a CONNECT byte-identical to any other. So the
-// choice looked like "no modern web" or "an open bidirectional channel to hosts the person is logged
-// into", and the second one is the whole of what spec §6.2 promises not to do.
+// `connect-src 'none'` closes fetch, XHR, EventSource and beacons and cannot be narrowed to an
+// allowlist: CSP3 scheme matching makes `https:` match `wss:` too, and `wss:` is invisible to the
+// CDP interception and to the proxy (a plain CONNECT). So the choice was "no modern web" or an open
+// bidirectional channel to hosts the person is logged into, which the fence promises never to give.
 //
-// # The way out is not to ask CSP for a policy it cannot express
+// # The way out
 //
-// The channel stays closed. What changes is that the page can ASK US to make one request, and we
-// decide. A script injected before every document replaces `fetch` with one that hands the url to a
-// CDP binding; the driver checks it against rules of its own and, if it passes, has the BROWSER load
-// it — same profile, same cookie jar, through the fence's own interception like everything else.
+// The channel stays closed; the page can ASK US to make one request. A script injected before every
+// document replaces `fetch` with one that hands the url to a CDP binding; the driver checks it
+// against rules of its own and, if it passes, has the BROWSER load it (same profile, same cookie
+// jar, through the fence's own interception).
 //
 // # Why this is not a hole
 //
-// The shim runs in the page's world, and a hostile page can delete it, replace it, or call the
-// binding directly. None of that is an escalation, because the shim is not the boundary: it is a
-// SERVICE. The boundary is [Driver.serveFerry]'s rules, which a page cannot reach around, and the
-// real channel is still shut — anything the page tries outside the ferry meets `connect-src 'none'`
-// exactly as before. The origin is not taken from the page either: it comes from the execution
-// context Chromium reports, which the page cannot forge.
+// A hostile page can delete or replace the shim or call the binding directly; none of that
+// escalates, because the shim is a SERVICE, not the boundary. The boundary is [Driver.serveFerry]'s
+// rules, and anything outside the ferry still meets `connect-src 'none'`. The origin comes from the
+// execution context Chromium reports, never from the page.
 //
 // # What it deliberately does not do
 //
-//   - Cross-origin beyond what a browser without any of this would already allow. `app.example.com`
-//     rendering itself from `api.example.com` is not an edge case, it is how a large part of the web
-//     is built, and same-origin-only left every one of those pages blank. So the rule became the
-//     BROWSER'S rule, applied by us: the target must be a site this profile admits at all, and the
-//     response must carry the `Access-Control-Allow-*` headers a real browser would demand before
-//     letting a page read it — with credentials only where the request asked for them and the server
-//     agreed, which is the exact pair CORS is specified in terms of. This grants nothing an unfenced
-//     Chromium would refuse; a server that does not opt in is not read, and the refusal says so.
-//   - Anything but GET and HEAD. A write is the consequence §6.2 exists to refuse, and the ferry is
-//     not a way around the method rule.
-//   - Sockets. There is no ferry for WebSocket and there will not be one: a socket is a channel, and
-//     a channel is the thing being refused.
-//   - Streams. `EventSource` is not shimmed at all — it meets the CSP and `csp.go` reports it — and a
-//     `fetch` of `text/event-stream` is refused the moment the headers say so. A stream is a channel
-//     wearing HTTP, and the ferry carries answers that end.
+//   - Cross-origin beyond what an unfenced browser allows. The rule is the BROWSER'S, applied by us:
+//     the target must be a site this profile admits, and the response must carry the
+//     `Access-Control-Allow-*` headers a real browser demands, with credentials only where the
+//     request asked and the server agreed. A server that does not opt in is not read.
+//   - Anything but GET and HEAD. A write is the consequence the fence exists to refuse.
+//   - Sockets: a socket is a channel, and a channel is the thing being refused.
+//   - Streams. `EventSource` is not shimmed (it meets the CSP and `csp.go` reports it) and a `fetch`
+//     of `text/event-stream` is refused once the headers say so; the ferry carries answers that end.
 //   - XMLHttpRequest beyond the plain asynchronous text case. What the shim cannot do properly it
-//     does not do at all — it leaves the real XHR in place, which the CSP refuses and `csp.go`
-//     reports. A half-working shim would fail in ways that look like the page.
+//     leaves to the real XHR, which the CSP refuses and `csp.go` reports.
 
 const (
-	// ferryBinding is what the page calls. Prefixed and unlikely, because it lands in the page's own
-	// global namespace and a collision would be a page breaking for a reason nobody could see.
+	// ferryBinding is what the page calls. Prefixed and unlikely: it lands in the page's own global
+	// namespace.
 	ferryBinding = "__nucleosFerry"
 	// ferryReply is how the answer gets back in.
 	ferryReply = "__nucleosFerryReply"
-	// changeBinding is the page saying it just redrew itself.
-	//
-	// The ferry told us when the page asked for something and never when it DID something with the
-	// answer — and plenty of acts change a page without asking us for anything at all: a menu that
-	// opens, a route that renders from data already in memory, a list that filters. For those the
-	// wait after an act had nothing to watch.
+	// changeBinding is the page saying it just redrew itself. Acts that change a page without asking
+	// us for anything (a menu opening, a route rendering from memory) would otherwise leave the wait
+	// after an act nothing to watch.
 	changeBinding = "__nucleosChanged"
-	// changeBudget stops a page that never settles from talking to us forever. Reached, the observer
-	// disconnects: at one report per changeDebounce that is about a minute of continuous change, by
-	// which point nothing more is being learned.
+	// changeBudget stops a page that never settles from talking to us forever; reached, the observer
+	// disconnects (about a minute of continuous change at one report per changeDebounce).
 	changeBudget = 1500
-	// ferryBudget bounds how many requests one document may ask us to make. A page that polls would
-	// otherwise have us carrying its traffic forever; past the bound it is refused, and the refusal
-	// is counted where the agent will see it.
+	// ferryBudget bounds how many requests one document may ask us to make; past it a request is
+	// refused and the refusal is counted where the agent will see it.
 	ferryBudget = 200
-	// ferryBodyCap bounds one response. The body crosses back through a Runtime.evaluate, and a
-	// megabyte of anything is already past what a page needs to render a view.
+	// ferryBodyCap bounds one response. The body crosses back through a Runtime.evaluate.
 	ferryBodyCap = 4 << 20
 	// ferryTimeout bounds one carried request.
 	ferryTimeout = 30 * time.Second
-	// ferryBodyWithin bounds the BODY, once the headers have arrived.
-	//
-	// Separate from ferryTimeout because the two failures are not the same shape. A server that is
-	// slow to answer is slow; a server that answers and then never stops is a stream, and the ferry
-	// carries documents. Held to the outer bound, a page fetching a stream sat for thirty seconds
-	// and then failed — and a slow refusal reads like the network rather than like a rule.
+	// ferryBodyWithin bounds the BODY, once the headers have arrived. Separate from ferryTimeout: a
+	// server that answers and never stops is a stream, and the ferry carries documents; held to the
+	// outer bound a stream fails thirty seconds late, which reads like the network, not a rule.
 	ferryBodyWithin = 10 * time.Second
 )
 
@@ -111,9 +90,8 @@ const (
 // It replaces `fetch` wholesale and `XMLHttpRequest` only where it can be honest — see the package
 // comment. `Response` is built from the real constructor, so a page that inspects what it got sees
 // the type it expects rather than a shape we invented.
-// The two numbers the observer above needs, rendered once so the JavaScript cannot drift from the
-// Go constants that document them. A literal in the script and a constant in the file would be two
-// values that only ever agree by somebody remembering.
+// The two numbers the observer needs, rendered once so the JavaScript cannot drift from the Go
+// constants.
 var (
 	changeBudgetJS   = strconv.Itoa(changeBudget)
 	changeDebounceJS = strconv.Itoa(int(changeDebounce / time.Millisecond))
@@ -319,9 +297,8 @@ func (d *Driver) onRuntimeEvent(event cdp.Event) {
 			// Inline, because it is a timestamp. Anything heavier here would be paid per redraw.
 			d.noteChange(event.Session)
 		case ferryBinding:
-			// On a goroutine, always. Handlers run in order on one dispatch loop, so carrying a
-			// request inline would hold up every refusal, navigation and lifecycle event behind it
-			// for as long as the network takes.
+			// On a goroutine, always: handlers run in order on one dispatch loop, so carrying a
+			// request inline would hold up every other event for as long as the network takes.
 			go d.serveFerry(event.Session, params.ContextID, params.Payload)
 		case panelBinding:
 			// Judged inline: it is a lookup and a channel send, and message order matters.
@@ -335,10 +312,8 @@ type ferryAsk struct {
 	ID     int64  `json:"id"`
 	URL    string `json:"url"`
 	Method string `json:"method"`
-	// Credentials is fetch's own vocabulary — "omit", "same-origin", "include" — and it has to come
-	// from the call because CORS is specified in terms of it: a server may open a resource to
-	// everyone OR to one origin with cookies, and never to everyone with cookies. Deciding it here
-	// rather than after the response is not a detail, it is the order the rule is written in.
+	// Credentials is fetch's own vocabulary ("omit", "same-origin", "include"). It must come from the
+	// call and be decided before the response, because CORS is specified in terms of it.
 	Credentials string `json:"credentials"`
 }
 
@@ -394,7 +369,7 @@ func (d *Driver) serveFerry(on cdp.SessionID, contextID int64, payload string) {
 	case "GET", "HEAD":
 	default:
 		// The method rule, and it is the same one the fence applies: a write is the consequence
-		// §6.2 exists to refuse, and the ferry is not a way around it.
+		// the fence exists to refuse, and the ferry is not a way around it.
 		refuse(strings.ToUpper(ask.Method) + " has a consequence; the fence carries GET and HEAD")
 		return
 	}
@@ -417,9 +392,8 @@ func (d *Driver) serveFerry(on cdp.SessionID, contextID int64, payload string) {
 	origin := target.Scheme + "://" + target.Host
 	sameOrigin := strings.EqualFold(origin, context.origin)
 	if !sameOrigin {
-		// Off the page's own origin, the profile's own allowlist answers first — the same list, and
-		// the same question, that decides whether a document from there may load at all. A site this
-		// profile would not open is not one it will read from either.
+		// Off the page's own origin, the profile's allowlist answers first: a site this profile
+		// would not open is not one it will read from either.
 		if verdict := fence.Decide(d.policy, fence.Request{
 			Method:       "GET",
 			URL:          target.String(),
@@ -492,25 +466,21 @@ func context2(within time.Duration) (context.Context, context.CancelFunc) {
 //
 // # Why this process and not the browser
 //
-// MEASURED, 2026-08-20, against the pinned build: `Network.loadNetworkResource` is the obvious
-// engine — it uses the profile's own cookie jar and passes through the interception — and it cannot
-// be used. Charged to a frame it inherits that frame's CSP and comes back "CSP violation", which is
-// our own `connect-src 'none'` refusing it; charged to no frame it answers "Parameter frameId must
-// be provided for frame targets"; and the browser session has no Network domain at all. The first
-// measurement of this looked fine because it was taken against the CONTROL browser, which has no
-// injected CSP — a reading that was correct about a browser nobody runs.
+// MEASURED against the pinned build: `Network.loadNetworkResource` cannot be used. Charged to a
+// frame it inherits that frame's CSP and fails with "CSP violation" (our own `connect-src 'none'`);
+// charged to no frame it answers "Parameter frameId must be provided for frame targets"; and the
+// browser session has no Network domain. (Testing against the CONTROL browser, which has no
+// injected CSP, hides all of this.)
 //
-// So the request is made here. The cost is that the profile's cookies have to be fetched and put
-// back by hand, which is what [Driver.cookiesFor] and [Driver.keepCookies] do.
+// So the request is made here, and the profile's cookies are fetched and put back by hand
+// ([Driver.cookiesFor], [Driver.keepCookies]).
 //
 // # What keeps this from being a second way out of the machine
 //
-// The fence's own rules, run by the fence's own code. `fence.Decide` is the same function the CDP
-// interception calls on every request the browser makes, and it is called here on the same shape of
-// request. Above it, [Driver.serveFerry] has already answered the origin question; below it, a
-// response from another origin has to pass the check a browser would apply before letting a page
-// read it. That check is the whole of what CORS is, and implementing it rather than substituting
-// same-origin for it is what makes the ferry match an unfenced browser instead of guessing at one.
+// The fence's own rules: `fence.Decide`, the function the CDP interception calls on every request,
+// runs here on the same shape of request. [Driver.serveFerry] has already answered the origin
+// question, and a response from another origin must pass the CORS check a browser applies before
+// letting a page read it.
 func (d *Driver) carry(ctx context.Context, on cdp.SessionID, origin, target string, credentialed, crossOrigin bool) (int, string, map[string]string, error) {
 	verdict := fence.Decide(d.policy, fence.Request{
 		Method:       "GET",
@@ -533,9 +503,8 @@ func (d *Driver) carry(ctx context.Context, on cdp.SessionID, origin, target str
 	request.Header.Set("Accept", "*/*")
 	request.Header.Set("Referer", origin+"/")
 	if crossOrigin {
-		// Sent because the server computes its answer from it. Without an Origin header a correctly
-		// configured API returns no Access-Control-Allow-Origin at all, and the refusal below would
-		// then be ours reporting a rule the server was never asked to apply.
+		// Without Origin a correctly configured API returns no Access-Control-Allow-Origin, and
+		// the refusal below would report a rule the server was never asked to apply.
 		request.Header.Set("Origin", origin)
 	}
 
@@ -586,9 +555,8 @@ func (d *Driver) carry(ctx context.Context, on cdp.SessionID, origin, target str
 	}
 
 	if streaming(response.Header.Get("Content-Type")) {
-		// At the headers, which is the moment the server declares it. The alternative was reading a
-		// body that never ends until the outer bound, and answering thirty seconds later — a rule
-		// that arrives that late is indistinguishable from a network that is broken.
+		// At the headers, where the server declares it; reading on would answer thirty seconds
+		// late, which looks like a broken network rather than a rule.
 		return 0, "", nil, fmt.Errorf("that is a stream, and the fence carries answers that end")
 	}
 
@@ -622,16 +590,13 @@ func (d *Driver) carry(ctx context.Context, on cdp.SessionID, origin, target str
 
 // corsAllows is the browser's own rule for whether a page may READ a cross-origin response.
 //
-// Not an approximation of it — the rule, in the order the specification states it. A resource open
-// to everyone answers with a wildcard and is read without credentials; a resource open to one origin
-// names that origin and may be read with them if it also says so. The pair that does not exist is a
-// wildcard together with credentials, and it does not exist because it would mean "any page may read
-// this with the visitor's cookies", which is the shape of every credentialed-CORS hole there has
-// been.
+// The rule, in the order the specification states it. A resource open to everyone answers with a
+// wildcard and is read without credentials; one open to a single origin names it and may be read
+// with credentials if it also says so. A wildcard together with credentials does not exist: it would
+// let any page read with the visitor's cookies.
 //
-// The refusals name what was missing rather than saying "blocked", because the difference between a
-// server that has not opted in and one that opted in for a different origin is the difference
-// between "this cannot work" and "the page asked wrong".
+// The refusals name what was missing rather than saying "blocked": "this cannot work" differs from
+// "the page asked wrong".
 func corsAllows(header http.Header, origin string, credentialed bool) error {
 	allowed := strings.TrimSpace(header.Get("Access-Control-Allow-Origin"))
 	if allowed == "" {
@@ -655,9 +620,8 @@ func corsAllows(header http.Header, origin string, credentialed bool) error {
 
 // streaming reports whether the server said this answer is a stream rather than a document.
 //
-// By the media type only, and the parse is what makes that reliable: `text/event-stream;
-// charset=utf-8` is the same declaration as `text/event-stream`, and a substring check would be one
-// header parameter away from missing it.
+// By the parsed media type only: `text/event-stream; charset=utf-8` is the same declaration as the
+// bare type, which a substring check could miss.
 func streaming(contentType string) bool {
 	kind, _, err := mime.ParseMediaType(strings.TrimSpace(contentType))
 	if err != nil {
@@ -684,13 +648,11 @@ var (
 
 // ferryJar is the profile's cookie jar as [http.Client] sees it, one per carried request.
 //
-// A jar rather than a Cookie header set once, because a redirect is a new request: the header set on
-// the first one says nothing about the cookies the NEXT url should get, and a Set-Cookie on a hop
-// belongs to that hop's url, not to the one the page asked for. The client calls Cookies and
-// SetCookies per hop, with that hop's url, which is the bookkeeping a browser does.
+// A jar rather than one Cookie header, because a redirect is a new request: the client calls Cookies
+// and SetCookies per hop with that hop's url.
 //
-// Nothing is kept here. Every call goes to the browser, because the profile is the identity (spec
-// §4.2) and a second store would be a second identity that drifts from it.
+// Nothing is kept here. Every call goes to the browser, because the profile is the identity
+// and a second store would drift from it.
 type ferryJar struct {
 	d            *Driver
 	ctx          context.Context
@@ -700,9 +662,8 @@ type ferryJar struct {
 }
 
 // Cookies is what the browser would have sent to u from this page. None when the call did not ask
-// for credentials, and on a cross-site request only those the server marked SameSite=None — a Lax or
-// Strict cookie, or one with no SameSite that Chromium treats as Lax, is precisely the cookie a site
-// said must not ride on a request another site started.
+// for credentials, and on a cross-site request only SameSite=None ones (Lax, Strict, and unspecified
+// which Chromium treats as Lax must not ride on a request another site started).
 func (j *ferryJar) Cookies(u *url.URL) []*http.Cookie {
 	if !j.credentialed {
 		return nil
@@ -773,9 +734,8 @@ type heldCookie struct {
 
 // cookiesFor asks the BROWSER what it would have sent, which is the only place that knows.
 //
-// Through CDP rather than a jar of our own, because the profile is the identity (spec §4.2) and a
-// second store would be a second identity that drifts from it. httpOnly cookies come back here too,
-// which is what makes an authenticated API call work at all.
+// Through CDP rather than a jar of our own (the profile is the identity). httpOnly
+// cookies come back here too, which authenticated API calls need.
 func (d *Driver) cookiesFor(ctx context.Context, on cdp.SessionID, target string) []heldCookie {
 	result, err := d.conn.Call(ctx, on, "Network.getCookies", map[string]any{"urls": []string{target}})
 	if err != nil {
@@ -792,9 +752,8 @@ func (d *Driver) cookiesFor(ctx context.Context, on cdp.SessionID, target string
 
 // keepCookies puts what the server set back into the profile.
 //
-// Without it a session-refreshing endpoint would work once and then quietly stop, and the profile
-// would disagree with what the site believes about it — a divergence with no symptom until a login
-// expires early.
+// Without it a session-refreshing endpoint works once, then the profile disagrees with the site
+// about its session, with no symptom until a login expires early.
 func (d *Driver) keepCookies(ctx context.Context, on cdp.SessionID, target string, cookies []*http.Cookie) {
 	if len(cookies) == 0 {
 		return
@@ -808,10 +767,8 @@ func (d *Driver) keepCookies(ctx context.Context, on cdp.SessionID, target strin
 			"httpOnly": cookie.HttpOnly,
 			"secure":   cookie.Secure,
 		}
-		// SameSite, or the profile quietly stops agreeing with the server about its own cookies.
-		// Chromium treats an unspecified one as Lax, so a cookie the server issued as SameSite=None
-		// came back narrower than it was sent — and the symptom arrives much later and somewhere
-		// else, as a cross-site request that stops carrying a session nobody logged out of.
+		// SameSite must survive: Chromium treats an unspecified one as Lax, so a dropped
+		// SameSite=None silently narrows the cookie.
 		if same := sameSiteName(cookie.SameSite); same != "" {
 			entry["sameSite"] = same
 		}
@@ -830,8 +787,7 @@ func (d *Driver) keepCookies(ctx context.Context, on cdp.SessionID, target strin
 }
 
 // sameSiteName is Go's parse of the attribute in the word CDP expects, or "" when the server did
-// not state one — which is not the same as stating a default, and is left to Chromium to mean what
-// Chromium means by it.
+// not state one, which is not the same as stating a default and is left to Chromium.
 func sameSiteName(mode http.SameSite) string {
 	switch mode {
 	case http.SameSiteLaxMode:

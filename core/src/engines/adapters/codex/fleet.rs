@@ -1,5 +1,5 @@
 //! `codex_cli`: an `AgentSource` over the Codex CLI rollouts in
-//! `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (spec 2026-10-20 §4, item 3).
+//! `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`.
 //!
 //! A rollout is an append-only jsonl of `{timestamp, type, payload}` records. This adapter reads it
 //! three ways: the first lines (`read_head`: `session_meta`, first prompt), the last ~64 KB
@@ -341,7 +341,7 @@ fn scan_tail(raw: &[String]) -> TailFacts {
     facts
 }
 
-/// Spec §3 for a rollout nobody else vouches for (a live daemon run overrides this in fusion):
+/// Status for a rollout nobody else vouches for (a live daemon run overrides this in fusion):
 /// an open (or unknown) turn written to within `CODEX_LIVE_MTIME` is `Busy`; the same turn gone
 /// quiet is `Lost` (mid-turn, no process); a closed turn is `Done` whatever its age. There is no
 /// `Idle`: a Codex session between turns cannot be told from a dead one without a process table.
@@ -432,7 +432,7 @@ const LABEL_CHARS: usize = 80;
 
 /// `<root>/YYYY/MM/DD` for today and yesterday, in **local** time (Codex names the directory with
 /// the local date) and in UTC (so a clock-zone edge never hides a live session), deduplicated.
-/// Older directories are deliberately not scanned (spec §4 "Descoberta incremental"): a session
+/// Older directories are deliberately not scanned: a session
 /// still writing two days after it started is missed.
 fn candidate_dirs(root: &Path, now: Timestamp) -> Vec<PathBuf> {
     let local = now.with_timezone(&Local).date_naive();
@@ -493,7 +493,7 @@ struct FileEntry {
     facts: TailFacts,
 }
 
-/// The adapter's incremental memory (spec §4: "Um nó já conhecido não volta a ser lido do zero").
+/// The adapter's incremental memory: a known node is never re-read from scratch.
 /// A directory is re-listed only when its mtime changed (new rollouts), but appends to an existing
 /// rollout do not touch the directory's mtime, so every known file is `stat`ed on every pass and
 /// re-read (tail only) when its (len, mtime) moved.
@@ -596,7 +596,7 @@ fn sighting(path: &Path, entry: &FileEntry, now: Timestamp) -> Option<Sighting> 
         project: head.cwd.as_deref().and_then(tail::project_of),
         state,
         started_at: head.started_at.unwrap_or(last_activity_at),
-        // Discovered already dead: the end is its last activity (spec §3).
+        // Discovered already dead: the end is its last activity.
         ended_at: (state != NodeState::Busy).then_some(last_activity_at),
         last_activity_at,
         run_id: None,

@@ -1,9 +1,9 @@
-//! The stalled-tree detector (autonomy-trees spec B8).
+//! The stalled-tree detector.
 //!
-//! The driver's steps have silent paths: `landing_step` and `branch_step` return `Ok(())` when what
-//! they wait for never comes, and nothing else watches. A job that is not finished, has no live run
-//! on any of its nodes, has no open decision and has not changed for [`STALL_SECS`] is stalled. The
-//! detector writes a feed line and walks the B1 ladder (`ladder::Kind::Stalled`):
+//! `landing_step` and `branch_step` return `Ok(())` when what they wait for never comes, and nothing
+//! else watches. A job that is not finished, has no live run, has no open decision and has not
+//! changed for [`STALL_SECS`] is stalled. The detector writes a feed line and walks the
+//! `ladder::Kind::Stalled` ladder:
 //!
 //! - the first rungs are a nudge: a stale merge backoff is dropped, and the next driver pass looks
 //!   at the job again;
@@ -30,8 +30,8 @@ use crate::state::AppState;
 pub(super) const STALL_SECS: i64 = 30 * 60;
 /// The record of the rungs spent, on `manifest.extra`: `{"nudges": n, "at": <updated_at it wrote>}`.
 const RECORD_KEY: &str = "stalled";
-/// Marks the episode already announced on the feed: `{"at": <updated_at the check left>}`. While the
-/// job still carries that `updated_at` nobody but the detector has touched it, so the episode goes on.
+/// Marks the episode announced on the feed: `{"at": <updated_at the check left>}`. While the job
+/// carries that `updated_at` only the detector has touched it, so the episode goes on.
 const ANNOUNCED_KEY: &str = "stalled_announced";
 
 /// Whether the job has been quiet for [`STALL_SECS`] at `now`.
@@ -79,7 +79,7 @@ fn subject_node(job: &TreeJob) -> String {
         .unwrap_or_else(|| job.root_node_id.clone())
 }
 
-/// Whether a node of the job is paused on the weekly quota until a reset still to come (spec B10):
+/// Whether a node of the job is paused on the weekly quota until a reset still to come:
 /// that wait lasts days and is not a stall.
 async fn paused_on_quota(
     state: &AppState,
@@ -167,17 +167,15 @@ async fn forget_orphaned_tickets(state: &AppState, job: &mut TreeJob) -> Result<
 }
 
 /// Whether any of those tickets is still queued or running. That wait is the verify queue's, not a
-/// stall: nothing is nudged, parked or diagnosed until the ticket ends. `tree_status` names it
-/// `waiting_on_verify` so it is told apart from a stuck branch.
+/// stall: nothing is nudged, parked or diagnosed until the ticket ends.
 fn waits_on_verify(progress: &[(String, serde_json::Value)]) -> bool {
     progress
         .iter()
         .any(|(_, view)| view["waiting_on_verify"] == json!(true))
 }
 
-/// Stamps the job's `updated_at` when a gate ticket changes state (a unit starts, passes or fails,
-/// or the ticket ends), so a branch that is progressing in the queue is not read as frozen.
-/// Answers whether it wrote.
+/// Stamps `updated_at` when a gate ticket changes state, so a branch progressing in the queue is
+/// not read as frozen. Answers whether it wrote.
 async fn stamp_gate_progress(
     state: &AppState,
     job: &mut TreeJob,
@@ -383,9 +381,8 @@ fn record(job: &mut TreeJob, nudges: i64, now: DateTime<Utc>) {
 /// The rescue run of the node the job waits for. `false` when the node has no run to follow, the
 /// allowance is spent, or the run cannot be started: the owner is asked instead.
 ///
-/// With `autonomy.tree_decides_itself` on, the run is the tree's own decision run
-/// ([`DECISION_RUN_SUFFIX`]), requested only while the caps allow one more; the owner
-/// is asked after it failed to move the tree. Off, it is the plain diagnose run.
+/// With `autonomy.tree_decides_itself` on it is the tree's own decision run
+/// ([`DECISION_RUN_SUFFIX`]), only while the caps allow one more. Off, it is a plain diagnose run.
 async fn rescue_started(
     state: &AppState,
     job_id: &str,
@@ -592,8 +589,7 @@ mod tests {
         assert_eq!(feed_lines(&fx).await, 0);
     }
 
-    /// B10: a tree whose node died on the weekly limit waits for the reset, which can be days off.
-    /// It is not reported as stalled before the reset, and the pause spends no nudge.
+    /// A tree whose node died on the weekly limit waits for the reset: not stalled, no nudge spent.
     #[tokio::test]
     async fn a_tree_paused_on_the_weekly_quota_is_not_stalled_before_its_reset() {
         let fx = Fixture::new().await;

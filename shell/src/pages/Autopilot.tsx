@@ -135,26 +135,18 @@ const PERIOD_NOUN: Record<string, string> = {
 /**
  * Autopilot — the governance cockpit.
  *
- * The page answers one question, in the order a person asks it: *is anything
- * allowed to act right now, and on whose authority?* So the brakes come first
- * (global kill, budget hold, per-scope kills), then the per-project setting that
- * decides whether a project may act at all, then the evidence that setting is
- * earned (the shadow review and the scoreboard), and only then the work itself.
+ * Reads in the order a person asks "is anything allowed to act right now, and on whose
+ * authority?": the brakes first (global kill, budget hold, per-scope kills), then the per-project
+ * setting, then the evidence for it (shadow review, scoreboard), then the work itself.
  *
- * **Deciding proposals does not live here.** The cockpit governs; the queue
- * decides. A second approve button on this page would be a second place to
- * answer the same question, and the two would disagree the first time somebody
- * used the wrong one. What is here is a *count* and a way to `/waiting`.
+ * **Deciding proposals does not live here.** The queue decides; a second approve button would be a
+ * second place to answer the same question. Here is a *count* and a way to `/waiting`.
  *
- * **The kill switch is a banner, not a control.** The switch itself is in the
- * frame, on every page. Repeating the control would be a second thing to keep
- * in step; repeating the *fact* is the point of a governance page, because
- * everything below it is suspended while it is engaged.
+ * **The kill switch is a banner, not a control.** The switch is in the frame on every page;
+ * repeating the *fact* matters because everything below is suspended while it is engaged.
  *
- * **The last two panels before the feed are records, not controls**: what a job put down
- * overnight and what the injection barrier refused. Nothing in them is waiting on a
- * decision, so they live here with the rest of what governance reads back, and not in the
- * Waiting queue.
+ * **The last two panels before the feed are records, not controls** (what a job put down overnight,
+ * what the injection barrier refused); nothing in them waits on a decision.
  */
 export function Autopilot() {
   const projects = useProjects();
@@ -171,10 +163,9 @@ export function Autopilot() {
   /**
    * The order the carousel draws, most urgent first: ranked once, then held.
    *
-   * Re-ranking on every poll would move the card somebody just changed out from under their
-   * hand, so the held order is written only when a project arrives or leaves — `holdOrder` keeps
-   * every held id where it is — and never during render. Until the effect below has run, a render
-   * draws what `holdOrder` answers over whatever is held, which is the list about to be held.
+   * Re-ranking on every poll would move the card somebody just changed, so the held order is
+   * written only when a project arrives or leaves (`holdOrder` keeps held ids in place), never
+   * during render. Until the effect below has run, a render draws what `holdOrder` answers.
    */
   const [held, setHeld] = useState<readonly string[]>([]);
   const order = useMemo(() => holdOrder(held, rows, refused), [held, rows, refused]);
@@ -184,11 +175,8 @@ export function Autopilot() {
   /**
    * The project the carousel is on, and so the one the shadow panels are about.
    *
-   * Falls back to the first of the held order — the most urgent project — rather than to
-   * nothing: a cockpit that shows an empty review panel until somebody picks a project teaches
-   * that there is nothing to review. And not to the roster's first row either, which is simply
-   * whatever the núcleo listed first. Held as *state plus a fallback* rather than written during
-   * render, so the component stays a pure function of what it was given.
+   * Falls back to the first of the held order (the most urgent project), not to nothing and not to
+   * the roster's first row. Held as *state plus a fallback* so render stays pure.
    */
   const selected = chosen !== null && order.includes(chosen) ? chosen : (order[0] ?? null);
   const focused = rows.find((row) => row.project_id === selected);
@@ -333,10 +321,8 @@ function BudgetPausedBanner({ budget }: { budget: BudgetView }) {
 /* ---------------------------------------------------------------- the ledger -- */
 
 /**
- * What the four stat cards used to say that nothing else on the page says: the open proposals and
- * the window's spend. The acting/shadow/off counts are the headline's, and the roster's size is the
- * carousel's own count, so those cards repeated them. Two facts do not earn a card each, nor the top
- * of the page above the roster — one quiet line under the carousel.
+ * The open proposals and the window's spend, as one quiet line under the carousel (the other
+ * counts are the headline's and the carousel's own).
  */
 function Ledger({
   projects,
@@ -1010,11 +996,9 @@ function FanFacts({ project }: { project: ProjectSummary }) {
  * the reader is no longer looking at.
  *
  * The gate is a line every project has, always rendered and at least two lines tall, so the switch
- * under it never moves as the fan turns: an acting project says how to stop it, an earned one says
- * so, any other says why not in the núcleo's terms. While the third segment is armed the same line
- * says what confirming would do — and that segment is described by it from the first render, because
- * a description attached at the moment of arming lands on a button that already has focus and is
- * not re-announced.
+ * under it never moves as the fan turns. While the third segment is armed the same line says what
+ * confirming would do; that segment is described by it from the first render, because a description
+ * attached at the moment of arming lands on an already-focused button and is not re-announced.
  */
 function FocusSetting({
   project,
@@ -1048,12 +1032,9 @@ function FocusSetting({
   /**
    * A bare 422 is the *only* other refusal that opens the root input.
    *
-   * `activation_status` maps three different causes onto one bare 422 with an
-   * empty body — no root given, no PreToolUse hook pointing at `ask_daemon.py`,
-   * or a root that is not a git repository — and the daemon sends nothing that
-   * distinguishes them. So the page names the set, says it does not know which,
-   * and offers the one of them it can do something about. Guessing a single
-   * cause here would be wrong two times out of three.
+   * `activation_status` maps three causes onto one bare 422 with an empty body (no root given, no
+   * PreToolUse hook pointing at `ask_daemon.py`, a root that is not a git repository). So the page
+   * names the set, says it does not know which, and offers the one it can act on.
    */
   const needsRoot = refused !== undefined && refused.refusal.status === 422 && !notOnboarded;
 
@@ -1340,11 +1321,9 @@ function VerdictError({ error }: { error: unknown }) {
 /**
  * A shadow decision's arguments, verbatim.
  *
- * Verbatim and **not** flattened into fields the way the approval queue does it,
- * and the difference is the point: an approval is a decision about whether an
- * action may happen, so readability wins. This is a decision about whether the
- * *classifier read the action correctly*, and the thing being judged is exactly
- * the text the classifier saw. Prettifying it would judge a different input.
+ * Not flattened into fields as the approval queue does: here the judged thing is whether the
+ * *classifier read the action correctly*, i.e. exactly the text it saw. Prettifying would judge a
+ * different input.
  */
 function RawInput({ raw }: { raw: string | null }) {
   if (raw === null || raw.trim() === "") return null;
@@ -1593,18 +1572,12 @@ function Agreement({ row }: { row: ClassTally }) {
 /**
  * The trigger scopes, and whether the núcleo reads them.
  *
- * `reads` is not decoration and is not a guess: each `true` below is a
- * `scoped_kill_engaged(pool, "trigger", …)` call site in `core/src/`, named in
- * the comment beside it. All four scopes are read now, `team` last —
- * `core/src/team/trigger.rs:461` calls `scoped_kill_engaged(&state.pool,
- * "trigger", "team")` before any rule is considered, and its test
- * `the_scoped_kill_stops_the_rules_and_not_the_work` is what pins that.
+ * `reads` is not a guess: each `true` below is a `scoped_kill_engaged(pool, "trigger", …)` call
+ * site in `core/src/`, named in the comment beside it (the `team` one is pinned by
+ * `the_scoped_kill_stops_the_rules_and_not_the_work`).
  *
- * The `reads` field and both branches of the ternary below stay even though
- * every scope now reads `true` — the mechanism is what keeps this panel from
- * ever promising a brake that does not brake, a fifth scope is a matter of
- * time, and deleting the check here would mean the next one arrives with
- * nothing to catch it before it does.
+ * Keep the `reads` field and both ternary branches even though every scope reads `true`: they stop
+ * this panel from promising a brake that does not brake when a fifth scope arrives.
  */
 const TRIGGER_SCOPES: {
   id: string;

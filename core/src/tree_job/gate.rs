@@ -1,8 +1,6 @@
 //! The production gate of a tree branch: at most one verify ticket per branch and HEAD.
 //!
-//! `gate_job_scope` submits a fresh ticket on every call and waits for it a bounded time. A scoped
-//! gate outlasts that wait, so each driver tick used to submit another unit for the same worktree
-//! while the first kept running, and a verdict that landed after the wait was dropped. Here the
+//! `gate_job_scope` submits a fresh ticket on every call and waits for it a bounded time. So the
 //! ticket is remembered on the branch (`extra["gate_ticket"]` = `{ticket, head}`): the next gate of
 //! the same HEAD reads or awaits that ticket instead of submitting, records its verdict when it
 //! finished meanwhile (also across a daemon restart), and submits afresh only when the ticket ended
@@ -168,7 +166,7 @@ pub(super) async fn gate_at_head(
     verdict
 }
 
-/// A fix's re-gate in three steps (spec A7): the build, then only the tests that failed in the
+/// A fix's re-gate in three steps: the build, then only the tests that failed in the
 /// previous gate (`recheck`), then the scope's tests (`test`) once those pass. A recheck that ran
 /// nothing (no recorded failure it can name) goes straight on to the scope's tests.
 pub(super) async fn gate_rechecked_then_tested(
@@ -189,9 +187,9 @@ pub(super) async fn gate_rechecked_then_tested(
 }
 
 /// Gates a branch's HEAD in two steps: its build (`check`, the groups' clippy over all targets)
-/// first, its tests only once that is not red. Leaves may not run cargo, so a test helper that no
-/// longer compiles used to reach the gate unseen; here it is a red carrying the compiler's output,
-/// before any test unit is spent on it. A `NothingRan` check (no group selected) goes on to the tests.
+/// first, its tests only once that is not red. Leaves may not run cargo, so a build break is
+/// caught here as a red carrying the compiler's output, before any test unit is spent.
+/// A `NothingRan` check (no group selected) goes on to the tests.
 pub(super) async fn gate_compiled_then_tested(
     check: &impl GateIo,
     test: &impl GateIo,
@@ -287,10 +285,10 @@ impl VerifyIo<'_> {
         }
     }
 
-    /// The queue terms of this branch's next ticket (spec A7): a branch in `fixing` re-gates a fix,
+    /// The queue terms of this branch's next ticket: a branch in `fixing` re-gates a fix,
     /// which the queue serves before a new branch's gate; one whose last gate hit the unit time
     /// ceiling is measured again with a ceiling sized to its scope. A branch that cannot be read
-    /// gets the defaults, which is what every gate got before.
+    /// gets the defaults.
     async fn terms(&self) -> GateTerms {
         let Ok(Some(job)) = store::load(self.pool, self.job_id).await else {
             return GateTerms::default();

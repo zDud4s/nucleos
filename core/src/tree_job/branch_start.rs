@@ -139,9 +139,8 @@ fn reasons_are_waitable(reasons: &[String]) -> bool {
 }
 
 /// A 409 from the open route that is an admission refusal (it carries `reasons`) and transient.
-/// `open.rs` re-checks admission when it opens the worktree, and its refusal has no `waitable`
-/// flag, so a slot taken between the branch's add and its open (a verify grant, say) came out as
-/// a hard 409 where the add step would have queued the start.
+/// `open.rs` re-checks admission when it opens the worktree and its refusal has no `waitable`
+/// flag, so a slot taken between the add and the open must still queue the start, not fail it.
 fn open_refusal_is_waitable(status: StatusCode, refusal: &Value) -> bool {
     status == StatusCode::CONFLICT
         && refusal["waitable"] != json!(false)
@@ -663,7 +662,7 @@ async fn post_branch_start(
 
 /// 403 when the request carries a run key bound to nodes that do not include `caller`: a node opens
 /// only its own children. No key (the control token, an Admin key, the driver's replay) opens any
-/// node of the tree. A run bound to a leaf is refused too (owner decision 2026-11-08): a leaf that
+/// node of the tree. A run bound to a leaf is refused too: a leaf that
 /// outgrows its budget finishes the best leaf it can and says so, it does not open branches.
 async fn check_own_node(
     state: &AppState,

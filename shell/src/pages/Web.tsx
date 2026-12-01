@@ -35,7 +35,7 @@ import { keys } from "../data/keys";
 import { registerPrefetcher } from "../lib/prefetch";
 import { DAEMON_NAME } from "../copy";
 
-// Warm the archive list and the open sessions on hover of the sidebar link (#7).
+// Warm the archive list and the open sessions on hover of the sidebar link.
 registerPrefetcher("/web", (qc) =>
   Promise.all([
     qc.prefetchQuery({ queryKey: keys.web.pages(undefined), queryFn: () => apiFetch<Hit[]>("/web/pages") }),
@@ -59,7 +59,7 @@ registerPrefetcher("/web", (qc) =>
  * archive already has, and `SearchOutcome` reads it as that rather than as
  * an error.
  *
- * No address bar here (design §6.16): this tab is the archive, not a
+ * No address bar here: this tab is the archive, not a
  * browser — driving a real one is `pages/Browser.tsx`. The one field at the
  * top reads an address into the archive; it never navigates anywhere.
  */
@@ -152,8 +152,8 @@ function asUrl(text: string): string {
 const FILTER_REST_MS = 200;
 
 /**
- * One field for the page's three ways in, which used to be three panels with a box and a button
- * each (HIG `searching.md`: "make your app's content searchable through a single location").
+ * One field for the page's three ways in (HIG `searching.md`: "make your app's content
+ * searchable through a single location").
  *
  * The text decides what Enter does. An address is read; words filter the archive as they are
  * typed, and Enter takes the same words outward to the search provider — the archive answers
@@ -377,21 +377,18 @@ function ArchiveList({
  * One archived page, as a `Row` of the archive's `Rows`: the column is scanned
  * down for the page to open, and the reader opens beside it.
  *
- * Two lines, not one four-column grid. The column is 22rem, and a grid that
- * gave the host a fixed `8rem` and the badge and the time their natural width
- * left the title nothing — it broke one letter to a line. The title now owns
- * its line with the time beside it, and the host sits under it.
+ * Two lines, not one four-column grid: the column is 22rem, and a grid with a fixed
+ * `8rem` host left the title nothing. The title owns its line with the time beside
+ * it, and the host sits under it.
  *
  * The trust badge appears only for a quarantined page. Raw is what almost
  * every row is, and a badge on every row says nothing; the exception is the
  * thing worth seeing while scanning. The reader still badges both.
  *
- * `current` and not a border colour of its own. The row used to say "this one"
- * with `border-color: var(--accent)`, and the accent is the one colour in this
- * system that means nothing — the wordmark, links and the focus ring. The
- * neutral answer is `.ui-current`, a 2px rule on the leading edge, which the
- * owner settled on 2026-09-06 after seeing four candidates rendered in both
- * themes. `aria-current` stays on the link, where the destination is.
+ * `current` and not a border colour of its own: the accent is the one colour in this
+ * system that means nothing (wordmark, links, focus ring). The neutral answer is
+ * `.ui-current`, a 2px rule on the leading edge. `aria-current` stays on the link,
+ * where the destination is.
  */
 function ArchiveRow({ row, active }: { row: Hit; active: boolean }) {
   return (

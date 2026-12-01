@@ -28,7 +28,6 @@ impl From<sqlx::Error> for WakeRefusal {
 }
 
 impl WakeRefusal {
-    /// The line the owner reads in the `verify_wake_refused` feed row.
     pub fn reason(&self) -> String {
         match self {
             Self::AlreadyHandled => "the verdict was already delivered".to_owned(),
@@ -61,11 +60,9 @@ impl WakeRefusal {
 }
 
 /// Continues a finished worktree run with the verdict of a verification it asked for, as a lineage
-/// child in the same session and the same tree. Modelled on `resume_for_correction`, whose
-/// transaction shape it keeps (`write_verify_wake`), with the correction's own safety rules replaced
-/// by the ones a launch has: the global and the project's kill switch, and the brake on new runs
-/// (budget, then quota), all read before anything is written and an unreadable switch counts as
-/// engaged. The origin stays `completed`; its judge-side work was deferred when the wake opened.
+/// child in the same session and the same tree. Refused when a kill switch (global or project's) or
+/// the brake on new runs is engaged, all read before anything is written; an unreadable switch
+/// counts as engaged. The origin stays `completed`.
 pub async fn resume_for_verify(
     state: &AppState,
     origin: i64,
@@ -226,15 +223,11 @@ pub(super) struct VerifyWakeDraft<'a> {
     pub(super) now: chrono::DateTime<chrono::Utc>,
 }
 
-/// The one transaction of `resume_for_verify`, in the order of `write_correction`:
-/// 1. the wake row is the FIRST write, so from here the write lock is this delivery's and a second
-///    delivery of the same ticket waits, then reads `delivered` and stands down;
-/// 2. the lineage's and the project's ceilings, counted inside the lock;
-/// 3. the child by `INSERT ... SELECT` over the origin, its slot handed over (or claimed anew when
-///    the sweep already freed it), the tree's owner moved;
-/// 4. the wake marked `delivered`.
-///
-/// Any refusal drops the transaction, so the row of step 1 is rolled back with the rest.
+/// The one transaction of `resume_for_verify`: the wake row is the FIRST write (so a second delivery
+/// of the same ticket waits, then reads `delivered` and stands down); then the lineage's and the
+/// project's ceilings, counted inside the lock; then the child by `INSERT ... SELECT` over the
+/// origin with its slot handed over; then the wake marked `delivered`. Any refusal drops the
+/// transaction, rolling the wake row back.
 pub(super) async fn write_verify_wake(
     pool: &sqlx::SqlitePool,
     draft: &VerifyWakeDraft<'_>,

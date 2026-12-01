@@ -82,7 +82,7 @@ def read_limits(path: Path | None = None) -> Limits:
 
 def requested_workers(units: int, decision_workers: int, limits: Limits) -> int:
     """How many slots to ask for: never more than the units, the speed decision's `workers`
-    (spec §3.3 names this controller as its consumer), the config, or the daemon allows."""
+    (this controller is its consumer), the config, or the daemon allows."""
     return max(1, min(units, decision_workers, limits.max_workers, DAEMON_MAX_WORKERS))
 
 

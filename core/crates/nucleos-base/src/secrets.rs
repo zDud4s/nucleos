@@ -146,7 +146,7 @@ mod tests {
     use super::*;
 
     // This test touches the real Windows Credential Manager — there is no fake/mock backend for
-    // `keyring`, and spec §5 chose the real OS store deliberately, so testing against a stub would
+    // `keyring`, and the real OS store was chosen deliberately, so testing against a stub would
     // not actually verify the integration works. Uses a namespaced test key and cleans up both
     // before and after to tolerate a prior failed run leaving state behind.
     //

@@ -309,7 +309,7 @@ pub(super) async fn write_one_item_at(
         Some(serde_json::json!(item.files).to_string())
     };
     // A learning that quotes the owner's text reaches no prompt without the owner's yes
-    // (spec `2026-10-07-fronteira-prompts-design.md` §4): an episode is proposed, not recorded.
+    // An episode is proposed, not recorded.
     let (kind, by_layer) = door(item.layer);
     let quoted = crate::governance::quote_guard::quotes(
         &format!("{}\n{}", item.title, item.body),

@@ -1,8 +1,8 @@
-//! Tests of the bundle store's contract (spec motor-de-workflows 12.3 and 13).
+//! Tests of the bundle store's contract.
 //!
 //! One file per topic: `commands` (project:gate, install/update listing, overlay), `publish`
 //! (immutable versions), `seeding` (the autopilot), `snapshots` (frozen graph, running vs
-//! installed) and `rows13` (the §13 table of states).
+//! installed) and `rows13` (the table of standings).
 mod commands;
 mod publish;
 mod rows13;

@@ -11,7 +11,7 @@ use super::*;
 /// ANSWERS it — without that line, saying "will this compile?" pastes an opinion about compilation
 /// instead of the words that were said.
 ///
-/// The fourth came out of §14.6, from measurement rather than review: the first three forbid adding,
+/// The fourth came out of measurement rather than review: the first three forbid adding,
 /// distorting and answering, and none of them forbids REWRITING. Asked to tidy "prune dictations
 /// after 7 days", the model returned "pruning dictations after seven days" — reproducibly, three
 /// times out of three. It had added nothing and changed no meaning, so every existing rule was
@@ -85,7 +85,7 @@ pub struct VoiceConfig {
     /// `whisper-server`.
     ///
     /// **Preferred over `stt_command` when both are set**, for the reason `tts_url` is preferred over
-    /// `tts_command`, and by a wider margin than that one. Measured here 2026-09-20 with
+    /// `tts_command`, and by a wider margin than that one. Measured here with
     /// `ggml-small` on an RTX 3060: a 1.3 s clip costs 1250 ms spawned and 96 ms resident, a 5.6 s
     /// clip 1210 ms against 191 ms. The floor is identical for a one-second clip and a five-second
     /// one because what the spawning path pays for is loading 487 MB of model and waking CUDA, not

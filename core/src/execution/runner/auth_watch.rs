@@ -1,23 +1,16 @@
 //! Which credential the Claude CLI is spending, said to the owner when it changes.
 //!
-//! The CLI picks its own credential. Measured 2026-10-19 on CLI 2.1.296, a key in the process
-//! environment did not displace a live login; the four conflict resolutions of that morning failed
-//! with "Invalid API key" because the login was GONE and the CLI fell through to a stale key.
-//! CORRECTED 2026-10-28: a key in the user settings' `env` block DOES displace a live login — with
-//! `ANTHROPIC_API_KEY` there, `claude auth status` (logged in, max) reported
-//! `apiKeySource=ANTHROPIC_API_KEY` and chat turns failed "Invalid API key". The CLI injects that
+//! The CLI picks its own credential: a key in the process environment does not displace a live
+//! login (a run fails "Invalid API key" only when the login is GONE and the CLI falls through to a
+//! stale key), but a key in the user settings' `env` block DOES displace it. The CLI injects that
 //! block itself, so the spawn cannot strip it from the child env ([`inherited_key_to_strip`] only
 //! covers the daemon's own environment); [`settings_env_sets_api_key`] lets the watch say so.
 //!
-//! The daemon does not change that order — the owner's rule is the CLI's rule, subscription first —
-//! and it does not force a key when the subscription hits its limit either: the only switch that
-//! does (`--bare`) also drops the hooks that gate every tool a run calls. What it does is notice.
-//! A run's `init` line names the credential in `apiKeySource` (`"none"` is the subscription), so a
-//! run billing a key is seen at its first line, and a 429 at the end of a turn is the limit.
-//!
-//! Spoken on a CHANGE, never per run: a lost login turns every run into a key-billed one, and one
-//! notification per run would bury the one that matters. The state is the daemon's memory, so a
-//! restart that finds itself on a key says so once more.
+//! The daemon does not change that order and does not force a key when the subscription hits its
+//! limit (`--bare` would, but it drops the hooks that gate every tool). It notices: a run's `init`
+//! line names the credential in `apiKeySource` (`"none"` is the subscription), and a 429 at the
+//! end of a turn is the limit. Spoken on a CHANGE, never per run, so one notification per run
+//! cannot bury the one that matters.
 
 use std::sync::OnceLock;
 
@@ -302,10 +295,8 @@ pub(super) fn report(signal: AuthSignal) {
 
 /// PURE: the signals one line's events call for, whichever engine wrote it.
 ///
-/// A limit marks the run's pooled account (when it ran on one) and a refusal is announced once; a
-/// successful turn clears the refusal. This is the engine-neutral half of the watch: the Claude
-/// loop's own end-of-run classification (a 429 on the `result`, `usage_limit_reset`) stays as the
-/// fallback for a stream that said nothing the parser could read.
+/// A limit marks the run's pooled account and a refusal is announced once; a successful turn
+/// clears the refusal.
 pub(crate) fn stream_signals(
     engine: &'static str,
     account: Option<&str>,

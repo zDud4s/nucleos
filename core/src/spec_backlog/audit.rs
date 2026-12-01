@@ -624,7 +624,7 @@ mod tests {
             .count()
     }
 
-    /// The 2026-11-10 foundation-spec audit: every criterion in doubt, verify not green. Before any
+    /// The foundation-spec audit: every criterion in doubt, verify not green. Before any
     /// tree that is inconclusive, never NotDone: the spec goes to the owner with one question.
     #[tokio::test]
     async fn only_doubts_and_verify_not_green_go_to_the_owner() {

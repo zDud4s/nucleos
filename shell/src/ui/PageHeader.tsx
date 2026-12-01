@@ -27,11 +27,9 @@ export interface PageHeaderProps {
 /**
  * The top of a page: what this is, how it is doing, and what you can do to it.
  *
- * The headline slot is the reason this is a component rather than an `h1`. The
- * app's whole posture is that the shell tells you the state of the machine
- * before you go looking for it, and the top of every page is where that
- * sentence goes. Keeping the slot in the shared header is what stops it from
- * being omitted on the pages nobody rewrote.
+ * The headline slot is the reason this is a component rather than an `h1`: the shell tells you
+ * the state of the machine before you go looking for it, and keeping the slot in the shared
+ * header stops pages from omitting it.
  */
 export function PageHeader({ title, headline, actions, ruled = true, reserveHeadline = false }: PageHeaderProps) {
   return (

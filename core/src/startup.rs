@@ -104,7 +104,7 @@ pub(super) async fn reconcile_after_restart(pool: &sqlx::SqlitePool) {
         );
     }
 
-    // Spec 2026-10-04 §4.2 item 5: a task caught mid-flight by a restart is `orphaned`, beside the
+    // A task caught mid-flight by a restart is `orphaned`, beside the
     // turns marked `interrupted` above. Best effort: a stale task row must not stop the daemon.
     match chats::tasks::orphan_running(pool).await {
         Ok(0) => {}

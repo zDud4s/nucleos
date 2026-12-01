@@ -16,9 +16,7 @@ pub struct ClaudeCliRunner {
 
 /// Reads the next stdout line, giving up after `silence` without one.
 ///
-/// Not while a tool call is open: a long Bash or Agent call prints nothing until its result, and
-/// that quiet is work in progress, not a stalled run — the same exemption `LiveChat::gather` makes
-/// for a kept process. The run's wall clock still bounds the wait. `Err` carries the deadline that
+/// Not while a tool call is open: that quiet is work in progress. `Err` carries the deadline that
 /// expired.
 #[cfg(test)]
 pub(super) async fn next_line_unless_silent<R>(
@@ -48,11 +46,8 @@ where
 
 /// How long an open tool call (a Bash, an Agent) may print nothing before the run is cut off.
 ///
-/// An open tool call is exempt from the ordinary progress deadline because a long build streams
-/// nothing until its result. Exempt without bound, though, a hung tool (a wedged shell, a command
-/// waiting on input nobody gives) holds the run until its wall clock, and says nothing. This is its
-/// own, longer deadline: 30 minutes without a stdout line (spec D6). It sits well above the
-/// child's own Bash ceiling (`bash_timeout_env`), so a tool that honours its timeout never meets it.
+/// Longer than the ordinary progress deadline and well above the child's own Bash ceiling
+/// (`bash_timeout_env`), so a tool that honours its timeout never meets it.
 pub(crate) const OPEN_TOOL_SILENCE: Duration = Duration::from_secs(30 * 60);
 
 /// `read`, given up after `silence` unless a tool call is open — the rule of
@@ -84,20 +79,15 @@ pub const RESOLVE_STAGE: &str = "resolve";
 
 /// How long stdout and stderr are still drained once the CLI process itself has exited.
 ///
-/// EOF on a pipe means every holder of its write end has closed it, not that the CLI has. A
-/// grandchild that inherited the pipe — a background shell, an MCP server — keeps it open after
-/// the CLI is gone, and waiting for EOF then waits on that grandchild: until the progress deadline,
-/// or forever for a run that has none. Whatever the CLI wrote before exiting is already in the pipe
-/// and reads back in well under this; anything after it is not the CLI's to report.
+/// EOF waits on every holder of the pipe, so a grandchild (a background shell, an MCP server) would
+/// otherwise keep the read open after the CLI is gone.
 const CHILD_EXIT_STDIO_GRACE: Duration = Duration::from_millis(1500);
 
 /// The next stdout line, or `Ok(None)` once the stream is over — which is EOF, or the direct child
 /// having exited `grace` ago, whichever comes first.
 ///
-/// `child_exit` is polled only until it first completes, and `exited_at` records when; it must be
-/// cancel safe (tokio's `Child::wait` is), since a fresh one is passed on every call and dropped
-/// unfinished whenever a line arrives first. Lines win ties, so what is already buffered is read
-/// before the exit is even noticed.
+/// `child_exit` must be cancel safe (tokio's `Child::wait` is): a fresh one is passed on every call
+/// and dropped unfinished when a line arrives first. Lines win ties.
 async fn next_line_until_exit_grace<R, E>(
     lines: &mut tokio::io::Lines<R>,
     child_exit: E,
@@ -152,10 +142,8 @@ pub(crate) fn split_daemon_token(
 
 /// One run's daemon key, on disk for as long as the run's CLI lives; removed on drop.
 ///
-/// In the per-user temp directory (on Windows its ACL admits only the user, SYSTEM and
-/// Administrators), under a name with a fresh UUID so no other run can guess it, created with
-/// `create_new` so a file planted at that name is refused rather than reused, and `0600` off
-/// Windows. Outside every worktree, so it can never be committed.
+/// Per-user temp directory, fresh-UUID name, `create_new` (a planted file is refused, not reused),
+/// `0600` off Windows; outside every worktree, so it can never be committed.
 pub(crate) struct RunTokenFile {
     pub(crate) path: PathBuf,
 }
@@ -361,8 +349,7 @@ impl ClaudeCliRunner {
         // `read-local` action. The key goes to a per-run file instead, and the CLI gets only its
         // path, which the hook and the MCP server read (`ask_daemon.py`'s `run_token`,
         // `DaemonClient::from_env`). Written before the spawn, so a failure to write is the `Err`
-        // that means the CLI never ran. Lives until this function returns, which is after the CLI
-        // has been reaped.
+        // that means the CLI never ran; held until the CLI has been reaped.
         let (child_env, daemon_token) = split_daemon_token(&request.env);
         let token_file = match daemon_token {
             Some(token) => Some(RunTokenFile::write(token)?),
@@ -386,8 +373,8 @@ impl ClaudeCliRunner {
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        // kill_on_drop turns an aborted awaiting-task (cancel/timeout, Task 4) into the OS `claude`
-        // process actually dying. DO NOT drop this line — Chunk 5 Task 1 adds `--model` and preserves it.
+        // kill_on_drop turns an aborted awaiting-task (cancel/timeout) into the OS `claude`
+        // process actually dying. Direct child only; the tree is the `TreeKiller`'s job.
         cmd.kill_on_drop(true);
 
         // The ONLY `?` from here on. Everything below turns a failure into a failed RunOutcome
@@ -395,9 +382,8 @@ impl ClaudeCliRunner {
         // retry cannot double-apply a mutation". A non-UTF-8 byte on stdout or a broken pipe used
         // to share that type with a spawn failure, so a run that had already worked for minutes
         // inside a worktree — and committed — was re-run from the top.
-        //
-        // Through the sandbox door, which also makes the child lead its own process group (the
-        // other half of the `TreeKiller`: off Windows a tree is killed as a GROUP).
+        // The sandbox door also makes the child lead its own process group, so off Windows the
+        // `TreeKiller` kills a GROUP.
         let crate::sandbox::Contained { killer, child } = super::request::start_cli(cmd, &request)?;
         // Re-bound child first, killer second: locals drop in reverse declaration order, and the
         // pattern above declares them the other way round.
@@ -408,28 +394,14 @@ impl ClaudeCliRunner {
         // Dropped BEFORE `child` (reverse declaration order), which is what keeps this sound: tokio
         // holds the process handle for as long as `child` lives, and Windows will not reuse a pid
         // while a handle to it is open. So an armed killer always names the process we spawned.
-        //
-        // `kill_on_drop` alone terminates the direct child only. `claude` spawns its own tools —
-        // bash, cargo, git, node — and TerminateProcess on the parent orphans every one of them:
-        // a cancelled run leaves a `cargo build` holding file locks in the worktree, which is
-        // exactly what makes `git worktree remove` fail through its whole backoff afterwards.
-        // (Armed by the sandbox door, which owns the `TreeKiller`; see `tree_killer` above.)
-        // After the killer, so it drops first; lets the liveness sweep ask the OS about this process.
+        // `kill_on_drop` alone orphans the CLI's own tools (bash, cargo, git), which keep file locks
+        // in the worktree; the killer takes the whole tree.
+        // Registered after the killer so it drops first; lets the liveness sweep ask the OS about it.
         let _cli_pid = super::cli_pids::register(&request.env, child.id());
 
         // A process meant to outlive its TURN must not outlive the DAEMON.
-        //
-        // `TreeKiller` above covers being dropped, which is a thing that happens in a program that
-        // is still running. It does nothing for `TerminateProcess` — what Task Manager,
-        // `Stop-Process` and a crash all do — which runs no destructor and leaves every child
-        // alive. `process_tree` records what that costs, measured this month: two days of daemon
-        // restarts left 31 orphaned sidecars, each holding the loopback port its own replacement
-        // then died trying to bind.
-        //
-        // Every run is enrolled, one-turn ones included: a turn is bounded only while the daemon is
-        // alive to enforce it, and a hard-killed daemon left the CLI (and its cargo/git) running
-        // against a worktree the next boot then reused. `KEPT_ALIVE` is a `Litter`, so the kernel
-        // takes the whole tree down when this process goes; `TreeKiller` keeps its disarm semantics.
+        // `TreeKiller` only runs on drop; a hard-killed daemon runs no destructor. `KEPT_ALIVE` is a
+        // `Litter`, so the kernel takes the whole tree down with this process. Every run is enrolled.
         if let Some(pid) = child.id() {
             KEPT_ALIVE.adopt(pid);
         }
@@ -437,11 +409,8 @@ impl ClaudeCliRunner {
         // A steerable run's turns are written in their OWN task, concurrently with the stdout loop
         // below, for the same reason stderr is drained in one: a turn written while the CLI is
         // mid-answer must not stop anything reading what it is saying.
-        //
-        // The task owns the writer, so its end closes the CLI's stdin. That is deliberate and is the
-        // whole of the lifetime rule: with no channel it ends after the opening turn, which is the
-        // one-turn run the argv path performs; with one it ends when the sender is dropped, or when
-        // the abort below reaps it.
+        // The task owns the writer, so its end closes the CLI's stdin: it ends after the opening
+        // turn with no channel, or when the sender is dropped or the abort below reaps it.
         let mut steering_task;
         if !request.steerable {
             // Plain-text prompt, then EOF. In its own task so a prompt larger than the pipe buffer
@@ -473,11 +442,8 @@ impl ClaudeCliRunner {
                     return;
                 };
                 while let Some(turn) = messages.recv().await {
-                    // Its own pictures, not none. The opening turn is no longer the only one
-                    // anybody attaches anything to: a conversation that keeps its process makes
-                    // every turn after the first arrive here.
-                    //
-                    // An interrupt is not a turn: it is one control line and carries no text.
+                    // Each turn carries its own pictures. An interrupt is not a turn: it is one
+                    // control line and carries no text.
                     let line = if turn.interrupt {
                         interrupt_line()
                     } else if let Some(task) = &turn.stop_task {
@@ -496,11 +462,8 @@ impl ClaudeCliRunner {
         let stderr = child.take_stderr().expect("stderr piped above");
 
         // Drain stderr in a *concurrent* task — reading only stdout while the child writes stderr would
-        // deadlock the moment the OS stderr pipe buffer fills (spec §3.3's explicit trap).
-        //
-        // Into a shared buffer, chunk by chunk, rather than one `read_to_string`: stderr can be held
-        // open by a grandchild exactly as stdout can (see `CHILD_EXIT_STDIO_GRACE`), and a task
-        // abandoned after the grace must still leave behind what it had read.
+        // deadlock the moment the OS stderr pipe buffer fills. Read chunk by chunk into a shared
+        // buffer: a grandchild can hold stderr open, and an abandoned task must keep what it read.
         let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let mut stderr_task = tokio::spawn({
             let stderr_buf = stderr_buf.clone();
@@ -619,7 +582,7 @@ impl ClaudeCliRunner {
                     // The earliest point a model request may be in flight — not `session_id`
                     // above, which a `hook_started` line can carry before any request. Sent before
                     // the policy check, since a run stopped by it may already have asked.
-                    // Best-effort, like `session_tx`: the watcher may be gone.
+                    // Best-effort: the watcher may be gone.
                     if let Some(request_tx) = request_tx.take() {
                         let _ = request_tx.send(());
                     }
@@ -641,9 +604,7 @@ impl ClaudeCliRunner {
                 // is written down — the cost a result carries is a running total and the counts
                 // beside it are not — so it is read here even when nobody is listening for turns,
                 // rather than kept as a second account that can drift from this one.
-                //
-                // What this loop reports is unchanged: `cost_usd` is still the process's whole bill,
-                // and `usage` still describes the turn that ended last.
+                // `cost_usd` stays the process's whole bill; `usage` the turn that ended last.
                 for event in splitter.line(line.clone()) {
                     if let TurnEvent::Ended(turn) = &event {
                         // A turn that ended has no tool call left running, whatever it opened.

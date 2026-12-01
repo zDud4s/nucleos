@@ -4,17 +4,16 @@ import { keys } from "./keys";
 import type { Delivered } from "./project-readings";
 
 /**
- * Analytics, phase 1 (spec `2026-10-17-analytics-fundacao`): daily series and window totals, global
- * or for one project, plus the quota history. The shapes are §6's, written by hand like
- * `project-readings.ts`.
+ * Analytics: daily series and window totals, global or for one project, plus the quota history.
+ * The shapes are written by hand like `project-readings.ts`.
  *
  * **`null` is absent, never zero** — a cache ratio with nothing measured, a median with no timed
- * merge. Counts that are zero are real zeros: a day with no runs is a day with no runs (§4.1).
+ * merge. Counts that are zero are real zeros: a day with no runs is a day with no runs.
  *
  * Read when the view opens and not polled: a 30-day series does not move between two ticks.
  */
 
-/** The only windows the routes accept; anything else is a 400 (§4.1), so the shell never sends one. */
+/** The only windows the routes accept; anything else is a 400, so the shell never sends one. */
 export const WINDOWS = [7, 30, 90] as const;
 export type AnalyticsDays = (typeof WINDOWS)[number];
 export const DEFAULT_DAYS: AnalyticsDays = 30;
@@ -49,9 +48,9 @@ export interface DayRange {
 
 export interface CostTotal {
   measured_usd: number;
-  /** Runs with no reported cost, estimated from elapsed time. Shown apart, never summed silently (§4.4). */
+  /** Runs with no reported cost, estimated from elapsed time. Shown apart, never summed silently. */
   estimated_usd: number;
-  /** The judge's spend (§4.9), by the verdict's own `created_at`. */
+  /** The judge's spend, by the verdict's own `created_at`. */
   judge_usd: number;
   runs: number;
   estimated_runs: number;
@@ -114,7 +113,7 @@ export interface TokenBlock {
   series: TokenPoint[];
 }
 
-/** The four gate literals `GateTally` keeps apart, plus `other` so the sum is always `runs_completed` (§4.6). */
+/** The four gate literals `GateTally` keeps apart, plus `other` so the sum is always `runs_completed`. */
 export interface ThroughputTotal {
   runs_completed: number;
   passed: number;
@@ -143,7 +142,7 @@ export interface ThroughputBlock {
   total: ThroughputTotal;
   previous: ThroughputTotal;
   series: ThroughputPoint[];
-  /** Runs desc, then mode. Unknown modes arrive raw and are shown raw (§4.5). */
+  /** Runs desc, then mode. Unknown modes arrive raw and are shown raw. */
   by_mode: ModeCount[];
   in_flight: number;
 }
@@ -190,7 +189,7 @@ export interface AnalyticsReport {
   tokens: TokenBlock;
   throughput: ThroughputBlock;
   delivered: DeliveredBlock;
-  /** At most ten, ordered as §4.8. */
+  /** At most ten. */
   top_runs: TopRun[];
 }
 
@@ -230,7 +229,7 @@ export function useAnalytics(projectId: string | undefined, days: AnalyticsDays,
   });
 }
 
-/** Global only (§9.8); `enabled` is false in a project's view so the route is never asked there. */
+/** Global only; `enabled` is false in a project's view so the route is never asked there. */
 export function useQuotaHistory(days: AnalyticsDays, enabled: boolean, machine?: string) {
   return useQuery({
     queryKey: keys.analytics.quota(days, machine),

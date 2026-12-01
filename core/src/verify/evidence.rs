@@ -13,8 +13,7 @@ pub struct Evidence {
     pub base: String,
 }
 
-/// The newest `verify` request that covers `tree` from one of `bases`, if any (F3-12, decisions 4
-/// and 9).
+/// The newest `verify` request that covers `tree` from one of `bases`, if any.
 ///
 /// Covers means: the daemon recorded `tree` as that request's `measured_tree` (so it was a `test`
 /// kind, `scope` scope, clean-worktree, trusted-map request — see `confirm_measured_tree`), its

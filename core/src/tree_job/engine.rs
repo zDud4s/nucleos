@@ -6,7 +6,7 @@ use crate::tree_job::docs_paths::is_docs_terminal_state;
 use crate::tree_job::model::{BRANCH_STATES, Branch, Manifest};
 use crate::work_nodes::sets_overlap;
 
-/// The layer whose branches write only docs under `<state_dir>/{specs,spikes,plans,notes}/` (spec R6).
+/// The layer whose branches write only docs under `<state_dir>/{specs,spikes,plans,notes}/`.
 const DOCS_LAYER: &str = "docs";
 
 /// States from which a branch may be dropped.
@@ -53,7 +53,7 @@ fn is_known_state(state: &str) -> bool {
 ///
 /// `parked` resumes to any parkable state here; [`apply_transition`] narrows that to the state
 /// recorded when the branch was parked. `done` exists only for the docs layer. Re-gating from
-/// `red`, `green` and `reviewing` is allowed, since `tree.py`'s `run_gate` has no source guard.
+/// `red`, `green` and `reviewing` is allowed.
 pub fn can_transition(layer: &str, from: &str, to: &str) -> bool {
     if !is_known_state(from) || !is_known_state(to) {
         return false;
@@ -130,8 +130,8 @@ pub fn needs_worktree(branch: &Branch) -> bool {
 /// The first branch (in name order) that still holds paths overlapping `paths`.
 ///
 /// `merged`, `dropped` and a `done` docs branch release their paths; a parked branch and every
-/// other state still hold them. `branch_add` (`tree.py:211-214`) also exempts the new branch's
-/// own base chain; this signature has no base, so the wave 6 caller filters that chain.
+/// other state still hold them. The new branch's own base chain is also exempt; this signature
+/// has no base, so the caller filters that chain.
 pub fn overlapping_branch(manifest: &Manifest, paths: &[String]) -> Option<String> {
     manifest
         .branches
@@ -150,7 +150,7 @@ pub enum Group {
     Children(Vec<Group>),
 }
 
-/// Port of `build_plan` (`tree_plan.py`): splits `items` into a balanced tree of at most
+/// Splits `items` into a balanced tree of at most
 /// `max_width` children per node and at most `max_depth` levels.
 pub fn group_items(items: usize, max_width: usize, max_depth: usize) -> Result<Group, EngineError> {
     if items < 1 {
@@ -291,8 +291,8 @@ mod tests {
 
     #[test]
     fn gate_results_lead_to_green_and_red() {
-        // `tree.py` declares `gating` but never writes it: `run_gate` moves `building` and `fixing`
-        // directly to the result, so both the direct path and the path through `gating` are legal.
+        // `gating` is never written: `building` and `fixing` go straight to the result, so both
+        // the direct path and the path through `gating` are legal.
         for from in ["gating", "building", "fixing"] {
             assert!(can_transition(CODE, from, "green"), "{from} to green");
             assert!(can_transition(CODE, from, "red"), "{from} to red");
@@ -418,7 +418,7 @@ mod tests {
         assert_eq!(branch, before);
     }
 
-    // --- R3: the life of a branch node ------------------------------------------------------
+    // --- the life of a branch node ------------------------------------------------------
 
     #[test]
     fn a_code_branch_node_closes_on_merged_and_on_dropped_only() {
@@ -445,7 +445,7 @@ mod tests {
         }
     }
 
-    // --- R6: docs branches ------------------------------------------------------------------
+    // --- docs branches ------------------------------------------------------------------
 
     #[test]
     fn only_a_code_branch_needs_a_worktree() {
@@ -546,7 +546,7 @@ mod tests {
 
     #[test]
     fn a_parked_branch_still_holds_its_paths() {
-        // `branch_add` skips only `merged` and `dropped`: a parked branch comes back to its paths.
+        // Only `merged` and `dropped` release paths: a parked branch comes back to its paths.
         let manifest = manifest_with(&[("core", CODE, "parked", &["core/src/**"])]);
 
         assert_eq!(
@@ -565,7 +565,7 @@ mod tests {
         );
     }
 
-    // --- L11: grouping ----------------------------------------------------------------------
+    // --- grouping ----------------------------------------------------------------------
 
     #[test]
     fn eleven_items_of_width_six_split_into_two_children() {
@@ -649,7 +649,7 @@ mod tests {
 
     #[test]
     fn a_capacity_beyond_usize_does_not_panic() {
-        // Python's `w ** d` is unbounded, so the port must not overflow where `build_plan` succeeds.
+        // The width-to-the-power-of-depth capacity is unbounded, so it must not overflow.
         assert_eq!(group_items(3, 1000, 100).unwrap(), items(0..3));
     }
 }

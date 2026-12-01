@@ -30,8 +30,8 @@ pub struct FusedNode {
     pub transcript_source: Option<usize>,
     /// Registry index of `daemon_runs` when it sighted this node. For a terminal run that did not
     /// succeed, the hub appends one `Error` line carrying the run status to a node whose lines come
-    /// from a native adapter (contract amendment 1): hub appends — `Book::error_jobs` (Task 10) and
-    /// `FleetHub::read_errors` (Task 14). A `Sighting` carries no run status, so the hub gets it by
+    /// from a native adapter: hub appends — `Book::error_jobs` and
+    /// `FleetHub::read_errors`. A `Sighting` carries no run status, so the hub gets it by
     /// reading the daemon source's own last line.
     pub daemon_source: Option<usize>,
 }
@@ -72,7 +72,7 @@ pub(crate) fn is_live(state: NodeState) -> bool {
     matches!(state, NodeState::Busy | NodeState::Idle)
 }
 
-/// Rule 1 and amendment 1: equal keys merge. `run_id`, `stop`, the cost, and (the run is the
+/// Rule 1: equal keys merge. `run_id`, `stop`, the cost, and (the run is the
 /// authoritative liveness) `state` and `ended_at` come from the daemon sighting when there is one;
 /// label, role, model, project and `started_at` come from the first non-daemon sighting, with the
 /// daemon's own as the fallback when it is the only one.
@@ -131,7 +131,7 @@ fn merge(members: &[Member<'_>]) -> Merged {
     }
 }
 
-/// Rules 2 and 3 and amendment 2. Candidates are tried level by level: native parents first, then
+/// Rules 2 and 3. Candidates are tried level by level: native parents first, then
 /// each edge list in registry order, and inside a list in the order the source gave them (an edge
 /// source may emit several candidates per child; the first that survives wins, so the list order
 /// is the source's precedence and is NOT sorted). A candidate is dropped when the child already

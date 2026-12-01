@@ -352,7 +352,7 @@ async fn a_ticket_that_ended_without_measuring_is_a_failure_reported_once() {
 
 #[tokio::test]
 async fn a_remembered_ticket_that_vanished_is_a_failure_and_gets_a_fresh_unit() {
-    // The live case: the branch remembers ticket 683, and the daemon answers `no ticket 683`.
+    // The branch remembers ticket 683, and the daemon answers `no ticket 683`.
     let fake = Fake::default();
     fake.remember(Some(Stored {
         ticket: 683,

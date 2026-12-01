@@ -9,51 +9,29 @@ const HeaderName = "Content-Security-Policy"
 
 // Directives is the fence's policy, and it is the layer that closes what CDP cannot see.
 //
-// Each one is here for a measured reason, not for hygiene:
-//
-//   - connect-src 'none' is the whole point. It closes fetch, XHR, EventSource, sendBeacon, and —
-//     the reason it is here at all — WebSocket in both schemes. CSP matches a wss: url against
-//     connect-src, and no source expression can admit https: while refusing wss: (CSP3's scheme
-//     matching makes https: match wss: too), so there is no middle setting to reach for. The spike
-//     measured 'none' holding for both, and measured a blob: document inheriting it from its parent,
+//   - connect-src 'none' closes fetch, XHR, EventSource, sendBeacon and WebSocket in both schemes.
+//     CSP matches a wss: url against connect-src, and no source expression can admit https: while
+//     refusing wss:, so there is no middle setting. A blob: document inherits it from its parent,
 //     which is the only thing that contains a blob: navigation at all.
 //
-//   - form-action http: https: is the one directive here that was LOOSENED, and the sentence it
-//     replaces is worth keeping: it read 'none', and called itself "belt to the method filter's
-//     braces: a GET form is still a submission, and the method filter would wave it through".
-//
-//     That belt was the only part of §6.2 decided by what an element IS rather than by what leaves
-//     the machine, inside a section titled "the boundary is the network, not the intent". It made
-//     <a href="/delete?id=1"> allowed and <form method=get action="/search"> refused, though both
-//     are a GET to a listed origin and neither can send a byte the other cannot. Submitting a GET
-//     form is navigating to action?fields, which the agent could already do with goto if it were
-//     willing to build the url by hand — so what the belt cost was every search box, filter and
-//     pager on the web, and what it bought was a url the agent had to assemble itself.
-//
-//     It also cost determinism. A POST form was stopped twice, here and by the method filter, and
-//     the two raced inside Chrome: when this one won, the renderer abandoned the submission before
-//     a request existed, so Fetch never paused and the agent heard the weaker of the two refusals
-//     (chrome/csp.go exists because of that). A same-origin POST now meets exactly one rule.
-//
-//     What is left is a scheme rule with a thin, stated job: a form may only submit somewhere the
-//     fence can SEE it. Where it may go stays the allowlist's decision, and whether the method has
-//     a consequence stays the method filter's — both of which govern a form submission exactly as
-//     they govern a goto. Chrome already refuses javascript: and data: form actions on its own, so
-//     on today's build this closes blob: and nothing else. Kept for the same reason as webrtc
-//     'block' below: one directive is cheap, and a redundant one costs nothing but this paragraph.
+//   - form-action http: https: is deliberately loose. 'none' decided by what an element IS rather
+//     than by what leaves the machine: <a href> was allowed and a GET <form> refused, though both
+//     are the same GET, and it broke every search box and pager. It also raced the method filter on
+//     a POST form: when CSP won, the renderer abandoned the submission before a request existed, so
+//     Fetch never paused and the agent heard the weaker refusal. Now a form may only submit somewhere
+//     the fence can SEE it; the allowlist and the method filter decide the rest. Chrome already
+//     refuses javascript: and data: actions, so this closes blob: and nothing else.
 //
 //   - object-src 'none' and base-uri 'none' are the two directives whose absence quietly re-opens the
 //     others: a plugin document is not governed by connect-src, and a rewritten <base> changes what
 //     every relative url in the page resolves to.
 //
-//   - webrtc 'block' is CSP3, and the spike measured Chrome 151 ignoring it — createOffer still
-//     returns an SDP. It is sent anyway, and this comment is the reason: it costs one directive, an
-//     unknown directive does not invalidate the rest of the policy, and on the day Chrome implements
-//     it the hole in spec §6.2b closes without anyone having to remember this file exists.
+//   - webrtc 'block' is CSP3, and Chrome 151 ignores it (createOffer still returns an SDP). It is
+//     sent anyway: an unknown directive does not invalidate the rest of the policy, and the hole
+//     closes the day Chrome implements it.
 //
-// What is deliberately NOT here: script-src, img-src, style-src. The fence bounds what leaves the
-// machine, not what the page renders. A page that cannot run its own scripts is a page the agent
-// cannot read, and the taint barrier of §6.0 already assumes everything it reads is hostile.
+// Deliberately NOT here: script-src, img-src, style-src. The fence bounds what leaves the machine,
+// not what the page renders; a page that cannot run its scripts is one the agent cannot read.
 const Directives = "connect-src 'none'; form-action http: https:; object-src 'none'; base-uri 'none'; webrtc 'block'"
 
 // Header is one response header, in the shape CDP's Fetch.continueResponse wants.

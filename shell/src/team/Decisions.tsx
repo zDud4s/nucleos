@@ -38,13 +38,10 @@ import { daemonProse } from "./prose";
 /**
  * `Decisions` — what this department is waiting on a person for.
  *
- * Both of these exist today only in the machine-wide queue at `/waiting`, which
- * is the right place to work through everything at once and the wrong place to
- * answer one department's question: the context that makes the answer obvious —
- * what this department is for, who is on it, what it already may do without
- * asking — is on the other page. Bringing the decision to the context is the
- * house precedent (`get_contact_merges`, `core/src/http.rs:1239`); this does the
- * same for a department.
+ * The machine-wide queue at `/waiting` is the place to work through everything at once, but the
+ * context that makes one department's answer obvious (what it is for, who is on it, what it may
+ * already do) is on the bench. Bringing the decision to the context is the house precedent
+ * (`get_contact_merges`, `core/src/http.rs:1239`).
  *
  * The two sections are two different acts and share no button:
  *
@@ -145,10 +142,8 @@ export function Decisions({ team, runs }: DecisionsProps) {
  * (`core/src/team.rs:1684`). Reading the same field the hire reads is what keeps
  * this filter and that write agreeing.
  *
- * Note the daemon's own `team_run_id` filter on `GET /proposals/recruits` is a
- * *different* filter for a different caller — a director's own prompt, scoped to
- * one run. This is scoped to a department, which is a wider question, and the
- * route takes no parameter for it. Hence: filtered here.
+ * The daemon's `team_run_id` filter on `GET /proposals/recruits` is for a director's own prompt,
+ * scoped to one run; the route takes no department parameter, hence filtered here.
  */
 export function recruitTeam(proposal: Proposal): string | null {
   if (proposal.tool_input === null) return null;

@@ -1,15 +1,14 @@
 //! The conversations already had in the IDE, found on disk.
 //!
 //! The only module that knows `~/.claude/projects/` exists. Nothing here is ingested: the CLI's
-//! transcripts stay where they are — 583 MB of them at the time of writing — and each is read on
-//! the request that needs it. Listing reads the HEAD of a file for four facts and stops; opening
-//! one reads it THROUGH for the conversation, which on the four largest files on this machine is
-//! 0.2-3.1% of the bytes. The other 97% is tool calls, their results and the model's reasoning,
-//! and none of it is a line anybody said.
+//! transcripts stay where they are and each is read on the request that needs it. Listing reads
+//! the HEAD of a file for four facts and stops; opening one reads it THROUGH for the conversation
+//! (a small fraction of the bytes: the rest is tool calls, results and reasoning, none of it a
+//! line anybody said).
 //!
-//! A session found here is not yet anything. It becomes a conversation when `chats.rs` opens a row
-//! pointing at it, and from that moment it is an ordinary NucleOS conversation whose next turn
-//! happens to resume a session the daemon never started.
+//! A session found here becomes a conversation when `chats.rs` opens a row pointing at it, and
+//! from then on it is an ordinary NucleOS conversation whose next turn resumes a session the
+//! daemon never started.
 
 use std::path::{Path, PathBuf};
 
@@ -112,8 +111,7 @@ pub fn find(root: &Path, session_id: &str) -> Option<IdeSession> {
 /// What was said in one session, oldest first, or `None` when this machine has no such transcript.
 ///
 /// The window draws this ABOVE the turns the daemon ran, so a conversation picked up from the
-/// editor opens showing what it already was. Continuing it was always the point; opening one that
-/// looked empty made the continuation impossible to believe.
+/// editor opens showing what it already was.
 ///
 /// Deliberately not bound to whether the session can still be resumed. `discover` drops a session
 /// whose directory is gone because resuming is all a listed row offers; reading is not resuming,
@@ -142,15 +140,12 @@ pub struct Conversation {
     /// enough to hold what it is inheriting — and, above the largest window any model has, to hand
     /// it a tail instead, because there is then nothing to resume INTO.
     ///
-    /// It was written for a narrower job: refusing the pick-up outright above 140k, after a real
-    /// one carrying about 180k of live context resumed blindly and billed $1.72 for a one-word
-    /// answer. That refusal is gone. What it was protecting against is a COLD CACHE on a large
-    /// context, and the bound that actually holds against it is the CLI's own — it never sends more
-    /// than its window and compacts to stay under it — which this number now feeds instead.
+    /// A large resumed context means a COLD CACHE; the bound that holds against it is the CLI's
+    /// own (it never sends more than its window and compacts to stay under it).
     ///
-    /// Rough on purpose, and named so. Four characters to the token is wrong in both directions and
-    /// wrong by tens of percent; what it has to be right about is the order of magnitude, because
-    /// what it decides is whether somebody is told this will be expensive.
+    /// Rough on purpose. Four characters to the token is wrong by tens of percent; it only has to
+    /// be right about the order of magnitude, because it decides whether somebody is told this
+    /// will be expensive.
     pub context_estimate: Option<i64>,
 }
 
@@ -198,9 +193,9 @@ pub struct Said {
     ///
     /// One thing sets it: a subagent worked here. Those rows are dropped -- they are a different
     /// conversation, with a different model, that the owner never saw and never spoke in, and
-    /// interleaving them would put words in the transcript nobody in it said. Dropping them
-    /// silently was the mistake: what remained was the model saying it would look into something,
-    /// a long nothing, and then a summary of work with no visible cause.
+    /// interleaving them would put words in the transcript nobody in it said. They are kept as
+    /// notes rather than dropped silently, or the model would seem to promise work and then
+    /// summarise it with no visible cause.
     ///
     /// A note is never attributed to anybody, which is why it carries `by_owner: false` and is
     /// still not the model speaking. The window draws it as a note and not as a bubble.
@@ -214,8 +209,7 @@ pub struct Said {
 /// likes, while a name COMPARED against a directory listing can only ever be one of the names that
 /// were there.
 ///
-/// It probes `<project>/<id>.jsonl` in each project directory instead of listing every transcript,
-/// which on a machine with years of sessions was a directory walk and a `stat` per file to find one.
+/// It probes `<project>/<id>.jsonl` in each project directory instead of listing every transcript.
 /// Probing builds a path from the id, so the id is first held to a single plain file name: anything
 /// that is not exactly one name (a separator, a drive, `.`/`..`) finds nothing, which keeps the
 /// property above — the result is always a file directly inside one of the store's own project
@@ -276,7 +270,7 @@ fn transcripts(root: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
     out
 }
 
-/// A transcript's bytes, read through the D12 crossing: capped at `TRANSCRIPT_CAP`, and a link or a
+/// A transcript's bytes, read through the sandbox crossing: capped at `TRANSCRIPT_CAP`, and a link or a
 /// hard-linked file in a project directory reads as no transcript at all instead of as whatever it
 /// points at. The grant is the transcript's own directory.
 pub(crate) fn transcript_bytes(path: &Path) -> Option<Vec<u8>> {
@@ -358,9 +352,8 @@ fn read_head(path: &Path, modified: std::time::SystemTime) -> Option<IdeSession>
 ///
 /// Injections do not get a row to themselves. The editor writes `<ide_opened_file>...` into the
 /// SAME row the person typed into, and it writes first — so a row is searched block by block for
-/// the first thing a person could have said, rather than judged by whichever block came first.
-/// Reading only block zero threw away the message beside it and named the conversation after
-/// whatever it found later, which is how a session ends up titled after a skill.
+/// the first thing a person could have said, rather than judged by whichever block came first
+/// (judging block zero alone would title a session after a skill).
 ///
 /// The full text, uncut. What a title needs and what a transcript needs are different lengths, and
 /// the one place that knows which is the caller.
@@ -439,8 +432,8 @@ fn answered(row: &serde_json::Value) -> Option<String> {
 /// this session — a different conversation, with a different model, that the owner never saw and
 /// never spoke in. Interleaving it would put words in the transcript that nobody in it said.
 ///
-/// `read_said` counts them as they go past and leaves one note per run. Dropping is right; dropping
-/// without a trace is what left an unexplained silence in the middle of the conversation.
+/// `read_said` counts them as they go past and leaves one note per run, so the conversation shows
+/// no unexplained silence.
 fn spoken(row: &serde_json::Value) -> Option<Said> {
     if row.get("isSidechain").and_then(|v| v.as_bool()) == Some(true) {
         return None;
@@ -559,9 +552,8 @@ fn record_commands(ran: &mut Vec<String>, row: &serde_json::Value) {
         else {
             continue;
         };
-        // The FIRST line, and short. Measured against real transcripts rather than imagined: a
-        // coding session runs heredocs, and eighty characters of one is four lines of shell with a
-        // `<<PY` in the middle. A margin has to be glanceable or it is worse than nothing.
+        // The FIRST line, and short: a coding session runs heredocs, and a margin has to be
+        // glanceable.
         let command = command.lines().next().unwrap_or("").trim();
         if command.is_empty() {
             continue;
@@ -622,9 +614,7 @@ fn did(ran: &[String], changed: &[Change]) -> Said {
 /// Keeps one line, under the ceiling that governs how much CONVERSATION is read back.
 ///
 /// Notes ride along and are not counted. The ceiling exists to bound how much of a conversation
-/// comes back, and a note is not conversation — counting them against the same limit cost one real
-/// message for every note added, which on a real session was eighty-nine of them out of two
-/// hundred lines. The margin is not allowed to eat the thing it is a margin to.
+/// comes back, and a note is not conversation; counting them would cost one real message per note.
 ///
 /// A note left at the front once its neighbours are gone goes with them: it describes work that
 /// happened between two messages nobody can see any more. Only when something was actually dropped,
@@ -695,10 +685,9 @@ fn cut_to(text: String, limit: usize) -> String {
 
 /// Reads one transcript through for the conversation in it, newest end kept.
 ///
-/// The whole file, and no index kept of it. An index would be a second copy of somebody else's
-/// truth: the CLI owns these files and writes to them whenever a session is typed into, so a cache
-/// would be right until the moment it mattered. The cost is one pass over a file on the request
-/// that opens the conversation, which is a click and not a poll.
+/// The whole file, and no index kept of it: the CLI owns these files and writes to them whenever a
+/// session is typed into, so a cache would go stale. The cost is one pass on the request that
+/// opens the conversation.
 ///
 /// A file that cannot be opened reads back as an empty conversation rather than as a failure. The
 /// session is still resumable — the CLI reads its own store — and refusing to draw the chat because
@@ -812,8 +801,8 @@ fn read_said(path: &Path) -> Conversation {
         }
     }
     // Only where something was actually dropped. A conversation legitimately OPENS on a note when
-    // the editor compacted it before the first thing anybody said, and trimming that unconditionally
-    // threw away the one line explaining why the conversation starts mid-thought.
+    // the editor compacted it before the first thing anybody said, and that note explains why the
+    // conversation starts mid-thought.
     if trimmed {
         trim_leading_notes(&mut kept);
     }

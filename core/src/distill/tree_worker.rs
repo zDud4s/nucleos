@@ -1,4 +1,4 @@
-//! The worker half of the tree and land causes (spec 2026-11-16-memoria-agentes-captura, F1): what
+//! The worker half of the tree and land causes: what
 //! happens to a claimed `tree_landed`, `tree_failed`, `tree_parked`, `branch_recovered` or
 //! `branch_landed` row once `process_one_with` hands it over.
 

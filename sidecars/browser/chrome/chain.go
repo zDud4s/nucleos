@@ -5,7 +5,7 @@ package chrome
 import "sync"
 
 // chainRecorder is where a person's navigation is written down, in order: the destination and every
-// host a login crossed on the way (spec §5.3a). Shared by the headful [Human] recorder and the
+// host a login crossed on the way. Shared by the headful [Human] recorder and the
 // person's turn in the agent's own browser, so the two cannot disagree about what a chain is.
 type chainRecorder struct {
 	mu      sync.Mutex

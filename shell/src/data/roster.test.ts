@@ -13,10 +13,9 @@ import {
 
 describe("folderOf", () => {
   /**
-   * **Three states, and the page this replaces had two.** A folder that was named and has moved is
-   * broken and the fix is on a disk; a project nobody has pointed anywhere is unfinished and the
-   * fix is a setting. The old page drew both as `folder gone`, which sent people to look for a
-   * directory that had never existed.
+   * **Three states.** A folder that was named and has moved is broken and the fix is on a disk; a
+   * project nobody has pointed anywhere is unfinished and the fix is a setting. Drawing both as
+   * `folder gone` would send people to look for a directory that never existed.
    */
   it("keeps a missing folder and an unnamed one apart", () => {
     expect(folderOf(project({ project_root: "C:/x", root_exists: true }))).toBe("ok");
@@ -47,8 +46,7 @@ describe("inAttentionOrder", () => {
    *
    * `mode` is written out because the harness's default is `off`, and off is the one mode that
    * short-circuits the whole ranking. A fixture that left it implicit would be asking about the
-   * order of projects nobody is asking anything of, which is not what any test below is for — and
-   * that silence is exactly what let the defect these tests now pin live in the file unnoticed.
+   * order of projects nobody is asking anything of, which is not what any test below is for.
    */
   const ok = { mode: "shadow", project_root: "C:/x", root_exists: true } as const;
 
@@ -74,14 +72,11 @@ describe("inAttentionOrder", () => {
   });
 
   /**
-   * **The defect, pinned: a sleeping project was leading the page.**
+   * **A sleeping project must not lead the page.**
    *
-   * `charlie` in the preview fixtures is off and has never been given a folder — and no folder was
-   * rank 0, the loudest thing this page has, so it sat at the very top above a project that was
-   * acting, failing its gate and holding two decisions. The fixture file had already written down
-   * what the ranking got wrong: delta having no rules "is ordinary and must not read as a fault".
-   * Neither does charlie having no folder. It is not a fault in something switched off; it is what
-   * switched off looks like.
+   * A project that is off and has never been given a folder must not take rank 0, the loudest
+   * rank, above a project that is acting, failing its gate and holding two decisions. No folder is
+   * not a fault in something switched off; it is what switched off looks like.
    */
   it("does not let a switched-off project outrank one that needs somebody", () => {
     const rows = [
@@ -134,9 +129,8 @@ describe("inAttentionOrder", () => {
 
 describe("headline", () => {
   /**
-   * **The defect this replaces, pinned.** The old line counted projects with a recorded root and
-   * called it "all with a folder", while the rows beneath probed the folder for real — so the page
-   * could say "25 projects, all with a folder" above seven rows saying it was gone.
+   * The headline must count folders the way the rows probe them, not count recorded roots — else
+   * it could say "all with a folder" above rows saying the folder is gone.
    */
   it("counts folders the same way the rows do", () => {
     const rows = [
@@ -150,11 +144,9 @@ describe("headline", () => {
   });
 
   /**
-   * **And `rankOf` growing its fifth rank did not move this line.** Off having stopped being a
-   * reason to shout does not make a switched-off project's absent folder untrue, and the tempting
-   * change — filter the folder counts to live projects, so the headline and the order agree about
-   * charlie — would have broken the property the test above pins: that this line counts what the
-   * rows count. Two questions, two answers, and neither is the other's summary.
+   * **The headline does not follow the rank's "off" exemption.** A switched-off project's absent
+   * folder is still true, and filtering the folder counts to live projects would break the
+   * property above: that this line counts what the rows count.
    */
   it("counts a switched-off project like any other, whatever the order does with it", () => {
     const rows = [
@@ -200,10 +192,9 @@ describe("headline", () => {
   /**
    * The headline names what the open ones are.
    *
-   * "171 waiting on you" was the roster claiming the bare phrase, which belongs to the one
-   * queue at `/waiting`. What this page counts is `open_review_items` — pending proposals
-   * only — and it still says items, and says it in the singular when there is one,
-   * because a sentence that reads "1 items to review" is a sentence nobody wrote on purpose.
+   * "waiting on you" is the bare phrase that belongs to the one queue at `/waiting`. What this page
+   * counts is `open_review_items` — pending proposals only — so it says items, in the singular
+   * when there is one.
    */
   it("the headline names what the open ones are", () => {
     const one = [

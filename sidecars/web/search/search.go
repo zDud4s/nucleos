@@ -2,7 +2,7 @@
 
 // Package search turns a query into a list of destinations, without fetching any of them.
 //
-// The whole pillar is built on this separation (spec §3.2): a search returns {title, url, snippet}
+// The whole pillar is built on this separation: a search returns {title, url, snippet}
 // — structured data, no DOM, no JavaScript — and the núcleo decides the trust of each URL BEFORE
 // anything is fetched. A provider that navigated to a results page instead would hand back
 // attacker-shaped HTML and would make the trust decision arrive too late to mean anything.
@@ -36,8 +36,8 @@ type Result struct {
 	Snippet string `json:"snippet"`
 }
 
-// Provider is the seam the spec's §3.3 names. Brave is what ships; SearXNG is for an installation
-// that wants no API key; Fake is for tests. When the browser arrives, "search by driving it" is a
+// Provider is the seam between search backends. Brave is what ships; SearXNG is for an installation
+// that wants no API key; Fake is for tests. "Search by driving the browser" would be a
 // fourth implementation of this interface rather than a rewrite of everything above it.
 type Provider interface {
 	// Search returns at most `limit` results. An empty slice is a valid answer and not an error:

@@ -1,10 +1,4 @@
 //! M4 C2 DB-level tests: the launcher seam seen with a real state and job row.
-//!
-//! Left to C7 (they need the `dispatch_agent_node` driver): `a_refusing_launcher_fails_the_node_
-//! before_any_run_exists` (node row `failed`, feed `job_node_refused`) and
-//! `an_empty_restriction_is_refused_before_any_run_exists` (same, end to end). What is pinned here
-//! is the half that exists now: the launcher is asked, a refusal comes back as `Err`, and no run
-//! row is written by asking.
 use super::dispatch::{
     AgentNodeLauncher, LaunchRefused, NodeCtx, NodeLaunch, ProtocolAndBody, resolve_launch_with,
 };

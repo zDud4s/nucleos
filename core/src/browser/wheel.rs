@@ -1,42 +1,38 @@
 //! §spec pilar-de-browser
 //!
-//! Spec §4.4: the wheel changes hands, and the list of trusted hosts grows.
+//! The wheel changes hands, and the list of trusted hosts grows.
 //!
 //! Four moments, and they are separate because the guarantees between them are different:
 //!
-//! 1. **The agent asks** — it hit a login, a captcha, a consent wall. It does not try (spec §6.2
+//! 1. **The agent asks** — it hit a login, a captcha, a consent wall. It does not try (the fence
 //!    would refuse it anyway); it asks, and from that instant its actions are refused rather than
 //!    queued. The ask raises a proposal, because the daemon runs without a shell and the request has
 //!    to survive the window being closed.
 //! 2. **The person accepts** — the proposal's status transition is the atomic write that moves the
 //!    session out of the agent's hands, and only then does anything happen to a browser.
-//! 3. **The person drives** — headful, unfenced (§6.4: they are the one acting), over the PROJECT's
-//!    profile even when the agent was in a throwaway (§4.5), with the navigation being recorded.
+//! 3. **The person drives** — headful, unfenced (they are the one acting), over the PROJECT's
+//!    profile even when the agent was in a throwaway, with the navigation being recorded.
 //! 4. **The person gives it back** — the window closes, and they are shown where they went and asked
 //!    whether to keep it. That answer is the only way `browser_sites` ever grows.
 //!
-//! There is a fifth way in, and it is deliberately not one of the four: `open_window`, where a
-//! person opens a window themselves without an agent having asked for anything. It skips step 1 and
-//! step 2 entirely — there is no proposal, because the dialogue in those steps defends against an
-//! agent choosing a destination, and here nobody did. It joins at step 3 and leaves through step 4
-//! like any other, so what a session may GRANT is unchanged; only who may start one is wider. It
-//! exists because until it did, a profile could not be prepared, only repaired: the sole way to log
-//! in was to wait for the agent to fail at the login first.
+//! A fifth way in is deliberately not one of the four: `open_window`, where a person opens a window
+//! themselves without an agent having asked. It skips steps 1 and 2 (no proposal: that dialogue
+//! defends against an agent choosing a destination, and here nobody did), joins at step 3 and
+//! leaves through step 4, so what a session may GRANT is unchanged; only who may start one is wider.
 //!
 //! # Why this module holds no SQL
 //!
-//! `browser_sessions` has exactly one module that writes to it, and that is `browser.rs`. This one is
-//! the machine: which transition is legal, in what order, and what happens when the middle step
-//! fails. Splitting them that way keeps the invariant checkable by looking at one file.
+//! `browser.rs` is the only module that writes `browser_sessions`. This one is the machine: which
+//! transition is legal, in what order, and what happens when the middle step fails. Keeping them
+//! apart keeps the invariant checkable in one file.
 //!
-//! # The one narrowing of the spec, stated rather than hidden
+//! # A refused wheel closes the session
 //!
-//! Spec §4.4's diagram draws an arrow from `volante_pedido` back to `agente_conduz` on a refusal.
-//! Here a refused wheel **closes the session** instead. Two reasons. The wall that caused the request
-//! is still there, so what the agent gets back is a page it cannot use — and §4.5 already says the
-//! run goes on without that page. And the sidecar's `Handoff` is one-way by construction: giving the
-//! wheel back would need a fourth verb over there and a second place where the two processes can
-//! disagree about who is driving, which is the disagreement this whole machine exists to prevent.
+//! The state machine has no arrow from `volante_pedido` back to `agente_conduz` on a refusal.
+//! The wall that caused the request is still there, so the agent would get back a page it cannot
+//! use. And the sidecar's `Handoff` is one-way by construction: giving the wheel back would need a
+//! fourth verb over there and a second place where the two processes can disagree about who is
+//! driving, which is the disagreement this whole machine exists to prevent.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -92,28 +88,26 @@ impl std::fmt::Display for WheelError {
 ///
 /// # Why this is not a handover, and has no proposal
 ///
-/// Everything in §4.4 — the proposal, the literal punycode origin, "who asked and how they got
-/// there" — exists because an AGENT chose the destination while carrying a stranger's words in its
-/// context. That is the confused deputy the dialogue is built against. Here the person typed the
-/// address. There is nobody to be confused, so asking them to approve their own request would be
-/// ceremony, and ceremony is what teaches people to click through the dialogues that do matter.
+/// The handover (the proposal, the literal punycode origin, "who asked and how they got there")
+/// exists because an AGENT chose the destination while carrying a stranger's words in its context:
+/// the confused deputy the dialogue is built against. Here the person typed the address, so asking
+/// them to approve their own request would be ceremony, and ceremony teaches people to click through
+/// the dialogues that do matter.
 ///
 /// # Why it exists at all
 ///
-/// Spec §5.2 lets a host into a profile's list only when a person logs in, and until this function
-/// the ONLY way to log in was for the agent to walk into the wall first: it asks, you accept, you
-/// sign in. So a profile could not be prepared, only repaired. Wanting the agent to read your Jira
-/// meant waiting for it to fail at Jira. The list still grows by exactly the same mechanism — the
-/// window records where it went, and `keep` answers yes or no on the way out — so this widens who
-/// may START a session and changes nothing about what a session may GRANT.
+/// A host enters a profile's list only when a person logs in, so a profile could otherwise only be
+/// repaired after the agent failed at a login, never prepared. The list still grows by the same
+/// mechanism (the window records where it went, `keep` answers on the way out): this widens who may
+/// START a session and changes nothing about what a session may GRANT.
 ///
 /// # The presence check is the security control
 ///
 /// Without it this is a route that opens a real window over the profile holding the owner's live
 /// cookies, reachable by anything holding the daemon token — which includes every run. `Requester`
-/// is not enough on its own here: `browser.rs` uses it to decide a PLACEMENT, and being wrong there
-/// costs a throwaway profile. Being wrong here costs a browser nobody is watching, logged in as the
-/// owner. So it refuses rather than degrades.
+/// is not enough: `browser.rs` uses it to decide a PLACEMENT, where being wrong costs a throwaway
+/// profile; here being wrong costs a browser nobody is watching, logged in as the owner. So it
+/// refuses rather than degrades.
 pub async fn open_window(
     state: &AppState,
     project_id: &str,
@@ -126,27 +120,25 @@ pub async fn open_window(
         return Err(WheelError::NoOnePresent);
     }
 
-    // The project's profile, never a throwaway — the same reason `accept` re-places a handover
-    // (§4.5). A login made in a directory that is deleted afterwards is a login nobody keeps, and
-    // this function's whole point is the login.
-    // `.read` and no write list, because this is the PERSON's window: headful, with no fence
-    // attached at all (spec §4.1), so a write grant here would be a field nothing consults. The read
-    // list travels because the sidecar uses it to place the profile, not to police it.
+    // The project's profile, never a throwaway, for the reason `accept` re-places a handover: a
+    // login made in a directory that is deleted afterwards is a login nobody keeps.
+    // `.read` and no write list: this is the PERSON's window, headful with no fence attached, so a
+    // write grant would be a field nothing consults. The read list travels because the sidecar uses
+    // it to place the profile, not to police it.
     let sites = browser::admitted_origins(&state.pool, project_id).await?;
     let placement = Placement::project(project_id, sites.read);
 
     let now = chrono::Utc::now().to_rfc3339();
     let row_id = browser::insert_person_window(&state.pool, project_id, url, &now).await?;
 
-    // An empty session id, and the sidecar already understands it: `pool.TakeWheel` guards its
-    // "close the agent's browser first" step behind `req.Session != ""`, so with nothing to displace
-    // it goes straight to opening a headful browser on the profile. Nothing was added there for this.
+    // An empty session id: `pool.TakeWheel` guards its "close the agent's browser first" step behind
+    // `req.Session != ""`, so with nothing to displace it goes straight to opening a headful browser
+    // on the profile.
     let wheel = match state.browser.client.take_wheel("", url, &placement).await {
         Ok(wheel) => wheel,
         Err(error) => {
-            // Spec §4.4a's shape, for the same reason: a launch that failed is reported as a failed
-            // delivery rather than cleaned away, so the person sees that their window did not open
-            // instead of a click that did nothing.
+            // A failed launch is reported as a failed delivery rather than cleaned away, so the
+            // person sees that their window did not open instead of a click that did nothing.
             let _ = browser::set_mode(
                 &state.pool,
                 &state.browser.modes,
@@ -170,8 +162,7 @@ pub struct WithAgent {
     pub chat_id: String,
 }
 
-/// A person opens a window WITH the agent, from the shell's Web page (spec
-/// browser-com-painel-pela-pagina-web §3).
+/// A person opens a window WITH the agent, from the shell's Web page.
 ///
 /// Not `open_window` with a flag: that one is the person's own unfenced window, and this one is the
 /// agent's visible session — fenced, on the project's profile with its write grants, the agent at
@@ -239,12 +230,11 @@ pub async fn open_window_with_agent(
     Ok(WithAgent { session, chat_id })
 }
 
-/// The agent asks for the wheel (spec §4.4 rule 3).
+/// The agent asks for the wheel.
 ///
-/// The order is the whole of rule 1. The state moves here FIRST and the sidecar is told second,
-/// because this side is the authority on who is driving: if the sidecar call fails, the agent is
-/// already being refused by this record, which is the safe direction. Told-then-recorded would leave
-/// the opposite window.
+/// The order is the whole of rule 1: the state moves here FIRST and the sidecar is told second,
+/// because this side is the authority on who is driving. If the sidecar call fails, the agent is
+/// already refused by this record (the safe direction); told-then-recorded leaves the opposite window.
 pub async fn request(state: &AppState, session_id: i64, reason: &str) -> Result<i64, WheelError> {
     if !state.browser.enabled {
         return Err(WheelError::Disabled);
@@ -290,8 +280,8 @@ pub async fn request(state: &AppState, session_id: i64, reason: &str) -> Result<
             session_id,
             requested_url: &row.requested_url,
             final_url: &landed,
-            // The complete, literal origin — punycode as stored, never prettified. Spec §5.2
-            // measure 1: `xn--exemp1o-...` IS the information, and hiding it is the attack.
+            // The complete, literal origin — punycode as stored, never prettified.
+            // `xn--exemp1o-...` IS the information, and hiding it is the attack.
             origin: &browser_policy::origin_of(&landed).unwrap_or_else(|| landed.clone()),
             reasoning: reason,
         },
@@ -310,11 +300,11 @@ pub async fn request(state: &AppState, session_id: i64, reason: &str) -> Result<
     Ok(proposal)
 }
 
-/// The person accepted. Close the agent's browser, open theirs (spec §4.2).
+/// The person accepted. Close the agent's browser, open theirs.
 ///
-/// `accept` is called with the proposal ALREADY transitioned to approved — that transition is the
-/// atomic write of rule 1, and it belongs to the caller so that the same compare-and-set that decides
-/// who won a concurrent approve is the one that hands over the wheel.
+/// Called with the proposal ALREADY transitioned to approved: that transition is the atomic write of
+/// rule 1, and it belongs to the caller so the compare-and-set that decides who won a concurrent
+/// approve is the one that hands over the wheel.
 ///
 /// This is the seat-less form the tests use; production goes through `accept_with_seat`.
 #[cfg(any(test, feature = "testkit"))]
@@ -330,17 +320,17 @@ pub async fn accept(state: &AppState, session_id: i64) -> Result<SessionRow, Whe
 pub enum SeatChoice {
     Shell,
     Window,
-    /// The chat panel of a visible browser window (spec browser-com-painel §4.1): no second window
-    /// and no nonce. A headless session is promoted into a visible one first.
+    /// The chat panel of a visible browser window: no second window and no nonce. A headless
+    /// session is promoted into a visible one first.
     Panel,
 }
 
-/// The approval with the seat spelled out (spec browser-volante §4.1).
+/// The approval with the seat spelled out.
 ///
-/// The shell seat is on offer when the row is `shell_eligible`; with no explicit choice it is what
-/// the approval picks, and otherwise the person gets a real window as before. An explicit shell
-/// choice that is not on offer is refused rather than silently turned into a window. The second
-/// element is the `seat_nonce` and is `Some` only for the shell seat.
+/// The shell seat is on offer when the row is `shell_eligible`. With no explicit choice the approval
+/// picks the shell seat when it is on offer and a real window otherwise. An explicit shell choice
+/// that is not on offer is refused rather than silently turned into a window. The second element is
+/// the `seat_nonce`, `Some` only for the shell seat.
 pub async fn accept_with_seat(
     state: &AppState,
     session_id: i64,
@@ -366,11 +356,9 @@ pub async fn accept_with_seat(
     };
 
     // A headless session is promoted into a fenced window in the project's profile, and that fence
-    // refuses to start on a project with no site at all. The person's own window is then the seat:
-    // it is where a first login is made and can be kept (spec browser-com-painel-pela-pagina-web
-    // §3.6).
-    // A session opened for no project has no profile to promote into at all, so it gets the window
-    // too, on its own throwaway.
+    // refuses to start on a project with no site at all; then the person's own window is the seat,
+    // since it is where a first login is made and can be kept. A session opened for no project has
+    // no profile to promote into, so it also gets the window, on its own throwaway.
     let seat = if seat == SeatChoice::Panel && !row.visible {
         let promotable = match row.project_id.as_deref() {
             Some(project) => !browser::admitted_origins(&state.pool, project)
@@ -390,8 +378,7 @@ pub async fn accept_with_seat(
 
     if seat == SeatChoice::Shell {
         // Same browser, no new Chrome: the row moves first, then the sidecar is told the person's
-        // stretch begins. A failure here is a failed delivery (spec §4.4a), never a return to the
-        // agent.
+        // stretch begins. A failure here is a failed delivery, never a return to the agent.
         if !browser::set_mode_seat(
             &state.pool,
             &state.browser.modes,
@@ -430,10 +417,9 @@ pub async fn accept_with_seat(
         return Ok((row, Some(nonce)));
     }
 
-    // Spec §4.5: the destination is the PROJECT's profile, never the throwaway the agent was in.
-    // A login made in a profile that is deleted with the run is a login nobody keeps, and the
-    // proposal outlives the run, so it would point at a directory that no longer exists. A session
-    // opened for no project has no such profile and stays on its throwaway.
+    // The destination is the PROJECT's profile, never the throwaway the agent was in: a login made in
+    // a profile deleted with the run is a login nobody keeps, and the proposal outlives the run. A
+    // session opened for no project has no such profile and stays on its throwaway.
     let placement = seat_placement(&state.pool, &row).await?;
     let url = landing(&row);
 
@@ -445,9 +431,8 @@ pub async fn accept_with_seat(
     {
         Ok(wheel) => wheel,
         Err(error) => {
-            // Spec §4.4a. It does NOT go back to the agent: the agent does not recover the wheel
-            // because a launch of ours failed. The proposal is updated so the person can see why and
-            // decide whether to try again.
+            // It does NOT go back to the agent: a launch of ours failing does not hand it the wheel.
+            // The proposal is updated so the person can see why and decide whether to retry.
             let _ = browser::set_mode(
                 &state.pool,
                 &state.browser.modes,
@@ -468,9 +453,9 @@ pub async fn accept_with_seat(
         }
     };
 
-    // Spec §4.1 allows one browser per profile, so the handover took down whatever else was running
-    // in it. Those rows are closed here rather than left to the sweeper: a row saying "open" about a
-    // browser that has been stopped is a row the UI would offer to hand over a second time.
+    // One browser per profile, so the handover took down whatever else ran in it. Those rows are
+    // closed here rather than left to the sweeper: a row saying "open" about a stopped browser is one
+    // the UI would offer to hand over a second time.
     let now = chrono::Utc::now().to_rfc3339();
     // A throwaway seat (a no-project session) takes over its own profile, so the session itself may
     // be among the displaced; it is the one row that must stay open.
@@ -503,12 +488,12 @@ pub async fn accept_with_seat(
     Ok((live(&state.pool, session_id).await?, None))
 }
 
-/// The panel seat (spec browser-com-painel §4.1). A visible session keeps its browser and the person
-/// is begun on it; a headless one is promoted first — closed over there and opened again visible in
-/// the project's profile, the same row following it. The seat is the window, so there is no nonce.
+/// The panel seat. A visible session keeps its browser and the person's stretch begins on it; a
+/// headless one is promoted first — closed over there and opened again visible in the project's
+/// profile, the same row following it. The seat is the window, so there is no nonce.
 ///
-/// A failure at either step is a failed delivery (spec §4.4a), never a return to the agent, with the
-/// reason noted on the proposal so the person can see why.
+/// A failure at either step is a failed delivery, never a return to the agent, with the reason noted
+/// on the proposal.
 async fn accept_for_panel(
     state: &AppState,
     row: &SessionRow,
@@ -622,8 +607,7 @@ pub async fn to_window(state: &AppState, session_id: i64) -> Result<SessionRow, 
         Ok(wheel) => wheel,
         Err(error) => {
             // The person had the session, so the headless browser is unfenced: ask the sidecar to
-            // end the person's stretch before the row is marked failed. Best effort; the error
-            // carries no session content.
+            // end the person's stretch before the row is marked failed. Best effort.
             if let Err(end_error) = state.browser.client.end_person(&row.sidecar_id).await {
                 tracing::warn!(error = %end_error, "could not end the person stretch after a failed window");
             }
@@ -677,9 +661,8 @@ pub async fn refuse(state: &AppState, session_id: i64) -> Result<(), WheelError>
 
 /// The person gives the wheel back. The window closes and the chain comes home.
 ///
-/// Nothing is granted here. What comes back is a list of candidates to be shown, and the granting is
-/// a separate answer to a separate question — spec §5.2 is explicit that the concession happens at
-/// the return and covers the whole set, so the person has to see the set first.
+/// Nothing is granted here. What comes back is a list of candidates to be shown; granting is a
+/// separate answer (`keep`) that covers the whole set, so the person has to see the set first.
 ///
 /// `to` says where the session goes. `Some("agent")` from the shell seat hands it back to the run
 /// that opened it, but only once the sidecar has confirmed the fence is restored; anything else
@@ -697,7 +680,7 @@ pub async fn give_back(
         )));
     }
     if row.visible {
-        // The browser panel's session: the HTTP route carries no note (spec browser-com-painel §4.2).
+        // The browser panel's session: the HTTP route carries no note.
         return crate::browser::panel::give_back_from_panel(state, &row, None)
             .await
             .map(|()| Vec::new());
@@ -798,23 +781,21 @@ async fn give_back_from_shell(
     Ok(chain)
 }
 
-/// The person's answer to "keep these?" — the only way `browser_sites` grows (spec §5.2, §5.3a).
+/// The person's answer to "keep these?" — the only way `browser_sites` grows.
 ///
 /// It names no host. It answers yes or no to a chain recorded by a browser under the person's own
 /// hands, which is why there is no `POST /browser/grant`: a route that took hosts would be a route
-/// the confused deputy of §5.2 could aim, and this one has nothing to aim.
+/// a confused deputy could aim, and this one has nothing to aim.
 ///
 /// # Two answers, because reading and writing are two permissions
 ///
-/// `writable` is the second half of the same question, asked at the same moment and about the same
-/// chain: may an agent also SUBMIT FORMS where this login landed. It is a separate field rather than
-/// a wider `keep` because the two are wanted in different combinations — read the Jira and open no
-/// tickets, read the inbox and answer nothing — and it applies only to the destination, never to the
-/// identity providers the login passed through (see [`browser::grant`], where that is decided).
+/// `writable` is the second half of the same question about the same chain: may an agent also
+/// SUBMIT FORMS where this login landed. It is separate from `keep` because the two are wanted in
+/// different combinations (read the Jira and open no tickets), and it applies only to the
+/// destination, never to the identity providers the login passed through (see [`browser::grant`]).
 ///
-/// `writable` without `keep` grants nothing at all: there is no writing to a site the profile may
-/// not load. The combination is not rejected, because there is nothing to reject — the early return
-/// below never reaches the grant.
+/// `writable` without `keep` grants nothing: there is no writing to a site the profile may not load.
+/// The combination is not rejected; the early return below never reaches the grant.
 pub async fn keep(
     state: &AppState,
     session_id: i64,
@@ -844,8 +825,8 @@ pub async fn keep(
 }
 
 /// Where the person's seat runs. A project session goes to the project's profile with the sites it
-/// admits (spec §4.5); a session opened for no project has no profile to keep a login in, so it
-/// stays on its own throwaway — never a project placement named after an empty id.
+/// admits; a session opened for no project has no profile to keep a login in, so it stays on its
+/// own throwaway — never a project placement named after an empty id.
 async fn seat_placement(pool: &SqlitePool, row: &SessionRow) -> Result<Placement, WheelError> {
     match row.project_id.as_deref() {
         Some(project) => {
@@ -940,8 +921,7 @@ pub struct WindowBody {
     pub project_id: String,
     pub url: String,
     /// Open the agent's visible session with its panel, owned by a new conversation, instead of
-    /// the person's own window (spec browser-com-painel-pela-pagina-web). Off by default, so an
-    /// older caller gets exactly the window it always got.
+    /// the person's own window. Off by default, so a caller that omits it gets the person's window.
     #[serde(default)]
     pub agent: bool,
 }
@@ -1087,8 +1067,8 @@ mod tests {
 
     /// A sidecar that answers the driver's verbs and the two wheel ones, and records every call.
     ///
-    /// It answers `/wheel/return` with a chain the test chooses, because the chain is the only thing
-    /// a handover produces that outlives it — everything else here is a window that closes.
+    /// It answers `/wheel/return` with a chain the test chooses: the chain is the only thing a
+    /// handover produces that outlives it.
     async fn stub_sidecar(
         chain: Vec<&'static str>,
         take_fails: bool,
@@ -1289,21 +1269,16 @@ mod tests {
         row.id
     }
 
-    /// The daemon-side guard on the READ verbs, and the reason it has to be on this side at all.
+    /// The daemon-side guard on the READ verbs: every verb (`post_act`, `post_look`, `post_snapshot`,
+    /// `post_screenshot`) must refuse once the session is not the agent's.
     ///
-    /// **Found by driving a live daemon, not by this suite.** A session was handed off and then
-    /// asked for a snapshot, and it answered — with the page. `post_act` and `post_look` refuse once
-    /// the session is not the agent's; `post_snapshot` and `post_screenshot` did not.
+    /// The sidecar's `Human` driver also refuses them, but that is the second layer and its comment
+    /// says the núcleo "already refuses them from its own record". A first layer that is only
+    /// believed in cannot do its job, which is to hold when the two processes DISAGREE about who is
+    /// driving (the state a crash between the request and the handover produces).
     ///
-    /// Nothing was exploitable, and that is the part worth keeping. The sidecar's `Human` driver
-    /// refuses all three, so the second layer held. But its comment says the núcleo "already refuses
-    /// them from its own record (spec §4.4 rule 1), so this is the second layer" — and the núcleo
-    /// refused two of the three. A first layer that is only believed in cannot do the job it exists
-    /// for, which `post_act` states exactly: it holds when the two processes DISAGREE about who is
-    /// driving, the state a crash between the request and the handover produces.
-    ///
-    /// A tree is not pixels, and that is not a defence. A login form's accessibility tree names the
-    /// fields and carries their values.
+    /// A snapshot tree is not pixels, and that is not a defence: a login form's accessibility tree
+    /// names the fields and carries their values.
     #[tokio::test]
     async fn the_read_verbs_leave_the_agent_with_the_session() {
         // Spelled out rather than defaulted: `SessionBody` has no `Default`, and giving it one
@@ -1358,7 +1333,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec §4.4 rule 3, and the first half of rule 1. Asking raises a proposal — the daemon runs
+    /// Asking raises a proposal — the daemon runs
     /// without a shell, so the request has to survive the window being closed — and the session
     /// leaves the agent's hands in the same breath.
     #[tokio::test]
@@ -1386,7 +1361,7 @@ mod tests {
         assert_eq!(raised.project_id.as_deref(), Some("acme"));
         assert_eq!(raised.run_id, Some(7));
 
-        // Spec §5.2 measure 1: the dialogue is given the complete, literal origin — with its port,
+        // The dialogue is given the complete, literal origin — with its port,
         // in the punycode form the policy stores. Prettifying it is the attack.
         let input: serde_json::Value =
             serde_json::from_str(raised.tool_input.as_deref().unwrap()).unwrap();
@@ -1404,9 +1379,8 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec §4.5 and §4.2 together, which is the whole point of the handover: the agent was in a
-    /// throwaway, and the person is sent to the PROJECT's profile — the one that is not deleted with
-    /// the run, and therefore the only one where a login is worth making.
+    /// The agent was in a throwaway, and the person is sent to the PROJECT's profile: the one not
+    /// deleted with the run, so the only one where a login is worth making.
     #[tokio::test]
     async fn accepting_opens_the_project_profile_and_not_the_throwaway() {
         let (db, state, _) = wheeled(vec![], false).await;
@@ -1430,7 +1404,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec §4.4a. The window does not open, and the wheel does NOT go back to the agent — a failure
+    /// The window does not open, and the wheel does NOT go back to the agent — a failure
     /// of ours is not a reason to let it drive again. The proposal carries the reason, so the person
     /// can retry or give up.
     #[tokio::test]
@@ -1465,7 +1439,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec §5.2 and §5.3a, end to end: the wheel comes back with the chain, and NOTHING is granted
+    /// End to end: the wheel comes back with the chain, and NOTHING is granted
     /// until a person answers. The two steps are separate because the person has to see the set
     /// before agreeing to it.
     #[tokio::test]
@@ -1547,10 +1521,8 @@ mod tests {
 
     /// Saying no to the chain while ticking the write box grants nothing at all.
     ///
-    /// Not rejected, because there is nothing to reject: there is no writing to a site the profile
-    /// may not even load, and the early return in `keep` never reaches the grant. Asserted rather
-    /// than reasoned about, because "impossible by construction" is a claim that has to be true of
-    /// the code and not only of the paragraph describing it.
+    /// Not rejected, because there is nothing to reject: the early return in `keep` never reaches the
+    /// grant. Asserted rather than reasoned about, so "impossible by construction" holds of the code.
     #[tokio::test]
     async fn ticking_the_write_box_while_keeping_nothing_grants_nothing() {
         let (db, state, _) = wheeled(vec!["https://jira.example.org/login"], false).await;
@@ -1633,11 +1605,9 @@ mod tests {
 
     /// A person opens a window with no agent involved, and it arrives ready to be given back.
     ///
-    /// The assertions to care about are the two that say what this is NOT. No proposal is raised —
-    /// the §4.4 dialogue defends against an agent having chosen the destination, and asking somebody
-    /// to approve an address they just typed is the ceremony that teaches people to click through
-    /// the dialogues that matter. And the profile is the project's, never a throwaway, because the
-    /// whole point of this door is a login that outlives the session.
+    /// The two assertions that say what this is NOT: no proposal is raised (the handover dialogue
+    /// defends against an agent having chosen the destination), and the profile is the project's,
+    /// never a throwaway, because this door exists for a login that outlives the session.
     #[tokio::test]
     async fn a_person_opens_a_window_with_no_agent_and_no_proposal() {
         let (db, state, seen) = wheeled(vec![], false).await;
@@ -1675,10 +1645,10 @@ mod tests {
 
     /// Nobody at the machine gets no window, and gets no row either.
     ///
-    /// This is the security half of `open_window`. Without the check it is a route that opens a real
-    /// browser over the profile holding the owner's live cookies, and every run holds the token that
-    /// would reach it. The second assertion matters as much as the first: a refusal that still wrote
-    /// a row would leave the sessions list advertising a browser to hand over.
+    /// The security half of `open_window`: without the check it opens a real browser over the profile
+    /// holding the owner's live cookies, and every run holds the token that would reach it. The
+    /// no-row assertion matters as much: a refusal that wrote a row would leave the sessions list
+    /// advertising a browser to hand over.
     #[tokio::test]
     async fn nobody_present_gets_no_window() {
         let (db, state, seen) = wheeled(vec![], false).await;
@@ -1701,13 +1671,12 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec browser-com-painel-pela-pagina-web §3.1: the Web page's "Open with agent" makes a new
+    /// The Web page's "Open with agent" makes a new
     /// conversation in the project and a visible session it owns, with the agent at the wheel.
     ///
-    /// The run is `None` and stays `None` — no turn has happened yet, and none is started: the
-    /// person's first panel message is what wakes the agent. So the owner has to come from
-    /// `owner_chat_id`, and the conversation has to be pointed at the project's folder for its turns
-    /// to run there.
+    /// The run is `None` and stays `None`: no turn is started, the person's first panel message wakes
+    /// the agent. So the owner comes from `owner_chat_id`, and the conversation has to be pointed at
+    /// the project's folder for its turns to run there.
     #[tokio::test]
     async fn a_person_opens_a_window_with_the_agent_owned_by_a_new_chat() {
         let (db, state, seen) = wheeled(vec![], false).await;
@@ -1733,15 +1702,11 @@ mod tests {
             .expect("the window opens with an agent");
 
         let row = &opened.session;
-        assert_eq!(
-            row.mode,
-            mode::AGENT,
-            "the agent starts at the wheel (§3.1 step 2)"
-        );
+        assert_eq!(row.mode, mode::AGENT, "the agent starts at the wheel");
         assert!(row.visible, "a window the person can see, with the panel");
         assert_eq!(
             row.profile_kind, "ephemeral",
-            "the project has no site yet, so the policy's throwaway (§3.6)"
+            "the project has no site yet, so the policy's throwaway"
         );
         assert_eq!(row.run_id, None, "no turn has run yet");
         assert_eq!(row.owner_chat_id.as_deref(), Some(opened.chat_id.as_str()));
@@ -1838,7 +1803,7 @@ mod tests {
     }
 
     /// The route refuses a control-token holder that carries a run id — for the old window and the
-    /// new one alike (§3.2 "Portões"). A run's own key is already refused by auth before this.
+    /// new one alike. A run's own key is already refused by auth before this.
     #[tokio::test]
     async fn the_window_route_refuses_a_run_with_or_without_the_agent() {
         let (db, state, seen) = wheeled(vec![], false).await;
@@ -1913,7 +1878,7 @@ mod tests {
 
     /// The sidecar cannot open (down, or its profile is taken): the row closes `open-failed`, the
     /// caller gets the error, and the empty conversation stays — undoing it is one more step that
-    /// can fail (spec §3.2).
+    /// can fail.
     #[tokio::test]
     async fn a_sidecar_that_cannot_open_closes_the_row_and_leaves_an_empty_chat() {
         let (db, mut state, _seen) = wheeled(vec![], false).await;
@@ -2289,7 +2254,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec 4.1: a lone project-profile session is offered the shell seat, and with no explicit
+    /// A lone project-profile session is offered the shell seat, and with no explicit
     /// choice the shell is what the approval picks. No second Chrome is launched for it.
     #[tokio::test]
     async fn volante_approval_on_the_project_profile_goes_shell_with_a_nonce() {
@@ -2314,7 +2279,7 @@ mod tests {
         db.close().await;
     }
 
-    /// A throwaway cannot be driven from the shell, so the default is today's real window.
+    /// A throwaway cannot be driven from the shell, so the default is a real window.
     #[tokio::test]
     async fn volante_approval_on_a_throwaway_goes_window() {
         let (db, state, seen) = wheeled(vec![], false).await;
@@ -2454,8 +2419,8 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec 4.4a for the shell seat: when the person's stretch cannot begin it is a failed
-    /// delivery, never a return to the agent.
+    /// Shell seat: if the person's stretch cannot begin, the result is a failed delivery, never a
+    /// return to the agent.
     #[tokio::test]
     async fn volante_shell_approval_with_failed_begin_person_is_delivery_failed() {
         let (db, state, _) = wheeled_with(vec![], false, true).await;
@@ -2691,11 +2656,11 @@ mod tests {
         }
     }
 
-    /// `to=close`, an absent `to`, and the window seat all keep today's behaviour: the chain comes
+    /// `to=close`, an absent `to`, and the window seat all behave as a plain return: the chain comes
     /// home and the row closes as `wheel-returned`. A shell seat gets its chain from `/person/end`.
     #[tokio::test]
     async fn volante_return_close_or_absent_keeps_todays_behaviour() {
-        // Window seat, no `to`: the sidecar's wheel return, as before.
+        // Window seat, no `to`: the sidecar's wheel return.
         let (db, state, seen) = wheeled(vec!["https://jira.example.org/login"], false).await;
         let id = volante_row(&state, "project", mode::HUMAN, Some("window")).await;
         let chain = give_back(&state, id, None).await.expect("return");
@@ -2879,7 +2844,7 @@ mod tests {
         db.close().await;
     }
 
-    // ---- the browser panel's seat (spec browser-com-painel, P8) -------------------------------
+    // ---- the browser panel's seat -------------------------------
 
     /// A conversation, unarchived, with no directory of its own.
     async fn panel_chat(state: &AppState, chat_id: &str) {
@@ -3109,8 +3074,7 @@ mod tests {
 
     /// A project with no site yet has no fenced browser to promote into: the fence of its profile
     /// would admit nothing and refuse to start. The panel seat then hands over the person's own
-    /// window in the project's profile, which is where a first login is made and can be kept
-    /// (spec browser-com-painel-pela-pagina-web §3.6).
+    /// window in the project's profile, which is where a first login is made and can be kept.
     #[tokio::test]
     async fn the_panel_seat_without_any_site_hands_over_the_persons_window() {
         let (db, state, seen) = wheeled(vec![], false).await;

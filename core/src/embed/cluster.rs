@@ -1,4 +1,4 @@
-//! One deterministic grouping shared by the generalisation pass and the themes, spec B12; each passes the
+//! One deterministic grouping shared by the generalisation pass and the themes; each passes the
 //! threshold of its embedding model (`embed::Thresholds`).
 use super::cosine;
 

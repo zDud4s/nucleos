@@ -7,21 +7,21 @@ import (
 	"nucleoschannelkit/contract"
 )
 
-// Outbox queue constants (spec section 6.1, decisions D-B6 and D-B9).
+// Outbox queue constants.
 const (
 	// LeaseTTL is how long a delivery stays leased without a renew.
 	LeaseTTL = 60 * time.Second
 	// ImmediateTTL is how long an immediate-lane action lives before it expires.
 	ImmediateTTL = 60 * time.Second
 	// MaxAttempts is the delivery count after which an action that did not end
-	// in an ok ack becomes failed (Q6).
+	// in an ok ack becomes failed.
 	MaxAttempts = 10
 )
 
 // State is the persisted state of one outbox entry.
 type State string
 
-// The four states of the spec.
+// The four states of an entry.
 const (
 	StatePending State = "pending"
 	StateLeased  State = "leased"
@@ -60,7 +60,7 @@ type entry struct {
 
 // queue is the pure outbox structure of the fake core: no HTTP, no goroutines,
 // the clock is passed in. It is not safe for concurrent use; the caller (the
-// Core, in B28b) serializes access under its own mutex.
+// Core) serializes access under its own mutex.
 type queue struct {
 	now     func() time.Time // stamps CreatedAt of an enqueued action
 	next    uint64
@@ -108,7 +108,7 @@ func (q *queue) Get(id uint64) (entry, bool) {
 // Take expires what is due to expire, then delivers: every due immediate action,
 // and for each conversation at most its oldest unfinished ordered action, if that
 // one is pending and due. A delivered entry becomes leased for LeaseTTL and its
-// attempts rises by one (D-B9). A conversation whose oldest unfinished action is
+// attempts rises by one. A conversation whose oldest unfinished action is
 // leased with a live lease, or pending with a future due_at (retry blocking),
 // yields nothing. Typing hints come last, with Ephemeral set, and are dropped.
 func (q *queue) Take(now time.Time) []entry {

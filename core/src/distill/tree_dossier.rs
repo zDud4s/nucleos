@@ -1,4 +1,4 @@
-//! The dossier of a finished tree (spec 2026-11-16-memoria-agentes-captura, F3): the blocks the
+//! The dossier of a finished tree: the blocks the
 //! gatherer reads, cut by priority and clipped per block, with every text scrubbed.
 
 use super::{DOSSIER_CEILING, clip_head, scrub};

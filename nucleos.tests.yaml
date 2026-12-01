@@ -59,6 +59,8 @@ tests:
         - scripts/comment_history.py
         - scripts/comment-history-baseline.json
         - scripts/test-comment-history.py
+        - scripts/comment_only_diff.py
+        - scripts/test_comment_only_diff.py
         - scripts/test-conductor-hook.py
         - scripts/test-agent-model-hook.py
         - scripts/test-generated-context-hook.py

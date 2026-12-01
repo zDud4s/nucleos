@@ -1,4 +1,4 @@
-//! One repository per assistant chat per project (sandbox plan D4/D13, Phase 2d).
+//! One repository per assistant chat per project.
 //!
 //! A project chat works in `<root>/<project>/<chat>`, a unit repo made on demand at the first
 //! turn that needs it. The chat's config dir and transcripts live elsewhere

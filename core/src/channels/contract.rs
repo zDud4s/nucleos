@@ -1,4 +1,4 @@
-//! Channel contract types (Anexo D, D.3): serde shapes and pure helpers, no I/O.
+//! Channel contract types: serde shapes and pure helpers, no I/O.
 //!
 //! `ref` is a reserved word in Rust, so the field is `reference` with `#[serde(rename = "ref")]`.
 //! The strict decode layer (`decode`, `Shape`, `ErrorCode`, ...) lives in `contract/decode.rs`.
@@ -44,7 +44,7 @@ pub const CONTRACT_VERSION: &str = "1.2.0";
 /// The largest `retry_after_ms` an adapter may report (24 h). Shared with the adapter kit.
 pub const MAX_RETRY_AFTER_MS: u64 = 86_400_000;
 
-/// `[a-z][a-z0-9-]{0,31}` (§4). Starts with a letter so it can never be read as a run id.
+/// `[a-z][a-z0-9-]{0,31}`. Starts with a letter so it can never be read as a run id.
 pub fn valid_channel_id(id: &str) -> bool {
     let b = id.as_bytes();
     if b.is_empty() || b.len() > 32 || !b[0].is_ascii_lowercase() {
@@ -74,8 +74,8 @@ fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-/// Compatible = same MAJOR and the adapter's MINOR <= the núcleo's MINOR (Anexo C, T1; fixture
-/// `compat-newer-minor` expects `false`). Anything else is the 409 `contract_version` of §5.1.
+/// Compatible = same MAJOR and the adapter's MINOR <= the núcleo's MINOR (fixture
+/// `compat-newer-minor` expects `false`). Anything else is the 409 `contract_version`.
 /// PATCH is ignored; a version that is not `d.d.d` is incompatible.
 pub fn compatible(adapter_contract: &str) -> bool {
     let (Some((a_major, a_minor, _)), Some((c_major, c_minor, _))) = (
@@ -88,14 +88,14 @@ pub fn compatible(adapter_contract: &str) -> bool {
 }
 
 /// A `sender_ref` / `conversation_ref` / `message_ref` the núcleo accepts: not empty and at most
-/// 128 bytes. Anything else is `malformed_ref` (Anexo E, E.1). This is the limit of the
+/// 128 bytes. Anything else is `malformed_ref`. This is the limit of the
 /// MANAGEMENT routes; the refs inside an inbound EVENT (`event_id`, `ref`, `parent`, `message_ref`,
-/// `action_ref`) are 1-256 bytes (Anexo C, T7) and are checked by `decode`/`Shape`, not here.
+/// `action_ref`) are 1-256 bytes and are checked by `decode`/`Shape`, not here.
 pub fn valid_ref(reference: &str) -> bool {
     !reference.is_empty() && reference.len() <= 128
 }
 
-/// The named refusals of the management routes (Anexo E, E.1); the wire name is the
+/// The named refusals of the management routes; the wire name is the
 /// `{"refusal": "<name>", "detail": "<sentence>"}` the shell switches on. `detail` is English prose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -133,7 +133,7 @@ impl ManagementRefusal {
     }
 }
 
-/// A conversation as the núcleo stores it: `"<channel>:<ref>"` (§4). The channel is the
+/// A conversation as the núcleo stores it: `"<channel>:<ref>"`. The channel is the
 /// manifest's `&'static str`, so the key is cheap to copy around and can only name a compiled kind.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConversationKey {
@@ -167,7 +167,7 @@ impl ConversationKey {
     }
 }
 
-// ---- §5.1 hello ---------------------------------------------------------------------------
+// ---- hello --------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Hello {
@@ -178,7 +178,7 @@ pub struct Hello {
 }
 
 // No derived `Default`: a derive would give `max_text` 0. The fallback is built by hand with 4096
-// (D.4.3) and `registry::capabilities` uses it.
+// and `registry::capabilities` uses it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     #[serde(default)]
@@ -226,7 +226,7 @@ pub struct HelloReply {
     pub contract_version: &'static str,
 }
 
-// ---- §5.3 events --------------------------------------------------------------------------
+// ---- events -------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InboundEvent {
@@ -317,7 +317,7 @@ pub struct InAction {
     pub token: String,
 }
 
-/// The three answers of §5.3. `IntoResponse` gives 202/200/202 with the JSON bodies of the spec.
+/// The three answers to an event. `IntoResponse` gives 202/200/202 with their JSON bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngestReply {
     Accepted,
@@ -336,14 +336,14 @@ impl IntoResponse for IngestReply {
     }
 }
 
-// ---- §5.2 media ---------------------------------------------------------------------------
+// ---- media --------------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 pub struct MediaCreated {
     pub media_id: String,
 }
 
-// ---- §6.1 outbox --------------------------------------------------------------------------
+// ---- outbox -------------------------------------------------------------------------------
 
 #[derive(Debug, Default, Serialize)]
 pub struct OutboxPoll {
@@ -362,7 +362,7 @@ pub struct LeasedAction {
 }
 
 /// `id` is the `channel_outbox.id`; `reply_to` / `target` are núcleo ids, with the platform refs
-/// joined in by the outbox so the adapter never keeps a map of its own (§6.1).
+/// joined in by the outbox so the adapter never keeps a map of its own.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutAction {
@@ -399,7 +399,7 @@ pub enum OutAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutPart {
-    /// Neutral markdown (§6.4).
+    /// Neutral markdown.
     Text {
         text: String,
     },
@@ -423,8 +423,7 @@ pub struct Button {
     pub token: String,
 }
 
-// The decode layer (`decode`, `Shape`, `ErrorCode`, `ContractError`, `ErrorResponse`)
-// uses its own raw serde types and arrives with D1-D3/FX; nothing above changes.
+// The decode layer (`decode`, `Shape`, ...) uses its own raw serde types.
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -432,7 +431,7 @@ pub enum Ephemeral {
     Typing { conversation: String },
 }
 
-// ---- §6.2 ack -----------------------------------------------------------------------------
+// ---- ack ----------------------------------------------------------------------------------
 
 /// An `ok` ack without `platform_refs` settles `done` with an empty list.
 #[derive(Debug, Clone, Deserialize)]

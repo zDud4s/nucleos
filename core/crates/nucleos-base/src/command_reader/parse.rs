@@ -15,14 +15,12 @@
 //! rejects, and anything nested deeper than the limits below. A caller that receives `Unreadable`
 //! keeps whatever answer it gives to a line it does not understand.
 //!
-//! **Strings, not words, are what the classifier consumes.** The classifier judges a command as
-//! text, and every verdict it already gives depends on that text. So each [`SimpleCommand`]
-//! carries `text` — the command exactly as `read` would have cut it, with each substitution
-//! replaced by [`SUBSTITUTION_PLACEHOLDER`] — and the structured `words`, `redirects` and
-//! `assignments` beside it for the callers (the judge guards) that want them. The placeholder is
+//! **Strings, not words, are what the classifier consumes.** It judges a command as text, so each
+//! [`SimpleCommand`] carries `text` (the command exactly as `read` would have cut it, each
+//! substitution replaced by [`SUBSTITUTION_PLACEHOLDER`]) and the structured `words`, `redirects`
+//! and `assignments` beside it for callers (the judge guards) that want them. The placeholder is
 //! `$` followed by a name, deliberately: the shape guards treat a leading `$` in an argument as a
-//! value the shell rewrites into somewhere unknown, so a substituted argument keeps being refused
-//! where the old reader refused the whole line.
+//! value the shell rewrites into somewhere unknown, so a substituted argument is still refused.
 //!
 //! **Positions.** brush-parser counts characters (`SourcePosition.index` is "the 0-based index of
 //! the character"), not bytes; `span` is bytes into the ORIGINAL line, converted per frame. A word
@@ -30,7 +28,7 @@
 //! mismatch (a line continuation inside a word, say) is `Unreadable`, because a wrong slice is a
 //! command the classifier never saw.
 //!
-//! **Variables (spec section 4.4).** A literal assignment is remembered for the later commands of
+//! **Variables.** A literal assignment is remembered for the later commands of
 //! its own scope and nowhere else: a subshell, a pipeline member, a substitution, a branch, a loop
 //! body and the tail of an `&&`/`||` chain each get a clone, and whatever name a conditional
 //! construct changed is FORGOTTEN by the scope that ran it, so a reassignment that may or may not
@@ -177,7 +175,7 @@ pub enum Context {
 
 /// PURE: the simple commands of a POSIX line, or the reason it cannot be read.
 ///
-/// A PowerShell line is not parsed in phase one: its grammar is a second one (backtick escape,
+/// A PowerShell line is not parsed here: its grammar is a second one (backtick escape,
 /// `@'…'@` here-strings, parenthesised arguments) and `read` keeps serving it.
 pub fn parse(command: &str, shell: Shell) -> Parsed {
     if shell != Shell::Posix {
@@ -1270,7 +1268,7 @@ mod tests {
         assert_eq!(by_text(&list, "cat $f").context, Context::LoopBody);
     }
 
-    /// 5. Everything phase one does not model is Unreadable.
+    /// 5. Everything not modelled is Unreadable.
     #[test]
     fn the_forms_phase_one_does_not_model_are_unreadable() {
         let forms = [
@@ -1550,7 +1548,7 @@ mod tests {
         assert!(inner.span.start >= 8 && inner.span.end <= line.len());
     }
 
-    /// 10. PowerShell is not parsed in phase one.
+    /// 10. PowerShell is not parsed here.
     #[test]
     fn a_powershell_line_is_not_parsed() {
         assert_eq!(
@@ -1656,8 +1654,7 @@ mod tests {
             "y=$(cat f); echo ${a[y]}",
             "y=$(cat f); echo ${x:y}",
             "y=`cat f`; echo $((y + 1))",
-            // Moved from "still read" by the tightening that an arithmetic context naming a
-            // variable is refused whatever the variable holds.
+            // An arithmetic context naming a variable is refused whatever the variable holds.
             "for i in 1 2; do echo $((i+1)); done",
             "y=3; echo $((y))",
         ] {
@@ -1698,11 +1695,10 @@ mod tests {
         }
     }
 
-    /// Controller's decision: patching shape by shape does not converge, because bash arithmetic
-    /// evaluates a variable's VALUE recursively (an `a[$(cmd)]` held in it runs `cmd`), and values
-    /// come from substitutions, globs, `read` and the environment. So phase 1 refuses every
-    /// arithmetic context that names a variable; arithmetic over digits and operators only stays
-    /// readable.
+    /// Patching shape by shape does not converge: bash arithmetic evaluates a variable's VALUE
+    /// recursively (an `a[$(cmd)]` held in it runs `cmd`), and values come from substitutions,
+    /// globs, `read` and the environment. So every arithmetic context that names a variable is
+    /// refused; arithmetic over digits and operators only stays readable.
     #[test]
     fn an_arithmetic_context_that_names_a_variable_is_unreadable() {
         for line in [
@@ -1740,7 +1736,7 @@ mod tests {
         }
     }
 
-    /// Review 6 (findings 1-2). Arithmetic, substring offsets and subscripts refuse ANY `$`:
+    /// Arithmetic, substring offsets and subscripts refuse ANY `$`:
     /// a special parameter such as `$-` (`hBc` under `bash -c`) is a name to arithmetic, which
     /// evaluates its value recursively. `test`/`[` with a word that expands (or an unquoted `{`)
     /// is readable only when its operator is fixed: 1 operand, double-quoted; 2 operands with a

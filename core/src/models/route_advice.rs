@@ -1,5 +1,5 @@
 //! The llm-router as an adviser: which model and effort should run the agent the daemon is about to
-//! launch. Plan: `<state_dir>/plans/2026-09-30-router-como-conselheiro.md`.
+//! launch.
 //!
 //! **The daemon decides; the router suggests.** The router never runs anything for us — it answers
 //! one `POST /v1/route` (`router_client.rs`) and the daemon keeps the final word. Its rules travel
@@ -652,7 +652,7 @@ pub fn codex_refusal(shape: RunShape) -> Option<String> {
 
 /// Why Codex cannot take a run that depends on the taint record (a PostToolUse write after each
 /// third-party read), or `None`. Without a PostToolUse hook the taint would never be written, so such
-/// a run is refused rather than run unguarded (owner decision D3).
+/// a run is refused rather than run unguarded.
 pub fn codex_taint_refusal(needs_taint: bool) -> Option<String> {
     use crate::engines::adapters::{ExecutionAdapter, Support};
     let capabilities = crate::engines::adapters::codex::engine::CodexEngine.capabilities();
@@ -681,8 +681,8 @@ const EFFORT_ORDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// The effort ceiling a speed allows the router to advise.
 ///
 /// Owned here rather than read from the workflow's speed table, which the daemon deliberately does
-/// not read (`speed.rs`): this is the router's clamp, and the values are the spec's §2 row for
-/// `reasoning_effort` (`normal` medium, `fast` low, `thorough` high).
+/// not read (`speed.rs`): this is the router's clamp, with the `reasoning_effort` values
+/// (`normal` medium, `fast` low, `thorough` high).
 pub fn effort_ceiling(speed: Speed) -> &'static str {
     match speed {
         Speed::Normal => "medium",
@@ -869,8 +869,8 @@ pub async fn braked_runners(pool: &SqlitePool) -> Vec<RunnerKind> {
         .collect()
 }
 
-/// `runners` minus the engines whose provider pool has no account out of risk right now (design
-/// §8), in `runners`' order. The per-launch filter `resolve` applies, for the launchers that build
+/// `runners` minus the engines whose provider pool has no account out of risk right now, in
+/// `runners`' order. The per-launch filter `resolve` applies, for the launchers that build
 /// their own runner list outside it (`seat_advice`). Empty means "do not route": a caller never asks
 /// the router with it, since an empty list is "any runner" there.
 pub(crate) fn without_headroom(runners: &[RunnerKind]) -> Vec<RunnerKind> {
@@ -998,7 +998,7 @@ async fn resolve_with(
         mode
     };
     let eligible = router.eligible(shape);
-    // Design §8: an engine whose provider pool has no account out of risk is held like a braked
+    // An engine whose provider pool has no account out of risk is held like a braked
     // one, the primary included. Judged now, on every launch, not when the front was built.
     let blocked = without_headroom();
     let braked: Vec<RunnerKind> = braked_runners(pool)
@@ -1443,7 +1443,7 @@ mod tests {
         .unwrap()
     }
 
-    // --- configuration (AC1, AC9) ---
+    // --- configuration ---
 
     #[test]
     fn no_config_file_means_off_and_fronts_nothing() {
@@ -1581,7 +1581,7 @@ mod tests {
         assert!(matches!(turns_rx.recv().await, Some(TurnEvent::Line(line)) if line == "a turn"));
     }
 
-    // --- eligibility (AC6) ---
+    // --- eligibility ---
 
     #[test]
     fn a_classifier_governed_run_is_never_offered_codex() {
@@ -1621,7 +1621,7 @@ mod tests {
         }
     }
 
-    // --- the request (AC3, AC7) ---
+    // --- the request ---
 
     #[test]
     fn the_request_carries_the_daemons_rules_and_nothing_else() {
@@ -1733,7 +1733,7 @@ mod tests {
         assert!(pointing_here.failed.is_empty());
     }
 
-    // --- the answer (AC5) ---
+    // --- the answer ---
 
     #[test]
     fn an_answer_outside_what_was_sent_is_refused() {
@@ -1904,7 +1904,7 @@ mod tests {
         );
     }
 
-    // --- resolve (AC1, AC2, AC4) ---
+    // --- resolve ---
 
     #[tokio::test]
     async fn with_routing_off_nothing_is_asked_and_nothing_written() {
@@ -2166,7 +2166,7 @@ mod tests {
         assert!(Arc::ptr_eq(&resolved.runner, &codex));
     }
 
-    /// AC6 through the whole path: a run the classifier governs is offered its primary only, and
+    /// Through the whole path: a run the classifier governs is offered its primary only, and
     /// a router that names Codex anyway is ignored — in `apply` the run still launches on Claude.
     #[tokio::test]
     async fn apply_never_moves_a_governed_run_to_codex() {
@@ -2417,7 +2417,7 @@ mod tests {
         assert_eq!(failed_label("m", None), "m");
     }
 
-    // --- node launches: restriction, pin, validation deferred (M4 C2) ---
+    // --- node launches: restriction, pin, validation deferred ---
 
     #[test]
     fn a_restriction_intersects_the_eligible_runners() {
@@ -3550,7 +3550,7 @@ mod outcome_tests {
         report_detached(router_at(&slow), "rt_1".into(), Outcome::Pass);
         report_detached(router_at(&dead), "rt_1".into(), Outcome::Error);
         // A second, against a router that takes five: waiting on it could not come in under. It was
-        // 100ms, and a loaded CI runner went over that while spawning two tasks (2026-10-02).
+        // 100ms, and a loaded CI runner went over that while spawning two tasks.
         let elapsed = started.elapsed();
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }

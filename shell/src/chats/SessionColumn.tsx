@@ -63,10 +63,7 @@ import {
 /**
  * One row of the column, from either source.
  *
- * The list used to hold only conversations this app had opened; the ones still living in the editor
- * were behind a "From the editor" button, in a list of their own. Two lists of the same thing is
- * two places to look for a conversation you half remember — so they became one, and what tells them
- * apart is a mark on the row rather than which door you went through.
+ * Chats and editor sessions share one list; what tells them apart is a mark on the row.
  */
 export type ListRow =
   | { kind: "chat"; at: string | null; chat: ChatSummary }
@@ -130,10 +127,8 @@ function rowLabel(row: ChatSummary, live: boolean): string {
 }
 
 /**
- * The conversation's mark: its state, in that state's tone, and nothing else. It used to be filled
- * with a colour of the chat's own, hashed from its id, with the state as a thin ring around it —
- * which made the list a rainbow whose colours meant nothing and hid the one that did. The colour
- * now appears only when there is something to see. Never the accent: see `reserved-cyan.test.ts`.
+ * The conversation's mark: its state, in that state's tone, and nothing else (colour appears only
+ * when there is something to see). Never the accent: see `reserved-cyan.test.ts`.
  */
 export function StateDot({ dot }: { dot: Dot | null }) {
   const className = `chats-dot chats-dot-${dot ?? "none"}`;
@@ -144,8 +139,8 @@ export function StateDot({ dot }: { dot: Dot | null }) {
 const SHOW_EDITOR_KEY = "chats.showEditor";
 
 /**
- * Whether the editor's own sessions are listed, remembered per window. On unless turned off: they
- * were always listed, and a list that shrank on its own would read as sessions gone missing.
+ * Whether the editor's own sessions are listed, remembered per window. On unless turned off, so the
+ * list never shrinks on its own.
  */
 function useShowEditorSessions(): [boolean, (next: boolean) => void] {
   const [show, setShow] = useState(() => {

@@ -24,7 +24,7 @@
 //!
 //! # The rule that keeps this from becoming a drawer
 //!
-//! §4.6 is anxious about exactly one failure, and it is the one every dashboard reaches: a row of
+//! The design is anxious about exactly one failure, and it is the one every dashboard reaches: a row of
 //! buttons at the foot of the page with no owner. Two rules keep it away. Commands that act on a
 //! *thing* live in that thing — reviewing a run is an action about that slot, and it is drawn
 //! inside the slot. And of what is left, **the bar shows the gates and the palette holds the rest**:
@@ -33,7 +33,7 @@
 //!
 //! # The overlay
 //!
-//! §8: the workflow declares, the project overrides — the same shape already used for models and
+//! The workflow declares, the project overrides — the same shape already used for models and
 //! for nodes, so one concept rather than two. [`resolve`] is that rule and it is testable now; the
 //! library that installs a workflow's commands is a later slice and plugs in as ROWS.
 
