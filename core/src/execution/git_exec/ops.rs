@@ -384,7 +384,22 @@ pub(super) async fn branch_delete(
                     Err(outcome) => return outcome,
                 };
                 if !set.succeeded() {
-                    return failed(format!("could not judge {branch} against {target}"), &set);
+                    // `output_tail` is already git's bounded tail (`transport::tail`); its last lines
+                    // carry the real cause (e.g. `could not lock config file`).
+                    let lines: Vec<&str> = set
+                        .output_tail
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .collect();
+                    let last = &lines[lines.len().saturating_sub(3)..];
+                    let detail: String = last.join(" | ").chars().take(400).collect();
+                    let reason = if detail.is_empty() {
+                        format!("could not judge {branch} against {target}")
+                    } else {
+                        format!("could not judge {branch} against {target}: {detail}")
+                    };
+                    return failed(reason, &set);
                 }
                 true
             } else {
