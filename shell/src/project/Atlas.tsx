@@ -10,7 +10,7 @@ import {
 } from "react";
 import { X } from "lucide-react";
 import type { ProjectMap } from "../data/project-map";
-import { IconButton, Tip } from "../ui";
+import { IconButton, Panel, Tip } from "../ui";
 import {
   drawColumn,
   neighbours,
@@ -54,11 +54,9 @@ export function Atlas({ data, atlas }: { data: ProjectMap; atlas: AtlasModel }) 
   if (atlas.columns.length === 0) {
     return (
       <div className="ws-group ws-empty">
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <p className="m-0 text-sm font-medium text-text">No code this map can read</p>
-          <p className="m-0 text-sm text-text-muted">
-            The map reads Rust and TypeScript.
-          </p>
+        <div className="ws-map-empty">
+          <p className="ws-map-empty-title">No code this map can read</p>
+          <p className="ws-map-note">The map reads Rust and TypeScript.</p>
         </div>
       </div>
     );
@@ -301,7 +299,7 @@ function scrollParent(node: HTMLElement): HTMLElement {
 export function NotRead({ atlas }: { atlas: AtlasModel }) {
   const rest =
     atlas.notCode === 0 ? null : (
-      <p className="m-0 text-sm text-text-faint">
+      <p className="ws-map-note">
         Not code, so not drawn: <span className="tabular-nums">{atlas.notCode}</span> files (
         {atlas.notCodeKinds.slice(0, 5).join(", ")}
         {atlas.notCodeKinds.length > 5 ? ", …" : ""}).
@@ -309,17 +307,15 @@ export function NotRead({ atlas }: { atlas: AtlasModel }) {
     );
   if (atlas.unread.length === 0) {
     return (
-      <div className="flex flex-col gap-2">
-        <p className="m-0 text-sm text-text-muted">
-          The map reads every source file in this folder.
-        </p>
+      <Panel title="Unread by folder">
+        <p className="ws-map-quiet">The map reads every source file in this folder.</p>
         {rest}
-      </div>
+      </Panel>
     );
   }
   return (
-    <div className="flex flex-col gap-2">
-      <p className="m-0 text-sm text-text-muted">
+    <Panel title="Unread by folder" aside={<span className="ws-figure">{atlas.unreadFiles}</span>}>
+      <p className="ws-map-note">
         <span className="tabular-nums">{atlas.unreadFiles}</span> source files in languages the map
         cannot follow, by folder.
       </p>
@@ -333,7 +329,7 @@ export function NotRead({ atlas }: { atlas: AtlasModel }) {
         ))}
       </ul>
       {rest}
-    </div>
+    </Panel>
   );
 }
 
@@ -582,9 +578,9 @@ function Neighbours({
 }) {
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <p className="m-0 text-xs font-medium text-text-faint">{title}</p>
+      <p className="ws-eyebrow">{title}</p>
       {rows.length === 0 ? (
-        <p className="m-0 text-sm text-text-faint">{empty}</p>
+        <p className="ws-map-note">{empty}</p>
       ) : (
         <ul className="m-0 flex list-none flex-col p-0">
           {rows.map(([block, count]) => (
@@ -618,7 +614,7 @@ function SeamDetail({ data }: { data: ProjectMap }) {
       </header>
       {seam.unmatched.length > 0 ? (
         <div className="flex flex-col gap-1">
-          <p className="m-0 text-xs font-medium text-tone-danger-fg">
+          <p className="ws-eyebrow" style={{ color: "var(--tone-danger-fg)" }}>
             Calls to a route nobody serves
           </p>
           <ul className="ws-atlas-files">
@@ -633,7 +629,7 @@ function SeamDetail({ data }: { data: ProjectMap }) {
           </ul>
         </div>
       ) : (
-        <p className="m-0 text-sm text-text">Every call that could be read reaches a route.</p>
+        <p className="ws-map-note" data-ink="">Every call that could be read reaches a route.</p>
       )}
       {seam.uncalled.length > 0 ? (
         <details className="ws-disclosure">
