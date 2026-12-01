@@ -32,6 +32,7 @@ pub mod sessions;
 pub mod startup_cleanup;
 pub mod store;
 pub mod ticket_context;
+pub(crate) mod vanished;
 
 pub use keys::{KeyError, TaskKey};
 
