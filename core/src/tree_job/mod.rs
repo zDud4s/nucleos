@@ -62,6 +62,7 @@ mod relaunch;
 pub mod report;
 mod rescue;
 mod retry;
+pub(crate) use retry::infrastructure_failure;
 pub mod root;
 mod root_disk;
 mod root_orphan;
