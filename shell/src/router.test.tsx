@@ -64,7 +64,7 @@ describe("the app router", () => {
   it("navigates between two pages with the shell intact", async () => {
     const { router } = await renderApp({ initialPath: "/fleet" });
 
-    // A cold lazy page import can exceed the 3 s default under full-suite load.
+    // A cold lazy page import is slow under full-suite load.
     expect(await screen.findByRole("heading", { level: 1, name: "Fleet" }, { timeout: 10_000 })).toBeDefined();
     expect(screen.getByRole("navigation", { name: "Sections" })).toBeDefined();
 
