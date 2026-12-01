@@ -13,7 +13,9 @@ and [Extending](extending.md) covers adding to it.
 
 <div class="diagram">
 
-![The shell talks to the daemon over HTTP and WebSocket on localhost with a bearer token. The daemon, nucleos-core, is the sole writer of the SQLite database, spawns the agent runners (Claude Code, Codex, a local model), one per run in its own git worktree, and supervises the Go sidecars: email, web, browser, quota, remote and the Telegram adapter.](/docs/architecture.svg)
+![The shell talks to the daemon over HTTP and WebSocket on localhost with a bearer token. The daemon, nucleos-core, is the sole writer of the SQLite database, spawns the agent runners (Claude Code, Codex, a local model), one per run in its own git worktree, and supervises the Go sidecars: email, web, browser, quota, remote and the Telegram adapter.](/docs/architecture-light.svg)
+
+![](/docs/architecture-dark.svg)
 
 </div>
 
