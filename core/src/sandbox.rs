@@ -593,6 +593,14 @@ fn launch(mut command: Command, profile: &Profile) -> io::Result<Contained> {
 #[cfg(windows)]
 #[allow(dead_code)]
 pub(crate) fn spawn_windows(spec: &win::launch::LaunchSpec) -> io::Result<Contained> {
+    // The WFP filters bake the daemon port in: refuse before any logon when the daemon moved.
+    // No readable data dir or no recorded ports means unknown, which is allowed.
+    if let Some(message) = crate::data_dir::data_dir()
+        .ok()
+        .and_then(|dir| win::install::ports_mismatch(&dir))
+    {
+        return Err(io::Error::other(message));
+    }
     let child = win::launch::launch(spec).map_err(|e| match e {
         win::launch::LaunchError::Setup(e) => e,
         // The typed error stays the `io::Error`'s source: a pool downcasts it to
