@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -8,7 +7,11 @@ const siteRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 /** Runs one build into a fresh temp outDir and returns that directory. */
 export function buildOnce() {
-  const outDir = mkdtempSync(join(tmpdir(), "nucleos-docs-"));
+  // Under the site, not os.tmpdir(): Astro moves assets with rename, which fails with EXDEV when
+  // the temp dir is on another drive (the Windows CI runner keeps the repo on D: and temp on C:).
+  const cacheDir = join(siteRoot, "node_modules", ".cache");
+  mkdirSync(cacheDir, { recursive: true });
+  const outDir = mkdtempSync(join(cacheDir, "nucleos-docs-"));
   const astro = join(siteRoot, "node_modules", "astro", "bin", "astro.mjs");
   execFileSync(process.execPath, [astro, "build", "--outDir", outDir], {
     cwd: siteRoot,
@@ -31,5 +34,6 @@ export function walk(dir, ext) {
 
 /** Removes a directory made by `buildOnce`. */
 export function cleanup(outDir) {
+  if (!outDir) return; // the build threw before making one
   rmSync(outDir, { recursive: true, force: true });
 }
