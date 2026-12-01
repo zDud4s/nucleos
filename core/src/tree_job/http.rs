@@ -342,8 +342,8 @@ pub(crate) fn global_cap_reached(project_live: usize, cap: usize) -> bool {
 }
 
 /// Adds the project-wide cap to an admission: at the cap a code branch is refused with a reason
-/// that starts with `max_live_branches`, so it is held back exactly like the per-tree cap (never
-/// failed). A docs branch takes no slot and is untouched.
+/// that starts with `max_live_branches_global`. Unlike the per-tree cap it is a wait: a leaf of any
+/// tree that ends frees it. A docs branch takes no slot and is untouched.
 // Soft cap: two simultaneous starts can both read the same count and overshoot by one.
 pub fn apply_global_cap(
     mut admission: Admission,
@@ -354,8 +354,9 @@ pub fn apply_global_cap(
     if layer == DOCS_LAYER || !global_cap_reached(project_live, cap) {
         return admission;
     }
+    // A refusal that was already not waitable (the per-tree cap) stays so.
+    admission.waitable = admission.admit || admission.waitable;
     admission.admit = false;
-    admission.waitable = false; // like the per-tree cap, it lifts only when a branch ends
     admission.disk_only = false;
     admission.reasons.insert(
         0,
@@ -961,8 +962,8 @@ pub(super) async fn current_admission(
             .map_err(|error| format!("could not read the free disk space: {error}"))?
     };
     let sizes = live_sizes_gb(manifest).await;
-    // The global leaf limit is not checked here: the replayed start goes through the add route,
-    // which refuses it, so the record waits either way.
+    // The project-wide caps are not checked here: the replayed start goes through the add and open
+    // routes, which answer it as still queued, and the driver then keeps the record.
     Ok(branch_admission(
         &admission_book(),
         manifest,
@@ -1774,9 +1775,19 @@ mod tests {
 
         assert_eq!(live, 4);
         assert_refused_naming(&admission, "max_live_branches_global");
-        // Held back like the per-tree cap: its reason starts with `max_live_branches`.
+        // A wait, unlike the per-tree cap: a leaf of another tree that ends frees it.
+        assert!(admission.waitable);
+        assert!(admission.reasons[0].starts_with("max_live_branches_global:"));
+    }
+
+    #[test]
+    fn the_global_cap_leaves_a_per_tree_refusal_non_waitable() {
+        let full = manifest_of("tree-1", live_branches(CAP, "building", CORE), &[]);
+
+        let admission = apply_global_cap(admit(&full, PLENTY_GB, &[]), CORE, 9, 4);
+
+        assert!(!admission.admit);
         assert!(!admission.waitable);
-        assert!(admission.reasons[0].starts_with("max_live_branches"));
     }
 
     #[test]

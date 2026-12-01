@@ -53,9 +53,9 @@ pub(super) fn reads_from_inside_the_workspace(
 /// what the cmdlet is given is what is written. Each cmdlet takes only the parameters named below;
 /// an unknown one, or a prefix of a known one (`-f`, which PowerShell would resolve), is refused.
 ///
-/// A `|` inside a quoted pattern is literal (`command_reader::blind_walk` is quote-aware), so
-/// `Select-String 'a|b' f` is admitted. An open quote leaves one piece holding its separators,
-/// which the caller refuses.
+/// A `|` inside a quoted pattern is text, as to PowerShell (`command_reader::blind_walk` is
+/// quote-aware), so `Select-String 'a|b' f` is one read. A line that leaves a quote open is refused
+/// by the reading.
 ///
 /// Read off the normalized command: PowerShell names and the paths it reads are case-insensitive.
 pub(super) fn reads_in_powershell(command: &str) -> bool {
