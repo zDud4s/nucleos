@@ -328,7 +328,7 @@ pub const BEGIN_WRITE_PAUSE: std::time::Duration = std::time::Duration::from_mil
 /// (`BEGIN IMMEDIATE`), and tries again, a bounded number of times ([`BEGIN_WRITE_ATTEMPTS`]), while
 /// the database is busy ([`is_busy`]).
 ///
-/// Use it instead of `pool.begin()` whenever the transaction READS before its first write. In WAL
+/// Use it instead of a plain pool `begin` whenever the transaction READS before its first write. In WAL
 /// mode a deferred transaction takes its read snapshot at the first `SELECT`; if another writer
 /// commits before this one's first write, the upgrade fails at once with `SQLITE_BUSY_SNAPSHOT` and
 /// `busy_timeout` does not apply, because no wait can make a stale snapshot current. Taking the lock

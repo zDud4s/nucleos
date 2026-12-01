@@ -13,6 +13,12 @@
 # A new `.begin()` is refused. If yours really starts with a write, add its file here (or raise the
 # count) in the same change and say so in the review; otherwise use `storage::begin_write`. A count
 # is a ceiling: when you remove a site, lower it.
+1 core/crates/nucleos-base/src/agent.rs
+1 core/crates/nucleos-base/src/handoff.rs
+1 core/crates/nucleos-base/src/notify_policy.rs
+1 core/crates/nucleos-base/src/project_exit.rs
+# The test that reproduces the deferred read-then-write failure on purpose.
+1 core/crates/nucleos-base/src/storage.rs
 1 core/src/accounts/store.rs
 1 core/src/analytics/devtime.rs
 1 core/src/analytics/devtime/tasks.rs
