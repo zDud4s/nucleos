@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{Row as _, SqlitePool};
 
+use crate::tree_job::infrastructure_failure;
 use crate::verify::runs as verify_runs;
 
 /// Closes the tail of an `errored` row that measured nothing about the code (broker exit 75/76):
@@ -401,6 +402,9 @@ pub struct PriorRun {
 /// failure) says nothing about the code, so it is never found: that unit runs again. The same goes
 /// for an `infra` row (the broker's queue timeout or stall) and, for rows written before that status
 /// existed, a `failed` row with the broker's exit 75/76 and its `heavy:` line: unmeasured, not red.
+/// A `failed` row whose tail is a compiler process dying without a diagnostic
+/// (`tree_job::infrastructure_failure`) is skipped too, as are the `[not re-run:` copies of one:
+/// replaying it would keep the gate's back-off from ever measuring again.
 pub async fn prior_run(
     pool: &SqlitePool,
     worktree: &str,
@@ -409,7 +413,7 @@ pub async fn prior_run(
     argv: &[String],
     fingerprint: &str,
 ) -> sqlx::Result<Option<PriorRun>> {
-    let row = sqlx::query(
+    let rows = sqlx::query(
         "SELECT id, status, exit_code, output_tail FROM verify_runs \
          WHERE worktree = ? AND fingerprint = ? AND argv = ? AND group_name IS ? AND kind IS ? \
            AND (status IN (?, ?) \
@@ -417,7 +421,7 @@ pub async fn prior_run(
            AND NOT (status = 'failed' AND exit_code IN (75, 76) \
                     AND instr(COALESCE(output_tail, ''), 'heavy:') > 0) \
            AND instr(COALESCE(output_tail, ''), '[not measured:') = 0 \
-         ORDER BY id DESC LIMIT 1",
+         ORDER BY id DESC",
     )
     .bind(worktree)
     .bind(fingerprint)
@@ -427,17 +431,25 @@ pub async fn prior_run(
     .bind(verify_runs::STATUS_PASSED)
     .bind(verify_runs::STATUS_FAILED)
     .bind(verify_runs::STATUS_ERRORED)
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await?;
-    row.map(|row| {
-        Ok(PriorRun {
+    for row in rows {
+        let found = PriorRun {
             id: row.try_get("id")?,
             status: row.try_get("status")?,
             exit_code: row.try_get("exit_code")?,
             output_tail: row.try_get("output_tail")?,
-        })
-    })
-    .transpose()
+        };
+        let infra = found.status == verify_runs::STATUS_FAILED
+            && found
+                .output_tail
+                .as_deref()
+                .is_some_and(|tail| infrastructure_failure(tail).is_some());
+        if !infra {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }
 
 /// Why a unit was answered from `prior` instead of running; the row's `output_tail` starts with it.
@@ -1151,6 +1163,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, own);
+    }
+
+    #[tokio::test]
+    async fn a_failed_infra_row_and_its_not_rerun_copy_are_never_replayed() {
+        let pool = test_pool().await;
+        let tail = "error: could not compile `tokio` (lib)\n\nCaused by:\n  \
+                    process didn't exit successfully: `sccache rustc` (exit status: 2)";
+        let id = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+
+        // A copy already written by the dedup, as the livelocked rows are.
+        let replayed = PriorRun {
+            id,
+            status: verify_runs::STATUS_FAILED.into(),
+            exit_code: Some(1),
+            output_tail: Some(tail.into()),
+        };
+        let args = argv(&["run-tests", "core"]);
+        let copy = record_prior_skip(
+            &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &replayed,
+        )
+        .await
+        .unwrap();
+        let copied: String = sqlx::query_scalar("SELECT output_tail FROM verify_runs WHERE id = ?")
+            .bind(copy)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(copied.starts_with(NOT_RERUN_MARK), "{copied}");
+        assert_eq!(prior(&pool, "/w/a", None).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_compile_error_is_still_a_prior_result_and_replayed() {
+        let pool = test_pool().await;
+        let tail = "error[E0308]: mismatched types\nerror: could not compile `core`\n  \
+                    process didn't exit successfully: `rustc` (exit status: 1)";
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+        let found = prior(&pool, "/w/a", None).await.unwrap();
+        assert_eq!(found.id, red);
+        let args = argv(&["run-tests", "core"]);
+        let copy = record_prior_skip(
+            &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &found,
+        )
+        .await
+        .unwrap();
+        let again = prior(&pool, "/w/a", None).await.unwrap();
+        assert_eq!(again.id, copy);
+        assert_eq!(again.status, verify_runs::STATUS_FAILED);
     }
 
     #[tokio::test]
