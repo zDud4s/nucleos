@@ -1,5 +1,5 @@
-//! Claude Code adapter. Session portability stays `NotPortable` (spec §9: spike S1 executed
-//! nothing, so the shared-store mechanism below is documented but not the active verdict).
+//! Claude Code adapter. Session portability stays `NotPortable` (the portability spike was never
+//! executed, so the shared-store mechanism below is documented but not the active verdict).
 
 use std::path::{Path, PathBuf};
 
@@ -26,7 +26,7 @@ impl ProviderAdapter for ClaudeAdapter {
             None => Vec::new(),
         }
     }
-    /// INFERRED (spec B8, spike S1; not executed): `claude auth login` prints an authorization
+    /// INFERRED, not executed: `claude auth login` prints an authorization
     /// URL and may ask for a pasted code.
     fn login_command(&self, account: &Account) -> Option<LoginCommand> {
         Some(LoginCommand {
@@ -51,7 +51,7 @@ impl ProviderAdapter for ClaudeAdapter {
     fn session_portability(&self) -> SessionPortability {
         SessionPortability::NotPortable
     }
-    /// S1 mechanism, documented and unused: link `<account dir>/projects` to
+    /// Shared-store mechanism, documented and unused: link `<account dir>/projects` to
     /// `<store>/claude/projects`. `.credentials.json`, `.claude.json` and settings are never linked.
     fn session_store_link(&self, account: &Account, store: &Path) -> Option<(PathBuf, PathBuf)> {
         let dir = account.credential_locator.as_ref()?;

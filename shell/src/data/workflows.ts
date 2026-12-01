@@ -330,12 +330,10 @@ export function useForgetWorkflow() {
  * Awaiting You Amber because both are *the thing you pinned is not the thing you have*, and both
  * wait on a decision only the owner can make — follow the library again or eject, fetch the bundle
  * or stop using it. That is the one tone that asks something of you, which is exactly what they do.
- * The comment here used to say "both are amber" over a function returning Held Ember, which is
- * *stopped by a rule or a ceiling* — and nothing has stopped.
  *
  * `ejected` is Switched Off Grey: off on purpose, a deliberate choice, and colouring a decision as a
- * warning is how a page teaches people to ignore its colours. It was Deliberating Violet, which is
- * shadow mode — so on a project in shadow the same violet meant two unrelated things one line apart.
+ * warning is how a page teaches people to ignore its colours. Not Deliberating Violet, which is
+ * shadow mode: on a project in shadow the same violet would mean two unrelated things.
  */
 export function standingTone(standing: Standing): string {
   switch (standing) {
@@ -378,17 +376,12 @@ export function libraryRootOf(bundles: Bundle[] | undefined): string | null {
  *
  * Two screens say it and they rightly say it in two shapes: the State mode says it as a status
  * with the reason behind a question, and the Workflows mode says it as the heading of a library
- * somebody has arrived at meaning to install something. The **claim** inside them is one claim,
- * and it was written twice — one copy said the app does not pretend otherwise by drawing an empty
- * graph and the other did not, so the same nothing had two explanations and only one of them
- * mentioned the graph.
+ * somebody has arrived at meaning to install something. The **claim** inside them is one claim.
  *
  * `MODE_SENTENCES` next door exists for exactly this reason, and `Settings` states it: "two copies
  * of a sentence about restraint would eventually say two different things".
  *
- * Worded for the task and not for the design: it says what is true of the project and what a
- * workflow would change, rather than arguing that the absence is "a real answer and not a gap" —
- * which was the design document talking, and read as a shrug to somebody who came to install one.
+ * Worded for the task: it says what is true of the project and what a workflow would change.
  */
 export const NO_WORKFLOW_MEANS =
   "Nothing is broken: work here runs however whoever is at the keyboard runs it. A workflow writes the steps down — which model does what, and which check has to pass.";
@@ -418,7 +411,7 @@ export function standingSentence(installed: Installed, now: number): string {
 /**
  * How long a copy has been on its own, in the coarsest unit that is still true.
  *
- * Coarse on purpose. §6.1 asks how long the bundle has been frozen, and the answer that changes
+ * Coarse on purpose. What matters is how long the bundle has been frozen, and the answer that changes
  * anybody's mind is *months*, not *eleven weeks and two days*. An unparseable timestamp comes back
  * as "some time" rather than "NaN days", which would hide a daemon that changed its format behind
  * a word that looks like a number.

@@ -10,18 +10,18 @@
 //! # The list grows in exactly one way
 //!
 //! [`grant`] is the only function in this repository that writes to `browser_sites`, and it is
-//! reached from one place: a person handing the wheel back after a login (spec §5.2). There is no
+//! reached from one place: a person handing the wheel back after a login. There is no
 //! path into it from a YAML file, from an agent, or from a default. That is the invariant the whole
 //! pillar rests on, and it is small enough to keep by inspection — which is why it is worth keeping
 //! that way rather than adding a second writer that "only" adds a host it already knows about.
 //!
 //! # Why an open can happen twice
 //!
-//! The profile has to be chosen BEFORE the page runs (spec §5.4), and the destination after a
+//! The profile has to be chosen BEFORE the page runs, and the destination after a
 //! redirect is not knowable before it. So the first open is decided on the requested url alone. If
 //! the session lands somewhere the project does not admit, the fence has already refused the
-//! document — nothing ran — and this module reopens the same request in a throwaway. That is spec
-//! §5.4's "the url is handed to an ephemeral session", and it is a downgrade rather than a failure.
+//! document — nothing ran — and this module reopens the same request in a throwaway: the url is
+//! handed to an ephemeral session. It is a downgrade rather than a failure.
 
 pub mod embedded;
 mod embedded_close;
@@ -52,13 +52,13 @@ pub use self::handlers::*;
 /// What the daemon carries for this pillar. Built once at startup from `~/.nucleos/browser.yaml`.
 #[derive(Debug)]
 pub struct BrowserRuntime {
-    /// Spec §14.2: the pillar ships off and stays off until the fence, the profiles, the handoff and
-    /// the tools are green together.
+    /// The pillar ships off and stays off until the fence, the profiles, the handoff and the tools
+    /// are green together.
     pub enabled: bool,
     pub client: BrowserClient,
     /// Where a session's mode changes are announced to whoever is watching its live view.
     pub modes: crate::browser::live::ModeChannels,
-    /// Who holds the person's seat in each session, kept in memory only (spec browser-volante §4.3).
+    /// Who holds the person's seat in each session, kept in memory only.
     pub seats: crate::browser::seat::SeatState,
     /// The shell's embedded browser registrations and queued requests (phase 2, Windows).
     pub embedded: embedded::Registry,
@@ -68,10 +68,9 @@ pub struct BrowserRuntime {
 
 impl BrowserRuntime {
     /// The pillar, off. Named rather than derived, for `WebRuntime::disabled`'s reason: a derived
-    /// default would invent a client pointing at nothing, and "off" should be a state somebody chose.
+    /// default would invent a client pointing at nothing.
     ///
-    /// `#[cfg(test)]` because production always builds a real one from `~/.nucleos/browser.yaml`; this is
-    /// what the `test_state()` fixtures hold.
+    /// `#[cfg(test)]`: production always builds a real one from `~/.nucleos/browser.yaml`.
     #[cfg(any(test, feature = "testkit"))]
     pub fn disabled() -> Self {
         Self {
@@ -90,7 +89,7 @@ impl BrowserRuntime {
 pub struct Site {
     pub origin: String,
     /// `destination` — somewhere the person chose to log in — or `idp`, a host their login passed
-    /// through. Kept apart so a person revoking access can see which is which (spec §5.3a).
+    /// through. Kept apart so a person revoking access can see which is which.
     pub kind: String,
     pub granted_at: String,
     /// The destination whose login brought this origin in, or `None` when this is the destination.
@@ -111,17 +110,17 @@ pub struct SessionRow {
     pub run_id: Option<i64>,
     /// The project this session was opened FOR — not necessarily the one whose profile it runs in.
     /// A throwaway belongs to no project, but the session that used it was still asked for by one,
-    /// and spec §4.5's handover needs to know which.
+    /// and the handover needs to know which.
     pub project_id: Option<String>,
     pub profile_kind: String,
     pub profile_id: String,
     pub requested_url: String,
     pub final_url: String,
     pub rule: String,
-    /// `agent`, `wheel-requested`, `human` or `delivery-failed` — spec §4.4's state machine.
+    /// `agent`, `wheel-requested`, `human` or `delivery-failed` — the session state machine.
     pub mode: String,
     pub refusal: Option<String>,
-    /// The proposal that asked for the wheel, once one exists (spec §4.4 rule 3).
+    /// The proposal that asked for the wheel, once one exists.
     pub proposal_id: Option<i64>,
     /// The navigation the person's window recorded, as JSON, once the wheel has come back.
     pub chain: Option<String>,
@@ -131,11 +130,11 @@ pub struct SessionRow {
     /// Where a person drives once the mode is `human`: `shell` or `window`. `None` until a person
     /// drives; rows from before the column existed are `window`.
     pub seat: Option<String>,
-    /// Opened as a window the person can see, with a chat panel on the right (spec
-    /// browser-com-painel). Headless sessions are `false`.
+    /// Opened as a window the person can see, with a chat panel on the right. Headless sessions
+    /// are `false`.
     pub visible: bool,
     /// The conversation this session answers to when no run opened it: a window opened from the
-    /// shell's Web page "with agent" (spec browser-com-painel-pela-pagina-web §3.2). Wins over
+    /// shell's Web page "with agent". Wins over
     /// `run_id` when both are set.
     pub owner_chat_id: Option<String>,
     /// Whether the shell could take the seat: a lone open project-profile session. A second open
@@ -145,16 +144,16 @@ pub struct SessionRow {
     pub closed_at: Option<String>,
 }
 
-/// The states of spec §4.4, spelled once.
+/// The session mode states, spelled once.
 pub mod mode {
     /// The agent drives: headless, fenced, consequence-free.
     pub const AGENT: &str = "agent";
     /// The agent has asked for the wheel. Its actions are refused from HERE, not from the window
-    /// opening (spec §4.4 rule 1).
+    /// opening.
     pub const WHEEL_REQUESTED: &str = "wheel-requested";
     /// A person is driving a real window.
     pub const HUMAN: &str = "human";
-    /// They accepted and the headful browser would not start (spec §4.4a). Not a way back to AGENT.
+    /// They accepted and the headful browser would not start. Not a way back to AGENT.
     pub const DELIVERY_FAILED: &str = "delivery-failed";
 }
 
@@ -162,7 +161,7 @@ pub mod mode {
 #[derive(Debug)]
 pub enum Opened {
     /// A session exists. It may still carry a refusal — the fence stopped the navigation and the
-    /// session is empty — which is a value the agent reads, not an error (spec §6.2).
+    /// session is empty — which is a value the agent reads, not an error.
     Session(Box<SessionRow>),
     /// No session, and the reason is one nobody can browse their way around: the pillar is off, the
     /// reach is undesigned, or there is nobody present to take the wheel.
@@ -171,10 +170,9 @@ pub enum Opened {
 
 /// What a project's profile may do: the origins it admits, and which of those it may write to.
 ///
-/// One value and one query rather than two of each, for the reason [`Placement`] carries the profile
-/// and the sites together: they are one decision, and a caller holding half of it has a browser with
-/// logins and an incomplete rule about what may be done with them. Two reads could also disagree —
-/// a grant landing between them — and there is no moment at which that disagreement would be seen.
+/// One value and one query, for the reason [`Placement`] carries the profile and the sites together:
+/// they are one decision, and a caller holding half of it has logins and an incomplete rule about
+/// what may be done with them. Two reads could also disagree if a grant landed between them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Allowed {
     /// Every admitted origin, in the shape `browser_policy::decide` takes.
@@ -226,8 +224,7 @@ pub async fn list_sites(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Vec
 
 /// Grant a login's whole chain to a project's profile, as one set.
 ///
-/// This is spec §5.2 and §5.3a, and it is the only writer of `browser_sites`. Two things about the
-/// shape are load-bearing:
+/// The only writer of `browser_sites`. Two things about the shape are load-bearing:
 ///
 /// - **The chain is granted together or not at all.** A login crosses hosts — the destination, then
 ///   an identity provider, then back — and granting them one at a time would mean a login abandoned
@@ -282,22 +279,18 @@ pub async fn grant(
         // an agent must never submit. So the box the person ticked applies to where they landed, and
         // the hosts they passed through stay readable and nothing more.
         let writes = i64::from(writable && kind == "destination");
-        // The date and the reason a host was first granted for are NEVER overwritten: rewriting
-        // them every time somebody logged in again would rewrite the audit trail of a permission.
-        // What the upsert does touch is `writable`, and only on the destination row.
+        // The date and the reason a host was first granted for are NEVER overwritten: that is the
+        // audit trail of a permission. The upsert touches only `writable`, and only on the
+        // destination row.
         //
-        // # Why the answer at the login is authoritative, including when it narrows
+        // The answer at the login is authoritative, including when it narrows: the person is
+        // looking at the origin they just logged into and answering whether an agent may submit
+        // forms there. "Grant if ticked, leave alone if not" would let a write permission be added
+        // by an answer and never removed by one. So an unticked box on the destination takes the
+        // grant away — the narrowing direction, which an ambiguous answer should fall in.
         //
-        // The person is looking at the origin they just logged into and answering whether an
-        // agent may submit forms there. Treating that as "grant if ticked, leave alone if not"
-        // would mean a write permission could be added by an answer and never removed by one,
-        // which is how a list of permissions stops matching what anyone believes it says. So an
-        // unticked box on the destination takes the grant away — the narrowing direction, which
-        // is the one an ambiguous answer should fall in.
-        //
-        // An idp row is left entirely alone on conflict, because this answer is not about it: the
-        // same host can be a stepping stone here and somewhere the person deliberately granted
-        // writing over there, and one login must not reach into the other.
+        // An idp row is left entirely alone on conflict: this answer is not about it, and the same
+        // host may be a stepping stone here and deliberately granted writing elsewhere.
         sqlx::query(
             "INSERT INTO browser_sites (project_id, origin, kind, granted_at, granted_for, writable) \
              VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, origin) DO UPDATE SET \
@@ -323,10 +316,10 @@ pub async fn grant(
 /// discarded, and saying otherwise would be a promise this function cannot keep — what it does keep
 /// is that no document from that origin loads in the profile again.
 pub async fn revoke(pool: &SqlitePool, project_id: &str, origin: &str) -> sqlx::Result<bool> {
-    // Normalised through the same rule that stored it. An origin arrives here from a screen, and the
-    // stored form carries its port explicitly (`https://host:443`) because the port is part of the
-    // identity — so a caller passing the shorter spelling of the same origin would otherwise get a
-    // silent no-op, on the one screen where "nothing happened" and "access withdrawn" look alike.
+    // Normalised through the same rule that stored it. The stored form carries its port explicitly
+    // (`https://host:443`) because the port is part of the identity; a caller passing the shorter
+    // spelling would otherwise get a silent no-op, where "nothing happened" and "access withdrawn"
+    // look alike.
     let normalised = browser_policy::granted_origins(std::slice::from_ref(&origin.to_string()));
     let Some(origin) = normalised.first() else {
         return Ok(false);
@@ -344,7 +337,7 @@ pub async fn revoke(pool: &SqlitePool, project_id: &str, origin: &str) -> sqlx::
 /// The narrower half of [`revoke`], and it only ever narrows: there is no argument, no
 /// `writable: bool`, and therefore no way to spell "grant" with it. That is deliberate, and it is
 /// the same invariant `POST /browser/grant` does not exist for — a route that can widen a permission
-/// is a route the confused deputy of spec §5.2 could be aimed at, and this one has nothing to aim.
+/// is a route a confused deputy could be aimed at, and this one has nothing to aim.
 ///
 /// Widening happens in exactly one place, [`grant`], reached from a person answering for a login
 /// they have just performed themselves.
@@ -353,10 +346,8 @@ pub async fn make_readonly(
     project_id: &str,
     origin: &str,
 ) -> sqlx::Result<bool> {
-    // Normalised through the rule that stored it, for revoke's reason: the stored form carries its
-    // port explicitly, so a caller passing the shorter spelling of the same origin would otherwise
-    // get a silent no-op on the one screen where "nothing happened" and "access withdrawn" look
-    // exactly alike.
+    // Normalised through the rule that stored it, for `revoke`'s reason (the stored form carries its
+    // port explicitly).
     let normalised = browser_policy::granted_origins(std::slice::from_ref(&origin.to_string()));
     let Some(origin) = normalised.first() else {
         return Ok(false);
@@ -506,7 +497,7 @@ pub fn sidecar_project(scope: Option<&str>) -> &str {
     scope.unwrap_or("(no project)")
 }
 
-/// The one placement of the no-project embedded scope, for `prepare` and `attach` alike (plan D5).
+/// The one placement of the no-project embedded scope, for `prepare` and `attach` alike.
 /// Stable on purpose: a per-run name would change the sidecar's fingerprint on every open and make
 /// `prepare` refuse while sessions are live.
 pub fn no_project_placement() -> Placement {
@@ -542,10 +533,9 @@ pub async fn open(
 }
 
 /// `open`, optionally as a window the person can see. A visible session runs in the profile the
-/// policy chose, like any other (spec browser-com-painel-pela-pagina-web §3.6): the project's
-/// profile for a site a person logged into there, a throwaway otherwise. Forcing the project's
-/// profile for every visible open admitted nothing the fence would load and, on a project with no
-/// site yet, left the fence with an empty list it refuses to start with.
+/// policy chose, like any other: the project's profile for a site a person logged into there, a
+/// throwaway otherwise. Never force the project's profile: it admits nothing the fence would load
+/// and, on a project with no site yet, leaves the fence with an empty list it refuses to start with.
 pub async fn open_with(
     pool: &SqlitePool,
     runtime: &BrowserRuntime,
@@ -650,7 +640,7 @@ pub async fn open_with(
     Ok(Opened::Session(Box::new(row)))
 }
 
-/// Name the conversation a session answers to (spec browser-com-painel-pela-pagina-web §3.2).
+/// Name the conversation a session answers to.
 pub async fn set_owner_chat(pool: &SqlitePool, id: i64, chat_id: &str) -> sqlx::Result<()> {
     sqlx::query("UPDATE browser_sessions SET owner_chat_id = ? WHERE id = ?")
         .bind(chat_id)
@@ -767,7 +757,7 @@ async fn insert_session(
          VALUES ('', ?, ?, ?, '', ?, '', ?, 'agent', ?)",
     )
     .bind(run_id)
-    // The project the session was opened FOR, whichever profile it lands in. Spec §4.5 needs it for
+    // The project the session was opened FOR, whichever profile it lands in. Needed for
     // the throwaway case above all: a wheel request from a throwaway is a request to establish a
     // session in the project, and without this the handover would have no project to establish it in.
     // A session opened for no project stores NULL.
@@ -781,12 +771,6 @@ async fn insert_session(
     Ok(result.last_insert_rowid())
 }
 
-/// Fill in what only exists after the sidecar answered.
-///
-/// The profile id comes from the PLACEMENT and not from the session: the sidecar does not report a
-/// profile back, and it should not have to. The núcleo decided where this runs, so the núcleo is
-/// what records it — a sidecar that answered with a different profile than the one it was sent would
-/// be a sidecar to stop trusting, not a source to read from.
 /// The placement of a project's profile as the sidecar must see it: the project's site grants,
 /// read and write together. The embedded `prepare` and the embedded `attach` both use this one
 /// value, which is what lets the sidecar's proxy and the attach agree (it answers 409 otherwise).
@@ -806,6 +790,11 @@ pub async fn project_placement(
     ))
 }
 
+/// Fill in what only exists after the sidecar answered.
+///
+/// The profile id comes from the PLACEMENT, not from the session: the núcleo decided where this
+/// runs, so the núcleo records it. A sidecar that answered with a different profile than the one it
+/// was sent is one to stop trusting, not a source to read from.
 async fn finish_session(
     pool: &SqlitePool,
     row_id: i64,
@@ -885,7 +874,7 @@ pub async fn session_row(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Sess
 // these stay here so `browser_sessions` keeps having exactly one module that touches it.
 // ---------------------------------------------------------------------------------------------
 
-/// Move a session between the states of spec §4.4, and only from the state the caller expected.
+/// Move a session between the session mode states, and only from the state the caller expected.
 ///
 /// Compare-and-set, and this is the atomic write rule 1 rests on: "a transição para fora de
 /// `agente_conduz` é a mesma escrita atómica que regista a aceitação". A read-then-write would leave
@@ -968,10 +957,9 @@ pub async fn attach_proposal(pool: &SqlitePool, id: i64, proposal_id: i64) -> sq
 
 /// Replace the sidecar's id for a session, which the handover changes.
 ///
-/// The headful window is a different browser and a different session over there; here it is the same
-/// row, because it is the same request by the same run for the same page. Keeping one row is what
-/// lets the UI show a handover as something that happened TO a session rather than as two unrelated
-/// ones.
+/// The headful window is a different browser and session over there; here it stays the same row
+/// (same request, run and page), so the UI shows a handover as something that happened TO a session
+/// rather than as two unrelated ones.
 pub async fn rebind_sidecar(
     pool: &SqlitePool,
     id: i64,
@@ -992,16 +980,13 @@ pub async fn rebind_sidecar(
 
 /// Open a row for a window a PERSON asked for, in `human` from the first instant.
 ///
-/// Every other row in this table starts in `agent` and may become `human` by the handover of spec
-/// §4.4. This one never was the agent's, and the difference is not bookkeeping: the whole of §4.4 —
-/// the proposal, the punycode origin, the "who asked and how they got there" — exists because an
-/// AGENT chose the destination while holding a stranger's words in its context. Here the person
-/// typed it. There is no deputy to confuse, so there is nothing to approve, and a row that started
-/// in `agent` would have to be walked through a state machine whose reason for existing is absent.
+/// Every other row starts in `agent` and may become `human` by the handover. The handover (the
+/// proposal, the punycode origin, "who asked and how they got there") exists because an AGENT chose
+/// the destination while holding a stranger's words in its context. Here the person typed it: there
+/// is no deputy to confuse, so nothing to approve.
 ///
-/// `rule` says `person-opened` for the same reason the others say why they landed where they did:
-/// the placement here is not the outcome of `browser_policy::decide`, and a row claiming a rule that
-/// never ran would be the kind of record that reads as evidence and is not.
+/// `rule` says `person-opened`: the placement here is not the outcome of `browser_policy::decide`,
+/// and a row claiming a rule that never ran would read as evidence and not be.
 pub async fn insert_person_window(
     pool: &SqlitePool,
     project_id: &str,
@@ -1026,7 +1011,7 @@ pub async fn insert_person_window(
 ///
 /// Only for a session in the project's profile. A throwaway is deleted with its session, so a login
 /// made there is one nobody keeps, and granting its hosts would list sites the project's profile
-/// was never logged into (spec §5.2).
+/// was never logged into.
 pub async fn record_chain(pool: &SqlitePool, id: i64, chain: &[String]) -> sqlx::Result<()> {
     // `chain_decided_at` goes back to NULL: a session can be returned twice, and without this the
     // second chain would find its keep question already answered.
@@ -1042,10 +1027,10 @@ pub async fn record_chain(pool: &SqlitePool, id: i64, chain: &[String]) -> sqlx:
 
 /// Take the recorded chain, once, and stamp the moment it was answered.
 ///
-/// Once, because the permission belongs to the moment of the login (spec §5.2). A chain that could
-/// be answered twice could be answered a week later by somebody who had forgotten what it was for,
-/// and the answer grants a permanent right to load a host inside the profile holding the logins.
-/// `chain_decided_at IS NULL` in the WHERE is what makes that impossible rather than unlikely.
+/// Once, because the permission belongs to the moment of the login: a chain answerable twice could
+/// be answered a week later by somebody who forgot what it was for, and the answer grants a
+/// permanent right to load a host inside the profile holding the logins. `chain_decided_at IS NULL`
+/// in the WHERE is what makes that impossible rather than unlikely.
 pub async fn take_chain(
     pool: &SqlitePool,
     id: i64,
@@ -1071,16 +1056,15 @@ pub async fn take_chain(
 
 /// Forget a project's profile: the directory, the site list, and the record that it existed.
 ///
-/// Spec §10's "Esquecer", and the counterweight the design needs rather than a convenience. The site
-/// list grows only by a person finishing a login (§5.2), so it grows for ever unless there is a way
-/// back — and what it grows by is a permanent right to load a host inside a profile holding live
-/// session cookies. What is given has to be removable, in the same place.
+/// The counterweight to [`grant`]: the site list grows only by a person finishing a login, and what
+/// it grows by is a permanent right to load a host inside a profile holding live session cookies,
+/// so what is given has to be removable.
 ///
 /// The order is deliberate and the failure is not fatal. The directory goes first, because that is
-/// where the cookies are and deleting the rows while the cookies stayed would be the dangerous half
-/// of the job done last. If the sidecar cannot be reached the rows still go: what remains then is a
-/// directory nobody has a list for, which the next `Admit` sweep and the ceiling both account for,
-/// and which no session can be placed into because the decision reads this table.
+/// where the cookies are; deleting the rows while the cookies stayed would leave the dangerous half
+/// for last. If the sidecar cannot be reached the rows still go: what remains is a directory nobody
+/// has a list for, which the next `Admit` sweep and the ceiling account for, and no session can be
+/// placed into it because the decision reads this table.
 pub async fn forget(
     pool: &SqlitePool,
     runtime: &BrowserRuntime,
@@ -1164,7 +1148,7 @@ pub struct OpenSessionView {
     pub row: SessionRow,
     pub chat_id: Option<String>,
     /// Whether the shell holds this session's tab (an embedded session) or the sidecar's own
-    /// window does (headless). The panel says so when a child opened headless (spec §5).
+    /// window does (headless). The panel says so when a child opened headless.
     pub embedded: bool,
 }
 
@@ -1262,9 +1246,8 @@ pub async fn close_with_reason(
 
 /// Retire every open session, because the process holding them went away.
 ///
-/// Spec §9.1: the sidecar restarting costs every live session and nothing durable. What would be
-/// lost without this is not data but truth — rows saying "open" about a browser that no longer
-/// exists, which is worse than saying nothing.
+/// The sidecar restarting costs every live session and nothing durable; what this protects is truth:
+/// rows saying "open" about a browser that no longer exists.
 pub async fn retire_open_sessions(pool: &SqlitePool, now: &str) -> sqlx::Result<u64> {
     let result = sqlx::query(
         "UPDATE browser_sessions SET closed_at = ?, closed_reason = 'sidecar-restarted' \
@@ -1299,9 +1282,8 @@ mod tests {
     /// A sidecar that answers `/open` with a landing url the test chooses, and records every
     /// placement it was sent.
     ///
-    /// The placement is the whole point of the fixture. Everything this module does converges on one
-    /// question — which profile was this session put in — and the only place that becomes observable
-    /// is the body that crosses the wire.
+    /// The placement is the point: which profile a session was put in is observable only in the body
+    /// that crosses the wire.
     async fn stub_sidecar(
         final_url: &'static str,
     ) -> (
@@ -1409,7 +1391,7 @@ mod tests {
         }
     }
 
-    /// Spec §4.0: the run that owns a session is the one the daemon says is calling, in the header,
+    /// The run that owns a session is the one the daemon says is calling, in the header,
     /// and never one the body names — a body field is a permission the caller grants itself. The
     /// body here claims run 99 and the header says 7; the throwaway profile is named after the run,
     /// so the profile the sidecar was asked for shows which one won.
@@ -1460,7 +1442,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Owner decision of 2026-10-15: a chat turn opens a browser under its chat's key. The door
+    /// A chat turn opens a browser under its chat's key. The door
     /// hands the handler a `ChatBrowser` extension, and that — not the header, not the body — names
     /// the run, and the session is stamped with the chat that owns it.
     #[tokio::test]
@@ -1512,9 +1494,8 @@ mod tests {
         db.close().await;
     }
 
-    /// A visible open follows the policy's profile like any other (spec
-    /// browser-com-painel-pela-pagina-web §3.6): a url off the project's list goes to a throwaway,
-    /// because the fence of the project's profile admits only the sites a person logged into there.
+    /// A visible open follows the policy's profile like any other: a url off the project's list goes
+    /// to a throwaway, because the project profile's fence admits only the sites a person logged into.
     #[tokio::test]
     async fn a_visible_open_off_the_list_lands_in_a_throwaway_and_is_marked_visible() {
         let db = TempDb::new().await;
@@ -1612,7 +1593,7 @@ mod tests {
     }
 
     /// A throwaway is deleted with its session, so a login made in one is a login nobody keeps:
-    /// its chain is never recorded, and there is no "keep these?" to answer (spec §5.2).
+    /// its chain is never recorded, and there is no "keep these?" to answer.
     #[tokio::test]
     async fn a_throwaway_session_records_no_chain_to_keep() {
         let db = TempDb::new().await;
@@ -1659,8 +1640,8 @@ mod tests {
         db.close().await;
     }
 
-    /// The control for the test above: with no `visible` the open is what it always was — the same
-    /// profile the policy chose, nothing on the wire saying "window", and a row that says headless.
+    /// The control for the test above: with no `visible` the open uses the policy's profile, nothing
+    /// on the wire says "window", and the row says headless.
     #[tokio::test]
     async fn an_open_without_visible_is_headless_as_before() {
         let db = TempDb::new().await;
@@ -1695,7 +1676,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec §5.3a, and the shape that made the first version of `grant` wrong: a real login RETURNS
+    /// A real login RETURNS
     /// to where it started, so the chain names the destination twice. The set is granted together,
     /// and which member is the destination decides what a person sees on the revocation screen.
     #[tokio::test]
@@ -1715,7 +1696,7 @@ mod tests {
         .await
         .expect("grant");
 
-        // The stored form carries the port, because the port is part of the identity (spec §5.3)
+        // The stored form carries the port, because the port is part of the identity
         // — and it is the form the Go fence produces too, which is what makes the two lists one.
         assert_eq!(
             granted,
@@ -1798,14 +1779,13 @@ mod tests {
         db.close().await;
     }
 
-    // ---- writing (spec §6.2, extended) ---------------------------------------------------
+    // ---- writing ---------------------------------------------------
 
     /// The one line in `grant` that decides who may be written to, measured on its own.
     ///
-    /// Writing reaches the DESTINATION and never an identity provider, and this is not a tidy
-    /// distinction: the forms on an identity provider are LOGIN forms, which are precisely the forms
-    /// an agent must never submit. A grant that spread across the chain the way the read grant does
-    /// would put the one dangerous form in the set on the first login anyone performed.
+    /// Writing reaches the DESTINATION and never an identity provider: the forms on an identity
+    /// provider are LOGIN forms, which an agent must never submit. A grant that spread across the
+    /// chain like the read grant would put that form in the set on the first login.
     #[tokio::test]
     async fn a_write_grant_reaches_the_destination_and_never_an_identity_provider() {
         let db = TempDb::new().await;
@@ -1865,10 +1845,9 @@ mod tests {
 
     /// A later login answers for the destination, in BOTH directions.
     ///
-    /// The narrowing half is the one worth pinning. A permission that an answer can add and no
-    /// answer can remove is how a list stops matching what anyone believes it says — so an unticked
-    /// box on a host that was writable takes the grant away. The date and the reason it was first
-    /// granted for are untouched either way, because those are the audit trail.
+    /// The narrowing half is the one worth pinning: an unticked box on a host that was writable takes
+    /// the grant away. The date and the reason it was first granted for are untouched either way
+    /// (audit trail).
     #[tokio::test]
     async fn a_later_login_answers_for_the_destination_in_both_directions() {
         let db = TempDb::new().await;
@@ -1984,10 +1963,8 @@ mod tests {
 
     /// The write list travels with the placement, or the fence has nothing to enforce.
     ///
-    /// The half that would fail silently: a placement carrying the sites and not the grants is a
-    /// browser that refuses every submission while the database says the permission was given, and
-    /// nothing anywhere would report a problem — the agent would simply be told no, correctly, about
-    /// a rule nobody wrote.
+    /// The half that would fail silently: a placement carrying the sites and not the grants refuses
+    /// every submission while the database says the permission was given, and nothing reports it.
     #[tokio::test]
     async fn the_write_list_travels_with_the_placement() {
         let db = TempDb::new().await;
@@ -2144,10 +2121,9 @@ mod tests {
 
     /// Forgetting a profile takes the PERMISSIONS and leaves the RECORD.
     ///
-    /// The two are different kinds of thing, and this is the same line `browser_sessions` already
-    /// sits on: forgetting closes the sessions and does not delete them. A gesture that erased what
-    /// an agent had already done under a grant would make "forget this profile" the way to clear the
-    /// evidence, which is the opposite of what §10 asks it to be.
+    /// Same line `browser_sessions` already sits on: forgetting closes the sessions and does not
+    /// delete them. Erasing what an agent had done under a grant would make "forget this profile"
+    /// the way to clear the evidence.
     #[tokio::test]
     async fn forgetting_a_profile_keeps_the_record_of_what_was_written() {
         let db = TempDb::new().await;
@@ -2247,7 +2223,7 @@ mod tests {
     }
 
     /// The control, and the ordinary case: anything not on the list is a throwaway. Not a refusal —
-    /// a downgrade (spec §5.4) — and the throwaway carries no site list at all.
+    /// a downgrade — and the throwaway carries no site list at all.
     #[tokio::test]
     async fn an_unlisted_host_opens_in_a_throwaway() {
         let db = TempDb::new().await;
@@ -2282,7 +2258,7 @@ mod tests {
         };
         assert_eq!(row.profile_kind, "ephemeral");
         assert_eq!(row.rule, browser_policy::RULE_OFF_LIST);
-        // The PROFILE belongs to no project; the session was still opened for one, and spec §4.5's
+        // The PROFILE belongs to no project; the session was still opened for one, and the
         // handover reads exactly this field to know where to establish the login.
         assert_eq!(row.project_id.as_deref(), Some("acme"));
         assert_eq!(row.profile_id, "r7", "one throwaway per run");
@@ -2293,7 +2269,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec §5.4's redirect trap, and the reason an open can happen twice.
+    /// The redirect trap, and the reason an open can happen twice.
     ///
     /// A listed host with an open redirect must not launder a stranger's page into the profile that
     /// holds the logins. The fence refuses the document there, so nothing runs; this asserts that the
@@ -2358,7 +2334,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec §6.0b. The autonomous path is a seam and not a road: it is refused structurally, and the
+    /// The autonomous path is a seam and not a road: it is refused structurally, and the
     /// refusal says so rather than looking like something the person can fix by opening the shell.
     #[tokio::test]
     async fn an_autonomous_surface_is_refused_before_anything_is_opened() {
@@ -2398,7 +2374,7 @@ mod tests {
         db.close().await;
     }
 
-    /// The pillar ships off (spec §14.2), and off means the sidecar is never called — not that the
+    /// The pillar ships off, and off means the sidecar is never called — not that the
     /// call fails somewhere further in.
     #[tokio::test]
     async fn a_disabled_pillar_opens_nothing() {
@@ -2453,7 +2429,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec §9.1: the sidecar restarting costs every live session. What must not survive is a row
+    /// The sidecar restarting costs every live session. What must not survive is a row
     /// here saying "open" about a browser that no longer exists — which is worse than saying nothing,
     /// because the UI would offer to take the wheel of it.
     #[tokio::test]
@@ -2588,7 +2564,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Inserts one bare row, the way a database written before the seat column would hold it.
+    /// Inserts one bare row, as a database predating the seat column would hold it.
     async fn raw_session(
         pool: &sqlx::SqlitePool,
         profile_kind: &str,
@@ -2609,8 +2585,8 @@ mod tests {
         .last_insert_rowid()
     }
 
-    /// Rows that existed before the seat column was added are today's behaviour, a real window, and
-    /// the migration must say so rather than leave them NULL (which means "no person drives yet").
+    /// Rows predating the seat column are a real window, and the migration must say so rather than
+    /// leave them NULL (which means "no person drives yet").
     #[tokio::test]
     async fn volante_migration_leaves_existing_rows_window() {
         let pool = crate::testdb::pool_migrated_through(166).await;
@@ -2717,8 +2693,8 @@ mod tests {
         db.close().await;
     }
 
-    /// Embedding forced on but no shell registered for the project: the open goes headless, exactly
-    /// as before, and nothing is queued for a shell that is not there.
+    /// Embedding forced on but no shell registered for the project: the open goes headless and
+    /// nothing is queued for a shell that is not there.
     #[tokio::test]
     async fn an_open_without_a_registration_stays_headless_even_where_embedding_is_supported() {
         let db = TempDb::new().await;
@@ -2941,7 +2917,7 @@ mod tests {
     }
 
     /// The no-project scope is served by the shell's none registration, with ONE stable ephemeral
-    /// placement for `prepare` and `attach` (plan D5) under the sidecar key "(no project)".
+    /// placement for `prepare` and `attach` under the sidecar key "(no project)".
     #[tokio::test]
     async fn a_no_project_open_goes_embedded_when_the_shell_registered_that_scope() {
         let db = TempDb::new().await;
@@ -3215,7 +3191,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec agente-de-browser-ligado §6: `browser_open` with no `project_id`, from a chat turn whose
+    /// `browser_open` with no `project_id`, from a chat turn whose
     /// run has no project (a chat with no `cwd`), goes to the shell in the no-project scope with the
     /// throwaway profile, and the row records NULL.
     #[tokio::test]
@@ -3622,7 +3598,7 @@ mod tests {
         db.close().await;
     }
 
-    /// Spec §5, "child archived": the agent tabs the archived chat owns close, whichever way they
+    /// Child archived: the agent tabs the archived chat owns close, whichever way they
     /// answer to it (stamped, or through the run); another chat's tabs and a chatless run's stay.
     #[tokio::test]
     async fn archiving_a_chat_closes_the_agent_tabs_it_owns_and_only_those() {

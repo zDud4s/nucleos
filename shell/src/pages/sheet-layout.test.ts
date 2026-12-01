@@ -9,9 +9,8 @@ const sheet = (name: string) =>
 const feed = sheet("feed.css");
 const autopilot = sheet("autopilot.css");
 const body = (css: string, rule: RegExp) => rule.exec(css)?.[1] ?? "";
-// Written plainly since round 12: `scripts/css-contract.mjs` masks `--custom-property` literals,
-// so this no longer surfaces as a class nobody defined. It used to be built from three fragments
-// to dodge that, with nothing here to say so.
+// `scripts/css-contract.mjs` masks `--custom-property` literals, so this plain literal does not
+// surface as a class nobody defined.
 const feedControlHeight = "--feed-control-h";
 
 describe("two layout facts a stylesheet owns", () => {

@@ -147,11 +147,9 @@ pub fn init(log_dir: &Path) -> WorkerGuard {
 
 /// PURE: whether a file name is one this appender wrote before it took its current shape.
 ///
-/// The old name put the date last (`nucleos-core.log.2026-07-22`); the current one puts it in the
-/// middle (`nucleos-core.2026-07-22.log`). That matters because `max_log_files` only ever deletes
-/// files it RECOGNISES, and it recognises the current pattern — so everything written under the old
-/// one sits outside retention permanently. 52 MB of it on the machine where this was found, the
-/// largest single file 35 MB.
+/// Files under the old name (`nucleos-core.log.2026-07-22`, date last) sit outside retention
+/// forever: `max_log_files` only deletes files it RECOGNISES, and it recognises the current
+/// pattern (`nucleos-core.2026-07-22.log`).
 ///
 /// Deliberately strict: the prefix, then a date and nothing else. A loose match here deletes
 /// somebody's notes out of a directory they did not expect to be swept.

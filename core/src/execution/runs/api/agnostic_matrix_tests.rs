@@ -1,12 +1,11 @@
-//! The engine-agnostic execution matrix: the same role map and the same tool calls under three engine
-//! configurations (Codex only, Claude only, mixed), with no live model.
-//!
-//! It lives here and not in `core/tests/agnostic_matrix.rs` because `core/tests` is `autotests = false`
-//! (those guards are compiled into the daemon binary's tests) and `phase_launch` is `pub(super)`.
-//! The tree half of a launch is `resolve_choice` + `NodeLaunchRoute::from_choice`, the two calls
-//! `tree_job::node_run::launch_route` makes; `node_gate` itself (the phase wall, the role table for a
-//! non-Claude node) is exercised against a real database in `hooks/gate.rs`, so here the tables it reads
-//! are asserted per engine instead.
+//! The engine-agnostic execution matrix: the same role map and the same tool calls under three
+//! engine configurations (Codex only, Claude only, mixed), with no live model. It lives here and
+//! not in `core/tests/agnostic_matrix.rs` because `core/tests` is `autotests = false` (those guards
+//! are compiled into the daemon binary's tests) and `phase_launch` is `pub(super)`. The tree half
+//! of a launch is `resolve_choice` + `NodeLaunchRoute::from_choice`, the two calls
+//! `tree_job::node_run::launch_route` makes; `node_gate` itself (the phase wall, the role table for
+//! a non-Claude node) is exercised against a real database in `hooks/gate.rs`, so here the tables
+//! it reads are asserted per engine instead.
 
 use super::*;
 use crate::engines::adapters::engine_facts::{
@@ -114,9 +113,9 @@ fn each_phase_resolves_to_the_expected_runner_and_sandbox() {
                 .unwrap_or_else(|| panic!("{} / {phase}: no route", config.name));
             assert_eq!(runner_of(&route), expected, "{} / {phase}", config.name);
 
-            // Read-only where the engine has such a mode, and only for a read-only phase (`plan`, `review`:
-            // `rescue` writes its handoff, so it gets the write sandbox); an engine with none (and an
-            // unpinned phase) relies on the gate's phase wall alone.
+            // Read-only where the engine has such a mode, and only for a read-only phase (`plan`,
+            // `review`: `rescue` writes its handoff, so it gets the write sandbox); an engine with
+            // none (and an unpinned phase) relies on the gate's phase wall alone.
             let read_only_phase = matches!(*phase, "plan" | "review");
             let expected_sandbox = expected.and_then(|runner| {
                 if read_only_phase {
@@ -147,8 +146,8 @@ fn a_request_engine_beats_the_configured_phase_choice_on_every_config() {
 
 #[test]
 fn the_same_tool_calls_get_the_same_phase_walls_on_both_engines() {
-    // The phase wall is keyed by the phase and never by the engine: a config only changes who runs the
-    // phase, not what the phase may do.
+    // The phase wall is keyed by the phase and never by the engine: a config only changes who runs
+    // the phase, not what the phase may do.
     let input = serde_json::json!({});
     for phase in ["plan", "review", "rescue"] {
         assert!(

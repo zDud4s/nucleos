@@ -1,4 +1,4 @@
-//! Importing a unit's work into the owner's repository by bundle (D11, Phase 2b).
+//! Importing a unit's work into the owner's repository by bundle.
 //!
 //! The unit repo is the sandbox's: whatever it holds may have been written by a hostile agent. So
 //! nothing is fetched from it directly. The flow is:

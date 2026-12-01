@@ -1,8 +1,7 @@
 //! `GET /projects/{id}/tuner-changes`: the parameter writes the tuner made in a project.
 //!
-//! Read-only view over the history of `workflows::param_service`: a tuner change is a history row
-//! whose actor is `tuner:<id>`. Like `/workflow-params*`, the route is in no scope table of
-//! `auth.rs`, so only the control token and an Admin key reach it.
+//! A tuner change is a `workflows::param_service` history row whose actor is `tuner:<id>`. The route
+//! is in no scope table of `auth.rs`, so only the control token and an Admin key reach it.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;

@@ -38,8 +38,7 @@ const REMOTE_SELF_ROUTES: &[(Method, &str)] = &[
 
 /// What a node daemon's device reaches, and nothing else: hello, the metric push, the rules, the
 /// registry, the holder move (a node may only name its own machine there) and the context pull.
-/// Not even
-/// [`REMOTE_SELF_ROUTES`]: a node is a machine, not someone logged in.
+/// Not even [`REMOTE_SELF_ROUTES`]: a node is a machine, not someone logged in.
 pub const NODE_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/central/hello"),
     (Method::POST, "/central/ingest"),
@@ -49,11 +48,10 @@ pub const NODE_ROUTES: &[(Method, &str)] = &[
     (Method::GET, "/central/context"),
 ];
 
-/// The two `/central` routes an owner device reaches (Ruling 10): taking a project over on the
-/// daemon the owner is working on ("continue elsewhere"), and the folder its first-time clone
-/// would go into. Both act only on the daemon they hit and reach no other machine. Every other
-/// `/central` route stays with the control token and a node device: `central` is not in any segment
-/// list a device may use, so this is the only way in.
+/// The two `/central` routes an owner device reaches: taking a project over on the daemon the owner
+/// is working on, and the folder its first-time clone would go into. Both act only on the daemon
+/// they hit. Every other `/central` route stays with the control token and a node device.
+/// `central` is in no device segment list, so these two entries are the only way in for a device.
 pub(super) const REMOTE_OWNER_ROUTES: &[(Method, &str)] = &[
     (Method::POST, "/central/projects/{uid}/take"),
     (Method::GET, "/central/clone-default"),
@@ -77,7 +75,7 @@ pub(super) const REMOTE_DEVICE_REFUSED_ROUTES: &[(Method, &str)] = &[
 ///    (`grants`): read-only gets `READ_ONLY_ROUTES`, run-creating adds `RUN_CREATING_ROUTES`,
 ///    admin gets everything under the segment.
 /// 3. A first segment in [`REMOTE_ADMIN_SEGMENTS`] is reachable only by an Admin device, graded as
-///    the Admin token (owner decision 2026-10-29: the owner working from another machine).
+///    the Admin token.
 /// 4. Anything else is refused, whatever the level: the hard-deny set in
 ///    `REMOTE_DENIED_SEGMENTS` (shutdown/update, machine settings and secrets, backups,
 ///    credential minting, sidecar control, messaging identity pairing, the remote owner surface,

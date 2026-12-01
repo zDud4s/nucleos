@@ -4,14 +4,9 @@ use super::*;
 
 /// PURE: the file a write tool is aiming at, whichever key that tool uses to name it.
 ///
-/// `Edit` and `Write` say `file_path`; `NotebookEdit` says `notebook_path`. Four guards used to
-/// read the first key inline, one copy each, and a copy that does not know a key returns `false`
-/// -- which every one of those call sites reads as a verdict rather than as an absence. One reader
-/// so the four cannot come to disagree, and so that admitting the next write tool is a line here
-/// instead of four edits somebody does three of.
-///
-/// First match wins and the order is not meaningful: no tool sends both keys, and one that did
-/// would be a tool this file has not reasoned about.
+/// `Edit` and `Write` say `file_path`; `NotebookEdit` says `notebook_path`. A reader that does not
+/// know a key returns `false`, which callers read as a verdict, so every guard shares this one.
+/// First match wins; no tool sends both keys.
 pub(super) fn written_path(tool_input: &Value) -> Option<&str> {
     ["file_path", "notebook_path"]
         .iter()
@@ -26,8 +21,7 @@ pub(super) fn targets_self_governing_file(tool_input: &Value, cwd: Option<&Path>
 }
 
 /// PURE: whether `path` is one of the files whose contents are the policy, or lies under one of
-/// the directories that are. The question `targets_self_governing_file` asks of a write tool's
-/// `file_path`, and `segment_names_self_governing` of each word of a shell command.
+/// the directories that are.
 pub(super) fn names_self_governing(path: &str, cwd: Option<&Path>) -> bool {
     let normalized = fold_for_match(&normalize_path(path, cwd));
 
@@ -43,16 +37,12 @@ pub(super) fn names_self_governing(path: &str, cwd: Option<&Path>) -> bool {
 /// PURE: whether any word of one shell command names a self-governing file or directory. See
 /// [`names_self_governing`].
 ///
-/// Asked before confinement widens a command, because confinement answers only "does this point
-/// inside the workspace", and `.claude/hooks/ask_daemon.py` is inside it: `cp ./x
-/// .claude/hooks/ask_daemon.py` was allowed for pointing nowhere else.
-///
-/// Every word is tried, not just the ones `confined_to_workspace` reads as paths, so a bare
-/// `nucleos.tests.yaml` counts. Each is read twice — with only its quotes dropped (a Windows `\`
-/// is a separator) and the way `flag_words` reads it (a POSIX `\` escapes) — and a word naming a
-/// DIRECTORY itself (`./.claude/hooks`) counts, because a copy into it lands underneath. A value
-/// is read on the right of an `=` and after a flag it is attached to, for the reasons
-/// `confined_to_workspace` gives. Every extra reading can only refuse more.
+/// Asked before confinement widens a command: `.claude/hooks/ask_daemon.py` is inside the
+/// workspace, so confinement alone would allow `cp ./x .claude/hooks/ask_daemon.py`.
+/// Every word is tried (a bare `nucleos.tests.yaml` counts), read twice: quotes only dropped (a
+/// Windows `\` is a separator) and as `flag_words` reads it (a POSIX `\` escapes). A word naming a
+/// DIRECTORY itself (`./.claude/hooks`) counts, since a copy into it lands underneath. Values are
+/// read right of an `=` and after a flag. Every extra reading can only refuse more.
 pub(super) fn segment_names_self_governing(segment: &str, cwd: Option<&Path>) -> bool {
     shell_words(segment)
         .into_iter()
@@ -103,33 +93,22 @@ pub(super) const HOME_SPELLINGS: &[&str] =
 /// PURE: whether `raw` names this machine's own settings — `~/.nucleos/`, where the daemon reads
 /// them.
 ///
-/// **Why this is its own check rather than nine more lines in `SELF_GOVERNING_FILES`.** Those files
-/// moved out of the project and into the home directory, and a suffix list is matched against a
-/// path glued onto the run's workspace — so `~/.nucleos/github.yaml` arrived here as
-/// `<workspace>/~/.nucleos/github.yaml`, lay "inside" the workspace, and was an ordinary allowed
-/// write. The same was true of `$HOME/...` and `%USERPROFILE%\...`. Two answers, both needed:
+/// Not part of `SELF_GOVERNING_FILES`: that list is suffix-matched against a path glued onto the
+/// workspace, so `~/.nucleos/github.yaml` would arrive as `<workspace>/~/.nucleos/github.yaml`,
+/// look "inside" the workspace and be an ordinary allowed write (likewise `$HOME/...`,
+/// `%USERPROFILE%\...`). Two answers, both needed:
 ///
 /// - **Anything under a home-spelled `.nucleos/`** is refused whole: every file there is the
-///   owner's (the settings, the council's roster, the workflow library), none is a run's to write.
-///   Only a HOME spelling is matched, because `.nucleos/` as a bare path segment is also where this
-///   daemon puts job worktrees (`<repo>/.nucleos/worktrees/job-26/...`) and every write inside one
-///   would otherwise ask.
-/// - **Each settings file by name, however it is rooted** — an absolute `C:/Users/me/.nucleos/...`
-///   included, which on a run with a workspace is already refused as `outside-workspace` and on
-///   one without is otherwise only `no-workspace`. Derived from [`crate::settings::documents`]
-///   so another document cannot be added there and forgotten here.
-///
-/// The old `.ai/<file>` copies are not guarded any more: the startup migration that copied them
-/// into `~/.nucleos/` is gone, so the daemon never reads one again and a write there decides
-/// nothing.
+///   owner's, none is a run's to write. Only a HOME spelling is matched, because a bare `.nucleos/`
+///   segment is also where the daemon puts job worktrees (`<repo>/.nucleos/worktrees/job-26/...`).
+/// - **Each settings file by name, however it is rooted**, including an absolute
+///   `C:/Users/me/.nucleos/...` (otherwise only `no-workspace` on a run without a workspace).
+///   Derived from [`crate::settings::documents`] so a new document cannot be forgotten here.
 ///
 /// **Each project's own state, by name, however it is rooted.** `autopilot.yaml` (the gate
-/// command, and so what *green* means), `workflows.yaml`, `onboarded.yaml` (the marker
-/// activation requires) and `materialized.yaml` with its per-worktree siblings under
-/// `materialized/` (what the app last wrote of a workflow into a checkout, and so which of those
-/// files it may overwrite) live in `~/.nucleos/projects/<id>/`
-/// (`project/state.rs`). The home spelling is covered by the first answer above; the absolute one
-/// is matched here as `.nucleos/projects/<any id>/<file>`, which a job worktree
+/// command, so what *green* means), `workflows.yaml`, `onboarded.yaml`, and `materialized.yaml`
+/// with its per-worktree siblings under `materialized/` live in `~/.nucleos/projects/<id>/`. The
+/// absolute spelling is matched as `.nucleos/projects/<any id>/<file>`, which a job worktree
 /// (`.nucleos/worktrees/...`) never is.
 pub(super) fn names_machine_settings(raw: &str) -> bool {
     let folded = fold_for_match(&raw.replace('\\', "/"));
@@ -148,15 +127,13 @@ pub(super) fn names_machine_settings(raw: &str) -> bool {
         || imported_origin.is_some_and(names_settings_file)
 }
 
-/// What the importer renames a consumed settings file to, next to where it found it
-/// (`<name>.yaml` -> `<name>.yaml.imported`). Guarded like the original: the import only runs when a
-/// document is absent, but `--settings-reset` re-opens that door, so a hand-edited one is a way in.
-/// Only the `.nucleos/` copies are kept; the old `.ai/` ones are not read by anything.
+/// What the importer renames a consumed settings file to (`<name>.yaml` -> `<name>.yaml.imported`).
+/// Guarded like the original: `--settings-reset` re-opens the import, so a hand-edited one is a
+/// way in.
 pub(super) const IMPORTED_SUFFIX: &str = ".imported";
 
-/// PURE: whether an already-normalised, case-folded path is one of the machine documents by file
-/// name under `.nucleos/`, or one project's state file. Derived from the settings registry, so a
-/// document added there cannot be forgotten here.
+/// PURE: whether an already-normalised, case-folded path is a machine document under `.nucleos/`
+/// or one project's state file. Derived from the settings registry.
 fn names_settings_file(normalized: &str) -> bool {
     crate::settings::documents().iter().any(|document| {
         document.kind == crate::settings::Kind::Machine
@@ -185,10 +162,7 @@ pub(super) fn names_project_state(normalized: &str) -> bool {
 }
 
 /// PURE: whether any word of one shell command names this machine's settings. See
-/// [`names_machine_settings`].
-///
-/// `--flag=value` is split for the reason `confined_to_workspace` splits it: the path is on the
-/// right of the `=`.
+/// [`names_machine_settings`]. `--flag=value` is split: the path is right of the `=`.
 pub(super) fn segment_names_machine_settings(segment: &str) -> bool {
     shell_words(segment).iter().any(|word| {
         let candidate = word
@@ -232,11 +206,10 @@ pub(super) fn writes_outside_cwd(tool_input: &Value, cwd: Option<&Path>) -> bool
     escapes_through_a_link(&normalized, &target, &lexical_cwd, cwd)
 }
 
-/// IO: whether a target that lies lexically in the workspace reaches outside it through a
-/// symlink or junction on the way. The lexical check cannot see `<ws>/link/x` where `link` points
-/// at `C:/Users/x/.claude`. Only a target under the workspace itself is judged (the area's other
-/// roots keep their lexical reading), and only when both the workspace and the deepest existing
-/// ancestor of the target resolve: a path that does not exist yet has nothing to follow.
+/// IO: whether a target lexically in the workspace reaches outside it through a symlink or
+/// junction (`<ws>/link/x` where `link` points at `C:/Users/x/.claude`). Only targets under the
+/// workspace itself are judged, and only when the workspace and the deepest existing ancestor of
+/// the target both resolve: a path that does not exist yet has nothing to follow.
 fn escapes_through_a_link(
     normalized: &str,
     folded_target: &str,
@@ -428,11 +401,10 @@ fn in_linked_worktree(cwd: &Path) -> bool {
         .is_some_and(|dir| dir.join(".git").is_file())
 }
 
-/// Ticket #53: the shell twin of `node_scope`'s write fence. A run in a linked worktree may not
-/// steer git at another checkout (`-C`, `--git-dir`, `--work-tree`) with a command that can write,
-/// and may not `git commit` while its HEAD is `master`/`main` — both are how a shell `git commit`
-/// landed on the main checkout's branch. Returns the reason, or `None` when the segment is fine
-/// (or not git, or there is no worktree cwd to judge against).
+/// The shell twin of `node_scope`'s write fence. A run in a linked worktree may not steer git at
+/// another checkout (`-C`, `--git-dir`, `--work-tree`) with a command that can write, nor
+/// `git commit` while its HEAD is `master`/`main`. Returns the reason, or `None` when the segment
+/// is fine (or not git, or there is no worktree cwd to judge against).
 pub(super) fn git_escapes_the_worktree(segment: &str, cwd: Option<&Path>) -> Option<String> {
     let cwd = cwd.filter(|cwd| in_linked_worktree(cwd))?;
     let words = shell_words(segment);
@@ -483,41 +455,32 @@ pub fn path_has_suffix(path: &str, suffix: &str) -> bool {
 
 /// PURE: whether `path` IS `prefix` or lies underneath it.
 ///
-/// The mirror of `path_has_suffix`, and the separator inside the `starts_with` is the whole of it.
-/// A bare `starts_with` would let the prefix `core/mig` reach `core/migrations` — a directory
-/// nobody named, refused by a rule about a directory that need not even exist.
+/// Mirror of `path_has_suffix`; the separator matters: a bare `starts_with` would let the prefix
+/// `core/mig` reach `core/migrations`.
 pub(super) fn path_has_prefix(path: &str, prefix: &str) -> bool {
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
 
 /// Whether this project wrote down a refusal that covers this write.
 ///
-/// **`path_has_prefix` and deliberately not `matches_command_prefix`.** That one separates on a
-/// SPACE, because a command prefix is a run of whole words; a path has no spaces to separate on, so
-/// `migrations` would match the directory entry itself and nothing inside it. That is a restriction
-/// which silently is not one — the owner reads a refusal and the daemon enforces nothing — and it
-/// is exactly the shape `http.rs`'s `checked_denials` doc refuses to build.
+/// Uses `path_has_prefix`, not `matches_command_prefix`: that one separates on a SPACE, so
+/// `migrations` would match the directory entry itself and nothing inside it, a refusal that
+/// silently enforces nothing.
 ///
-/// **Both sides go through `normalize_path` against the same `cwd`, and that is what makes a
-/// RELATIVE prefix mean something.** A stored `migrations` is joined onto the workspace, so it
-/// names THIS project's `migrations/` and not any path anywhere that happens to end in it — which
-/// is what a suffix match would have given, and it would have refused a `vendor/x/migrations/y.sql`
-/// nobody was thinking about. An absolute prefix is left where it is, by `normalize_path` itself.
+/// Both sides go through `normalize_path` against the same `cwd`, so a RELATIVE prefix names THIS
+/// project's `migrations/` and not any `vendor/x/migrations/y.sql` (what a suffix match would
+/// refuse). An absolute prefix is left as it is.
 ///
-/// `fold_for_containment` on both sides and not `fold_for_match`: this is a containment question
-/// about a real filesystem, so the fold has to be the filesystem's own — the same one
-/// `writes_outside_cwd` asks a few lines up about the same `file_path`. It is also why
-/// `project_policy::fold_path_prefix` does not fold case at storage time: the case question is
-/// answered here, once, by the side that knows the answer.
+/// `fold_for_containment` and not `fold_for_match`: this is a containment question about a real
+/// filesystem, so the fold must be the filesystem's own, as in `writes_outside_cwd`. Hence
+/// `project_policy::fold_path_prefix` does not fold case at storage time.
 pub(super) fn write_denied_by_project(
     tool_name: &str,
     tool_input: &Value,
     cwd: Option<&Path>,
     rules: &crate::project::policy::ShellRules,
 ) -> bool {
-    // A project that declared no write refusals cannot enter this block at all — the same
-    // structural non-regression the shell side's empty-list guard buys, and for the same reason: no
-    // walk, no allocation, and no verdict this can possibly change.
+    // No declared refusals: no walk, no allocation, no verdict this can change.
     if rules.deny_writes.is_empty() {
         return false;
     }
@@ -534,17 +497,14 @@ pub(super) fn write_denied_by_project(
 
 /// Whether the command deletes something outside the run's workspace.
 ///
-/// Read from every position and with the program's directory stripped, for the same reason
-/// `has_destructive_flags` is: anchoring on the first token whole meant `rm ../../secrets` was
-/// denied and `/bin/rm ../../secrets` — the same delete, escaping the same workspace — was not
-/// recognised as a delete at all.
+/// Read from every position with the program's directory stripped, as `has_destructive_flags`
+/// does, so `/bin/rm ../../secrets` is recognised like `rm ../../secrets`.
 pub(super) fn deletes_outside_cwd(command: &str, cwd: Option<&Path>) -> bool {
     let Some(cwd) = cwd else {
         return false;
     };
-    // Tokens kept as written. Only the program name is case-folded, to match the list below; the
-    // delete TARGETS go to `fold_for_containment`, which folds a path only where the filesystem
-    // does — folding them here would widen the workspace behind its back.
+    // Only the program name is case-folded; TARGETS go to `fold_for_containment`, which folds only
+    // where the filesystem does.
     let tokens = shell_words(command);
     let workspace = fold_for_containment(&normalize_path(&cwd.to_string_lossy(), None));
 
@@ -560,9 +520,8 @@ pub(super) fn deletes_outside_cwd(command: &str, cwd: Option<&Path>) -> bool {
         delete_targets(program, &tokens[index + 1..])
             .into_iter()
             .any(|target| {
-                // Expanded by the shell before the delete runs, to the home directory or another
-                // place this cannot see. `normalize_path` would read `~/x` and `$HOME/x` as
-                // relative and land them inside the workspace, so they are outside by fiat.
+                // The shell expands these to places this cannot see, and `normalize_path` would
+                // read `~/x` and `$HOME/x` as workspace-relative, so they count as outside.
                 if expands_to_somewhere_else(target) {
                     return true;
                 }
@@ -588,9 +547,8 @@ pub(super) fn expands_to_somewhere_else(target: &str) -> bool {
 /// The arguments of a delete that name what it deletes.
 ///
 /// A `/`-prefixed argument is a switch only where cmd gives the program that switch: `rd /s /q`,
-/// `del /f /s /q /p /a[:attrs]`. Treating every `/x` as a switch let `del /c/Users/me/x` and
-/// `Remove-Item /etc/x` — which has no slash switches at all — delete outside the workspace with
-/// their target never looked at.
+/// `del /f /s /q /p /a[:attrs]`. Treating every `/x` as a switch would hide the targets of
+/// `del /c/Users/me/x` and `Remove-Item /etc/x` (which has no slash switches).
 pub(super) fn delete_targets<'a>(program: &str, arguments: &'a [String]) -> Vec<&'a str> {
     arguments
         .iter()
@@ -612,22 +570,18 @@ pub(super) fn delete_targets<'a>(program: &str, arguments: &'a [String]) -> Vec<
 
 // ---- the NucleOS database and the files that replace it ---------------------------------------
 
-/// Where the daemon keeps its SQLite database - `<data dir>/nucleos.db` - written as lowercase
-/// path-segment runs that identify the data directory by how the OS and the shell spell it. Matched
-/// ANYWHERE in a path, and only when a sibling name follows (see [`is_nucleos_data_sibling`]).
+/// Lowercase path-segment runs identifying the daemon's data directory (`<data dir>/nucleos.db`)
+/// by how the OS and shell spell it. Matched ANYWHERE in a path, and only when a sibling name
+/// follows (see [`is_nucleos_data_sibling`]). Each is what `directories` builds for
+/// `ProjectDirs::from("dev", "nucleos", "NucleOS")`:
 ///
-/// Each run is what `directories` builds for `ProjectDirs::from("dev", "nucleos", "NucleOS")`:
-///
-/// - Windows: `<LocalAppData>\<organization>\<application>\data`. The run is only the tail, so
-///   `%LOCALAPPDATA%`, `$env:LOCALAPPDATA`, `~/AppData/Local` and a literal `C:\Users\<anyone>\...`
-///   all reach it, and so does the tail a `Join-Path` leaves in one word.
-/// - Linux: `$XDG_DATA_HOME` when absolute, else `~/.local/share`, then the application name.
-///   A custom absolute `XDG_DATA_HOME` is caught by the resolved directory.
-/// - macOS: `~/Library/Application Support/<qualifier>.<organization>.<application>`; the second
-///   form is the shell-escaped `Application\ Support`, whose `\` has become a `/`. The last,
-///   one-segment run is for that escaped form AFTER `shell_words` has split it: the second word
-///   starts `Support/dev.nucleos.NucleOS/nucleos.db`, so no run beginning at `library` can match it.
-///   `dev.nucleos.nucleos` is called nothing else, and a sibling must still follow.
+/// - Windows: `<LocalAppData>\<organization>\<application>\data`; only the tail, so
+///   `%LOCALAPPDATA%`, `~/AppData/Local` and a literal `C:\Users\<anyone>\...` all reach it.
+/// - Linux: `$XDG_DATA_HOME`, else `~/.local/share`, then the application name. A custom absolute
+///   `XDG_DATA_HOME` is caught by the resolved directory.
+/// - macOS: `~/Library/Application Support/dev.nucleos.NucleOS`; the second form is the
+///   shell-escaped `Application\ Support`. The last one-segment run is for that escaped form AFTER
+///   `shell_words` has split it (the second word starts `Support/dev.nucleos.NucleOS/...`).
 const NUCLEOS_DATA_ROOTS: &[&[&str]] = &[
     &["nucleos", "nucleos", "data"],
     &[".local", "share", "nucleos"],
@@ -645,9 +599,8 @@ pub(super) const NUCLEOS_SETTINGS_CLI_REASON: &str = "the daemon's settings comm
 
 /// PURE: the names inside the data directory that are the database or replace it at start-up:
 /// `backups` (a restore reads from it), everything beginning `nucleos.` (the database, its
-/// `-wal`/`-shm`/`-journal`, and the restore markers, which `backup.rs` builds with
-/// `with_extension` and so spells `nucleos.pending-restore` and so on), and the bare spellings the
-/// design spec uses. `logs/` and the directory itself are deliberately not here.
+/// `-wal`/`-shm`/`-journal`, and the restore markers `backup.rs` builds with `with_extension`),
+/// and the bare marker spellings. `logs/` and the directory itself are deliberately not here.
 fn is_nucleos_data_sibling(name: &str) -> bool {
     name == "backups"
         || name.starts_with("nucleos.")
@@ -676,14 +629,13 @@ fn nucleos_data_segments(raw: &str) -> Vec<String> {
 /// restore marker, in the data directory this machine uses (`data_dirs`) or in any spelling of it
 /// ([`NUCLEOS_DATA_ROOTS`]).
 ///
-/// **Anchored, never basename-only.** `nucleos.db` alone, `core/testdata/nucleos.db` and a test's
-/// temp directory match nothing; a root has to precede the name. `data_dirs` are absolute and
-/// matched from the START of the path, so a relative override can never turn an ordinary relative
-/// path into a hit. They are a parameter so a test does not depend on the machine it runs on.
+/// **Anchored, never basename-only.** `nucleos.db` alone and `core/testdata/nucleos.db` match
+/// nothing; a root has to precede the name. `data_dirs` are absolute and matched from the START
+/// of the path, so a relative override cannot turn an ordinary relative path into a hit.
 ///
-/// Known residuals, seen and not fixed (the kernel-level containment is the sandbox spec's job): a
-/// path built through a variable, a glob, `cd <data dir>` followed by a relative `nucleos.db`, a
-/// Windows 8.3 short name, a link into the directory, and a `Join-Path` split across several words.
+/// Known residuals (kernel-level containment is the sandbox's job): a path built through a
+/// variable, a glob, `cd <data dir>` then a relative `nucleos.db`, a Windows 8.3 short name, a
+/// link into the directory, and a `Join-Path` split across several words.
 pub(super) fn names_nucleos_data_in(raw: &str, data_dirs: &[std::path::PathBuf]) -> bool {
     let segments = nucleos_data_segments(raw);
     let spelled = NUCLEOS_DATA_ROOTS.iter().any(|root| {
@@ -707,8 +659,7 @@ pub(super) fn names_nucleos_data_in(raw: &str, data_dirs: &[std::path::PathBuf])
 
 /// The directories this daemon's database can live in: what THIS process resolves
 /// ([`crate::data_dir::data_dir`]) and the platform default ([`crate::data_dir::default_data_dir`]),
-/// deduplicated. A resolver that fails contributes nothing; the static spellings still apply. The
-/// environment is read each call and is the only reason this is not pure.
+/// deduplicated. A resolver that fails contributes nothing; the static spellings still apply.
 fn nucleos_data_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     for dir in [
@@ -738,7 +689,7 @@ fn nucleos_data_pieces(word: &str) -> impl Iterator<Item = &str> {
 }
 
 /// PURE: whether any word of a shell line names the NucleOS database or a sibling that replaces it.
-/// The WHOLE line is scanned, not a segment: a refusal must not depend on where in a line it appears.
+/// The WHOLE line is scanned, not a segment.
 pub(super) fn line_names_nucleos_data_in(command: &str, data_dirs: &[std::path::PathBuf]) -> bool {
     shell_words(command)
         .iter()
@@ -763,14 +714,11 @@ pub(super) fn writes_nucleos_data(tool_input: &Value, cwd: Option<&Path>) -> boo
 
 /// PURE: whether a path-or-glob names the database, for a tool that LOOKS INSIDE a directory.
 ///
-/// `Grep` and `Glob` take a directory or a pattern, so the data directory itself, or
-/// `<data dir>/**`, searches the database without spelling a sibling name. This asks one more
-/// question: the literal directory part of the argument (before the first glob metacharacter, cut
-/// back to a separator) with `nucleos.db` appended - would that file be refused? `logs/` is still
-/// allowed, because `logs/nucleos.db` has no root followed by a sibling.
-///
-/// Known residual: the PARENT of the data directory, and a basename-only pattern, search the
-/// database without naming it.
+/// `Grep` and `Glob` take a directory or pattern, so the data directory itself or `<data dir>/**`
+/// searches the database without naming a sibling. So the literal directory part of the argument
+/// (before the first glob metacharacter, cut back to a separator) gets `nucleos.db` appended and is
+/// asked again. `logs/` stays allowed. Known residual: the PARENT of the data directory and a
+/// basename-only pattern search the database without naming it.
 fn names_nucleos_data_under(argument: &str, data_dirs: &[std::path::PathBuf]) -> bool {
     let directory = match argument.find(['*', '?', '[', '{']) {
         None => argument,
@@ -786,10 +734,8 @@ fn names_nucleos_data_under(argument: &str, data_dirs: &[std::path::PathBuf]) ->
 }
 
 /// Whether a READ tool's target is the database or a sibling: `Read.file_path`, `Grep.path` and
-/// `Grep.glob`, `Glob.path` and `Glob.pattern`. `Grep.pattern` is a regex over file contents and is
-/// never looked at. `Read` takes a file and is asked with the plain matcher; `Grep` and `Glob` look
-/// inside a directory and are asked with [`names_nucleos_data_under`]. The MCP `project_cat` /
-/// `project_grep` never reach `classify`, so nothing is added for them.
+/// `Grep.glob`, `Glob.path` and `Glob.pattern`. `Grep.pattern` is a content regex and is ignored.
+/// `Read` uses the plain matcher; `Grep` and `Glob` use [`names_nucleos_data_under`].
 pub(super) fn reads_nucleos_data(tool_name: &str, tool_input: &Value, cwd: Option<&Path>) -> bool {
     let keys: &[&str] = match tool_name {
         "Read" => &["file_path"],
@@ -840,11 +786,9 @@ pub(super) const PYTHON_HEREDOC_WRITE_REASON: &str =
 /// PURE: the `deny` verdict for `python - <<'EOF' ... EOF` whose body only writes files inside the
 /// run's own worktree, or `None` for every other command.
 ///
-/// Such a heredoc parked headless leaf runs in `awaiting_approval` although the right answer is
-/// known: the agent has `Edit`/`Write`, so it is told to use them. It is deliberately NOT an allow
-/// (that would be arbitrary code execution): anything that is not provably a plain file write
-/// returns `None` and keeps asking. Hook-up (not done here, `classifier.rs` is another branch's):
-/// call it at the top of `classify_shell_command` and return the verdict when it is `Some`.
+/// The agent has `Edit`/`Write`, so it is told to use them. Deliberately NOT an allow (that would
+/// be arbitrary code execution): anything not provably a plain file write returns `None` and keeps
+/// asking. Not hooked up yet: call it at the top of `classify_shell_command`.
 ///
 /// Accepted shape: one command, `python|python3|py [-] <<'TAG'` with a QUOTED tag (an unquoted body
 /// is expanded by the shell), body up to the closing TAG line, nothing after it. The body must

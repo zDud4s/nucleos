@@ -16,15 +16,13 @@ function branch(overrides: Partial<BranchRow> = {}): BranchRow {
 
 describe("standingOf", () => {
   it("names the integration branch as itself rather than as a branch that is level with it", () => {
-    // Both would read `0/0`, and only one of them is a *place*. "Level with master" said about
-    // master is a sentence that makes somebody read it twice.
+    // Both would read `0/0`, and only one of them is a *place*.
     expect(standingOf(branch({ name: "master" }), "master")).toBe("integration");
   });
 
   /**
-   * The distinction the whole `measured` flag exists for. `0/0` means *identical to where work
-   * lands*; unmeasured means *nobody knows*. A panel that drew the second as the first would report
-   * every branch as up to date at exactly the moment the measurement stopped working.
+   * The distinction the `measured` flag exists for: `0/0` means *identical to where work lands*;
+   * unmeasured means *nobody knows*.
    */
   it("keeps an unmeasured branch apart from one that is level", () => {
     expect(standingOf(branch({ measured: false }), "master")).toBe("unmeasured");
@@ -43,9 +41,7 @@ describe("standingOf", () => {
   });
 
   /**
-   * Neither of these is a fault, and neither should be drawn as one. `off` for unmeasured says
-   * "nothing is known" without saying "something is broken", and `info` for the integration branch
-   * says "this is the place" without congratulating it.
+   * Neither of these is a fault, and neither should be drawn as one.
    */
   it("gives no standing a tone that reads as an alarm", () => {
     expect(STANDING_TONE.unmeasured).toBe("off");

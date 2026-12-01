@@ -2,16 +2,10 @@
 
 use super::*;
 
-/// Folds a finished node's outcome back into the job.
-///
-/// A pass does this before it decides anything, and it is the only part that runs whatever the
-/// brakes say: it records work that already happened. Refusing to write down a finished node
-/// because the budget ran out would lose the node and repeat it.
 /// What `reconcile_nodes` leaves behind for the pass that called it.
 ///
-/// A bool would have done and would have read as a bool at the call site. This exists because the
-/// one case that stops a pass — a worktree that could not be put back — retires the job as it goes,
-/// and a caller that carried on would be driving a job that has already ended.
+/// `JobRetired` stops the pass: a worktree that could not be put back retires the job as it goes, and
+/// a caller carrying on would be driving a job that already ended.
 pub(super) enum Reconciled {
     KeepGoing,
     JobRetired,
@@ -26,6 +20,9 @@ pub(super) async fn reconcile_nodes(state: &AppState, job: &JobRow) -> sqlx::Res
 
 /// Folds finished nodes back into the job on the clock the caller hands in, which is what the backoff of a transient
 /// API error is measured against: the pass's own `now`, and a test's fixed instant.
+///
+/// A pass does this before it decides anything and whatever the brakes say: it records work that
+/// already happened, and refusing to write down a finished node would lose it and repeat it.
 pub(super) async fn reconcile_nodes_at(
     state: &AppState,
     job: &JobRow,
@@ -35,8 +32,6 @@ pub(super) async fn reconcile_nodes_at(
 
     // An item claimed `running` whose run was never linked (the daemon died between the claim and
     // the link) belongs to nobody: passes of a job are serial and this runs at the start of one.
-    // Left alone it reads as a node in flight for ever. It goes back to the status it was claimed
-    // from, the same way `release_item` puts it back.
     sqlx::query(
         "UPDATE job_nodes
          SET status = CASE WHEN gate_attempts > 0 THEN 'gate_failed' ELSE 'pending' END,
@@ -63,12 +58,9 @@ pub(super) async fn reconcile_nodes_at(
         // **A terminal row whose task is still registered is not finished yet.** The run body
         // writes its ending first and only then decides on a context handoff, inserts the
         // successor and moves `job_nodes.run_id` onto it. A pass landing in that gap read the
-        // predecessor's `completed`, called the item implemented and gated or started the next
-        // item while the successor was editing the same tree. The registration outlives every
-        // write the body makes — it drops when the task returns, after the handoff — so waiting
-        // for it closes the gap without a second notion of "in handoff" to keep in step. A cancel
-        // removes the entry itself before it writes, and a restart starts with none, so neither
-        // can leave an item waiting on a task that is not there.
+        // predecessor's `completed` and started the next item while the successor was editing the same
+        // tree. A cancel removes the entry itself and a restart starts with none, so nothing waits on a
+        // task that is not there.
         if state
             .run_handles
             .lock()
@@ -81,8 +73,6 @@ pub(super) async fn reconcile_nodes_at(
         // **An `interrupted` item node is the daemon going away, not the item failing**, so the item
         // goes back to `pending` for a fresh run on the tree exactly as it stands: no revert (the
         // edits are the node's own half-finished work, which the new run continues) and no failure.
-        // The count is a column on the item, so it survives a restart and a crash loop cannot
-        // re-run an item forever. Past the cap the arms below take it as any dead node.
         let mut interruptions = 0i64;
         if run_status == "interrupted" {
             interruptions = sqlx::query_scalar(
@@ -116,19 +106,16 @@ pub(super) async fn reconcile_nodes_at(
         // **A node that failed on a transient API error says nothing about the item either**: no
         // answer at all, 408, 429 or any 5xx (529 "overloaded" among them), read off the run's last
         // `result` event exactly as the review's retry reads it. The item is run again, at most
-        // `MAX_ITEM_RETRIES_AFTER_TRANSIENT_ERROR` times, after the backoff for that retry. While the
-        // backoff runs the item stays `running` on its failed run — which every reader already takes
-        // as "a node is busy with this item", so nothing else is started on its tree — and this
-        // pass leaves it be until the time recorded on the row is reached. Then it goes back to
-        // `pending`, as an interruption does: the same item, a fresh attempt, the tree as it stands.
-        // Any other failure, and one past the cap, falls through to the arms below unchanged.
+        // `MAX_ITEM_RETRIES_AFTER_TRANSIENT_ERROR` times, after a backoff during which the item stays
+        // `running` on its failed run (so nothing else starts on its tree). Then it goes back to
+        // `pending`; any other failure, or one past the cap, falls through to the arms below.
         let mut transient_retries = 0i64;
         if run_status == "failed" {
             // **A node that died on an account's usage limit is not a transient API error to wait
             // out against the same account.** The account is marked exhausted and re-picked: the
             // item goes straight back to `pending`, uncounted and without backoff, and the node
-            // that starts next gets another account from the pool (cold). When none is left the
-            // job's brake parks the job until the earliest reset, so nothing is retried blind.
+            // that starts next gets another account from the pool. When none is left the job's brake
+            // parks the job until the earliest reset, so nothing is retried blind.
             match note_limit_of_run(pool, job, run_id, now).await? {
                 LimitOutcome::NotALimit => {}
                 outcome => {
@@ -249,32 +236,16 @@ pub(super) async fn reconcile_nodes_at(
         // Only `completed` is done. `timed_out`, `cancelled` and `interrupted` all leave a tree
         // holding edits no gate has measured, and calling any of them finished would let the next
         // item build on top of them — so all three stop the chain.
-        //
-        // A cancelled node is kept apart from the other two all the same, because it is the
-        // difference between the work breaking and somebody stopping it. This is what makes
-        // cancelling a run mean something distinct from cancelling a job: one stops a node and ends
-        // the chain honestly, the other stops the chain outright. Collapsing them would report the
-        // user's own decision back to them as a failure.
         let item_status = match run_status.as_str() {
             "completed" => "implemented",
             STATUS_CANCELLED => STATUS_CANCELLED,
             _ => "failed",
         };
 
-        // **The tree is put back BEFORE the item is marked, and that order is what lets the queue
-        // carry on.** The paragraph above is the reason a dead node ended the chain: its tree holds
-        // edits nothing measured, and the next item would build on them. That is a statement about
-        // the TREE, so it is answered by fixing the tree rather than by ending the job — exactly
-        // what `record_gate` already does for a gate that went red, and this is the same move for
-        // the other way an item can break. `next_step` reads the state afterwards and walks past it.
-        //
-        // Only for a job the owner commissioned and funded, because only there is a longer leash
-        // something somebody asked for. A scheduled job keeps the old ending, untouched.
-        //
-        // A revert that FAILS retires the job here and now. It is the one case where carrying on is
-        // worse than stopping: the branch holds work nothing has looked at, `next_step` would walk
-        // past the item believing otherwise, and the item after it would build on top. Stopping
-        // hands the branch to a person with everything still on it.
+        // The tree is put back BEFORE the item is marked, which is what lets the queue carry on: a dead
+        // node ended the chain only because its tree held unmeasured edits, and reverting removes them.
+        // Only for a job the owner commissioned and funded. A revert that FAILS retires the job here and
+        // now: the branch holds work nothing has looked at, and carrying on would build on top of it.
         if item_status == "failed" && job.commissioned_with_an_allowance() {
             let ordinal = ordinal as usize;
             // A node working in a checkout of its own is put back THERE, to where that checkout
@@ -387,10 +358,8 @@ pub(super) async fn reconcile_nodes_at(
     Ok(Reconciled::KeepGoing)
 }
 
-/// Whether one of this job's nodes has stopped to ask permission.
-///
-/// The job row otherwise reads `running` while the whole chain is blocked on a person, and
-/// the only sign anywhere is a proposal in a queue that never names the job it came from.
+/// Whether one of this job's nodes has stopped to ask permission. The job row still reads `running`
+/// while the chain is blocked on a person, so a pass needs this to say so.
 pub(super) async fn node_awaiting_approval(pool: &SqlitePool, job_id: i64) -> sqlx::Result<bool> {
     let paused: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM runs WHERE job_id = ? AND status = 'awaiting_approval' LIMIT 1",
@@ -554,8 +523,8 @@ pub(super) async fn ingest_plan(state: &AppState, job: &JobRow) -> sqlx::Result<
         )
         .await?;
     }
-    // The plan node is done: its singleton row says so, in the same transaction as the queue. The
-    // live check keeps the old compare-and-set's job: `false` means the job ended meanwhile.
+    // The plan node is done: its singleton row says so, in the same transaction as the queue.
+    // The live check is the compare-and-set: `false` means the job ended meanwhile.
     insert_singleton_node(&mut *tx, job.id, "plan", job.round, "passed").await?;
     let moved = job_is_live(&mut *tx, job.id).await?;
     tx.commit().await?;
@@ -591,38 +560,21 @@ pub(super) async fn ingest_plan(state: &AppState, job: &JobRow) -> sqlx::Result<
 
 pub const PLAN_FILE: &str = "plan.json";
 
-/// The brief a spec node writes, beside the queue a plan node writes.
-///
-/// Markdown and not JSON, unlike its sibling, because nothing parses it: it is read by the planner
-/// and by a person, and a schema would only invite a node to satisfy the shape while saying
-/// nothing. `plan.json` is machine-read and so has to be a document with fields; this is prose and
-/// is allowed to be.
+/// The brief a spec node writes, beside the queue a plan node writes. Markdown, since nothing parses it.
 pub const SPEC_FILE: &str = "spec.md";
 
 /// The council's synthesis, written into the job's artifacts directory for the review node to read.
-///
-/// Markdown for the reason `SPEC_FILE` is: nothing parses it. It is a deliberation written for a
-/// reader, and giving it a schema would only invite the chairman to fill fields.
-///
-/// Only ever present when the `job_review` consumer is on AND a council actually settled with a
-/// synthesis, which is why `review_prompt` is told whether it exists rather than assuming it. See
-/// that function: a prompt naming a file that is not there is an instruction that fails by
-/// omission, and the node spends a tool call discovering it.
+/// Present only when a council settled with a synthesis, so `review_prompt` is told whether it exists.
 pub const COUNCIL_FILE: &str = "council.md";
 
 /// Copies a round's plan aside and lists every archive the job has, newest last.
 ///
-/// Best-effort, and deliberately so: a copy that fails costs the replan node its history, which the
-/// prompt then says out loud rather than papering over. Failing the job instead would throw a
-/// night's work away over a file copy — and the node can still read the working tree and its git log,
-/// which is a worse account of what was tried but not no account at all.
-///
-/// Every archive, not just the one just written: round 3's replan needs to know what rounds 0, 1 and
-/// 2 tried, or it reproposes the oldest of them.
+/// Best effort: a failed copy costs the replan its history, which the prompt says out loud, instead of
+/// failing the job. Every archive is listed, so a later replan sees what all earlier rounds tried.
 pub(super) async fn archive_plans(worktree: &Path, round: i64) -> Vec<String> {
     let directory = worktree.join(crate::execution::worktree::ARTIFACTS_DIR);
     let archive = format!("plan-{round}.json");
-    // Read and write both cross the D12 door: a link at `.nucleos` or at `plan-N.json` cannot make
+    // Read and write both go through the symlink-safe reader: a link at `.nucleos` or at `plan-N.json` cannot make
     // the owner's account copy a canary or overwrite a file outside the worktree.
     if let Err(error) = crate::sandbox::artifacts::copy_in(
         &directory.join(PLAN_FILE),
@@ -646,11 +598,6 @@ pub(super) async fn archive_plans(worktree: &Path, round: i64) -> Vec<String> {
 }
 
 /// Takes the answer a replan node landed with, exactly once.
-///
-/// Read wherever the job happens to be parked rather than from a status of its own: a replan node
-/// leaves `jobs.status` as it found it (`reviewing`, usually), which keeps the job holding the
-/// project's concurrency slot without the slot table needing to learn
-/// a new word.
 pub(super) async fn ingest_replan(state: &AppState, job: &JobRow) -> sqlx::Result<()> {
     let pool = &state.pool;
     let Some((run_id, run_status)): Option<(i64, String)> = sqlx::query_as(
@@ -745,10 +692,7 @@ pub(super) async fn ingest_replan(state: &AppState, job: &JobRow) -> sqlx::Resul
 }
 
 /// Ends a job whose replan node could not answer, keeping what the earlier rounds did.
-///
-/// `Stopped` and not `Failed`, which is the whole point of the distinction: the rounds that ran are
-/// on the branch, gated, and worth looking at. A job reported `failed` for want of a replan teaches
-/// its reader to ignore the branch.
+/// The job is `Stopped`, not `Failed`: the rounds that ran are on the branch and worth looking at.
 pub(super) async fn stop_after_replan(
     state: &AppState,
     job: &JobRow,
@@ -776,12 +720,9 @@ pub(super) async fn stop_after_replan(
     Ok(())
 }
 
-/// Queues what a replan asked for and moves the job onto the next round.
-///
-/// Ordinals CONTINUE rather than restart, because `ordinal` is half `job_nodes`'s primary key and
-/// because the position in the loaded queue is the number `advance` looks an item up by. The round
-/// is carried on the row as a label, for the replan node's history and for a person reading which
-/// round a given item came from.
+/// Queues what a replan asked for and moves the job onto the next round. Ordinals CONTINUE rather than
+/// restart (`ordinal` is half the primary key and the queue position is the lookup number); the round
+/// is only a label on the row.
 pub(super) async fn open_the_next_round(
     state: &AppState,
     job: &JobRow,
@@ -801,7 +742,7 @@ pub(super) async fn open_the_next_round(
         // The same NULL-rather-than-`[]` rule as the first round's ingestion, and carried here for
         // the reason it exists there. A later round's items are planned by a node looking at the
         // same tree, so an item of round 3 arriving without its file hint is not a different kind of
-        // item — it is the hint being dropped on the way in, silently, for every round but the first.
+        // item: the hint must not be dropped silently on the way in.
         let files = (!item.files.is_empty())
             .then(|| serde_json::to_string(&item.files).ok())
             .flatten();

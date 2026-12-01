@@ -2,12 +2,10 @@
 //!
 //! Whether a page's text may reach a privileged agent as written, or must be summarised first.
 //!
-//! Pure: no I/O, no database, no knowledge of run state. The same split `classifier.rs` and
-//! `priority.rs` have from the modules that call them, and for the same reason — this is the
-//! security decision of the web pillar, so it is a table of cases rather than a branch buried in a
-//! handler.
+//! Pure: no I/O, no database, no knowledge of run state — a table of cases rather than a branch
+//! buried in a handler, because this is the security decision of the web pillar.
 //!
-//! The rule (spec §5.2) is a CONJUNCTION, and both halves matter:
+//! The rule is a CONJUNCTION, and both halves matter:
 //!
 //! 1. The owner asked, in the foreground. Not a cron run at three in the morning. The difference
 //!    between "somebody is looking at this" and "this happened by itself" is the difference between
@@ -107,7 +105,7 @@ pub fn decide(
         };
     }
 
-    // The redirect trap (spec §10.1), and the reason the final URL is a parameter at all.
+    // The redirect trap, and the reason the final URL is a parameter at all.
     //
     // Trust NEVER travels up. An allowlisted host that redirects out of the allowlist loses it —
     // otherwise an open redirect on a trusted domain launders any destination into `Raw`. The
@@ -212,7 +210,7 @@ mod tests {
         }
     }
 
-    /// The conjunction of spec §5.2. An allowlisted host is not enough on its own.
+    /// The conjunction of the rule. An allowlisted host is not enough on its own.
     #[test]
     fn an_autonomous_run_never_gets_raw_text_even_from_an_allowlisted_host() {
         let url = "https://docs.rs/tokio/latest/tokio/";

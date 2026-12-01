@@ -1,4 +1,4 @@
-//! The `outbox_response` and `action` shapes (D3): what the núcleo sends an adapter.
+//! The `outbox_response` and `action` shapes: what the núcleo sends an adapter.
 
 use super::*;
 
@@ -292,7 +292,7 @@ impl Shape for OutboxResponseShape {
     }
 }
 
-/// D3: `outbox_response` and `action`. Every fixture of Anexo C.8 is one test with its JSON
+/// `outbox_response` and `action`. Every fixture is one test with its JSON
 /// inline (the fixture harness re-runs them over the files).
 #[cfg(test)]
 mod tests {

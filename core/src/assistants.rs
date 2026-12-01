@@ -1,10 +1,8 @@
 //! The assistant factory: given a route (`chats::Brain`) and an optional pinned model, produces
 //! the `LocalAssistant` that answers a turn.
 //!
-//! Replaces two near-identical `main.rs` blocks — the local singleton and the hosted singleton —
-//! that each build one `LocalAssistant` once at startup with a model baked in, so a chat's pinned
-//! model (`chats::Answering::model`) is silently ignored on both routes today. `assistant_for`
-//! reads the pin per call instead; nothing here is a singleton.
+//! `assistant_for` reads the chat's pinned model (`chats::Answering::model`) per call; nothing here
+//! is a singleton.
 //!
 //! `assistant_for` is SYNC and does no network work of its own: startup has already probed what a
 //! model can do (`capabilities.rs`), so this module only assembles what that probe already found —
@@ -14,22 +12,20 @@
 //!
 //! `ConfiguredAssistants` holds ONE `reqwest::Client` per route and hands a clone to every
 //! assistant it builds for that route, rather than building a client per turn — a constructor
-//! invariant, not something a test compares: two `reqwest::Client`s do not compare for equality,
-//! and the property is read in the constructor, not asserted from outside it.
+//! invariant, not something a test compares (two `reqwest::Client`s do not compare for equality).
 //!
-//! Wired in: `AppState.assistants` is `Arc<dyn Assistants>`, `main.rs` builds the one
-//! `ConfiguredAssistants` at startup and has no singletons left, and the trait is reached from both
-//! call sites in `assistant.rs`'s send path, from `council.rs` (a seat's local availability, twice —
-//! the roster and the override), from `team.rs` (a local member's availability), and from
-//! `http.rs` (`get_local_model`, `post_chat_title`). This module sits on every chat turn, not beside it.
+//! `AppState.assistants` is `Arc<dyn Assistants>`; `main.rs` builds the one `ConfiguredAssistants`
+//! at startup. The trait is reached from the send path in `assistant.rs`, from `council.rs` (a
+//! seat's local availability), from `team.rs` (a local member's availability), and from `http.rs`
+//! (`get_local_model`, `post_chat_title`).
 
 /// The sentence `Refusal::HostedModelNamedButNoKey` renders as.
 ///
 /// A named constant for the reason `assistant::NO_LOCAL_MODEL` and `assistant::NO_HOSTED_MODEL`
 /// are named ones: `http.rs` turns each into a status and a slug a caller can act on, and a
-/// refusal recognised by a fragment of its wording stops being recognised the day somebody
-/// improves the sentence. It lives HERE and not beside those two because the fact it reports is
-/// the factory's — `assistant.rs` never reads a key.
+/// refusal recognised by a fragment of its wording stops being recognised when the sentence
+/// changes. It lives HERE because the fact it reports is the factory's — `assistant.rs` never
+/// reads a key.
 pub const HOSTED_KEY_MISSING: &str =
     "an OpenRouter key is required before the hosted assistant can answer";
 
@@ -49,7 +45,7 @@ fn is_gemini_pick(model: Option<&str>) -> bool {
 
 /// Why a route could not produce an assistant for a turn.
 ///
-/// `RouteNotConfigured` renders as the exact sentence `http.rs` already compares with `==`
+/// `RouteNotConfigured` renders as the exact sentence `http.rs` compares with `==`
 /// (`assistant::NO_LOCAL_MODEL`, `assistant::NO_HOSTED_MODEL`) — see `message`, below. The variant
 /// itself carries no route: `resolve_model` builds it before it knows which route asked, so
 /// rendering takes the route as an argument instead of the variant carrying one.
@@ -77,9 +73,9 @@ pub enum Refusal {
     /// factory never serves it. Wrong door, not misconfiguration.
     NotServedByThisFactory,
     /// `can_serve` found this machine cannot actually run the model asked for — a capability the
-    /// role needs (the context window, today; tools/vision/structured output later) that the model
-    /// did not declare. Carries the picker's own sentence (`capabilities::picker_refusal`), never a
-    /// second, looser copy of it — see `can_serve`'s own doc.
+    /// role needs (the context window) that the model did not declare. Carries the picker's own
+    /// sentence (`capabilities::picker_refusal`), never a second, looser copy of it — see
+    /// `can_serve`'s own doc.
     ///
     /// Deliberately its own variant and not folded into `RouteNotConfigured`: that one means the
     /// ROUTE has no model at all, this one means a model was named and this machine cannot run it —
@@ -88,8 +84,8 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// The sentence this refusal renders as for `brain` — the contract `http.rs:2142` already
-    /// compares against with `==`. Only `RouteNotConfigured` varies with the route
+    /// The sentence this refusal renders as for `brain` — the contract `http.rs` compares against
+    /// with `==`. Only `RouteNotConfigured` varies with the route
     /// (`assistant::NO_LOCAL_MODEL` for `Brain::Local`, `assistant::NO_HOSTED_MODEL` for
     /// `Brain::OpenRouter`); the other two variants already know their own wording and ignore the
     /// argument.
@@ -116,8 +112,7 @@ impl Refusal {
             }
             // `CannotServe` carries its own reason — the picker's own sentence
             // (`capabilities::picker_refusal`) — so this is the one arm that reads the variant's
-            // field instead of a fixed string, which is exactly why `message` had to widen from
-            // `&'static str` to `String`: a per-model reason cannot be a compile-time constant.
+            // field; that is why `message` returns `String`, not `&'static str`.
             Refusal::CannotServe(reason) => reason.clone(),
         }
     }
@@ -126,7 +121,7 @@ impl Refusal {
 /// PURE: the model that answers this turn — the conversation's pin when it has one, the route's
 /// configured default when it does not.
 ///
-/// Refuses `RouteNotConfigured` when both are absent, and — decision 6 of the plan — ALSO when a
+/// Refuses `RouteNotConfigured` when both are absent, and ALSO when a
 /// pin exists but the route's config key does not: the config key is the switch, the pin only
 /// chooses which model runs once the switch is on. The opposite would let an old `chats` row turn
 /// on a route nobody asked for, by naming a model on it.
@@ -139,9 +134,9 @@ pub fn resolve_model(pinned: Option<&str>, configured: Option<&str>) -> Result<S
 
 /// Which `mcp_tools::LocalToolBox` constructor a turn's `Brain` gets: `LocalToolBox::new`
 /// (`LOCAL_TOOLS`, unrestricted) for `Brain::Local`, `LocalToolBox::for_hosted` (`HOSTED_TOOLS`,
-/// six names) for `Brain::OpenRouter`. `LocalToolBox::with_tools` is private and `mcp_tools.rs` is
-/// do-not-touch, so this branch is the whole of "the `ToolBox` chosen by the `brain`" —
-/// `Brain::Cloud` never reaches here because `assistant_for` refuses it before this runs.
+/// six names) for `Brain::OpenRouter`. `LocalToolBox::with_tools` is private, so this branch is
+/// the whole of "the `ToolBox` chosen by the `brain`" — `Brain::Cloud` never reaches here because
+/// `assistant_for` refuses it before this runs.
 fn toolbox_for(
     brain: crate::chats::Brain,
     base_url: String,
@@ -169,15 +164,12 @@ fn toolbox_for(
     }
 }
 
-/// A trait, not a bare struct: a later packet puts this in `AppState`, and a test there must be
-/// able to observe WHICH model a turn asked for — a concrete struct with a test constructor cannot
-/// show that. `ConfiguredAssistants` is the one production implementor here; doubles arrive with
-/// their callers later.
+/// A trait, not a bare struct: tests of `AppState` must be able to observe WHICH model a turn
+/// asked for. `ConfiguredAssistants` is the one production implementor.
 ///
 /// `#[async_trait]` because `can_serve` below is ASYNC while `assistant_for` and `serves` stay
 /// sync — a plain `async fn` in a trait used behind `Arc<dyn Assistants>` (`AppState.assistants`)
-/// is not object-safe without it, the same reason `local_agent::LocalChat` and `local_agent::ToolBox`
-/// already carry the attribute.
+/// is not object-safe without it.
 #[async_trait::async_trait]
 pub trait Assistants: Send + Sync {
     fn assistant_for(
@@ -210,12 +202,12 @@ pub trait Assistants: Send + Sync {
     /// this daemon knows nothing about is not the same as one that declared nothing.
     ///
     /// A model absent from the returned map is one nothing here knows about — never one known to
-    /// lack something; `config::marked_with`'s own doc carries that same distinction forward onto
+    /// lack something; `config::marked_with`'s own doc carries that distinction onto
     /// `AssistantChoice::tools`.
     ///
     /// BATCH rather than one call per model: the misses run CONCURRENTLY, through the same
     /// `DiscoveryCache` `can_serve` uses, so a menu that opens on N unseen models costs one round
-    /// trip's time, not N, and a menu that opens warm costs nothing at all.
+    /// trip's time, not N.
     async fn declared_for(
         &self,
         brain: crate::chats::Brain,
@@ -228,15 +220,11 @@ pub trait Assistants: Send + Sync {
     /// `council::run_local_seat` is that caller: a seat gets its own toolbox
     /// (`mcp_tools::LocalToolBox::for_council`, which is what keeps `create_run` and `create_job`
     /// away from it) and must not be handed the chat route's box along with its client. Asking the
-    /// factory for the client alone is what stops the two halves of one daemon drifting onto
-    /// different engines — a seat that built its own client reached Ollama on an install whose
-    /// chat reached an OpenAI-compatible server, and nothing about that is visible from outside.
+    /// factory for the client alone keeps the two halves of one daemon on the same engine.
     ///
-    /// WITH a default body, for the argument `cli_runner`'s default below already makes: the
-    /// doubles in this crate exist to answer `assistant_for` and would otherwise each have to
-    /// write an arm about a route their own test says nothing about. Refusing
-    /// `NotServedByThisFactory` is the honest answer for such a double — wrong door, not
-    /// misconfiguration — and a factory that does serve the local route says so by overriding.
+    /// WITH a default body (like `cli_runner` below): the doubles in this crate answer
+    /// `assistant_for` only. Refusing `NotServedByThisFactory` is the honest answer for such a
+    /// double; a factory that serves the local route overrides it.
     fn local_chat(
         &self,
         _model: &str,
@@ -255,8 +243,7 @@ pub trait Assistants: Send + Sync {
 }
 
 /// Assembles the assistant that answers a turn from what startup already read: one shared
-/// `reqwest::Client` per route (see the module doc — a constructor invariant, not a test
-/// criterion), each route's configured model, the OpenRouter key if one is stored, and the
+/// `reqwest::Client` per route (see the module doc), each route's configured model, the OpenRouter key if one is stored, and the
 /// loopback address/token/pool `mcp_tools::LocalToolBox` needs to answer its own tools.
 pub struct ConfiguredAssistants {
     local_client: reqwest::Client,
@@ -276,19 +263,16 @@ pub struct ConfiguredAssistants {
     /// its `~/.nucleos/nucleos-models.yaml` names on one that did. `main.rs` passes
     /// `config::ResolvedLocalEngine::base_url`, never the constant directly, and
     /// `config::ModelsConfig::local_engine` has already refused any address that is not this
-    /// machine's — so what is held here is loopback by the time the constructor sees it, and
-    /// `Brain::Local`'s promise that a local turn never leaves the machine is kept at config load
-    /// rather than re-checked on every read.
+    /// machine's — so what is held here is loopback, and `Brain::Local`'s promise that a local
+    /// turn never leaves the machine is kept at config load rather than re-checked on every read.
     ///
     /// BOTH local readers use it, and that they use the same one is the property: `local_chat`
     /// GENERATES against it and `declared_one` DISCOVERS against it, so the menu cannot probe one
     /// server while the turn it approves goes to another. Which dialect either speaks is
-    /// `local_engine` below and not this field — discovery is Ollama's `/api/show` or an
-    /// OpenAI-compatible `GET /models` by engine, never `/api/show` unconditionally.
+    /// `local_engine` below and not this field.
     ///
-    /// A constructor parameter and not a constant, which is also what lets a test point discovery
-    /// at a loopback stub server instead of a real daemon: that argument is why the field existed
-    /// before it carried a configured address at all, and it still holds now that it carries one.
+    /// A constructor parameter and not a constant, so a test can point discovery at a loopback
+    /// stub server.
     local_base_url: String,
     /// WHICH local server `local_base_url` above names - Ollama's own dialect (`POST /api/chat`
     /// to generate, `POST /api/show` to discover) or an OpenAI-compatible one (`POST
@@ -297,15 +281,11 @@ pub struct ConfiguredAssistants {
     /// crate that speak to that address.
     ///
     /// Defaults to `Ollama` and is set through `with_local_engine` below rather than through an
-    /// eighth constructor parameter, for exactly the argument `hosted_base_url`'s own field doc
-    /// makes below (`assistants.rs:243-251` before these two fields existed): an eighth argument
-    /// would force an edit to every existing seven-argument call site - twelve of them, `main.rs`
-    /// included and this module's own frozen tests among them - to say nothing new.
+    /// eighth constructor parameter, which would force an edit to every seven-argument call site
+    /// (`main.rs` and this module's tests).
     ///
-    /// Defaulting is the compatibility rule itself rather than a convenience: every install
-    /// running today has no `local_engine` line at all, `config::ModelsConfig::local_engine`
-    /// resolves that absence to `Ollama`, and such an install must keep reaching Ollama without
-    /// anybody editing a file.
+    /// Defaulting is the compatibility rule: an install with no `local_engine` line resolves to
+    /// `Ollama` (`config::ModelsConfig::local_engine`) and must keep reaching Ollama.
     local_engine: crate::config::LocalEngine,
     /// The window `config::ModelsConfig::local_context_tokens` declared for that server, or `None`
     /// when nobody declared one - never a guess, never a zero. Its one reader is `declared_one`'s
@@ -314,15 +294,12 @@ pub struct ConfiguredAssistants {
     /// file's answer for when it does not.
     ///
     /// Set alongside the engine by `with_local_engine` because both arrive together from one
-    /// `config::ResolvedLocalEngine`, and a declared window that did not travel with the engine
-    /// serving it would be a number nothing reads.
+    /// `config::ResolvedLocalEngine`.
     local_declared_context_tokens: Option<usize>,
     /// Where `can_serve`/`declared_for` discover a HOSTED model's capabilities
     /// (`capabilities::discover_openai_compatible`, against `{base}/models`) — NOT a constructor
-    /// parameter like `local_base_url` above: adding one would grow `new`'s argument list, which
-    /// would force an edit to every existing seven-argument call site (`main.rs`'s included, and
-    /// the four `can_serve` tests this task's own RED phase already froze), none of which this fix
-    /// may touch. Defaults to `openai_compatible::OPENROUTER_BASE_URL` — the same constant
+    /// parameter like `local_base_url` above: adding one would grow `new`'s argument list and force
+    /// an edit to every call site. Defaults to `openai_compatible::OPENROUTER_BASE_URL` — the same constant
     /// `assistant_for` already builds an `OpenAiCompatibleChat` against — and `with_hosted_base_url`
     /// below is the test-only seam for pointing it at a stub instead.
     hosted_base_url: String,
@@ -337,10 +314,8 @@ pub struct ConfiguredAssistants {
     /// than built per call: a `Mutex` created fresh on every call would cache nothing across the
     /// two calls `the_capability_question_runs_once_per_model_and_not_once_per_question`
     /// makes. Entries are keyed `"{brain.as_str()}:{model}"`, not by model name alone: a local
-    /// model and a hosted model can share a name (nothing stops it), and before this fix both
-    /// routes asked the same Ollama anyway, so the two also happening to share a cache entry went
-    /// unnoticed. Once the two routes ask different services, sharing a key would let one route's
-    /// probe answer the other's question.
+    /// model and a hosted model can share a name, and the two routes ask different services, so
+    /// sharing a key would let one route's probe answer the other's question.
     discovery_cache: crate::capabilities::DiscoveryCache,
     /// A short timeout for `can_serve`/`declared_for`'s discovery calls, separate from
     /// `local_client`/`hosted_client` above: those are sized for GENERATION
@@ -370,13 +345,9 @@ impl ConfiguredAssistants {
             // A client timeout, not a default client. `reqwest::Client::new()` waits for ever, and
             // for ever here means the chat slot is never released and every later message in that
             // chat is refused with 409 until the daemon restarts.
-            // `expect` rather than `unwrap_or_default`, which read like a fallback and is not one:
-            // `Client::default()` is `Client::new()`, which builds with the same settings and
-            // panics on the same failure — so the "fallback" would panic identically, one line
-            // later, with a message naming nothing. The causes are TLS backend and proxy
-            // environment problems, which are startup misconfiguration; saying so is worth more
-            // than pretending to recover. (This reasoning lived on `runner::OllamaChat::new` until
-            // that constructor lost its last caller; this is the builder every local chat now uses.)
+            // `expect` rather than `unwrap_or_default`, which reads like a fallback and is not one:
+            // `Client::default()` is `Client::new()`, which panics on the same failure. The causes
+            // are TLS backend and proxy environment problems, i.e. startup misconfiguration.
             local_client: reqwest::Client::builder()
                 .timeout(crate::execution::runner::OLLAMA_EXCHANGE_TIMEOUT)
                 .build()
@@ -392,9 +363,7 @@ impl ConfiguredAssistants {
             token,
             pool,
             local_base_url,
-            // Ollama, always, until `with_local_engine` says otherwise - see that field's own
-            // doc: `new`'s seven parameters are what twelve call sites already pass, and an
-            // install that has never named an engine must keep the one this daemon always used.
+            // Ollama until `with_local_engine` says otherwise - see that field's own doc.
             local_engine: crate::config::LocalEngine::Ollama,
             local_declared_context_tokens: None,
             hosted_base_url: crate::models::openai_compatible::OPENROUTER_BASE_URL.to_string(),
@@ -425,8 +394,7 @@ impl ConfiguredAssistants {
     /// whatever context window the same file declared for it.
     ///
     /// A builder and not a constructor parameter, for the reason `local_engine`'s own field doc
-    /// gives: `new` already takes seven arguments at twelve call sites, and none of those sites
-    /// has anything new to say. The ADDRESS still travels as `new`'s seventh argument - the
+    /// gives. The ADDRESS still travels as `new`'s seventh argument - the
     /// engine and its address arrive together in one `config::ResolvedLocalEngine`, so `main.rs`
     /// passes `resolved.base_url` there and `resolved.engine` here, out of the same value.
     ///
@@ -442,10 +410,9 @@ impl ConfiguredAssistants {
         self
     }
 
-    /// Test-only seam for `hosted_base_url` — the same reason `local_base_url` is already a
-    /// constructor parameter (pointing discovery at a loopback stub instead of the real
-    /// catalogue), but as a method rather than a constructor parameter so it costs no existing
-    /// call site anything; see `hosted_base_url`'s own field doc for why.
+    /// Test-only seam for `hosted_base_url`: points discovery at a loopback stub instead of the
+    /// real catalogue; see `hosted_base_url`'s own field doc for why it is not a constructor
+    /// parameter.
     #[cfg(any(test, feature = "testkit"))]
     pub fn with_hosted_base_url(mut self, hosted_base_url: String) -> Self {
         self.hosted_base_url = hosted_base_url;
@@ -469,12 +436,8 @@ impl ConfiguredAssistants {
 
 /// `can_serve`/`declared_for`'s own timeout — see `introspection_client`'s field doc for why it is
 /// not `runner::OLLAMA_EXCHANGE_TIMEOUT`/`openai_compatible::OPENROUTER_EXCHANGE_TIMEOUT`. Matches
-/// `http.rs`'s own `OLLAMA_TAGS_TIMEOUT` value for the same reasoning, kept as its own constant
-/// rather than imported from there: every timeout in this crate is declared beside the client that
-/// uses it (`OLLAMA_EXCHANGE_TIMEOUT` beside the local generation client, `OPENROUTER_EXCHANGE_TIMEOUT`
-/// beside the hosted one, `OLLAMA_TAGS_TIMEOUT` beside `http.rs`'s own tags probe), and reaching
-/// into `http.rs` from this module for two seconds' worth of a `Duration` would be a stranger
-/// dependency than the value it would save.
+/// `http.rs`'s own `OLLAMA_TAGS_TIMEOUT` value for the same reasoning, kept as its own constant:
+/// every timeout in this crate is declared beside the client that uses it.
 const CAPABILITY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[async_trait::async_trait]
@@ -502,28 +465,21 @@ impl Assistants for ConfiguredAssistants {
     /// WHICH client a local model gets, for both of the callers that need one: `assistant_for`'s
     /// `Brain::Local` arm below, which wraps it in a `LocalAssistant` with the chat route's
     /// toolbox, and `council::run_local_seat`, which pairs it with the council's own box. The
-    /// choice lives here rather than in either of them because the two of them agreeing is the
-    /// property: a seat that built its own `runner::OllamaChat` against `runner::OLLAMA_BASE_URL`
-    /// reached Ollama on an install whose chat reached the OpenAI-compatible server its owner
-    /// configured, and a seat that quietly answers as a different model — or fails because no
-    /// Ollama is running at all — says nothing about why.
+    /// choice lives here because the two agreeing is the property: a seat that built its own
+    /// client against `runner::OLLAMA_BASE_URL` would quietly answer as a different model, or
+    /// fail because no Ollama is running.
     ///
     /// `serves` first, which is the ROUTE's switch and not the model's: `local_assistant_model` is
     /// what turns the local route on, and a caller naming a model of its own does not get to turn
-    /// it on by naming one. Harmless to repeat when `assistant_for` has just asked the same
-    /// question, for the reason its own comment gives below.
+    /// it on. Harmless to repeat when `assistant_for` has just asked the same question.
     fn local_chat(
         &self,
         model: &str,
     ) -> Result<Box<dyn crate::models::local_agent::LocalChat>, Refusal> {
         self.serves(crate::chats::Brain::Local)?;
-        // `self.local_base_url` on BOTH engines, where this read the CONSTANT
-        // `runner::OLLAMA_BASE_URL` directly until the engine field arrived. That constant is why
-        // the field covered discovery (`declared_one`) only and never the path that generates: a
-        // factory pointed at some other local server had its capability probes go there and its
-        // turns go to Ollama anyway. Production behaviour is unchanged by the switch, because
-        // `main.rs` passes the resolved address as the seventh argument and for an install that
-        // named no engine that address IS this same constant.
+        // `self.local_base_url` on BOTH engines, never the constant `runner::OLLAMA_BASE_URL`:
+        // discovery and generation must reach the same server. For an install that named no engine
+        // the resolved address IS that constant.
         let chat: Box<dyn crate::models::local_agent::LocalChat> = match self.local_engine {
             crate::config::LocalEngine::Ollama => {
                 Box::new(crate::execution::runner::OllamaChat::with_client(
@@ -538,9 +494,8 @@ impl Assistants for ConfiguredAssistants {
                         self.local_client.clone(),
                         self.local_base_url.clone(),
                         model.to_string(),
-                        // `None`, always, on this route - the other half of the choice that made
-                        // `with_client`'s key an `Option`, whose `Some(key)` case is the hosted arm of
-                        // `assistant_for`. `config::ModelsConfig::local_engine` has already refused any
+                        // `None`, always, on this route (`with_client`'s `Some(key)` case is the
+                        // hosted arm of `assistant_for`). `config::ModelsConfig::local_engine` has already refused any
                         // address that is not this machine's, so what is dialled here is a loopback
                         // server, and a loopback server is sent no `Authorization` header at all rather
                         // than an empty or invented one.
@@ -557,10 +512,9 @@ impl Assistants for ConfiguredAssistants {
         brain: crate::chats::Brain,
         model: Option<&str>,
     ) -> Result<std::sync::Arc<crate::models::local_agent::LocalAssistant>, Refusal> {
-        // `serves` carries the availability rule now — calling it first means a refusal here and a
-        // refusal from `serves` are the same check, not two copies of it. Harmless to repeat below:
-        // `resolve_model`'s and the key's own checks only ever fail for the same reason `serves`
-        // just ruled out, so they cannot fail here having passed there.
+        // `serves` carries the availability rule — calling it first means a refusal here and a
+        // refusal from `serves` are the same check. Harmless to repeat below: `resolve_model`'s
+        // and the key's own checks only fail for the reason `serves` just ruled out.
         //
         // A `gemini-api/` pick on the hosted brain is decided BEFORE `serves`: that check demands
         // the OpenRouter key, which a Google-key-only install does not have, and the Google key is
@@ -592,12 +546,11 @@ impl Assistants for ConfiguredAssistants {
             crate::chats::Brain::Cloud => Err(Refusal::NotServedByThisFactory),
             crate::chats::Brain::Local => {
                 let resolved = resolve_model(model, self.local_model.as_deref())?;
-                // THROUGH `local_chat`, which now holds the engine choice this arm used to make
-                // inline. ONE place decides which client a local model gets, so a chat turn here
-                // and a council seat (`council::run_local_seat`, the other caller) cannot drift
-                // onto different engines. The pin is resolved first and the resolved name is what
-                // travels: choosing between a conversation's pin and the route's default is this
-                // method's question, not `local_chat`'s, which is handed a model already chosen.
+                // THROUGH `local_chat`: ONE place decides which client a local model gets, so a
+                // chat turn here and a council seat (`council::run_local_seat`) cannot drift onto
+                // different engines. The pin is resolved first and the resolved name is what
+                // travels: choosing between a pin and the route's default is this method's
+                // question, not `local_chat`'s.
                 let chat = self.local_chat(&resolved)?;
                 let toolbox = toolbox_for(
                     brain,
@@ -606,9 +559,8 @@ impl Assistants for ConfiguredAssistants {
                     self.pool.clone(),
                 );
                 Ok(std::sync::Arc::new(
-                    // Already boxed by `local_chat`, where the engine chose which of the two
-                    // `LocalChat` implementations this is - one `Box::new` per arm instead of one
-                    // here.
+                    // Already boxed by `local_chat`, where the engine chose which `LocalChat`
+                    // implementation this is.
                     crate::models::local_agent::LocalAssistant::new(chat, toolbox),
                 ))
             }
@@ -624,19 +576,13 @@ impl Assistants for ConfiguredAssistants {
                     .ok_or(Refusal::HostedModelNamedButNoKey)?;
                 let chat = crate::models::openai_compatible::OpenAiCompatibleChat::with_client(
                     self.hosted_client.clone(),
-                    // The FIELD, not `openai_compatible::OPENROUTER_BASE_URL` directly. Behaviour-neutral
-                    // in production — the field is initialised to that same constant and only
-                    // `with_hosted_base_url`, which is `#[cfg(test)]`, ever changes it — but it is
-                    // what lets a test point this route at a stub and read which model actually
-                    // went on the wire. Without it the seam covers discovery
-                    // (`can_serve`/`declared_for`) and stops short of the one path that bills.
+                    // The FIELD, not `openai_compatible::OPENROUTER_BASE_URL` directly: in production
+                    // it is that same constant, but it lets a test point this route at a stub and
+                    // read which model actually went on the wire (the one path that bills).
                     self.hosted_base_url.clone(),
                     resolved,
-                    // `Some`, always, on this route: `with_client`'s key became an `Option` so a
-                    // keyless local server can be asked with no `Authorization` header at all, and
-                    // the hosted route is the other half of that choice — the refusal for a missing
-                    // key is `Refusal::HostedModelNamedButNoKey` above, already read, so what
-                    // reaches here is a key and is sent as one.
+                    // `Some`, always, on this route: the refusal for a missing key is
+                    // `Refusal::HostedModelNamedButNoKey` above, so what reaches here is a key.
                     Some(key),
                 );
                 let toolbox = toolbox_for(
@@ -659,8 +605,7 @@ impl Assistants for ConfiguredAssistants {
 
     /// The availability rule itself: the same configuration `assistant_for` consults, checked in
     /// the same order — the route's configured model first, the key second for the hosted route —
-    /// so the two tests pinning that order cover this too. `assistant_for` calls this first, which
-    /// is what makes it safe to add without a test of its own.
+    /// so the two tests pinning that order cover this too. `assistant_for` calls this first.
     fn serves(&self, brain: crate::chats::Brain) -> Result<(), Refusal> {
         match brain {
             crate::chats::Brain::Cloud => Err(Refusal::NotServedByThisFactory),
@@ -694,12 +639,8 @@ impl Assistants for ConfiguredAssistants {
             return Err(Refusal::NotServedByThisFactory);
         }
         // A hosted model named with no key stored is "we could not ask", never a guess — the same
-        // fact `assistant_for`'s own `Brain::OpenRouter` arm already answers with this refusal for
-        // a turn. Checked before `declared_one` so a keyless hosted pick never reaches the network
-        // at all — the controller's own send-back on this packet found that, before this check
-        // existed, EVERY hosted `can_serve` call probed the LOCAL Ollama instead, which is a
-        // second bug this same guard also forecloses: there is no discovery attempt left to
-        // misroute.
+        // fact `assistant_for`'s own `Brain::OpenRouter` arm answers with this refusal for a turn.
+        // Checked before `declared_one` so a keyless hosted pick never reaches the network at all.
         if brain == crate::chats::Brain::OpenRouter && is_gemini_pick(Some(model)) {
             // The Google key decides, and only it. No discovery: Google's catalogue needs the key
             // as a bearer and `discover_openai_compatible` sends none, so asking would either fail
@@ -764,10 +705,8 @@ impl Assistants for ConfiguredAssistants {
 
 impl ConfiguredAssistants {
     /// One model's declaration for `brain`, routed to the discovery method that route actually
-    /// understands — the fix for the controller's send-back on this packet: `can_serve` and
-    /// `declared_for` used to send EVERY non-Cloud route through `discover_ollama_as` against the
-    /// LOCAL Ollama, so asking about a hosted model asked the wrong service about a name it had
-    /// never heard, failed closed, and refused (or unmarked) a model that may have served fine.
+    /// understands (asking the LOCAL Ollama about a hosted model would fail closed and refuse a
+    /// model that may serve fine).
     /// `Brain::Local` -> `capabilities::discover_ollama_as` or `capabilities::discover_openai_compatible`
     /// against `self.local_base_url`, by `self.local_engine` - the same fact `assistant_for`'s own
     /// `Brain::Local` arm decides for a turn, so the menu cannot probe one server while the turn
@@ -801,8 +740,7 @@ impl ConfiguredAssistants {
                 // ONE cache key (`key`, built above from the brain and the model) and ONE client
                 // across both engines: which dialect that address answers is a property of the
                 // server, not a second route, so this stays one question per (route, model) pair
-                // exactly as `discovery_cache`'s own field doc requires. The engine cannot change
-                // under a warm entry either - it is read from the file once, at startup.
+                // as `discovery_cache`'s field doc requires. The engine is read once, at startup.
                 match self.local_engine {
                     crate::config::LocalEngine::Ollama => {
                         self.discovery_cache
@@ -854,9 +792,8 @@ impl ConfiguredAssistants {
                             &owned_model,
                             required_tokens,
                             // `None`: the hosted route declares nothing locally. OpenRouter's
-                            // catalogue always states its own `context_length`, so the declared
-                            // fallback would never be reached — and passing a number that is never
-                            // read is how a later reader concludes one of them is in force.
+                            // catalogue always states its own `context_length`, so a declared
+                            // fallback would never be read.
                             None,
                         )
                         .await
@@ -869,9 +806,8 @@ impl ConfiguredAssistants {
 
 /// Hands back one fixed `LocalAssistant` for every request, whatever the route or model asked for.
 ///
-/// What the migrated `assistant.rs` sites need: each sets one fake assistant and asserts on what it
-/// answered, and none of them cares which route or model the turn asked for — that is
-/// `RecordingAssistants`'s job below, not this one's.
+/// For `assistant.rs` tests that set one fake assistant and assert on what it answered; which
+/// route or model the turn asked for is `RecordingAssistants`'s job below.
 #[cfg(any(test, feature = "testkit"))]
 pub struct FixedAssistants(pub std::sync::Arc<crate::models::local_agent::LocalAssistant>);
 
@@ -897,8 +833,7 @@ impl Assistants for FixedAssistants {
     }
 
     // Trivial for the same reason `can_serve` above is: nothing that reaches for this double asks
-    // what a model declares, so an empty map — nothing known about anybody — is honest and costs
-    // no test its own double.
+    // what a model declares, so an empty map (nothing known about anybody) is honest.
     async fn declared_for(
         &self,
         _brain: crate::chats::Brain,
@@ -909,13 +844,10 @@ impl Assistants for FixedAssistants {
 }
 
 /// Records every `(Brain, Option<String>)` it is asked for, in call order, then hands back one
-/// fixed assistant — the reason `Assistants` is a trait and not a bare struct: a test needs to
-/// observe WHICH model a turn asked the factory for, and a concrete `ConfiguredAssistants` with no
-/// test seam cannot show that.
+/// fixed assistant, so a test can observe WHICH model a turn asked the factory for.
 ///
-/// Interior mutability because `assistant_for` takes `&self`: the same `Mutex` idiom
-/// `capabilities::DiscoveryCache` uses, and for the same reason — the trait method has no `&mut
-/// self` to record into.
+/// Interior mutability because `assistant_for` takes `&self` (the `Mutex` idiom
+/// `capabilities::DiscoveryCache` uses).
 #[cfg(any(test, feature = "testkit"))]
 pub struct RecordingAssistants {
     assistant: std::sync::Arc<crate::models::local_agent::LocalAssistant>,
@@ -1281,10 +1213,8 @@ mod tests {
 
     // --- E. `can_serve` — the picker's own question, asked before a choice is stored -------------
 
-    /// A loopback Ollama `/api/show`, answering the same canned body every time — the idiom
-    /// `capabilities.rs`'s own stubs already use for this exact route. Delegates to
-    /// `stub_show_counting` below rather than keeping a second listener-setup, and drops the hit
-    /// counter the tests here that do not need one.
+    /// A loopback Ollama `/api/show`, answering the same canned body every time. Delegates to
+    /// `stub_show_counting` below and drops the hit counter.
     async fn stub_show(body: serde_json::Value) -> String {
         let (base_url, _hits) = stub_show_counting(body).await;
         base_url
@@ -1475,16 +1405,11 @@ mod tests {
         (format!("http://{address}"), hits)
     }
 
-    /// Regression for the controller's send-back on this packet: `can_serve` used to route EVERY
-    /// non-Cloud brain through `discover_ollama_as` against the LOCAL Ollama, so asking about a
-    /// hosted model asked the wrong service about a name it had never heard, failed closed, and
-    /// refused a model that may have served fine. This is the negative that would have caught it:
-    /// a local `/api/show` stub with its own hit counter, asked about a HOSTED brain instead —
-    /// the counter must stay at zero. The positive half (a hosted probe lands on the hosted
-    /// stub) is asserted alongside it via `with_hosted_base_url`, the test-only seam this fix
-    /// added, so this test proves the ROUTE was followed correctly rather than merely that the
-    /// local one was skipped for some unrelated reason (a missing key, say — a hosted key IS
-    /// stored here, so that short-circuit is not what is under test).
+    /// `can_serve` must not route a hosted brain through `discover_ollama_as` against the LOCAL
+    /// Ollama. A local `/api/show` stub with its own hit counter is asked about a HOSTED brain —
+    /// the counter must stay at zero. The positive half (a hosted probe lands on the hosted stub)
+    /// is asserted alongside via `with_hosted_base_url`, so this proves the ROUTE was followed
+    /// rather than the local one skipped for an unrelated reason (a hosted key IS stored here).
     #[tokio::test]
     async fn a_hosted_model_is_not_probed_against_local_ollama() {
         let (local_base_url, local_hits) = stub_show_counting(large_window_body()).await;
@@ -1555,22 +1480,14 @@ mod tests {
 
     /// The safety proof for the menu carrying hosted rows the config file wrote itself.
     ///
-    /// `config.rs` used to GENERATE the single hosted entry, and its comment gave the reason: a
-    /// hand-written entry could "name a model the daemon never built a client for, and then a
-    /// person picks one model and a different one answers, silently". This is that failure, asked
-    /// at the seam where it would happen — `resolve_model` returns `pinned.unwrap_or(configured)`
-    /// and `assistant_for` builds the `OpenAiCompatibleChat` out of that, so the model on the wire is the
-    /// one that was picked and not the configured default.
+    /// A hand-written hosted menu entry could name a model the daemon never built a client for, so
+    /// a person picks one model and a different one answers, silently. This asserts it at the
+    /// seam: `resolve_model` returns `pinned.unwrap_or(configured)` and `assistant_for` builds the
+    /// `OpenAiCompatibleChat` out of that, so the model on the wire is the one that was picked.
     ///
     /// End-to-end through `verdict` — one exchange, no tools — rather than an assertion about
-    /// `resolve_model` alone, which `a_model_pinned_on_the_conversation_beats_the_configured_one` already
-    /// covers: the fact worth pinning here is what reaches the endpoint, and only a request can
-    /// say that.
-    ///
-    /// A REGRESSION GUARD, not a specification of new behaviour: this already held before
-    /// `catalogue_with_installed` learned to keep the file's hosted rows, and it is what makes
-    /// keeping them safe. It was never observed failing on purpose — doing so would have sent a
-    /// request to OpenRouter's real endpoint, which no test here may do.
+    /// `resolve_model` alone (covered by `a_model_pinned_on_the_conversation_beats_the_configured_one`):
+    /// the fact worth pinning is what reaches the endpoint.
     #[tokio::test]
     async fn a_pinned_hosted_model_beats_the_configured_one_on_the_hosted_route() {
         let (hosted_base_url, seen) = stub_completions_recording().await;
@@ -1605,7 +1522,7 @@ mod tests {
         );
     }
 
-    // --- F2. Hosted providers: Gemini API beside OpenRouter (E22) -----------------------------------
+    // --- F2. Hosted providers: Gemini API beside OpenRouter -----------------------------------
 
     /// What a provider stub saw: the `Authorization` header (if any) and the JSON body.
     type SeenRequests = std::sync::Arc<std::sync::Mutex<Vec<(Option<String>, serde_json::Value)>>>;
@@ -1648,8 +1565,7 @@ mod tests {
 
     /// A factory with the hosted route switched on (a configured hosted model) and each provider's
     /// base pointed at its own stub. `openrouter_key`/`google_key` are what is "stored".
-    /// `with_gemini_key` and `with_gemini_base_url` are the seams GREEN adds, named here so both
-    /// authors use the same ones; the base seam is `testkit`-gated like `with_hosted_base_url`.
+    /// The base seam is `testkit`-gated like `with_hosted_base_url`.
     async fn provider_factory(
         openrouter_key: Option<&str>,
         google_key: Option<&str>,
@@ -1688,7 +1604,7 @@ mod tests {
             .message(Brain::OpenRouter)
     }
 
-    /// Test 6: a `gemini-api/` pick builds the Gemini client against the Gemini base with the
+    /// A `gemini-api/` pick builds the Gemini client against the Gemini base with the
     /// Google key, offers exactly `HOSTED_TOOLS`, and puts the bare model id on the wire. With no
     /// Google key stored it refuses by name, even when an OpenRouter key is stored.
     #[tokio::test]
@@ -1763,7 +1679,7 @@ mod tests {
         assert!(openrouter_seen.lock().unwrap().is_empty());
     }
 
-    /// E25: the provider is decided on the RESOLVED model. A configured default of `gemini-api/x`
+    /// The provider is decided on the RESOLVED model. A configured default of `gemini-api/x`
     /// with no pin is a Gemini pick: it refuses by name without a Google key, even with an
     /// OpenRouter key, and with a Google key it builds the Gemini client. Never OpenRouter.
     #[tokio::test]
@@ -1823,8 +1739,8 @@ mod tests {
         );
     }
 
-    /// E22 provider isolation: each key goes only to its own base, neither provider borrows the
-    /// other's key, and a hosted chat with no pin keeps today's OpenRouter behaviour.
+    /// Provider isolation: each key goes only to its own base, neither provider borrows the
+    /// other's key, and a hosted chat with no pin uses OpenRouter.
     #[tokio::test]
     async fn hosted_providers_never_share_a_key() {
         let (openrouter_base, openrouter_seen) = stub_completions_with_auth().await;
@@ -1861,7 +1777,7 @@ mod tests {
             "a gemini-api pick without the Google key must name Gemini, got: {text}"
         );
 
-        // Both keys, no pin: today's behaviour, the configured model on OpenRouter.
+        // Both keys, no pin: the configured model on OpenRouter.
         let both = provider_factory(
             Some("openrouter-key"),
             Some("google-key"),
@@ -1911,11 +1827,9 @@ mod tests {
     /// dialects on ONE address: Ollama's `POST /api/chat`, with a hit counter, and the
     /// OpenAI-compatible `POST /chat/completions`, recording the bodies it was sent.
     ///
-    /// Two separate listeners would have been the obvious shape and would have left the counter
-    /// inert: `local_base_url` is a SINGLE value, so a counter sitting on a second address
-    /// nothing can name could never be incremented, whatever the route did with it. Co-hosting
-    /// both routes is what lets the zero mean something — a local turn that dialled Ollama as
-    /// well as the OpenAI server lands here too, and is counted.
+    /// Both dialects share one address because `local_base_url` is a SINGLE value: a counter on a
+    /// second address could never be incremented, so co-hosting is what lets the zero mean
+    /// something — a local turn that dialled Ollama as well as the OpenAI server is counted.
     async fn stub_both_local_dialects() -> (
         String,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -2006,16 +1920,13 @@ mod tests {
         (format!("http://{address}"), show_hits, models_hits)
     }
 
-    /// Without this, `local_engine: openai_compatible` is a line in a config file that changes nothing at the
-    /// only moment it matters: `assistant_for`'s `Brain::Local` arm reads the CONSTANT
-    /// `runner::OLLAMA_BASE_URL` and builds an `OllamaChat` whatever the operator wrote, so the
-    /// turn is posted to an Ollama that may not even be installed while the llama.cpp or LM Studio
-    /// server the menu offered sits idle — and the operator is told the local route is broken.
+    /// `local_engine: openai_compatible` must change where the turn goes: `assistant_for`'s
+    /// `Brain::Local` arm must not build an `OllamaChat` against the CONSTANT
+    /// `runner::OLLAMA_BASE_URL` whatever the operator wrote.
     ///
-    /// The zero on the Ollama counter is the half that carries the proof. A route that dialled
-    /// BOTH servers would answer the question correctly and still be wrong: the second request is
-    /// a whole turn's worth of a model nobody chose, sent to a service this install may have
-    /// deliberately stopped running.
+    /// The zero on the Ollama counter carries the proof. A route that dialled BOTH servers would
+    /// answer correctly and still be wrong: the second request is a whole turn sent to a service
+    /// this install may have deliberately stopped running.
     #[tokio::test]
     async fn a_local_turn_reaches_the_configured_openai_compatible_server_and_never_the_ollama_wire()
      {
@@ -2056,13 +1967,9 @@ mod tests {
         );
     }
 
-    /// The "an existing install keeps working" guard, and the reason the new field defaults rather
-    /// than being asked for: every machine running this daemon today has no `local_engine` line at
-    /// all, and its local route must keep going to Ollama at `local_base_url`. Without this test
-    /// the switch could land as "OpenAI unless told otherwise", or as an engine that must be
-    /// declared before the route serves, and every one of those installs would have its local
-    /// chats repointed at a server it does not run — with nothing in the config file changed to
-    /// explain it.
+    /// The "an existing install keeps working" guard: an install with no `local_engine` line must
+    /// keep going to Ollama at `local_base_url`, not default to OpenAI or require an engine to be
+    /// declared before the route serves.
     #[tokio::test]
     async fn the_local_route_is_still_ollama_when_no_engine_is_configured() {
         let (base_url, ollama_hits, seen) = stub_both_local_dialects().await;
@@ -2101,9 +2008,8 @@ mod tests {
 
     /// The menu's half of the same fact, one layer below the turn: `declared_one` asks Ollama's
     /// `POST /api/show` for every `Brain::Local` model, so an OpenAI-engined install would have
-    /// every local model probed against a service it does not run. That probe fails closed, which
-    /// means the picker greys out — or refuses — models the configured server serves perfectly
-    /// well, and the operator is shown a menu with no local row in it and no reason given.
+    /// every local model probed against a service it does not run; that probe fails closed and the
+    /// picker would refuse models the configured server serves.
     ///
     /// Asserted as a pair, not as a single positive: the `/api/show` counter sits on the SAME
     /// address as the catalogue, so a route that probed both would be caught here rather than
@@ -2151,10 +2057,9 @@ mod tests {
     /// this machine — and `main.rs` answers each by building the factory with `local_model: None`,
     /// which is the route-off state this crate already has a vocabulary for.
     ///
-    /// Without this, the tempting repair is a fallback: refuse the engine and quietly serve the
-    /// route through Ollama anyway. That is the worst of the three outcomes — the operator wrote a
-    /// line asking for a specific server, got no refusal, and their turns go somewhere else. A
-    /// disabled route says so, in the sentence `http.rs` already compares against.
+    /// There must be no fallback that quietly serves the route through Ollama anyway: the operator
+    /// asked for a specific server, and their turns would go somewhere else. A disabled route says
+    /// so, in the sentence `http.rs` compares against.
     #[tokio::test]
     async fn a_refused_local_engine_leaves_the_local_route_refusing_rather_than_served() {
         // Exactly what `main.rs` passes when `ModelsConfig::local_engine()` returned `Err`: no
@@ -2179,8 +2084,7 @@ mod tests {
     }
 }
 
-/// `cli_runner` and the agy row (plan Node 2, test 33). RED: the `match row.id` has no agy arm yet,
-/// and `cli_row_in` is still handed the whole table instead of the enabled rows.
+/// `cli_runner` and the agy row.
 #[cfg(test)]
 mod agy_runner_tests {
     use super::*;

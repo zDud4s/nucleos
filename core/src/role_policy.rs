@@ -1,4 +1,4 @@
-//! The role policy table (spec `2026-11-09-arvores-autonomia-design`, D11-D12): one engine, one
+//! The role policy table: one engine, one
 //! explicit table, one answer to "what may this caller do" for the root, an orchestrator, a leaf and
 //! a reviewer.
 //!

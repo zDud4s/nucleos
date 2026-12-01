@@ -1,11 +1,9 @@
 //! PURE: read-only shapes that need more than the normalized command to judge — the shell that will
 //! run it, or the workspace it runs in.
 //!
-//! `grammar.rs` answers from the command text alone and serves every shell through
-//! `is_safe_command`. These cannot: `git -C <dir>` is judged by where `<dir>` lands, which needs the
-//! raw (unfolded) path and the run's `cwd`, and the PowerShell cmdlets below are PowerShell's, so
-//! they are asked only when PowerShell is what runs the line — the same reason
-//! `shapes_output_only` is kept out of `is_safe_command`.
+//! `grammar.rs` answers from the command text alone. These cannot: `git -C <dir>` needs the raw
+//! (unfolded) path and the run's `cwd`, and the PowerShell cmdlets are asked only when PowerShell
+//! runs the line.
 
 use std::path::Path;
 
@@ -15,15 +13,13 @@ use super::shell_shape::{is_safe_command, normalize_command, shell_form_is_reada
 
 /// `git -C <dir> <read>`: a git read run from a directory inside the workspace.
 ///
-/// `-C` only says where git starts, so the line is exactly as safe as `cd <dir> && git <read>`,
-/// which is already allowed when the `cd` lands inside — and this asks the containment question
-/// `cd` is asked (`target_lands_inside`), never a second spelling of it. What follows `<dir>` must
-/// itself be a compiled git read (`is_safe_command`); the queue's operations and `git add`/`commit`
-/// get nothing from this, and a second `-C` or a `-c` config override is not a read at all.
+/// `-C` only says where git starts, so the line is as safe as `cd <dir> && git <read>`; it asks the
+/// same containment question (`target_lands_inside`). What follows `<dir>` must itself be a
+/// compiled git read (`is_safe_command`); `git add`/`commit` get nothing from this, and a second
+/// `-C` or a `-c` config override is not a read at all.
 ///
-/// Read off the RAW segment, and that is the point: normalizing lowercases, which folds `-C` into
-/// `-c` — `git -c core.pager=<cmd> log` runs a program — and folds the path, which would widen the
-/// workspace behind the containment check's back.
+/// Read off the RAW segment: normalizing lowercases, which folds `-C` into `-c` (`git -c
+/// core.pager=<cmd> log` runs a program) and folds the path, widening the workspace.
 pub(super) fn reads_from_inside_the_workspace(
     segment: &str,
     cwd: Option<&Path>,
@@ -44,8 +40,7 @@ pub(super) fn reads_from_inside_the_workspace(
     {
         return false;
     }
-    // `quoted_words` hands back slices of `segment`, so the rest of the line is everything after
-    // the directory's last byte, quotes and all.
+    // `quoted_words` returns slices of `segment`: the rest is everything after the directory.
     let after = directory.as_ptr() as usize - segment.as_ptr() as usize + directory.len();
     is_safe_command(&normalize_command(&format!("git{}", &segment[after..])))
 }
@@ -53,19 +48,15 @@ pub(super) fn reads_from_inside_the_workspace(
 /// PowerShell's own reads: `Test-Path`, `Get-ChildItem` (and `gci`), `Select-String` (and `sls`),
 /// and a bare string literal, which PowerShell prints.
 ///
-/// Every one of them is a read, and each is admitted only with LITERAL arguments: the whole segment
-/// is refused as soon as it holds a `$` (a variable, or `$(...)`), a parenthesis (an expression
-/// evaluated first), an `@` (a splat or an array), a brace (a script block) or a backtick (the
-/// escape character). Without those PowerShell has nothing left to evaluate, so what the cmdlet is
-/// given is what is written. Each cmdlet then takes only the parameters named below; an unknown
-/// one, or a prefix of a known one (`-f`, which PowerShell would resolve), is refused.
+/// Admitted only with LITERAL arguments: the segment is refused at any `$` (variable or `$(...)`),
+/// parenthesis (expression), `@` (splat or array), brace (script block) or backtick (escape), so
+/// what the cmdlet is given is what is written. Each cmdlet takes only the parameters named below;
+/// an unknown one, or a prefix of a known one (`-f`, which PowerShell would resolve), is refused.
 ///
-/// A `|` inside a quoted pattern is text, as it is to PowerShell: `command_reader::blind_walk` is
-/// quote-aware and does not cut the line there, so `Select-String 'a|b' f` is one read. A line that
-/// leaves a quote open is refused by the reading.
+/// A `|` inside a quoted pattern is literal (`command_reader::blind_walk` is quote-aware), so
+/// `Select-String 'a|b' f` is admitted. A line that leaves a quote open is refused by the reading.
 ///
-/// Read off the normalized command, which is right for PowerShell: its cmdlet and parameter names
-/// are case-insensitive, and the paths it reads are on a case-insensitive file system.
+/// Read off the normalized command: PowerShell names and the paths it reads are case-insensitive.
 pub(super) fn reads_in_powershell(command: &str) -> bool {
     if !shell_form_is_readable(command) || command.contains(['$', '(', ')', '@', '{', '}', '`']) {
         return false;
@@ -84,8 +75,8 @@ pub(super) fn reads_in_powershell(command: &str) -> bool {
     }
 }
 
-/// `'---'` or `"-- specs"`: one quoted string and nothing else. The caller has already refused
-/// `$` and the backtick, which are the only ways a double-quoted string can run anything.
+/// `'---'` or `"-- specs"`: one quoted string. The caller has already refused `$` and the
+/// backtick, the only ways a double-quoted string can run anything.
 fn is_string_literal(word: &str) -> bool {
     single_quoted(word).is_some()
         || word
@@ -96,10 +87,10 @@ fn is_string_literal(word: &str) -> bool {
 
 /// PURE: whether a word names only literal file-system paths (a comma-separated list allowed).
 ///
-/// A `:` is admitted only as a drive letter (`C:/`, `C:\`): anywhere else it names a provider, and
-/// `env:`, `HKLM:` and `cert:` are not files — `Get-ChildItem env:` prints every environment
-/// variable, tokens included. A UNC path (`\\host\share`, `//host/share`) is refused because merely
-/// touching one sends this machine's credentials to that host.
+/// A `:` is admitted only as a drive letter (`C:/`, `C:\`): elsewhere it names a provider, and
+/// `Get-ChildItem env:` prints every environment variable, tokens included. A UNC path
+/// (`\\host\share`, `//host/share`) is refused because touching one sends this machine's
+/// credentials to that host.
 fn literal_paths(word: &str) -> bool {
     let value = unquoted(word);
     value.split(',').all(|path| {
@@ -170,10 +161,8 @@ fn lists_a_directory(arguments: &[&str]) -> bool {
 }
 
 /// `Select-String [-Pattern] <pattern> [[-Path] <path>] [-SimpleMatch] [-NotMatch]
-/// [-CaseSensitive] [-List] [-Quiet] [-AllMatches] [-Context N[,N]]` — as a filter on a pipeline
-/// or as a reader of one file.
-///
-/// The pattern may hold any regex character inside its quotes; it is matched, never run.
+/// [-CaseSensitive] [-List] [-Quiet] [-AllMatches] [-Context N[,N]]`. The pattern may hold any
+/// regex character inside its quotes; it is matched, never run.
 fn selects_strings(arguments: &[&str]) -> bool {
     let mut pattern = false;
     let mut path = false;
@@ -268,10 +257,9 @@ fn formats_as_text(arguments: &[&str]) -> bool {
 }
 
 /// PURE: `$name = git merge-base ...` (or `git rev-parse ...`) as one PowerShell statement, and the
-/// variable's lowercased name. The right-hand side must itself be a compiled git read and carry no
-/// `$`, parenthesis, brace, `@`, backtick, quote or redirection, so what lands in the variable is
-/// the output of a read: a revision. A call is a fresh PowerShell process, so a variable holds
-/// nothing but what a statement of the same line assigned.
+/// variable's lowercased name. The right-hand side must itself be a compiled git read with no `$`,
+/// parenthesis, brace, `@`, backtick, quote or redirection, so the variable holds only a revision.
+/// A call is a fresh PowerShell process, so a variable holds only what the same line assigned.
 pub(super) fn powershell_git_assignment(segment: &str) -> Option<String> {
     let rest = segment.trim().strip_prefix('$')?;
     let name_end = rest
@@ -299,9 +287,8 @@ pub(super) fn powershell_git_assignment(segment: &str) -> Option<String> {
 }
 
 /// PURE: `segment` with each `$name` of `variables` (lowercased, assigned earlier on the line by
-/// `powershell_git_assignment`) spelled as `HEAD`, a revision like the sha it holds, so that the
-/// rest of the classifier judges a line with no variable in it. Any other `$` is left alone, and
-/// is refused as before.
+/// `powershell_git_assignment`) spelled as `HEAD`, a revision like the sha it holds. Any other `$`
+/// is left alone and refused.
 pub(super) fn with_known_variables(segment: &str, variables: &[String]) -> String {
     let mut out = String::with_capacity(segment.len());
     let mut rest = segment;
@@ -431,21 +418,21 @@ fn is_a_data_use(segment: &str, vars: &[(String, PsVar)]) -> bool {
 /// before it (`vars` is extended here).
 ///
 /// - `None`: the segment only defines a literal (`$p = 'core/a.rs'`), nothing to judge.
-/// - `Some(text)`: the text to judge in its place, with no variable the classifier models left in
-///   it. `$lines = Get-Content $p` becomes the read `Get-Content '<literal>'`, and is recorded as
-///   data ONLY when that read passes `reads_in_powershell`; a use of such a variable (`$lines`,
-///   `$lines[3]`, `$lines[1..9]`) becomes a bare string literal, which is a read.
+/// - `Some(text)`: the text to judge in its place. `$lines = Get-Content $p` becomes the read
+///   `Get-Content '<literal>'`, recorded as data ONLY when that read passes `reads_in_powershell`;
+///   a use of such a variable (`$lines`, `$lines[3]`, `$lines[1..9]`) becomes a bare string
+///   literal, which is a read.
 ///
-/// Anything else keeps its `$`, and with it today's refusal. `raw` is the segment as written (the
-/// literal is checked on it); `masked` is what the rest of the classifier reads.
+/// Anything else keeps its `$` and is refused. `raw` is the segment as written (the literal is
+/// checked on it); `masked` is what the rest of the classifier reads.
 pub(super) fn powershell_read_variables(
     raw: &str,
     masked: &str,
     vars: &mut Vec<(String, PsVar)>,
 ) -> Option<String> {
     if let Some((name, rhs)) = split_assignment(raw) {
-        // Root cause of the stale literal: a reassignment left the old entry in `vars`. Any
-        // reassignment of a name drops its old entry (after the right-hand side was read with it).
+        // A reassignment drops the old entry (after the right-hand side was read with it), so a
+        // stale literal is never used.
         let reserved = is_reserved_powershell_variable(&name);
         if !reserved && let Some(literal) = plain_single_quoted(rhs) {
             vars.retain(|(known, _)| *known != name);
@@ -535,8 +522,8 @@ mod tests {
 
     const WORKSPACE: &str = "C:/Projects/nucleos";
 
-    /// The decision for one command line, judged from the workspace the blocked examples ran in,
-    /// with nobody's policy and no confinement widening — so an `allow` here is this file's.
+    /// The decision for one command line with an empty policy and no confinement widening, so an
+    /// `allow` here is this file's.
     fn decided(tool: &str, command: &str) -> String {
         classify(
             tool,
@@ -653,8 +640,8 @@ mod tests {
                 "git -C core log --oneline -5",
                 "git -C /c/Projects/nucleos/core status --short",
                 "git -C . branch --no-merged master",
-                // Since CLASSIFIER_VERSION 26 a `-C <path>` show/log/status/diff is a read
-                // wherever the path is (a leaf reads the main checkout from its worktree).
+                // A `-C <path>` show/log/status/diff is a read wherever the path is (a leaf reads
+                // the main checkout from its worktree).
                 "git -C C:/Windows status",
             ],
         );
@@ -692,7 +679,6 @@ mod tests {
                 "sed -n '1p;5p;$p' f",
                 // The `;w` is inside the regex, where it is text to match.
                 "sed -n '/a;w out/,$p' f",
-                // Unchanged from before.
                 "sed -n '1,40p' Cargo.toml",
                 "sed -n 1,40p Cargo.toml",
             ],
@@ -714,7 +700,7 @@ mod tests {
                 "sed -n 1p f '-i'",
                 // `$` is the shell's outside single quotes.
                 r#"sed -n "/a/,$p" f"#,
-                // A lone regex address is `grep`, and stays unchanged.
+                // A lone regex address is `grep`, not a range.
                 "sed -n '/fn main/p' f",
             ],
         );
@@ -772,7 +758,7 @@ mod tests {
                 r"git worktree list | Select-String '\[master\]'",
                 "Select-String -Pattern 'x' -Path f -SimpleMatch -Context 2,3",
                 // Not `"== specs"`: the segmenter drops a leading word holding `=` as an
-                // environment assignment, quotes or not, so that line still asks.
+                // environment assignment, so that line still asks.
                 r#""-- specs""#,
                 "'---'",
             ],
@@ -801,7 +787,6 @@ mod tests {
         assert_not_allowed("Bash", &["Test-Path x", "Select-String 'a'"]);
     }
 
-    /// Ticket #17 (b): a leaf reads its own worktree through a pipeline.
     #[test]
     fn a_leaf_reads_its_own_worktree_through_a_pipeline() {
         assert_allowed(
@@ -830,8 +815,6 @@ mod tests {
         );
     }
 
-    /// Ticket #17 (b): the PowerShell spelling, `Get-Content`, `Out-String` and a revision kept in
-    /// a variable.
     #[test]
     fn a_leaf_reads_in_powershell_with_get_content_out_string_and_a_merge_base() {
         assert_allowed(
@@ -864,7 +847,6 @@ mod tests {
         );
     }
 
-    /// The compound line that prompted all of this, spelled as it was run.
     #[test]
     fn a_compound_powershell_read_from_the_workspace_is_allowed() {
         assert_eq!(
@@ -883,8 +865,7 @@ mod tests {
         );
     }
 
-    /// The script a Codex leaf ran: a literal path kept in a variable, the file read into another,
-    /// then indexed and searched.
+    /// A literal path kept in a variable, the file read into another, then indexed and searched.
     #[test]
     fn a_powershell_script_reading_a_literal_path_through_variables_is_allowed() {
         assert_allowed(
@@ -908,8 +889,8 @@ mod tests {
         );
     }
 
-    /// Controls: anything but a single-quoted literal or a read on the right of `=` keeps today's
-    /// refusal, and so does a variable nothing in the line assigned. These pass before the change.
+    /// Anything but a single-quoted literal or a read right of `=` is refused, and so is a variable
+    /// nothing in the line assigned.
     #[test]
     fn a_variable_that_holds_anything_but_a_literal_or_a_read_is_still_refused() {
         assert_not_allowed(

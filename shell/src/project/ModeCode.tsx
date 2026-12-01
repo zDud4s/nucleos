@@ -37,15 +37,12 @@ import "./mode-code.css";
 /**
  * "What is this?" — a review surface, not an IDE.
  *
- * The difference is about the **subject**. A file browser's subject is the repository, and it opens
- * on four thousand files; this one's subject is the **run**, so it opens on what changed and says
- * how many files nobody touched. The button that closes the screen is not *save* — it is *approve
- * and land*, and it lives with the proposal that asked.
+ * Its subject is the **run**, not the repository: it opens on what changed and says how many
+ * files nobody touched. The closing button is *approve and land*, and it lives with the proposal
+ * that asked.
  *
- * Where code is *changed* is VS Code, already open on the same machine and the same repository,
- * reached at the file and the line. Not embedded, and the argument is not about the desktop: this
- * núcleo approves work from Telegram and e-mail too, where an editor is useless and a good diff
- * reader is exactly right.
+ * Code is *changed* in VS Code, reached at the file and the line, and not embedded: this núcleo
+ * also approves work from Telegram and e-mail, where an editor is useless and a diff reader fits.
  */
 
 export interface ModeCodeProps {
@@ -71,9 +68,8 @@ export function ModeCode({ projectId, run, onPickRun }: ModeCodeProps) {
   /**
    * The runs there are to review, from the capacity readout.
    *
-   * No route of its own: `/concurrency` already reports which runs hold a worktree in this project,
-   * which is exactly the set that has anything to review. A second route would be a second answer
-   * to a question already answered.
+   * No route of its own: `/concurrency` already reports which runs hold a worktree in this
+   * project, which is the set that has anything to review.
    */
   const runs =
     concurrency.data?.projects
@@ -169,10 +165,9 @@ export function ModeCode({ projectId, run, onPickRun }: ModeCodeProps) {
 /**
  * One run, under review.
  *
- * `path` and `view` are this component's state and not the location's, and that is a gap rather
- * than a choice: the route's search validator (`router.tsx`) keeps `run` and drops everything else,
- * so a `?path=` written here would be stripped on the next navigation. Until it admits them, a
- * reload returns to the whole run's diff.
+ * `path` and `view` are this component's state, not the location's: the route's search validator
+ * (`router.tsx`) keeps `run` and drops everything else, so a `?path=` would be stripped on the
+ * next navigation. A reload returns to the whole run's diff.
  */
 function Review({
   projectId,
@@ -227,10 +222,9 @@ function Review({
 /**
  * Which run this is, what state it is in, and where it is decided.
  *
- * Always drawn, even for the only run. Somebody arrives here from Waiting or from a slot carrying
- * "the proposal from that agent", and a review that said only what changed left them holding which
- * run it was in their head — at the moment of deciding whether to trust it. The two links are the
- * way out that the review ends on: the run's own page, and the queue where its decision waits.
+ * Always drawn, even for the only run, so nobody has to hold in their head which run they are
+ * deciding on. The two links are the way out the review ends on: the run's own page, and the
+ * queue where its decision waits.
  */
 function ReviewHeader({
   projectId,
@@ -334,24 +328,19 @@ function RunPicker({
 /**
  * The doors to the read-only inspector, and the one place in the app that opens them.
  *
- * **It is not this mode with a different skin, and that is why it survives.** The Código mode reads
- * a RUN&rsquo;s worktree: what one piece of work changed, against the branch it started from. The
- * inspector reads the project&rsquo;s own folder as it is on disk right now — no run, no branch
- * point — which is what somebody wants when they are asking whether a file is even there, or
- * grepping for a name across the repository.
+ * **Not this mode with a different skin.** The Código mode reads a RUN&rsquo;s worktree against its
+ * branch point; the inspector reads the project&rsquo;s own folder as it is on disk right now,
+ * for "is that file even there" or grepping a name across the repository.
  *
- * **Two links and not one, because the inspector answers two questions with different
- * lifespans.** Browse, search and diff read the tree, and this mode supersedes all three the day
- * it grows them. *On its own* reads what the project does when nobody asks — its schedules, its
- * repo triggers, its gate, its ceiling — and nothing that exists supersedes it; the config editor
- * that would is still only designed. One link advertising only the three condemned views left the
- * one durable view unmentioned at the only entrance to the page that holds it, which is how a
- * capability gets lost without anybody deciding to lose it.
+ * **Two links, because the inspector answers two questions with different lifespans.** Browse,
+ * search and diff read the tree, and this mode supersedes them once it grows them. *On its own*
+ * reads what the project does when nobody asks (schedules, repo triggers, gate, ceiling) and
+ * nothing supersedes it; one link advertising only the first three would leave the durable view
+ * unreachable.
  *
- * The links live here rather than in the rail because that is the design&rsquo;s rule about the
- * rail, and here rather than on the roster because the roster answers about every project at once
- * and this is about one. In a review they come LAST: they lead away from the run, and they used to
- * be the first thing read, above the run they lead away from.
+ * The links live here rather than in the rail (the design&rsquo;s rule) and not on the roster
+ * (which answers about every project at once). In a review they come LAST: they lead away from
+ * the run.
  */
 function InspectorLink({ projectId }: { projectId: string }) {
   return (
@@ -390,9 +379,8 @@ interface EditorDoor {
  * The editor's door, with its failure said out loud.
  *
  * `openInVscode` rejects when nothing on this machine claims `vscode://` or the opener's scope
- * refuses the URL, and its own docstring leaves the sentence to the caller. `void` swallowed it: a
- * press that did nothing and said nothing, which is exactly the seam-that-fails-silently the
- * absolute-path rule below exists to prevent.
+ * refuses the URL, and leaves the sentence to the caller. Swallowing it would be a press that
+ * does nothing and says nothing, the silent seam the absolute-path rule below exists to prevent.
  */
 function useEditorDoor(): EditorDoor {
   const [failed, setFailed] = useState<DoorPlace | null>(null);
@@ -417,14 +405,12 @@ function DoorFailed() {
 /**
  * The left column, which **opens on what changed**.
  *
- * The whole tree is not the first thing offered and is not offered here at all yet: this mode's
- * subject is the run, and the run touched twelve files. What the panel does say is how many it did
- * not touch, because "twelve changed" alone tells you nothing about the size of what you are
- * trusting.
+ * The whole tree is not offered here: the subject is the run. The panel says how many files it
+ * did not touch, because "twelve changed" alone says nothing about the size of what you trust.
  *
- * And when it was read. Nothing here polls — each read walks the worktree with git — so the list
- * is as old as the moment it was read, and a run keeps writing after that. The time and the button
- * beside it are what keep "changed nothing yet" from quietly becoming a lie.
+ * It also shows when it was read. Nothing polls (each read walks the worktree with git), so the
+ * list ages while the run keeps writing; the time and the button keep "changed nothing yet" from
+ * quietly becoming a lie.
  */
 function ChangedFiles({
   changed,

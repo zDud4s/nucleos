@@ -13,19 +13,17 @@ pub struct ProjectSummary {
     pub mode: Mode,
     pub project_root: Option<String>,
     pub pending: i64,
-    /// Shadow-exit progress (§8.2): action classes clearing the bar, out of those exercised so far.
+    /// Shadow-exit progress: action classes clearing the bar, out of those exercised so far.
     pub classes_ready: i64,
     pub classes_total: i64,
     /// How many of those ready classes are ones the classifier WITHHELD (`pending_approval`/`deny`).
-    /// Surfaced separately because it is the criterion a project can fail while looking finished:
-    /// every class ready out of every class exercised, and still nothing proving restraint.
+    /// Separate because a project can look finished while nothing yet proves restraint.
     pub withheld_classes_ready: i64,
-    /// Whether the shell should unlock the promote-to-active control. Computed here rather than in
-    /// the shell so the displayed gate and the enforced rule are the same arithmetic (`shadow.rs`).
+    /// Whether the shell should unlock the promote-to-active control. Computed here so the displayed
+    /// gate and the enforced rule are the same arithmetic (`shadow.rs`).
     pub promotable: bool,
-    /// WIP brake (§8.4): pending proposals waiting on the human, the effective ceiling (`None` = brake off),
-    /// and whether the project is currently deferring new work because of it. A project can be idle
-    /// purely because its queue is full, so the UI has to be able to say so.
+    /// WIP brake: pending proposals waiting on the human, the effective ceiling (`None` = brake off),
+    /// and whether the project is deferring new work because of it.
     pub open_review_items: i64,
     /// Pending proposals: exactly what `open_review_items` counts.
     pub open_proposals: i64,
@@ -36,14 +34,10 @@ pub struct ProjectSummary {
     pub queue_full: bool,
     /// The last thing this project's gate said, and when it said it.
     ///
-    /// The LAST verdict and not a tally over a window, because the roster's question is *is this
-    /// one broken right now*. [`crate::project::readings`] already answers "how has it been going"
-    /// for the one project somebody opened, and a thirty-day count in a roster column would read
-    /// green for a project that broke this morning.
+    /// The LAST verdict, not a tally: the roster asks whether the project is broken right now.
     ///
-    /// `None` means this project has never produced one — no gate command, or no run that got far
-    /// enough to reach it. `0032_run_gate.sql` argues that case: it is not a pass and not a
-    /// failure, it is nobody having asked for a measurement.
+    /// `None` means no verdict yet (no gate command, or no run reached it): neither pass nor
+    /// failure (see `0032_run_gate.sql`).
     pub last_gate: Option<String>,
     pub last_gate_at: Option<String>,
     /// The folder's `origin` URL, so another machine can tell it holds the same repository. Not read
@@ -54,24 +48,18 @@ pub struct ProjectSummary {
 }
 
 /// One raw roster row: `(project_id, mode, project_root, pending, open_proposals,
-/// open_shadow_decisions, wip_override)`. Named because the tuple carries seven positional fields
-/// and is only readable at the destructure.
+/// open_shadow_decisions, wip_override)`.
 type RosterRow = (String, String, Option<String>, i64, i64, i64, Option<i64>);
 
 /// The most recent gate verdict for every project, in one query.
 ///
-/// One grouped read and not one per row, for the reason `shadow_readiness` is one: the shell polls
-/// the roster every three seconds, and a call per project turns a roster of twenty-five into
-/// twenty-five round trips on every tick.
+/// One grouped read, not one per row: the shell polls the roster every three seconds.
 ///
-/// **This leans on a documented SQLite behaviour and says so, because it is not standard SQL.** With
-/// a bare column beside `MAX(...)` in an aggregate query, SQLite takes that column from the row
-/// that supplied the maximum — so `gate_status` here is the status of the newest run, not an
-/// arbitrary one from the group. Every other engine is free to return any row, and this query would
-/// have to be rewritten as a window function the day this stops being SQLite.
+/// **Relies on a SQLite-specific behaviour (not standard SQL):** a bare column beside `MAX(...)`
+/// is taken from the row that supplied the maximum, so `gate_status` is the newest run's status.
+/// On another engine this would need a window function.
 ///
-/// Rows with no verdict are excluded rather than counted as anything: a run that never reached its
-/// gate says nothing about the code, and the last run that DID reach one is still the answer.
+/// Rows with no verdict are excluded: the last run that DID reach the gate is still the answer.
 async fn last_gate_verdicts(
     pool: &SqlitePool,
 ) -> sqlx::Result<std::collections::HashMap<String, (String, String)>> {
@@ -93,19 +81,13 @@ async fn last_gate_verdicts(
 }
 
 pub async fn project_roster(pool: &SqlitePool) -> sqlx::Result<Vec<ProjectSummary>> {
-    // Every subquery below that also feeds the WIP brake is EXPANDED FROM `wip.rs`, not retyped.
-    // These were two hand-written copies of one piece of arithmetic, and they drifted twice --
-    // most recently into a roster that displayed 19 against a daemon that refused work at 13. The
-    // macro takes the only thing that differs (a bound `?1` there, a correlated `state.project_id`
-    // here) as an argument, so the filters cannot be changed in one place and not the other.
+    // Every subquery below that also feeds the WIP brake is EXPANDED FROM `wip.rs`, so the roster
+    // and the daemon's refusal cannot drift. The macro takes what differs (a bound `?1` there, a
+    // correlated `state.project_id` here) as an argument.
     //
-    // Selected as two columns and added in Rust, rather than summed in SQL: the parts are what the
-    // shell needs to point at a screen, and deriving the total from them is one fewer expression
-    // that could go out of step with itself.
-    // The shadow-decisions term is computed ONCE per row, in a MATERIALIZED CTE, and `pending` /
-    // `open_shadow_decisions` are derived from that column. Written as a plain subquery SQLite
-    // flattens it and pastes the expression back into both places (measured with EXPLAIN QUERY
-    // PLAN: the term ran twice per row), and that term is the expensive one.
+    // Selected as two columns and added in Rust, so the total cannot disagree with its parts.
+    // The shadow-decisions term is computed ONCE per row in a MATERIALIZED CTE; as a plain
+    // subquery SQLite flattens it and evaluates the expensive term twice.
     let projects: Vec<RosterRow> = sqlx::query_as(concat!(
         "WITH s AS MATERIALIZED (
             SELECT state.project_id AS project_id, state.mode AS mode,
@@ -131,9 +113,8 @@ pub async fn project_roster(pool: &SqlitePool) -> sqlx::Result<Vec<ProjectSummar
     .fetch_all(pool)
     .await?;
 
-    // One grouped query for every project's readiness, rather than a scoreboard call per row — the
-    // shell polls this endpoint every 3s. Same reason the WIP ceiling is resolved from one global
-    // read plus the per-row override already selected above.
+    // One grouped query for every project's readiness (the shell polls every 3s); the WIP ceiling
+    // likewise comes from one global read plus the per-row override.
     let readiness = crate::governance::shadow::shadow_readiness(pool).await?;
     let global_wip_limit = crate::wip::global_wip_limit(pool).await?;
     let gates = last_gate_verdicts(pool).await?;

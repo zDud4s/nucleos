@@ -1,18 +1,11 @@
-//! The engine-agnostic matrix, tree half (plan item C6.1): what the daemon does with a node run does
-//! not depend on which engine ran it. Three configurations (Codex only, Claude only, mixed), no live
-//! model.
+//! The engine-agnostic matrix, tree half: what the daemon does with a node run does not depend on
+//! which engine ran it. Three configurations (Codex only, Claude only, mixed), no live model.
 //!
-//! Where each case of the plan item lives:
-//! - `the_tree_completes_on_each_engine_config` drives the real-repository tree fixture of
-//!   `nesting_e2e.rs` (its `Tree` is `pub(super)` for this).
-//! - `the_same_requests_get_the_same_denials_on_both_engines` and the table-level matrix:
-//!   `execution/runs/api/agnostic_matrix_tests.rs` and the `node_gate` tests in `hooks/gate.rs`.
-//! - A pin to an engine that is not installed or cannot honour the run's shape: the refusal itself is
-//!   `models::route_advice` (`a_codex_pinned_job_node_fails_with_a_reason_when_the_gate_is_not_ready`,
-//!   `a_pin_to_an_engine_that_is_not_installed_is_refused_without_a_router`) and its reading by the
-//!   owner is `node_run::a_pin_to_an_ineligible_engine_fails_the_node_with_the_reason`; the case here
+//! - `the_tree_completes_on_each_engine_config` drives the tree fixture of `nesting_e2e.rs`.
+//! - Denials and the table-level matrix: `execution/runs/api/agnostic_matrix_tests.rs` and the
+//!   `node_gate` tests in `hooks/gate.rs`.
+//! - Refusing a pin to an uninstalled or ineligible engine is `models::route_advice`; the case here
 //!   is that every configuration's pinned roles meet that same predicate.
-//! - The rest is below.
 
 use std::path::{Path, PathBuf};
 
@@ -111,10 +104,8 @@ async fn seed_node_run(
     run_id
 }
 
-/// The forced split reads the node's kind and `runs.context_fill`, never the engine: a Codex run (whose
-/// fill the rollout mirror writes) and a Claude run (whose fill the stream writes) reach the wrap limit
-/// at the same number and are left the same wind-down tools. The hook side, over a real database, is
-/// `hooks::pretool::node_context::tests`.
+/// The forced split reads the node's kind and `runs.context_fill`, never the engine: both engines
+/// reach the wrap limit at the same number and are left the same wind-down tools.
 #[tokio::test]
 async fn context_ceiling_wrap_fires_on_both() {
     let handoff = Path::new("/state/nodes/r/n.md");
@@ -170,8 +161,7 @@ async fn context_ceiling_wrap_fires_on_both() {
 
 /// Every pinned Codex role of every configuration meets the one Codex predicate: a classifier-governed
 /// run is refused with its reason while the gate is not ready, and taken once it is. A Claude role is
-/// not held to it. (Nothing is substituted: the refusal path never picks another engine, see
-/// `route_advice`.)
+/// not held to it. Nothing is substituted: the refusal never picks another engine.
 #[test]
 fn a_pin_to_an_unready_engine_is_refused_with_its_reason() {
     let governed = |gate_ready| RunShape {
@@ -278,10 +268,9 @@ async fn cost_is_reported_in_all_three_configs() {
     }
 }
 
-/// Files whose text may tell a run to spawn an engine's CLI: the pipeline fan-out, a known pipeline
-/// feature outside this plan (its Codex branch fans a DAG layer out through `codex exec`). Each entry is
-/// a path under `core/assets/nucleos-dev`, with `/` separators. Anything else naming such a command is a
-/// run launching an engine through another.
+/// Files whose text may tell a run to spawn an engine's CLI: the pipeline fan-out (its Codex branch
+/// fans a DAG layer out through `codex exec`). Each entry is a path under `core/assets/nucleos-dev`,
+/// with `/` separators. Anything else naming such a command is an engine launching another.
 const FAN_OUT_ALLOW_LIST: [&str; 5] = [
     ".claude/skills/run-pipeline/SKILL.md",
     "scripts/pipeline_fanout.py",
@@ -403,9 +392,8 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// The same scripted tree (root -> orchestrator -> leaf, plus a sibling leaf) under each engine
-/// configuration, over the real-repository fixture of `nesting_e2e`. The engine map is stored in the
-/// manifest the way a tree launch's `engine` is; what it changes is only the router half of a node's
-/// launch, so the tree must reach the same end state on every config. The agents are played by the test.
+/// configuration, over the real-repository fixture of `nesting_e2e`. The engine map only changes the
+/// router half of a node's launch, so the tree must reach the same end state on every config.
 /// One test per config: each `Tree` fixture holds the process-wide env lock, so two in one test
 /// would violate the lock order.
 #[tokio::test]

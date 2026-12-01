@@ -358,7 +358,7 @@ pub async fn approve_recruit(
     approve_recruit_in_area(pool, proposal_id, edited, None).await
 }
 
-/// [`approve_recruit`] with the owner's choice of area (spec R1.4). `area_override`, when present,
+/// [`approve_recruit`] with the owner's choice of area. `area_override`, when present,
 /// replaces the proposed area and must name an area that already exists: the proposed new area is
 /// then not created. Absent, the proposal's own area applies, including creating it when new.
 pub async fn approve_recruit_in_area(

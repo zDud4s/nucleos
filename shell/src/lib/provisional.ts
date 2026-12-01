@@ -4,8 +4,7 @@
  * Progressive dictation revises what it already said. The model hears "come", then hears "come view",
  * then hears enough of the sentence to know it was "câmbio" — and each of those is a REPLACEMENT of
  * the last, not a word to add after it. Appending them produces "come come view câmbio", which is
- * what this file exists to stop: `useDictationInto` was append-only until 2026-09-20, because until
- * then the whole transcript arrived once, at the end.
+ * what this file exists to stop.
  *
  * So a dictation in progress owns a span of the box, and every revision replaces the span whole. The
  * span closes — becomes ordinary text nobody will touch again — when the gate decides the sentence

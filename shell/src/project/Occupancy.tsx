@@ -6,17 +6,12 @@ import { DAEMON_NAME } from "../copy";
 /**
  * How full this project is, as slots rather than as a number.
  *
- * The WIP ceiling is the app's main brake and it has always been a figure in a
- * form. Drawn as N boxes — the taken ones carrying what is in them, the free
- * ones outlined — being full is something you see before you have read anything.
- * That is the whole change: the fact was already on screen and nobody looked at
- * it.
+ * The WIP ceiling is the app's main brake. Drawn as N boxes (the taken ones carrying what is in
+ * them, the free ones outlined), being full is seen before anything is read.
  *
- * `GET /concurrency` is the authority here, and the module behind it says so in
- * as many words: the project list it returns is the union of the roster with the
- * projects actually holding slots, precisely so that a slot cannot go invisible
- * by its project having left the roster. Everything else on this panel only lays
- * description over that.
+ * `GET /concurrency` is the authority: the project list it returns is the union of the roster with
+ * the projects actually holding slots, so a slot cannot go invisible by its project having left the
+ * roster. Everything else on this panel only lays description over that.
  */
 
 export interface OccupancyProps {
@@ -58,12 +53,10 @@ export function Occupancy({ projectId }: OccupancyProps) {
   /**
    * The slot ceiling, and **only** the slot ceiling.
    *
-   * `wip_limit` on the roster row is a different brake with a similar name — it bounds proposals
-   * waiting on a person (migration 0017), while this bounds worktrees (0052). Falling back to it
-   * would draw one number's boxes for the other number's ceiling. It cannot happen today, because
-   * the readout unions the roster with everything holding a slot and so always has a row for a
-   * project that exists; it would start happening silently the day that union changed, which is
-   * exactly when nobody would be looking.
+   * `wip_limit` on the roster row is a different brake with a similar name: it bounds proposals
+   * waiting on a person, while this bounds worktrees. Falling back to it would draw one number's
+   * boxes for the other's ceiling. It cannot happen today because the readout unions the roster
+   * with everything holding a slot, but it would start silently if that union changed.
    */
   const limit = here?.limit ?? null;
 
@@ -171,13 +164,11 @@ function Free() {
 /**
  * One taken slot, and the one action that belongs to it.
  *
- * The command lives *in* the thing it acts on. This is the rule that keeps a page like this from
- * becoming a drawer: a row of buttons at the bottom with no owner is how every dashboard ends up
- * with fourteen of them, and reviewing *this* run is not an action about the project — it is an
- * action about this slot.
+ * The command lives *in* the thing it acts on (reviewing this run is an action about this slot, not
+ * the project), which keeps the page from growing a drawer of ownerless buttons.
  *
- * Only a run gets the link. A job or a team's item holds a worktree too, and the Code mode reads a
- * *run's* checkout — offering the door for an owner it cannot open would be a link that refuses.
+ * Only a run gets the link. A job or a team's item holds a worktree too, but the Code mode reads a
+ * *run's* checkout, so the door for any other owner would be a link that refuses.
  */
 function Slot({
   taken,

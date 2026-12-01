@@ -8,17 +8,14 @@ import { DAEMON_NAME } from "../copy";
 /**
  * The pile nobody has read, and the one gesture that is missing from it.
  *
- * §4: nothing enters the map without the owner's approval, **line by line**. So this surface draws
+ * Nothing enters the map without the owner's approval, **line by line**. So this surface draws
  * the decision itself — the sentence a model pulled out of the document, and the heading it came
- * from — and never a summary of it. A summary would be the thousand-line plan again, only shorter,
- * and the whole product here is that twelve numbered lines are read in two minutes.
+ * from — and never a summary of it.
  *
- * **There is no control that answers more than one line, and its absence is the design.** A button
- * that took the list in one gesture would be precisely the gesture this mode exists to replace: the
- * accepting-without-reading that turns a false sense of confidence into a sense of insecurity the
- * moment somebody notices. There is a test that counts every button on this surface for that
- * reason, and it passes only while the count is two per line — plus the one that shows the rest of
- * the list, which answers nothing.
+ * **There is no control that answers more than one line, and its absence is the design**: a bulk
+ * button would be the accepting-without-reading this mode exists to replace. A test counts every
+ * button on this surface and passes only while the count is two per line, plus the one that shows
+ * the rest of the list, which answers nothing.
  */
 
 export interface DecisionsWaitingProps {
@@ -111,7 +108,7 @@ export function DecisionsWaiting({ projectId }: DecisionsWaitingProps) {
 const FIRST = 5;
 
 /**
- * §4.1 in a sentence each, on the tag rather than as a paragraph over the list. The two kinds ask
+ * A sentence per kind, on the tag rather than as a paragraph over the list. The two kinds ask
  * different things later — one reaches you only when it breaks, the other is answerable by nothing
  * but a stamp.
  */
@@ -124,13 +121,11 @@ const KIND_MEANING: Record<string, string> = {
 /**
  * One decision, and the two answers to it.
  *
- * The mutation is per row, the way `Workflows` gives each installed row its own: a refusal belongs
- * to the line it was refused about, and one shared mutation would put the last failure's sentence
- * under whichever row happened to be looking.
+ * The mutation is per row: a refusal belongs to the line it was refused about, and one shared
+ * mutation would put the last failure's sentence under whichever row happened to be looking.
  *
- * Both buttons carry the line's number in their accessible name. Twelve buttons all called
- * "approve" are twelve identical announcements to anybody not looking at the screen, and this is a
- * surface whose entire promise is that you know which line you just answered.
+ * Both buttons carry the line's number in their accessible name, so twelve "approve" buttons are
+ * not twelve identical announcements.
  */
 function Line({ projectId, row, number }: { projectId: string; row: MapDecision; number: number }) {
   const decide = useDecideMapLine(projectId);

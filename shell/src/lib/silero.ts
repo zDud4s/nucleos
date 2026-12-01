@@ -25,11 +25,8 @@
  *
  * **512 alone is accepted and silently wrong.** Measured against the same speech that scores 0.961
  * with context, a bare 512-sample window peaks at 0.234 and averages 0.001 — no error, no warning,
- * just a model that never fires. That is the worst shape a bug can have here: it looks exactly like a
- * microphone that is not working, and it would be chased in the audio graph for a day.
- *
- * (For completeness, since the numbers say something a comment otherwise could not: 1024 and 1536
- * both fail LOUDLY, with an ONNX shape error. Only the near-miss is silent.)
+ * just a model that never fires, which looks exactly like a microphone that is not working.
+ * 1024 and 1536 both fail LOUDLY, with an ONNX shape error; only the near-miss is silent.
  */
 export const CONTEXT_SAMPLES = 64;
 export const WINDOW_SAMPLES = 512 + CONTEXT_SAMPLES;
@@ -108,12 +105,9 @@ export const MODEL_URL = "/models/silero_vad.onnx";
 /**
  * A session, or the reason there is none. Exactly one of the two fields is filled.
  *
- * The reason is the whole point of the shape. This used to answer `VadSession | null`, and the `null`
- * arm was produced by a `catch` with an empty body — so when WebView2 refused to compile the runtime's
- * WebAssembly, what reached the screen was one line of status text saying the app was listening by
- * loudness, and what reached nobody was a thrown error naming the policy that refused it. A whole
- * session went into rediscovering that from the outside. Degrading is still right; degrading quietly
- * is not.
+ * The reason is the whole point of the shape: a bare `null` hid the thrown error naming the policy
+ * that refused (e.g. WebView2 refusing to compile the runtime's WebAssembly), leaving only a status
+ * line saying the app listened by loudness. Degrading is right; degrading quietly is not.
  */
 export interface SileroLoad {
   session: VadSession | null;

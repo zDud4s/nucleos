@@ -9,7 +9,7 @@
 //!   distinct sessions.
 //!
 //! Nothing here keeps text: a finding carries session ids, a hash of the sequence and, for F2, the
-//! closed error class and the program name (spec §8). The window (`f_window_days`) is applied by the
+//! closed error class and the program name. The window (`f_window_days`) is applied by the
 //! caller's query, so the rows arrive already inside it.
 
 use std::collections::{BTreeMap, BTreeSet};

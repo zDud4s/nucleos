@@ -82,7 +82,7 @@ pub struct SessionGitPayload {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub agent_type: Option<String>,
-    /// The hook saw subagent markers on a call that has no usable `agent_id` (D12).
+    /// The hook saw subagent markers on a call that has no usable `agent_id`.
     #[serde(default)]
     pub subagent: bool,
 }
@@ -90,30 +90,23 @@ pub struct SessionGitPayload {
 /// The decision for a session nobody launched: a person's own editor, in a worktree, with no run
 /// behind it.
 ///
-/// **This exists because the pillar was governing the wrong half of its own purpose.** The queue is
-/// there to order git operations *between sessions*, and the sessions doing the most work are the
-/// ones a person opens by hand. Those carry no `NUCLEOS_RUN_ID`, so `ask_daemon.py` expressed no
-/// opinion and git ran directly — measured, not theorised: an editor session was asked to
-/// `git merge master` and it merged, with no hook, no proposal and no row. Every guarantee the queue
-/// offers is a guarantee about requests that reach the queue.
+/// The queue orders git operations *between sessions*, and sessions a person opens by hand carry no
+/// `NUCLEOS_RUN_ID`, so `ask_daemon.py` expresses no opinion for them and git would run directly,
+/// outside the queue. This route closes that.
 ///
-/// **It answers with `deny` or with nothing, never with `allow`**, and that is what makes it safe to
-/// add where the old code chose silence. The comment it replaces was right about its own case:
-/// registered repo-wide, an `allow` emitted by a daemon that does not know what the person is doing
-/// would auto-approve their tools. A refusal grants nothing.
+/// **It answers with `deny` or with nothing, never with `allow`**: registered repo-wide, an `allow`
+/// from a daemon that does not know what the person is doing would auto-approve their tools. A
+/// refusal grants nothing.
 ///
 /// **Only what the queue can actually perform is refused** — the same six parsers that decide it for
-/// runs, not the classifier's much wider `pending_approval` net. That distinction is the difference
-/// between a gate and a wall: the classifier sends everything not provably read-only for approval, so
-/// refusing on its verdict would stop a session at its second command. And a spelling the queue
-/// declines (`git merge --squash`, `git branch -D`) must keep working directly, or it becomes
-/// impossible rather than governed.
+/// runs, not the classifier's much wider `pending_approval` net, which would stop a session at its
+/// second command. A spelling the queue declines (`git merge --squash`, `git branch -D`) must keep
+/// working directly, or it becomes impossible rather than governed.
 ///
 /// The refusal is not a redirect: the operation is admitted here, in the daemon, the daemon waits a
 /// bounded time for the queue to settle it, and the session is told how it ended — or, if it is
-/// still running, that it will be told later. The alternative was to answer "ask the queue
-/// yourself", which would have meant telling every editor session how to obtain the control token —
-/// handing out the master key to avoid one round trip.
+/// still running, that it will be told later. Answering "ask the queue yourself" would mean handing
+/// every editor session the control token.
 pub async fn session_git_decision(
     State(state): State<AppState>,
     Json(payload): Json<SessionGitPayload>,
@@ -158,25 +151,22 @@ pub(super) async fn session_git_decision_within(
     let deadline = std::time::Instant::now() + crate::execution::git_exec::OPERATION_TIMEOUT;
 
     // Per SEGMENT, not per command. Every parser below matches its whole token list as an exact
-    // shape, so a shell operator in front of the git call made the list longer and the match fail —
-    // and a failed match here is an ALLOW. `cd repo && git merge master` was permitted by the route
-    // whose entire purpose is to refuse it, measured against the running daemon. The strictness of
-    // the parsers is not what was wrong and is not touched; they are simply asked about each command
-    // in the line rather than about the line.
+    // shape, so a shell operator in front of the git call would make the match fail, and a failed
+    // match here is an ALLOW (`cd repo && git merge master` would pass). The parsers are asked
+    // about each command in the line rather than about the line.
     //
-    // **And each segment in the directory it runs in.** The branch a merge moves was read from the
-    // session's cwd alone, so `cd <worktree> && git merge master` from a session on `master` queued
-    // `master into master` and reported it performed. The shape is matched first with a stand-in
-    // branch (the parsers only copy the branch into the op), and the real one is read afterwards
-    // from where the segment actually runs.
+    // **And each segment in the directory it runs in.** The branch a merge moves must be read where
+    // the segment runs, not from the session's cwd alone (`cd <worktree> && git merge master` from
+    // a session on `master` would queue `master into master`). The shape is matched first with a
+    // stand-in branch (the parsers only copy the branch into the op), and the real one is read
+    // afterwards.
     let segments = crate::execution::vcs::directed_segments(command);
     let Some((segment, probe)) = segments.iter().find_map(|segment| {
         queue_op(&segment.command, QUEUE_OP_PROBE_BRANCH).map(|probe| (segment, probe))
     }) else {
-        // Declined by the queue is not the same sentence as fine to run by hand, and reading them
-        // as one left `git push --force` passing. A spelling that still writes something other
-        // sessions share is refused with NOTHING queued — there is nothing to queue, because the
-        // queue cannot perform that spelling either. Per segment, for the reason above.
+        // Declined by the queue is not the same as fine to run by hand (else `git push --force`
+        // passes). A spelling that still writes something other sessions share is refused with
+        // NOTHING queued, because the queue cannot perform that spelling either. Per segment.
         let Some(reason) = crate::execution::vcs::shell_segments(command)
             .into_iter()
             .find_map(crate::execution::vcs::unqueueable_but_shared)
@@ -431,7 +421,7 @@ pub(super) fn session_git_reason_with(
         // A session's rebase always names the branch its own worktree has checked out. Unless the
         // project granted `rebase-own-worktree` (and the worktree is clean) the executor never
         // rewrites a checked-out branch, so this blocks: retrying the same command cannot help
-        // until that changes, and the advice that can is the merge the queue does perform (D9).
+        // until that changes, and the advice that can is the merge the queue does perform.
         "blocked" if kind == "rebase" => format!(
             "the queue refused to start it: {why}. Nothing was changed. Retrying the same rebase \
              cannot succeed until that changes: by default the queue does not rewrite a branch a \
@@ -477,7 +467,7 @@ pub(super) fn session_git_reason_with(
     format!("{head}{tail}")
 }
 
-/// Spec A: the one call this hook puts to the judge, built once from what the hook already holds.
+/// The one call this hook puts to the judge, built once from what the hook already holds.
 /// Owned, because an observation outlives the request that started it.
 pub(super) fn judge_asked(
     run_id: i64,

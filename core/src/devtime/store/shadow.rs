@@ -9,7 +9,7 @@ use super::*;
 /// Who may write `devtime_action_state.changed_by`.
 pub const ACTION_CHANGED_BY: [&str; 2] = ["owner", "rollback"];
 
-/// Alias of [`ACTION_CHANGED_BY`] under the name the actions design spec uses.
+/// Alias of [`ACTION_CHANGED_BY`].
 pub const CHANGED_BY: [&str; 2] = ACTION_CHANGED_BY;
 
 /// `devtime_shadow.action`.
@@ -18,7 +18,7 @@ pub const ACTIONS: [&str; 2] = ["inject", "propose"];
 pub const MODES: [&str; 2] = ["shadow", "live"];
 /// `devtime_shadow.decision`.
 pub const DECISIONS: [&str; 2] = ["fire", "suppress"];
-/// `devtime_shadow.suppress_reason`; `holdout` marks the residual control group (spec 6.1).
+/// `devtime_shadow.suppress_reason`; `holdout` marks the residual control group.
 pub const SUPPRESS_REASONS: [&str; 5] = [
     "cap",
     "cooldown",

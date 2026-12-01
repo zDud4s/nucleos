@@ -18,10 +18,9 @@ import (
 	"nucleosbrowser/cdp/cdptest"
 )
 
-// The HTTP-auth group. A server that answers 401 makes Chrome pause the request and ask the client;
-// the fence asked for that from Connect, so the question is ours to answer. With nobody driving the
-// answer is no, which is what a pass-through used to amount to. While a person drives it is a prompt,
-// and the credentials they type are the one thing that must never leave the answer's path.
+// The HTTP-auth group. A 401 makes Chrome pause the request and ask the client (the fence asked for
+// that from Connect). With nobody driving the answer is no; while a person drives it is a prompt, and
+// the credentials they type must never leave the answer's path.
 
 const authSecret = "s3cr3t-pw"
 

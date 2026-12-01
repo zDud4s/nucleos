@@ -1,4 +1,4 @@
-//! What each engine can do for a conversation (spec section 6), in one table.
+//! What each engine can do for a conversation, in one table.
 //!
 //! `agents::capabilities::Engine` has no OpenRouter and belongs to launching agents, so the slash
 //! layer keeps its own `ChatEngine`. A built-in that edits a field some engine ignores or refuses
@@ -124,11 +124,11 @@ pub fn engine_of(config: &ModelsConfig, brain: Brain, model: Option<&str>) -> Ch
     }
 }
 
-/// The table of spec section 6.
+/// The capability table: what each engine does for each control.
 pub fn support(engine: ChatEngine, capability: Capability) -> Support {
     use Capability::*;
     use Support::{No, Warn, Yes};
-    // An engine with an adapter answers from what the adapter declares (spec 2026-11-18 §6.2);
+    // An engine with an adapter answers from what the adapter declares;
     // `--add-dir` and the registry's MCP servers have no capability of their own yet, so a
     // registered engine takes them.
     if let Some(declared) = engine.declared() {
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn slash_b_capabilities_table_matches_spec() {
-        // Columns: claude, codex, local, openrouter, agy. Spec section 6; agy has `--effort` and
+        // Columns: claude, codex, local, openrouter, agy. Agy has `--effort` and
         // `--add-dir` and refuses every other control by name.
         let table = [
             (Effort, [Yes, Yes, No, No, Yes]),
@@ -268,9 +268,7 @@ mod tests {
         None
     }
 
-    /// AC3: a row only the table argument lists is itself, not Claude. The row is built from the
-    /// public fields of `EngineDescription`, so nothing here needs a `cfg(test)` item of the core
-    /// crate; the lookups take the table as an argument.
+    /// A row only the table argument lists is itself, not Claude.
     #[test]
     fn of_cli_in_and_from_stored_in_keep_unknown_row() {
         use crate::engines::{EngineDescription, TABLE, Transport};
@@ -367,10 +365,9 @@ mod tests {
         );
     }
 
-    /// RED (plan Node 3, test 7; contract E22). The Gemini API route is a chat engine of its own
-    /// (`ChatEngine::GeminiApi`, the provider read from the `gemini-api/` id prefix on the hosted
-    /// brain) and every control that needs a CLI, agents, teams, council or quota is refused by
-    /// name, as `AGY_REFUSAL` does for agy.
+    /// The Gemini API route is a chat engine of its own (`ChatEngine::GeminiApi`, read from the
+    /// `gemini-api/` id prefix on the hosted brain); every control needing a CLI, agents, teams,
+    /// council or quota is refused by name, as `AGY_REFUSAL` does for agy.
     #[test]
     fn gemini_api_refused_by_name_for_agents_teams_council_quota() {
         // The engine exists, answers to the table's id, and is not any of the others.

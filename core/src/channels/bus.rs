@@ -1,4 +1,4 @@
-//! `ChannelsBus` and `Cadence` (Anexo D, D.5): what the channel loops listen to, and how often
+//! `ChannelsBus` and `Cadence`: what the channel loops listen to, and how often
 //! they re-read when no hint arrives.
 
 use std::time::Duration;
@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn from_wake_sees_a_bump_after_it_was_built() {
-        // Positive assertion only: the topic is a per-binary static (plan rule 3), and this is
+        // Positive assertion only: the topic is a per-binary static, and this is
         // the one test in the binary that bumps `Budget`.
         let bus = ChannelsBus::from_wake();
         wake::bump(Topic::Budget);

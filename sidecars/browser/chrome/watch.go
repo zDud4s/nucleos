@@ -86,9 +86,8 @@ func (c *screencast) end() { c.doneOnce.Do(func() { close(c.done) }) }
 
 // Watch streams the session's page to sink until ctx ends or the session does.
 //
-// It runs in every mode, a person's turn included: the viewer is waiting to see the login, and the
-// screencast only reads the page. It does not take the person gate for that reason, and for another —
-// a stream lasts as long as the viewer does, and a swap would wait on it forever.
+// It runs in every mode, a person's turn included (the screencast only reads the page). It does not
+// take the person gate: a stream lasts as long as the viewer does, and a swap would wait forever.
 func (d *Driver) Watch(ctx context.Context, id browser.SessionID, sink func(browser.Frame)) error {
 	entry, err := d.lookupAttached(id)
 	if err != nil {

@@ -1,4 +1,4 @@
-//! Publishing is append-only (spec 7.1, 7.2).
+//! Publishing is append-only.
 use std::cmp::Ordering;
 
 use super::shelf;

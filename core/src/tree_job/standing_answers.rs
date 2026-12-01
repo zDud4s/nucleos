@@ -1,5 +1,5 @@
 //! Standing answers for the questions whose right answer is always the same, so they never reach
-//! the owner's inbox (owner decision 2026-11-25, after 652 of them piled up unanswered).
+//! the owner's inbox.
 //!
 //! [`sweep`] (called from `auto_default::sweep`) answers, with the origin `auto_default` and the
 //! reason in the answer text:
