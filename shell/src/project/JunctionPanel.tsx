@@ -2,7 +2,7 @@
 import type { Anchored, Junction, MapModule } from "../data/project-map";
 import { OrphanCheck } from "./OrphanCheck";
 import { pluralWord } from "../lib/plural";
-import { Inset, SectionTitle, Tip } from "../ui";
+import { Panel, StateView, Tip } from "../ui";
 
 /**
  * The junction: the nodes that do not match.
@@ -111,23 +111,23 @@ export function JunctionPanel({ junction, projectId, modules }: JunctionPanelPro
   );
 
   return (
-    <section aria-label="The junction" className="flex flex-col gap-6">
-      <SectionTitle level={2}>What does not match</SectionTitle>
-
-      {counts.decisions === 0 ? <NoIntention /> : <Silent rows={silent} projectId={projectId} />}
-      {lostTheComment.length > 0 ? <LostTheComment rows={lostTheComment} /> : null}
-      {unnumbered.length > 0 ? <Unnumbered rows={unnumbered} /> : null}
-
-      <Unclaimed
-        paths={unclaimed}
-        uncited={modules?.filter((module) => module.cites.length === 0).length ?? null}
-      />
-
-      {counts.decisions === 0 ? null : (
-        <Plausible total={counts.ambiguous} unattributed={unattributed} abroad={abroad} />
-      )}
-
-      <Missing declared={counts.declared} decisions={counts.decisions} />
+    <section aria-label="The junction" className="ws-split">
+      {/* The decisions that fail to match, the certain ones first; the code nobody asked for beside them. */}
+      <div className="ws-split-main">
+        {counts.decisions === 0 ? <NoIntention /> : <Silent rows={silent} projectId={projectId} />}
+        {lostTheComment.length > 0 ? <LostTheComment rows={lostTheComment} /> : null}
+        {unnumbered.length > 0 ? <Unnumbered rows={unnumbered} /> : null}
+        {counts.decisions === 0 ? null : (
+          <Plausible total={counts.ambiguous} unattributed={unattributed} abroad={abroad} />
+        )}
+      </div>
+      <div className="ws-split-side">
+        <Unclaimed
+          paths={unclaimed}
+          uncited={modules?.filter((module) => module.cites.length === 0).length ?? null}
+        />
+        <Missing declared={counts.declared} decisions={counts.decisions} />
+      </div>
     </section>
   );
 }
@@ -146,14 +146,14 @@ export function JunctionPanel({ junction, projectId, modules }: JunctionPanelPro
  */
 function NoIntention() {
   return (
-    <div className="ws-group ws-empty">
-      <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <p className="m-0 text-sm font-medium text-text">Nothing to read the structure against</p>
-        <p className="m-0 text-sm text-text-muted">
-          No decision approved yet. Extract a spec behind the Specs door.
-        </p>
-      </div>
-    </div>
+    <Panel title="What does not match">
+      <StateView
+        kind="empty"
+        size="inline"
+        title="Nothing to read the structure against"
+        detail="No decision approved yet. Extract a spec behind the Specs door."
+      />
+    </Panel>
   );
 }
 
@@ -173,33 +173,36 @@ function NoIntention() {
 function Silent({ rows, projectId }: { rows: Anchored[]; projectId: string }) {
   if (rows.length === 0) {
     return (
-      <p className="flex items-center gap-2 text-sm text-text-muted">
-        No approved decision is declared with no code.
-        <Tip
-          name="About this result"
-          persist
-          tip="No approved decision is declared with no code right now: every section that could be looked for was named by something. That is not a pass: how firmly it is named is below, and none of it has read a line of code against what a decision actually says."
-        />
-      </p>
+      <Panel
+        title="Declared, with no code"
+        tip={
+          <Tip
+            name="About this result"
+            persist
+            tip="No approved decision is declared with no code right now: every section that could be looked for was named by something. That is not a pass: how firmly it is named is below, and none of it has read a line of code against what a decision actually says."
+          />
+        }
+      >
+        <p className="ws-map-quiet">No approved decision is declared with no code.</p>
+      </Panel>
     );
   }
 
   const { shown, hidden } = capped(rows);
 
   return (
-    <div className="flex flex-col gap-2">
-      <p className="flex items-center gap-2 font-display text-3xl text-text">
-        {rows.length}
-        <span className="ml-2 text-sm text-text-faint">
-          approved {pluralWord(rows.length, "decision", "decisions")} that nothing in this project names
-        </span>
+    <Panel
+      title="Declared, with no code"
+      aside={<span className="ws-figure">{rows.length}</span>}
+      tip={
         <Tip
           name="About this pile"
           persist
-          tip="Declared, with no code. It is the one answer here the map is certain about: a section no file names anywhere is claimed under no document, whichever document each bare § was meant to point at."
+          tip="Approved decisions that nothing in this project names. It is the one answer here the map is certain about: a section no file names anywhere is claimed under no document, whichever document each bare § was meant to point at."
         />
-      </p>
-      <ul aria-label="Decisions nothing names" className="flex flex-col gap-2">
+      }
+    >
+      <ul aria-label="Decisions nothing names" className="ws-list">
         {shown.map((row) => (
           <Line key={row.decision_id} row={row}>
             <OrphanCheck projectId={projectId} row={row} />
@@ -207,7 +210,7 @@ function Silent({ rows, projectId }: { rows: Anchored[]; projectId: string }) {
         ))}
       </ul>
       {hidden > 0 ? <Hidden count={hidden} /> : null}
-    </div>
+    </Panel>
   );
 }
 
@@ -233,25 +236,24 @@ function LostTheComment({ rows }: { rows: Anchored[] }) {
   const { shown, hidden } = capped(rows);
 
   return (
-    <div className="flex flex-col gap-2">
-      <p className="flex items-center gap-2 text-sm text-text">
-        <span>
-          {rows.length} {pluralWord(rows.length, "decision", "decisions")}{" "}
-          {pluralWord(rows.length, "has", "have")} files written down and no comment naming them any more.
-        </span>
+    <Panel
+      title="Comment gone"
+      aside={<span className="ws-figure">{rows.length}</span>}
+      tip={
         <Tip
           name="About this pile"
           persist
-          tip="The § that anchored each of these is gone from the code. The files are still here because somebody wrote them down, which is the only reason these rows are not sitting above looking like decisions nobody ever implemented. Whether the comment went on purpose is for you to say. Nothing here read a line of code."
+          tip={`${rows.length} ${pluralWord(rows.length, "decision", "decisions")} ${pluralWord(rows.length, "has", "have")} files written down and no comment naming them any more. The § that anchored each of these is gone from the code. The files are still here because somebody wrote them down, which is the only reason these rows are not sitting above looking like decisions nobody ever implemented. Whether the comment went on purpose is for you to say. Nothing here read a line of code.`}
         />
-      </p>
-      <ul aria-label="Decisions whose comment is gone" className="flex flex-col gap-2">
+      }
+    >
+      <ul aria-label="Decisions whose comment is gone" className="ws-list">
         {shown.map((row) => (
           <Line key={row.decision_id} row={row} paths={row.record?.paths ?? []} />
         ))}
       </ul>
       {hidden > 0 ? <Hidden count={hidden} /> : null}
-    </div>
+    </Panel>
   );
 }
 
@@ -267,25 +269,24 @@ function Unnumbered({ rows }: { rows: Anchored[] }) {
   const { shown, hidden } = capped(rows);
 
   return (
-    <div className="flex flex-col gap-2">
-      <p className="flex items-center gap-2 text-xs text-text-muted">
-        <span>
-          {rows.length} approved {pluralWord(rows.length, "line", "lines")} came from a heading with no
-          number, so there was nothing to look for.
-        </span>
+    <Panel
+      title="No number to look for"
+      aside={<span className="ws-figure">{rows.length}</span>}
+      tip={
         <Tip
           name="About this pile"
           persist
-          tip="They are counted apart from the pile above rather than folded into it: calling them code-less would report a search that never ran."
+          tip={`${rows.length} approved ${pluralWord(rows.length, "line", "lines")} came from a heading with no number, so there was nothing to look for. They are counted apart from the pile above rather than folded into it: calling them code-less would report a search that never ran.`}
         />
-      </p>
-      <ul aria-label="Decisions whose heading carried no number" className="flex flex-col gap-2">
+      }
+    >
+      <ul aria-label="Decisions whose heading carried no number" className="ws-list">
         {shown.map((row) => (
           <Line key={row.decision_id} row={row} />
         ))}
       </ul>
       {hidden > 0 ? <Hidden count={hidden} /> : null}
-    </div>
+    </Panel>
   );
 }
 
@@ -306,46 +307,47 @@ function Unclaimed({ paths, uncited }: { paths: string[]; uncited: number | null
   if (paths.length === 0) {
     if (uncited !== null && uncited > 0) {
       return (
-        <p className="max-w-prose text-sm text-text-muted">
-          <span className="ui-wrong">
-            The junction lists no module nobody asked for, yet {uncited}{" "}
-            {pluralWord(uncited, "module names", "modules name")} no section at all.
-          </span>{" "}
-          A fault in the reading, not in your code: report it.
-        </p>
+        <Panel title="Nobody asked for">
+          <p className="ws-map-quiet">
+            <span className="ui-wrong">
+              The junction lists no module nobody asked for, yet {uncited}{" "}
+              {pluralWord(uncited, "module names", "modules name")} no section at all.
+            </span>{" "}
+            A fault in the reading, not in your code: report it.
+          </p>
+        </Panel>
       );
     }
     return (
-      <p className="max-w-prose text-sm text-text-muted">
-        Every module this reader could read names a spec section.
-      </p>
+      <Panel title="Nobody asked for">
+        <p className="ws-map-quiet">Every module this reader could read names a spec section.</p>
+      </Panel>
     );
   }
 
   const { shown, hidden } = capped(paths);
 
   return (
-    <div className="flex flex-col gap-2">
-      <p className="flex items-center gap-2 font-display text-3xl text-text">
-        {paths.length}
-        <span className="ml-2 text-sm text-text-faint">
-          {pluralWord(paths.length, "module", "modules")} nobody asked for
-        </span>
+    <Panel
+      title="Nobody asked for"
+      aside={<span className="ws-figure">{paths.length}</span>}
+      tip={
         <Tip
           name="About this pile"
           persist
-          tip="They name no spec section at all, and neither does whatever tests them: code nobody asked for, the pile that fills up inside a plan nobody read to the end."
+          tip={`${pluralWord(paths.length, "module", "modules")} nobody asked for. They name no spec section at all, and neither does whatever tests them: code nobody asked for, the pile that fills up inside a plan nobody read to the end.`}
         />
-      </p>
-      <ul aria-label="Modules nobody asked for" className="flex flex-col gap-1">
+      }
+    >
+      <ul aria-label="Modules nobody asked for" className="ws-list">
         {shown.map((path) => (
-          <li key={path} className="truncate font-mono text-xs text-text-muted">
-            {path}
+          <li key={path} className="ws-li" title={path}>
+            <span className="ws-li-name ws-mono">{path}</span>
           </li>
         ))}
       </ul>
       {hidden > 0 ? <Hidden count={hidden} /> : null}
-    </div>
+    </Panel>
   );
 }
 
@@ -373,9 +375,9 @@ function Plausible({
 }) {
   if (total === 0) {
     return (
-      <p className="max-w-prose text-sm text-text-muted">
-        Nothing here is joined to code on a guess right now.
-      </p>
+      <Panel title="Only plausible">
+        <p className="ws-map-quiet">Nothing here is joined to code on a guess right now.</p>
+      </Panel>
     );
   }
 
@@ -383,22 +385,28 @@ function Plausible({
   const overseas = capped(abroad);
 
   return (
-    <div className="flex flex-col gap-3">
-      <p className="font-display text-3xl text-text">
-        {total}
-        <span className="ml-2 text-sm text-text-faint">
-          {pluralWord(total, "join that is", "joins that are")} only plausible
-        </span>
-      </p>
-
+    <Panel
+      title="Only plausible"
+      aside={<span className="ws-figure">{total}</span>}
+      tip={
+        <Tip
+          name="About this pile"
+          persist
+          tip={`${total} ${pluralWord(total, "join that is", "joins that are")} only plausible: a guess, shown because it might be the join, and never counted as one.`}
+        />
+      }
+    >
       {unattributed.length > 0 ? (
-        <div className="flex flex-col gap-2">
+        <div className="ws-map-sub">
+          <div className="ws-map-sub-head">
+            <span className="ws-eyebrow">Names no document</span>
           <Tip
             name="About joins that name no document"
             persist
             tip="Code names the section, and never says which document the section belongs to. A § in a file is a number and nothing else, so it may just as easily be another document&rsquo;s section of the same number. Until a citation carries a document slug, each of these is a guess, shown because it might be the join, and never counted as one."
           />
-          <ul aria-label="Joins whose citation names no document" className="flex flex-col gap-2">
+          </div>
+          <ul aria-label="Joins whose citation names no document" className="ws-list">
             {named.shown.map((row) => (
               <Line key={row.decision_id} row={row} paths={row.modules} />
             ))}
@@ -408,16 +416,16 @@ function Plausible({
       ) : null}
 
       {abroad.length > 0 ? (
-        <div className="flex flex-col gap-2">
+        <div className="ws-map-sub">
+          <div className="ws-map-sub-head">
+            <span className="ws-eyebrow">Unreadable code</span>
           <Tip
             name="About joins from unreadable code"
             persist
             tip="Named only by code this map cannot read yet: the Go sidecars. Something in there points at the section; nothing here can open the file and say what it does with it. That is a different amount of not-knowing from the one above, and it is deliberately not the same sentence."
           />
-          <ul
-            aria-label="Joins named only by code this map cannot read"
-            className="flex flex-col gap-2"
-          >
+          </div>
+          <ul aria-label="Joins named only by code this map cannot read" className="ws-list">
             {overseas.shown.map((row) => (
               <Line key={row.decision_id} row={row} paths={row.foreign} />
             ))}
@@ -425,7 +433,7 @@ function Plausible({
           {overseas.hidden > 0 ? <Hidden count={overseas.hidden} /> : null}
         </div>
       ) : null}
-    </div>
+    </Panel>
   );
 }
 
@@ -446,9 +454,8 @@ function Plausible({
  */
 function Missing({ declared, decisions }: { declared: number; decisions: number }) {
   return (
-    <div className="flex flex-col gap-2 border-t border-border pt-4">
-      <div className="flex items-center gap-2">
-        <SectionTitle>What this panel cannot see</SectionTitle>
+    <div className="ws-map-sub-head ws-map-cannot">
+      <span className="ws-eyebrow">What this panel cannot see</span>
         <Tip
           name="About what this panel cannot see"
           persist
@@ -480,11 +487,10 @@ function Missing({ declared, decisions }: { declared: number; decisions: number 
             </>
           }
         />
-      </div>
       {decisions === 0 || declared === 0 ? null : (
-        <p className="text-xs text-text-muted">
+        <span className="ws-li-meta">
           {declared} {pluralWord(declared, "decision is", "decisions are")} confirmed.
-        </p>
+        </span>
       )}
     </div>
   );
@@ -516,11 +522,11 @@ function Line({
   const named = capped(paths, 4);
 
   return (
-    <Inset as="li">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <span className="text-xs text-text-muted">{row.section}</span>
-        <span className="truncate font-mono text-xs text-text-faint">{row.spec_slug}</span>
-        <span className="ml-auto text-xs text-text-faint">{row.kind}</span>
+    <li className="ws-li ws-map-line">
+      <div className="ws-map-line-head">
+        <span className="ws-map-line-section">{row.section}</span>
+        <span className="ws-map-line-slug">{row.spec_slug}</span>
+        <span className="ws-map-line-end">{row.kind}</span>
       </div>
       <p className="max-w-prose text-sm text-text">{row.text}</p>
       {paths.length > 0 ? (
@@ -530,7 +536,7 @@ function Line({
         </p>
       ) : null}
       {children}
-    </Inset>
+    </li>
   );
 }
 
@@ -542,7 +548,7 @@ function Line({
  */
 function Hidden({ count }: { count: number }) {
   return (
-    <p className="text-xs text-text-faint">
+    <p className="ws-map-more">
       {count} more not shown.
     </p>
   );

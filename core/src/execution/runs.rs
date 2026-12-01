@@ -15,6 +15,7 @@ mod lifecycle;
 pub mod limit_brake;
 mod lineage;
 mod policy;
+mod provisioning;
 mod replica_search;
 mod resolution;
 mod resume;
@@ -29,6 +30,7 @@ pub use self::handoff::*;
 pub use self::launch_route::*;
 pub use self::lifecycle::*;
 pub use self::policy::*;
+pub use self::provisioning::*;
 pub use self::replica_search::{replica_search, search_for_machine};
 pub use self::resolution::Resolution;
 pub use self::resume::*;
@@ -1783,7 +1785,13 @@ pub mod tests {
     async fn a_tree_leaf_run_gets_its_handoff_and_self_check_dirs_as_add_dirs() {
         let _env_lock = crate::execution::worktree::test_env_lock();
         let dev = space_free_tempdir("nucleos-runs-dev-home-");
-        for sub in ["run", "archive", "cargo-target", ".cargo-target-pool-0", ".cargo-target-pool-1"] {
+        for sub in [
+            "run",
+            "archive",
+            "cargo-target",
+            ".cargo-target-pool-0",
+            ".cargo-target-pool-1",
+        ] {
             std::fs::create_dir(dev.path().join(sub)).unwrap();
         }
         let heavy = dev.path().join("heavy-state");
