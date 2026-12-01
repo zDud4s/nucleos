@@ -94,6 +94,8 @@ tests:
         - scripts/check_invariants.py
         - scripts/fix_module_map.py
         - scripts/test-check-invariants.py
+        - scripts/begin_allowlist.txt
+        - scripts/test_begin_invariants.py
         - scripts/check-landing-branch-literal.py
         - scripts/test-check-landing-branch-literal.py
       command: bash scripts/gates.sh hooks
