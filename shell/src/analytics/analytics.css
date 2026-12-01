@@ -601,3 +601,406 @@
   font-weight: 600;
   color: var(--text);
 }
+
+/* ======================================================================================
+   Project page, Analytics tab (shell/DESIGN.md section 10). Everything below is scoped under
+   `.an-project`, which only a project's view carries, so the global /analytics page keeps the
+   look above. Readings first (four cards, the open one inked), then the one chart panel, then
+   the costliest sessions; the toolbar sits above them and the window's dates stay quiet.
+   ====================================================================================== */
+
+.an-view.an-project {
+  gap: var(--section-gap);
+}
+
+.an-project .an-runs {
+  gap: var(--section-gap);
+}
+
+/* The tab name is already in the strip: the section heading stays for assistive tech only. */
+.an-project .an-runs-title,
+.an-project .an-pipeline-title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.an-project .an-pipeline {
+  margin-top: 0;
+  gap: var(--section-gap);
+}
+
+/* ---- toolbar: section left, filters and window right, one hairline under it ---- */
+
+.an-project .an-head {
+  padding-block-end: var(--space-3);
+  border-bottom: 1px solid var(--border-row);
+}
+
+.an-project .an-range {
+  gap: var(--space-1) var(--space-4);
+}
+
+.an-project .an-head-note {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+/* ---- readings: the stat-card recipe, each one a button that picks the chart ---- */
+
+.an-project .an-metrics {
+  gap: var(--section-gap);
+}
+
+.an-project .an-metric {
+  gap: var(--space-3);
+  padding: var(--card-pad);
+  border-top: 2px solid var(--border-strong);
+}
+
+.an-project .an-metric:hover {
+  background: var(--surface-raised);
+}
+
+/* The chart on show: the strip's own mark, full ink on the top edge. */
+.an-project .an-metric-open {
+  border-top-color: var(--text);
+  background: var(--surface-raised);
+}
+
+.an-project .an-metric-label {
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+}
+
+/* "Show chart" only while the card is asked; the open card already says so with its edge. */
+.an-project .an-metric-hint {
+  opacity: 0;
+  transition: opacity var(--dur-quick) var(--ease);
+}
+
+.an-project .an-metric:is(:hover, :focus-within) .an-metric-hint {
+  opacity: 1;
+}
+
+.an-project .an-metric-open .an-metric-hint {
+  opacity: 1;
+  color: var(--text-muted);
+}
+
+.an-project .an-metric-value {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xl);
+  font-weight: var(--weight-medium);
+}
+
+.an-project .an-metric-sub {
+  color: var(--text-faint);
+}
+
+.an-project .an-metric-alert,
+.an-project .an-metric-alert:hover {
+  border-top-color: var(--tone-danger-fg);
+}
+
+/* ---- panels: head with a hairline, then the body, like `Panel` ---- */
+
+.an-project .an-card {
+  gap: 0;
+  padding: 0;
+  box-shadow: none;
+}
+
+.an-project .an-card-head {
+  align-items: baseline;
+  padding: var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--border-row);
+}
+
+.an-project .an-card-title {
+  font-size: var(--text-md);
+}
+
+.an-project .an-card-aside {
+  font-family: var(--font-mono);
+}
+
+.an-project .an-card > :not(.an-card-head) {
+  margin-inline: var(--space-5);
+}
+
+.an-project .an-card > :not(.an-card-head):nth-child(2) {
+  margin-top: var(--space-4);
+}
+
+.an-project .an-card > :last-child {
+  margin-bottom: var(--space-5);
+}
+
+.an-project .an-card > :not(.an-card-head) + :not(.an-card-head) {
+  margin-top: var(--space-4);
+}
+
+/* Runs by mode and the delivered figures: small, hairline-separated, not boxed. */
+.an-project .an-pair {
+  border-color: var(--border-row);
+}
+
+.an-project .an-stats {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border-row);
+}
+
+.an-project .an-stat dt {
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+}
+
+/* ---- rows: the costliest sessions bleed to the card edge, like `.ws-list` ---- */
+
+.an-project .an-top {
+  margin-inline: 0;
+}
+
+.an-project .an-card > .an-top {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+.an-project .an-top-link {
+  padding: var(--space-2) var(--space-5);
+  border-bottom-color: var(--border-row);
+}
+
+.an-project a.an-top-link:hover {
+  background: var(--surface-raised);
+}
+
+.an-project .an-top-more {
+  margin: var(--space-2) var(--space-5) var(--space-3);
+}
+
+.an-project .an-card > .an-note {
+  margin-bottom: var(--space-5);
+}
+
+/* ---- rows of groups and jobs (pipeline) and the development-time lists ---- */
+
+.an-project .an-row {
+  padding-block: var(--space-2);
+  border-bottom: 1px solid var(--border-row);
+}
+
+.an-project .an-row:last-child {
+  border-bottom: 0;
+}
+
+.an-project .an-rows {
+  gap: 0;
+}
+
+.an-project .an-pipeline .an-metrics {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@container analytics (max-width: 46rem) {
+  .an-project .an-pipeline .an-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* The lower row (project: one list) keeps the section gap between its cards. */
+.an-project .an-lower {
+  gap: var(--section-gap);
+}
+
+/* ======================================================================================
+   Project tab, round 2: structure. Scoped under `.an-project`, as everything above.
+   ====================================================================================== */
+
+/* The global page's wrapper adds no box of its own. */
+.an-flat {
+  display: contents;
+}
+
+/* The chart and the costliest sessions share a row once the pane is wide enough. */
+.an-board {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--section-gap);
+  align-items: stretch;
+}
+
+.an-board > .an-lower {
+  align-items: stretch;
+}
+
+@container analytics (min-width: 58rem) {
+  .an-board {
+    grid-template-columns: minmax(0, 2.1fr) minmax(19rem, 1fr);
+  }
+}
+
+/* ---- readings: the open card is the one that reads first, the rest recede ---- */
+
+.an-project .an-metric {
+  border-radius: var(--radius-md);
+}
+
+.an-project .an-metric:not(.an-metric-open) .ui-area {
+  opacity: 0.55;
+  transition: opacity var(--dur-quick) var(--ease);
+}
+
+.an-project .an-metric:is(:hover, :focus-within) .ui-area,
+.an-project .an-metric-open .ui-area {
+  opacity: 1;
+}
+
+.an-project .an-metric-open {
+  border-color: var(--border-strong);
+  border-top-color: var(--text);
+  box-shadow: inset 0 1px 0 var(--text);
+}
+
+.an-project .an-metric-value {
+  font-size: var(--text-3xl, var(--text-2xl));
+  line-height: 1;
+}
+
+.an-project .an-metric-sub {
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+}
+
+/* ---- the chart panel: a quieter plot, so the line is what reads ---- */
+
+.an-project .an-detail .ui-area-stop-top {
+  stop-opacity: 0.16;
+}
+
+.an-project .an-detail .ui-area-line {
+  stroke-width: 1.5px;
+}
+
+.an-project .an-detail .ui-area-grid {
+  stroke: var(--border-row);
+}
+
+/* The aside is a reading, not a heading: it wraps under the title in a narrow panel, right-aligned when it fits. */
+.an-project .an-card-aside {
+  margin-inline-start: auto;
+  color: var(--text-faint);
+  text-align: end;
+}
+
+/* The breakdown under the plot: one hairline, then an even grid of keys instead of a ragged wrap. */
+.an-project .an-detail .ui-share {
+  gap: var(--space-3);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border-row);
+}
+
+.an-project .an-detail .ui-share-bar {
+  height: 6px;
+  border-radius: var(--radius-pill);
+}
+
+.an-project .an-detail .ui-share-keys {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+  gap: var(--space-3) var(--space-4);
+}
+
+.an-project .an-detail .ui-share-label {
+  color: var(--text-muted);
+}
+
+/* ---- costliest sessions: name and amount on one line, date and share bar under it ---- */
+
+@container analytics (min-width: 58rem) {
+  .an-project .an-top-link {
+    grid-template-columns: minmax(0, 1fr) auto 1.75rem;
+    grid-template-areas:
+      "name cost est"
+      "meta meta meta"
+      "bar bar bar";
+    row-gap: var(--space-1);
+    padding-block: var(--space-3);
+  }
+
+  .an-project .an-top-name {
+    grid-area: name;
+  }
+
+  .an-project .an-top-meta {
+    grid-area: meta;
+  }
+
+  .an-project .an-top-bar {
+    grid-area: bar;
+    height: 3px;
+    margin-top: var(--space-1);
+  }
+
+  .an-project .an-top-cost {
+    grid-area: cost;
+    grid-column: auto;
+  }
+
+  .an-project .an-top-est {
+    grid-area: est;
+    grid-column: auto;
+  }
+}
+
+/* ---- pipeline, development time: the same recipe, sections spaced like the summary ---- */
+
+.an-project .an-pipeline .an-metric-value {
+  font-size: var(--text-2xl);
+}
+
+.an-project .an-dt-finding,
+.an-project .an-row-figures {
+  font-family: var(--font-mono);
+}
+
+.an-project .an-dt-quality {
+  padding-block: var(--space-2);
+  border-top: 1px solid var(--border-row);
+}
+
+/* Round-1 fix: the card's inline margin outranked the list's, so rows were indented twice. */
+.an-project .an-card > .an-top {
+  margin-inline: 0;
+}
+
+.an-project .an-card > .an-top-more {
+  margin: var(--space-2) var(--space-5) var(--space-3);
+}
+
+.an-project .an-detail .ui-share-key {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+@container analytics (min-width: 58rem) {
+  .an-project .an-top-link {
+    grid-template-columns: auto minmax(0, 1fr) auto 1.75rem;
+    grid-template-areas:
+      "name name cost est"
+      "meta bar bar bar";
+    column-gap: var(--space-3);
+    align-items: center;
+    padding-block: var(--space-2);
+  }
+
+  .an-project .an-top-bar {
+    margin-top: 0;
+  }
+}

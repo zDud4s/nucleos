@@ -40,6 +40,7 @@ pub mod http;
 mod ladder;
 mod land_conflict;
 pub mod landing;
+mod machine_dirs;
 mod manifest_cache;
 mod merge_gate;
 mod merge_recovery;

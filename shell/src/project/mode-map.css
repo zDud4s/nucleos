@@ -1,0 +1,956 @@
+/**
+ * The Map tab (`ModeMap.tsx`): atlas, canvas, layers, waiting lines, read-a-spec row.
+ *
+ * Moved out of `workspace.css` unchanged. Every rule is scoped to this tab's own `ws-` classes;
+ * the shared frame, card and row primitives stay in `pages/workspace.css`.
+ */
+
+/* An empty block that says what it would take, with the way to start at its trailing edge. */
+.ws-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-4);
+  padding: var(--space-4);
+}
+
+/* Only "as I wanted" is green and only "part-way" amber; every other figure keeps the ink. */
+.ws-verdict-settled {
+  color: var(--tone-active-fg);
+}
+
+.ws-verdict-partial {
+  color: var(--tone-paused-fg);
+}
+
+/* ------------------------------------------------------------ the atlas -- */
+
+/*
+  The map's architecture drawing: one graph per side, the seam between the two largest, and the
+  folders of a side layered so each row leans on the rows below. Each box is the size of its
+  drawing, so the Tauri host's eight files get a small box and not a column of empty space.
+*/
+.ws-atlas {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.ws-atlas-rest {
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ws-atlas-col {
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.ws-atlas-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: 0 var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border-row);
+  font-size: var(--text-sm);
+}
+
+/* The side's name carries the column; its language and file count recede in mono. */
+.ws-atlas-head > :first-child {
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.ws-atlas-head > :not(:first-child) {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.ws-atlas-head > :last-child {
+  margin-inline-start: auto;
+}
+
+/*
+  Drawn at the size it was laid out at. Scaled to its column, fifteen folders came out with 8px
+  labels; a box that scrolls sideways on a narrow window is the lesser loss.
+*/
+.ws-atlas-graph {
+  display: block;
+  flex: none;
+  margin-inline: auto;
+  overflow: visible;
+}
+
+.ws-atlas-edge {
+  fill: none;
+  stroke: var(--text-faint);
+  stroke-linecap: round;
+  opacity: 0.2;
+  transition:
+    opacity 120ms ease,
+    stroke 120ms ease;
+}
+
+/* Against the grain: the lighter half of a two-way pair, or a cycle the rows had to cut. */
+.ws-atlas-edge[data-up="true"] {
+  stroke-dasharray: 4 4;
+}
+
+.ws-atlas-edge[data-state="uses"] {
+  stroke: var(--tone-info-fg);
+  opacity: 1;
+}
+
+.ws-atlas-edge[data-state="used-by"] {
+  stroke: var(--text-muted);
+  opacity: 1;
+}
+
+.ws-atlas-edge[data-state="far"] {
+  opacity: 0.08;
+}
+
+.ws-atlas-node {
+  cursor: pointer;
+  outline: none;
+  transition: opacity 120ms ease;
+}
+
+.ws-atlas-node > rect {
+  fill: var(--surface-raised);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+  transition:
+    fill 120ms ease,
+    stroke 120ms ease;
+}
+
+.ws-atlas-node:hover > rect {
+  stroke: var(--border-strong);
+}
+
+.ws-atlas-node:focus-visible > rect {
+  stroke: var(--focus-ring);
+  stroke-width: 2;
+}
+
+.ws-atlas-node[data-state="chosen"] > rect {
+  fill: var(--surface-sunken);
+  stroke: var(--text);
+  stroke-width: 1.5;
+}
+
+.ws-atlas-node[data-state="uses"] > rect {
+  stroke: var(--tone-info-fg);
+}
+
+/* What leans on the chosen folder: told apart from what it uses by hue and a dashed edge. */
+.ws-atlas-node[data-state="used-by"] > rect {
+  stroke: var(--text-muted);
+  stroke-dasharray: 4 3;
+}
+
+.ws-atlas-node[data-state="far"] {
+  opacity: 0.35;
+}
+
+.ws-atlas-node-name {
+  fill: var(--text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.ws-atlas-node-meta {
+  fill: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The tested share, as a hairline along the bottom of the node. */
+.ws-atlas-node-bar {
+  fill: var(--tone-active-fg);
+}
+
+.ws-atlas-seam {
+  flex: 0 0 auto;
+  align-self: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.125rem;
+  min-width: 5.5rem;
+  padding: var(--space-3) var(--space-2);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.ws-atlas-seam:hover,
+.ws-atlas-seam[aria-pressed="true"] {
+  border-color: var(--text-muted);
+  color: var(--text);
+}
+
+.ws-atlas-seam-kind {
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+  letter-spacing: 0.04em;
+}
+
+.ws-atlas-seam-figure {
+  margin-top: var(--space-2);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.ws-atlas-broken {
+  margin-top: var(--space-2);
+  color: var(--tone-danger-fg);
+  font-weight: var(--weight-medium);
+}
+
+.ws-layers {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.ws-layer-band {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.ws-layer-block {
+  display: inline-flex;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.ws-layer-lines {
+  fill: var(--text-muted);
+  max-width: 100%;
+}
+
+.ws-layer-line {
+  stroke: var(--text-muted);
+  opacity: 0.7;
+}
+
+.ws-layer-line[data-new="true"] {
+  stroke: var(--tone-danger-fg);
+  opacity: 1;
+}
+
+.ws-layer-up {
+  color: var(--tone-danger-fg);
+  font-weight: var(--weight-medium);
+}
+
+.ws-atlas-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-4);
+}
+
+.ws-atlas-links {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: var(--space-4);
+}
+
+.ws-atlas-link {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-1) 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: start;
+  cursor: pointer;
+}
+
+.ws-atlas-link:hover > :first-child {
+  text-decoration: underline;
+}
+
+.ws-atlas-find {
+  width: 100%;
+  max-width: 20rem;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+
+.ws-atlas-files {
+  display: flex;
+  flex-direction: column;
+  max-height: 22rem;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.ws-atlas-files > li {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-xs);
+}
+
+.ws-atlas-files > li + li {
+  border-top: 1px solid var(--border);
+}
+
+.ws-atlas-tested,
+.ws-atlas-untested {
+  flex: none;
+  margin-inline-start: auto;
+}
+
+.ws-atlas-tested {
+  color: var(--tone-active-fg);
+}
+
+.ws-atlas-untested {
+  color: var(--text-faint);
+}
+
+.ws-atlas-unread {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ws-atlas-unread > li {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+/*
+  The map keeps one left edge for the whole page: its section titles and footnotes sit on the
+  same line as the drawing and the rows under them, not a card's padding further in.
+*/
+.ws-map .ui-section-title,
+.ws-map .ws-foot {
+  padding-inline: 0;
+}
+
+/* Metadata under the body: quiet, flush left with the cards. */
+.ws-map .ws-foot {
+  padding-top: var(--space-1);
+}
+
+/* The lead is the page's one sentence: display face, no wrapping box of its own. */
+.ws-map .ws-lead-line {
+  font-size: var(--text-lg);
+}
+
+/* The read-a-spec row: label, the spec, the brain and the act side by side. */
+.ws-read {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.ws-read-label {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text);
+}
+
+.ws-read > .ui-select {
+  flex: 1 1 18rem;
+  min-width: 0;
+  max-width: 28rem;
+}
+
+/* Lines waiting on the owner: one container, a hairline between rows, the spec as a heading. */
+.ws-waiting {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.ws-waiting-group + .ws-waiting-group {
+  border-top: 1px solid var(--border);
+}
+
+.ws-waiting-spec {
+  margin: 0;
+  padding: var(--space-3) var(--space-4) var(--space-1);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.ws-waiting-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-4);
+}
+
+.ws-waiting-row + .ws-waiting-row {
+  border-top: 1px solid var(--border);
+}
+
+.ws-waiting-kind {
+  padding: 0 var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.ws-waiting-more {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.ws-waiting-more:hover {
+  color: var(--text);
+}
+
+/* The map's header: the lead and when it was read, one tight block over the tabs. */
+.ws-map .ws-map-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-5);
+}
+
+/* The read time sits at the trailing edge of the lead's row, as metadata. */
+.ws-map .ws-map-head > :last-child {
+  margin-inline-start: auto;
+}
+
+/* The body of a view that stacks several panels: one rhythm, the page's own. */
+.ws-map .ws-map-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--section-gap);
+}
+
+.ws-map .ws-map-quiet {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+/*
+  The second-level switch: a boxed segmented bar on --surface so it reads as a view control and
+  not as a second tab strip. It wraps on a narrow window instead of scrolling.
+*/
+.ws-map .ws-map-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-self: flex-start;
+  max-width: 100%;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.ws-map .ws-map-tabs > * {
+  flex: none;
+}
+
+/*
+  Round 3: the page's own tab strip right above already uses the underline and the leading rule;
+  two strips in the same grammar read as one stacked menu. Here the current view is a lifted pill
+  with a hairline ring, every segment is its own rounded target, and the counts sit in mono.
+*/
+.ws-map .ws-map-tabs {
+  gap: 2px;
+  border-radius: var(--radius-lg);
+  overflow: visible;
+}
+
+.ws-map .ws-map-tabs > * + * {
+  border-left: 0;
+}
+
+.ws-map .ws-map-tabs > .ui-switch-seg {
+  padding: 0.4rem var(--space-3);
+  border-radius: var(--radius-md);
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+
+.ws-map .ws-map-tabs > .ui-switch-seg:hover:not(.ui-current) {
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+
+.ws-map .ws-map-tabs > .ui-switch-seg.ui-current {
+  background: var(--surface-raised);
+  box-shadow:
+    inset 0 0 0 1px var(--border-strong),
+    0 1px 2px color-mix(in srgb, black 25%, transparent);
+  color: var(--text);
+}
+
+.ws-map .ws-map-tabs > .ui-switch-seg.ui-current > span:not([hidden]) {
+  color: var(--text-muted);
+}
+
+/**
+ * The architecture canvas: down to the bottom of the window, a dotted ground that moves with the
+ * drawing, and the drawing as a world that pans and zooms inside it.
+ */
+.ws-canvas {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background-color: var(--surface-sunken);
+  background-image: radial-gradient(circle, var(--border) 1px, transparent 1.2px);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.ws-canvas:active {
+  cursor: grabbing;
+}
+
+.ws-canvas-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: max-content;
+  transform-origin: 0 0;
+}
+
+.ws-canvas .ws-atlas {
+  flex-wrap: nowrap;
+}
+
+.ws-canvas .ws-atlas-col {
+  max-width: none;
+  overflow: visible;
+  border: 1px solid var(--border);
+}
+
+.ws-canvas-hint {
+  position: absolute;
+  left: var(--space-3);
+  bottom: var(--space-3);
+  margin: 0;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+.ws-canvas-tools {
+  position: absolute;
+  top: var(--space-3);
+  left: var(--space-3);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  cursor: default;
+}
+
+.ws-canvas-tools > button {
+  min-width: 1.75rem;
+  height: 1.75rem;
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.ws-canvas-tools > button:hover {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.ws-canvas-tools > button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.ws-canvas-zoom {
+  min-width: 3rem;
+  text-align: center;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+
+/* The chosen folder, over the canvas on the right, scrolling on its own. */
+.ws-canvas-panel {
+  position: absolute;
+  top: var(--space-3);
+  right: var(--space-3);
+  bottom: var(--space-3);
+  width: min(26rem, calc(100% - 2 * var(--space-3)));
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  cursor: auto;
+  user-select: text;
+}
+
+.ws-canvas-panel > .ws-atlas-detail {
+  padding-right: var(--space-6);
+  background: none;
+}
+
+/* ---- Round 2: the panels of the Junction, Stamps and Triage views. All scoped under .ws-map. ---- */
+
+.ws-map .ws-mono {
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+.ws-map .ws-map-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* A panel body that holds several blocks spaces them itself. */
+.ws-map .ui-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.ws-map .ui-panel-body > .ws-list:first-child {
+  margin-top: calc(-1 * var(--space-5));
+}
+
+.ws-map .ui-panel-body > .ws-list:last-child {
+  margin-bottom: calc(-1 * var(--space-5));
+}
+
+.ws-map .ws-map-line {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-1);
+}
+
+.ws-map .ws-map-line-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+}
+
+.ws-map .ws-map-line-section {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.ws-map .ws-map-line-slug {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.ws-map .ws-map-line-end {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.ws-map .ws-map-text {
+  max-width: 68ch;
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.ws-map .ws-map-more,
+.ws-map .ws-map-note,
+.ws-map .ws-map-cannot {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.ws-map .ws-map-note {
+  color: var(--text-muted);
+}
+
+.ws-map .ws-map-note[data-ink] {
+  color: var(--text);
+}
+
+.ws-map .ws-map-notice {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.ws-map .ws-map-notice[data-tone="pending"] {
+  border-color: var(--tone-pending-border);
+  background: var(--tone-pending-bg);
+}
+
+.ws-map .ws-map-sub {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.ws-map .ws-map-sub-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.ws-map .ws-map-bands,
+.ws-map .ws-map-debt,
+.ws-map .ws-map-run {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.ws-map .ws-map-debt,
+.ws-map .ws-map-report {
+  gap: var(--space-1);
+}
+
+.ws-map .ws-map-report {
+  display: flex;
+  flex-direction: column;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.ws-map .ws-map-band {
+  display: flex;
+  flex-direction: column;
+}
+
+.ws-map .ws-map-band-head {
+  margin: 0 calc(-1 * var(--space-5));
+  padding: var(--space-2) var(--space-5);
+  background: var(--surface-sunken);
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.ws-map .ws-map-band > .ws-list {
+  margin: 0 calc(-1 * var(--space-5));
+}
+
+/* ---- Round 2: Sequence, States and Classes. ---- */
+
+.ws-map .ws-map-ground {
+  overflow-x: auto;
+  padding: var(--space-4);
+  border: 1px solid var(--border-row);
+  border-radius: var(--radius-md);
+  background: var(--surface-sunken);
+}
+
+.ws-map .ws-map-flow-status {
+  font-size: var(--text-xs);
+  color: var(--text-faint);
+}
+
+.ws-map .ws-map-flow-status[data-stale] {
+  color: var(--tone-danger-fg);
+}
+
+.ws-map .ws-map-steps {
+  margin-bottom: calc(-1 * var(--space-5));
+  list-style: none;
+  padding-left: 0;
+}
+
+.ws-map .ws-map-steps .ws-li {
+  flex-wrap: wrap;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.ws-map .ui-panel > .ws-list {
+  margin: 0;
+}
+
+.ws-map .ws-map-pick {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.ws-map .ws-map-boxes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.ws-map .ws-map-box {
+  min-width: 10rem;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  font-size: var(--text-sm);
+}
+
+.ws-map .ws-map-box-name {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin: 0;
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border-row);
+  font-size: var(--text-sm);
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+.ws-map .ws-map-box-kind,
+.ws-map .ws-map-faint {
+  font-family: inherit;
+  font-size: var(--text-xs);
+  font-weight: 400;
+  color: var(--text-faint);
+}
+
+.ws-map .ws-map-members {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ws-map .ws-map-members > li {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+/* ---- Round 2: Layers. ---- */
+
+.ws-map .ws-layer-blocks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.ws-map .ws-layer-band {
+  background: var(--surface-sunken);
+  border-color: var(--border-row);
+}
+
+.ws-map .ws-layer-block {
+  background: var(--surface);
+}
+
+.ws-map .ws-layer-lines {
+  display: block;
+}
+
+/* ---- Round 2: Atlas empty and unread states. ---- */
+
+.ws-map .ws-map-empty {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.ws-map .ws-map-empty-title {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text);
+}

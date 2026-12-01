@@ -23,6 +23,9 @@ import { TestsMap } from "./TestsMap";
 import { WorkflowSummary } from "./Workflows";
 import { leadingConcern, toneFor, type LeadingConcern, type ProjectConcerns } from "./priority";
 import { DAEMON_NAME } from "../copy";
+// The shared frame first, so this tab's own sheet always lands after it in the cascade.
+import "../pages/workspace.css";
+import "./mode-state.css";
 
 /**
  * "How is this now?"
@@ -79,7 +82,7 @@ export function ModeState({ projectId, answered }: ModeStateProps) {
   const leading = leadingConcern(concerns);
 
   return (
-    <div className="ws-page">
+    <div className="ws-page ws-state">
       <Leading
         concern={leading}
         project={projectId}
@@ -92,7 +95,7 @@ export function ModeState({ projectId, answered }: ModeStateProps) {
         "how is it now"; the trend behind them is a mode of its own, so the link is not a fifth
         card, and it is there whether this read worked or not: the trends come from another route.
       */}
-      <section aria-label="Readings" className="ui-section">
+      <section aria-label="Readings" className="ui-section ws-readings">
         <div className="ws-section-head">
           <h2 className="ui-section-title">Readings</h2>
           <ReadingsAside projectId={projectId} />
@@ -100,49 +103,51 @@ export function ModeState({ projectId, answered }: ModeStateProps) {
         <Readings projectId={projectId} />
       </section>
 
-      <Section label="Occupancy">
-        <Occupancy projectId={projectId} />
-      </Section>
-
-      <Section label="Branches">
-        <Branches projectId={projectId} />
-      </Section>
-
-      {/*
-        Four facts about how the project is set up, and one group for all of them. Each was its own
-        uppercase-titled section with its own "why?" — four headings for four lines that mostly say
-        "none". As rows of one grouped list they read as what they are: a checklist.
-      */}
-      <div className="ws-stack">
-        <h2 className="ws-title">Setup</h2>
-        <div className="ws-group ws-setup">
-          <Section label="Workflow">
-            <WorkflowSummary projectId={projectId} />
+      {/* Main: where the work is (slots, branches). Side: how the project is set up. */}
+      <div className="ws-split">
+        <div className="ws-split-main">
+          <Section label="Occupancy">
+            <Occupancy projectId={projectId} />
           </Section>
 
-          <Section label="Commands">
-            <Commands projectId={projectId} />
+          <Section label="Branches">
+            <Branches projectId={projectId} />
           </Section>
+        </div>
 
-          <Section label="Autopilot rules">
-            <AutopilotRules projectId={projectId} />
-          </Section>
+        <div className="ws-split-side">
+          <div className="ws-setup-card">
+            <h2 className="ws-setup-head">Setup</h2>
+            <div className="ws-group ws-setup">
+              <Section label="Workflow">
+                <WorkflowSummary projectId={projectId} />
+              </Section>
 
-          <Section label="Gate targets">
-            <GateTargets projectId={projectId} />
-          </Section>
+              <Section label="Commands">
+                <Commands projectId={projectId} />
+              </Section>
 
-          <Section label="Browser origins">
-            <LocalOrigins projectId={projectId} />
-          </Section>
+              <Section label="Autopilot rules">
+                <AutopilotRules projectId={projectId} />
+              </Section>
 
-          <Section label="Automations">
-            <Automations projectId={projectId} />
-          </Section>
+              <Section label="Gate targets">
+                <GateTargets projectId={projectId} />
+              </Section>
 
-          <Section label="Test map">
-            <TestsMap projectId={projectId} />
-          </Section>
+              <Section label="Browser origins">
+                <LocalOrigins projectId={projectId} />
+              </Section>
+
+              <Section label="Automations">
+                <Automations projectId={projectId} />
+              </Section>
+
+              <Section label="Test map">
+                <TestsMap projectId={projectId} />
+              </Section>
+            </div>
+          </div>
         </div>
       </div>
     </div>

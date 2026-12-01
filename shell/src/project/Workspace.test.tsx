@@ -1500,6 +1500,11 @@ describe("the workspace header", () => {
     const workflowsTeach = workflows.container.querySelector(".ui-teach") as HTMLElement;
     expect(workflowsTeach.parentElement?.classList.contains("ws-teach")).toBe(true);
 
-    expect(workspaceCss()).toMatch(/\.ws-teach\s*>\s*\.ui-teach\s*\{[^}]*padding-inline:\s*0/);
+    // Moved to the Workflows tab's own sheet when the workspace sheet was split per tab.
+    const workflowsCss = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "mode-workflows.css"),
+      "utf8",
+    );
+    expect(workflowsCss).toMatch(/\.ws-teach\s*>\s*\.ui-teach\s*\{[^}]*padding-inline:\s*0/);
   });
 });

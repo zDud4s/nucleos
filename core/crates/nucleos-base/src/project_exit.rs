@@ -88,6 +88,8 @@ const PROJECT_SCOPED: &[&str] = &[
     "run_presets",
     "runs",
     "scheduler_state",
+    // Pending and past wake-ups owed to the sessions that launched the project's trees (migration
+    // 0353): the project's working history, so forgetting the project takes them.
     "session_wakes",
     "shadow_decision_days",
     "shadow_reviewed_actions",

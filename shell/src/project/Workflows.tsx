@@ -1,6 +1,6 @@
 // §spec motor-de-workflows
 import { DAEMON_NAME } from "../copy";
-import { useId, useState } from "react";
+import { useId, useState, type CSSProperties } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiRefusal } from "../data/client";
 import { keys } from "../data/keys";
@@ -33,11 +33,10 @@ import {
   ConfirmButton,
   CopyButton,
   ErrorNote,
+  Panel,
   Quiet,
   RefusalNote,
-  Row,
-  Rows,
-  Section,
+  Skeleton,
   StaleNote,
   Teach,
   Tip,
@@ -104,16 +103,23 @@ export function Workflows({ projectId }: WorkflowsProps) {
     return <Unreadable projectId={projectId} error={installed.error} onRetry={reread} />;
   }
   if (installed.data === undefined) {
-    return <p className="text-sm text-text-faint">Reading this project's workflows…</p>;
+    return (
+      <Panel>
+        <Skeleton label="Reading this project's workflows" lines={4} />
+      </Panel>
+    );
   }
 
   const nothing = installed.data.length === 0;
 
   return (
-    <div className="flex flex-col gap-6">
+    <>
       {installed.isError ? <StaleNote dataUpdatedAt={installed.dataUpdatedAt} /> : null}
 
-      <NewWorkflow projectId={projectId} onCreated={setCreated} />
+      <div className="ws-toolbar ws-flows-bar">
+        <NewWorkflow projectId={projectId} onCreated={setCreated} />
+        <ReadAt at={installed.dataUpdatedAt} onReread={reread} />
+      </div>
 
       {nothing ? (
         <NothingInstalled library={library.data} />
@@ -133,12 +139,11 @@ export function Workflows({ projectId }: WorkflowsProps) {
 
       {/* Folded into the empty state above when both are empty: two stacked nothings said the same
           thing twice, in two sizes, at two different indents. */}
-      <Library projectId={projectId} installed={installed.data} quietWhenEmpty={nothing} />
-
-      <PinsDocument projectId={projectId} onChanged={reread} />
-
-      <ReadAt at={installed.dataUpdatedAt} onReread={reread} />
-    </div>
+      <div className="ws-split ws-flows-lower">
+        <Library projectId={projectId} installed={installed.data} quietWhenEmpty={nothing} />
+        <PinsDocument projectId={projectId} onChanged={reread} />
+      </div>
+    </>
   );
 }
 
@@ -151,18 +156,16 @@ function NewWorkflow({ projectId, onCreated }: { projectId: string; onCreated: (
 
   if (!panel.open) {
     return (
-      <span className="self-start">
-        <Button id={triggerId} onClick={panel.show}>
-          New workflow
-        </Button>
-      </span>
+      <Button id={triggerId} onClick={panel.show}>
+        New workflow
+      </Button>
     );
   }
   const trimmed = name.trim();
   return (
     <form
       aria-label="New workflow"
-      className="flex flex-col gap-2"
+      className="ws-flows-new"
       onSubmit={(event) => {
         event.preventDefault();
         if (trimmed === "") return;
@@ -185,7 +188,7 @@ function NewWorkflow({ projectId, onCreated }: { projectId: string; onCreated: (
           value={name}
           spellCheck={false}
           onChange={(event) => setName(event.target.value)}
-          className="rounded-md border border-border bg-surface-sunken px-2 py-1 font-mono text-xs text-text"
+          className="ws-flows-input"
         />
         <Button type="submit" variant="primary" disabled={trimmed === "" || create.isPending}>
           Create
@@ -232,13 +235,30 @@ function NothingInstalled({ library }: { library: Bundle[] | undefined }) {
     ) : undefined;
 
   return (
-    <div className="ws-teach">
-      <Teach title="No workflow is installed here" action={action}>
-        <Tip persist tip={NO_WORKFLOW_MEANS}>
-          {empty ? "The library is empty." : "Pick one below."}
-        </Tip>
-      </Teach>
-    </div>
+    <Panel>
+      <div className="ws-teach">
+        <Teach title="No workflow is installed here" action={action}>
+          <Tip persist tip={NO_WORKFLOW_MEANS}>
+            {empty ? "The library is empty." : "Pick one below."}
+          </Tip>
+        </Teach>
+        <GhostChain />
+      </div>
+    </Panel>
+  );
+}
+
+/** A dashed, unlit chain of nodes: the shape of the thing that is not here yet. Decorative. */
+function GhostChain() {
+  return (
+    <svg className="ws-ghost" viewBox="0 0 280 96" aria-hidden="true" focusable="false">
+      <path className="ws-ghost-link" d="M44 48 H116 M164 48 H236" />
+      <path className="ws-ghost-link" d="M140 48 V82" />
+      <rect className="ws-ghost-node" x="8" y="32" width="72" height="32" rx="8" />
+      <rect className="ws-ghost-node" x="104" y="32" width="72" height="32" rx="8" />
+      <rect className="ws-ghost-node" x="200" y="32" width="72" height="32" rx="8" />
+      <circle className="ws-ghost-dot" cx="140" cy="86" r="4" />
+    </svg>
   );
 }
 
@@ -269,10 +289,10 @@ function ReadAt({ at, onReread }: { at: number; onReread: () => void }) {
   if (at <= 0) return null;
   const when = new Date(at);
   return (
-    <p className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs text-text-muted">
+    <p className="ws-flows-read">
       <span title="Read again after each change made here and when this window regains focus.">
         Read at{" "}
-        <time className="font-mono tabular-nums" dateTime={when.toISOString()}>
+        <time className="ws-figure" dateTime={when.toISOString()}>
           {clockText(at)}
         </time>
       </span>
@@ -286,9 +306,11 @@ function ReadAt({ at, onReread }: { at: number; onReread: () => void }) {
 /** The versions this project stands on, as the document the núcleo keeps them in. */
 function PinsDocument({ projectId, onChanged }: { projectId: string; onChanged: () => void }) {
   return (
-    <Section label="Workflow pins">
-      <ProjectDocument projectId={projectId} name="workflow_pins" onChanged={onChanged} />
-    </Section>
+    <section aria-label="Workflow pins" className="ws-flows-cell">
+      <Panel title="Workflow pins">
+        <ProjectDocument projectId={projectId} name="workflow_pins" onChanged={onChanged} />
+      </Panel>
+    </section>
   );
 }
 
@@ -391,41 +413,44 @@ function InstalledRow({
   const overrides = row.overridden_nodes;
 
   return (
-    <section aria-label={`${row.name} workflow`} className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-        <h3 className="font-display text-base text-text" title={row.description ?? undefined}>
-          {row.name}
-        </h3>
-        <span className="font-mono text-xs text-text-muted">{row.version}</span>
-        {/*
-          The standing, in its tone and at body size — it is the answer to "is this all right?",
-          and it was an 11px word the same weight as everything around it. A `StateBadge` is the
-          right shape and waits on a `workflow_standing` domain in the state map, which this page
-          does not own.
-        */}
-        <span className="text-sm font-medium" style={{ color: `var(--tone-${tone}-fg)` }}>
-          {row.standing}
-        </span>
-        {/*
-          The overlay, counted. The canvas below draws each override; the count is what says so
-          from the heading, before anybody has found the nodes in the picture.
-        */}
-        {overrides > 0 ? (
-          <span className="text-xs text-text-muted">
-            {overrides} {overrides === 1 ? "node" : "nodes"} overridden by this project
-            {row.disabled_nodes > 0 ? `, ${row.disabled_nodes} switched off` : ""}
-          </span>
-        ) : null}
-      </div>
+    <section
+      aria-label={`${row.name} workflow`}
+      className="ws-flow"
+      style={{ "--flow-tone": `var(--tone-${tone}-fg)` } as CSSProperties}
+    >
+      <Panel
+        title={row.name}
+        aside={
+          <>
+            <span className="ws-figure ws-flow-version" title={row.description ?? undefined}>{row.version}</span>
+            {/*
+              The standing, in its tone: it is the answer to "is this all right?". A `StateBadge`
+              is the right shape and waits on a `workflow_standing` domain in the state map, which
+              this page does not own. The word is the signal; the dot only repeats it.
+            */}
+            <span className="ws-flow-standing" style={{ color: `var(--tone-${tone}-fg)` }}>
+              <span className="ws-dot" aria-hidden="true" style={{ background: `var(--tone-${tone}-fg)` }} />
+              {row.standing}
+            </span>
+          </>
+        }
+      >
+      <p className="ws-flow-says">{standingSentence(row, now)}</p>
 
-      <p className="text-xs text-text-muted">{standingSentence(row, now)}</p>
+      {/* The overlay, counted: the canvas draws each override, the count says so up here. */}
+      {overrides > 0 ? (
+        <p className="ws-flow-says">
+          {overrides} {overrides === 1 ? "node" : "nodes"} overridden by this project
+          {row.disabled_nodes > 0 ? `, ${row.disabled_nodes} switched off` : ""}
+        </p>
+      ) : null}
 
       {/*
         Both hashes, inline, and only when they disagree. Serving them is what makes "this
         changed" a claim somebody can check instead of one they have to take on trust.
       */}
       {row.standing === "drifted" && row.origin_hash !== null ? (
-        <p className="flex flex-wrap gap-x-4 font-mono text-xs text-text-muted">
+        <p className="ws-flow-facts">
           <span>
             pinned <span>{shortHash(row.hash)}</span>
           </span>
@@ -436,24 +461,24 @@ function InstalledRow({
       ) : null}
 
       {row.standing === "missing" ? (
-        <p className="text-xs text-text-muted">
-          Came from <span className="font-mono">{row.origin}</span>
+        <p className="ws-flow-says">
+          Came from <span className="ws-mono">{row.origin}</span>
         </p>
       ) : null}
 
       {row.owns.length > 0 ? (
-        <p className="text-xs text-text-muted">
+        <p className="ws-flow-says">
           Authors{" "}
           {row.owns.map((path, index) => (
             <span key={path}>
               {index > 0 ? ", " : null}
-              <span className="font-mono">{path}</span>
+              <span className="ws-mono">{path}</span>
             </span>
           ))}
         </p>
       ) : null}
 
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="ws-toolbar ws-flow-actions">
         {row.update_available !== null ? (
           <Button
             disabled={update.isPending}
@@ -535,7 +560,7 @@ function InstalledRow({
           daemon refuses to delete somebody's files as a side effect of a list operation), so the
           armed label only names what is actually lost.
         */}
-        <span className="ml-auto">
+        <span className="ws-flow-end">
           <ConfirmButton
             variant="quiet"
             label="Stop using it"
@@ -606,6 +631,7 @@ function InstalledRow({
       )}
 
       {diffOpen ? <Diff projectId={projectId} name={row.name} /> : null}
+      </Panel>
 
       {/*
         The canvas, under the workflow it draws. Not a separate page and not a tab: the picture and
@@ -836,42 +862,37 @@ function Library({
     );
   }
   if (library.data === undefined) {
-    return <p className="text-sm text-text-faint">Reading the library…</p>;
+    return (
+      <Panel title="On this machine">
+        <Skeleton label="Reading the library" lines={3} />
+      </Panel>
+    );
   }
   if (library.data.length === 0 && quietWhenEmpty) return null;
 
   const pinned = new Map(installed.map((row) => [row.name, row.version]));
 
-  /*
-    `Section` at rank 3, because this sits under the project mode's own heading rather than beside
-    it. The region answers to its own heading instead of to "The library", which is a name nothing
-    on screen ever said.
-  */
   return (
-    <Section label="On this machine" level={3}>
-      {library.data.length === 0 ? (
-        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-2">
-          <p className="text-sm text-text-muted">The library is empty.</p>
-          <LibraryPath />
-        </div>
-      ) : (
-        /*
-          A hairline-ruled column, and it was a stack of bordered boxes. Every bundle on the machine
-          is one row of one list somebody scans to find the one they want; fifty of them as separate
-          cards is a pile, and the eye stops reading a pile as a list.
-        */
-        <Rows label="Workflow bundles on this machine">
-          {library.data.map((bundle) => (
-            <LibraryRow
-              key={`${bundle.name}@${bundle.version}`}
-              bundle={bundle}
-              pinnedVersion={pinned.get(bundle.name) ?? null}
-              pending={install.isPending}
-              onInstall={() => setReviewing(bundle)}
-            />
-          ))}
-        </Rows>
-      )}
+    <section aria-label="On this machine" className="ws-flows-cell">
+      <Panel title="On this machine" aside={<span className="ws-figure">{library.data.length}</span>}>
+        {library.data.length === 0 ? (
+          <div className="ws-toolbar">
+            <span className="ws-flow-says">The library is empty.</span>
+            <LibraryPath />
+          </div>
+        ) : (
+          <ul className="ws-list" aria-label="Workflow bundles on this machine">
+            {library.data.map((bundle) => (
+              <LibraryRow
+                key={`${bundle.name}@${bundle.version}`}
+                bundle={bundle}
+                pinnedVersion={pinned.get(bundle.name) ?? null}
+                pending={install.isPending}
+                onInstall={() => setReviewing(bundle)}
+              />
+            ))}
+          </ul>
+        )}
       {reviewing === null ? null : (
         <WorkflowConsentPanel
           key={`${reviewing.name}@${reviewing.version}`}
@@ -905,7 +926,8 @@ function Library({
           <ErrorNote>The {DAEMON_NAME} gave no reply, so nothing was installed{said(install.error)}</ErrorNote>
         )
       ) : null}
-    </Section>
+      </Panel>
+    </section>
   );
 }
 
@@ -928,27 +950,29 @@ function LibraryRow({
     long one wraps under itself instead of pushing the button off the row.
   */
   return (
-    <Row layout="line">
-      <span className="text-sm text-text">{bundle.name}</span>
-      <span className="font-mono text-xs text-text-muted">{bundle.version}</span>
-      {bundle.description !== null ? (
-        <span className="min-w-0 flex-1 text-xs text-text-muted">{bundle.description}</span>
-      ) : null}
+    <li className="ws-li">
+      <span className="ws-li-name">
+        {bundle.name}
+        {bundle.description !== null ? (
+          <span className="ws-li-meta ws-flow-desc"> {bundle.description}</span>
+        ) : null}
+      </span>
+      <span className="ws-li-val">{bundle.version}</span>
       {isPinned ? (
-        <span className="ml-auto text-xs text-text-muted">used here</span>
-      ) : (
-        <span className="ml-auto">
-          {/*
-            One workflow per name, so installing a different version of one already in use is a
-            change rather than an addition — and the button says which, because "install" over
-            something that is working is the click somebody regrets.
-          */}
-          <Button disabled={pending} onClick={onInstall}>
-            {pinnedVersion === null ? "Use here" : `Use ${bundle.version} instead`}
-          </Button>
+        <span className="ws-li-val" data-tone="active">
+          used here
         </span>
+      ) : (
+        /*
+          One workflow per name, so installing a different version of one already in use is a
+          change rather than an addition — and the button says which, because "install" over
+          something that is working is the click somebody regrets.
+        */
+        <Button disabled={pending} onClick={onInstall}>
+          {pinnedVersion === null ? "Use here" : `Use ${bundle.version} instead`}
+        </Button>
       )}
-    </Row>
+    </li>
   );
 }
 

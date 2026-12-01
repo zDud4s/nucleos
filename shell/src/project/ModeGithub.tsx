@@ -42,12 +42,14 @@ import {
   Inset,
   Quiet,
   RefusalNote,
-  Section,
   Select,
   Tip,
 } from "../ui";
 import { DAEMON_NAME } from "../copy";
 import { Settings } from "./Settings";
+// The shared frame first, so this tab's own sheet always lands after it in the cascade.
+import "../pages/workspace.css";
+import "./mode-github.css";
 
 /**
  * "What may this project do without asking?" — the Authority mode.
@@ -84,30 +86,41 @@ export function ModeGithub({ projectId }: ModeGithubProps) {
     <div className="ws-page ws-authority">
       <Standing projectId={projectId} stopped={stopped} />
 
-      {/* Autonomy first: the mode, the proposal ceiling and the action classes (six sections). */}
-      <TipSection label="Autonomy" tip={STANDING_TIP}>
-        <Settings projectId={projectId} />
-      </TipSection>
+      {/*
+        Readings first, then two columns: the controls that decide what runs may do (autonomy and
+        the three tables) on the main side, the quieter facts (landing, the remote, the queue) beside.
+      */}
+      <div className="ws-split">
+        <div className="ws-split-main">
+          {/* Autonomy first: the mode, the proposal ceiling and the action classes. */}
+          <TipSection label="Autonomy" tip={STANDING_TIP}>
+            <Settings projectId={projectId} />
+          </TipSection>
 
-      <Section label="The remote">
-        <Remote projectId={projectId} />
-      </Section>
+          <TipSection label="GitHub operations without asking" tip={GITHUB_OPS_TIP}>
+            <AutonomousOps projectId={projectId} stopped={stopped} />
+          </TipSection>
 
-      <TipSection label="GitHub operations without asking" tip={GITHUB_OPS_TIP}>
-        <AutonomousOps projectId={projectId} stopped={stopped} />
-      </TipSection>
+        </div>
 
-      <TipSection label="Git operations the queue may perform" tip={GIT_OPS_TIP}>
-        <GitOps projectId={projectId} stopped={stopped} />
-      </TipSection>
+        <div className="ws-split-side">
+          <TipSection label="Where the work lands" tip={LAND_TIP}>
+            <LandTargets projectId={projectId} />
+          </TipSection>
 
-      <TipSection label="What the worktrees may run" tip={RULES_TIP}>
-        <ShellRules projectId={projectId} stopped={stopped} />
-      </TipSection>
+          <TipSection label="Git operations the queue may perform" tip={GIT_OPS_TIP}>
+            <GitOps projectId={projectId} stopped={stopped} />
+          </TipSection>
 
-      <TipSection label="Where the work lands" tip={LAND_TIP}>
-        <LandTargets projectId={projectId} />
-      </TipSection>
+          <TipSection label="What the worktrees may run" tip={RULES_TIP}>
+            <ShellRules projectId={projectId} stopped={stopped} />
+          </TipSection>
+
+          <TipSection label="The remote">
+            <Remote projectId={projectId} />
+          </TipSection>
+        </div>
+      </div>
     </div>
   );
 }
@@ -174,7 +187,6 @@ function Standing({ projectId, stopped }: { projectId: string; stopped: boolean 
 
   return (
     <div className="flex flex-col gap-3" aria-label="Standing" role="group">
-
       <dl className="ws-stats">
         <Fact term="GitHub reads" value={githubReads} />
         <Fact term="Git operations" value={gitGranted} />
@@ -283,14 +295,20 @@ const LAND_TIP = (
  *
  * Same markup as `Section` (same region name, same heading) with the tip beside the heading.
  */
-function TipSection({ label, tip, children }: { label: string; tip: ReactNode; children: ReactNode }) {
+function TipSection({ label, tip, children }: { label: string; tip?: ReactNode; children: ReactNode }) {
+  // A card in the contract's recipe (`ui-panel`, head with a hairline, body), built by hand because
+  // `Panel` does not carry the region name this page's sections are found by.
   return (
-    <section aria-label={label} className="ui-section">
-      <div className="ws-headline">
-        <h2 className="ui-section-title">{label}</h2>
-        <Tip name={`About ${label}`} tip={<div className="flex flex-col gap-2">{tip}</div>} persist />
+    <section aria-label={label} className="ui-panel ws-sec">
+      <div className="ui-panel-head">
+        <div className="ws-headline">
+          <h2 className="ui-panel-title">{label}</h2>
+          {tip === undefined ? null : (
+            <Tip name={`About ${label}`} tip={<div className="flex flex-col gap-2">{tip}</div>} persist />
+          )}
+        </div>
       </div>
-      {children}
+      <div className="ui-panel-body ws-sec-body">{children}</div>
     </section>
   );
 }

@@ -1344,12 +1344,14 @@ describe("the page as a whole", () => {
     await screen.findByRole("region", { name: "Autonomy" });
     expect(screen.getAllByRole("region").map((region) => region.getAttribute("aria-label"))).toEqual(
       [
+        // Main column (autonomy, GitHub grants), then the side column (landing, the queue, the
+        // shell rules, the remote).
         "Autonomy",
-        "The remote",
         "GitHub operations without asking",
+        "Where the work lands",
         "Git operations the queue may perform",
         "What the worktrees may run",
-        "Where the work lands",
+        "The remote",
       ],
     );
   });

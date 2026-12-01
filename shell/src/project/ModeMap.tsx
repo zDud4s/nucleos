@@ -14,8 +14,11 @@ import { TriagePanel } from "./TriagePanel";
 import { ClassesView } from "./ClassesView";
 import { SequenceView } from "./SequenceView";
 import { StatesView } from "./StatesView";
-import { Button, ErrorNote, StaleNote, StatCard, Tip, relativeText } from "../ui";
+import { Button, ErrorNote, Skeleton, StaleNote, StatCard, Tip, relativeText } from "../ui";
 import { DAEMON_NAME } from "../copy";
+// The shared frame first, so this tab's own sheet always lands after it in the cascade.
+import "../pages/workspace.css";
+import "./mode-map.css";
 
 /**
  * "What is in here, what did nobody ask for, and what did this project actually decide?"
@@ -139,10 +142,10 @@ export function ModeMap({ projectId }: ModeMapProps) {
           read, and answering what came back. Neither reads the map, which is why this tab still
           works on a project whose folder has moved.
         */
-        <div className="flex flex-col gap-6">
+        <div className="ws-map-stack">
           {map.data !== undefined && map.data.junction.counts.decisions === 0 ? (
             // One quiet line: the empty state is not the news here, the spec to read is.
-            <p className="m-0 text-sm text-text-muted" title="Only what you approve from a spec enters the map.">
+            <p className="ws-map-quiet" title="Only what you approve from a spec enters the map.">
               Nothing decided
             </p>
           ) : null}
@@ -158,7 +161,7 @@ export function ModeMap({ projectId }: ModeMapProps) {
           The {DAEMON_NAME} could not read this project&rsquo;s map: its folder may have moved.
         </ErrorNote>
       ) : map.data === undefined || atlas === undefined ? (
-        <p className="text-sm text-text-faint">Reading the project&rsquo;s tree…</p>
+        <Skeleton label="Reading the project&rsquo;s tree" variant="cards" count={3} />
       ) : view === "architecture" ? (
         <Atlas data={map.data} atlas={atlas} />
       ) : view === "layers" ? (
@@ -166,7 +169,7 @@ export function ModeMap({ projectId }: ModeMapProps) {
       ) : view === "unread" ? (
         <NotRead atlas={atlas} />
       ) : (
-        <div className="flex flex-col gap-4">
+        <div className="ws-map-stack">
           <Decisions data={map.data} onOpen={setView} />
           <Derived projectId={projectId} view={view} data={map.data} />
         </div>
@@ -240,14 +243,14 @@ function Decisions({ data, onOpen }: { data: ProjectMap; onOpen: (view: MapView)
   if (data.junction.counts.decisions === 0) {
     // One quiet line: the empty state is not the news here, the spec to read below it is.
     return (
-      <p className="m-0 text-sm text-text-muted" title="Only what you approve from a spec enters the map.">
+      <p className="ws-map-quiet" title="Only what you approve from a spec enters the map.">
         Nothing decided
       </p>
     );
   }
   const { stamps, triage_counts: triage } = data;
   return (
-    <div className="ws-metrics">
+    <div className="ws-cards">
       <StatCard
         label="Stamped"
         value={<span className="ws-verdict-settled">{stamps.settled}</span>}

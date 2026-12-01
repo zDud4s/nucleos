@@ -16,6 +16,7 @@ use super::decisions;
 use super::driver::persist;
 use super::engine::apply_transition;
 use super::model::{Branch, JOB_TERMINAL_STATE};
+use super::relaunch::{ReviveError, revive_orphan};
 use super::store::TreeJob;
 use crate::state::AppState;
 
@@ -59,6 +60,9 @@ fn only_parked_for_long(job: &TreeJob, now: DateTime<Utc>) -> bool {
 pub(super) async fn sweep(state: &AppState, job: &mut TreeJob) {
     if let Err(error) = heal_orphans(&state.pool, job).await {
         tracing::warn!(job = %job.id, %error, "tree driver could not heal an orphan park");
+    }
+    if let Err(error) = heal_workless(state, job).await {
+        tracing::warn!(job = %job.id, %error, "tree driver could not heal a branch with no run");
     }
     if let Err(error) = surface_stale(&state.pool, job, Utc::now()).await {
         tracing::warn!(job = %job.id, %error, "tree driver could not surface a stale park");
@@ -111,6 +115,58 @@ pub(super) async fn heal_orphans(pool: &SqlitePool, job: &mut TreeJob) -> Result
         persist(pool, job).await?;
     }
     Ok(healed)
+}
+
+/// Starts again every `fixing`/`building` branch whose node has no run at all and is no longer
+/// `running` (ticket #397): the watchdog only looks at `running` nodes and `at_work` waits for a run
+/// that never comes, so a node closed or failed before its run began stalled the branch for good. The
+/// key `heal-<node>` replays, so a tick never launches twice. A start that fails parks the branch
+/// with the reason. Returns how many branches were touched.
+pub(super) async fn heal_workless(state: &AppState, job: &mut TreeJob) -> Result<usize, String> {
+    let pool = &state.pool;
+    let candidates: Vec<String> = job
+        .manifest
+        .branches
+        .values()
+        .filter(|b| matches!(b.state.as_str(), "fixing" | "building"))
+        .filter_map(|b| b.node_id.clone())
+        .collect();
+    let mut touched = 0;
+    for node in candidates {
+        let row: Option<(Option<String>, String)> =
+            sqlx::query_as("SELECT run_id, status FROM work_nodes WHERE id = ?")
+                .bind(&node)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        // A `running` node with no run is the watchdog's (it waits out a launch in flight).
+        let Some((None, status)) = row else { continue };
+        if status == "running" {
+            continue;
+        }
+        let key = format!("heal-{node}");
+        match revive_orphan(state, &job.id, &node, &key, None).await {
+            Ok(_) => {}
+            Err(ReviveError::Refused(_)) => continue,
+            Err(error) => {
+                let question = format!(
+                    "node {node} has no run and could not be started again: {error}; how should it go on?"
+                );
+                decisions::park_or_ask(pool, &job.id, &node, &question)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                // The park is stored: read it back so the pass does not write the old state over it.
+                if let Some(fresh) = super::store::load(pool, &job.id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    *job = fresh;
+                }
+            }
+        }
+        touched += 1;
+    }
+    Ok(touched)
 }
 
 /// Opens the one `stale-park-<job>` decision when the job only waits on parks and the decisions
@@ -259,6 +315,34 @@ mod tests {
             .expect("the decision is stored");
         assert_eq!(ask.status, decisions::STATUS_OPEN);
         assert!(ask.question.contains("api"), "{}", ask.question);
+    }
+
+    #[tokio::test]
+    async fn a_fixing_branch_whose_node_has_no_run_is_parked_when_it_cannot_be_started() {
+        let fx = Fixture::new().await;
+        let mut job = seeded(&fx, code_branch("api", "fixing", Some("api-node"))).await;
+        fx.add_node(JOB, "api-node", "leaf").await;
+        sqlx::query("UPDATE work_nodes SET status = 'failed' WHERE id = 'api-node'")
+            .execute(&fx.state.pool)
+            .await
+            .unwrap();
+        // No launch was stored, so the start fails and the branch is parked with the reason.
+        assert_eq!(heal_workless(&fx.state, &mut job).await.unwrap(), 1);
+        let stored = fx.branch(JOB, "api").await;
+        assert_eq!(stored.state, "parked");
+        assert!(stored.park.is_some());
+        // A parked branch is not touched again.
+        let mut job = fx.job(JOB).await;
+        assert_eq!(heal_workless(&fx.state, &mut job).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_running_node_with_no_run_is_left_to_the_watchdog() {
+        let fx = Fixture::new().await;
+        let mut job = seeded(&fx, code_branch("api", "building", Some("api-node"))).await;
+        fx.add_node(JOB, "api-node", "leaf").await;
+        assert_eq!(heal_workless(&fx.state, &mut job).await.unwrap(), 0);
+        assert_eq!(fx.branch(JOB, "api").await.state, "building");
     }
 
     #[tokio::test]
