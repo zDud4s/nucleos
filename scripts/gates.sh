@@ -69,9 +69,52 @@ save_log() {
   return 0
 }
 
+vitest_only_start_timeouts() {
+  # vitest_only_start_timeouts <capture>: true only when a red vitest run's output shows nothing
+  # wrong but workers that did not start or answer in time: no failed test or file, and every
+  # unhandled error is one of the pool's own timeouts. It matches vitest 4's report with the colour
+  # codes removed, and anything it does not recognise (or a report cut short) answers false.
+  # It never decides a verdict: `run` only uses it to run the suite a second time.
+  LC_ALL=C awk '
+    function close_block() {
+      if (open && (head == "" || (wrapper && !cause))) bad = 1
+      open = 0
+    }
+    BEGIN { timeout = "(\\[vitest-pool\\]: Timeout starting [A-Za-z]+ runner\\.|\\[vitest-pool-runner\\]: Timeout waiting for worker to respond)$" }
+    { gsub(/\r/, ""); gsub(/\033\[[0-9;]*m/, "") }
+    /⎯/ {
+      title = $0
+      gsub(/⎯/, "", title); gsub(/^ +| +$/, "", title)
+      if (title ~ /^(Failed Suites|Failed Tests|Unhandled Rejection|Source Errors|Startup Error)/) bad = 1
+      if (title == "Unhandled Errors") { section = 1 }
+      else if (section) {
+        close_block()
+        if (title == "") section = 0
+        else if (title == "Unhandled Error") { open = 1; head = ""; wrapper = 0; cause = 0; blocks++ }
+        else bad = 1
+      }
+      next
+    }
+    /^ +Test Files  / { files++; if ($0 ~ /failed/) bad = 1 }
+    /^ +Tests  / { tests++; if ($0 ~ /failed/) bad = 1 }
+    /^ +Errors  +[0-9]+ errors?/ { counted = $2 + 0 }
+    /^Vitest caught [0-9]+ unhandled errors? / { caught = $3 + 0 }
+    open && head == "" && $0 !~ /^[[:space:]]*$/ {
+      head = $0
+      if ($0 ~ /^Error: \[vitest-pool\]: Failed to start [A-Za-z]+ worker for test files .*\.$/) wrapper = 1
+      else if ($0 !~ ("^Error: " timeout)) bad = 1
+      next
+    }
+    open && /^Caused by: / { if ($0 ~ ("^Caused by: Error: " timeout)) cause = 1; else bad = 1 }
+    END {
+      close_block()
+      exit !(!bad && files && tests && caught > 0 && counted == caught && blocks == caught)
+    }' "$1" 2>/dev/null
+}
+
 run() {
   # run <label> <dir> <command...>
-  local label="$1" dir="$2" capture=/dev/null status started
+  local label="$1" dir="$2" capture=/dev/null status started retried="" workers
   shift 2
   [ -n "$captures" ] && capture="$captures/step"
   printf '\n=== %s ===\n' "$label"
@@ -105,6 +148,20 @@ run() {
   started="$SECONDS"
   ( cd "$dir" && "$@" ) 2>&1 | tee "$capture"
   status="${PIPESTATUS[0]}"
+  # A loaded machine can leave `shell: test` red with every test passing, because a fork did not
+  # start within vitest's own time limit. Then, and only then, the whole suite runs once more with
+  # fewer workers and that second status is the verdict. NUCLEOS_HEAVY_FULL=1 keeps the broker from
+  # narrowing the second run to a subset.
+  if [ "$label" = "shell: test" ] && [ "$status" -ne 0 ] && [ "$status" -ne 75 ] \
+      && vitest_only_start_timeouts "$capture"; then
+    workers=2
+    [ "${VITEST_MAX_WORKERS:-}" = 1 ] && workers=1
+    retried="the first run exited $status on vitest worker start/response timeouts only"
+    save_log "$label first try" "$capture" "$status"
+    printf '\nretry %s: %s; running the suite once more with VITEST_MAX_WORKERS=%s\n' "$label" "$retried" "$workers"
+    ( cd "$dir" && export VITEST_MAX_WORKERS="$workers" NUCLEOS_HEAVY_FULL=1 && "$@" ) 2>&1 | tee "$capture"
+    status="${PIPESTATUS[0]}"
+  fi
   save_log "$label" "$capture" "$status"
   if [ "$status" -eq 0 ]; then
     printf 'ok   %s\n' "$label"
@@ -120,6 +177,8 @@ run() {
     printf 'FAIL %s\n' "$label"
     failures="$failures  $label"$'\n'"$(kept_lines "$capture")"$'\n'
   fi
+  # Repeated under the verdict: the retry line itself is a whole suite's output further up.
+  [ -n "$retried" ] && printf 'note %s: this verdict is from a retry; %s\n' "$label" "$retried"
   # Measurement hook: how long each step took, so a slow gate can be pinned on a step.
   printf 'elapsed %s: %ss\n' "$label" "$((SECONDS - started))"
 }
@@ -619,7 +678,8 @@ if [ "$target" = shell ] || [ "$target" = all ]; then
     # chunk, not a config option), which surfaces as "[vitest-pool]: Failed to start forks worker"
     # although every test passes. A quarter of the cores, clamped to 2..8, avoids that.
     # VITEST_MAX_WORKERS is vitest's own override; an exported value wins. Local `npm test` keeps
-    # the default.
+    # the default. On a loaded enough machine the cap is not enough, so `run` retries `shell: test`
+    # once with two workers when those timeouts are the only errors (`vitest_only_start_timeouts`).
     if [ -z "${VITEST_MAX_WORKERS:-}" ]; then
       cores="$(nproc 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")"
       w=$((cores / 4)); [ "$w" -lt 2 ] && w=2; [ "$w" -gt 8 ] && w=8

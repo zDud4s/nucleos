@@ -4,24 +4,33 @@ import { cleanup } from "@testing-library/react";
 
 // Testing Library gives a `findBy*` query one second, a budget for the machine and not for the
 // assertion: on a loaded machine the timers and MutationObserver callbacks behind `waitFor` run
-// late, and the queries that failed were correct but one tick short. Three seconds is slack for
-// the scheduler, not permission for a slow assertion.
+// late, and the queries that failed were correct but one tick short. The slack is for the
+// scheduler, not permission for a slow assertion.
+//
+// It was 3 seconds until ticket #536: on a loaded machine a gate with no shell change failed 8
+// tests, among them a `findByRole` over the whole app in `Workflows.test.tsx`. Load as the cause
+// is inferred, not reproduced. Ten seconds costs nothing on a passing query; a failing one reports
+// later.
 //
 // Configured through `@testing-library/dom` on purpose: `@testing-library/react`'s `configure`
 // wraps this one, but both write to the single DTL config object that backs `screen`.
-configure({ asyncUtilTimeout: 3000 });
+configure({ asyncUtilTimeout: 10_000 });
 
 // The wait above only fits if the test may last long enough to hold it. vitest charges its
 // per-test timeout for the whole test, and contention dilates wall time roughly fourfold (756 ms
-// in isolation was 3026 ms in a loaded suite), so the 5 s default is the real ceiling, as a
-// *synchronous* test killed at 5000 ms showed. Raised here rather than in `vitest.config.ts` to
-// keep the compensation in one file; the two numbers are a pair, since raising only the query
-// budget would trade an informative "unable to find" dump for an opaque "test timed out".
-vi.setConfig({ testTimeout: 15000 });
+// in isolation was 3026 ms in a loaded suite). The 5 s default is a ceiling apart from the query
+// budget, as a *synchronous* test killed at 5000 ms showed. Ticket #536 later saw a whole-app test
+// in `Workspace.test.tsx` killed at 15000 ms.
+//
+// The two numbers are a pair: 45 s holds several slow waits of up to 10 s each, so a query that
+// never succeeds still ends in an informative "unable to find" dump rather than an opaque "test
+// timed out". `vitest.config.ts` carries the same value; change them together. A test that passes
+// its own, smaller timeout keeps that one.
+vi.setConfig({ testTimeout: 45_000 });
 
 // Testing Library only self-registers its unmount hook when the runner injects
 // globals, and this suite imports its helpers explicitly. Without this, a
-// component left mounted keeps its 3-second poll running into the next test.
+// component left mounted keeps its poll running into the next test.
 afterEach(cleanup);
 
 // jsdom implements no scrolling at all, so `scrollIntoView` is simply absent and calling it throws
