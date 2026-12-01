@@ -17,12 +17,14 @@
 //! RESIDUAL RISK, stated once here and in the branch report: WFP offers no per-account (or
 //! per-process) condition on the OWNER of a loopback listener at connect time, so the connect
 //! layer cannot tell a listener of the group from a listener of the owner. The connect layer
-//! therefore permits group-to-loopback, and the accept layer tries to close the gap: it blocks a
-//! group connection whose acceptor is not the group (`ALE_USER_ID` of the accept layer is the
-//! listener's owner, `ALE_REMOTE_USER_ID` the connecting one). Whether `ALE_REMOTE_USER_ID` is
-//! populated on loopback is the unproven part (it is checked by the ignored elevated test
-//! `a_loopback_listener_of_the_owner_is_denied`). If it is not, the §2.3 channel stays per GROUP:
-//! one sandbox account can reach a loopback listener that another account of the group opened.
+//! therefore fails closed: on loopback it permits only the daemon and proxy ports, and blocks
+//! every other loopback port. That also blocks group-to-group loopback (a sandboxed tool cannot
+//! connect to a loopback listener it opened itself); this is an accepted cost. The accept layer
+//! stays as defence in depth: it blocks a group connection whose acceptor is not the group
+//! (`ALE_USER_ID` of the accept layer is the listener's owner, `ALE_REMOTE_USER_ID` the
+//! connecting one). Whether `ALE_REMOTE_USER_ID` is populated on loopback is unproven (it is
+//! checked by the ignored elevated test `a_loopback_listener_of_the_owner_is_denied`). Once that
+//! test proves the accept layer, a connect-layer loopback permit can be re-opened.
 
 use std::ptr::{null, null_mut};
 
@@ -152,14 +154,14 @@ fn spec(
 }
 
 /// Every filter of the sandbox group, for both IP families and the three layers. Each layer has
-/// the same shape: the explicit rule first, the group's loopback second, a block of everything
-/// else of the group last.
+/// the explicit rule first, a block of everything else of the group last; the listen and accept
+/// layers have a second permit between them (the connect layer has none, see the module doc).
 pub fn plan(ports: Ports) -> Vec<FilterSpec> {
     let mut out = Vec::new();
     for family in [Family::V4, Family::V6] {
-        // Connect: loopback on the daemon/proxy ports, and the group's own listeners (loopback).
-        // The connect layer cannot tell the group's listener from the owner's (see the module
-        // doc), so the second rule permits loopback as a whole and the accept layer closes it.
+        // Connect: loopback on the daemon/proxy ports only. There is deliberately no blanket
+        // loopback permit: the connect layer cannot tell the group's listener from the owner's
+        // (see the module doc), so every other loopback port falls into the block below.
         let mut to_ports = vec![Cond::UserIsGroup, Cond::RemoteLoopback];
         to_ports.extend(ports.all().map(Cond::RemotePort));
         out.push(spec(
@@ -169,14 +171,6 @@ pub fn plan(ports: Ports) -> Vec<FilterSpec> {
             Verdict::Permit,
             W_FIRST,
             to_ports,
-        ));
-        out.push(spec(
-            family,
-            Stage::Connect,
-            "allow-loopback",
-            Verdict::Permit,
-            W_SECOND,
-            vec![Cond::UserIsGroup, Cond::RemoteLoopback],
         ));
         out.push(spec(
             family,
@@ -708,10 +702,11 @@ mod tests {
                     .iter()
                     .filter(|f| f.family == family && f.stage == stage)
                     .collect();
-                assert_eq!(here.len(), 3, "{family:?} {stage:?}");
+                let expected = if stage == Stage::Connect { 2 } else { 3 };
+                assert_eq!(here.len(), expected, "{family:?} {stage:?}");
                 // Distinct weights, so the evaluation order is the plan's, never a tie.
                 let weights: HashSet<_> = here.iter().map(|f| f.weight).collect();
-                assert_eq!(weights.len(), 3, "{family:?} {stage:?}");
+                assert_eq!(weights.len(), expected, "{family:?} {stage:?}");
                 assert!(here.iter().all(|f| f.weight <= 15));
                 // The lowest-weight rule of every layer blocks the group.
                 let last = here.iter().min_by_key(|f| f.weight).unwrap();
@@ -728,8 +723,7 @@ mod tests {
         assert_eq!(keys.len(), plan.len());
         assert!(!keys.contains(&provider_key()) && !keys.contains(&sublayer_key()));
 
-        // Outbound: loopback on the daemon and proxy ports and to the group's own listeners
-        // only; anything off loopback is blocked.
+        // Outbound: loopback on the daemon and proxy ports only; anything else is blocked.
         for family in [Family::V4, Family::V6] {
             let mut to_daemon = probe(family, Stage::Connect);
             to_daemon.remote_loopback = true;
@@ -747,6 +741,26 @@ mod tests {
                 Some(Verdict::Block),
                 "the daemon port off loopback is still outside"
             );
+        }
+    }
+
+    #[test]
+    fn a_group_connect_to_another_loopback_port_is_blocked() {
+        let plan = plan(PORTS);
+        for family in [Family::V4, Family::V6] {
+            let mut p = probe(family, Stage::Connect);
+            p.remote_loopback = true;
+            for port in [1, 80, 50_000, PORTS.daemon - 1, PORTS.proxy + 1] {
+                p.remote_port = port;
+                assert_eq!(
+                    decide(&plan, &p),
+                    Some(Verdict::Block),
+                    "{family:?} port {port}"
+                );
+            }
+            // The daemon port stays reachable.
+            p.remote_port = PORTS.daemon;
+            assert_eq!(decide(&plan, &p), Some(Verdict::Permit));
         }
     }
 

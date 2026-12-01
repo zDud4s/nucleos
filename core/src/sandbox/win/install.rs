@@ -97,6 +97,8 @@ fn install_filters(
     data_dir: &Path,
 ) -> Result<(), InstallError> {
     let ports = wfp::Ports::current();
+    // The filters bake these ports in; launch compares them with the daemon's ports later.
+    list.filter_ports = Some((ports.daemon, ports.proxy));
     for item in wfp::items(ports) {
         list.append(Change::Other {
             what: wfp::entry(item),
@@ -111,6 +113,7 @@ fn install_filters(
             if error == OsError::AlreadyExists {
                 let keep = list.entries.len() - wfp::items(ports).len();
                 list.entries.truncate(keep);
+                list.filter_ports = None;
                 list.save(data_dir).map_err(list_err)?;
             }
             Err(InstallError::Os {
@@ -119,6 +122,27 @@ fn install_filters(
             })
         }
     }
+}
+
+/// Why a sandboxed launch must be refused: the WFP filters were installed for other loopback ports
+/// than the daemon uses now, so the group would be blocked from the daemon. `None` when the ports
+/// agree, or when none are recorded (an older install, or no filters): unknown, so allowed.
+pub fn ports_mismatch(data_dir: &Path) -> Option<String> {
+    ports_mismatch_for(data_dir, wfp::Ports::current())
+}
+
+fn ports_mismatch_for(data_dir: &Path, now: wfp::Ports) -> Option<String> {
+    // An unreadable list says nothing about the ports: unknown, so allowed.
+    let (daemon, proxy) = InstallRegistry::load(data_dir).ok()?.filter_ports?;
+    if (daemon, proxy) == (now.daemon, now.proxy) {
+        return None;
+    }
+    Some(format!(
+        "the sandbox network filters were installed for daemon port {daemon} / proxy port {proxy} \
+         but the daemon now uses daemon port {} / proxy port {}; re-run `sandbox install` as \
+         administrator",
+        now.daemon, now.proxy
+    ))
 }
 
 /// Installs the group, `pool_size` pool accounts and the out-of-pool accounts. `password` makes
@@ -233,6 +257,14 @@ pub fn uninstall(
     }
     kept.reverse();
     list.entries = kept;
+    // The recorded ports describe the filters; once none is left they describe nothing.
+    let filters_left = list
+        .entries
+        .iter()
+        .any(|c| matches!(c, Change::Other { what } if wfp::parse_entry(what).is_some()));
+    if !filters_left {
+        list.filter_ports = None;
+    }
     list.save(data_dir).map_err(list_err)?;
     Ok(failed)
 }
@@ -544,6 +576,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn install_records_the_filter_ports_and_a_mismatch_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = wfp::Ports::current();
+
+        // Nothing recorded yet: unknown, allowed.
+        assert_eq!(ports_mismatch_for(dir.path(), now), None);
+
+        let os = FakeOs::new(dir.path());
+        let secrets = InMemorySecrets::default();
+        let mut password = || "pw".to_string();
+        install(&os, &secrets, dir.path(), 1, &mut password).unwrap();
+        let list = InstallRegistry::load(dir.path()).unwrap();
+        assert_eq!(list.filter_ports, Some((now.daemon, now.proxy)));
+
+        // Equal: nothing to report.
+        assert_eq!(ports_mismatch_for(dir.path(), now), None);
+        // The daemon moved: refused, and the message names both sets of ports.
+        let moved = wfp::Ports {
+            daemon: now.daemon.wrapping_add(1),
+            proxy: now.proxy,
+        };
+        let message = ports_mismatch_for(dir.path(), moved).expect("a mismatch");
+        assert!(message.contains(&now.daemon.to_string()), "{message}");
+        assert!(message.contains(&moved.daemon.to_string()), "{message}");
+        assert!(message.contains("sandbox install"), "{message}");
+
+        // Uninstall clears the record.
+        assert!(uninstall(&os, &secrets, dir.path()).unwrap().is_empty());
+        assert_eq!(
+            InstallRegistry::load(dir.path()).unwrap().filter_ports,
+            None
+        );
+        assert_eq!(ports_mismatch_for(dir.path(), moved), None);
+    }
+
+    #[test]
+    fn a_list_from_an_older_install_has_no_ports_and_never_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            InstallRegistry::path(dir.path()),
+            br#"{"entries":[{"kind":"group","name":"NucleOS Sandbox"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            InstallRegistry::load(dir.path()).unwrap().filter_ports,
+            None
+        );
+        assert_eq!(ports_mismatch(dir.path()), None);
+    }
+
     /// Needs an elevated, real machine: creates and removes the real group and accounts. It never
     /// passes silently: without elevation, or without the real adapter, it says so and fails.
     #[test]
@@ -729,9 +812,11 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs an elevated session and the installed sandbox"]
-    async fn the_groups_own_loopback_server_works() {
+    async fn the_groups_own_loopback_server_is_unreachable_for_itself() {
+        // The connect layer has no blanket loopback permit: a group process may listen on
+        // loopback but cannot connect to its own listener (accepted cost, see the `wfp` module doc).
         let result = run_probe("own-server").await;
-        assert_eq!(result, "works");
+        assert!(result.starts_with("denied"), "got {result:?}");
         // And it may not listen on the daemon port.
         let ports = wfp::Ports::current();
         let result = run_probe(&format!("listen:127.0.0.1:{}", ports.daemon)).await;

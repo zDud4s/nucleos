@@ -31,6 +31,10 @@ pub enum Change {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallRegistry {
     pub entries: Vec<Change>,
+    /// The `(daemon, proxy)` loopback ports the WFP filters were built for. `None` when no filters
+    /// are installed, or the install predates this field (the ports are then unknown).
+    #[serde(default)]
+    pub filter_ports: Option<(u16, u16)>,
 }
 
 impl InstallRegistry {
