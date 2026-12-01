@@ -574,14 +574,10 @@ func unnamedCell() []axNode {
 
 // TestAnUnnamedBoxStillEarnsARef.
 //
-// The rule used to be "no accessible name, no ref", and its comment argued the case of an unnamed
-// BUTTON: nothing to say about what pressing it does, so offering it invites a guess. True there,
-// and applied to a class it does not fit. A quantity field in a table row is not ambiguous — the row
-// says what it is — and dropping it left the agent with no way to type in it and no way to report
-// that a field was there.
+// An unnamed BUTTON gets no ref (nothing says what pressing it does), but that does not fit every
+// class: a quantity field in a table row is not ambiguous, the row says what it is.
 //
-// Both directions asserted, because the fix is a line and the wrong version of it lets everything
-// through: the unnamed box comes back, the unnamed button still does not.
+// Both directions asserted: the unnamed box comes back, the unnamed button still does not.
 func TestAnUnnamedBoxStillEarnsARef(t *testing.T) {
 	nodes := append(unnamedCell(), axNode{
 		NodeID: "ghost", Role: axValue{Value: "button"}, BackendDOMNodeID: 8,

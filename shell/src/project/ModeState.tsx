@@ -30,15 +30,12 @@ import "./mode-state.css";
 /**
  * "How is this now?"
  *
- * The antidote to a junk drawer is not fewer things — it is that one of them always leads. Two of
- * the design's principles force that together: every screen answers *is everything all right?*
- * first, and exceptions dominate while the normal disappears. A fixed hero card can do neither, so
- * the top of this page depends on the state.
+ * One section always leads: every screen answers *is everything all right?* first, and exceptions
+ * dominate while the normal disappears, so the top of this page depends on the state.
  *
- * **The invariant that makes it safe to read:** the sections below are in the same order and all
- * present whatever the state is. Only the weight of the top one changes. That is what stops the
- * page from jumping under somebody's eyes when a proposal arrives while they are halfway down it,
- * and there is a test that renders both states and compares the set of panels.
+ * **The invariant:** the sections below are in the same order and all present whatever the state
+ * is; only the weight of the top one changes. That stops the page jumping when a proposal arrives
+ * mid-scroll, and a test renders both states and compares the set of panels.
  */
 
 export interface ModeStateProps {
@@ -61,16 +58,14 @@ export function ModeState({ projectId, answered }: ModeStateProps) {
    * Three of the six are real. The other three are passed as "nothing seen" because no route
    * answers them yet, and the calm sentence below is written to claim nothing about them.
    *
-   * **The readings endpoint does not fill the gate one, and that is deliberate.** It reports how
-   * many gates failed in thirty days, which is a tally and not a live concern: a failure from three
-   * weeks ago that was rescued the same afternoon would make this page shout for the rest of the
-   * month. The concern needs failures nothing has picked up, which is a different question about
-   * different rows.
+   * **The readings endpoint does not fill the gate one, deliberately.** It reports how many gates
+   * failed in thirty days, a tally and not a live concern: a failure rescued the same afternoon
+   * three weeks ago would make this page shout for the rest of the month. The concern needs
+   * failures nothing has picked up, a different question about different rows.
    *
-   * **Workflow drift is real now, and it is two of the four standings and not three.** `drifted`
-   * and `missing` are both *the thing this project pinned is not the thing it has*. An ejected copy
-   * is neither: it is a decision somebody made deliberately, and a page that led with it would be
-   * shouting about a choice — which is how a surface teaches people to stop reading its top.
+   * **Workflow drift is two of the four standings, not three.** `drifted` and `missing` are both
+   * *the thing this project pinned is not the thing it has*. An ejected copy is neither: it is a
+   * deliberate decision, and leading with it would teach people to stop reading the top.
    */
   const concerns: ProjectConcerns | null =
     !answered || project === undefined
@@ -171,19 +166,16 @@ const CONCERN_TEXT: Record<string, string> = {
 /**
  * The first paragraph — the one section whose weight changes.
  *
- * Calm is a sentence with air around it: no box, no border, no colour, because the design says the
- * normal disappears. Anything demanding a decision becomes the page's **one** raised layer, and
- * that rule survives whole — elevation is scarce, so it means something.
+ * Calm is a sentence with air around it: no box, no border, no colour. Anything demanding a decision
+ * becomes the page's **one** raised layer; elevation is scarce, so it means something.
  *
- * What changed is what "raised" is made of. It used to be a shadow (`--shadow-float`) under a
- * bordered box, and this system is flat: depth is the neutral ladder, not a shadow stack, and
- * `--shadow-float` is applied to nothing else in the app. So the raise is a rung — Working up to
- * Raised — plus the state's own edge, which is the one thing on the page wearing a tone. In the
- * light theme that rung is not a colour change at all (Working and Raised are both `#ffffff`) and
- * the border carries the whole boundary, which is exactly why the border is not optional here.
+ * "Raised" is a rung (Working up to Raised) plus the state's own edge, not a shadow: depth is the
+ * neutral ladder and `--shadow-float` is applied to nothing else. In the light theme the rung is
+ * not a colour change at all (Working and Raised are both `#ffffff`), so the border carries the
+ * whole boundary and is not optional here.
  *
- * `unknown` is neither. A project the shell has not heard about is not calm, and saying it is would
- * be reporting a measurement nobody took.
+ * `unknown` is neither: a project the shell has not heard about is not calm, and saying so would
+ * report a measurement nobody took.
  */
 function Leading({
   concern,
@@ -261,15 +253,11 @@ function Leading({
 /**
  * Four readings, in one row, gate first.
  *
- * This used to be one principal and three supporting, and the principal was token efficiency — a
- * full-width 128k at the top of the page, when the question the page answers first is *is
- * everything all right?* and a median token count has no verdict in it. The one reading here that
- * does is the gate, so it leads the row, and when it has failures its clause is the page's one red
- * line in this section. The other three are context, and they sit beside it at the same size: a
- * token median does not deserve three times the room of a failing gate.
+ * The gate is the one reading with a verdict, so it leads the row, and when it has failures its
+ * clause is the section's one red line. The other three are context at the same size.
  *
- * Every one of them can be absent, and absent is drawn as an em dash with a reason under it. A
- * project too new to have a month behind it is the ordinary case, not the edge one.
+ * Every one of them can be absent, and absent is drawn as an em dash with a reason under it (a
+ * project too new to have a month behind it is the ordinary case).
  *
  * **Refused, stale and absent are three different things here**, and principle 4 is that they never
  * render as one. A read that failed says so once, for the row, rather than four em dashes that

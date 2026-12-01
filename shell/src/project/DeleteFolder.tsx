@@ -13,22 +13,17 @@ import { DAEMON_NAME } from "../copy";
 /**
  * Deleting a project's folder from the disk.
  *
- * **The only irreversible thing this app does, and everything about where it sits says so.** It is
- * not on the roster: that page compares projects, and a control that destroys one has no business
- * sitting in a column beside three that describe it. It is the panel the workspace header's
- * `More actions` menu opens in the shared `Modal` (through `LeavingDialog`, which owns the open
- * state and the focus), reached only by somebody who is already inside the project they mean.
- * `LeaveRoster`, the reversible exit, opens from the same menu for the same reason, and the two
- * are not one control with a checkbox because only one of them can be undone.
+ * **The only irreversible thing this app does, and where it sits says so.** It is not on the
+ * roster; it is the panel the workspace header's `More actions` menu opens in the shared `Modal`
+ * (through `LeavingDialog`, which owns the open state and the focus), reached only from inside the
+ * project. `LeaveRoster`, the reversible exit, opens from the same menu and is not one control with
+ * a checkbox because only one of them can be undone.
  *
- * **Typing the name is the interlock, and it is the only one.** `ConfirmButton`'s arm-then-confirm
- * is the app's interlock for actions whose two labels are all there is to read; this has a path, a
- * count of what exists nowhere else, and a field. Stacking both would be theatre — a person who has
- * typed `nucleos` into a box under a red heading has not done it by accident, and a third gesture
- * teaches them the gestures are the ritual rather than the thought.
+ * **Typing the name is the interlock, and it is the only one.** Stacking `ConfirmButton`'s
+ * arm-then-confirm on top would be theatre.
  *
- * The reading comes first and the field second on purpose. A confirmation that asks before it
- * informs is a confirmation somebody completes and then reads.
+ * The reading comes first and the field second on purpose: a confirmation that asks before it
+ * informs gets completed and then read.
  */
 export interface DeleteFolderProps {
   projectId: string;

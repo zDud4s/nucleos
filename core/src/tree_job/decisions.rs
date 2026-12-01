@@ -1,5 +1,5 @@
 //! Decisions a tree job asks its owner for: parking a branch on a question, and resuming it from
-//! the answer. Each one is a row of `decisions` (migration 0263).
+//! the answer. Each one is a row of `decisions`.
 //!
 //! `answer` only moves state: relaunching the node of a resumed branch is `open::answer_and_relaunch`,
 //! which every entry point that answers a decision calls. Both `park` and `answer` hold the job's
@@ -1331,11 +1331,11 @@ mod tests {
             ("origin", 0, 0),
             ("at", 1, 0),
             ("status", 1, 0),
-            // Migration 0301, the default answer of `auto_default`.
+            // The default answer of `auto_default`.
             ("default_action", 0, 0),
             ("default_due", 0, 0),
             ("default_evidence", 0, 0),
-            // Migration 0310: when it was answered, and why it went obsolete.
+            // When it was answered, and why it went obsolete.
             ("answered_at", 0, 0),
             ("obsolete_reason", 0, 0),
         ]
@@ -1697,7 +1697,7 @@ mod tests {
         assert_eq!(branch_of(&pool, "root").await.state, "dropped");
     }
 
-    /// Incident 2026-11-24: an obsolete root decision with the same question must not be minted
+    /// An obsolete root decision with the same question must not be minted
     /// again on the next tick.
     #[tokio::test]
     async fn ask_root_does_not_remint_an_obsolete_identical_question() {
@@ -1774,7 +1774,7 @@ mod tests {
         assert_eq!(record["decision_id"].as_str(), Some(first.id.as_str()));
     }
 
-    /// Guard: passes today. `park_or_ask` becomes idempotent, but `park` remains strict.
+    /// `park_or_ask` is idempotent, but `park` remains strict.
     #[tokio::test]
     async fn park_still_refuses_a_double_park() {
         let pool = crate::testdb::fresh_pool().await;
@@ -2380,7 +2380,7 @@ mod tests {
         assert_eq!(last_owner_answer_seq(&pool, NODE).await.unwrap(), owner_seq);
     }
 
-    /// Incident 2026-11-24 (14039 rows from 16 questions): a raise of a cause the node already has
+    /// A raise of a cause the node already has
     /// open writes no second row, even when only a count in the wording moved.
     #[tokio::test]
     async fn ask_pending_twice_for_one_cause_leaves_one_row() {

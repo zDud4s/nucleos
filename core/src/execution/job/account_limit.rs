@@ -8,8 +8,7 @@ use crate::accounts::pool::{Holder, PickRequest, PoolState, Repick, exhaust_and_
 
 /// What the reason column says while every account of the job's engine is at its limit.
 ///
-/// One word, like the other wait reasons, because `park` says it to the feed only when the reason
-/// changes; the resume time lives in the detail.
+/// One word, because `park` tells the feed only when the reason changes; the resume time is in the detail.
 pub(super) const WAIT_ACCOUNT_LIMIT: &str = "account-limit";
 
 /// Added to the earliest reset before the job starts again, so a node does not launch in the

@@ -3,7 +3,7 @@
 //!
 //! Data only: the shell composes the strings. Sentences written by agents and owner sentences are
 //! passed through as written; the only text this module shapes is the old-tree title fallback and
-//! the shortened question, both of which the spec asks the daemon for.
+//! the shortened question, both of which the daemon supplies.
 //!
 //! Per tree: `id`, `title` (+ `title_is_fallback`), `purpose`, `state`, `cost`, `waiting` (the open
 //! decisions of the decision store, oldest first, the same set `GET /trees/{id}` calls

@@ -45,9 +45,7 @@ export interface PresetInput {
 /**
  * The saved requests.
  *
- * The slow cadence, and not the fast one: this list changes when a person edits
- * it and at no other time. Polling it every three seconds would be the shell
- * asking a question whose answer it already caused.
+ * The slow cadence: this list changes only when a person edits it.
  */
 export function usePresets() {
   return useQuery({
@@ -61,10 +59,8 @@ export function usePresets() {
 /**
  * Save a request under a name.
  *
- * **409 means the name is taken** — the one refusal worth naming on this route,
- * and the reason a generic "conflict" would be useless here: the remedy is to
- * type a different name, which is not something a person guesses from the word
- * conflict.
+ * **409 means the name is taken** — say so, not a generic "conflict": the remedy
+ * is to type a different name.
  */
 export function useCreatePreset() {
   const queryClient = useQueryClient();
@@ -107,9 +103,7 @@ export function useDeletePreset() {
  * Start the run a preset describes.
  *
  * Answers with the new run's id, exactly as `POST /runs` does, because it *is*
- * `POST /runs` one call further in. The caller navigates to it — a preset that
- * started something and said nothing about where it went would be a button with
- * no visible effect.
+ * `POST /runs` one call further in. The caller navigates to it.
  */
 export function useRunPreset() {
   const queryClient = useQueryClient();

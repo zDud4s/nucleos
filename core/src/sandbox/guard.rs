@@ -1,4 +1,4 @@
-//! Source guard for the single spawn door (spec D3): an agent or gate process is started by
+//! Source guard for the single spawn door: an agent or gate process is started by
 //! `sandbox.rs` and by nothing else.
 //!
 //! A text scan, because there is no type that stops a module from calling `Command::new`. It looks
@@ -130,7 +130,7 @@ fn every_module_that_starts_a_cli_holds_it_in_the_litter() {
     );
 }
 
-/// D7: the switch is read from the daemon's config directory and no route can change it, so no
+/// The switch is read from the daemon's config directory and no route can change it, so no
 /// module outside the sandbox may name the file or the functions that read it.
 #[test]
 fn nothing_outside_the_sandbox_names_the_switch() {
@@ -156,7 +156,7 @@ fn nothing_outside_the_sandbox_names_the_switch() {
 
 /// Names that only a sandbox repository's folder goes by. The owner's git must never be given one
 /// as its working directory: a repository the sandbox account wrote may carry config, hooks and
-/// attributes that name programs, and the owner's git would run them as the owner (D11).
+/// attributes that name programs, and the owner's git would run them as the owner.
 const SANDBOX_REPO_MARKERS: &[&str] = &[
     "unit_dir",
     "queue_repo",
@@ -190,7 +190,7 @@ fn the_detector_sees_a_git_pointed_at_a_sandbox_repo() {
     assert!(!marked(good));
 }
 
-/// D11: the owner never runs git in a sandbox repository. Outside `sandbox/` (where git goes
+/// The owner never runs git in a sandbox repository. Outside `sandbox/` (where git goes
 /// through the door) no production `Command::new("git")` names a sandbox repo's folder, and the
 /// transport git stays on the list of spawners that are neither agent nor gate.
 #[test]

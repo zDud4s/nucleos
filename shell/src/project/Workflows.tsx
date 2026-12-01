@@ -51,16 +51,16 @@ import { useFocusOnMount, useInlinePanel, WorkflowChain, WorkflowGraph } from ".
 /**
  * The library, the pin, and how far the two have drifted apart.
  *
- * §6.1's model on one page: a bundle lives once in `~/.nucleos/workflows/`, a project keeps a pin
+ * The model on one page: a bundle lives once in `~/.nucleos/workflows/`, a project keeps a pin
  * naming one, and ejecting takes a copy that stops receiving updates. The canvas is drawn under the
  * workflow it pictures, and the question this page answers first is *which workflow is installed in
  * this project and is it out of date?*
  *
  * **Drift is stated, never implied.** The daemon serves both hashes when they disagree, so the page
  * says what was pinned and what is there now rather than asserting a difference nobody can check.
- * §6.1 names the freeze-in-silence as the weakness of this whole model; a line saying how long a
- * copy has been on its own is the smallest honest answer to it — and it has to keep counting while
- * the page is open, which is what `useNow` is for.
+ * The design names the freeze-in-silence as the weakness of this whole model; a line saying how long a
+ * copy has been on its own is the smallest honest answer, and it keeps counting while the page is
+ * open (`useNow`).
  */
 
 export interface WorkflowsProps {
@@ -70,10 +70,9 @@ export interface WorkflowsProps {
 /**
  * How often the clock is re-read: once a minute.
  *
- * The standing sentences are computed against "now", and a page left open over a weekend used to go
- * on saying "receiving no updates for 3 days" because `Date.now()` was only read at render. The
- * sentence is coarse — days at the finest — so a minute is far finer than it can show and costs
- * nothing.
+ * The standing sentences are computed against "now"; reading `Date.now()` only at render would
+ * leave a page open over a weekend stale. The sentence is coarse (days at the finest), so a minute
+ * is finer than it can show.
  */
 const NOW_EVERY_MS = 60_000;
 
@@ -212,20 +211,17 @@ function NewWorkflow({ projectId, onCreated }: { projectId: string; onCreated: (
 /**
  * Nothing installed, and the way out of that.
  *
- * `Teach` here and a one-line `Quiet` in the State mode, over the same claim written once. The two
- * are not the same job: this is a page somebody opened meaning to install something, and that one
- * is a section of a page about how the project is now. What must not differ is what the emptiness
- * MEANS, which is why the sentence comes off the data layer rather than out of this file.
+ * `Teach` here and a one-line `Quiet` in the State mode, over the same claim written once: what the
+ * emptiness MEANS must not differ, so the sentence comes off the data layer rather than this file.
  *
- * The exit is the part that was missing — `Teach` is a title, a sentence and a way out, and it had
- * lost the third. With bundles on the machine the list under this is the way, and the folder they
- * live in opens beside it for somebody who means to write one. With none, the folder cannot be
- * opened (the daemon does not serve its absolute path, and the webview is not the authority on
- * where home is), so its path is offered to copy instead.
+ * `Teach` needs a way out. With bundles on the machine the list under this is the way, and the
+ * folder opens beside it. With none, the folder cannot be opened (the daemon does not serve its
+ * absolute path, and the webview is not the authority on where home is), so its path is offered to
+ * copy instead.
  *
- * The `ws-teach` wrapper strips the teach block's inline padding (the shared rule in
- * `workspace.css`, also used by Review): a Teach is built for a whole page, and here it sits over a
- * section whose heading starts flush.
+ * The `ws-teach` wrapper strips the teach block's inline padding (shared rule in `workspace.css`,
+ * also used by Review): a Teach is built for a whole page, and here it sits over a section whose
+ * heading starts flush.
  */
 function NothingInstalled({ library }: { library: Bundle[] | undefined }) {
   const root = libraryRootOf(library);
@@ -269,11 +265,9 @@ function GhostChain() {
 /**
  * The library's path, shown, with a copy control beside it.
  *
- * The path is the visible label and the button is only its icon. `CopyButton`'s own word is a bare
- * "Copy", which on a lone button says nothing about what it copies — its accessible name did, so
- * the eye and the screen reader were told two different things (WCAG 2.5.3). And a lone button
- * started a padding's width to the right of the text column above it; with the path first, the row
- * starts flush and the button's padding falls after the text instead of before it.
+ * The path is the visible label and the button is only its icon: a bare "Copy" says nothing about
+ * what it copies, and the visible and accessible names must agree (WCAG 2.5.3). With the path
+ * first, the row starts flush and the button's padding falls after the text.
  */
 function LibraryPath() {
   return (
@@ -287,10 +281,9 @@ function LibraryPath() {
 /**
  * When the page last heard from the núcleo, and how to hear again.
  *
- * Nothing here polls — see `data/workflows.ts` — so the page says when it read, the one thing that
- * makes an unpolled view honest. It is re-read after every change made here and when the window
- * regains focus; a change made somewhere else (an editor, a `git pull`) shows only then, or when
- * asked for.
+ * Nothing here polls (see `data/workflows.ts`), so the page says when it read. It is re-read after
+ * every change made here and on window focus; a change made elsewhere (an editor, a `git pull`)
+ * shows only then, or when asked for.
  */
 function ReadAt({ at, onReread }: { at: number; onReread: () => void }) {
   if (at <= 0) return null;
@@ -325,10 +318,9 @@ function PinsDocument({ projectId, onChanged }: { projectId: string; onChanged: 
  * Why the list could not be read, in the daemon's words.
  *
  * Two of these are ordinary and one is not, and they must not read alike. A machine with no library
- * has nowhere for bundles to live; a pins document that will not read is something somebody has to
- * fix, and the parser's own words are what say which line, so the document is offered right here. A
- * núcleo that did not answer at all is a failure, and says what it was and how to ask again:
- * PRODUCT.md reads an error here as a bug report, and a bug report with no detail is noise.
+ * has nowhere for bundles to live; a pins document that will not read needs fixing, so the parser's
+ * words and the document are offered here. A núcleo that did not answer is a failure and says what
+ * it was and how to ask again (PRODUCT.md: an error here reads as a bug report).
  */
 function Unreadable({
   projectId,
@@ -373,10 +365,9 @@ function Unreadable({
 /**
  * One installed workflow: a heading, what it stands on, what can be done, and its picture.
  *
- * A section and not a card. This was a bordered box with a tone-coloured edge, holding a bordered
- * canvas, holding a bordered inspector, holding a bordered guard — the boxes-in-boxes DESIGN.md
- * calls the system's most common structural violation. The heading carries the grouping now, and
- * the canvas is the one box left, because it is an instrument and needs an edge to be read against.
+ * A section and not a card (DESIGN.md: boxes-in-boxes is the most common structural violation).
+ * The heading carries the grouping, and the canvas is the one box left, because it is an
+ * instrument and needs an edge to be read against.
  */
 function InstalledRow({
   projectId,
@@ -404,17 +395,14 @@ function InstalledRow({
   const ejectId = useId();
   const guard = useInlinePanel(ejectId);
   // The step between asking for a version and taking it: the commands it runs, to be read first.
-  // Which version it is for is part of the state, so the button that finally acts sends exactly
-  // the version whose commands were on screen.
+  // The version is part of the state, so the acting button sends exactly the version on screen.
   const [review, setReview] = useState<{
     version: string;
     kind: "update" | "follow" | "replace";
   } | null>(null);
 
-  // Where the origin actually IS on this machine, which is not what `origin` on the pin says: that
-  // is a coordinate for a machine that does not have the bundle, and this is a path for the one
-  // that does. §6.3's second exit needs the second, and there is nothing to open when the library
-  // has nothing at that coordinate — which is precisely the `missing` case.
+  // Where the origin actually IS on this machine, not the pin's `origin` coordinate. The second
+  // exit needs the path, and there is nothing to open when the library lacks it (the `missing` case).
   const originPath =
     library.data?.find((bundle) => bundle.name === row.name && bundle.version === row.version)
       ?.path ?? null;
@@ -720,16 +708,15 @@ function mutateWithConsent<V extends { consentDigest?: string }>(
 }
 
 /**
- * §6.3's guard, inline and never a modal.
+ * The guard, inline and never a modal.
  *
  * Three exits, and the middle one is the point: **most of the time what somebody wants is to
- * improve the workflow, not to diverge from it.** Offering both side by side is what makes ejecting
- * a deliberate choice instead of the path of least resistance — and the sentence says what is
- * actually given up, which is future updates rather than anything visible today.
+ * improve the workflow, not to diverge from it.** Offering both side by side makes ejecting a
+ * deliberate choice, and the sentence says what is given up: future updates.
  *
- * Inline because §3.2 of the 2026-08-17 frontend spec is older and stronger than the convenience of
- * a dialog: a modal takes the page away to ask a question about something on it. It takes focus on
- * arrival and Escape closes it, which hands focus back to `eject` — see `useInlinePanel`.
+ * Inline because the frontend design forbids a modal for a question about
+ * something on the page. It takes focus on arrival and Escape closes it, handing focus back to
+ * `eject` (see `useInlinePanel`).
  *
  * A well, not a bordered box: the classes are `Well`'s, written out, because the primitive does not
  * take the ref, role and key handler a focusable group needs.
@@ -776,9 +763,8 @@ function EjectGuard({
             disabled={originPath === null}
             onClick={() => {
               if (originPath === null) return;
-              // The library path, not the project's. `openInVscode` is the same door layer 2 uses for
-              // everything this app does not author — and a bundle in the library is the clearest
-              // case of that there is.
+              // The library path, not the project's: `openInVscode` is the door layer 2 uses for
+              // everything this app does not author.
               void openInVscode(originPath, null);
               onEditOrigin();
             }}
@@ -869,8 +855,8 @@ function Library({
   const [reviewing, setReviewing] = useState<Bundle | null>(null);
 
   if (library.isError) {
-    // A refusal here was already said above when the project's own listing failed for the same
-    // reason; saying it twice would be the page arguing with itself. A failure was not.
+    // A refusal was already said above when the project's own listing failed for the same reason;
+    // a failure was not.
     return isApiRefusal(library.error) ? null : (
       <ErrorNote>The {DAEMON_NAME} gave no reply about the library{said(library.error)}</ErrorNote>
     );
@@ -993,9 +979,9 @@ function LibraryRow({
 /**
  * The Estado mode's panel: what is installed, and whether anything about it needs looking at.
  *
- * Not the whole surface above. §4.5 asks for the installed workflow as a chain with the running
- * node lit, and the chain needs the graph — so what stands here until then is the half that is
- * already answerable, plus a line saying what is missing and why.
+ * Not the whole surface above. The design wants the installed workflow as a chain with the running
+ * node lit; the chain needs the graph, so the answerable half is shown plus a line on what is
+ * missing and why.
  */
 export function WorkflowSummary({ projectId }: { projectId: string }) {
   const installed = useProjectWorkflows(projectId);

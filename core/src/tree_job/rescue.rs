@@ -6,7 +6,7 @@
 //! of the failure in its prompt (key `rescue-<dead run>`): this is the ladder's "diagnose and
 //! decide" rung. The allowance is counted in `tree_launches`, the way fixes are: one rescue per
 //! node since the owner's last answer (`decision-<id>` launch), so an answer is a fresh allowance
-//! and a rescue that fails too falls through to the park as before.
+//! and a rescue that fails too falls through to the park.
 
 use std::path::Path;
 
@@ -62,7 +62,7 @@ pub(super) async fn handoff_text(pool: &SqlitePool, node_id: &str) -> Option<Str
 
 /// Whether a run-creation error is the exec gate's "try later" refusal (cap or pause). The gate
 /// reports it as plain text, so this is the one place that reads the prefix: such a refusal means
-/// no run ever started and is retried on a later sweep, never parked on the owner (#430).
+/// no run ever started and is retried on a later sweep, never parked on the owner.
 pub(super) fn is_exec_refusal(error: &str) -> bool {
     error.contains("try later: ") || error.contains("runs are paused or capped")
 }
@@ -86,7 +86,7 @@ async fn spent(pool: &SqlitePool, node_id: &str, key: &str) -> Result<i64, Strin
 
 /// Starts the node's one rescue run after `dead_run` with `suffix` on its prompt. `Ok(true)` when
 /// it was started; `Ok(false)` when the allowance is spent or the tree's budget refuses a paid run,
-/// and the caller parks as it always did.
+/// and the caller parks.
 pub(super) async fn attempt(
     state: &AppState,
     node_id: &str,

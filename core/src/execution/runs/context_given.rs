@@ -1,18 +1,15 @@
 //! What a run was given, read off its own stream: the tools the CLI launched it with and the
-//! context its first turn started from (`runs.tools_given`, `runs.initial_context`).
-//!
-//! Both are written once, when the run ends, from the whole transcript: the CLI prints the `init`
-//! event first and the first assistant `usage` is the first usage there is, so a terminal read
-//! sees exactly what a live reader would, and a failed write loses nothing a later one could not
-//! repeat.
+//! context its first turn started from (`runs.tools_given`, `runs.initial_context`). Both are
+//! written once, when the run ends, from the whole transcript: the CLI prints the `init` event
+//! first and the first assistant `usage` is the first usage there is, so a terminal read sees
+//! exactly what a live reader would, and a failed write loses nothing a later one could not repeat.
 
 use serde_json::Value;
 use sqlx::SqlitePool;
 
 /// The input-side token count of the first assistant turn: `input_tokens +
-/// cache_creation_input_tokens + cache_read_input_tokens`, a missing counter being 0. The same
-/// definition as `scripts/leaf_initial_context.py`, which reads the first `assistant` event and
-/// answers nothing when it carries no `message.usage`. `None` for a stream with no assistant turn.
+/// cache_creation_input_tokens + cache_read_input_tokens`, a missing counter being 0. `None` for a
+/// stream with no assistant turn.
 pub fn initial_context_from_stream(stream: &str) -> Option<i64> {
     let first = stream.lines().find_map(|line| {
         let value: Value = serde_json::from_str(line).ok()?;

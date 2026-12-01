@@ -235,7 +235,7 @@ describe("SettingsForm", () => {
   });
 
   /**
-   * The refinement over D6. Nobody clicked anything here: a refetch that brings a new version must not
+   * Nobody clicked anything here: a refetch that brings a new version must not
    * take the text away, and the save that follows is what reports the collision.
    */
   it("does not let a background refetch eat a draft", async () => {

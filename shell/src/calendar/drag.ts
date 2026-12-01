@@ -6,19 +6,16 @@ import { placementOf } from "./slot";
 /**
  * Where a dragged occurrence lands, as arithmetic with no DOM in it.
  *
- * Kept apart from both grids for the reason the rest of this pillar is: the
- * hard part of dragging is not the pointer, it is deciding what "here" means
- * on a day that might be 23 hours long — and that is a table test. The two
- * grids differ only in how much they can say about the drop (a month cell
- * names a day, a week slot names a day and an hour), and both funnel into the
- * one function below.
+ * The hard part of dragging is deciding what "here" means on a day that might
+ * be 23 hours long, which is a table test. The two grids differ only in how
+ * much they can say about the drop (a month cell names a day, a week slot a
+ * day and an hour), and both funnel into the one function below.
  *
  * **A translation, not a snap.** Dropping a 10:15 meeting on the 14:00 band
- * makes it 14:15, not 14:00. Dragging is how a person expresses *later* or
- * *another day*, and a grid that quietly rounded to the hour would turn a
- * one-hour drag into a forty-five minute move — a change nobody asked for,
- * silently, every time. The `datetime-local` in `DaySheet` is still the way to
- * say an exact time, and it is the only way for anyone not using a mouse.
+ * makes it 14:15, not 14:00: rounding to the hour would silently turn a
+ * one-hour drag into a forty-five minute move. The `datetime-local` in
+ * `DaySheet` is still the way to say an exact time, and the only way without
+ * a mouse.
  */
 
 /** What a drop asks the daemon to do, or `null` when it asks for nothing. */
@@ -38,9 +35,7 @@ export interface Move {
  * **The identity is not here on purpose.** A caller sends
  * `occurrence.occurrence_local` alongside this, never `toLocal`: the original
  * local start is what an exception row is keyed by, and addressing the second
- * move by where the occurrence now sits forges a duplicate instead of
- * relocating the first. Returning only the destination makes it impossible for
- * this module to be the place that gets that wrong.
+ * move by where the occurrence now sits forges a duplicate.
  */
 export function moveFromDrop(
   occurrence: EventOccurrence,
@@ -51,11 +46,9 @@ export function moveFromDrop(
   const toLocal = localStamp(day, hour ?? at.getHours(), at.getMinutes());
 
   /*
-    A drop that changes nothing sends nothing. Picking a block up and putting
-    it back is the commonest gesture in any calendar — and here it would
-    otherwise write an exception row saying "this occurrence is exactly where
-    the series already puts it", which is a real row, in the database, for
-    every twitch of the hand.
+    A drop that changes nothing sends nothing: picking a block up and putting
+    it back would otherwise write a real exception row saying "this occurrence
+    is exactly where the series already puts it".
   */
   if (toLocal === localStamp(at, at.getHours(), at.getMinutes())) return null;
 

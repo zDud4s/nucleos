@@ -14,11 +14,8 @@ use crate::engines::{CLAUDE, CODEX};
 
 /// The events of one stdout line, and the engine whose parser recognised it.
 ///
-/// The engine is not known to every caller: a kept process's `LiveChat`, the heartbeat and the sweep
-/// read a transcript without being told whose it is. Each parser answers `[Raw]` for a line that is
-/// not in its dialect, and the dialects do not overlap (Claude's `assistant`/`user`/`system`/`result`,
-/// Codex's `thread.*`/`turn.*`/`item.*`), so the first parser that recognises the line is the engine.
-/// A line nobody recognises is `(None, [Raw])`.
+/// The dialects do not overlap, so the first parser that recognises the line is the engine; a line
+/// nobody recognises is `(None, [Raw])`.
 pub fn events_of(line: &str) -> (Option<&'static str>, Vec<EngineEvent>) {
     for engine in [CLAUDE, CODEX] {
         if let Some(events) = parse_line(engine, line)
@@ -32,9 +29,7 @@ pub fn events_of(line: &str) -> (Option<&'static str>, Vec<EngineEvent>) {
 
 /// Folds one line's events into the set of tool calls that are open and not yet answered.
 ///
-/// A started call with no id of its own is keyed by its name, so it still holds the deadline open;
-/// an end names its id (Claude's names no tool, Codex's names both) and closes it. Pure, so every
-/// reader that exempts an open tool from the silence deadline shares one reading of it.
+/// A start with no id is keyed by its name; an end closes it by id. Pure, so every reader shares it.
 pub fn fold_open_tools(events: &[EngineEvent], open: &mut HashSet<String>) {
     for event in events {
         match event {
@@ -83,11 +78,8 @@ pub fn account_signals(events: &[EngineEvent]) -> AccountSignals {
 
 /// What began a response in this line, for the turn ceiling.
 ///
-/// Each engine has its own unit, and the events say which: Claude answers a model request once per
-/// content block, so its requests are joined by `message.id` (the events carry none, the caller reads
-/// it off the line); Codex ends a turn with a successful `Result`. A Claude `result` is ALSO a
-/// `Result`, and counting it would count the last answer twice, which is why the unit is picked by the
-/// engine that recognised the line and not by the event alone.
+/// Claude's unit is a model request joined by `message.id`; Codex's is a successful `Result`. A
+/// Claude `result` is also a `Result`, so the unit is picked by the recognising engine, not the event.
 pub fn began_a_response(
     engine: Option<&str>,
     events: &[EngineEvent],

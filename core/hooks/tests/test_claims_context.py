@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cover `claims_context` in `core/hooks/ask_daemon.py` (spec 2026-11-21-tickets-despacho-design, S5).
+"""Cover `claims_context` in `core/hooks/ask_daemon.py`.
 
 Tickets reach a session by assignment: the daemon sends only the session's own tickets (plus the one
 `master-red` line), each already under its header. The hook must emit nothing when there are none,

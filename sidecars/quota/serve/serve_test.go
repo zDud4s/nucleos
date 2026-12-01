@@ -164,10 +164,9 @@ func an_unmeasured_reading_uses_the_shorter_error_ttl(t *testing.T) {
 // An unreadable provider must go out as `"windows": []`, never `null`.
 //
 // reading.Unavailable leaves the slice nil, and encoding/json writes a nil slice as null. The núcleo
-// reads that field as a list, and a null there failed its WHOLE decode — so one rate-limited
-// provider turned the other provider's live figures into last-known ones (captured 2026-09-24:
-// every fresh read "error decoding response body" while the usage endpoint answered 429). The wire
-// is the one place every reader's answer passes through, so it is where a nil becomes empty.
+// reads that field as a list, and a null there failed its WHOLE decode, turning the other
+// provider's live figures into last-known ones. The wire is the one place every reader's answer
+// passes through, so it is where a nil becomes empty.
 func an_unreadable_provider_goes_out_with_an_empty_window_list(t *testing.T) {
 	var claudeCalls, codexCalls int
 	at := time.Now()

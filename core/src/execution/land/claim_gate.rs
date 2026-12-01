@@ -1,4 +1,4 @@
-//! The land gate of the task claims (spec 2026-10-22 task-claims §3 Land).
+//! The land gate of the task claims.
 //!
 //! A branch whose changed files cross the `guard_paths` of a live, claimed task is refused unless
 //! it comes from that task's owner. `hint_paths` appear in the message and never block. The gate
@@ -94,13 +94,9 @@ fn same_path(a: &str, b: &str) -> bool {
 }
 
 /// The guards `landing` is not entitled to cross: the owner passes. The owner is the worktree that
-/// holds the branch when it is exactly the task's `holder_worktree` (spec §3 Land: "cujo
-/// `holder_worktree` não é a worktree do branch"), the run that owns the task, or a node of the job
-/// that owns it (`job_id` is the asking run's `runs.job_id`).
-///
-/// Exact match only: every daemon worktree and every `.claude/worktrees/<name>` lives beneath the
-/// main checkout, so "the holder's worktree lies beneath the branch's" would make a branch checked
-/// out in the main checkout the owner of every claim. The writers store the canonical toplevel.
+/// holds the branch when it is exactly the task's `holder_worktree`, the run that owns the task, or a
+/// node of the job that owns it (`job_id` is the asking run's `runs.job_id`). The worktree match is
+/// exact, never "beneath": every worktree lives under the main checkout.
 pub fn blocking<'a>(
     guards: &'a [Guard],
     owner_worktree: Option<&str>,
@@ -131,7 +127,7 @@ async fn job_of_run(pool: &sqlx::SqlitePool, run_id: i64) -> Result<Option<i64>,
 }
 
 /// The refusal text. It never mentions the owner's override: an agent reading this must not learn
-/// a way round (see `NUCLEOS_ALLOW_CLAIMED_LAND`, Task 11).
+/// a way round (see `NUCLEOS_ALLOW_CLAIMED_LAND`).
 pub fn refusal_message(blocking: &[&Guard]) -> String {
     let mut parts = Vec::new();
     for guard in blocking {
@@ -283,16 +279,10 @@ pub async fn check(
     Verdict::Refused(refusal_message(&still))
 }
 
-/// The queue-time re-check (spec §3 Land: "repetido quando a fila executa o merge"). Only an
-/// `Op::Merge` is a landing: the postgate's `Op::Revert` is never gated, which is how its landing
-/// from the `postgate_worktree` passes while the gate holds the incident that guards those files.
-///
-/// **Only a merge INTO the integration branch is a landing.** `drain_once` has already resolved it
-/// for the claimed request (`ClaimedRequest.integration_branch`, `drain.rs:214-232`) and passes it
-/// in as `integration`. A merge into any other branch (an agent merging `master` into its own
-/// feature branch to catch up) brings the guarded files to nobody's mainline and is left alone, and
-/// so is every merge when the integration branch could not be resolved (`None`: fail-open, as the
-/// admission gate is). The reason is `Some` when the merge must not run.
+/// The queue-time re-check, run when the queue executes the merge. Only an `Op::Merge` INTO
+/// `integration` is a landing: the postgate's `Op::Revert` is never gated, and a merge into any other
+/// branch, or with `integration` unresolved (`None`), is left alone (fail-open). The reason is `Some`
+/// when the merge must not run.
 // One call site (`drain_once`) passes these straight through; a struct for them would be churn.
 #[allow(clippy::too_many_arguments)]
 pub async fn refusal_for_op(

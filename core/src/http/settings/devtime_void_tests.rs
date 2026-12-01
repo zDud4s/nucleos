@@ -168,8 +168,7 @@ async fn put_devtime(state: &AppState, cfg: &DevtimeConfig, version: i64) -> (St
     .await
 }
 
-/// WARN events of this thread, as `field=value` text, until the guard drops. `tracing-subscriber` is not
-/// a dependency of the daemon crate, so this is a minimal `Subscriber`.
+/// WARN events of this thread, as `field=value` text, until the guard drops (a minimal `Subscriber`).
 #[derive(Clone, Default)]
 struct Warnings(Arc<Mutex<Vec<String>>>);
 

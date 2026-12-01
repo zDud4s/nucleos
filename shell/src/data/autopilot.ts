@@ -8,20 +8,15 @@ import type { AutopilotMode } from "./system";
 /**
  * The governance slice of the núcleo, as hooks.
  *
- * Everything the Autopilot cockpit reads or writes that is *not* already served
- * by another module lives here. Four things it deliberately does **not**
- * declare, because declaring them twice would be two cache entries on one
- * truth: `useProjects` / `useBudget` / `useProposals` / `useKillSwitch` come
- * from `data/system.ts`, `useLiveJobs` / `useCreateJob` from `data/fleet.ts`,
- * and the feed from `data/feed.ts`.
+ * Everything the Autopilot cockpit reads or writes that is *not* already served by another
+ * module lives here. It deliberately does **not** declare (two cache entries on one truth):
+ * `useProjects` / `useBudget` / `useProposals` / `useKillSwitch` from `data/system.ts`,
+ * `useLiveJobs` / `useCreateJob` from `data/fleet.ts`, and the feed from `data/feed.ts`.
  *
- * **`GET /autopilot/state` is not the cockpit's read.** It takes a required
- * `?project_id=` and answers `{project_id, mode}` — one project's setting and
- * nothing else (`core/src/http.rs`, `get_autopilot_state`). The roster with its
- * governance counts is `GET /projects`, which already carries `mode`,
- * `promotable`, `classes_ready` and the WIP fields. So there is no
- * `useAutopilotState` here at all: the page would have had to fire one request
- * per project to learn what one request already told it.
+ * **`GET /autopilot/state` is not the cockpit's read.** It takes a required `?project_id=` and
+ * answers `{project_id, mode}` for one project. The roster with its governance counts is
+ * `GET /projects`, which already carries `mode`, `promotable`, `classes_ready` and the WIP
+ * fields, so there is no `useAutopilotState` (it would cost one request per project).
  */
 
 /* ----------------------------------------------------------------- shapes -- */
@@ -112,29 +107,23 @@ export interface ShadowVerdict {
 /**
  * The mode whose decisions count toward leaving shadow.
  *
- * `shadow::shadow_readiness` reads `WHERE runs.mode = 'shadow'` and nothing
- * else, because promotion out of shadow is earned by evidence gathered *in*
- * shadow: a `worktree`-mode decision was actually enforced, not a hypothetical
- * a human could still overrule. The scoreboard returns every mode, so the page
- * has to say which rows are the evidence and which are history.
+ * `shadow::shadow_readiness` reads `WHERE runs.mode = 'shadow'` and nothing else: a
+ * `worktree`-mode decision was actually enforced, not a hypothetical a human could still overrule.
+ * The scoreboard returns every mode, so the page has to say which rows are the evidence.
  */
 export const SHADOW_EVIDENCE_MODE = "shadow";
 
 /**
  * The shadow-exit bar, as the núcleo states it (`shadow.rs`).
  *
- * Mirrored here **to be shown, never to be applied.** The daemon's own comment
- * is explicit that the shell reads `classes_ready` and `promotable` off
- * `GET /projects` rather than recomputing them, so that the button a person
- * sees and the rule the product enforces cannot gate on different arithmetic.
+ * Mirrored here **to be shown, never to be applied.** The shell reads `classes_ready` and
+ * `promotable` off `GET /projects` rather than recomputing them, so the button a person sees and
+ * the rule the product enforces cannot gate on different arithmetic.
  *
- * There is a sharper reason than tidiness, and it is the one that makes
- * recomputing here actually *wrong*: the gate counts reviews and agreements
- * **distinct by `(tool_name, tool_input)`** (`AGREE_DISTINCT` in `shadow.rs`),
- * while the scoreboard counts every row. Ten reviews of the same command are
- * ten on this panel and one at the bar. So these two numbers are context for
- * reading a tally — "the bar is ten reviews at 95%" — and the panel says out
- * loud that the enforced count deduplicates.
+ * Recomputing here would be *wrong*: the gate counts reviews and agreements **distinct by
+ * `(tool_name, tool_input)`** (`AGREE_DISTINCT` in `shadow.rs`), while the scoreboard counts every
+ * row. Ten reviews of the same command are ten on this panel and one at the bar, so the panel
+ * says out loud that the enforced count deduplicates.
  */
 export const READINESS_MIN_REVIEWED = 10;
 export const READINESS_MIN_AGREE_PERCENT = 95;
@@ -144,13 +133,11 @@ export const READINESS_MIN_AGREE_PERCENT = 95;
 /**
  * The one key this file has to spell for itself.
  *
- * `keys.autopilot.shadowDecisions` is a bare prefix, and the route it stands
- * for takes a required `?project_id=` — two projects sharing one cache entry
- * would show one project's decisions under the other's name. The project is
- * appended *under* the declared prefix rather than beside it, so an
- * `invalidateQueries({ queryKey: keys.autopilot.shadowDecisions })` after a
- * verdict still reaches every project's list. `data/keys.ts` is not this
- * packet's to edit.
+ * `keys.autopilot.shadowDecisions` is a bare prefix, and the route takes a required
+ * `?project_id=` — two projects sharing one cache entry would show one project's decisions under
+ * the other's name. The project is appended *under* the prefix, so an
+ * `invalidateQueries({ queryKey: keys.autopilot.shadowDecisions })` after a verdict still reaches
+ * every project's list.
  */
 function shadowDecisionsKey(projectId: string) {
   return [...keys.autopilot.shadowDecisions, projectId] as const;
@@ -161,16 +148,12 @@ function shadowDecisionsKey(projectId: string) {
 /**
  * What the classifier has decided for one project, class by class.
  *
- * `POLL.queue` rather than `POLL.fast`: this only moves when a shadow run
- * records a decision or somebody reviews one, and both are events. `enabled`
- * because the route's `project_id` is required — asking without one is a 400,
- * so "no project chosen" must not become a failed request.
+ * `POLL.queue` rather than `POLL.fast`: this only moves when a shadow run records a decision or
+ * somebody reviews one. `enabled` because `project_id` is required — asking without one is a 400.
  *
- * **No `keepPreviousData`**, unlike the lists in `system.ts` and `fleet.ts`.
- * The project is part of the key, so carrying the previous answer across a
- * change of key would show one project's record under another project's name —
- * on the page where the reader is deciding whether that project may act on its
- * own. A blank half-second is the cheaper mistake.
+ * **No `keepPreviousData`**, unlike the lists in `system.ts` and `fleet.ts`: carrying the previous
+ * answer across a change of project would show one project's record under another's name, on the
+ * page where the reader decides whether that project may act on its own.
  */
 export function useScoreboard(projectId: string | null) {
   return useQuery({
@@ -184,10 +167,9 @@ export function useScoreboard(projectId: string | null) {
 /**
  * The decisions nobody has answered yet, for one project.
  *
- * `list_unreviewed` filters `human_verdict IS NULL`, so a row leaves this list
- * the moment a verdict lands — which is why the verdict mutation invalidates it
- * rather than trying to patch it. No `keepPreviousData`, for the reason given
- * on the scoreboard above.
+ * `list_unreviewed` filters `human_verdict IS NULL`, so a row leaves this list the moment a
+ * verdict lands; the verdict mutation invalidates it rather than patching. No `keepPreviousData`,
+ * for the reason on the scoreboard above.
  */
 export function useShadowDecisions(projectId: string | null) {
   return useQuery({
@@ -219,12 +201,10 @@ export function useScopedKills() {
 /**
  * Answer one shadow decision.
  *
- * **204, so there is no body** (`post_shadow_verdict`) — `void` is the honest
- * type, and `apiFetch` exempts 204 from its JSON parse. A verdict can also move
- * the project across the promotion bar, which is why the roster is invalidated
- * alongside the list: `promotable` is computed by the daemon on every roster
- * read, and the promote control must unlock on the same tick the last review
- * lands rather than three seconds later.
+ * **204, so there is no body** (`post_shadow_verdict`); `apiFetch` exempts 204 from its JSON
+ * parse. A verdict can also move the project across the promotion bar, so the roster is
+ * invalidated alongside the list: the promote control must unlock on the same tick the last review
+ * lands.
  */
 export function useSetShadowVerdict() {
   const queryClient = useQueryClient();
@@ -246,8 +226,8 @@ export function useSetShadowVerdict() {
 /* ------------------------------------------------------------- the judge -- */
 
 /**
- * Spec A D2: whether a model is asked about this project's tool calls. `observe` asks in
- * parallel and decides nothing; `enforce` lets it decide (D7). Photographed onto each run at
+ * Whether a model is asked about this project's tool calls. `observe` asks in
+ * parallel and decides nothing; `enforce` lets it decide. Photographed onto each run at
  * launch, so a change here reaches the project's NEXT runs.
  */
 export type JudgeMode = "off" | "observe" | "enforce";
@@ -258,7 +238,7 @@ export interface JudgeClassReadiness {
   agree: number;
 }
 
-/** D11, as the núcleo computes it — shown, never recomputed here, for `promotable`'s reason. */
+/** The readiness bar, as the núcleo computes it — shown, never recomputed here, for `promotable`'s reason. */
 export interface JudgeReadiness {
   reviewed: number;
   agree: number;
@@ -269,7 +249,7 @@ export interface JudgeReadiness {
 export interface JudgeStatus {
   project_id: string;
   judge: JudgeMode;
-  /** Review item G: why the project's `autopilot.yaml` cannot be read — the judge is without effect then. */
+  /** Why the project's `autopilot.yaml` cannot be read — the judge is without effect then. */
   rules_error: string | null;
   readiness: JudgeReadiness;
 }
@@ -295,8 +275,8 @@ export interface JudgeVerdict {
 }
 
 /**
- * Spec A D5, in the words the owner reads before turning `enforce` on. The risk is the spec's,
- * stated as plainly as the spec states it; the page shows it and does not soften it.
+ * The risk, in the words the owner reads before turning `enforce` on. The page shows it and does
+ * not soften it.
  */
 export const JUDGE_RESIDUAL_RISK =
   "A judge fooled by text the agent read can still approve a command that runs code the agent " +
@@ -416,8 +396,7 @@ export function useSetProjectJudge() {
 /* ------------------------------------------------------------ the resolver -- */
 
 /**
- * Spec B D11 (`<state_dir>/specs/2026-09-27-autopilot-juiz-resolve-bloqueios-design.md`), in the words
- * the owner reads BEFORE turning it on. The resolver sends TypeSafe what the judge alone never
+ * The resolver's opt-in warning, in the words the owner reads BEFORE turning it on. The resolver sends TypeSafe what the judge alone never
  * sends; the switch is an opt-in because of this sentence.
  */
 export const RESOLVE_DATA_WARNING =
@@ -429,7 +408,7 @@ export const RESOLVE_DATA_WARNING =
 export type ResolveEvent = "hard_deny" | "park" | "gate_failed";
 export type ResolveOutcome = "deny" | "warn" | "stop" | "park" | "explain" | "owner" | "correction";
 
-/** Spec B D3, as `Event::outcomes` in `core/src/judge/resolve.rs` lists them. */
+/** As `Event::outcomes` in `core/src/judge/resolve.rs` lists them. */
 const OUTCOMES: Record<ResolveEvent, ResolveOutcome[]> = {
   hard_deny: ["deny", "warn", "stop"],
   park: ["explain", "park", "stop"],
@@ -455,11 +434,11 @@ export function readOutcome(outcome: ResolveOutcome): string {
   return OUTCOME_WORDS[outcome];
 }
 
-/** Spec B D11's bar, as `RESOLVE_MIN_REVIEWED`/`RESOLVE_MIN_AGREE_PERCENT` in `judge/resolve_review.rs`. */
+/** The readiness bar, as `RESOLVE_MIN_REVIEWED`/`RESOLVE_MIN_AGREE_PERCENT` in `judge/resolve_review.rs`. */
 export const RESOLVE_MIN_REVIEWED = 10;
 export const RESOLVE_MIN_AGREE_PERCENT = 90;
 
-/** Spec B D11, as the núcleo computes it: shown, never recomputed here. */
+/** As the núcleo computes it: shown, never recomputed here. */
 export interface ResolveReadiness {
   reviewed: number;
   agree: number;
@@ -505,8 +484,8 @@ export interface Resolution {
 }
 
 /**
- * Spec B section 5, in the words the owner reads before letting the resolver decide: the four
- * risks as the spec states them, and the one line that never moves.
+ * The words the owner reads before letting the resolver decide: the four risks, and the one line
+ * that never moves.
  */
 export const RESOLVE_ENFORCE_RISK =
   "Letting the resolver decide accepts, for this project: a run may be told to carry on without " +
@@ -532,7 +511,7 @@ export function useJudgeResolutions(projectId: string | null) {
 /**
  * 204, once. Moves the readiness, so the status is invalidated beside the queue.
  *
- * Optimistic (#2): marking a review only files a note — it releases nothing and starts nothing — so the
+ * Optimistic: marking a review only files a note — it releases nothing and starts nothing — so the
  * row leaves the queue at once and comes back, with the caller's error note, if the daemon refuses.
  */
 export function useSetResolutionOutcome(projectId: string | null) {
@@ -597,17 +576,13 @@ export function useSetJudgeVerdict() {
 /**
  * Move a project between `off`, `shadow` and `active`.
  *
- * No optimistic write, and that is the whole point of this mutation: the daemon
- * checks the activation prerequisites and can answer **422 with an empty body**
- * (`activation_status` maps four different `ActivationError`s onto one bare
- * status). A mode drawn optimistically would have to be un-drawn, and the one
- * thing a person must never be unsure about is whether a project is acting on
- * its own.
+ * No optimistic write: the daemon checks the activation prerequisites and can answer **422 with an
+ * empty body** (`activation_status` maps four different `ActivationError`s onto one bare status),
+ * and a person must never be unsure whether a project is acting on its own.
  *
- * The refusal carries **no detail at all** — `client.ts` fills it from
- * `statusText`, so it arrives as the words "Unprocessable Entity". The page
- * therefore says the generic prerequisite sentence and offers the root input;
- * inventing a specific cause here would be a guess between four.
+ * The refusal carries **no detail** — `client.ts` fills it from `statusText` ("Unprocessable
+ * Entity"). The page therefore says the generic prerequisite sentence and offers the root input;
+ * a specific cause would be a guess between four.
  */
 export function useSetProjectMode() {
   const queryClient = useQueryClient();
@@ -628,15 +603,12 @@ export function useSetProjectMode() {
 /**
  * Engage or release one scope's brake.
  *
- * 204 again, so `void`. Optimistic, like the global switch and for the same
- * reason: engaging a brake is a stopping gesture and has to look like it took.
- * `cancelQueries` is what stops a 3-second tick already in flight from landing
- * after the optimistic write and putting the switch back.
+ * 204, so `void`. Optimistic, like the global switch: engaging a brake is a stopping gesture and
+ * has to look like it took. `cancelQueries` stops a tick already in flight from landing after the
+ * optimistic write and putting the switch back.
  *
- * A scope the daemon has never been told about is simply absent from the
- * listing, so the optimistic update has to be able to *add* a row rather than
- * only patch one — the first engagement of a scope is the common case, not the
- * edge one.
+ * A scope the daemon has never been told about is absent from the listing, so the optimistic
+ * update must be able to *add* a row, not only patch one.
  */
 export function useSetScopedKill() {
   const queryClient = useQueryClient();
@@ -697,10 +669,8 @@ export function scopeEngaged(rows: ScopedKill[] | undefined, type: string, id: s
 /**
  * What a classifier decision *would* have done, in a word.
  *
- * `pending_approval` is the one worth spelling out: it is neither an allow nor a
- * deny, it is the classifier declining to decide — and in shadow it is also the
- * evidence of restraint that `promotable` requires at least one ready class to
- * be made of.
+ * `pending_approval` is neither an allow nor a deny: it is the classifier declining to decide,
+ * and in shadow the evidence of restraint that `promotable` requires.
  */
 export function readShadowDecision(decision: string): string {
   switch (decision.trim()) {

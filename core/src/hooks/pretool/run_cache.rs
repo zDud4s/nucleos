@@ -1,11 +1,9 @@
-//! A short-lived, per-run cache of what PreToolUse reads about the run it decides for (spec
-//! `2026-11-09-arvores-autonomia-design` F2: "~10 SELECTs per tool call").
+//! A short-lived, per-run cache of what PreToolUse reads about the run it decides for.
 //!
-//! One joined read of the run row, its tree node and the job's `requested` flag replaces what the
-//! hook used to ask four times per call (the mode lookup, the node verdict twice, the project of the
-//! output filter, the job of the unrecognized-tool policy). A warm `Read` then costs the hook two
-//! statements: the ticket-notice look (`take_run_notices`) and the shadow-decision INSERT; the
-//! heartbeat is throttled on its own.
+//! One joined read of the run row, its tree node and the job's `requested` flag serves the mode
+//! lookup, the node verdict, the output filter's project and the unrecognized-tool policy. A warm
+//! `Read` then costs the hook two statements: the ticket-notice look (`take_run_notices`) and the
+//! shadow-decision INSERT; the heartbeat is throttled on its own.
 //!
 //! **What is cached, and for how long.** Only what a run's own row fixes: `cwd`, `mode`, `project_id`,
 //! the judge snapshots, `job_id`, the node binding and whether the job was asked for. Two columns do
@@ -78,7 +76,7 @@ static CACHE: LazyLock<Mutex<HashMap<Key, Entry>>> = LazyLock::new(Mutex::defaul
 
 #[cfg(test)]
 thread_local! {
-    /// Zero outside the cache's own tests, so every other test reads fresh exactly as before.
+    /// Zero outside the cache's own tests, so every other test reads fresh.
     static TEST_TTL: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
     /// How many joined reads this thread's calls have made.
     static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

@@ -19,7 +19,7 @@ import { EMPTY, PRESSURE_KEY, series, stuckCount, type PipelineKey } from "./car
 import { NO_DATA, clauses, distLine, humanSeconds, percentOr } from "./format";
 
 /**
- * The detail panel of each pipeline card (spec §8): the one chart, the short lists, and the figures
+ * The detail panel of each pipeline card: the one chart, the short lists, and the figures
  * the card has no room for. One function per block, each taking the block already narrowed; a block
  * that is `{error}` gets the same sentence from `pipelinePanel` and nothing else.
  *

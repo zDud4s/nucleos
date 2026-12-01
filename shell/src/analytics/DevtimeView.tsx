@@ -15,7 +15,7 @@ import { duration, precisionText } from "./devtime-series";
 import { Card, unreachable } from "./sections";
 
 /**
- * The devtime route (spec 2026-10-04-devtime-design): five views over the same window and project.
+ * The devtime route: five views over the same window and project.
  * Descriptive only: no view ranks models, and a table that has no data says so.
  */
 
@@ -31,7 +31,7 @@ const VIEWS: { value: DevtimeViewName; label: string }[] = [
 
 const minutes = (ms: number) => duration(ms, humanMinutes);
 
-/** What each lever asks the owner to change (spec §5). */
+/** What each lever asks the owner to change. */
 const FIXES: Record<string, string> = {
   model: "Try a different model or effort for this kind of work.",
   spec: "Tighten the spec before the work starts.",

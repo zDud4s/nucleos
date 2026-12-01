@@ -1,25 +1,17 @@
 /**
  * Where a hands-free conversation is, and what each thing that happens to it means.
  *
- * **Why this is here and not in `shell/src-tauri/src/voice.rs`.** That file holds the dictation
- * pillar's pure decisions, and by its own header that is where "every subtle decision" belongs — so
- * this is the first place a reader will look for the rule below, and not finding it is a cost paid
- * deliberately.
+ * **Why this is here and not in `shell/src-tauri/src/voice.rs`.** Barge-in: cutting in while the
+ * agent talks is the whole point of a hands-free mode, and stopping the audio has to feel instant.
+ * Every event that drives this machine and every action it produces lives in the webview, so
+ * deciding in the other process would add an IPC round trip between hearing the person and
+ * stopping the sound. `audio.ts` draws the same boundary: whoever holds the samples decides.
  *
- * The reason is barge-in. Cutting in while the agent is talking is not an error path here; it is the
- * whole point of a hands-free mode, and stopping the audio has to feel instant. The events that drive
- * this machine (speech started, speech ended, the answer ran out) all originate in the webview, and
- * every action it produces (open the microphone, stop the playback) is carried out in the webview —
- * so putting the decision in the other process would mean an IPC round trip, JSON-serialised, between
- * hearing the person start talking and stopping the sound that is talking over them. `audio.ts`
- * records the same boundary for the same reason: whoever holds the samples should be the one deciding
- * about them.
+ * What stays in Rust is the hotkey, because a global chord needs the desktop session. It arrives
+ * here as one `toggled` event.
  *
- * What DOES stay in Rust is the hotkey, because a global chord needs the desktop session. It arrives
- * here as one `toggled` event and nothing else.
- *
- * The machine is total: every phase answers every event. A hands-free mode that can reach a state
- * where a key press does nothing is a mode that traps somebody with an open microphone.
+ * The machine is total: every phase answers every event. A phase where a key press does nothing
+ * would trap somebody with an open microphone.
  */
 
 export type ConversationPhase =
@@ -80,8 +72,7 @@ export interface Transition {
  * 2. **Speech starting while the agent talks is barge-in, not noise.** It stops the playback in the
  *    same transition that starts recording — one decision, so there is no window in which the answer
  *    is still audible and the person is already being recorded over it.
- * 3. **Speech starting while the agent THINKS is ignored.** Reversed by the owner on 2026-10-18:
- *    it used to be recorded and queued behind the turn in flight (`send_or_queue`), and in use that
+ * 3. **Speech starting while the agent THINKS is ignored.** Queuing it behind the turn in flight
  *    answered a sentence the person had already moved past. Barge-in starts once the answer plays.
  * 4. **One turn at a time.** Sending a new turn abandons whatever answer was still arriving. That is
  *    what somebody who interrupts means, and tracking two would mean deciding which one gets the

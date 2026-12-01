@@ -35,8 +35,7 @@ impl Drop for StopOnDrop {
 }
 
 /// Applies `task_*` lines to the chat's task rows while the turn is still streaming, reading the
-/// transcript the runner mirrors. Before this a notification that arrived mid-turn only landed at
-/// `record_turn` at the turn's end, so AgentMap showed a finished subagent as working.
+/// transcript the runner mirrors, so a mid-turn notification does not wait for `record_turn`.
 pub(super) fn follow_task_events(
     pool: SqlitePool,
     chat_id: String,

@@ -1,7 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 
 /**
- * Route prefetch registry (#7).
+ * Route prefetch registry.
  *
  * Two kinds of warm-up per route path, both run once on the first hover/focus of a link to it:
  *  - a route *loader* (the lazy chunk import), registered by `router.tsx`'s `lazyPage`;

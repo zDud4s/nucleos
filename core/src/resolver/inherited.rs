@@ -2,8 +2,8 @@
 //!
 //! A resolution is a merge of two branches. When a step is already red on one of them (a clippy lint
 //! in code the resolution never touched, a repo invariant that only trips on the sum of both parents)
-//! the resolution's gate is red through no fault of the agent, and three such refusals used to hand
-//! every conflict to the owner. So a failed gate on a resolution is excused when the steps it failed
+//! the resolution's gate is red through no fault of the agent, and refusing it would hand
+//! every such conflict to the owner. So a failed gate on a resolution is excused when the steps it failed
 //! are a subset of the steps its parents fail. A step red on neither parent still refuses.
 //!
 //! Each parent's failing steps come from a stored `verify_runs` row for that sha when there is one,

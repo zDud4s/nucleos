@@ -15,14 +15,10 @@ import (
 	"nucleosbrowser/profile"
 )
 
-// Spec §9.5, which until now was a paragraph with no caller.
+// The first-run Chromium download, driven from `launch.Install.Download` (fetch, verify against the
+// pinned digest, extract).
 //
-// `launch.Install.Download` has existed since step C, fetches, verifies against the pinned digest and
-// extracts — and nothing in production ever called it, because nothing constructed a `Pin` and there
-// was no HTTP `Fetcher`. So the pillar's first run needed a person to put a browser on disk by hand,
-// which is not what §9.5 says and not what anybody would have discovered until they tried it.
-//
-// The four things §9.5 asks for, and where each one is:
+// What it guarantees, and where each one is:
 //
 //   - **On activation, never at install or build time.** This runs when the sidecar starts, and the
 //     daemon only starts the sidecar when the pillar is enabled.
@@ -45,9 +41,8 @@ type deferrable interface {
 // deferredDriver answers with a named refusal until the pinned Chromium arrives, then answers as the
 // pool. One value that is handed to `serve` once and changes underneath it.
 //
-// The alternative — restarting the process when the download finishes — was rejected: the daemon
-// supervises this process and a self-restart during a supervised backoff is two restart policies
-// fighting over one process (spec §9.1).
+// It does not restart the process when the download finishes: the daemon supervises this process and
+// a self-restart during a supervised backoff is two restart policies fighting over one process.
 type deferredDriver struct {
 	mu     sync.RWMutex
 	inner  deferrable
@@ -133,9 +128,8 @@ func notInstalled(install launch.Install, detail string) error {
 
 // fetchUntilInstalled downloads the pinned Chromium, retrying for as long as the process lives.
 //
-// Forever, and bounded only by the delay. A ceiling on attempts would mean a machine that was offline
-// for an afternoon needs somebody to notice and restart the sidecar — and the thing that would tell
-// them is the health readout they are not looking at, because the pillar is off.
+// Forever, bounded only by the delay: a ceiling on attempts would mean a machine that was offline for
+// an afternoon needs somebody to notice and restart the sidecar.
 func fetchUntilInstalled(ctx context.Context, install launch.Install, deferred *deferredDriver, ready func() (deferrable, func(), error)) {
 	if install.Pin.URL == "" {
 		// No pin for this platform. Not worth a retry loop: no amount of waiting produces a URL.
