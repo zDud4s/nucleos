@@ -53,7 +53,7 @@ pub const EXAM_WAIT_MAX_DAYS: i64 = 180;
 pub const REAL_USE_RECUR: i64 = 2;
 
 /// The protocol version stamped on every result row the current binary writes. A row below it, or
-/// without one (an older binary), is not evidence. The literal 2 in migrations 0359/0360 is this
+/// without one (an older binary), is not evidence. The literal 2 in migrations 0360/0361 is this
 /// value; a test keeps them equal.
 pub const EXAM_PROTOCOL_VERSION: i64 = 2;
 

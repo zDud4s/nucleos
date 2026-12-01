@@ -1,6 +1,6 @@
 //! Causal restoration of exam tasks that were retired on invalid results alone.
 //!
-//! The rule lives in ONE place, the data-only migration 0360, and this function runs that very text,
+//! The rule lives in ONE place, the data-only migration 0361, and this function runs that very text,
 //! so the migration and a later re-run cannot drift apart. A task is restored only when it was
 //! retired as `non_discriminating`, has no valid result, and its results up to the retirement time
 //! alone satisfied the retirement rule. `broken_key`, hand-retired and any other task stay retired.
@@ -10,7 +10,7 @@
 use sqlx::SqlitePool;
 
 const RESTORE_SQL: &str =
-    include_str!("../../../migrations/0360_restore_wrongly_retired_exam_tasks.sql");
+    include_str!("../../../migrations/0361_restore_wrongly_retired_exam_tasks.sql");
 
 /// Restores the wrongly retired tasks (idempotent: a task is restored at most once). Returns how
 /// many tasks this call put back in the bank.

@@ -111,7 +111,7 @@ async fn review_pool(n: i64) -> sqlx::SqlitePool {
     pool
 }
 
-/// The production state, through migration 0359 only: knowledge 247/248 in trial, tasks 15-19
+/// The production state, through migration 0360 only: knowledge 247/248 in trial, tasks 15-19
 /// retired `non_discriminating` on 20 old rows, a `broken_key` task (20), a `non_discriminating`
 /// task that also has a VALID result (21), a live task (22) and a hand-retired task (23).
 async fn seed_scenario(pool: &sqlx::SqlitePool) {
@@ -195,7 +195,7 @@ async fn migration_stamps_old_rows_invalid_and_restores_the_wrongly_retired_task
     }
     assert_eq!(valid_count(&pool, 247).await, 0);
 
-    // 0360 already restored the causal ones; the broken_key and the hand-retired stay retired.
+    // 0361 already restored the causal ones; the broken_key and the hand-retired stay retired.
     assert_eq!(
         live_tasks(&pool, "review").await.unwrap(),
         vec![15, 16, 17, 18, 19]
@@ -319,7 +319,7 @@ async fn the_sql_literals_match_the_exam_constants() {
     let restore = crate::area::exam::restore::restore_sql();
     assert!(restore.contains(&format!("protocol_version >= {EXAM_PROTOCOL_VERSION}")));
     assert!(restore.contains(&format!(") >= {NON_DISCRIMINATING_MIN_RESULTS}")));
-    let migration = include_str!("../../../../migrations/0359_exam_result_validity.sql");
+    let migration = include_str!("../../../../migrations/0360_exam_result_validity.sql");
     assert!(migration.contains(&format!("protocol_version >= {EXAM_PROTOCOL_VERSION}")));
 }
 
