@@ -50,7 +50,8 @@ impl AgentText for RunsAgentText {
         contract: &str,
     ) -> Result<String, AgentRunError> {
         use crate::agents::launch::{Pins, resolve_agent_launch};
-        use crate::execution::runs::{CreateRunError, create_run_inner};
+        use crate::execution::job::node_launch;
+        use crate::execution::runs::{CreateRunError, create_run_routed};
 
         let prefix = format!("{package}@");
         let agents = crate::agent::list(&self.state.pool).await.map_err(|e| {
@@ -73,16 +74,27 @@ impl AgentText for RunsAgentText {
             task,
             "",
             Some(contract),
+            None,
         )
         .await
         .map_err(|e| AgentRunError::Failed(e.to_string()))?;
-        let run_id = match create_run_inner(
+        // The agent's pin, runners, tool policy and tools reach the run, not just its prompt.
+        let tool_policy = launch.tool_policy;
+        let builtin_tools = launch.builtin_tools.clone();
+        let prompt = launch.prompt.clone();
+        let route = node_launch(launch, None, "area")
+            .map_err(|e| AgentRunError::Failed(e.reason().to_string()))?
+            .route();
+        let run_id = match create_run_routed(
             &self.state,
-            launch.prompt,
+            prompt,
             None,
             None,
             self.mode,
             false,
+            route,
+            tool_policy,
+            builtin_tools,
         )
         .await
         {

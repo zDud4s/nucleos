@@ -84,6 +84,8 @@ async fn create_run_inner_with_mcp_box(
             tree_leaf: false,
             launch: None,
             phase: None,
+            briefing: true,
+            builtin_tools: Vec::new(),
         },
         None,
         worktree_mcp_box,
@@ -241,6 +243,12 @@ pub(super) struct NewRun<'a> {
     /// The phase the run is born with (already validated by the caller), written in the INSERT so
     /// the hook gate never sees the row without it.
     pub(super) phase: Option<String>,
+    /// Whether a standalone run is given the machine briefing (`brief::for_prompt`). Off for a
+    /// measured run, whose prompt must be exactly what its caller composed.
+    pub(super) briefing: bool,
+    /// Built-in tools granted to the run beyond its box's base set, recorded as its loadout when no
+    /// node or item loadout exists.
+    pub(super) builtin_tools: Vec<String>,
 }
 
 impl NewRun<'static> {
@@ -273,6 +281,8 @@ impl NewRun<'static> {
             tree_leaf: false,
             launch: None,
             phase: None,
+            briefing: true,
+            builtin_tools: Vec::new(),
         }
     }
 }
@@ -312,8 +322,53 @@ pub async fn create_no_tools_run(
             tree_leaf: false,
             launch: None,
             phase: None,
+            briefing: true,
+            builtin_tools: Vec::new(),
         },
         Some(crate::execution::runner::ToolPolicy::None),
+        false,
+    )
+    .await
+}
+
+/// Starts a standalone `real` run on an engine route chosen by the caller, with the tool policy and
+/// built-in tool grants of the agent it runs, and WITHOUT the machine briefing. For callers that
+/// measure a prompt (the area exam) or run a catalog agent whose launch was already resolved: the
+/// route is carried as given (`NodeLaunchRoute`), so no router choice or account substitution
+/// replaces it, and the prompt is delivered exactly as composed.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_run_routed(
+    state: &AppState,
+    prompt: String,
+    project_id: Option<String>,
+    cwd: Option<String>,
+    mode: &str,
+    steerable: bool,
+    route: NodeLaunchRoute,
+    tool_policy: crate::execution::runner::ToolPolicy,
+    builtin_tools: Vec<String>,
+) -> Result<i64, CreateRunError> {
+    create_run_with_policy(
+        state,
+        NewRun {
+            prompt,
+            project_id,
+            cwd,
+            mode,
+            steerable,
+            provisioning: None,
+            permission_mode: None,
+            account_choice: None,
+            resume_session_id: None,
+            schema_diet: Vec::new(),
+            tree_root_id: None,
+            tree_leaf: false,
+            launch: Some(route),
+            phase: None,
+            briefing: false,
+            builtin_tools,
+        },
+        Some(tool_policy),
         false,
     )
     .await
@@ -353,6 +408,8 @@ async fn create_run_with_policy(
         tree_leaf,
         launch: requested_launch,
         phase,
+        briefing: with_briefing,
+        builtin_tools,
     } = run;
     // The route a provisioned run carries wins over the one a standalone request asked for.
     let launch = provisioning
@@ -918,7 +975,8 @@ async fn create_run_with_policy(
     // Read here rather than in `spawn_run`: provisioned job nodes are already briefed, and that
     // lower seam also launches handoff successors and approval resumes. Appended to the prompt so
     // Codex can receive it; triage and provisioned runs stay untouched.
-    let prompt = if standalone && mode != crate::integrations::email::TRIAGE_MODE {
+    let prompt = if standalone && with_briefing && mode != crate::integrations::email::TRIAGE_MODE
+    {
         let context = crate::knowledge::Context::for_project(project_id.as_deref());
         match crate::brief::for_prompt(&state.pool, &context, &prompt, "run").await {
             Some(briefing) => {
@@ -946,6 +1004,14 @@ async fn create_run_with_policy(
         && let Err(error) = crate::loadout::record(&state.pool, id, run_tools).await
     {
         tracing::warn!(run_id = id, %error, "could not record a run's loadout");
+    }
+    // A caller-granted built-in set (a routed agent run) has no node or item loadout to carry it.
+    if run_tools.is_none() && !builtin_tools.is_empty() {
+        let mut granted = crate::loadout::RunTools::default();
+        crate::loadout::grant_builtins(&mut granted, &builtin_tools);
+        if let Err(error) = crate::loadout::record(&state.pool, id, &granted).await {
+            tracing::warn!(run_id = id, %error, "could not record a run's built-in grants");
+        }
     }
     let job_mcp = if worktree_mcp_box {
         JobNodeMcp::for_worktree_box(id, spawn_cwd.as_deref())

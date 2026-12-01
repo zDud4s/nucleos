@@ -63,6 +63,7 @@ mod views;
 
 use self::account_limit::*;
 pub use self::agent_launcher::CatalogAgentLauncher;
+pub(crate) use self::agent_launcher::node_launch;
 use self::brakes::*;
 pub use self::decide::*;
 pub use self::decide::{Halt, batch_over, failed_ending_of, never_lands, queue_halt};
