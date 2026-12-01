@@ -3,7 +3,10 @@
 
 use sqlx::SqlitePool;
 
-use super::{CodeExec, EXAM_K, Scored, TaskKind, live_tasks, retire_task, score_task};
+use super::{
+    CodeExec, EXAM_K, EXAM_PROTOCOL_VERSION, Scored, TaskKind, live_tasks, retire_task, score_task,
+    valid_result_sql,
+};
 use crate::area::{AREA_PRINCIPLE_CHARS, AREA_TRIAL_CAP};
 use crate::state::AppState;
 
@@ -133,10 +136,12 @@ pub async fn in_flight(pool: &SqlitePool, area: &str) -> sqlx::Result<Vec<i64>> 
 
 /// The round `run_round` works on: the newest one while it holds fewer than `2 x k` rows, else the next.
 async fn current_round(pool: &SqlitePool, knowledge_id: i64, k: usize) -> sqlx::Result<i64> {
-    let newest: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT round, COUNT(*) FROM area_exam_results WHERE knowledge_id = ?
-         GROUP BY round ORDER BY round DESC LIMIT 1",
-    )
+    // Only valid rows count: invalidated rows are history, so the round numbering restarts logically.
+    let newest: Option<(i64, i64)> = sqlx::query_as(concat!(
+        "SELECT round, COUNT(*) FROM area_exam_results WHERE knowledge_id = ? AND ",
+        valid_result_sql!(),
+        " GROUP BY round ORDER BY round DESC LIMIT 1"
+    ))
     .bind(knowledge_id)
     .fetch_optional(pool)
     .await?;
@@ -157,20 +162,22 @@ pub async fn sample_tasks(
     k: usize,
 ) -> sqlx::Result<Vec<i64>> {
     let round = current_round(pool, knowledge_id, k).await?;
-    let ordered: Vec<i64> = sqlx::query_scalar(
+    let ordered: Vec<i64> = sqlx::query_scalar(concat!(
         "SELECT t.id FROM area_exam_tasks t
-         LEFT JOIN area_exam_results r ON r.task_id = t.id AND r.round < ?
-         WHERE t.area = ? AND t.retired_at IS NULL
+         LEFT JOIN area_exam_results r ON r.task_id = t.id AND r.round < ? AND ",
+        valid_result_sql!("r"),
+        " WHERE t.area = ? AND t.retired_at IS NULL
          GROUP BY t.id
-         ORDER BY COUNT(r.id) ASC, t.id ASC",
-    )
+         ORDER BY COUNT(r.id) ASC, t.id ASC"
+    ))
     .bind(round)
     .bind(area)
     .fetch_all(pool)
     .await?;
-    let seen: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT task_id FROM area_exam_results WHERE knowledge_id = ? AND round < ?",
-    )
+    let seen: Vec<i64> = sqlx::query_scalar(concat!(
+        "SELECT DISTINCT task_id FROM area_exam_results WHERE knowledge_id = ? AND round < ? AND ",
+        valid_result_sql!()
+    ))
     .bind(knowledge_id)
     .bind(round)
     .fetch_all(pool)
@@ -225,9 +232,10 @@ pub async fn run_round(
 
     let round = current_round(pool, knowledge_id, EXAM_K).await?;
     // A resumed round keeps the tasks that already have rows and fills up to k from the same order.
-    let mut tasks: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT task_id FROM area_exam_results WHERE knowledge_id = ? AND round = ?",
-    )
+    let mut tasks: Vec<i64> = sqlx::query_scalar(concat!(
+        "SELECT DISTINCT task_id FROM area_exam_results WHERE knowledge_id = ? AND round = ? AND ",
+        valid_result_sql!()
+    ))
     .bind(knowledge_id)
     .bind(round)
     .fetch_all(pool)
@@ -274,10 +282,11 @@ pub async fn run_round(
             )));
         };
         for (condition, with) in [("with", true), ("without", false)] {
-            let done: Option<i64> = sqlx::query_scalar(
+            let done: Option<i64> = sqlx::query_scalar(concat!(
                 "SELECT id FROM area_exam_results
-                 WHERE knowledge_id = ? AND task_id = ? AND round = ? AND condition = ?",
-            )
+                 WHERE knowledge_id = ? AND task_id = ? AND round = ? AND condition = ? AND ",
+                valid_result_sql!()
+            ))
             .bind(knowledge_id)
             .bind(task_id)
             .bind(round)
@@ -300,8 +309,9 @@ pub async fn run_round(
             };
             sqlx::query(
                 "INSERT INTO area_exam_results
-                   (knowledge_id, task_id, round, condition, score, run_id, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   (knowledge_id, task_id, round, condition, score, run_id, created_at,
+                    protocol_version)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(knowledge_id)
             .bind(task_id)
@@ -310,6 +320,7 @@ pub async fn run_round(
             .bind(score)
             .bind(output.run_id)
             .bind(chrono::Utc::now().to_rfc3339())
+            .bind(EXAM_PROTOCOL_VERSION)
             .execute(pool)
             .await?;
         }
