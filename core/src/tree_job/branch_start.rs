@@ -128,14 +128,14 @@ fn node_refusal(error: NodeError) -> Refusal {
     refuse(error.status_code(), error.to_string())
 }
 
-/// Whether admission reasons are all transient: a slot or the disk frees up by itself, the cap on
-/// live branches lifts only when a branch ends (and is named `max_live_branches`).
+/// Whether admission reasons are all transient: a slot, the disk or a project-wide cap
+/// (`max_live_leaves`, `max_live_branches_global`) frees up by itself. The tree's own cap on live
+/// branches is not a wait; the colon tells `max_live_branches:` from the global one.
 fn reasons_are_waitable(reasons: &[String]) -> bool {
     !reasons.is_empty()
-        && !reasons.iter().any(|reason| {
-            reason.starts_with("max_live_branches")
-                || reason.starts_with(super::budget::LEAF_LIMIT_REASON)
-        })
+        && !reasons
+            .iter()
+            .any(|reason| reason.starts_with("max_live_branches:"))
 }
 
 /// A 409 from the open route that is an admission refusal (it carries `reasons`) and transient.
@@ -1170,6 +1170,18 @@ mod tests {
         assert!(open_refusal_is_waitable(StatusCode::CONFLICT, &slot));
         let capped = json!({"reasons": ["max_live_branches: 4 branches are live, the limit is 4"]});
         assert!(!open_refusal_is_waitable(StatusCode::CONFLICT, &capped));
+        // The project-wide caps free a place when any leaf ends; the first one's name starts with
+        // the per-tree cap's.
+        for reason in [
+            "max_live_branches_global: 4 leaves are live in the project, the limit is 4",
+            "max_live_leaves: 4 leaves are live across the project's trees, the limit is 4",
+        ] {
+            let full = json!({ "reasons": [reason] });
+            assert!(
+                open_refusal_is_waitable(StatusCode::CONFLICT, &full),
+                "{reason}"
+            );
+        }
         // Not an admission refusal (no reasons), or not a conflict: never queued.
         assert!(!open_refusal_is_waitable(
             StatusCode::CONFLICT,
@@ -1685,6 +1697,91 @@ mod tests {
         );
         assert!(!job.manifest.extra.contains_key("pending_starts"));
         assert_eq!(count(&state, "decisions").await, 0);
+    }
+
+    /// Fills a project-wide cap with `fillers` building branches, starts one more and checks that
+    /// it is queued, kept while the cap is full and started once the fillers end.
+    async fn a_full_project_cap_queues_the_start(caps: &str, cap: &str, fillers: &[&str]) {
+        let (state, app, caller, repo) = tree().await;
+        std::fs::write(
+            repo.path.join(".nucleos/workflow/speed.yaml"),
+            format!("tree:\n  floor_gb: 0\n{caps}"),
+        )
+        .unwrap();
+        let mut job = job_of(&state).await;
+        for name in fillers {
+            let mut filler = crate::tree_job::model::Branch::new(name, &[], "core", None);
+            filler.state = "building".to_owned();
+            job.manifest.branches.insert((*name).to_owned(), filler);
+        }
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        let nodes = count(&state, "work_nodes").await;
+
+        let (status, queued) = post(
+            &app,
+            &uri(),
+            code_body(&caller, "late", "Build late", &["late/**"]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{queued:?}");
+        assert_eq!(queued["queued"], true, "{queued:?}");
+        assert_eq!(queued["pending"], true, "{queued:?}");
+        assert!(
+            queued["reason"].as_str().unwrap().contains(cap),
+            "{queued:?}"
+        );
+        assert_eq!(count(&state, "work_nodes").await, nodes);
+
+        // Still full: the record stays and no start is announced.
+        let feed = count(&state, "feed").await;
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+        let mut job = job_of(&state).await;
+        assert!(job.manifest.extra["pending_starts"]["late"].is_object());
+        assert!(!job.manifest.branches.contains_key("late"));
+        assert_eq!(count(&state, "feed").await, feed);
+
+        // The leaves end: the replay starts the branch.
+        for name in fillers {
+            job.manifest.branches.get_mut(*name).unwrap().state = "merged".to_owned();
+        }
+        crate::tree_job::store::update(&state.pool, &job)
+            .await
+            .unwrap();
+        crate::tree_job::pending_start::retry_pending_starts(&state, TREE)
+            .await
+            .unwrap();
+        let job = job_of(&state).await;
+        assert!(
+            job.manifest.branches.contains_key("late"),
+            "{:?}",
+            job.manifest.branches.keys()
+        );
+        assert!(!job.manifest.extra.contains_key("pending_starts"));
+    }
+
+    #[tokio::test]
+    async fn a_full_global_branch_cap_queues_the_start_until_a_leaf_ends() {
+        a_full_project_cap_queues_the_start(
+            "  max_live_branches: 12\n  max_live_branches_global: 1\n  max_live_leaves: 12\n",
+            "max_live_branches_global",
+            &["filler"],
+        )
+        .await;
+    }
+
+    /// The root branch, opened by the replay, counts against this cap: hence two fillers.
+    #[tokio::test]
+    async fn a_full_leaf_limit_queues_the_start_until_leaves_end() {
+        a_full_project_cap_queues_the_start(
+            "  max_live_branches: 12\n  max_live_branches_global: 12\n  max_live_leaves: 2\n",
+            "max_live_leaves",
+            &["filler-a", "filler-b"],
+        )
+        .await;
     }
 
     /// Sets the tree's budget row, keyed on its root node id, as `PUT /trees/{id}/budget` does.
