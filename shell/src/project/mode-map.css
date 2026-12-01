@@ -1,8 +1,8 @@
 /**
  * The Map tab (`ModeMap.tsx`): atlas, canvas, layers, waiting lines, read-a-spec row.
  *
- * Moved out of `workspace.css` unchanged. Every rule is scoped to this tab's own `ws-` classes;
- * the shared frame, card and row primitives stay in `pages/workspace.css`.
+ * Every rule is scoped to this tab's own `ws-` classes; the shared frame, card and row primitives
+ * stay in `pages/workspace.css`.
  */
 
 /* An empty block that says what it would take, with the way to start at its trailing edge. */
