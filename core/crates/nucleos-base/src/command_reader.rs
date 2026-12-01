@@ -509,11 +509,38 @@ fn blind_walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> 
     let bytes = command.as_bytes();
     let mut segments = Vec::new();
     let (mut start, mut index) = (0, 0);
+    // A string that opens at the start of a word (`rg -n "a|b" f`) is one argument, so a separator
+    // inside it is text. A quote in the middle of a word opens nothing here, and a string left
+    // unclosed is not trusted: both read as before, splitting at every separator, which is the safe
+    // direction. Backtick lines never reach this walk (`read` refuses them).
+    let mut quote: Option<u8> = None;
+    let unclosed = quote_left_open(bytes);
     while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(open) = quote {
+            if byte == open {
+                quote = None;
+                index += 1;
+                continue;
+            }
+            // Only a `|` is text inside a string; `;`, `&`, newlines and parens still split, so a
+            // quoted `a; git add b` keeps reading as a `git add` (the fail-closed side).
+            if byte == b'|' {
+                index += 1;
+                continue;
+            }
+        } else if !unclosed
+            && (byte == b'"' || byte == b'\'')
+            && (index == 0 || bytes[index - 1].is_ascii_whitespace())
+        {
+            quote = Some(byte);
+            index += 1;
+            continue;
+        }
         // Separators are ASCII, and every cut lands on one or just after one, so the slices below
         // are always on a character boundary. A UTF-8 continuation byte is >= 0x80 and falls
         // through to the step at the bottom.
-        let width = match bytes[index] {
+        let width = match byte {
             b'&' => {
                 if index > 0 && bytes[index - 1] == b'>' {
                     index += 1;
@@ -548,6 +575,25 @@ fn blind_walk(command: &str, policy: Policy) -> Result<Vec<&str>, &'static str> 
     }
     push_segment(&mut segments, &command[start..]);
     Ok(segments)
+}
+
+/// PURE: whether the same word-start quote scan as `blind_walk` ends inside a string.
+fn quote_left_open(bytes: &[u8]) -> bool {
+    let mut quote: Option<u8> = None;
+    for (index, &byte) in bytes.iter().enumerate() {
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None => {
+                if (byte == b'"' || byte == b'\'')
+                    && (index == 0 || bytes[index - 1].is_ascii_whitespace())
+                {
+                    quote = Some(byte);
+                }
+            }
+        }
+    }
+    quote.is_some()
 }
 
 /// PURE: the loader variable this line assigns, lowercased, or `None`.
@@ -731,6 +777,31 @@ fn heredoc_opened_at(rest: &str) -> Option<(&str, bool, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `|` inside a string that opens a PowerShell word is text; an open string or a quote in the
+    /// middle of a word keeps the old split at every separator. The last two lines have an odd number
+    /// of quotes, so `read` refuses them before the walk: only `segments` shows how they split.
+    #[test]
+    fn powershell_keeps_a_quoted_pipe_in_one_segment() {
+        assert_eq!(
+            read(r#"rg -n "A|B" f.rs"#, Shell::PowerShell),
+            Reading::Sequence(vec![r#"rg -n "A|B" f.rs"#])
+        );
+        for command in [r#"rg -n "A|B f.rs"#, "echo don't | ls 'x'"] {
+            assert!(
+                matches!(read(command, Shell::PowerShell), Reading::Unreadable(_)),
+                "{command} should not be readable"
+            );
+        }
+        assert_eq!(
+            segments(r#"rg -n "A|B f.rs"#, Shell::PowerShell),
+            vec![r#"rg -n "A"#, r#"B f.rs"#]
+        );
+        assert_eq!(
+            segments("echo don't | ls 'x'", Shell::PowerShell),
+            vec!["echo don't", "ls 'x'"]
+        );
+    }
 
     fn posix(command: &str) -> Reading<'_> {
         read(command, Shell::Posix)

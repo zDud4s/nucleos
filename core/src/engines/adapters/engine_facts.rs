@@ -138,7 +138,10 @@ pub fn engine_reason(engine: &str, reason: &str) -> String {
             "read with Read/Grep/Glob",
             "read with `Get-Content`/`Select-String`",
         )
-        .replace("change files with Edit/Write", "change files with `apply_patch`")
+        .replace(
+            "change files with Edit/Write",
+            "change files with `apply_patch`",
+        )
         .replace(
             "edit files with the Edit or Write tool",
             "edit files with `apply_patch`",
@@ -206,7 +209,10 @@ mod tests {
             Some("Get-Content -Raw .agents/skills/orchestrate-node/SKILL.md")
         );
         let variant = r#"powershell -NoLogo -NonInteractive -ExecutionPolicy Bypass -c "ls""#;
-        assert_eq!(unwrapped_shell_command("codex", variant, true).as_deref(), Some("ls"));
+        assert_eq!(
+            unwrapped_shell_command("codex", variant, true).as_deref(),
+            Some("ls")
+        );
         assert_eq!(
             unwrapped_shell_command("codex", "pwsh -Command 'echo ''hi'''", true).as_deref(),
             Some("echo 'hi'")
@@ -218,9 +224,18 @@ mod tests {
         let plain = "pwsh -NoProfile -Command 'ls'";
         assert_eq!(unwrapped_shell_command("claude", plain, true), None);
         assert_eq!(unwrapped_shell_command("codex", plain, false), None);
-        assert_eq!(unwrapped_shell_command("codex", "pwsh -EncodedCommand abc", true), None);
-        assert_eq!(unwrapped_shell_command("codex", "pwsh -File x.ps1", true), None);
-        assert_eq!(unwrapped_shell_command("codex", "pwsh -Command 'a' extra", true), None);
+        assert_eq!(
+            unwrapped_shell_command("codex", "pwsh -EncodedCommand abc", true),
+            None
+        );
+        assert_eq!(
+            unwrapped_shell_command("codex", "pwsh -File x.ps1", true),
+            None
+        );
+        assert_eq!(
+            unwrapped_shell_command("codex", "pwsh -Command 'a' extra", true),
+            None
+        );
         assert_eq!(unwrapped_shell_command("codex", "bash -c 'ls'", true), None);
     }
 }
