@@ -4,8 +4,8 @@
 //! Every edit goes through `patch_chat`, the handler behind `PATCH /assistant/chats/{id}`, with a
 //! request built from JSON, so the validation (`checked_dirs`, `checked_denials`, `checked_budget`,
 //! the effort levels, the busy guard) lives in one place. What this file adds is the part the
-//! patch does not know: the engine table of spec section 6, the busy guard for the two fields the
-//! patch leaves unguarded, and the argument syntax.
+//! patch does not know: the engine table, the busy guard for the two fields the patch leaves
+//! unguarded, and the argument syntax.
 
 use super::builtins::{card, internal, notice, summary};
 use crate::assistant::slash::capabilities::{
@@ -204,8 +204,8 @@ async fn permissions(
         }
         let chat = summary(state, chat_id).await?;
         require(engine_for(&chat), Capability::DeniedTools, "deny a tool")?;
-        // The patch does not guard `denied_tools`, a turn in flight having its own copy; the spec
-        // still asks for the 409 here.
+        // The patch does not guard `denied_tools` (a turn in flight has its own copy), but this
+        // command still answers 409 when busy.
         check_idle(chat_id)?;
         let mut denied = crate::chats::answering(&state.pool, chat_id)
             .await

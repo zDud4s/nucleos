@@ -1,5 +1,4 @@
-//! Automatic launch of a ticket nobody took (spec 2026-11-06-tickets-globais, "automatic launch, cap
-//! 2, then parking").
+//! Automatic launch of a ticket nobody took (cap 2, then parking).
 //!
 //! Every minute `run_launch_loop` runs [`tick`]: first the sweep (`store::reopen_lapsed`, so a claim
 //! whose holder died counts as free), then, for every `open` ticket that is not parked, the pure

@@ -1,14 +1,14 @@
 //! Conversation observations: the write door and the age sweep. An observation is an `observed`
-//! row in the `observation` scope, which no prompt reader selects. Spec 2026-10-22 B8, B11, B14.
+//! row in the `observation` scope, which no prompt reader selects.
 
 use super::*;
 use chrono::{DateTime, Utc};
 
-/// How long an observation lives before the sweep deletes it (spec B14).
+/// How long an observation lives before the sweep deletes it.
 pub const OBSERVATION_MAX_AGE_DAYS: i64 = 60;
 
 /// Record a conversation observation: episodic, the distiller's, `observed` (never `active`), in the
-/// `observation` scope. `about` stays NULL on purpose (spec B11: only the pass proves it). Reaches no
+/// `observation` scope. `about` stays NULL on purpose (only the pass proves it). Reaches no
 /// prompt: `select::approved`/`admitted` accept `active` only and both prompt readers filter by scope.
 pub async fn record_observation_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,

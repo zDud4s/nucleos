@@ -18,42 +18,27 @@ import { GiveStamp } from "./GiveStamp";
  * The stamps: what you said about each decision, and what became of it.
  *
  * The other axis. `JunctionPanel` says what can be known without anybody looking; this says what the
- * owner looked at and whether it is still true, and §5 forbids the two collapsing into one —
- * *"achatá-las numa só punha o triador e o dono a falar pela mesma boca"*. They sit side by side
- * and never merge into a state, a colour or a figure.
+ * owner looked at and whether it is still true. The two never merge into a state, a colour or a
+ * figure.
  *
- * **No percentage, no bar, no score** (§12). This is the panel with the numbers to build one out
- * of, which is exactly why it may not: a single figure that looks like an answer and was never
- * checked against anything is the false confidence of §1 in its purest form, and it would be
- * printed by the feature built to cure it. The four numbers of §5.3 are four because they are four
- * different facts, and dividing any pair of them would throw away which.
+ * **No percentage, no bar, no score.** A single figure that looks like an answer and was
+ * never checked against anything is false confidence. The four header numbers are four different
+ * facts, and dividing any pair would throw away which.
  *
  * **The piles are ordered by what the owner can do about them**, most actionable first, and the
- * debt is last and uncapped in its count. A lapsed stamp is one click away from being true again;
- * an amber's note is either still right or is not; a withdrawal needs a document edited, which
- * this map may not do (§12); a green with nothing to watch needs a citation, or a `git add`, or
- * nothing at all; and the pile nobody has looked at needs an afternoon that §10 refuses to demand.
+ * debt is last and uncapped in its count.
  *
- * **This is one of the two surfaces in this mode with buttons, and it was the only one for a
- * slice.** `JunctionPanel` has none deliberately — a second place to accept without reading is the failure
- * this mode replaces — but stamping is the owner's act and §6 gives it to nobody else, so it has to
- * happen somewhere. `TriagePanel` is the second, and it is not a second way to accept without reading:
- * it draws the rows §5.3 takes OUT of this panel's debt because the triager put them in front of
- * the owner, and a flag with no verdict on it would be a nag with no answer. Both use the same
- * three-verdict control from `GiveStamp.tsx`, because §5.2 has three verdicts and a fourth would be
- * this map made quieter.
- * **Every row carries them, including the piles where nothing is asking to be stamped.** Three of
- * the six describe verdicts that are already given and whose repair is not a verdict at all, and
- * the first draft left them bare for that reason — which made *"changed my mind"*, one click away
- * on every other row, a mis-click with no way back that anybody could find. `map_store::stamp`
- * appends and §9.2 makes the current state the last row, so a verdict is always revisable; the only
- * thing missing was somewhere to revise it.
+ * **One of the two surfaces in this mode with buttons** (the other is `TriagePanel`): stamping is
+ * the owner's act. `TriagePanel` draws the rows taken OUT of this panel's debt because
+ * the triager put them in front of the owner. Both use the three-verdict control from
+ * `GiveStamp.tsx`, because there are three verdicts.
+ * **Every row carries them, including piles where nothing asks to be stamped**: `map_store::stamp`
+ * appends and the current state is the last row, so a verdict is always revisable, and
+ * a row without the control would leave a mis-click with no way back.
  *
- * **Nothing here is drawn in a colour.** Every pile below is one standing, announced by its own
- * heading and its own sentence, so a badge on each row would repeat the heading in a form a tenth
- * of readers cannot separate from the next one. It also keeps §6.1's promise for free: slice 5
- * adds *silenciado* — the triager saying it saw nothing odd, which is a claim about the triager
- * and not about the code — and there is no green here for it to end up sharing.
+ * **Nothing here is drawn in a colour.** Every pile is one standing, announced by its heading and
+ * sentence. It also keeps the promise that a triager's *silenciado* is a claim about the triager,
+ * not the code, and there is no green here for it to share.
  */
 
 export interface StampsPanelProps {
@@ -62,27 +47,22 @@ export interface StampsPanelProps {
   junction: Junction;
   /** Where each stands, keyed by `decision_id` **as a string**, because JSON keys are strings. */
   standings: Record<string, Standing>;
-  /** §5.3's header, tallied by the núcleo, and never recomputed here. */
+  /** The header counts, tallied by the núcleo, and never recomputed here. */
   stamps: StampCounts;
   /**
    * What the triager said about each decision, keyed by `decision_id` **as a string**.
    *
    * Read here for exactly one thing: which of the never-stamped rows have been flagged, so this
-   * panel stops drawing them. They are §5.3's `J` now, they are in front of the owner on the
-   * triage panel with the reason that put them there, and a pile here listing them again would be
-   * two panels answering one question — with a count above it that says a different number.
+   * panel stops drawing them. They are the `J` count, shown on the triage panel.
    */
   triage: Record<string, Held>;
   /**
-   * §5.3's `K nunca vistas` and `J à tua espera`, which are no longer `stamps.never` and
+   * The `K nunca vistas` and `J à tua espera`, which are no longer `stamps.never` and
    * `stamps.lapsed`.
    *
-   * **The header would be wrong without this, and wrong in the direction that matters.** `J` is
-   * `lapsed + flagged` and `K` is `never − flagged`: a flagged decision has arrived in front of the
-   * owner, so counting it in both would put one decision on two lines of a header that is supposed
-   * to reconcile. The núcleo builds both in one pass over the same standings this panel reads, so
-   * the arithmetic has one owner — this panel's own comment promised exactly that a slice ago, and
-   * it has to be honoured by reading a different field rather than by adding two.
+   * **The header would be wrong without this.** `J` is `lapsed + flagged` and `K` is
+   * `never − flagged`: counting a flagged decision in both would break the header's sum. The
+   * núcleo builds both in one pass over the same standings; read this field, do not add two.
    */
   triageCounts: TriageCounts;
   /** One fact about the whole reading: git is there and would not answer. */
@@ -92,10 +72,8 @@ export interface StampsPanelProps {
 /**
  * How many rows of a pile are drawn before it is summarised.
  *
- * The same number `JunctionPanel` uses, and deliberately its own constant rather than a shared one: these
- * are two panels over two different piles, and the day one of them wants a different cap the other
- * must not move with it. Whatever is cut is counted out loud beside it — the number never leaves
- * the screen, only the rows do.
+ * The same number `JunctionPanel` uses, deliberately its own constant so a different cap in one
+ * does not move the other. Whatever is cut is counted out loud: the number never leaves the screen.
  */
 const ROWS = 12;
 
@@ -278,15 +256,12 @@ export function StampsPanel({
 /**
  * Git is there and would not answer — once, for the whole reading.
  *
- * The route computes one digest for the union of every decision's anchors, because the alternative
- * is up to 350 process spawns per open. The cost of that choice is that a git which will not answer
- * takes every settled stamp to *unreadable* at the same instant, and this sentence is what buys the
- * owner one line instead of 350 rows saying it — a wall of noise nobody reads to the bottom of is
- * exactly how the one real lapse underneath goes unseen.
+ * The route computes one digest for the union of every decision's anchors (the alternative is up
+ * to 350 process spawns per open), so a git that will not answer takes every settled stamp to
+ * *unreadable* at once; this one line replaces 350 rows saying it.
  *
- * **Says *read it again*, because this is transient.** A project with no git repository at all does
- * not arrive here — that is §11's ordinary case, it is permanent, and pile four says so in words
- * that do not ask anybody to retry something that cannot succeed.
+ * **Says *read it again*, because this is transient.** A project with no git repository at all
+ * does not arrive here: that is the permanent case, and pile four says so.
  */
 function GitSilent() {
   return (
@@ -298,11 +273,10 @@ function GitSilent() {
 }
 
 /**
- * §11 and §4: nothing has been approved, so there is nothing to stamp.
+ * Nothing has been approved, so there is nothing to stamp.
  *
- * A row of zeros would read as a measurement, and nothing has been measured — no decision was
- * looked at and found unstamped, because there is no decision. The header above still prints its
- * four zeros because they are the núcleo's tally of an empty set; this says what that means.
+ * A row of zeros would read as a measurement, and nothing has been measured. The header above
+ * still prints its four zeros (the núcleo's tally of an empty set); this says what that means.
  */
 function NothingApproved() {
   return (
@@ -313,11 +287,10 @@ function NothingApproved() {
 }
 
 /**
- * §10, on the day the map first opens: ~350 lines and not one of them stamped.
+ * On the day the map first opens: ~350 lines and not one of them stamped.
  *
- * Written so it cannot be read as a call to migrate. §10 is explicit that a grey wall with a
- * migration ritual at the door is the fastest way to kill this, and that the backlog blocks
- * nothing — so the sentence says what is true and asks for nothing.
+ * Written so it cannot be read as a call to migrate: the backlog blocks nothing, so the sentence
+ * says what is true and asks for nothing.
  */
 function DayOne({ never }: { never: number }) {
   return (
@@ -328,17 +301,15 @@ function DayOne({ never }: { never: number }) {
 }
 
 /**
- * The stamps that stopped being true, and the diff §7 promises.
+ * The stamps that stopped being true, and the diff shown on the row.
  *
- * First, because it is the only pile where the answer is a click. §7: *"re-carimbar é um clique
- * quando o diff é cosmético, e é o momento certo para olhar quando não é"* — and neither half of
- * that is available to somebody who cannot see what moved, so the paths are on the row.
+ * First, because it is the only pile where the answer is a click. The paths are on the row so the
+ * owner can see what moved.
  *
- * **"On your desk" and not "waiting on you".** §5.3 calls this `à tua espera`, and the panel one
- * step up this same screen already spends "Waiting on you" on §4's unapproved pile — two headings
- * a word apart, on one screen, meaning two different things is the confusion this mode removes.
- * The phrase also has to survive slice 5, which adds triager-flagged decisions to this number out
- * of the *never* pile: those are not stamps coming back, so nothing here may say "again".
+ * **"On your desk" and not "waiting on you".** The panel above on this screen already uses
+ * "Waiting on you" for the unapproved pile; two near-identical headings with different meanings
+ * is the confusion this mode removes. Triager-flagged decisions are counted in this number but are
+ * not stamps coming back, so nothing here may say "again".
  */
 function OnYourDesk({
   projectId,
@@ -349,7 +320,7 @@ function OnYourDesk({
   projectId: string;
   rows: Stood<Extract<Standing, { state: "lapsed" }>>[];
   total: number;
-  /** The other half of §5.3's `J`, which this panel does not draw. */
+  /** The other half of the `J` count, which this panel does not draw. */
   flagged: number;
 }) {
   const { shown, hidden } = capped(rows);
@@ -390,16 +361,12 @@ function OnYourDesk({
 /**
  * Why one stamp stopped being true, in three shapes that are never the same shape.
  *
- * `moved` gets three lists and three questions, because a blob that changed asks *is this still
- * what you wanted?*, a path that appeared asks *did you ever look at this?* — §1's failure
- * verbatim, and the one nobody would have gone looking for — and a path that is gone asks *was
- * that deliberate?*.
+ * `moved` gets three lists and three questions: a changed blob asks *is this still what you
+ * wanted?*, an appeared path *did you ever look at this?*, a gone path *was that deliberate?*.
  *
- * `unreadable` is **not** a `moved` with three empty lists and is drawn nowhere near one. It says
- * the comparison could not be made; rendering it as *everything vanished* would report a change
- * nothing measured, and rendering it as *nothing changed* would mint a green nobody checked. Those
- * are the two failures this feature exists to prevent, and *I could not look* is the only one of
- * the three answers that is true.
+ * `unreadable` is **not** a `moved` with three empty lists. It says the comparison could not be
+ * made; drawing it as *everything vanished* would report an unmeasured change, and as *nothing
+ * changed* would mint a green nobody checked.
  */
 function Why({ why }: { why: Lapse }) {
   if (why.kind === "unreadable") {
@@ -446,12 +413,10 @@ function Moved({ label, paths }: { label: string; paths: string[] }) {
 }
 
 /**
- * §5.2's amber, and the note that is the whole of it.
+ * The amber verdict, and the note that is the whole of it.
  *
- * *"falta migrar as páginas de pilar"* is worth more than the colour is, so the note is text on the
- * row. Not a `title`, not a tooltip, not behind a disclosure: a note nobody reads is amber with
- * extra steps, and the entire value of this verdict is that it converts a *didn't know* into a
- * *knew*.
+ * The note is text on the row, not a `title`, tooltip or disclosure: the value of this verdict is
+ * converting a *didn't know* into a *knew*, and a note nobody reads is amber with extra steps.
  */
 function PartWay({
   projectId,
@@ -488,22 +453,16 @@ function PartWay({
 /**
  * The decisions the owner abandoned, grouped by the document that has not caught up.
  *
- * §5.2: *"Fica retirada, com o spec marcado por actualizar… Retirar é uma afirmação, não um
- * esquecimento."* This pile is the marked-for-updating half. Without it, withdrawing and deleting
- * the line are the same gesture, and the document goes on lying with nobody able to see that it
- * does — which is the failure the third verdict exists to prevent, not a tidiness question.
+ * Withdrawing is a statement, not a forgetting. This pile is the marked-for-updating half:
+ * without it, withdrawing and deleting the line are the same gesture and the document goes on
+ * lying unseen.
  *
  * **Grouped by `spec_slug` rather than listed flat**, because the work these rows imply is per
- * document: somebody opens one file and fixes everything this map says it still claims. A flat list
- * would make that a reading exercise before it is an edit.
+ * document.
  *
- * **It carries the controls even though nothing here is asking to be stamped**, and the first draft
- * of this panel did not — which was a trap. §7.1 says a withdrawal expires never and waits for the
- * document, so the row has no *work* attached to it; but *"changed my mind"* is one click away from
- * every other row on this screen, and a panel that offers no way back has made a mis-click
- * permanent as far as anybody using it can tell. The store appends and §9.2 makes the current state
- * the last row, so a later verdict supersedes this one — the only thing missing was somewhere to
- * give it.
+ * **It carries the controls even though nothing here asks to be stamped**: a withdrawal
+ * never expires, but without the controls a mis-click has no way back. The store appends and
+ * the current state is the last row, so a later verdict supersedes this one.
  */
 function Withdrawn({
   projectId,
@@ -557,22 +516,17 @@ function Withdrawn({
 /**
  * The greens that will never come back to ask, and the three different reasons they will not.
  *
- * §7 requires such a stamp be shown rather than enjoyed: a verdict that nothing can falsify is the
- * exact shape of §1's false confidence, and today it is the common case rather than the corner.
+ * Such a stamp must be shown rather than enjoyed: a verdict nothing can falsify is false
+ * confidence.
  *
- * **Three groups and never one number, because the three cures are different and one of them is
- * *nothing*.** A single line saying *these will not expire* would leave the owner unable to tell
- * which of three things they were being asked to do. `untracked` in particular gets a sentence
- * that names both of its causes and picks neither: git answers *I have no entry for that path* for
- * a gitignored file and for a file nobody has added yet, and nothing this map can see tells the
- * two apart — so sending anybody to their `.gitignore` would be a guess wearing an instruction.
+ * **Three groups and never one number, because the three cures differ and one of them is
+ * *nothing*.** `untracked` names both of its causes and picks neither: git answers *no entry for
+ * that path* for a gitignored file and for a file nobody has added yet, and this map cannot tell
+ * them apart, so pointing at `.gitignore` would be a guess.
  *
- * **The controls are here too, and what is wrong with these rows is not the verdict.** Nothing on
- * this pile is asking to be re-stamped — the repairs above are a citation, a git command and
- * nothing at all, none of which is a verdict. They are here because §6 gives the verdict to the
- * owner and to nobody else, and a panel that withheld the gesture on three of its six piles would
- * be deciding when they are allowed to change their mind. There is nowhere else in this mode to do
- * it.
+ * **The controls are here too**, though the repairs (a citation, a git command, nothing) are not
+ * verdicts: the verdict is the owner's alone, and there is nowhere else in this mode to
+ * change one's mind.
  */
 function NeverExpires({
   projectId,
@@ -653,19 +607,13 @@ function Silence({
 /**
  * The greens whose anchor was matched by section number alone, and the ones that were not.
  *
- * §8: a `§` in a file here is a number and nothing else, and which of this project's documents it
- * points at is written down nowhere. A green over such an anchor **does** expire — which is why it
- * is not one of the silences above — but what it expires against is a guess, and it can be tripped
- * by a file that was never about this decision at all.
+ * A `§` in a file is a number and nothing else; which document it points at is written down
+ * nowhere. A green over such an anchor **does** expire (so it is not one of the silences above),
+ * but against a guess, and it can be tripped by a file never about this decision.
  *
- * **Today this is every anchored stamp in this repository**, because not one citation here names
- * its document. This number reaching zero is the scoreboard for the slice that repairs that, and a
- * better one than counting confirmed joins: it is weighted by what the owner actually stamped, so
- * it measures whether the repair reached the decisions anybody cares about.
- *
- * The certain count is printed beside it and printed even when it is zero, which it is here today.
- * A pile that showed only the doubtful ones would leave *how many of my greens are sound* to be
- * inferred by subtraction, and an inferred number on this panel is the thing the panel is against.
+ * The certain count is printed beside it, even when it is zero: showing only the doubtful ones
+ * would leave *how many of my greens are sound* to be inferred by subtraction, and an inferred
+ * number is what this panel is against.
  */
 function Guessed({
   projectId,
@@ -719,13 +667,11 @@ function Guessed({
 }
 
 /**
- * §10's debt: the lines nobody has given a verdict on.
+ * The debt: the lines nobody has given a verdict on.
  *
- * Last, and counted in full. It is supposed to be large and it is supposed to be uncomfortable, and
- * §10 is explicit that it blocks nothing — so it is a pile to attack when the owner feels like it
- * and never a door they have to walk through. The buttons are here because *accessible and
- * sortable, for when you feel like attacking it* is what §10 asks for; the rows are capped because
- * 350 of them is the thousand-line plan again.
+ * Last, and counted in full. It is meant to be large and uncomfortable, and blocks nothing:
+ * a pile to attack when the owner feels like it. The rows are capped because 350 of them is the
+ * thousand-line plan again.
  */
 function NeverLooked({
   projectId,
@@ -788,9 +734,8 @@ function NeverLooked({
 /**
  * One decision, in the document's own words, with whatever the pile has to add about it.
  *
- * The heading and the document slug sit above the sentence the model pulled out, because *line 3 of
- * that document* is how the owner refers to a decision after approving it. Never a summary:
- * summarising twelve lines would be the thousand-line plan again, only shorter.
+ * The heading and the document slug sit above the sentence the model pulled out, because *line 3
+ * of that document* is how the owner refers to a decision. Never a summary.
  */
 function Line({
   row,
@@ -830,8 +775,7 @@ function Line({
 /**
  * What a capped list left out.
  *
- * A silent truncation is the same defect this whole feature exists to cure, so the rows are cut and
- * the number never is. The count above every list is the núcleo's, and it is the whole pile.
+ * A silent truncation is the defect this feature cures: the rows are cut, the number never is.
  */
 function Hidden({ count }: { count: number }) {
   return (

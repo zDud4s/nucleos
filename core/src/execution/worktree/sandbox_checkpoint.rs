@@ -1,14 +1,13 @@
-//! The checkpoint run inside the sandbox (phase 2d), split out of `worktree.rs`.
+//! The checkpoint run inside the sandbox.
 
 use super::head_sha;
 use std::io;
 use std::path::Path;
 
-/// [`checkpoint_with_message`] run inside the sandbox (D11): every git step goes through
+/// [`checkpoint_with_message`] run inside the sandbox: every git step goes through
 /// `sandbox::spawn`, and the paths `rules` forbids (`ai/`, `.claude/`, `AGENTS.md`) are kept out of
 /// `status` and `add` by exclusion pathspecs, so they never reach a commit. They stay on disk,
-/// untracked. Not wired into the live run path until the sandbox has a backend (Phase 3b): there
-/// `checkpoint_with_message` keeps running as before.
+/// untracked. Not wired into the live run path yet: `checkpoint_with_message` still runs there.
 pub async fn checkpoint_in_sandbox(
     worktree_path: &Path,
     message: &str,

@@ -1,4 +1,4 @@
-//! The judge's review queue (spec A D11) and, from the tasks that follow, readiness.
+//! The judge's review queue and readiness.
 
 use serde::Serialize;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -25,7 +25,7 @@ pub struct JudgeVerdictView {
     pub created_at: String,
 }
 
-/// D11: the judge's own review queue, apart from `shadow::list_unreviewed` — which is exactly what
+/// The judge's own review queue, apart from `shadow::list_unreviewed` — which is exactly what
 /// the WIP brake counts (`wip.rs:168`, pinned by `autopilot.rs:1306-1343`) and stays untouched.
 ///
 /// Only verdicts in the allow or deny band (the ones that would decide), ONE per distinct action
@@ -97,7 +97,7 @@ pub struct ClassReadiness {
     pub agree: i64,
 }
 
-/// D11: how far a project is from being allowed to put the judge in `enforce`.
+/// How far a project is from being allowed to put the judge in `enforce`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JudgeReadiness {
     pub reviewed: i64,
@@ -110,7 +110,7 @@ pub struct JudgeReadiness {
 
 /// Distinct reviewed actions, minus every action a human ever disagreed with - `shadow.rs`'s
 /// `AGREE_DISTINCT` arithmetic, over the judge's band instead of the classifier's decision. A
-/// capped allow is `band = 'allow'`: D11 measures the judge's opinion, not its effect.
+/// capped allow is `band = 'allow'`: readiness measures the judge's opinion, not its effect.
 ///
 /// `pub` because the pipeline analytics (`analytics_pipeline/autopilot.rs`) shows the same
 /// figure over a time window and must not drift from the gate's arithmetic. The fragment expects
@@ -181,7 +181,7 @@ pub async fn readiness_on(
     Ok(JudgeReadiness {
         reviewed,
         agree,
-        // The shadow bar's own arithmetic and constants (`READINESS_MIN_*`), reused as D11 says.
+        // The shadow bar's own arithmetic and constants (`READINESS_MIN_*`), reused.
         ready: crate::governance::shadow::class_ready(reviewed, agree),
         by_class,
     })
@@ -189,7 +189,7 @@ pub async fn readiness_on(
 
 /// What the judge said about one decision, for the places the shell shows a decision (spec
 /// section 3: "the probability and the band in the list and in the detail of the decisions").
-/// A read of its own, so `shadow::list_unreviewed` - which the WIP brake counts (D11) - is untouched.
+/// A read of its own, so `shadow::list_unreviewed` - which the WIP brake counts - is untouched.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct JudgeOpinion {
     pub id: i64,
@@ -284,7 +284,7 @@ mod tests {
         .last_insert_rowid()
     }
 
-    /// D11: only the bands that would have decided, one entry per distinct action, and an action
+    /// Only the bands that would have decided, one entry per distinct action, and an action
     /// once reviewed leaves the queue however many times it was judged.
     #[tokio::test]
     async fn the_review_queue_holds_one_entry_per_distinct_decisive_action() {
@@ -338,7 +338,7 @@ mod tests {
             .unwrap();
     }
 
-    /// D11: at least 10 distinct actions reviewed in the project, at least 95% agreeing; allow
+    /// At least 10 distinct actions reviewed in the project, at least 95% agreeing; allow
     /// agrees with approve, deny with reject; a capped allow counts as allow; the same action
     /// twice counts once; the count is per project, with the classes shown beside it.
     #[tokio::test]

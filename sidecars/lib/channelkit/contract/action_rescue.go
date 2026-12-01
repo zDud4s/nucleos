@@ -6,7 +6,7 @@ import (
 	"strconv"
 )
 
-// Lane is the delivery lane of an outbox action (spec section 6.1).
+// Lane is the delivery lane of an outbox action.
 type Lane int
 
 const (
@@ -33,7 +33,7 @@ func (Edit) Lane() Lane { return Ordered }
 // Lane returns Immediate for answer_action.
 func (AnswerAction) Lane() Lane { return Immediate }
 
-// Rescue ack reasons (T11).
+// Rescue ack reasons.
 const (
 	ReasonInvalidAction     = "invalid_action"
 	ReasonUnsupportedAction = "unsupported_action"

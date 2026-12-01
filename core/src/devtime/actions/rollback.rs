@@ -1,4 +1,4 @@
-//! Automatic rollback of a live `(action, rule)` pair back to `shadow` (actions spec §6.2) and the
+//! Automatic rollback of a live `(action, rule)` pair back to `shadow` and the
 //! re-entry guard that follows it.
 //!
 //! The pair is judged over its last `rollback_window` resolved `live` decisions taken since it was
@@ -72,7 +72,7 @@ pub fn decide_rollback(input: &RollbackInput) -> Option<String> {
         return Some(REASON_NOISE_STREAK.to_string());
     }
     // The rate and the comparison are over a full window: a handful of early decisions is not
-    // evidence, while the two conditions above are cheap to trip on purpose (spec §6.2).
+    // evidence, while the two conditions above are cheap to trip on purpose.
     let full = input.window > 0 && input.decisions.len() >= input.window;
     if !full {
         return None;
@@ -106,10 +106,10 @@ pub enum ReentryBlock {
     TooFewDecisions { have: i64 },
 }
 
-/// The re-entry guard (spec §6.2): a pair whose state is a `rollback` back to `shadow` may be
+/// The re-entry guard: a pair whose state is a `rollback` back to `shadow` may be
 /// promoted again only after `reentry_days` and 30 new resolved shadow decisions of the current
 /// `action_version` (older ones do not count). A pair in any other state is not blocked here; the
-/// §5 criteria still apply on top.
+/// promotion criteria still apply on top.
 pub async fn reentry_blocked(
     pool: &SqlitePool,
     cfg: &DevtimeActionsConfig,

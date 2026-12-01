@@ -25,7 +25,7 @@ export function Pairing({ onPaired }: { onPaired: (session: RemoteSession) => vo
   const [error, setError] = useState<string | null>(null);
   // An owner goes on to register a passkey before the app opens; anyone else goes straight in.
   const [enrolling, setEnrolling] = useState<RemoteSession | null>(null);
-  // A pairing code is single-use, so a second in-flight submit would burn it for nothing (#19):
+  // A pairing code is single-use, so a second in-flight submit would burn it for nothing:
   // further runs while one is pending share its promise.
   const { run: runPair, pending: busy } = useGuardedAction(() => pair(tidy(code), deviceName));
 

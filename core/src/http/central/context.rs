@@ -28,10 +28,9 @@ fn default_limit() -> u32 {
 /// caller that has everything gets `items: []` and the same `head`. Central only (409
 /// `not_central`).
 ///
-/// Ruling 11 (single owner): any bound node device may read any project's context, not only the
-/// projects its own machine registered; every node is the owner's machine and the log holds no
-/// secret (a secret is quarantined on the way in). An unbound node device and every other device
-/// are refused, the latter before this handler by the node-route list.
+/// Any bound node device may read any project's context, not only its own machine's: every node is
+/// the owner's machine and the log holds no secret (a secret is quarantined on the way in). An
+/// unbound node device and every other device are refused, the latter by the node-route list.
 async fn get_context(
     State(state): State<AppState>,
     Extension(scope): Extension<Scope>,
@@ -158,7 +157,7 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{text}");
             assert_eq!(json(&text)["items"][0]["item_id"], "e1");
         }
-        // A project neither node registered is readable too: the owner's one account (Ruling 11).
+        // A project neither node registered is readable too: one owner account.
         let (status, text) = send(
             &app,
             "GET",

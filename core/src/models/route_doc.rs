@@ -1,6 +1,5 @@
 //! `router.yaml` as a settings document. `RouterConfig` holds enums and `&'static str` keys and cannot be
-//! serialised; `RouterDoc` holds the same facts as plain strings, and will own the validation that
-//! `route_advice::parse_config` does inline (RED stub: behaviour not written yet).
+//! serialised; `RouterDoc` holds the same facts as plain strings.
 
 use std::collections::BTreeMap;
 

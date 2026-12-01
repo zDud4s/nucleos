@@ -2,12 +2,10 @@
 
 use super::*;
 
-/// A read of GitHub. Never acts, whatever the arguments say — which is what lets `github_read` be
-/// `ReadsOwn` by name and still be honest.
+/// A read of GitHub. Never acts, whatever the arguments say.
 ///
-/// The effect is per operation and not per type, because half of these return prose somebody wrote
-/// and half return structure. `effect()` is where that lands, and `mcp_tools::effect_of_call` is
-/// where it is consulted.
+/// The effect is per operation, not per type: some reads return prose somebody wrote, some
+/// structure. See `effect()`; `mcp_tools::effect_of_call` consults it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ReadOp {
@@ -21,14 +19,11 @@ pub enum ReadOp {
     PrList {
         repo: Repo,
     },
-    /// `gh workflow list`. It existed in `READ_CEILING` before it existed here, which made the
-    /// ceiling grant a prefix no typed operation could build — and `declarable_github_ops` refused
-    /// it for exactly that reason. The variant is what closes the gap; the ceiling is unchanged.
+    /// `gh workflow list`.
     WorkflowList {
         repo: Repo,
     },
-    /// Returns the body of a PR — text somebody wrote. `ReadsUntrusted`, and this is why the effect
-    /// is per operation and not per tool.
+    /// The body of a PR — text somebody wrote, so `ReadsUntrusted`.
     PrView {
         repo: Repo,
         number: PrNumber,
@@ -44,29 +39,19 @@ pub enum ReadOp {
     /// The patch a pull request proposes, as `gh pr diff` gives it: every changed line, written by
     /// whoever opened the pull request, which anyone with a GitHub account may do.
     ///
-    /// **It was called `pr_files` for one commit, and the name was the defect.** A caller's whole
-    /// interface to this operation is the kind string — the model reading the tool description never
-    /// sees this paragraph — and `pr_files` promises a list of names. What arrives is unbounded
-    /// attacker-authored text, clipped to the LAST 256 KiB by `clip`, so a hostile pull request can
-    /// sit its payload at the tail and push everything before it out of the window. A name that
-    /// under-describes its own blast radius is worse here than anywhere else in this enum, because
-    /// the thing it under-describes is the injection channel.
+    /// Unbounded attacker-authored text, clipped to the LAST 256 KiB by `clip`, so a hostile pull
+    /// request can put its payload at the tail. The kind string is the caller's whole interface, so
+    /// the name must not under-describe this injection channel (hence not `pr_files`).
     PrDiff {
         repo: Repo,
         number: PrNumber,
     },
     /// The comment thread on a pull request. `PrView` returns the description its author wrote; this
-    /// returns everything everybody else wrote underneath it, which is a wider door into the turn
-    /// and not a narrower one.
+    /// returns everything everybody else wrote underneath it, a wider door into the turn.
     ///
-    /// **`pr_thread` and not `pr_comments`, and the reason is a refusal message rather than a
-    /// compare.** Every kind comparison in this module is `==`, so the plural was mechanically safe
-    /// beside `ActOp::PrComment`; what it was not safe from is a person. `POST
-    /// /projects/{id}/github-ops` refuses an undeclarable kind by listing the declarable ones, so
-    /// somebody reaching for this READ was refused and handed a list whose nearest entry was
-    /// `pr_comment` — the operation that POSTS under the owner's name, and that runs without asking
-    /// the moment it is declared. A refusal that nudges across the partition is worse than no
-    /// refusal, and the fix belongs in the name and not in the message.
+    /// Named `pr_thread`, not `pr_comments`: the `github-ops` refusal lists declarable kinds, and a
+    /// near-miss on `pr_comment` (which POSTS under the owner's name) would nudge across the
+    /// read/act partition.
     PrThread {
         repo: Repo,
         number: PrNumber,
@@ -74,9 +59,7 @@ pub enum ReadOp {
     /// The checks reported against a ref, as `gh pr checks` gives them: a name, a state and a link
     /// per check.
     ///
-    /// `Branch` for the ref, the same type and the same field spelling `ActOp::WorkflowRun` uses —
-    /// this is `gh`'s argv either way, and a second type for the same guard is how the two come to
-    /// disagree.
+    /// The ref is a `Branch`, the same type `ActOp::WorkflowRun` uses, so the guard cannot diverge.
     ChecksForRef {
         repo: Repo,
         r#ref: Branch,
@@ -85,9 +68,8 @@ pub enum ReadOp {
 
 /// An operation that changes something on GitHub's servers.
 ///
-/// Every variant is `Acts`, and that is not a coincidence to be checked but the definition of this
-/// half. `github_act` takes this type and nothing else, so the barrier meets it by name on both the
-/// local path and the cloud one.
+/// Every variant is `Acts` by definition. `github_act` takes this type and nothing else, so the
+/// barrier meets it by name on both the local and the cloud path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ActOp {
@@ -121,24 +103,13 @@ pub enum ActOp {
     ///
     /// `Vec<String>` and not a line: see the module doc.
     ///
-    /// **The name is what `--` already did, moved out of this comment and into the type.** Every
-    /// caller argument lands after the terminator, so this reaches `gh api` with a path and
-    /// positional arguments and no flags — `-X DELETE` arrives as two more positionals and does not
-    /// select a method. That is a real narrowing of "total capability" down to reads of the REST
-    /// surface, and it is the deliberate reading of the rule that no caller value may ever act as a
-    /// flag. Whoever wants the verb wants a typed variant for it, which is the same answer the rest
-    /// of this enum gives.
+    /// Every caller argument lands after the `--` terminator, so `gh api` gets a path and
+    /// positionals and no flags: `-X DELETE` arrives as two positionals and selects no method. No
+    /// caller value may ever act as a flag; whoever wants a verb needs a typed variant.
     ///
-    /// It was called `Raw` while that narrowing lived only in this comment. `Raw` promises an escape
-    /// hatch for anything, which is the opposite of what the caller gets, and a name that
-    /// contradicts its own doc is read far more often than the doc is. Renamed while the wire string
-    /// had never reached the database — the only moment such a rename costs nothing.
-    ///
-    /// **A read, and still an `ActOp`, which is not a contradiction.** The partition is not about
-    /// what an operation does to GitHub but about what the núcleo can VOUCH for: `ReadOp` is the
-    /// closed set whose every argv this module built and can name. An arbitrary REST path is not in
-    /// that set, so it stays `Acts` — approval-bearing, and refused after untrusted text — and being
-    /// a GET does not earn it the other half's guarantees.
+    /// A read, yet an `ActOp`: the partition is about what the núcleo can VOUCH for, and `ReadOp` is
+    /// the closed set whose every argv this module built. An arbitrary REST path is not in it, so it
+    /// stays `Acts` (approval-bearing, refused after untrusted text) even though it is a GET.
     ApiRead {
         args: Vec<String>,
     },
@@ -149,9 +120,8 @@ pub enum ActOp {
 /// Untagged because both halves are already internally tagged on `op` and their kinds are disjoint
 /// — `read_ops_and_act_ops_partition_op` is what keeps that true.
 ///
-/// **A caller below the tool boundary inherits no type protection from the partition.** `execute`
-/// takes this union by design, so a second caller — the internal trigger of the data-flow's third
-/// entry — has to justify its own authorization rather than borrow `github_read`'s.
+/// A caller below the tool boundary inherits no type protection from the partition: `execute`
+/// takes this union, so any other caller must justify its own authorization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Op {
@@ -177,57 +147,37 @@ impl ReadOp {
 
     /// What reading this does to the turn.
     ///
-    /// Structure — a status, a conclusion, a list of workflow names — is `ReadsOwn`. Prose somebody
-    /// wrote is `ReadsUntrusted`, and it burns the turn's right to act, which is the trade the
-    /// design accepts on purpose.
-    ///
-    /// "Structure" and "prose" are the shorthand and not the rule. Three of the four `ReadsOwn`
-    /// reads do carry stranger-chosen words; what keeps them on that side is how few and how
-    /// short-shaped, and the first comment in the body is where that is set out. Grade a new
-    /// variant against that comment, never against this sentence.
+    /// Structure (a status, a list of workflow names) is `ReadsOwn`. Prose somebody wrote is
+    /// `ReadsUntrusted` and burns the turn's right to act. Grade a new variant against the first
+    /// comment in the body, not this shorthand.
     pub fn effect(&self) -> ToolEffect {
         match self {
-            // **`ReadsOwn` here does NOT mean "no stranger wrote any of this".** Saying it did would
-            // be the most convenient rule to state and it is false, so it is worth killing before
-            // somebody grades a seventh read by it. `gh pr list` returns titles, author logins and
-            // head branch names chosen by anybody with a GitHub account; `gh run list` and `gh run
-            // view` show a run's display title, which for a `pull_request`-triggered run IS the pull
-            // request's title. Three of these four already carry a stranger's words. This same file
-            // says so 800 lines down, in the sentence that refuses `--limit`: `gh pr list` is called
-            // "an injection channel" there, in those words.
+            // `ReadsOwn` does NOT mean "no stranger wrote any of this": `gh pr list` returns titles,
+            // logins and branch names chosen by anyone, and `gh run list`/`view` show a run's
+            // display title, which for a `pull_request` run IS the PR title.
             //
-            // What actually separates the two arms is how much of a stranger's text can arrive and
-            // in what shape. `ReadsOwn` is a deliberate, narrow tolerance: a stranger reaches these
-            // four only through short fixed-shape fields — one title, one login, one branch name per
-            // row — in a listing whose row count `gh` caps at thirty and which `REFUSED_READ_FLAGS`
-            // refuses to let a caller raise. That cap is not a performance detail, it is half of
-            // this grading, which is why `--limit` and its `-L` spelling are refused rather than
-            // capped. `WorkflowList` is the one with no tolerance to spend: workflow files live on
-            // the repository's own branches, so it is committer-authored outright.
+            // What separates the arms is how much stranger text can arrive and in what shape.
+            // `ReadsOwn` is a narrow tolerance: only short fixed-shape fields (one title, login or
+            // branch per row) in a listing `gh` caps at thirty rows and `REFUSED_READ_FLAGS` will
+            // not let a caller raise; that cap is half of the grading. `WorkflowList` has no
+            // tolerance to spend: workflow files are committer-authored outright.
             ReadOp::RunList { .. }
             | ReadOp::RunStatus { .. }
             | ReadOp::PrList { .. }
             | ReadOp::WorkflowList { .. } => ToolEffect::ReadsOwn,
-            // And the arm below is where that tolerance is gone. Not because the output is long, or
-            // free-form, or unparsed — `RunList` is all three — but because a stranger authors it
-            // WHOLE and at a length nothing bounds: a patch, a thread, a check's summary. There is
-            // no fixed-shape field to point at and no row cap to lean on, so the only honest answer
-            // is that the turn has read somebody else's words.
+            // The arm below has no such tolerance: a stranger authors the output WHOLE at an
+            // unbounded length (a patch, a thread, a check's summary), with no fixed-shape field or
+            // row cap to lean on.
             //
-            // `ChecksForRef` is the one that looks structural and is not, and the mechanism is worth
-            // getting right because the obvious version of it is wrong. It is NOT that a fork's
-            // workflow file runs: for `pull_request` events GitHub takes the workflow from the BASE
-            // ref, which is the whole point of that event. It is that a check's name, its summary
-            // and its details URL are free text written by whatever produced the check — any GitHub
-            // App holding `checks:write` on the repository, and any workflow running on a same-repo
-            // pull request branch. The states are GitHub's; the prose beside them is not.
+            // `ChecksForRef` looks structural and is not: a check's name, summary and details URL
+            // are free text written by whatever produced the check (any GitHub App with
+            // `checks:write`, any workflow on a same-repo PR branch). The states are GitHub's; the
+            // prose beside them is not.
             //
-            // What the grading costs, so that it is chosen and not stumbled into: the turn is
-            // latched. `effect_of_call` reads this through `effect_of_kind`, the answer comes back
-            // fenced by `fence_untrusted`, and `permitted_after_untrusted` refuses every `Acts` tool
-            // for the rest of the turn — `github_act` included, and on the cloud path as well as the
-            // local one. A run that reads the diff cannot then comment on the pull request. That is
-            // the trade, and for text a stranger chose it is the right way round.
+            // The cost: the turn is latched. The answer is fenced by `fence_untrusted` and
+            // `permitted_after_untrusted` refuses every `Acts` tool for the rest of the turn
+            // (`github_act` included, local and cloud), so a run that reads the diff cannot then
+            // comment on the PR.
             ReadOp::PrView { .. }
             | ReadOp::IssueView { .. }
             | ReadOp::RunLogs { .. }
@@ -274,14 +224,9 @@ impl ReadOp {
 
     /// One instance of every variant, for the tests that hold this enum to the tables around it.
     ///
-    /// A function and not an associated `const`, and the reason is mechanical rather than a
-    /// preference: these variants carry `String`s, and a `const ALL: &[ReadOp]` would ask the
-    /// compiler to promote values that implement `Drop` to `'static`, which it will not do.
-    ///
-    /// **The exhaustive `match` below is what makes forgetting a new variant hurt.** Adding one to
-    /// the enum stops that match compiling, which puts the author on the line above the list they
-    /// also have to extend. It is a nudge and not a proof — Rust has no variant reflection without
-    /// a derive macro, and buying one for this would be a dependency for a test.
+    /// A function, not a `const`: the variants carry `String`s, which the compiler will not promote
+    /// to `'static`. The exhaustive `match` below stops compiling when a variant is added, which
+    /// prompts the author to extend the list.
     pub fn all() -> Vec<Self> {
         let repo = Repo::new("owner/name").expect("the sample repository is valid");
         let every = vec![
@@ -347,21 +292,17 @@ impl ActOp {
         }
     }
 
-    /// Always `Acts`, and the constant answer is the point: this half is defined by acting, so a
-    /// variant here can never be graded down into something the untrusted barrier lets through.
+    /// Always `Acts`: a variant here can never be graded down past the untrusted barrier.
     ///
-    /// Nothing in production calls it, and that is the correct shape rather than an omission —
-    /// `github_act` is `Acts` in `TOOL_EFFECTS` by NAME, which is what the barrier reads. It exists
-    /// so `every_operation_declares_an_effect` can hold the enum to that claim instead of the claim
-    /// living only in a table.
+    /// Not called in production (the barrier reads `github_act` by NAME in `TOOL_EFFECTS`); it lets
+    /// `every_operation_declares_an_effect` hold the enum to that claim.
     pub fn effect(&self) -> ToolEffect {
         ToolEffect::Acts
     }
 
     /// The repository this touches, for the sentence a person reads before approving.
     ///
-    /// `None` for `ApiRead`, and that is the honest answer rather than a gap: `gh api` names a REST path
-    /// and a path is not a repository, however often it happens to contain one.
+    /// `None` for `ApiRead`: `gh api` names a REST path, which is not a repository.
     pub fn repo(&self) -> Option<&Repo> {
         match self {
             ActOp::WorkflowRun { repo, .. }
@@ -373,11 +314,7 @@ impl ActOp {
         }
     }
 
-    /// One line naming what is being asked for, which is what the approvals list renders.
-    ///
-    /// A queue whose every row said "github-action" would make a person open each one to find out
-    /// what they were agreeing to — the failure `create_team_action_in_transaction` already names
-    /// about its own `tool_name` column.
+    /// One line naming what is being asked for, which the approvals list renders.
     pub fn describe(&self) -> String {
         match self.repo() {
             Some(repo) => format!(
@@ -391,9 +328,7 @@ impl ActOp {
 
     pub fn argv(&self) -> Vec<String> {
         match self {
-            // The workflow name goes AFTER `--`, so the `--ref` flag has to be built in the
-            // `--flag=value` spelling ahead of it. A `["--ref", value]` pair would be swallowed as
-            // two positionals the moment the terminator moved.
+            // The workflow name goes AFTER `--`, so `--ref` must use the `--flag=value` spelling ahead of it.
             ActOp::WorkflowRun {
                 repo,
                 workflow,
@@ -496,10 +431,8 @@ impl Op {
         }
     }
 
-    // There is deliberately NO `Op::effect()`. The union's effect is never the question anyone
-    // should be asking: the untrusted barrier asks `tool_effect` BY NAME, and the per-call answer is
-    // `effect_of_call` reading which READ was named. An accessor on the union would be the one shape
-    // that reads like an answer to both and is an answer to neither.
+    // Deliberately NO `Op::effect()`: the barrier asks `tool_effect` BY NAME and `effect_of_call`
+    // per call, so a union accessor would answer neither.
 
     pub fn argv(&self) -> Vec<String> {
         match self {
@@ -508,14 +441,8 @@ impl Op {
         }
     }
 
-    /// Every operation: the union decision #4 puts one list of names over. `gh_forms` derives the
-    /// map from this, and the partition test holds the two halves apart with it.
-    ///
-    /// It stopped being test-only when the map arrived, and it carried an `#[allow(dead_code)]` for
-    /// one more commit because the bin build reached it only through `op_kind_of_gh_command`, which
-    /// was itself waiting for its caller. That caller is `Policy::read_is_autonomous`, and it landed
-    /// with `Policy::for_project`; the allow came off with the map's own, exactly as the sentence
-    /// here promised it would.
+    /// Every operation, as one list of names. `gh_forms` derives the map from this, and the
+    /// partition test holds the two halves apart with it.
     pub fn all() -> Vec<Self> {
         ReadOp::all()
             .into_iter()
@@ -527,27 +454,19 @@ impl Op {
 
 /// The flat parameters a `github_read` tool call carries.
 ///
-/// Flat rather than the tagged union `ReadOp` serialises to, for the reason `vcs::Op::from_request`
-/// gives about its own: the caller on the other side is a language model reading a tool description,
-/// and the union is the right wire shape and the wrong prompt. It is a convenience over the node
-/// types, never a boundary — the boundary is the type, and it is still `Repo::new` that decides.
+/// Flat rather than the tagged union `ReadOp` serialises to, because the caller is a model reading
+/// a tool description. A convenience, never a boundary: `Repo::new` still decides.
 #[derive(Debug, Clone, Default)]
 pub struct ReadRequest {
     pub operation: String,
     pub repo: String,
-    /// A run id for `run_status` and `run_logs`, a pull request number for `pr_view`, `pr_diff` and
-    /// `pr_thread`, an issue number for `issue_view`, a REF for `checks_for_ref`, and nothing at
-    /// all for the three listings. One field rather than five, because the model reading this has to
-    /// fill in one thing and choosing which name it is called by is not that thing.
-    ///
-    /// `checks_for_ref` is the arm where the name fits worst and the field still earns its keep: the
-    /// alternative is a second optional string that is empty for every other operation, which is how
-    /// a caller ends up filling in neither.
+    /// A run id for `run_status`/`run_logs`, a PR number for `pr_view`/`pr_diff`/`pr_thread`, an
+    /// issue number for `issue_view`, a REF for `checks_for_ref`, nothing for the listings. One
+    /// field so the model has a single thing to fill in.
     pub id: Option<String>,
 }
 
-/// The flat parameters a `github_act` call carries. Wider than its reading sibling because the
-/// operations are.
+/// The flat parameters a `github_act` call carries.
 #[derive(Debug, Clone, Default)]
 pub struct ActRequest {
     pub operation: String,
@@ -576,9 +495,7 @@ pub(super) fn required(
 impl ReadOp {
     /// Builds a read from the flat parameters, or says exactly which field is wrong.
     ///
-    /// An operation this module does not know is refused differently from a field that is missing,
-    /// and the difference is what the caller does next: told "unknown operation" it goes looking
-    /// for a typo in its own request, told "pr_view needs an id" it sends the id.
+    /// An unknown operation is refused differently from a missing field, so the caller knows what to fix.
     pub fn from_request(request: ReadRequest) -> Result<Self, String> {
         let ReadRequest {
             operation,
@@ -615,18 +532,13 @@ impl ReadOp {
                 repo,
                 number: PrNumber::new(&required(id, "pr_thread", "pull request number")?)?,
             }),
-            // The one operation whose `id` is not a number. The field is still `id`, because the
-            // flat parameters exist to give the model ONE thing to fill in — the doc on that field
-            // is where the difference is said, not in a second field nobody would know to use.
+            // The one operation whose `id` is not a number; the field stays `id` to keep one thing to fill in.
             "checks_for_ref" => Ok(ReadOp::ChecksForRef {
                 repo,
                 r#ref: Branch::new(&required(id, "checks_for_ref", "ref")?)?,
             }),
-            // Every acting operation is named here rather than falling into the unknown arm, because
-            // a caller told "unknown operation: pr_comment" would think it had misspelled something.
-            // What is actually true is that it asked the wrong tool, and that is what it is told —
-            // the type system already made this unreachable in Rust, and this is the same refusal
-            // said in words on the wire.
+            // Acting operations are named here, not left to the unknown arm: the caller asked the
+            // wrong tool and should be told so, not that it misspelled something.
             other if ActOp::all().iter().any(|op| op.kind() == other) => Err(format!(
                 "{other} acts, so it belongs to github_act and not to github_read"
             )),
@@ -634,12 +546,10 @@ impl ReadOp {
         }
     }
 
-    /// The effect of a read named only by its `kind()`, for `mcp_tools::effect_of_call`, which has
-    /// arguments rather than an operation.
+    /// The effect of a read named only by its `kind()`, for `mcp_tools::effect_of_call`.
     ///
-    /// Derived from `all()` rather than written out a second time, so the answer here and the answer
-    /// from `effect()` cannot drift. `None` is an operation this module does not know, and the
-    /// caller turns that into `ReadsUntrusted` — "I could not tell" is not "no".
+    /// Derived from `all()` so it cannot drift from `effect()`. `None` (unknown operation) is turned
+    /// into `ReadsUntrusted` by the caller.
     pub fn effect_of_kind(kind: &str) -> Option<ToolEffect> {
         ReadOp::all()
             .into_iter()
@@ -664,8 +574,7 @@ impl ActOp {
             args,
         } = request;
         let operation = operation.trim().to_ascii_lowercase();
-        // `api_read` is settled before the repository is, because it is the one operation that names no
-        // repository — asking for one first would refuse it for a field it does not have.
+        // `api_read` is settled before the repository: it names none.
         if operation == "api_read" {
             let args = args.unwrap_or_default();
             if args.is_empty() {
@@ -714,10 +623,8 @@ impl ActOp {
 /// in the `--flag=value` spelling, where pflag reads the rest of the token as the value. `trailing`
 /// is caller-chosen and positional, so it goes after `--`.
 ///
-/// **`--` and not `--end-of-options`.** The obligation `vcs.rs` records is real and is paid here,
-/// but `--end-of-options` is git's `parse-options` convention; `gh` is Cobra/pflag and its
-/// terminator is `--`. Writing git's spelling would look like care and would be one more literal
-/// argument `gh` hands to the subcommand.
+/// The terminator is `--`, not git's `--end-of-options`: `gh` is Cobra/pflag, and git's spelling
+/// would be passed to the subcommand as one more literal argument.
 pub(super) fn argv<const F: usize>(
     subcommand: &[&str],
     flags: [String; F],
@@ -738,9 +645,8 @@ pub(super) fn repo_flag(repo: &Repo) -> String {
 
 /// PURE: the whole argv rule for the names that reach a command line as positional words.
 ///
-/// Shared as a function rather than by making one type serve two roles, for the reason `vcs.rs`
-/// gives about the same split: a repository and a branch answer to different authorities and
-/// nothing says they must stay checked for the same three properties.
+/// A function shared by two types, since a repository and a branch answer to different
+/// authorities and need not stay checked identically.
 pub(super) fn argv_safe(value: &str, what: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() {
@@ -762,9 +668,8 @@ pub(super) fn argv_safe(value: &str, what: &str) -> Result<String, String> {
 
 /// PURE: the rule for the identifiers GitHub numbers.
 ///
-/// Digits only, which is stricter than "not a flag" and is the right strictness: these name rows on
-/// GitHub's side, and a run id that is not a number is a request that was going to fail anyway —
-/// refused here it names its own problem instead of arriving as the CLI's.
+/// Digits only, stricter than "not a flag": a non-numeric id would fail anyway, and refusing it
+/// here names the problem.
 pub(super) fn numeric(value: &str, what: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() {
@@ -778,9 +683,7 @@ pub(super) fn numeric(value: &str, what: &str) -> Result<String, String> {
 
 /// PURE: one line of text a person reads, with a ceiling GitHub also enforces.
 ///
-/// Refusing here rather than letting the API refuse is worth the duplication: a 422 from `gh` in a
-/// run's transcript reads like a broken pillar, and the same refusal at construction names the
-/// field.
+/// Refused here rather than by the API, so the refusal names the field instead of a bare 422.
 pub(super) fn single_line(value: &str, what: &str, ceiling: usize) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty() {

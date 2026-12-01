@@ -1,4 +1,4 @@
-//! Per-worktree warm state for verification units — spec §4.6.
+//! Per-worktree warm state for verification units.
 //!
 //! Layout: `<root>/warm/<project>/<wt-id>/<dir>` per worktree and
 //! `<root>/warm/<project>/shared/<dir>` for state a project shares. Every function takes `root`
@@ -23,7 +23,7 @@ const SHARED_PREFIX: &str = "shared:";
 /// Moves warm state out of the machine root: `warm/` is created under this directory instead of
 /// `~/.nucleos`. Warm dirs hold build output (`CARGO_TARGET_DIR`), and a profile path with a space
 /// in it (`C:\Users\PC Multimedia`) breaks the `windows-gnu` linker, which splits its arguments on
-/// the space: measured 2026-10-27, every `core: clippy` unit failed with `rust-lld: could not open
+/// the space (every `core: clippy` unit failed with `rust-lld: could not open
 /// 'C:\Users\PC\'`. `scripts/run-daemon.ps1` sets it to the dev home.
 pub const HOME_ENV: &str = "NUCLEOS_WARM_HOME";
 

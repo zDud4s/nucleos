@@ -1,4 +1,4 @@
-//! Metric 10's read (spec 2026-10-17-analytics-devtime §3 and §5.1, `agent_rows`): one row per
+//! Metric 10's read (`agent_rows`): one row per
 //! agent attempt (`kind = 'agent'`) in the window, with its outcome, background status, mark verdict
 //! and duration, for `analytics/devtime/agent_effectiveness.rs` to assemble. Read-only.
 //!
@@ -6,7 +6,7 @@
 //! an optional project. The project lives on `devtime_sessions` only, so the filter is a join
 //! through it. Migration 0255's `idx_devtime_attempts_day` serves the window's range and the mark is
 //! joined by its primary key, so no table is scanned. No id column is selected, so none can leave
-//! the daemon (spec §8).
+//! the daemon.
 
 use sqlx::SqlitePool;
 
@@ -349,7 +349,7 @@ mod tests {
             .collect()
     }
 
-    /// Spec §9 (performance): both forms take their rows through migration 0255's index, and no
+    /// Performance: both forms take their rows through migration 0255's index, and no
     /// table is scanned.
     #[tokio::test]
     async fn the_agent_reads_take_rows_from_the_day_index() {

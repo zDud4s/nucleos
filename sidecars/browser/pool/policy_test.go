@@ -53,8 +53,8 @@ func TestAMappingMistakeCannotBeQuiet(t *testing.T) {
 	}
 }
 
-// TestAPlacementNobodyDecidedIsNotAFence. It must be ErrFenceNotAttached specifically: spec §6.2a
-// says a fence that is not fully there does not get to look like one, and serve maps that error to
+// TestAPlacementNobodyDecidedIsNotAFence. It must be ErrFenceNotAttached specifically:
+// a fence that is not fully there does not get to look like one, and serve maps that error to
 // 503 rather than to something a caller would retry.
 func TestAPlacementNobodyDecidedIsNotAFence(t *testing.T) {
 	for _, placement := range []browser.Placement{
@@ -106,7 +106,7 @@ func TestLocalOriginsFillLoopbackInBothPolicies(t *testing.T) {
 
 // TestTheLoopbackListStaysEmpty. With no local_origins the list is empty: this machine's own services —
 // the núcleo's API, the other sidecars, and the browser's own debugging port, which asks for no token
-// at all — are reachable from a page unless the fence refuses them (spec §6.2).
+// at all — are reachable from a page unless the fence refuses them.
 func TestTheLoopbackListStaysEmpty(t *testing.T) {
 	policy, err := Policy(browser.Placement{
 		Profile: profile.Ref{Kind: profile.Project, ID: "acme"},

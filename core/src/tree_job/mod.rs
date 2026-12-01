@@ -68,6 +68,7 @@ mod root_disk;
 mod root_orphan;
 pub mod root_pending;
 pub mod run_end;
+pub mod self_check;
 pub mod session_wake;
 mod stale_rollup;
 mod stalled;

@@ -1,4 +1,4 @@
-//! Rules of a docs branch (spec R6): the paths it may write and the states it may end in.
+//! Rules of a docs branch: the paths it may write and the states it may end in.
 
 /// The literal token that stands for the project's state dir in a docs branch's paths.
 const STATE_DIR_TOKEN: &str = "<state_dir>";

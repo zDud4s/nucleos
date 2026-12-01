@@ -4,10 +4,10 @@
 //!    current tip is merged into the leaf branch first. A conflict is then handed back to the same
 //!    node as a resolve-conflict run (`merge_recovery::resolve_in_tree`) with the conflicting files,
 //!    instead of surfacing after the node closed and waiting for the conflict resolver. When the node
-//!    cannot be started again, the branch is submitted as before.
+//!    cannot be started again, the branch is submitted anyway.
 //! 2. **Hold.** The same source/target pair that failed again and again in the queue is not submitted
 //!    again at once: each consecutive failure doubles the wait, and past the cap the owner is asked
-//!    once (a stale `HEAD.lock` once failed 114 merges in a row).
+//!    once.
 
 use std::path::Path;
 use std::time::Duration;

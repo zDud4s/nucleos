@@ -1,4 +1,4 @@
-//! A tree landing that conflicts with the integration branch (ticket #245).
+//! A tree landing that conflicts with the integration branch.
 //!
 //! The queue escalates such a landing to a conflict resolver. When none picks it up within
 //! [`RESOLVER_GRACE`] the driver does not burn the whole land ladder on it: it counts ONE attempt,
@@ -7,9 +7,8 @@
 //! feature branch (the `Kind::Conflict` ladder of [`super::merge_recovery`]). The owner is asked
 //! only when no resolver can start or the ladder is spent.
 //!
-//! The wait for the resolver (`LAND_ESCALATED_SINCE`) belongs to one landing request: it is stamped
-//! together with that request's id, so a stamp left by an earlier landing is never read as the
-//! grace of the next one.
+//! The wait for the resolver (`LAND_ESCALATED_SINCE`) is stamped with its landing request's id, so
+//! a stamp left by an earlier landing is never read as the grace of the next one.
 
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -42,7 +41,7 @@ fn land_id(job: &TreeJob) -> Option<i64> {
 
 /// Why a resolver has no slot to run in for this tree's project, or `None` when it has room. A
 /// resolution is a run: with no slot the queue's resolver cannot take the landing's conflict, so
-/// the grace must not count that wait against it (ticket #247).
+/// the grace must not count that wait against it.
 pub(super) async fn no_room_reason(pool: &SqlitePool, job: &TreeJob) -> Option<String> {
     let project = job.project_id.as_deref()?;
     // As `create_run` does before it counts: a dead owner's slot is not a full project.
@@ -300,7 +299,7 @@ mod tests {
         store::update(&fx.state.pool, &stored).await.unwrap();
     }
 
-    /// Ticket #247: while the project has no slot, the resolver cannot be handed the landing, so
+    /// While the project has no slot, the resolver cannot be handed the landing, so
     /// neither the grace nor the land ladder may count against it.
     #[tokio::test]
     async fn a_full_project_does_not_spend_the_escalated_grace() {

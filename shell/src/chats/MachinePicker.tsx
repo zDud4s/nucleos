@@ -10,7 +10,7 @@ import { Select } from "../ui";
 export const HERE_WARNING = "Runs on this device. It stops when this device sleeps or shuts down.";
 
 /**
- * The machine new work runs on, starting at the primary one (the paired machine 6.3 records as the
+ * The machine new work runs on, starting at the primary one (the paired machine recorded as the
  * default) and at this device when nothing was ever paired.
  */
 export function useNewWorkMachine(): [MachineId, (machine: MachineId) => void] {

@@ -1,4 +1,4 @@
-//! The unit <-> pool account binding (D8.1): which sandbox account each unit runs as.
+//! The unit <-> pool account binding: which sandbox account each unit runs as.
 //!
 //! A unit keeps its account for its whole life, so `bind` is idempotent and never moves a unit to
 //! another account. The row goes with the unit (`release`), and `reconcile` drops the rows of units

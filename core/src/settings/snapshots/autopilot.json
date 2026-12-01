@@ -82,7 +82,7 @@
     },
     "IntegrationStep": {
       "additionalProperties": false,
-      "description": "One step the VCS queue runs on the merged tree, after the merge and before the gate (spec\n2026-11-09 passos de integracao §3). Steps run in the order they are declared.",
+      "description": "One step the VCS queue runs on the merged tree, after the merge and before the gate.\nSteps run in the order they are declared.",
       "properties": {
         "args": {
           "default": [],
@@ -143,7 +143,7 @@
     },
     "JudgeConfig": {
       "additionalProperties": false,
-      "description": "Spec A D7: the judge's thresholds for this project. Both absent means the measured defaults.",
+      "description": "The judge's thresholds for this project. Both absent means the measured defaults.",
       "properties": {
         "allow_at": {
           "default": null,
@@ -166,7 +166,7 @@
     },
     "JudgeResolveConfig": {
       "additionalProperties": false,
-      "description": "Spec B D4: the resolver's thresholds for this project. All absent means 0.85 everywhere.",
+      "description": "The resolver's thresholds for this project. All absent means 0.85 everywhere.",
       "properties": {
         "avoidable_at": {
           "default": null,
@@ -319,7 +319,7 @@
     },
     "gate_after_land": {
       "default": false,
-      "description": "Whether the daemon runs the full gate on the target after a merge lands (spec\n2026-10-05 §6.1). Off by default — a project that says nothing behaves exactly as before\nthis key existed. Read by the post-merge worker (`verify_postgate_worker`) and by\n`git_exec::gate_the_merge`, which decides what the gate before publish measures once this is\non. Turning it on is the owner's decision (F3-8).",
+      "description": "Whether the daemon runs the full gate on the target after a merge lands.\nOff by default — a project that says nothing behaves exactly as before\nthis key existed. Read by the post-merge worker (`verify_postgate_worker`) and by\n`git_exec::gate_the_merge`, which decides what the gate before publish measures once this is\non. Turning it on is the owner's decision (F3-8).",
       "type": "boolean"
     },
     "gate_before_publish": {
@@ -365,7 +365,7 @@
         "allow_at": null,
         "deny_at": null
       },
-      "description": "Spec A D7: `judge: { allow_at, deny_at }`. Read through `judge_thresholds()` only, for the\nreason `gate_retries()` gives: a caller reading the raw numbers would honour a loosening\nthe daemon promises never to honour."
+      "description": "`judge: { allow_at, deny_at }`. Read through `judge_thresholds()` only, for the\nreason `gate_retries()` gives: a caller reading the raw numbers would honour a loosening\nthe daemon promises never to honour."
     },
     "judge_resolve": {
       "$ref": "#/$defs/JudgeResolveConfig",
@@ -375,7 +375,7 @@
         "needed_at": null,
         "off_task_at": null
       },
-      "description": "Spec B D4: read through `resolve_thresholds()` only, for the reason `judge_thresholds()`\ngives: a caller reading the raw numbers would honour a loosening the daemon never honours."
+      "description": "Read through `resolve_thresholds()` only, for the reason `judge_thresholds()`\ngives: a caller reading the raw numbers would honour a loosening the daemon never honours."
     },
     "max_turns": {
       "default": null,
@@ -418,7 +418,7 @@
     },
     "revert_on_red": {
       "default": false,
-      "description": "Whether the daemon reverts a merge the post-merge gate bisected to a confirmed culprit\n(spec 2026-10-05 §6.2, D4). Off by default — a project that says nothing behaves exactly as\nbefore this key existed. The post-merge worker reads it only when `gate_after_land` is on as\nwell, since without that gate there is no culprit. Turning it on is the owner's decision\n(F3-8); nothing in the daemon sets it.",
+      "description": "Whether the daemon reverts a merge the post-merge gate bisected to a confirmed culprit\nOff by default — a project that says nothing behaves exactly as\nbefore this key existed. The post-merge worker reads it only when `gate_after_land` is on as\nwell, since without that gate there is no culprit. Turning it on is the owner's decision\n(F3-8); nothing in the daemon sets it.",
       "type": "boolean"
     },
     "schedules": {

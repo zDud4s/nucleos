@@ -17,8 +17,7 @@ import (
 )
 
 // fakeBrowser is a CDP server: enough of RFC 6455 to answer, and a scripted set of replies. It
-// exists so this package is tested without Chrome, for the reason `search.Fake` exists in the web
-// sidecar — a transport that needs a browser to be tested is a transport that is not tested.
+// exists so this package is tested without Chrome.
 type fakeBrowser struct {
 	listener net.Listener
 	URL      string

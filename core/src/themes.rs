@@ -1,4 +1,4 @@
-//! Themes above the entities (spec 2026-10-22 section 6). Proposes, never decides; the synthesis (B6,
+//! Themes above the entities. Proposes, never decides; the synthesis (B6,
 //! Phase 6) is owner-only text and never enters a prompt, the feed, the send queue or a log.
 use std::collections::HashSet;
 
@@ -165,7 +165,7 @@ async fn candidates(pool: &SqlitePool, model: &str) -> sqlx::Result<Vec<Candidat
             vector,
         })
         .collect();
-    // `k.trial = 0`: only the permanent is clustered (spec §7.2).
+    // `k.trial = 0`: only the permanent is clustered.
     let rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(
         "SELECT e.knowledge_id, e.dim, e.vector
            FROM knowledge_embeddings e JOIN knowledge k ON k.id = e.knowledge_id
@@ -442,7 +442,7 @@ pub async fn run_weekly(pool: &SqlitePool, model: &str, now: DateTime<Utc>) {
     }
 }
 
-// ---- Phase 6: the synthesis of an accepted theme (spec 2026-10-22 section 6.3, section 10) ----
+// ---- Phase 6: the synthesis of an accepted theme ----
 
 /// The standing instruction of a synthesis. The note lines are owner context: summarised, never copied.
 pub const SYNTHESIS_STANDING: &str = "You write a short plain-text synthesis (at most 2000 characters) \

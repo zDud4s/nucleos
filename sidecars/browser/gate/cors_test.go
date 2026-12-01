@@ -12,7 +12,7 @@ import (
 )
 
 // dashboard is a page on one host whose content lives on another, which is how a large part of the
-// web is built and was, until this, a page the agent read as empty.
+// web is built, and would read as empty without the cross-host ferry.
 func dashboard(t *testing.T, app, api *site, path string) (*browser.Snapshot, browser.Session) {
 	t.Helper()
 	driver, _ := fenced(t, admittingBoth(app, api))

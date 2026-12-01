@@ -1,5 +1,5 @@
 /*
-  The analytics view (spec analytics-fundacao §9), numbers first: a head row, four metric cards that
+  The analytics view, numbers first: a head row, four metric cards that
   each open one detail chart, the detail panel, and a lower row of the costliest sessions and quota.
   No colour of its own — every mark takes its tone from a `ui-chart-*` class in `ui.css`; the cards
   and panels are surface, border and text tokens only.

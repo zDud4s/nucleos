@@ -1,10 +1,8 @@
 //! The legacy bridge: a [`JobView`] read as the walker's input, and the walker's answer read back
 //! as a [`Next`].
 //!
-//! It exists for the differential test (spec 12.1): the old tables keep deciding, and the walker
-//! has to agree with every one of them. Until the engine builds `WalkState` from `job_nodes` rows
-//! nothing in production but the shadow differential calls it.
-// `walk_state_of` is only called by tests since C7 made the engine build its own `WalkState`;
+//! It exists for the differential test: the legacy decision keeps deciding and the walker must agree.
+// `walk_state_of` is only called by tests (the engine builds its own `WalkState`);
 // `step_as_next` is live (the shadow differential).
 #![allow(dead_code)]
 
@@ -15,9 +13,6 @@ use crate::workflows::walk::{Disabled, NodeState, Step, WalkState};
 
 /// The walker's input for a legacy `JobView`: node states for the singleton nodes, the work fan's
 /// rows, and the one engine fact the autopilot's round decision reads.
-///
-/// `graph` is accepted so the mapping can grow with the graph; today the autopilot's node ids
-/// (`spec`, `plan`, `review`, fan `work`) are the contract.
 pub fn walk_state_of(_graph: &WorkflowGraph, view: &JobView) -> (WalkState, Facts) {
     let mut nodes = std::collections::BTreeMap::new();
     let mut disabled = std::collections::BTreeMap::new();
@@ -33,7 +28,7 @@ pub fn walk_state_of(_graph: &WorkflowGraph, view: &JobView) -> (WalkState, Fact
         nodes.insert("plan".to_string(), NodeState::Running);
     }
 
-    // The old decision consults these two BEFORE the review state, even with a review running.
+    // `next_step` consults these two BEFORE the review state, even with a review running.
     if view.rounds.replanned == Replan::Done || view.rounds.round_added_nothing {
         nodes.insert("review".to_string(), NodeState::Skipped);
     } else {
@@ -51,7 +46,7 @@ pub fn walk_state_of(_graph: &WorkflowGraph, view: &JobView) -> (WalkState, Fact
             ReviewState::Retry => {
                 nodes.insert("review".to_string(), NodeState::RetryOwed);
             }
-            // A job with review off is the shadow-mode case of spec 6.
+            // A job with review off is the shadow-mode case.
             ReviewState::NotWanted => {
                 disabled.insert("review".to_string(), Disabled::Shadow);
             }
@@ -74,15 +69,14 @@ pub fn walk_state_of(_graph: &WorkflowGraph, view: &JobView) -> (WalkState, Fact
         disabled,
     };
 
-    // What the engine injects once the replan has landed (M1 S2-A).
+    // What the engine injects once the replan has landed.
     let mut facts = Facts::new();
     let done = view.rounds.replanned == Replan::Done;
     facts.insert("plan.done", if done { "true" } else { "false" });
     (state, facts)
 }
 
-/// The walker's answer as the old decision would have phrased it, or `None` where the old
-/// vocabulary has no word for it (`Stuck`, or a node the legacy job never had).
+/// The walker's answer as `next_step` would phrase it, or `None` for `Stuck` or a node the legacy job never had.
 pub fn step_as_next(step: &Step, _graph: &WorkflowGraph) -> Option<Next> {
     Some(match step {
         Step::RunNode {

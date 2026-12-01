@@ -23,17 +23,14 @@ use crate::voice::{
 };
 
 /// How long to wait for the hotkey's own modifiers to come up, as polls of `MODIFIER_POLL`.
-///
-/// Two seconds in total. Long enough for someone still lifting their fingers as the transcript lands,
-/// short enough that a modifier stuck by a lost key event does not hold the text hostage.
+/// Two seconds in total: long enough for someone still lifting their fingers, short enough that a
+/// modifier stuck by a lost key event does not hold the text hostage.
 const MODIFIER_POLLS: u32 = 100;
 const MODIFIER_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// How long to let the target application read our clipboard before offering the old one back.
-///
-/// The paste returns as soon as the keystroke is queued, but the receiving application reads the
-/// clipboard on its own schedule. Restoring immediately hands the previous value to something that has
-/// not read ours yet, which pastes the wrong text — and the failure looks like dictation being ignored.
+/// The receiving application reads the clipboard on its own schedule; restoring immediately would
+/// hand it the previous value and paste the wrong text.
 const CLIPBOARD_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// Emitted to the webview so it knows to open or close the microphone. The hotkey is registered in
@@ -41,15 +38,10 @@ const CLIPBOARD_SETTLE: std::time::Duration = std::time::Duration::from_millis(1
 const START_EVENT: &str = "voice://start";
 const STOP_EVENT: &str = "voice://stop";
 /// Emitted by the third chord, and carrying nothing.
-///
-/// The asymmetry with the other two is the design, not an omission. A dictation is a recording this
-/// process drives — it captured a window handle and it will paste into it — so its state lives here.
-/// A conversation is a MODE, and everything the mode does happens in the webview: the gate that hears
-/// speech, the queue that plays the answer, and the decision to stop that queue when somebody cuts in.
-/// `shell/src/lib/conversation.ts` says why that decision cannot afford to cross this boundary.
-///
-/// So this process contributes the one thing the webview cannot have — a chord that works when the
-/// window is not focused — and gets out of the way.
+/// The asymmetry with the other two is the design: a dictation is a recording this process drives
+/// (it holds a window handle and pastes into it), while a conversation is a mode that lives
+/// entirely in the webview (`shell/src/lib/conversation.ts` says why). This process only
+/// contributes a chord that works while the window is unfocused.
 const CONVERSATION_EVENT: &str = "voice://conversation-toggle";
 
 /// What the shell is doing right now, and which window it promised the text to.
@@ -93,19 +85,15 @@ pub struct Delivery {
 // -------------------------------------------------------------------------------------------------
 
 /// Offered to the person when the desktop itself forbids the paste, and read verbatim by
-/// `shell/src/components/Voice.tsx`. Wayland is a design decision, not a fault: no client may
-/// synthesise input into another client's window, so the text goes to the clipboard and the
-/// sentence says where it went and what to do about it.
+/// On Wayland no client may synthesise input into another client's window, so the text goes to the
+/// clipboard and the sentence says where it went.
 #[cfg(target_os = "linux")]
 const WAYLAND_HELD: &str = "this desktop runs Wayland, which lets no application type into another; the text is on the clipboard, paste it yourself";
 
 /// Offered to the person when the desktop gives no application a system-wide key grab, and read
-/// verbatim by `shell/src/pages/Voice.tsx`. Sibling of `WAYLAND_HELD` above and the same design
-/// decision seen from the other end: a Wayland compositor hands an ordinary client no global
-/// hotkey, so the chords would "register" and then never fire. Saying so is the whole value - a
-/// hotkey that never arrives is indistinguishable from the feature being broken.
-///
-/// Compiled in test builds on every host, so the decision below can be tested anywhere.
+/// Sibling of `WAYLAND_HELD`: a Wayland compositor hands an ordinary client no global hotkey, so
+/// the chords would "register" and never fire. Compiled in test builds on every host, so the
+/// decision below is testable anywhere.
 #[cfg(any(target_os = "linux", test))]
 const NO_GLOBAL_HOTKEYS: &str =
     "this desktop runs Wayland, which gives no application global hotkeys; use the buttons below";
@@ -120,18 +108,9 @@ enum Session {
 }
 
 /// Reads the session out of the three variables that carry it, in the only order that is safe.
-///
-/// A Wayland claim beats a `DISPLAY`, and that ordering is the whole reason this is a function
-/// rather than two inline conditions: XWayland exports `DISPLAY` too, so "there is a DISPLAY,
-/// therefore X11" reads a Wayland desktop as X11 and then synthesises a keystroke into a
-/// compositor that permits no such thing. Nothing fails loudly - the events are simply never
-/// delivered, which on screen is indistinguishable from dictation being ignored.
-///
-/// An empty string is absent, not present-and-blank. An exported-but-cleared `WAYLAND_DISPLAY` is
-/// a variable somebody unset badly, and reading it as a compositor would refuse to type on a
-/// desktop that could have been typed into - the opposite mistake, and just as invisible. By the
-/// same rule a session type naming X11 with nothing behind it names no server anything can reach,
-/// so that is `Unknown` rather than `X11`.
+/// A Wayland claim beats a `DISPLAY`: XWayland exports `DISPLAY` too, so "a DISPLAY means X11"
+/// would synthesise keystrokes a compositor never delivers. An empty string is absent (a badly
+/// unset variable), and a session type naming X11 with no display behind it is `Unknown`.
 #[cfg(any(target_os = "linux", test))]
 fn session_from(
     wayland_display: Option<&str>,
@@ -152,15 +131,10 @@ fn session_from(
 }
 
 /// Whether this session has global hotkeys to give, and the sentence to show when it has not.
-///
-/// `None` means "no reason to refuse" and not "no desktop": X11 delivers the grabs, and a session
-/// nothing could identify is an environment that arrived incomplete rather than a compositor that
-/// forbids them - refusing there would take working chords away from an X11 desktop. Only Wayland
-/// is answered with a sentence, because only Wayland is known to accept the registration and then
-/// deliver nothing.
-///
-/// Pure, and compiled in test builds everywhere, so the rule is tested on the host that runs the
-/// gate rather than only on the one platform it governs.
+/// `None` means "no reason to refuse", not "no desktop": X11 delivers the grabs, and an
+/// unidentifiable session is an incomplete environment, so refusing there would take working chords
+/// away. Only Wayland accepts the registration and then delivers nothing. Pure and compiled in test
+/// builds everywhere.
 #[cfg(any(target_os = "linux", test))]
 fn hotkeys_unavailable_for(session: Session) -> Option<&'static str> {
     match session {
@@ -290,11 +264,9 @@ mod platform {
     }
 
     /// The window the window manager says is active, or `None` when there is no answer to trust.
-    ///
-    /// `_NET_ACTIVE_WINDOW` on the root window is the EWMH answer, and it is the window manager's
-    /// rather than the server's - a desktop running no EWMH-compliant WM simply has no such
-    /// property, which is a real answer and not an error. Anything that is not a live X11 session
-    /// gets `None` too, because `voice::decide_paste` already treats `None` as "do not type".
+    /// `_NET_ACTIVE_WINDOW` (EWMH) is the window manager's answer; a WM without it has no such
+    /// property, which is `None`, not an error. Non-X11 sessions are `None` too
+    /// (`voice::decide_paste` treats `None` as "do not type").
     pub fn foreground_window() -> Option<isize> {
         if session() != Session::X11 {
             return None;
@@ -326,15 +298,9 @@ mod platform {
     }
 
     /// Whether any key a hotkey chord can use is still physically down.
-    ///
-    /// `true` on every failure, and that is the point: the honest answer to "is a modifier down"
-    /// when the X server cannot be reached is "cannot tell", and this module already treats
-    /// "cannot tell" as "do not type". Reporting `false` would let the paste go ahead into a
-    /// window whose state nobody has read.
-    ///
-    /// The four bits are X11's own names for the chord keys: `MOD1` is Alt on every layout in
-    /// practice and `MOD4` is Super. X reports the modifier and not the key, so there is no
-    /// separate left/right bit - this is the Windows shim's five virtual keys in four masks.
+    /// `true` on every failure: "cannot tell" is treated as "do not type" across this module.
+    /// `MOD1` is Alt and `MOD4` is Super; X reports the modifier, not the key, so there is no
+    /// left/right bit.
     pub fn modifiers_down() -> bool {
         let chord = KeyButMask::SHIFT | KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4;
         let Ok((conn, screen)) = x11rb::connect(None) else {
@@ -353,12 +319,9 @@ mod platform {
     }
 
     /// Sends Ctrl+V through the XTest extension.
-    ///
-    /// XTest rather than `send_event`, because an event delivered by `send_event` is flagged as
-    /// synthetic and most toolkits drop it; XTest injects at the server's own input queue, where it
-    /// is indistinguishable from a keypress. The four events go as four requests - X has no atomic
-    /// batch - then `flush` and `sync`, and `sync` is what turns a request the server refused into
-    /// an error this function can see rather than a silent nothing.
+    /// XTest rather than `send_event`, whose events are flagged synthetic and dropped by most
+    /// toolkits. X has no atomic batch, so the four events go as four requests, then `flush` and
+    /// `sync`; `sync` turns a refused request into an error.
     pub fn send_paste() -> bool {
         let Ok((conn, screen)) = x11rb::connect(None) else {
             return false;
@@ -390,12 +353,9 @@ mod platform {
     }
 
     /// Why the text cannot be typed on this desktop, when it cannot.
-    ///
-    /// Wayland is the only such desktop here, and the refusal is by design rather than by bug: a
-    /// compositor delivers input to the focused client and to nobody else, so there is no call this
-    /// process could make. `None` everywhere else, a session nobody could identify included -
-    /// `foreground_window` refuses that one on its own, with the reason the rest of the module
-    /// already uses.
+    /// Wayland only, and by design: a compositor delivers input to the focused client and nobody
+    /// else. `None` elsewhere, an unidentified session included (`foreground_window` refuses that
+    /// one itself).
     pub fn paste_unsupported() -> Option<&'static str> {
         if session() == Session::Wayland {
             Some(WAYLAND_HELD)
@@ -405,10 +365,8 @@ mod platform {
     }
 
     /// Where this keyboard currently keeps a given keysym, or `None` when it keeps it nowhere.
-    ///
-    /// The server reports the whole table at once - `keysyms_per_keycode` entries per key, from
-    /// `min_keycode` up - so the position of the first chunk holding the keysym, offset by
-    /// `min_keycode`, is the keycode.
+    /// The server reports the whole table at once, `keysyms_per_keycode` entries per key from
+    /// `min_keycode`; the first chunk holding the keysym, offset by `min_keycode`, is the keycode.
     fn keycode_for(conn: &impl Connection, keysym: u32) -> Option<u8> {
         let (min, max) = {
             let setup = conn.setup();
@@ -433,25 +391,17 @@ mod platform {
 // -------------------------------------------------------------------------------------------------
 
 /// Offered to the person when macOS has not granted this application Accessibility access, and read
-/// verbatim by `shell/src/pages/Voice.tsx`. Like the Wayland refusal this is a design decision and
-/// not a fault: synthesising input into another application is exactly the power macOS asks the
-/// person to hand over explicitly, so until they have, the text goes to the clipboard and the
-/// sentence says where it went and where to turn the permission on.
+/// verbatim by `shell/src/pages/Voice.tsx`. Synthesising input into another application is a
+/// permission macOS asks the person to grant, so until then the text goes to the clipboard and the
+/// sentence says where to turn it on.
 #[cfg(target_os = "macos")]
 const ACCESSIBILITY_HELD: &str = "macOS has not given NucleOS Accessibility access, so it cannot type; the text is on the clipboard. Allow it in System Settings > Privacy & Security > Accessibility";
 
 /// Whether the flags Quartz reports include any key a hotkey chord can use.
-///
-/// A function rather than an inline mask because it is the one macOS decision that can be checked
-/// without a Mac: `CGEventSourceFlagsState` cannot be called here, but the bits it returns are
-/// documented constants, so the READING of them is tested on every platform.
-///
-/// The four are `CGEventFlags`' own names: `CGEventFlagShift` 0x20000, `CGEventFlagControl`
-/// 0x40000, `CGEventFlagAlternate` 0x80000 (the Option key) and `CGEventFlagCommand` 0x100000.
-/// Everything else the field carries is state nobody is holding down - `CGEventFlagAlphaShift` is
-/// caps lock being ON, `CGEventFlagNumericPad` is which part of the keyboard a key came from - and
-/// reading one of those as a held modifier would refuse every paste forever, which on screen looks
-/// exactly like dictation being ignored.
+/// A function so the one macOS decision checkable without a Mac (the READING of documented bits) is
+/// tested everywhere. The four are `CGEventFlags`' Shift 0x20000, Control 0x40000, Alternate
+/// 0x80000 (Option) and Command 0x100000. Other bits (caps lock ON, numeric pad) are not held keys,
+/// and counting them would refuse every paste.
 #[cfg(any(target_os = "macos", test))]
 fn flags_hold_a_modifier(flags: u64) -> bool {
     const SHIFT: u64 = 0x20000;
@@ -462,17 +412,10 @@ fn flags_hold_a_modifier(flags: u64) -> bool {
 }
 
 /// Which window a dictation will be compared against, from the PID that owns the frontmost one.
-///
-/// macOS gives an ordinary application no supported way to name another application's window, so
-/// the window this process remembers is really its owner PID - and two windows of the SAME
-/// application therefore compare equal. `deliver()` will not notice somebody moving between two
-/// documents of one editor, only a move to a different application. That is a deliberate,
-/// documented loss of precision and not an oversight to be tidied away later; it errs on the side
-/// of letting a paste through that a finer comparison would have held, into an application the
-/// person did dictate into.
-///
-/// `None` survives the mapping untouched, because `voice::decide_paste` reads `None` as "do not
-/// type" and turning it into an id would let delivery paste into whatever happens to be in front.
+/// macOS gives no supported way to name another application's window, so the remembered window is
+/// the owner PID: two windows of the SAME application compare equal. This is a deliberate loss of
+/// precision, not an oversight; it errs toward letting a paste through into an app the person did
+/// dictate into. `None` survives the mapping because `decide_paste` reads it as "do not type".
 #[cfg(any(target_os = "macos", test))]
 fn macos_front_window_id(pid: Option<i32>) -> Option<isize> {
     pid.map(|pid| pid as isize)
@@ -528,15 +471,11 @@ mod platform {
 
     /// The application in front, named by the PID that owns its frontmost window, or `None` when
     /// there is no answer to trust.
-    ///
-    /// `kCGWindowListOptionOnScreenOnly` returns the on-screen windows in front-to-back order, so
-    /// the FIRST entry at layer 0 is the frontmost ordinary window. The layer filter is what keeps
-    /// the menu bar, the Dock, a notification and every other floating panel from being read as
-    /// the window somebody dictated into; `kCGWindowListExcludeDesktopElements` drops the desktop
-    /// itself for the same reason.
-    ///
-    /// Note what this does NOT need: the window list is public information, so it answers before
-    /// Accessibility has been granted. `paste_unsupported` is what refuses in that case.
+    /// `kCGWindowListOptionOnScreenOnly` lists windows front to back, so the FIRST layer-0 entry is
+    /// the frontmost ordinary window; the layer filter keeps the menu bar, Dock and floating panels
+    /// out, and `kCGWindowListExcludeDesktopElements` drops the desktop. The list is public
+    /// information, so it answers before Accessibility is granted (`paste_unsupported` refuses
+    /// then).
     pub fn foreground_window() -> Option<isize> {
         let windows = copy_window_info(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
@@ -573,30 +512,18 @@ mod platform {
     }
 
     /// Whether any key a hotkey chord can use is still physically down.
-    ///
-    /// The convention the Windows and Linux shims follow is that "cannot tell" means "do not
-    /// type", and every caller reads it that way. There is no failure to report here to hold that
-    /// line with: `CGEventSourceFlagsState` returns flags or a zero and has no error channel at
-    /// all, so a state it could not read is indistinguishable from nothing being held. That is the
-    /// one place this module is less careful than the other two, and it is the API's shape rather
-    /// than a choice made here - the honest `true` the other two return on a failed connection has
-    /// no call to hang off.
+    /// The other shims treat "cannot tell" as "do not type", but `CGEventSourceFlagsState` has no
+    /// error channel, so an unreadable state looks like nothing held. That is the API's shape, not
+    /// a choice made here.
     pub fn modifiers_down() -> bool {
         flags_hold_a_modifier(unsafe { CGEventSourceFlagsState(HID_SYSTEM_STATE) })
     }
 
     /// Sends Cmd+V as two Quartz events, each carrying the Command flag.
-    ///
-    /// Two events and not the Windows shim's four: on macOS the modifier travels ON the key event
-    /// as a flag rather than as a keystroke of its own, so a Cmd-down/Cmd-up pair is neither needed
-    /// nor correct - and the flag has to be set before the event is posted, because posting is what
-    /// hands it to the system.
-    ///
-    /// `CGEventTapLocation::HID` posts at the hardware event tap, the earliest point, which is
-    /// where a key the person actually pressed would enter; a session-level post skips taps a real
-    /// keystroke would have passed through. Posting reports nothing back at all, so the only honest
-    /// answer this function has is whether both events could be created - a paste refused for want
-    /// of Accessibility is caught by `paste_unsupported` before ever reaching here.
+    /// Two events, not the Windows shim's four: on macOS the modifier is a flag on the key event,
+    /// set before posting. `CGEventTapLocation::HID` posts at the hardware tap, where a real
+    /// keypress would enter. Posting reports nothing back, so the answer is whether both events
+    /// could be created; a missing Accessibility grant is caught earlier by `paste_unsupported`.
     pub fn send_paste() -> bool {
         let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
             return false;
@@ -615,13 +542,9 @@ mod platform {
     }
 
     /// Why the text cannot be typed on this Mac, when it cannot.
-    ///
-    /// Accessibility is the only such reason here, and it is a permission rather than a bug: macOS
-    /// asks the person, in System Settings and not from inside the application, to hand over the
-    /// power to type into another application. Until they have, a posted event is accepted and
-    /// delivered nowhere - which on screen is indistinguishable from dictation being ignored - so
-    /// the question is asked before any event is created, and `deliver()` puts the text on the
-    /// clipboard when it answers.
+    /// Accessibility is a permission the person grants in System Settings; until then a posted
+    /// event is accepted and delivered nowhere, so this is asked before any event is created and
+    /// `deliver()` puts the text on the clipboard instead.
     pub fn paste_unsupported() -> Option<&'static str> {
         if unsafe { AXIsProcessTrusted() } != 0 {
             None
@@ -772,9 +695,7 @@ pub(crate) fn abandon_now(state: &Dictation) {
 
 /// Puts the shell back to idle when the webview could not finish — a refused capture, an unreachable
 /// daemon, a microphone the person declined.
-///
-/// Without this the phase stays `Transcribing`, which absorbs every later press: the feature would
-/// simply stop responding, with nothing on screen saying why.
+/// Without this the phase stays `Transcribing`, which absorbs every later press.
 #[tauri::command]
 pub fn voice_abandon(app: AppHandle, state: State<'_, Dictation>) -> Result<(), String> {
     {
@@ -788,9 +709,8 @@ pub fn voice_abandon(app: AppHandle, state: State<'_, Dictation>) -> Result<(), 
 
 /// Asked by the Voice tab BEFORE it registers anything: a desktop that gives no global hotkeys
 /// gets the sentence instead of three chords nobody will ever hear.
-///
-/// Only Linux has a session to read - Windows and macOS both hand an application real grabs, so
-/// there is nothing to refuse and the answer is `None` by construction rather than by probing.
+/// Only Linux has a session to read; Windows and macOS give real grabs, so the answer there is
+/// `None` by construction.
 #[tauri::command]
 pub fn voice_hotkeys_unavailable() -> Option<&'static str> {
     #[cfg(target_os = "linux")]
@@ -834,11 +754,8 @@ fn deliver(text: &str, recorded_into: Option<WindowId>) -> Delivery {
         held: Some(reason),
     };
 
-    // Asked before anything else, because on a desktop that lets no application type into
-    // another there is nothing left to check: the clipboard IS the delivery, and every question
-    // below - which window, which modifiers, whose clipboard to give back - is about a keystroke
-    // that will not be sent. On Windows this is always `None`, so the path below stays exactly
-    // what it was.
+    // Asked first: on a desktop that lets no application type into another the clipboard IS the
+    // delivery, and every question below is about a keystroke that will not be sent.
     if let Some(reason) = platform::paste_unsupported() {
         let _ = set_clipboard_text(text);
         return held(reason);
@@ -965,11 +882,8 @@ fn register_hotkeys(
 }
 
 /// Which of the four chords fired.
-///
-/// A third enum rather than a third `Kind`, because these are not three of the same thing: two of
-/// them start a recording this process owns, and the third toggles a mode it does not. Folding them
-/// into `Kind` would put a value in the type that serialises into the núcleo's `kind` parameter and
-/// is never sent there.
+/// A third enum rather than a third `Kind`: two chords start a recording this process owns, the
+/// third toggles a mode it does not, and `Kind` serialises into the núcleo's `kind` parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Chord {
     Dictation,
@@ -1035,10 +949,8 @@ mod tests {
     /// A Wayland desktop is still Wayland when XWayland has handed us a `DISPLAY`.
     #[test]
     fn wayland_wins_over_an_xwayland_display() {
-        // This is the whole reason the question is asked by a function rather than inline: XWayland
-        // exports `DISPLAY` as well, so "there is a DISPLAY, therefore X11" reads a Wayland desktop
-        // as X11 and then synthesises a keystroke no compositor will deliver. The paste fails
-        // silently, which looks exactly like dictation being ignored.
+        // XWayland exports `DISPLAY` as well, so "a DISPLAY means X11" would misread Wayland as X11
+        // and the paste would fail silently.
         assert_eq!(
             session_from(Some("wayland-0"), None, Some(":0")),
             Session::Wayland
@@ -1062,8 +974,7 @@ mod tests {
         assert_eq!(session_from(None, Some("x11"), Some(":0")), Session::X11);
         assert_eq!(session_from(None, Some("tty"), Some(":1")), Session::X11);
         // An exported-but-empty `WAYLAND_DISPLAY` is a variable somebody cleared, not a compositor.
-        // Reading it as present would refuse to type on a desktop that can be typed into — the
-        // opposite mistake, and just as invisible.
+        // Reading it as present would refuse to type on a desktop that can be typed into.
         assert_eq!(session_from(Some(""), None, Some(":0")), Session::X11);
     }
 
@@ -1080,13 +991,9 @@ mod tests {
     }
 
     /// A Wayland session has no global hotkeys to give, and the page has to be told so.
-    ///
-    /// The failure this prevents is a silent one: no Wayland compositor hands an ordinary client
-    /// a system-wide grab, so the chords "register" and then simply never fire. On screen that is
-    /// indistinguishable from the feature being broken, and there is nowhere to read why. X11 and
-    /// a session nothing identified both keep their hotkeys - `None` here means "no reason to
-    /// refuse", not "no desktop": refusing on Unknown would take the chords away from a working
-    /// X11 session whose environment merely arrived incomplete.
+    /// Pins the silent failure: no Wayland compositor gives a system-wide grab, so chords would
+    /// register and never fire. `None` means no reason to refuse, so X11 and Unknown keep their
+    /// hotkeys.
     #[test]
     fn no_global_hotkeys_on_a_wayland_session() {
         let wayland = hotkeys_unavailable_for(Session::Wayland);
@@ -1109,11 +1016,8 @@ mod tests {
     /// A modifier the person is still holding turns a synthesized Cmd+V into another chord.
     #[test]
     fn any_held_modifier_blocks_the_paste() {
-        // Cmd+V is only Cmd+V when nothing else is down. With Shift held, the same synthesized
-        // chord arrives as Cmd+Shift+V, which pastes without formatting in some applications and
-        // is a different command altogether in others; with Option or Control it is something
-        // else again. So a held modifier HOLDS the paste instead of sending it, and the person
-        // keeps the text on the clipboard rather than getting a surprise typed into their window.
+        // With Shift held the synthesized chord arrives as Cmd+Shift+V, a different command; so a
+        // held modifier HOLDS the paste and the text stays on the clipboard.
         assert!(!flags_hold_a_modifier(0));
         // The four `CGEventFlags` bits that count, each one alone: Shift, Control, Option, Command.
         assert!(flags_hold_a_modifier(0x20000));
@@ -1122,20 +1026,14 @@ mod tests {
         assert!(flags_hold_a_modifier(0x100000));
         // Two of them together are still "something is held".
         assert!(flags_hold_a_modifier(0x20000 | 0x100000));
-        // A bit outside the mask is not a held key. `CGEventFlags` also carries state nobody is
-        // holding down at all, and reading one of those as a modifier would refuse every paste
-        // forever, which on screen looks exactly like dictation being ignored.
+        // A bit outside the mask is not a held key.
         assert!(!flags_hold_a_modifier(0x1));
     }
 
     /// A front window is named by the process that owns it, and that costs precision on purpose.
     #[test]
     fn a_front_window_is_named_by_its_owner_pid() {
-        // macOS gives an ordinary application no supported way to name another application's
-        // window, so the window we remember is really its owner PID. Two windows of the SAME
-        // application therefore compare equal, and `deliver()` will not notice the person moving
-        // between them - it only notices a move to a different app. That is a deliberate,
-        // documented loss of precision, not an oversight to be tidied away later.
+        // See `macos_window_id`: two windows of the same app compare equal, on purpose.
         assert_eq!(macos_front_window_id(Some(4321)), Some(4321));
         // Nothing in front is nothing to remember, and the `None` has to survive the mapping:
         // turning it into an id would let delivery paste into whatever happens to be there.

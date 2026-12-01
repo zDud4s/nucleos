@@ -15,10 +15,8 @@ import (
 
 // fenceCallTimeout bounds every answer to a paused request.
 //
-// It is generous because the cost of being late is bounded and the cost of giving up is not: a
-// paused request that never gets an answer wedges the renderer, and a wedged renderer looks exactly
-// like a page the fence blocked. The spike made that mistake and recorded a false PASS for it, which
-// is why this timeout exists at all rather than the context being inherited from nothing.
+// It is generous because being late is bounded and giving up is not: a paused request that never
+// gets an answer wedges the renderer, which looks exactly like a page the fence blocked.
 const fenceCallTimeout = 20 * time.Second
 
 // fetchPaused is Fetch.requestPaused. The response fields are pointers and empty strings because
@@ -45,19 +43,16 @@ func (p fetchPaused) atResponseStage() bool {
 
 // onFetchPaused is the fence.
 //
-// Every path through this function answers the request. That is not tidiness — it is the single
-// invariant the whole file is arranged around, and the reason continueRequest and continueResponse
-// both fall back to failRequest instead of returning. See [answerOrFail].
+// Every path through this function answers the request: the single invariant the file is arranged
+// around, and why continueRequest and continueResponse fall back to failRequest. See [answerOrFail].
 func (d *Driver) onFetchPaused(event cdp.Event) {
 	if event.Method != "Fetch.requestPaused" {
 		return
 	}
 	var paused fetchPaused
 	if err := json.Unmarshal(event.Params, &paused); err != nil || paused.RequestID == "" {
-		// Without a requestId there is no handle to answer with, so there is genuinely nothing to
-		// do. The renderer waits out its own timeout. Worth knowing this branch exists: it is the
-		// only way a request goes unanswered, and it requires Chrome to have sent something
-		// unparseable.
+		// Without a requestId there is no handle to answer with; the renderer waits out its own
+		// timeout. The only way a request goes unanswered, and it needs unparseable input.
 		return
 	}
 
@@ -98,14 +93,12 @@ func (d *Driver) answerRequest(ctx context.Context, on cdp.SessionID, paused fet
 		Headers:      paused.Request.Headers,
 	}
 
-	// The write rule's fifth condition, and the only part of the fence that is about an instant
-	// rather than about configuration: was this submission caused by an act? Looked up before the
-	// decision and CONSUMED after it, so a POST refused for something else — the wrong origin, a
-	// profile with no grant — does not also burn the window the act opened.
+	// The write rule's fifth condition, the only one about an instant rather than configuration: was
+	// this submission caused by an act? Looked up before the decision and CONSUMED after it, so a
+	// POST refused for something else does not also burn the window the act opened.
 	//
-	// NeedsWriteWindow rather than a method check written out here, so this side cannot drift from
-	// the side that judges: a request Decide judges by the write rule and that arrives with Armed
-	// unfilled would be refused for a reason that is true of the field and false of the world.
+	// NeedsWriteWindow rather than a method check here, so this side cannot drift from the side that
+	// judges (Decide would refuse a write rule request that arrives with Armed unfilled).
 	var owner *session
 	var window *writeWindow
 	if fence.NeedsWriteWindow(request) {
@@ -122,18 +115,15 @@ func (d *Driver) answerRequest(ctx context.Context, on cdp.SessionID, paused fet
 		return
 	}
 	if window != nil {
-		// Only now, and only here. What is written down is what LEFT — a submission the fence
-		// stopped is a refusal, and the record of what an agent did as the person must not contain
-		// things it did not do.
+		// Only now: what is written down is what LEFT; the record of what an agent did as the person
+		// must not contain submissions the fence stopped.
 		d.takeWrite(owner, window, request.Method, request.URL)
 	}
 
 	params := map[string]any{"requestId": paused.RequestID}
 	if wantsResponseStage(paused.ResourceType) {
-		// Ask for the second pause only where it buys something. A document needs it for the CSP,
-		// and "Other" is how Chrome classifies the fetch behind a download that never becomes a
-		// document. Images, scripts and stylesheets get waved through in one hop: a second pause per
-		// asset would double the interception cost of every page for a check that cannot fire.
+		// Ask for the second pause only where it buys something: a document (CSP) or "Other" (how
+		// Chrome classifies the fetch behind a download). Assets go through in one hop.
 		params["interceptResponse"] = true
 	}
 	d.answerOrFail(ctx, on, paused.RequestID, "Fetch.continueRequest", params)
@@ -167,14 +157,12 @@ func (d *Driver) answerResponse(ctx context.Context, session cdp.SessionID, paus
 
 	params := map[string]any{"requestId": paused.RequestID}
 	if isDocumentType(paused.ResourceType) && !fence.CarriesFence(paused.ResponseHeaders) && paused.ResponseStatusCode != nil {
-		// The CSP goes on every document, in a frame or not. Spec §5.4's earlier version said "top
-		// level", and an iframe is a document that is not top level — which was the gap.
+		// The CSP goes on every document, in a frame or not (an iframe is a document that is not top
+		// level).
 		//
 		// Both fields together or neither, MEASURED: continueResponse answers "Cannot override only
-		// status or headers, both should be provided". An earlier version sent the status on every
-		// response and the headers only on documents, so every non-document response-stage pause was
-		// rejected and fell through to failRequest — which looked exactly like the fence working, and
-		// blocked the page it was supposed to let through.
+		// status or headers, both should be provided". Sending only one rejects the call, which falls
+		// through to failRequest and looks exactly like the fence working.
 		params["responseCode"] = *paused.ResponseStatusCode
 		params["responseHeaders"] = fence.InjectCSP(paused.ResponseHeaders)
 	}
@@ -183,11 +171,9 @@ func (d *Driver) answerResponse(ctx context.Context, session cdp.SessionID, paus
 
 // answerOrFail sends an answer and, if the browser refuses it, falls back to failing the request.
 //
-// The fallback is the point. continueResponse can be rejected for reasons that have nothing to do
-// with policy — a request already torn down, a Chrome that renamed a parameter — and the tempting
-// thing to write is a return. A return leaves the request paused, which does not mean "blocked": it
-// means the renderer is stuck, and a test asserting "the page did not load" passes for the wrong
-// reason. That is exactly how the spike produced a false PASS (§11).
+// The fallback is the point. continueResponse can be rejected for reasons unrelated to policy (a
+// torn-down request, a renamed parameter); returning would leave the request paused, which means a
+// stuck renderer, not "blocked", and a "page did not load" test would pass for the wrong reason.
 func (d *Driver) answerOrFail(ctx context.Context, session cdp.SessionID, requestID, method string, params map[string]any) {
 	if _, err := d.conn.Call(ctx, session, method, params); err == nil {
 		return
@@ -215,11 +201,10 @@ func wantsResponseStage(resourceType string) bool {
 
 // recordedRefusal is one thing the fence stopped, kept so the act that caused it can report it.
 //
-// Session is "" when the CDP session could not be traced back to one of ours — an out-of-process
-// iframe, or an event delivered on the browser session. Act treats an unattributed refusal as its
-// own, which is right when one session is acting and imprecise when several are at once. Named here
-// rather than hidden: the alternative is dropping the refusal, and a fence that stops something
-// without telling the agent is a fence the agent will walk into again on the next turn.
+// Session is "" when the CDP session could not be traced back to one of ours (an out-of-process
+// iframe, or an event on the browser session). Act treats an unattributed refusal as its own:
+// imprecise when several sessions act at once, but better than dropping a refusal the agent would
+// walk into again.
 type recordedRefusal struct {
 	Session     browser.SessionID
 	Consequence browser.Consequence
@@ -236,24 +221,16 @@ const refusalCap = 256
 //
 // # Why the frame id and not the session
 //
-// Every other recorder here resolves cdpToSession[event.Session] and this one cannot: Fetch.enable
-// is on the BROWSER session (Connect, and spec §5.8 for why it has to be), so every paused request
-// in the whole browser arrives under that one id. It names no page. A first version looked the
-// session up anyway, found nothing, and quietly recorded no status at all — which the gate caught
-// only because it asserted a number rather than the absence of one.
-//
-// The frame id does name a page, and it is the only thing in the event that does. It is minted per
-// frame across the browser, and a session's main frame is fixed when the session is created and
-// never reassigned, so matching on it keeps meaning the same thing for the life of the session and
-// across every navigation in it.
+// Other recorders resolve cdpToSession[event.Session], but Fetch.enable is on the BROWSER session
+// so every paused request arrives under that one id and it names no page. The frame id
+// does: it is minted per frame browser-wide, and a session's main frame is fixed at creation, so it
+// keeps its meaning across every navigation.
 //
 // # Why no match is the right answer for a frame
 //
-// The status is the PAGE's. An advertisement, a widget or a tracker that 404s inside an iframe says
-// nothing about whether the article loaded, and reporting it as the page's status would be worse
-// than reporting nothing: the agent would abandon a page that is perfectly fine, with the reading
-// agreeing. A subframe's id matches no session's main frame, so it falls out of this loop unrecorded
-// — the exclusion is the loop's ordinary behaviour rather than a rule that could be forgotten.
+// The status is the PAGE's. An ad or tracker that 404s in an iframe must not be reported as the
+// page's status. A subframe's id matches no session's main frame, so it falls out of the loop
+// unrecorded by construction.
 func (d *Driver) recordStatus(frame string, status int) {
 	if frame == "" {
 		return
@@ -307,14 +284,10 @@ func (d *Driver) refusalCount() int {
 
 // refusalSettle is how long an act waits to see whether the fence stopped what it started.
 //
-// A click that triggers a request is not synchronous with the request, so there is no event to wait
-// on — only a window. MEASURED against real Chrome: a form submission from a click takes well over
-// the 300ms this was first set to, and the first gate run duly reported "done" for a POST the fence
-// had stopped — the exact failure spec §6.2's second half exists to prevent.
-//
-// The window is not the whole answer, because no fixed window can be. A refusal that arrives after it
-// is carried over and reported on the session's NEXT act (see session.reportedUpTo), so the agent
-// learns late rather than never.
+// A click that triggers a request is not synchronous with it, so there is no event to wait on, only
+// a window. MEASURED against real Chrome: a form submission from a click takes well over 300ms.
+// No fixed window is the whole answer: a refusal arriving after it is carried over and reported on
+// the session's NEXT act (see session.reportedUpTo).
 const refusalSettle = 1500 * time.Millisecond
 
 // refusalFor waits briefly for a refusal newer than `since` belonging to this session.

@@ -4,7 +4,7 @@
 
 //!
 //! **Where the pieces meet.** `open_branch` and `bind_branch` are the two moves of a branch before
-//! its node works (spec R8). Both hold the job's lock (`http::job_lock`) from the read of the
+//! its node works. Both hold the job's lock (`http::job_lock`) from the read of the
 //! manifest to its write, as every writer of a manifest does. `save_launch` keeps what each
 //! `launch` was asked to start, so that `relaunch_resumed` (boot) and `answer_and_relaunch` (an
 //! answered decision) have a prompt to start the agent from again.
@@ -41,9 +41,8 @@ const BYTES_PER_GB: f64 = 1_073_741_824.0;
 
 /// Longest leaf directory name `worktree_path` and `target_dir` produce, in characters.
 ///
-/// A tree branch is named after its work, and a long name stacks up in a checkout path that
-/// Windows then trips over (`MAX_PATH`, and `os error 206` once such a path rides on a command
-/// line). 60 leaves room for the project prefix and the files inside the tree.
+/// A long name stacks up in a checkout path that Windows trips over (`MAX_PATH`, and `os error 206`
+/// on a command line). 60 leaves room for the project prefix and the files inside the tree.
 pub const MAX_DIR_LEAF: usize = 60;
 
 /// `<tree>-<branch>`, capped at `MAX_DIR_LEAF` characters. A name that fits is returned as it
@@ -104,82 +103,7 @@ pub fn dev_home() -> PathBuf {
     base.join("nucleos-dev")
 }
 
-/// Where `scripts/heavy.py` keeps its state: `NUCLEOS_HEAVY_DIR`, else `<home>/.nucleos/heavy`.
-/// Mirrors heavy.py's `state_dir` (Python's `Path.home()`: `USERPROFILE` on Windows, `HOME`
-/// elsewhere); it only names the directory. `None` when neither is known.
-pub fn heavy_state_dir() -> Option<PathBuf> {
-    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let home = std::env::var_os(home_var).map(PathBuf::from);
-    heavy_state_dir_from(std::env::var_os("NUCLEOS_HEAVY_DIR"), home)
-}
-
-/// `heavy_state_dir` with its two inputs injected, so tests need not touch the environment.
-pub fn heavy_state_dir_from(
-    override_dir: Option<std::ffi::OsString>,
-    home: Option<PathBuf>,
-) -> Option<PathBuf> {
-    if let Some(dir) = override_dir.filter(|dir| !dir.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    home.filter(|home| !home.as_os_str().is_empty())
-        .map(|home| home.join(".nucleos").join("heavy"))
-}
-
-/// Where heavy.py keeps its cargo target pools (`.cargo-target-pool-<k>`): `NUCLEOS_HEAVY_TD_ROOT`,
-/// else the dev home. Mirrors heavy.py's `_td_root`.
-pub fn heavy_td_root() -> PathBuf {
-    std::env::var_os("NUCLEOS_HEAVY_TD_ROOT")
-        .filter(|root| !root.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(dev_home)
-}
-
-/// The extra writable directories a tree leaf run needs to run its self-check through
-/// `scripts/heavy.py`, and nothing else:
-/// - heavy's state dir,
-/// - the run's `--filter-run` full-log dir,
-/// - each `.cargo-target-pool-*` directory that already exists under `td_root` (each is the
-///   `CARGO_TARGET_DIR` heavy hands to cargo), and
-/// - `<dev>/scratch`, when `dev` exists (heavy's stall dumps and one-off logs).
-///
-/// Deliberately NOT the dev home: it also holds `run\` (the staged daemon `nucleos-core.exe`, which
-/// a leaf could otherwise replace), `archive\` and `cargo-target\`. Missing inputs are skipped.
-pub fn leaf_self_check_dirs(
-    heavy: Option<PathBuf>,
-    data_dir: Option<&Path>,
-    run_id: i64,
-    dev: &Path,
-    td_root: &Path,
-) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    dirs.extend(heavy);
-    if let Some(data_dir) = data_dir {
-        dirs.push(crate::execution::output_filter::run_log_dir(
-            data_dir, run_id,
-        ));
-    }
-    let mut pools: Vec<PathBuf> = std::fs::read_dir(td_root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".cargo-target-pool-")
-                && entry.path().is_dir()
-        })
-        .map(|entry| entry.path())
-        .collect();
-    pools.sort();
-    dirs.extend(pools);
-    if dev.is_dir() {
-        dirs.push(dev.join("scratch"));
-    }
-    dirs
-}
-
-/// `check_id` of `tree_state.py`, tightened for git: letters, digits, `.`, `_` and `-`, starting
+/// A valid id, tightened for git: letters, digits, `.`, `_` and `-`, starting
 /// with a letter or digit, and no `..`, trailing `.` or `.lock`, which a git ref refuses.
 fn valid_name(value: &str) -> bool {
     value
@@ -466,8 +390,7 @@ pub(super) fn make_link(source: &Path, link: &Path) -> Result<(), String> {
 
 /// The text a junction points at: backslashes, and an upper-case drive letter. A project root
 /// registered from VS Code reads `c:\...`, and a junction to `c:\...\shell\node_modules` made
-/// vitest load itself twice (once per drive spelling), failing every shell test file with "failed
-/// to find the current suite" (sandbox fase 1, leaf 1f, 2026-11-12).
+/// vitest load itself twice (once per drive spelling).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn junction_target(source: &Path) -> String {
     let mut text = source.to_string_lossy().replace('/', "\\");
@@ -949,8 +872,7 @@ pub async fn bind_branch(
     })
 }
 
-// The stored launches and the relaunches built on them live in `relaunch`; they are re-exported here
-// because this is where callers have always imported them from.
+// The stored launches and the relaunches built on them live in `relaunch`; re-exported here.
 pub use super::relaunch::{
     Answered, Relaunched, StoredLaunch, answer_and_relaunch, answer_and_relaunch_widening,
     latest_launch, relaunch_resumed, save_launch, stored_launch,
@@ -1077,15 +999,11 @@ pub(super) async fn project_tree_config(root: &str) -> (String, Vec<String>) {
 /// The free disk, in GB, on the volume holding `project_root`: the one figure every tree admission
 /// (the open, the branch route, the driver's retry) measures the machine with.
 ///
-/// **A test build does not measure the machine.** A code layer is charged its seed cost (8 GB)
-/// against this figure, so a fixture that opens a code branch passed only while the volume had that
-/// much room — and the room is exactly what a daemon running trees eats: every tree worktree's warm
-/// target is ~8 GB, and on 2026-11-04 the daemon's own admissions read 12.7 GB free at 15:16 and
-/// 7.7 GB at 16:52 while the gates it ran in tree worktrees failed the same ten `tree_job` tests
-/// every time, and a hand-made worktree on a quieter disk passed them all. So a test build answers
-/// `testing::TEST_FREE_DISK_GB`, a figure no fixture's seed cost reaches and no refusal test's
-/// cost (`1e12` and up) fits under; a test that means to read the real volume opts in with
-/// `testing::RealDisk`.
+/// **A test build does not measure the machine.** A code layer is charged its seed cost against
+/// this figure, and the room is what a daemon running trees eats, so a fixture opening a code
+/// branch would depend on the volume's load. A test build answers `testing::TEST_FREE_DISK_GB`, a
+/// figure no fixture's seed cost reaches and no refusal test's cost (`1e12` and up) fits under; a
+/// test that means to read the real volume opts in with `testing::RealDisk`.
 pub(super) fn free_disk_gb(project_root: &Path) -> std::io::Result<f64> {
     #[cfg(test)]
     {
@@ -1244,84 +1162,6 @@ pub(super) mod testing {
 }
 
 #[cfg(test)]
-mod self_check_dirs_tests {
-    use super::*;
-
-    #[test]
-    fn heavy_state_dir_prefers_the_env_override() {
-        let dir = heavy_state_dir_from(Some("/x/heavy".into()), Some(PathBuf::from("/home/u")));
-        assert_eq!(dir, Some(PathBuf::from("/x/heavy")));
-    }
-
-    #[test]
-    fn heavy_state_dir_defaults_under_home_and_ignores_an_empty_override() {
-        let expected = PathBuf::from("/home/u").join(".nucleos").join("heavy");
-        assert_eq!(
-            heavy_state_dir_from(None, Some(PathBuf::from("/home/u"))),
-            Some(expected.clone())
-        );
-        assert_eq!(
-            heavy_state_dir_from(Some("".into()), Some(PathBuf::from("/home/u"))),
-            Some(expected)
-        );
-        assert_eq!(heavy_state_dir_from(None, None), None);
-    }
-
-    #[test]
-    fn a_tree_leaf_gets_exactly_heavy_log_pool_and_scratch_dirs() {
-        let dev = tempfile::tempdir().unwrap();
-        for sub in [
-            "run",
-            "archive",
-            ".cargo-target-pool-0",
-            ".cargo-target-pool-1",
-        ] {
-            std::fs::create_dir(dev.path().join(sub)).unwrap();
-        }
-        // A file that merely looks like a pool, and an unrelated dir, are not granted.
-        std::fs::write(dev.path().join(".cargo-target-pool-2"), b"x").unwrap();
-        std::fs::create_dir(dev.path().join("cargo-target")).unwrap();
-        let dirs = leaf_self_check_dirs(
-            Some(PathBuf::from("/h")),
-            Some(Path::new("/data")),
-            7,
-            dev.path(),
-            dev.path(),
-        );
-        assert_eq!(
-            dirs,
-            vec![
-                PathBuf::from("/h"),
-                Path::new("/data").join("run-output").join("7"),
-                dev.path().join(".cargo-target-pool-0"),
-                dev.path().join(".cargo-target-pool-1"),
-                dev.path().join("scratch"),
-            ]
-        );
-        assert!(!dirs.iter().any(|dir| dir == dev.path()
-            || dir.ends_with("run")
-            || dir.ends_with("archive")
-            || dir.ends_with("cargo-target")));
-    }
-
-    #[test]
-    fn pools_come_from_a_separate_td_root_and_scratch_needs_an_existing_dev_home() {
-        let td = tempfile::tempdir().unwrap();
-        std::fs::create_dir(td.path().join(".cargo-target-pool-3")).unwrap();
-        let missing_dev = td.path().join("no-dev-home");
-        let dirs = leaf_self_check_dirs(None, None, 7, &missing_dev, td.path());
-        assert_eq!(dirs, vec![td.path().join(".cargo-target-pool-3")]);
-        assert!(!missing_dev.exists(), "nothing here creates the dev home");
-    }
-
-    #[test]
-    fn unknown_heavy_or_data_dirs_and_a_missing_dev_home_yield_nothing() {
-        let gone = Path::new("/nonexistent-dev-home-for-test");
-        assert!(leaf_self_check_dirs(None, None, 7, gone, gone).is_empty());
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1356,8 +1196,7 @@ mod tests {
     use crate::tree_job::root_orphan::has_work_changes;
     use crate::tree_job::store::{self, StoreError, TreeJob};
 
-    /// A test build's tree admissions never measure the machine: the volume a daemon running trees
-    /// shares with the tests was 7.7 GB free on 2026-11-04, under the seed cost of one code branch.
+    /// A test build's tree admissions never measure the machine.
     #[test]
     fn a_test_build_reads_the_fixed_free_disk_and_not_the_volume() {
         let gb = free_disk_gb(&std::env::temp_dir()).expect("the fixed figure always answers");
@@ -1400,7 +1239,7 @@ mod tests {
     /// High enough not to collide with an id the fake agent's runs get.
     const DEAD_RUN: i64 = 4711;
     const LIVE_RUN: i64 = 4712;
-    /// `create.rs`: worktree mode with no project and no cwd fails before any run row exists.
+    /// Worktree mode with no project and no cwd fails before any run row exists (`create.rs`).
     const REFUSED_WITHOUT_A_PROJECT: &str = "worktree";
     const CORRUPT_KIND: &str = "work_tree_corrupt";
     const RELAUNCH_SKIPPED_KIND: &str = "work_tree_relaunch_skipped";
@@ -2112,7 +1951,7 @@ mod tests {
         );
     }
 
-    /// `tree/...` from `master` would have the branch's work land directly on the integration
+    /// A `tree/...` from `master` would have the branch's work land directly on the integration
     /// branch.
     #[tokio::test]
     async fn open_refuses_a_feature_branch_that_is_the_integration_branch_and_creates_nothing() {

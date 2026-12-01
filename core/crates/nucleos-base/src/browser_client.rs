@@ -2,25 +2,21 @@
 //!
 //! Typed HTTP client for the browser sidecar's loopback API.
 //!
-//! The same separation `web_client.rs` has, for the same reason: `browser.rs` owns the domain and
-//! must not learn that the sidecar speaks HTTP. It matters more here than there. This client is how
-//! the núcleo drives a process that holds the owner's logged-in profiles, so every call carries the
-//! daemon token and every call goes to loopback — there is no configuration that points it anywhere
-//! else.
+//! Like `web_client.rs`, this keeps `browser.rs` from learning that the sidecar speaks HTTP. The
+//! sidecar holds the owner's logged-in profiles, so every call carries the daemon token and goes to
+//! loopback; no configuration points it anywhere else.
 //!
 //! # The one thing this module must not turn into an error
 //!
-//! A fence refusal (spec §6.2) arrives as HTTP 200 with `outcome: "refused"`, and stays a value all
-//! the way up. It is an ANSWER: the agent asked for something with a consequence and was told so.
+//! A fence refusal arrives as HTTP 200 with `outcome: "refused"`, and stays a value all the way up.
 //! Mapping it to an error would make it indistinguishable from a crashed browser, and the agent's
-//! natural response to a crash — retry — is the one thing it must not do with a refusal.
+//! natural response to a crash (retry) is the one thing it must not do with a refusal.
 //!
 //! # Why the placement is built here and not there
 //!
-//! The sidecar refuses an `/open` that does not say which profile it belongs to, because it has no
-//! way to guess: one guess loses the person's logins and the other hands them to a stranger's page.
-//! So `Placement` is a required argument, produced from `browser_policy::decide`, and there is no
-//! constructor on it that fills in a default.
+//! The sidecar refuses an `/open` that does not name its profile: a wrong guess either loses the
+//! person's logins or hands them to a stranger's page. So `Placement` is a required argument,
+//! produced from `browser_policy::decide`, with no constructor that fills in a default.
 
 use std::time::Duration;
 
@@ -40,9 +36,8 @@ pub struct ProfileRef {
 
 /// Where a session runs, and what it may load: the núcleo's decision, travelling as one value.
 ///
-/// The two fields go together because they are one decision. A profile without its site list is a
-/// browser holding the owner's logins and no rule about where they may be sent; a site list without
-/// its profile is a rule nothing enforces.
+/// The two fields are one decision: a profile without its site list holds logins with no rule about
+/// where they may be sent; a site list without its profile is a rule nothing enforces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Placement {
     pub profile: ProfileRef,
@@ -53,13 +48,10 @@ pub struct Placement {
     pub origins: Vec<String>,
     /// Which of those origins this profile may also SUBMIT A FORM to.
     ///
-    /// A second list rather than a flag on the first, and the separation is the same argument the
-    /// fence makes: reading a site and acting as the person on it are different permissions, wanted
-    /// in different combinations — read the Jira and open no tickets, read the inbox and answer
-    /// nothing. A person grants the second at the login, next to the first and separately from it.
+    /// A separate list, not a flag on the first: reading a site and acting as the person on it are
+    /// different permissions (read the Jira, open no tickets). A person grants it separately.
     ///
-    /// Empty for an ephemeral profile for a reason narrower than `origins`': a throwaway has no
-    /// login in it, so there is nobody for a form to be submitted AS.
+    /// Empty for an ephemeral profile: a throwaway has no login for a form to be submitted AS.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writable: Vec<String>,
     /// Loopback origins (`http://localhost:5173`) the owner allowed this project's agent to open.
@@ -87,10 +79,9 @@ impl Placement {
 
     /// The placement for a project profile and the sites it admits, none of which it may write to.
     ///
-    /// Read-only by default, and every caller that means otherwise says so with
-    /// [`Placement::writing_to`]. The permissive spelling is the one that has to be typed out: a
-    /// constructor whose default granted writing would put the whole of this permission behind
-    /// somebody remembering to pass an empty vector.
+    /// Read-only by default; a caller that means otherwise says so with [`Placement::writing_to`].
+    /// A constructor defaulting to writing would put the permission behind someone remembering to
+    /// pass an empty vector.
     pub fn project(project_id: &str, origins: Vec<String>) -> Self {
         Self {
             profile: ProfileRef {
@@ -129,10 +120,9 @@ impl Placement {
 
 /// Reduce an id to what the sidecar accepts as a directory name: lowercase, and `[a-z0-9_-]`.
 ///
-/// The sidecar validates this again and refuses what it does not like — this is not a substitute for
-/// that check, and must not become one. It is here so that the ordinary case (a numeric id, a uuid)
-/// does not fail at the door over a capital letter, while anything genuinely strange still arrives
-/// as something the far side will name and reject rather than something it will quietly accept.
+/// The sidecar validates this again; this is not a substitute for that check and must not become
+/// one. It only keeps an ordinary id (numeric, uuid) from failing over a capital letter, while
+/// anything genuinely strange still arrives for the far side to reject.
 fn slug(id: &str) -> String {
     id.to_lowercase()
         .chars()
@@ -187,9 +177,8 @@ pub struct Session {
     pub id: String,
     pub mode: String,
     pub requested_url: String,
-    /// Where it actually landed. Reported separately from `requested_url` because the profile
-    /// decision is a conjunction over the two (spec §5.3), and a redirect is exactly the case the
-    /// allowlist exists for.
+    /// Where it actually landed. Separate from `requested_url` because the profile decision is a
+    /// conjunction over the two, and a redirect is exactly the case the allowlist exists for.
     pub final_url: String,
     #[serde(default)]
     pub title: String,
@@ -197,17 +186,15 @@ pub struct Session {
     /// exists and is addressable; it is simply empty.
     #[serde(default)]
     pub refusal: Option<Refusal>,
-    /// The page had not finished arriving. Opening waits for it, bounded; this is what the sidecar
-    /// says when the bound was reached, and it is the difference between a page with nothing on it
-    /// and a page that had not got there yet.
+    /// The page had not finished arriving: opening waits, bounded, and this says the bound was
+    /// reached. It separates an empty page from one that has not got there yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub still_loading: bool,
     /// The HTTP status the page came back with, and 0 when nothing said.
     ///
-    /// A 404 is a page: heading, sentence, search box, and every other signal saying it is fine. An
-    /// agent sent to find something reads it correctly and concludes the thing is not there, when
-    /// what happened is that the request failed. 0 means nothing said — a document from the
-    /// back-forward cache never produces a response — and never "fine".
+    /// A 404 renders like any page, so an agent would conclude the thing is not there when the
+    /// request failed. 0 means nothing said (a back-forward cache document produces no response),
+    /// never "fine".
     #[serde(default, skip_serializing_if = "is_zero")]
     pub status: i64,
 }
@@ -225,10 +212,8 @@ pub struct Element {
     /// A handle minted by the driver ("e5"), never a CSS selector: a ref can only name something a
     /// snapshot actually showed.
     ///
-    /// Defaulted because prose has none. A snapshot carries the page's words as `role: "text"`
-    /// entries, and nothing in the action set does anything to a paragraph — so they arrive without
-    /// a ref, and a struct that required one would fail to decode the whole snapshot rather than the
-    /// one field.
+    /// Defaulted because prose has none: `role: "text"` entries arrive without a ref, and requiring
+    /// one would fail to decode the whole snapshot.
     #[serde(rename = "ref", default, skip_serializing_if = "String::is_empty")]
     pub element_ref: String,
     pub role: String,
@@ -241,9 +226,8 @@ pub struct Element {
     /// `disabled`, `expanded`/`collapsed`, `selected`, `required`, `focused`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub state: Vec<String>,
-    /// Where a link goes — a path when it points at the page's own origin, the whole address
-    /// otherwise. Without it two links called "Details" are one link, and a link that opens in a
-    /// window (which the fence refuses) has no way onward, because `goto` needs an address.
+    /// Where a link goes: a path for the page's own origin, the whole address otherwise. Without it
+    /// two links called "Details" are indistinguishable, and `goto` has no address to use.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
 }
@@ -263,54 +247,46 @@ pub struct Snapshot {
     pub title: String,
     #[serde(default)]
     pub elements: Vec<Element>,
-    /// The page continues past the last element here — the text budget ran out. Carried rather than
-    /// dropped: an agent that cannot tell a short page from a cut-off one concludes the rest does not
-    /// exist, which is a worse failure than being told to scroll.
+    /// The page continues past the last element here (the text budget ran out). An agent that
+    /// cannot tell a short page from a cut-off one concludes the rest does not exist.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     /// Where the prose stopped, to be passed back as `text_from` to read on. Present only when
     /// `truncated` is, so its presence is the offer.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub text_next: i64,
-    /// The same offer for the actionable elements, which have a budget of their own: a listing with
-    /// two thousand links used to come back whole and unannounced, because the prose had fit.
+    /// The same offer for the actionable elements, which have a budget of their own.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub controls_next: i64,
     /// What the page tried to do for itself and the fence stopped, since this document loaded.
     ///
-    /// The fence's third layer, the injected CSP, is enforced inside the renderer: no request is
-    /// ever made, so the interception has nothing to pause and nothing to report. A page whose
-    /// content arrives by fetch renders a shell, and a shell is a correct reading of an empty page.
-    /// This is what stops the agent concluding the page is blank.
+    /// The injected CSP is enforced inside the renderer: no request is made, so interception has
+    /// nothing to report. This stops the agent concluding a page that rendered a shell is blank.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<Blocked>,
     /// What is ON the page that the accessibility tree cannot express: a canvas, a video, an
     /// undescribed drawing or image.
     ///
-    /// A page drawn into a canvas — a chart, a map, a PDF viewer — loads perfectly and leaves
-    /// nothing in the tree, so the reading comes back short and with nothing to doubt. This does not
-    /// make the drawing readable; it makes the absence legible, which is the difference between an
-    /// agent concluding the answer is not there and knowing to ask a person.
+    /// A canvas page (chart, map, PDF viewer) leaves nothing in the tree. This does not make the
+    /// drawing readable; it makes the absence legible, so the agent asks a person instead of
+    /// concluding the answer is not there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<Unread>,
     /// The page had not finished arriving when this reading was taken.
     ///
-    /// It is here because otherwise the flag could be raised and never lowered: opening said it,
-    /// acting said it, and the only thing an agent can do about it — take another reading — said
-    /// nothing at all. There is no `wait` verb on purpose, so the reading has to carry it.
+    /// Carried here so the flag can be lowered: another reading is all an agent can do about it.
+    /// There is no `wait` verb on purpose.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub still_loading: bool,
     /// Questions the page put to a PERSON, and the answers it was given instead.
     ///
-    /// `alert`, `confirm`, `prompt` and `beforeunload` freeze the renderer until the attached
-    /// debugger answers them, and the sidecar answers no — accepting would be a decision taken on
-    /// somebody's behalf, on a surface the page controls. Carried here because otherwise the agent
-    /// reads a page where its click did nothing and concludes the button is broken.
+    /// `alert`, `confirm`, `prompt` and `beforeunload` freeze the renderer until the debugger
+    /// answers; the sidecar answers no, since accepting would decide on somebody's behalf on a
+    /// page-controlled surface. Reported so the agent does not conclude its click was broken.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dialogs: Vec<Dialog>,
-    /// The HTTP status of the page being read, and 0 when nothing said. Same meaning as on
-    /// `Session`, and here because a click or a goto replaces the document without producing a new
-    /// session — so the reading is the only place the current page's status can arrive.
+    /// The HTTP status of the page being read, 0 when nothing said. Same meaning as on `Session`;
+    /// here because a click or goto replaces the document without a new session.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub status: i64,
 }
@@ -354,18 +330,16 @@ pub struct ActResult {
     pub still_loading: bool,
     /// The form submissions this act actually SENT — the ones the fence let through.
     ///
-    /// Only what left. A submission the fence stopped is a refusal and not a write, and conflating
-    /// the two would make the record of what an agent did as the person contain things it did not
-    /// do. `browser::post_act` files these in `browser_writes` before answering the caller.
+    /// Only what left: a submission the fence stopped is a refusal, not a write.
+    /// `browser::post_act` files these in `browser_writes` before answering the caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writes: Vec<Write>,
 }
 
 /// One annotated picture of a page: what a person would see, with the agent's own refs drawn on it.
 ///
-/// The labels ARE the refs. Nothing here is a coordinate, and there is no verb that takes one — see
-/// the sidecar's `browser.LookResult` for why that is the whole design rather than a limitation of
-/// it.
+/// The labels ARE the refs. Nothing here is a coordinate, and no verb takes one (see the sidecar's
+/// `browser.LookResult`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LookResult {
     /// The picture, base64, as it arrived. Never decoded on this side: it is passed to the model as
@@ -384,10 +358,9 @@ pub struct LookResult {
 
 /// One form submission that left this machine, as much of it as is safe to keep.
 ///
-/// The names of the fields and how many there were. Never the values — see the sidecar's
-/// `browser.Write` and migration 0107 for the argument, which is the same one in both places: a form
-/// carries passwords, tokens and private text, and a record of what was submitted would turn this
-/// database into where every credential an agent ever types comes to rest.
+/// The names of the fields and how many there were. Never the values (see the sidecar's
+/// `browser.Write`): a form carries passwords, tokens and private text, and recording them would
+/// make this database the resting place of every credential an agent types.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Write {
     /// Where it went, in the shape `browser_sites.origin` is written in — so the join a person makes
@@ -396,22 +369,19 @@ pub struct Write {
     /// The form's action with its query removed, and the method it went with.
     pub action: String,
     pub method: String,
-    /// The NAMES of the fields submitted, in document order, and how many there were in total. Two
-    /// numbers on purpose: a long form is truncated to a readable list of names while the count
-    /// stays true.
+    /// The NAMES of the fields submitted, in document order, and the true total: a long form's list
+    /// is truncated while the count stays true.
     #[serde(default)]
     pub fields: Vec<String>,
     #[serde(default)]
     pub field_count: i64,
-    /// The act that caused it — the ref from the snapshot and the verb. The write rule's fifth
-    /// condition written down rather than asserted.
+    /// The act that caused it: the ref from the snapshot and the verb.
     #[serde(default)]
     pub r#ref: String,
     #[serde(default)]
     pub verb: String,
-    /// The NAMES of any files this submission carried, and never their contents. Migration 0108
-    /// carries the argument; it is `fields`' argument concentrated, because a file is the densest
-    /// thing an agent can send and the one an owner is most likely to have forgotten they had.
+    /// The NAMES of any files this submission carried, never their contents: `fields`' argument
+    /// concentrated, since a file is the densest thing an agent can send.
     #[serde(default)]
     pub files: Vec<String>,
 }
@@ -424,9 +394,8 @@ impl ActResult {
 
 /// The driver's half of asking for the wheel: the session is ready to be shown to a person.
 ///
-/// It does not hand anything over. Spec §4.4 rule 3 puts the request in `proposals.rs` because the
-/// daemon runs without a shell, and what this marks in the sidecar is the other half of rule 1 — from
-/// here on the agent's actions are refused rather than queued.
+/// It does not hand anything over: the request lives in `proposals.rs` because the daemon runs
+/// without a shell. This marks the sidecar so the agent's actions are refused rather than queued.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HandoffTicket {
     pub session_id: String,
@@ -442,9 +411,8 @@ pub struct Wheel {
     pub session: String,
     pub mode: String,
     pub url: String,
-    /// The agent sessions that were closed to make room. Spec §4.1 allows one browser per profile, so
-    /// a handover into a profile that already had one takes it down — and the rows for those sessions
-    /// have to be closed here, or the UI offers to hand over a browser that no longer exists.
+    /// The agent sessions closed to make room: one browser per profile, so a handover takes down
+    /// an existing one, and its rows must be closed or the UI offers a browser that is gone.
     #[serde(default)]
     pub displaced: Vec<String>,
 }
@@ -452,8 +420,8 @@ pub struct Wheel {
 /// The wheel coming back, carrying the only thing that makes the trip worth recording.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Returned {
-    /// The navigation the headful window recorded (spec §5.3a). Candidates, not permissions: nothing
-    /// here is granted until a person says so, and what they are shown is exactly this list.
+    /// The navigation the headful window recorded. Candidates, not permissions: nothing is granted
+    /// until a person says so.
     #[serde(default)]
     pub chain: Vec<String>,
 }
@@ -470,9 +438,8 @@ pub struct Relayed {
 pub enum BrowserError {
     /// The sidecar is not running or not answering.
     Unreachable(String),
-    /// The fence is not attached, so the sidecar refuses to browse (spec §6.2a). Separate from
-    /// [`BrowserError::Failed`] because nothing is broken: the correct response is to report why
-    /// browsing is unavailable, never to retry until it works.
+    /// The fence is not attached, so the sidecar refuses to browse. Separate from
+    /// [`BrowserError::Failed`]: report why browsing is unavailable, never retry until it works.
     FenceDown(String),
     /// No such session — it was closed, or the sidecar restarted and took every session with it.
     NoSuchSession(String),
@@ -512,9 +479,8 @@ pub struct BrowserClient {
     token: String,
 }
 
-/// The ceiling on one sidecar call. Above the sidecar's own open timeout (30s by default) so that a
-/// navigation which times out over there returns a legible error rather than being cut off here —
-/// two timeouts racing produce a failure whose message names the wrong side.
+/// The ceiling on one sidecar call. Above the sidecar's own open timeout (30s by default) so a
+/// navigation timing out over there returns a legible error; racing timeouts name the wrong side.
 const CALL_TIMEOUT: Duration = Duration::from_secs(90);
 
 impl BrowserClient {
@@ -601,11 +567,8 @@ impl BrowserClient {
         Err(self.read_error(status, response).await)
     }
 
-    /// Read the page. `changes_only` asks for what moved since the previous snapshot of this
-    /// session rather than the whole page — the same reading, filtered. `text_from` resumes prose
-    /// where a truncated snapshot stopped, which is what keeps truncation from being a dead end.
-    /// `find` keeps only the lines that say it, which is the difference between reading a
-    /// two-thousand-link directory and reading the one link that was wanted.
+    /// Read the page. `changes_only` asks for what moved since the previous snapshot. `text_from`
+    /// resumes prose where a truncated snapshot stopped. `find` keeps only the lines that say it.
     pub async fn snapshot(
         &self,
         session_id: &str,
@@ -642,9 +605,7 @@ impl BrowserClient {
                 "kind": kind,
                 "ref": element_ref,
                 "text": text,
-                // Only upload reads it, and it travels on every act for the reason every other
-                // argument does: a shape that changes with the verb is a shape each end has to agree
-                // about twice.
+                // Only upload reads it; it travels on every act so the shape does not vary by verb.
                 "filename": filename,
             }),
         )
@@ -653,9 +614,8 @@ impl BrowserClient {
 
     /// The annotated picture, for the AGENT to look at.
     ///
-    /// JSON and not bytes, unlike [`BrowserClient::screenshot`] below, because the labels travel with
-    /// the picture: an image body with the refs in a header would split one answer across two places,
-    /// and the half that makes the picture actionable is the half that would be dropped first.
+    /// JSON and not bytes, unlike [`BrowserClient::screenshot`], because the labels travel with the
+    /// picture; refs in a header would split one answer across two places.
     pub async fn look(&self, session_id: &str) -> Result<LookResult, BrowserError> {
         self.call("/look", &serde_json::json!({ "session_id": session_id }))
             .await
@@ -694,12 +654,12 @@ impl BrowserClient {
     }
 
     /// Hand the wheel to a person: close the agent's browser, open a headful one over the project's
-    /// profile (spec §4.2, §4.5).
+    /// profile.
     ///
-    /// The placement is sent rather than inferred from the session, and that is the whole of §4.5:
-    /// the profile a handover targets is not the one the agent was in. A run that hit a login wall
-    /// was almost certainly in a throwaway, and a throwaway is deleted with the run — so a person
-    /// asked to log in there would be logging into something that is about to be erased.
+    /// The placement is sent rather than inferred from the session: the handover profile is not the
+    /// one the agent was in. A run that hit a login wall was almost certainly in a throwaway, which
+    /// is deleted with the run, so logging in there would be logging into something about to be
+    /// erased.
     pub async fn take_wheel(
         &self,
         session_id: &str,
@@ -784,12 +744,10 @@ impl BrowserClient {
         Ok(Relayed { status, body })
     }
 
-    /// Delete a project's profile from disk — spec §10's "Esquecer".
+    /// Delete a project's profile from disk ("Esquecer").
     ///
-    /// The counterweight to a list that only grows. Everything else in this client either reads a
-    /// page or moves a session; this is the one call that destroys something a person made, which is
-    /// why it takes a whole [`Placement`] rather than a project id — the profile name is built in one
-    /// place, and this is not a second one.
+    /// The one call that destroys something a person made; it takes a whole [`Placement`] rather
+    /// than a project id so the profile name is built in one place only.
     pub async fn forget(&self, placement: &Placement) -> Result<Vec<String>, BrowserError> {
         #[derive(Deserialize)]
         struct Stopped {
@@ -1047,8 +1005,8 @@ impl BrowserClient {
 
 /// Turn the sidecar's status code into the variant a caller can act on.
 ///
-/// A pure function with a table of cases, for `web_client.rs`'s reason: the mapping that decides
-/// whether a caller may retry must not be reachable only through a live socket.
+/// Pure, as in `web_client.rs`: the mapping that decides whether a caller may retry must be
+/// testable without a live socket.
 fn classify(status: u16, body: &str) -> BrowserError {
     let body = body.to_string();
     match status {
@@ -1071,8 +1029,8 @@ mod tests {
         assert_eq!(client.base, "http://127.0.0.1:8795");
     }
 
-    /// Spec §6.2a. A fence that is not attached must not look like a crash: a crash invites a retry,
-    /// and what would be retried is browsing without a fence.
+    /// A fence that is not attached must not look like a crash: a crash invites a retry, and what
+    /// would be retried is browsing without a fence.
     #[test]
     fn a_fence_that_is_down_is_not_a_crash() {
         assert!(matches!(
@@ -1085,8 +1043,7 @@ mod tests {
         ));
     }
 
-    /// A session the sidecar has never heard of is its own case, because the remedy is to open a new
-    /// one — not to report a fault, and not to retry the same id.
+    /// An unknown session is its own case: open a new one, neither report a fault nor retry the id.
     #[test]
     fn a_lost_session_is_distinguishable_from_a_broken_sidecar() {
         assert!(matches!(
@@ -1099,16 +1056,14 @@ mod tests {
         ));
     }
 
-    /// An unknown status keeps its number, because the one thing a reader needs from a status nobody
-    /// anticipated is the status.
+    /// An unknown status keeps its number.
     #[test]
     fn an_unexpected_status_is_named_in_the_message() {
         assert!(classify(418, "teapot").to_string().contains("418"));
     }
 
-    /// The wire shape has to match the sidecar's, and the two are written in different languages —
-    /// so the field names are asserted here rather than assumed. A rename on either side is a
-    /// placement that arrives empty, which the sidecar answers with 400.
+    /// The wire shape must match the sidecar's (different language), so field names are asserted.
+    /// A rename on either side is a placement that arrives empty, answered with 400.
     #[test]
     fn the_placement_serialises_the_way_the_sidecar_reads_it() {
         let placement = Placement::project("42", vec!["https://jira.example.org".into()]);
@@ -1131,9 +1086,8 @@ mod tests {
         assert!(bare.get("local_origins").is_none() && bare.get("forbidden_ports").is_none());
     }
 
-    /// An ephemeral placement carries no list at all — not an empty one, not a null. The sidecar's
-    /// fence refuses a list under the ephemeral rule, which is what makes a mix-up loud instead of
-    /// quiet, and this is the half of that pairing on this side.
+    /// An ephemeral placement carries no list at all, not an empty one or a null. The sidecar's
+    /// fence refuses a list under the ephemeral rule, which makes a mix-up loud.
     #[test]
     fn an_ephemeral_placement_has_no_origins() {
         let placement = Placement::ephemeral("run-7");
@@ -1143,9 +1097,8 @@ mod tests {
         assert_eq!(json["profile"]["kind"], "ephemeral");
     }
 
-    /// The sidecar turns an id into a directory name and refuses uppercase, because Windows folds
-    /// `Acme` and `acme` into one directory — one set of cookies for two identities. Sending it
-    /// lowercased means the ordinary case never reaches that refusal.
+    /// The sidecar refuses uppercase ids because Windows folds `Acme` and `acme` into one directory
+    /// (one set of cookies for two identities); lowercasing keeps the ordinary case clear of that.
     #[test]
     fn an_id_is_reduced_to_what_a_directory_name_may_be() {
         assert_eq!(Placement::project("Acme", vec![]).profile.id, "acme");
@@ -1177,9 +1130,8 @@ mod tests {
 
     /// An act that moved the page says so, and says where to.
     ///
-    /// The fields are optional on the wire and absent on the ordinary act, so the risk is the
-    /// reverse of the usual one: a struct that dropped them would decode every payload happily and
-    /// leave the agent holding refs into a document that is gone.
+    /// The fields are absent on the ordinary act, so a struct that dropped them would decode every
+    /// payload happily and leave the agent holding refs into a gone document.
     #[test]
     fn an_act_that_navigated_carries_where_it_went() {
         let result: ActResult = serde_json::from_str(
@@ -1200,8 +1152,8 @@ mod tests {
 
     /// A cut snapshot offers a way to read on, and a whole one offers none.
     ///
-    /// The presence of the offset IS the offer, so a default that invented a zero on a complete
-    /// page would send a polite agent back to read the same page again.
+    /// The presence of the offset IS the offer; a default zero on a complete page would send the
+    /// agent back to reread it.
     #[test]
     fn a_cut_snapshot_says_where_to_read_on_from() {
         let cut: Snapshot = serde_json::from_str(
@@ -1220,9 +1172,8 @@ mod tests {
 
     /// A page the fence left able to render nothing says so on the reading.
     ///
-    /// Absent on the ordinary page, so the field has to survive both ways: a struct that defaulted
-    /// it to a zero count would report every page as fine, which is the answer this whole path
-    /// exists to stop being given silently.
+    /// Absent on the ordinary page, so the field must survive both ways: defaulting it to a zero
+    /// count would report every page as fine.
     #[test]
     fn a_page_the_fence_left_empty_says_so() {
         let shell: Snapshot = serde_json::from_str(
@@ -1246,10 +1197,8 @@ mod tests {
     /// A sidecar that answers the driver's routes the way the Go one does, so the client can be
     /// driven over a real socket instead of only being reasoned about.
     ///
-    /// It records what ARRIVED, which is the half that matters: the shapes on this wire are written
-    /// twice, in two languages, and the failure mode is a field that serialises under a name the far
-    /// side does not read. That produces a 400 in production and nothing at all in a test that only
-    /// checks the reply.
+    /// It records what ARRIVED: the failure mode is a field serialised under a name the far side
+    /// does not read, a 400 in production and invisible to a test that only checks the reply.
     async fn stub_sidecar() -> (
         String,
         std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
@@ -1320,9 +1269,8 @@ mod tests {
         (address.to_string(), seen)
     }
 
-    /// Every verb, over a socket. What this pins that a serde test cannot: the token goes on every
-    /// call, the placement arrives under the name `/open` reads, and a refusal survives the round
-    /// trip as a value rather than becoming an error somewhere in the middle.
+    /// Every verb, over a socket. Pins what serde tests cannot: the token on every call, the
+    /// placement under the name `/open` reads, and a refusal surviving as a value.
     #[tokio::test]
     async fn the_six_verbs_reach_the_sidecar_the_way_it_reads_them() {
         let (address, seen) = stub_sidecar().await;
@@ -1373,19 +1321,16 @@ mod tests {
         }
         assert_eq!(calls[0]["body"]["placement"]["profile"]["kind"], "project");
         assert_eq!(calls[0]["body"]["placement"]["profile"]["id"], "acme");
-        // Every cursor a snapshot can carry, asserted by name. This is the one thing a round trip
-        // through serde cannot catch on its own: a field the far side has no home for marshals
-        // perfectly and arrives nowhere, which is how `controls_from` was sent, dropped, and
-        // answered with the first page of controls for two days without anything reporting a fault.
+        // Every cursor a snapshot can carry, asserted by name. A serde round trip cannot catch a
+        // field the far side has no home for: it marshals fine and arrives nowhere.
         assert_eq!(calls[1]["body"]["controls_from"], 300);
         assert_eq!(calls[1]["body"]["find"], "invoices");
         assert_eq!(calls[2]["body"]["ref"], "e5");
         assert_eq!(calls[5]["body"]["session_id"], "s1");
     }
 
-    /// A visible open tells the sidecar so INSIDE `placement` (that is where the Go side reads it),
-    /// and never as a top-level `visible` — a field with no home there marshals fine and arrives
-    /// nowhere. The plain `open` stays headless: no `visible` at all, or false.
+    /// A visible open says so INSIDE `placement` (where the Go side reads it), never as a top-level
+    /// `visible`. The plain `open` stays headless: no `visible` at all, or false.
     #[tokio::test]
     async fn open_visible_sends_visible_true() {
         let (address, seen) = stub_sidecar().await;
@@ -1577,8 +1522,8 @@ mod tests {
         }
     }
 
-    /// The other half of the round trip: a sidecar that is not there. A caller has to be able to
-    /// tell "nothing is listening" from "the browser said no", because only one of them is a fault.
+    /// A sidecar that is not there: "nothing is listening" must be distinguishable from "the
+    /// browser said no", since only one is a fault.
     #[tokio::test]
     async fn a_sidecar_that_is_not_listening_is_unreachable_and_not_a_refusal() {
         // Port 1 on loopback: nothing legitimate binds it, and connecting fails immediately rather
@@ -1591,8 +1536,8 @@ mod tests {
         assert!(matches!(error, BrowserError::Unreachable(_)), "{error}");
     }
 
-    /// `ref` is a keyword here and a field name there. The rename is the kind of thing that compiles
-    /// either way and only fails at runtime, on the one call that matters.
+    /// `ref` is a keyword here and a field name there; the rename compiles either way and only
+    /// fails at runtime.
     #[test]
     fn an_element_ref_crosses_the_language_boundary() {
         let snapshot: Snapshot = serde_json::from_str(
