@@ -318,6 +318,31 @@ where
     }
 }
 
+/// How many times [`begin_write`] tries to take the write lock while the database is busy.
+pub const BEGIN_WRITE_ATTEMPTS: u32 = 3;
+
+/// The pause between two attempts of [`begin_write`].
+pub const BEGIN_WRITE_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Opens a transaction that is going to write, taking SQLite's write lock up front
+/// (`BEGIN IMMEDIATE`), and tries again, a bounded number of times ([`BEGIN_WRITE_ATTEMPTS`]), while
+/// the database is busy ([`is_busy`]).
+///
+/// Use it instead of a plain pool `begin` whenever the transaction READS before its first write. In WAL
+/// mode a deferred transaction takes its read snapshot at the first `SELECT`; if another writer
+/// commits before this one's first write, the upgrade fails at once with `SQLITE_BUSY_SNAPSHOT` and
+/// `busy_timeout` does not apply, because no wait can make a stale snapshot current. Taking the lock
+/// first makes the wait ordinary (the `busy_timeout`) and the read see the latest state. The
+/// retry is safe because nothing has run inside the transaction yet when `BEGIN` fails.
+pub async fn begin_write(
+    pool: &SqlitePool,
+) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
+    retry_busy(BEGIN_WRITE_ATTEMPTS, BEGIN_WRITE_PAUSE, is_busy, || {
+        pool.begin_with("BEGIN IMMEDIATE")
+    })
+    .await
+}
+
 /// Folds the write-ahead log back into the database file and truncates it to nothing. Returns
 /// whether it could: a reader that is mid-query makes SQLite give up with `busy` set rather than
 /// fail, and the next pass simply tries again, so `false` is not an error.
@@ -789,6 +814,92 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 1);
+    }
+
+    async fn counter_db() -> TempDb {
+        let db = TempDb::new().await;
+        sqlx::query("CREATE TABLE g2_counter (n INTEGER PRIMARY KEY)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db
+    }
+
+    /// The bug `begin_write` exists for: a deferred transaction reads, another writer commits, and
+    /// the first one's write fails at once as busy, whatever the busy_timeout is.
+    #[tokio::test]
+    async fn a_deferred_read_then_write_fails_busy_when_another_writer_commits_between() {
+        let db = counter_db().await;
+        let mut tx = db.pool.begin().await.unwrap();
+        let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM g2_counter")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO g2_counter (n) VALUES (100)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = sqlx::query("INSERT INTO g2_counter (n) VALUES (101)")
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert!(is_busy(&error), "{error}");
+        assert!(
+            started.elapsed() < BUSY_TIMEOUT,
+            "a stale snapshot does not wait for the lock"
+        );
+        drop(tx);
+        db.close().await;
+    }
+
+    /// Concurrent read-then-write transactions through `begin_write`, on a WAL file with the
+    /// production busy_timeout: every one lands, and none reads a stale count.
+    #[tokio::test]
+    async fn begin_write_serializes_concurrent_read_then_write_transactions() {
+        const WRITERS: i64 = 8;
+        let db = counter_db().await;
+        let mut tasks = Vec::new();
+        for _ in 0..WRITERS {
+            let pool = db.pool.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut tx = begin_write(&pool).await?;
+                let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM g2_counter")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                // Holds the lock long enough that the others genuinely queue behind it.
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                sqlx::query("INSERT INTO g2_counter (n) VALUES (?)")
+                    .bind(count + 1)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().expect("a begin_write writer lost");
+        }
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT n FROM g2_counter ORDER BY n")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, (1..=WRITERS).collect::<Vec<_>>());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn begin_write_retries_while_the_lock_is_held_and_gives_up_after_the_attempts() {
+        use sqlx::Executor;
+        // The pool does not wait for the lock, so each attempt fails busy at once.
+        let (_dir, holder, other) = locked_database().await;
+        let started = std::time::Instant::now();
+        let error = begin_write(&other).await.unwrap_err();
+        assert!(is_busy(&error));
+        assert!(started.elapsed() >= BEGIN_WRITE_PAUSE * (BEGIN_WRITE_ATTEMPTS - 1));
+        // Once the lock is free it lands.
+        holder.lock().await.execute("ROLLBACK").await.unwrap();
+        let tx = begin_write(&other).await.unwrap();
+        tx.rollback().await.unwrap();
     }
 
     /// Collects what the daemon logs while a test runs.
