@@ -276,8 +276,37 @@ fn minimal_hello_decodes_to_false_flags_and_empty_lists() {
     let hello = decode::<HelloShape>(&read("hello/minimal.json")).expect("minimal decodes");
     let caps = &hello.capabilities;
     assert!(!caps.buttons && !caps.edit && !caps.typing && !caps.threads && !caps.reply_to);
+    assert!(!caps.topics);
     assert!(caps.media_in.is_empty() && caps.media_out.is_empty());
     assert_eq!(caps.max_text, 2000);
+}
+
+#[test]
+fn the_topics_capability_decodes() {
+    let hello = decode::<HelloShape>(&read("hello/topics.json")).expect("topics decodes");
+    assert!(hello.capabilities.topics);
+}
+
+#[test]
+fn create_topic_fixtures_decode_and_their_acks_carry_the_thread() {
+    let action = decode::<OutActionShape>(&read("outbox/create-topic.json")).expect("decodes");
+    assert_eq!(action.lane(), Lane::Ordered);
+
+    let ok = decode::<AckShape>(&read("acks/ok-topic.json")).expect("ok");
+    assert_eq!(ok.platform_refs.len(), 1);
+
+    for (rel, reason) in [
+        ("acks/failed-not-forum.json", super::REASON_NOT_FORUM),
+        ("acks/failed-no-rights.json", super::REASON_NO_RIGHTS),
+        ("acks/failed-permanent.json", super::REASON_THREAD_NOT_FOUND),
+    ] {
+        let failed = decode::<AckShape>(&read(rel))
+            .expect("decodes")
+            .failed
+            .expect("a failure");
+        assert!(!failed.retryable, "{rel}");
+        assert_eq!(failed.reason, reason, "{rel}");
+    }
 }
 
 #[test]

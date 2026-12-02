@@ -38,11 +38,14 @@ func (k *MediaKind) UnmarshalJSON(b []byte) error {
 // Capabilities is what an adapter declares in its hello. Optional fields at
 // their default value are omitted when encoding; MaxText is required.
 type Capabilities struct {
-	Buttons  bool        `json:"buttons,omitempty"`
-	Edit     bool        `json:"edit,omitempty"`
-	Typing   bool        `json:"typing,omitempty"`
-	Threads  bool        `json:"threads,omitempty"`
-	ReplyTo  bool        `json:"reply_to,omitempty"`
+	Buttons bool `json:"buttons,omitempty"`
+	Edit    bool `json:"edit,omitempty"`
+	Typing  bool `json:"typing,omitempty"`
+	Threads bool `json:"threads,omitempty"`
+	ReplyTo bool `json:"reply_to,omitempty"`
+	// Topics declares that the adapter can create topics (create_topic). Absent
+	// means false, and the core then never emits the verb.
+	Topics   bool        `json:"topics,omitempty"`
 	MaxText  *int        `json:"max_text" kit:"required"`
 	MediaIn  []MediaKind `json:"media_in,omitempty"`
 	MediaOut []MediaKind `json:"media_out,omitempty"`
