@@ -354,10 +354,16 @@ async fn the_sql_literals_match_the_exam_constants() {
     assert_eq!(VALID_RESULT_SQL, expected_predicate(""));
     assert_eq!(valid_result_sql!("r"), expected_predicate("r."));
     let restore = crate::area::exam::restore::restore_sql();
-    assert!(restore.contains(&expected_predicate("r.")), "0361 lost the predicate");
+    assert!(
+        restore.contains(&expected_predicate("r.")),
+        "0361 lost the predicate"
+    );
     assert!(restore.contains(&format!(") >= {NON_DISCRIMINATING_MIN_RESULTS}")));
     let migration = include_str!("../../../../migrations/0360_exam_result_validity.sql");
-    assert!(migration.contains(&expected_predicate("")), "the index WHERE drifted");
+    assert!(
+        migration.contains(&expected_predicate("")),
+        "the index WHERE drifted"
+    );
     assert!(
         migration.contains(&expected_predicate("NEW.")),
         "the trigger guard drifted"
@@ -418,7 +424,14 @@ async fn insert_v2(
 async fn a_v2_row_without_metadata_is_rejected() {
     let pool = review_pool(1).await;
     seed_knowledge(&pool, 1, "review").await;
-    let (s, p, h, r, m, x) = (Some("s"), Some(1), Some("h"), Some("r"), Some("m"), Some("x"));
+    let (s, p, h, r, m, x) = (
+        Some("s"),
+        Some(1),
+        Some("h"),
+        Some("r"),
+        Some("m"),
+        Some("x"),
+    );
     // Each mandatory column missing on its own, then a "with" row without its principle hash.
     for (i, row) in [
         (None, p, h, r, m, x),
@@ -455,21 +468,41 @@ async fn a_v2_row_without_metadata_is_rejected() {
 async fn an_update_that_strips_metadata_is_rejected() {
     let pool = review_pool(1).await;
     seed_knowledge(&pool, 1, "review").await;
-    insert_v2(&pool, Some("s"), Some(1), Some("h"), Some("r"), Some("m"), Some("x"))
-        .await
-        .unwrap();
-    for column in ["subject_agent_id", "principle_knowledge_id", "principle_hash", "runner", "model", "prompt_hash"] {
-        let out = sqlx::query(&format!("UPDATE area_exam_results SET {column} = NULL"))
-            .execute(&pool)
+    insert_v2(
+        &pool,
+        Some("s"),
+        Some(1),
+        Some("h"),
+        Some("r"),
+        Some("m"),
+        Some("x"),
+    )
+    .await
+    .unwrap();
+    for column in [
+        "subject_agent_id",
+        "principle_knowledge_id",
+        "principle_hash",
+        "runner",
+        "model",
+        "prompt_hash",
+    ] {
+        // `column` comes from the fixed literal list above, so the SQL is safe.
+        let out = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE area_exam_results SET {column} = NULL"
+        )))
+        .execute(&pool)
             .await;
         assert!(out.is_err(), "stripping {column} was accepted");
     }
     // Promoting a row with no audit to v2 is the same strip, seen from the version.
     seed_result(&pool, 1, 2, 1, "with", 1.0, None).await;
-    sqlx::query("UPDATE area_exam_results SET runner = NULL, protocol_version = NULL WHERE task_id = 2")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE area_exam_results SET runner = NULL, protocol_version = NULL WHERE task_id = 2",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let out = sqlx::query("UPDATE area_exam_results SET protocol_version = ? WHERE task_id = 2")
         .bind(EXAM_PROTOCOL_VERSION)
         .execute(&pool)
@@ -482,9 +515,17 @@ async fn an_update_that_strips_metadata_is_rejected() {
 async fn invalidating_a_row_is_allowed() {
     let pool = review_pool(1).await;
     seed_knowledge(&pool, 1, "review").await;
-    insert_v2(&pool, Some("s"), Some(1), Some("h"), Some("r"), Some("m"), Some("x"))
-        .await
-        .unwrap();
+    insert_v2(
+        &pool,
+        Some("s"),
+        Some(1),
+        Some("h"),
+        Some("r"),
+        Some("m"),
+        Some("x"),
+    )
+    .await
+    .unwrap();
     // A reason is mandatory with an invalidation, from either statement.
     let no_reason = sqlx::query("UPDATE area_exam_results SET invalidated_at = ?")
         .bind(RESULT_AT)
@@ -536,9 +577,17 @@ async fn a_row_from_an_old_binary_never_counts_as_valid() {
     assert_eq!(valid_count(&pool, 1).await, 0);
     assert!(round_gains(&pool, 1).await.unwrap().is_empty());
     // It does not hold the unique key either: a v2 row of the same key goes in.
-    insert_v2(&pool, Some("s"), Some(1), Some("h"), Some("r"), Some("m"), Some("x"))
-        .await
-        .unwrap();
+    insert_v2(
+        &pool,
+        Some("s"),
+        Some(1),
+        Some("h"),
+        Some("r"),
+        Some("m"),
+        Some("x"),
+    )
+    .await
+    .unwrap();
     assert_eq!(valid_count(&pool, 1).await, 1);
 }
 

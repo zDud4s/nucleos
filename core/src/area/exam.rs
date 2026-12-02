@@ -74,15 +74,36 @@ pub(crate) use exam_protocol_version;
 macro_rules! valid_result_body {
     ($p:expr) => {
         concat!(
-            $p, "invalidated_at IS NULL AND ",
-            $p, "protocol_version >= ", $crate::area::exam::exam_protocol_version!(),
-            " AND ", $p, "subject_agent_id IS NOT NULL",
-            " AND ", $p, "principle_knowledge_id IS NOT NULL",
-            " AND ", $p, "runner IS NOT NULL",
-            " AND ", $p, "model IS NOT NULL",
-            " AND ", $p, "prompt_hash IS NOT NULL",
-            " AND ((", $p, "condition = 'with' AND ", $p, "principle_hash IS NOT NULL)",
-            " OR (", $p, "condition = 'without' AND ", $p, "principle_hash IS NULL))"
+            $p,
+            "invalidated_at IS NULL AND ",
+            $p,
+            "protocol_version >= ",
+            $crate::area::exam::exam_protocol_version!(),
+            " AND ",
+            $p,
+            "subject_agent_id IS NOT NULL",
+            " AND ",
+            $p,
+            "principle_knowledge_id IS NOT NULL",
+            " AND ",
+            $p,
+            "runner IS NOT NULL",
+            " AND ",
+            $p,
+            "model IS NOT NULL",
+            " AND ",
+            $p,
+            "prompt_hash IS NOT NULL",
+            " AND ((",
+            $p,
+            "condition = 'with' AND ",
+            $p,
+            "principle_hash IS NOT NULL)",
+            " OR (",
+            $p,
+            "condition = 'without' AND ",
+            $p,
+            "principle_hash IS NULL))"
         )
     };
 }
