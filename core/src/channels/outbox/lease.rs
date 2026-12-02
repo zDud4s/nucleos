@@ -49,6 +49,11 @@ struct AnswerPayload {
     text: String,
 }
 
+#[derive(Deserialize)]
+struct CreateTopicPayload {
+    name: String,
+}
+
 /// The adapter-facing copy of a stored row, before degradation. `None` when the stored payload does
 /// not decode.
 fn build(id: i64, conversation: String, action: &str, payload: &str) -> Option<OutAction> {
@@ -83,6 +88,14 @@ fn build(id: i64, conversation: String, action: &str, payload: &str) -> Option<O
                 conversation,
                 action_ref: p.action_ref,
                 text: p.text,
+            })
+        }
+        "create_topic" => {
+            let p: CreateTopicPayload = serde_json::from_str(payload).ok()?;
+            Some(OutAction::CreateTopic {
+                id,
+                conversation,
+                name: p.name,
             })
         }
         _ => None,
@@ -317,7 +330,8 @@ mod tests {
         match action {
             OutAction::Send { id, .. }
             | OutAction::Edit { id, .. }
-            | OutAction::AnswerAction { id, .. } => *id,
+            | OutAction::AnswerAction { id, .. }
+            | OutAction::CreateTopic { id, .. } => *id,
         }
     }
 

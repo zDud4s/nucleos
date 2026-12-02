@@ -285,6 +285,8 @@ pub struct AdapterCapabilities {
     pub threads: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub reply_to: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub topics: bool,
     pub max_text: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media_in: Vec<MediaKind>,
