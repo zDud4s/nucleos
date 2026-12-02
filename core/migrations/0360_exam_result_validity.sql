@@ -64,6 +64,19 @@ BEGIN
   SELECT RAISE(ABORT, 'exam result v2 requires the launch audit (subject, principle row, runner, model, prompt hash, principle hash exactly for the with condition)');
 END;
 
+-- Append-only record of tasks put back in the bank after a wrong retirement. A table rather than
+-- prior_* columns on the task: a task can be retired, restored and retired again, and columns would
+-- keep only the last retirement.
+CREATE TABLE area_exam_task_restorations (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id              INTEGER NOT NULL,
+  prior_retired_at     TEXT NOT NULL,
+  prior_retired_reason TEXT NOT NULL,
+  basis                TEXT NOT NULL,
+  restored_at          TEXT NOT NULL
+);
+CREATE INDEX idx_area_exam_task_restorations_task ON area_exam_task_restorations (task_id);
+
 -- An invalidation always says why.
 CREATE TRIGGER trg_area_exam_results_reason_insert
 BEFORE INSERT ON area_exam_results
