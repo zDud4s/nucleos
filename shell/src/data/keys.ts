@@ -735,6 +735,10 @@ export const keys = {
   /** The owner decisions inbox -- `GET /decisions?status=open`. */
   ownerDecisions: {
     open: ["owner-decisions", "open"] as const,
+    /** Closed by a rule or answered by triage: the "Auto-handled" list. */
+    handled: ["owner-decisions", "handled"] as const,
+    /** Prefix of both, for invalidating them together. */
+    all: ["owner-decisions"] as const,
   },
 
   /** Settings documents kept in the núcleo's database — `GET /settings…`. */
