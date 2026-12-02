@@ -255,8 +255,8 @@ async fn migrations_0358_to_0362_on_the_production_history() {
 
     // 6. schema objects and their behaviour (rolled back).
     for name in [
-        "trg_area_exam_results_v2_insert",
-        "trg_area_exam_results_v2_update",
+        "trg_area_exam_results_v3_insert",
+        "trg_area_exam_results_v3_update",
         "trg_area_exam_results_reason_insert",
         "trg_area_exam_results_reason_update",
         "idx_area_exam_results_valid",
@@ -274,11 +274,11 @@ async fn migrations_0358_to_0362_on_the_production_history() {
     let mut tx = crate::storage::begin_write(&pool).await.unwrap();
     assert!(
         sqlx::query(insert)
-            .bind(2_i64)
+            .bind(EXAM_PROTOCOL_VERSION)
             .execute(&mut *tx)
             .await
             .is_err(),
-        "a v2 row without audit must be rejected"
+        "a v3 row without audit must be rejected"
     );
     sqlx::query(insert)
         .bind(None::<i64>)

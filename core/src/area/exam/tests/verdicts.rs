@@ -29,11 +29,12 @@ async fn seed_results(
     pairs: &[(f64, f64)],
 ) {
     let tasks = live_tasks(pool, "research").await.unwrap();
-    for (task, (with, without)) in tasks.iter().zip(pairs) {
+    for (index, (task, (with, without))) in tasks.iter().zip(pairs).enumerate() {
+        let pair_seq = (round - 1) * EXAM_K as i64 + index as i64 + 1;
         for (condition, score) in [("with", with), ("without", without)] {
             sqlx::query(
-                "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, run_id, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash)
-                 VALUES (?, ?, ?, ?, ?, NULL, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?)",
+                "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, run_id, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash, pair_seq, pair_order, arm_pos, seed, context_hash)
+                 VALUES (?, ?, ?, ?, ?, NULL, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?, ?, 'with_first', ?, 0, 'ctx')",
             )
             .bind(knowledge_id)
             .bind(task)
@@ -42,6 +43,8 @@ async fn seed_results(
             .bind(score)
             .bind(EXAM_PROTOCOL_VERSION)
             .bind(if condition == "with" { Some("hash") } else { None::<&str> })
+            .bind(pair_seq)
+            .bind(if condition == "with" { 1_i64 } else { 2 })
             .execute(pool)
             .await
             .unwrap();
@@ -271,8 +274,8 @@ async fn run_due_is_idempotent_per_round() {
 async fn seed_task_scores(pool: &sqlx::SqlitePool, knowledge_id: i64, task: i64, scores: &[f64]) {
     for (i, score) in scores.iter().enumerate() {
         sqlx::query(
-            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, run_id, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash)
-             VALUES (?, ?, ?, ?, ?, NULL, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?)",
+            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, run_id, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash, pair_seq, pair_order, arm_pos, seed, context_hash)
+             VALUES (?, ?, ?, ?, ?, NULL, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?, ?, 'with_first', ?, 0, 'ctx')",
         )
         .bind(knowledge_id)
         .bind(task)
@@ -281,6 +284,8 @@ async fn seed_task_scores(pool: &sqlx::SqlitePool, knowledge_id: i64, task: i64,
         .bind(score)
         .bind(EXAM_PROTOCOL_VERSION)
         .bind(if i % 2 == 0 { Some("hash") } else { None::<&str> })
+        .bind(task * 100 + (i / 2) as i64)
+        .bind((i % 2 + 1) as i64)
         .execute(pool)
         .await
         .unwrap();

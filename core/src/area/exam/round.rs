@@ -375,7 +375,7 @@ pub async fn run_round(
         }
     }
 
-    for task_id in tasks {
+    for (task_index, task_id) in tasks.into_iter().enumerate() {
         let row: Option<(String, String, String)> =
             sqlx::query_as("SELECT kind, prompt, answer_key FROM area_exam_tasks WHERE id = ?")
                 .bind(task_id)
@@ -455,12 +455,15 @@ pub async fn run_round(
                 Scored::Score(s) => s,
                 Scored::Infra(why) => return Ok(RoundOutcome::Infra(why)),
             };
+            // INTERIM: replaced by the pair loop. The order is fixed ("with" first), the seed is
+            // zero and the context hash is the prompt's.
             sqlx::query(
                 "INSERT INTO area_exam_results
                    (knowledge_id, task_id, round, condition, score, run_id, created_at,
                     subject_agent_id, principle_knowledge_id, principle_hash,
-                    runner, model, effort, prompt_hash, protocol_version)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    runner, model, effort, prompt_hash, protocol_version,
+                    pair_seq, pair_order, arm_pos, seed, context_hash, kind)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'with_first', ?, 0, ?, ?)",
             )
             .bind(knowledge_id)
             .bind(task_id)
@@ -479,6 +482,10 @@ pub async fn run_round(
             .bind(audit.effort)
             .bind(&audit.prompt_hash)
             .bind(EXAM_PROTOCOL_VERSION)
+            .bind((round - 1) * EXAM_K as i64 + task_index as i64 + 1)
+            .bind(if with { 1_i64 } else { 2 })
+            .bind(&audit.prompt_hash)
+            .bind(kind.as_str())
             .execute(pool)
             .await?;
         }

@@ -53,22 +53,23 @@ pub const EXAM_WAIT_MAX_DAYS: i64 = 180;
 pub const REAL_USE_RECUR: i64 = 2;
 
 /// The protocol version stamped on every result row the current binary writes. A row below it, or
-/// without one (an older binary), is not evidence. The literal 2 in migrations 0360/0361 is this
-/// value; a test keeps them equal.
-pub const EXAM_PROTOCOL_VERSION: i64 = 2;
+/// without one (an older binary), is not evidence. The literal 3 in migration 0378 is this value;
+/// a test keeps them equal. Migrations 0360/0361 keep the literal 2 of their time.
+pub const EXAM_PROTOCOL_VERSION: i64 = 3;
 
 /// The protocol version as a string literal, so it can be spliced into `concat!`.
 macro_rules! exam_protocol_version {
     () => {
-        "2"
+        "3"
     };
 }
 pub(crate) use exam_protocol_version;
 
 /// The predicate body, every column prefixed by `$p` ("" or "alias."). Private to the two macros
-/// below. It is also the text of the partial unique index in migration 0360 and the logic of the
-/// `trg_area_exam_results_v2_*` triggers there; `the_valid_index_uses_the_macro_predicate` pins it.
-/// Mandatory audit of a v2 row: subject, principle row, runner, model and prompt hash always;
+/// below. It is also the text of the partial unique index in migration 0378 and the logic of the
+/// `trg_area_exam_results_v3_*` triggers there; `the_v3_triggers_use_the_macro_predicate` pins it.
+/// Mandatory in a v3 row: subject, principle row, runner, model and prompt hash always;
+/// the pair columns (`pair_seq`, `pair_order`, `arm_pos` 1 or 2, `seed`, `context_hash`);
 /// `principle_hash` exactly for the "with" condition. `effort` stays optional (a router may leave
 /// the engine's default effort unset).
 macro_rules! valid_result_body {
@@ -94,6 +95,21 @@ macro_rules! valid_result_body {
             " AND ",
             $p,
             "prompt_hash IS NOT NULL",
+            " AND ",
+            $p,
+            "pair_seq IS NOT NULL",
+            " AND ",
+            $p,
+            "pair_order IS NOT NULL",
+            " AND ",
+            $p,
+            "arm_pos IN (1, 2)",
+            " AND ",
+            $p,
+            "seed IS NOT NULL",
+            " AND ",
+            $p,
+            "context_hash IS NOT NULL",
             " AND ((",
             $p,
             "condition = 'with' AND ",
@@ -110,7 +126,7 @@ macro_rules! valid_result_body {
 
 /// THE validity predicate of an exam result: not invalidated, written by a trusted protocol, and
 /// carrying the mandatory launch audit. `valid_result_sql!()` is for a query over one table,
-/// `valid_result_sql!("r")` qualifies the columns with an alias. A NULL version is not `>= 2`, so
+/// `valid_result_sql!("r")` qualifies the columns with an alias. A NULL version is not `>= 3`, so
 /// old-binary rows are invalid; test the negation as `(<predicate>) IS NOT 1`, never
 /// `NOT (<predicate>)` (NULL-unsafe).
 macro_rules! valid_result_sql {
