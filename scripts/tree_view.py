@@ -213,15 +213,34 @@ def last_activity(tree: dict) -> float | None:
     return max(stamps) if stamps else None
 
 
-def split_trees(trees: list[dict], now: float) -> tuple[list[dict], list[dict]]:
-    """(active trees, recently finished trees), each newest first. A tree at rest (finished, or
-    open with every branch merged/parked/dropped) counts as finished while its last activity is
-    inside the window; older ones, and stale open trees nobody is working on, are not shown."""
-    active = [t for t in trees if is_active(t)]
-    done = [t for t in trees if not is_active(t)
-            and (last_activity(t) or 0) >= now - FINISHED_WINDOW_S]
+def is_waiting(tree: dict) -> bool:
+    """A tree with an open owner decision, whatever state its branches are in (a tree whose
+    branches are all parked is still waiting on the owner, and is the one most easily forgotten)."""
+    return bool(tree.get("waiting_on_owner") or tree.get("waiting"))
+
+
+def max_wait(tree: dict) -> float:
+    waits = [w["wait_secs"] for w in tree.get("waiting") or [] if isinstance(w.get("wait_secs"), (int, float))]
+    return max(waits, default=0)
+
+
+def split_sections(trees: list[dict], now: float) -> dict:
+    """The three sections of the list. `waiting`: every tree with an open decision, longest wait
+    first; `running`: open trees with a branch not at rest, newest first; `finished`: every other
+    tree (`finished_all`), of which `finished` are the ones active inside the window, newest first.
+    The three counts always add up to the number of trees."""
     key = lambda t: last_activity(t) or 0  # noqa: E731
-    return sorted(active, key=key, reverse=True), sorted(done, key=key, reverse=True)
+    waiting = sorted((t for t in trees if is_waiting(t)), key=lambda t: (-max_wait(t), -key(t)))
+    running = sorted((t for t in trees if not is_waiting(t) and is_active(t)), key=key, reverse=True)
+    rest = [t for t in trees if not is_waiting(t) and not is_active(t)]
+    recent = sorted((t for t in rest if key(t) >= now - FINISHED_WINDOW_S), key=key, reverse=True)
+    return {"waiting": waiting, "running": running, "finished": recent, "finished_all": len(rest)}
+
+
+def split_trees(trees: list[dict], now: float) -> tuple[list[dict], list[dict]]:
+    """(trees with something to do or answer, recently finished trees)."""
+    sec = split_sections(trees, now)
+    return sec["waiting"] + sec["running"], sec["finished"]
 
 
 # ------------------------------------------------------------------ drawing
@@ -306,7 +325,7 @@ def leaf_stats(tree: dict, nodes: list[dict]) -> tuple[int, int]:
     leaves = [n for n in nodes if is_leaf(n)]
     if leaves:
         return sum(1 for n in leaves if n.get("status") == "done"), len(leaves)
-    branches = tree.get("branches") or []
+    branches = [b for b in tree.get("branches") or [] if b.get("state") != "dropped"]
     return sum(1 for b in branches if b.get("state") == "merged"), len(branches)
 
 
@@ -325,6 +344,87 @@ def has_gate_status(tree: dict) -> bool:
     return any((b.get("gates") or {}).get("last_status") for b in tree.get("branches") or [])
 
 
+def classify_question(text, tree: dict | None = None) -> tuple[str, str]:
+    """(kind, short reason) of an open decision, from its free text. The list shows the reason;
+    the detail screen keeps the full text. Kinds: gate, scope, blocked, parked, merge, stalled,
+    landing, other. The daemon cuts the text, so only its start is reliable."""
+    q = one_line(text)
+    low = q.lower()
+    if "failed after" in low and "automatic fixes" in low:
+        m = re.search(r"failed after (\d+) automatic fixes", low)
+        reason = f"gate red after {m.group(1)} fixes" if m else "gate red after automatic fixes"
+        f = re.search(r"\bFAIL(?:ING|ED)?\b:?\s+([^;|\]]{1,60})", q)
+        if f:
+            names = [n.strip() for n in f.group(1).split(",") if n.strip()][:2]
+            if names:
+                reason += ": " + ", ".join(trunc(n, 20) for n in names)
+        return "gate", reason
+    if "outside its declared paths" in low:
+        return "scope", "changed files outside its paths"
+    if "reported blocked" in low:
+        m = re.search(r"waits-for:\s*([^\s,;.)]+)", q)
+        if m:
+            return "blocked", "blocked: waits for " + trunc(m.group(1), 28)
+        if any(w in low for w in ("missing resource", "resource is missing", "approval", "credential")):
+            return "blocked", "blocked: needs approval"
+        return "blocked", "blocked"
+    if "reported failed" in low:
+        return "blocked", "node failed"
+    if "only parked branches" in low:
+        return "parked", "parked >24h: keep or drop?"
+    if "merging" in low and "failed" in low or low.startswith("the merge of branch") and "failed" in low:
+        return "merge", "merge into branch failed"
+    if "has not moved for" in low:
+        return "stalled", "tree stalled: nothing runs"
+    if "landing of the tree did not go through" in low:
+        return "landing", "landing failed"
+    if low.startswith("tree ") and tree is not None and not is_active(tree) and any(
+            b.get("state") == "parked" for b in tree.get("branches") or []):
+        # The daemon cuts this text before the reason; only parked branches ask this question.
+        return "parked", "parked >24h: keep or drop?"
+    if low.startswith("the gate of branch"):  # e.g. "waited 5 h in total ... (the cap is 6 h)"
+        return "gate", "gate gave up waiting for the build machine" if "waited" in low else "gate red"
+    if re.match(r"node \S+ of branch ", low):  # cut before the verb; show no node id
+        return "blocked", "node needs a decision"
+    if low.startswith("tree "):
+        return "other", "tree needs an answer"
+    return "other", trunc(q, 60)
+
+
+def decision_lines(tree: dict, width: int, limit: int = 3) -> list[str]:
+    """One dim line per open decision (`? branch: reason  age`), `limit` of them, then `+N more`."""
+    hw = _hw()
+    waiting = tree.get("waiting") or []
+    out = []
+    for w in waiting[:limit]:
+        _, reason = classify_question(w.get("question"), tree)
+        branch = w.get("branch")
+        label = f"{branch}: {reason}" if branch and branch != "root" else reason
+        age = fmt_age(w["wait_secs"]) if isinstance(w.get("wait_secs"), (int, float)) else ""
+        head = trunc(f"  ? {label}", max(10, width - (len(age) + 2 if age else 0)))
+        out.append(f"{hw.DIM}{head}{'  ' + age if age else ''}{hw.RESET}")
+    if len(waiting) > limit:
+        out.append(f"{hw.DIM}  + {len(waiting) - limit} more{hw.RESET}")
+    if not waiting and tree.get("waiting_on_owner"):
+        out.append(f"{hw.DIM}  ? waiting on you{hw.RESET}")
+    return out
+
+
+def decision_for(tree: dict, node: dict) -> dict | None:
+    """The open decision that names this node, else its branch (a leaf's title is its branch)."""
+    waiting = tree.get("waiting") or []
+    return (next((w for w in waiting if w.get("node_id") and w.get("node_id") == node.get("id")), None)
+            or next((w for w in waiting if w.get("branch") and w.get("branch") == node.get("title")), None))
+
+
+def has_gate_decision(tree: dict) -> str | None:
+    """The branch of the first open decision about a red gate (`last_status` is often unset)."""
+    for w in tree.get("waiting") or []:
+        if classify_question(w.get("question"), tree)[0] == "gate":
+            return str(w.get("branch") or "")
+    return None
+
+
 def waits_on_owner(tree: dict, node: dict) -> bool:
     """A running leaf whose branch is parked, or that a pending question names, is waiting on the
     owner rather than quiet."""
@@ -333,13 +433,16 @@ def waits_on_owner(tree: dict, node: dict) -> bool:
     if any(b.get("name") == node.get("title") and b.get("state") == "parked"
            for b in tree.get("branches") or []):
         return True
-    return any(w.get("node_id") == node.get("id") for w in tree.get("waiting") or [])
+    return decision_for(tree, node) is not None
 
 
 def tree_word(tree: dict, nodes: list[dict]) -> tuple[str, str]:
     """(word, colour name) of the tree state, empty while it is simply running."""
-    if tree.get("state") == "finished" or not is_active(tree):
+    if tree.get("state") == "finished":
         return "finished", "DIM"
+    if not is_active(tree):  # open, every branch at rest: not finished, nobody is working
+        return ("parked" if any(b.get("state") == "parked" for b in tree.get("branches") or [])
+                else "idle"), "DIM"
     leaves = [n for n in nodes if is_leaf(n)]
     if any(n.get("status") == "failed" for n in leaves):
         return "failed", "RED"
@@ -366,16 +469,17 @@ def tree_problem(tree: dict, nodes: list[dict], jobs: list[dict], now: float) ->
 
 
 def attention_rank(tree: dict, nodes: list[dict], jobs: list[dict], now: float) -> int:
-    if tree.get("waiting_on_owner"):
+    if is_waiting(tree):
         return 0
     return 1 if tree_problem(tree, nodes, jobs, now) else 2
 
 
 def order_by_attention(active: list[dict], snap: dict, jobs: list[dict], now: float) -> list[dict]:
-    """Waiting on the owner first, then trees with a problem, then the rest; newest first inside."""
+    """Waiting on the owner first, then trees with a problem, then the rest; newest first inside
+    (waiting trees keep `split_sections` order: longest wait first)."""
     nodes = snap.get("nodes", {})
     return sorted(active, key=lambda t: (attention_rank(t, nodes.get(t["id"], []), jobs, now),
-                                         -(last_activity(t) or 0)))
+                                         -max_wait(t), -(last_activity(t) or 0)))
 
 
 def selectable_ids(snap: dict, jobs: list[dict] | None = None, now: float | None = None) -> list[str]:
@@ -383,8 +487,8 @@ def selectable_ids(snap: dict, jobs: list[dict] | None = None, now: float | None
     now = time.time() if now is None else now
     if snap.get("overview") is None:
         return []
-    active, _ = split_trees(snap["overview"], now)
-    return [t["id"] for t in order_by_attention(active, snap, jobs or [], now)]
+    sec = split_sections(snap["overview"], now)
+    return [t["id"] for t in sec["waiting"] + order_by_attention(sec["running"], snap, jobs or [], now)]
 
 
 def collapse_done(nodes: list[dict]) -> tuple[set[str], int]:
@@ -504,6 +608,9 @@ def node_lines(tree: dict, nodes: list[dict], jobs: list[dict], now: float, widt
         age = ""
         if is_leaf(n) and status in ("running", "waiting"):
             secs = node_age(n, tree, now)
+            dec = decision_for(tree, n) if status == "waiting" else None
+            if dec and isinstance(dec.get("wait_secs"), (int, float)):
+                secs = dec["wait_secs"]  # how long it has waited for the owner, not its last write
             if job is None and secs is not None:
                 tint = hw.DIM if status == "waiting" else age_colour(secs)
                 age = f"{tint}{fmt_age(secs)}{hw.RESET}"
@@ -526,33 +633,41 @@ def node_lines(tree: dict, nodes: list[dict], jobs: list[dict], now: float, widt
     return out
 
 
+def fmt_cost(tree: dict) -> str:
+    """`$1.23`, `$1.23+` when some runs were not measured (the true cost is higher), empty when
+    no run was ever recorded (a bare `$0.00` would claim it was free)."""
+    cost = tree.get("cost") or {}
+    usd = cost.get("usd")
+    if not isinstance(usd, (int, float)) or (not usd and not cost.get("runs")):
+        return ""
+    return f"${usd:.2f}" + ("+" if cost.get("unmeasured_runs") else "")
+
+
 def head_cells(tree: dict, nodes: list[dict]) -> dict[str, str]:
     """The header fields of one tree, coloured, for `head_line` to align across trees."""
     hw = _hw()
     word, colour = tree_word(tree, nodes)
     done, total = leaf_stats(tree, nodes)
-    cost = (tree.get("cost") or {}).get("usd")
-    waiting = ""
-    if tree.get("waiting_on_owner"):
-        waiting = f"{hw.YELLOW}{len(tree.get('waiting') or []) or 1} waiting on you{hw.RESET}"
     bad = failing_gate(tree)
+    asked = has_gate_decision(tree)  # a red-gate decision counts even when `last_status` is unset
+    if asked is not None and not bad:
+        bad = asked or "?"
     gates = [(b.get("gates") or {}) for b in tree.get("branches") or []]
     g_total = sum(int(g.get("total") or 0) for g in gates)
     g_green = sum(int(g.get("green") or 0) for g in gates)
     if bad:
-        gate = f"{hw.RED}gate ✗ {bad}{hw.RESET}"
+        gate = f"{hw.RED}gate ✗ {bad}{hw.RESET}" if bad != "?" else f"{hw.RED}gate ✗{hw.RESET}"
     else:
         gate = f"{hw.DIM}gates {g_green}/{g_total}{hw.RESET}" if g_total and has_gate_status(tree) else ""
     return {"title": tree_title(tree), "state": f"{getattr(hw, colour)}{word}{hw.RESET}" if word else "",
             "progress": f"{done}/{total}" if total else "",
-            "cost": f"${cost:.2f}" if isinstance(cost, (int, float)) else "",
-            "waiting": waiting, "gates": gate}
+            "cost": fmt_cost(tree), "gates": gate}
 
 
 def head_widths(cells: list[dict[str, str]]) -> dict[str, int]:
     hw = _hw()
     return {k: max((hw.visible_len(c[k]) for c in cells), default=0)
-            for k in ("title", "state", "progress", "cost", "waiting", "gates")}
+            for k in ("title", "state", "progress", "cost", "gates")}
 
 
 def head_line(cells: dict[str, str], widths: dict[str, int], selected: bool) -> str:
@@ -564,9 +679,8 @@ def head_line(cells: dict[str, str], widths: dict[str, int], selected: bool) -> 
             parts.append(hw.pad(cells[key], widths[key]))
     if widths["cost"]:
         parts.append(lpad(cells["cost"], widths["cost"]))
-    for key in ("waiting", "gates"):
-        if widths[key]:
-            parts.append(hw.pad(cells[key], widths[key]))
+    if widths["gates"]:
+        parts.append(hw.pad(cells["gates"], widths["gates"]))
     marker = f"{hw.CYAN}{hw.BOLD}›{hw.RESET}" if selected else "▾"
     return (marker + " " + "  ".join(parts)).rstrip()
 
@@ -575,17 +689,24 @@ def tree_block(tree: dict, nodes: list[dict], jobs: list[dict], now: float, widt
                width: int, selected: bool = False, question: bool = True) -> list[str]:
     hw = _hw()
     lines = [head_line(head_cells(tree, nodes), widths, selected)]
-    waiting = tree.get("waiting") or []
-    if question and tree.get("waiting_on_owner") and waiting and waiting[0].get("question"):
-        lines.append(f"{hw.DIM}{trunc('  ? ' + one_line(waiting[0]['question']), width)}{hw.RESET}")
+    if question:
+        lines += decision_lines(tree, width)
     return lines + node_lines(tree, nodes, jobs, now, width, collapse=True)
 
 
 def finished_line(tree: dict) -> str:
     hw = _hw()
-    cost = (tree.get("cost") or {}).get("usd")
-    return (f"{hw.DIM}▸ {tree_title(tree)}   finished"
-            + (f"   ${cost:.2f}" if isinstance(cost, (int, float)) else "") + hw.RESET)
+    cost = fmt_cost(tree)
+    return f"{hw.DIM}▸ {tree_title(tree)}   finished" + (f"   {cost}" if cost else "") + hw.RESET
+
+
+def totals_line(running: int, waiting: int, questions: int, finished: int) -> str:
+    """`TREES  6 running · 30 waiting on you · 2 finished`, over every tree the daemon reports."""
+    hw = _hw()
+    ask = f"{waiting} waiting on you" + (f" ({questions} questions)" if questions != waiting else "")
+    dot = f" {hw.DIM}·{hw.RESET} "
+    return (f"{hw.BOLD}TREES{hw.RESET}  {hw.CYAN}{running} running{hw.RESET}{dot}"
+            f"{hw.YELLOW if waiting else hw.DIM}{ask}{hw.RESET}{dot}{hw.DIM}{finished} finished{hw.RESET}")
 
 
 def tabs(active: str) -> str:
@@ -624,54 +745,83 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
         if not snap.get("error"):
             out.append(f"{hw.DIM}loading…{hw.RESET}")
     else:
-        active, done = split_trees(trees, now)
-        active = order_by_attention(active, snap, jobs, now)
-        out.append(f"{hw.BOLD}TREES ({len(active)}){hw.RESET}")
+        sec = split_sections(trees, now)
+        waiting = sec["waiting"]
+        running = order_by_attention(sec["running"], snap, jobs, now)
+        questions = sum(len(t.get("waiting") or []) or 1 for t in waiting)
+        out.append(totals_line(len(running), len(waiting), questions, sec["finished_all"]))
         node_map = snap.get("nodes", {})
-        cells = [head_cells(t, node_map.get(t["id"], [])) for t in active]
-        widths = head_widths(cells)
-        done_lines = [finished_line(t) for t in done]
-        avail = max(1, rows - len(out) - len(done_lines))
-
-        def blocks(width: int) -> list[list[str]]:
-            return [tree_block(t, node_map.get(t["id"], []), jobs, now, widths, width,
-                               t["id"] == ui.get("sel")) for t in active]
-
+        shown = waiting + running
+        widths = head_widths([head_cells(t, node_map.get(t["id"], [])) for t in shown])
+        avail = max(1, rows - len(out))
         wide = cols >= WIDE_COLS
+
+        def tree_blocks(width: int) -> list[tuple[list[str], int]]:
+            """(lines, trees) per block; a section title rides on the first block of its section."""
+            blocks: list[tuple[list[str], int]] = []
+            for title, group in ((f"WAITING ON YOU ({len(waiting)})", waiting),
+                                 (f"RUNNING ({len(running)})", running)):
+                for i, t in enumerate(group):
+                    lines = tree_block(t, node_map.get(t["id"], []), jobs, now, widths, width,
+                                       t["id"] == ui.get("sel"))
+                    blocks.append((([f"{hw.BOLD}{title}{hw.RESET}"] if i == 0 else []) + lines, 1))
+            fin = [finished_line(t) for t in sec["finished"]]
+            if sec["finished_all"]:
+                older = sec["finished_all"] - len(fin)
+                fin = [f"{hw.DIM}FINISHED ({sec['finished_all']}){hw.RESET}"] + fin
+                if older:
+                    fin.append(f"{hw.DIM}  +{older} older{hw.RESET}")
+                blocks.append((fin, sec["finished_all"]))
+            return blocks
+
+        def take(blocks, cap):
+            """Whole blocks that fit `cap` lines, in order (always at least one)."""
+            got, used = [], 0
+            for i, (lines, _) in enumerate(blocks):
+                if got and used + len(lines) > cap:
+                    return got, blocks[i:]
+                got.append((lines, 1))
+                used += len(lines)
+            return got, []
+
+        def more_line(rest) -> str:
+            return f"{hw.DIM}… {sum(n for _, n in rest)} more trees not shown{hw.RESET}"
+
+        body: list[str] = []
         if wide:
             # Size the question lines to the tree rows, so the broker panel sits right after them.
-            rows_w = max((hw.visible_len(l) for t in active for l in tree_block(
+            rows_w = max((hw.visible_len(l) for t in shown for l in tree_block(
                 t, node_map.get(t["id"], []), jobs, now, widths, cols, question=False)), default=0)
-            single = blocks(max(40, min(rows_w, cols - 3 - SIDE_COLS)))
+            single = tree_blocks(max(40, min(rows_w, cols - 3 - SIDE_COLS)))
         else:
-            single = blocks(cols)
-        body: list[str] = []
-        if wide and sum(len(b) for b in single) <= avail:
-            left = [line for b in single for line in b]
+            single = tree_blocks(cols)
+        if wide and sum(len(b[0]) for b in single) <= avail:
+            left = [line for b in single for line in b[0]]
             lw = min(max((hw.visible_len(l) for l in left), default=0), cols - 3 - SIDE_COLS)
             right = broker_lines(jobs)
             sep = f" {hw.DIM}│{hw.RESET} "
             for i in range(max(len(left), len(right))):
-                a = hw.clip(left[i], lw) if i < len(left) else ""
-                body.append(hw.pad(a, lw) + sep + (hw.clip(right[i], cols - lw - 3) if i < len(right) else ""))
+                a_ = hw.clip(left[i], lw) if i < len(left) else ""
+                body.append(hw.pad(a_, lw) + sep + (hw.clip(right[i], cols - lw - 3) if i < len(right) else ""))
         elif wide:
             colw = (cols - 3) // 2
-            left, right, side = [], [], "L"
-            for b in blocks(colw):
-                if side == "L" and (not left or len(left) + len(b) <= avail):
-                    left += b
-                else:
-                    side = "R"
-                    right += b
-            if len(right) > avail:
-                right = right[:avail - 1] + [f"{hw.YELLOW}… {len(right) - avail + 1} more lines{hw.RESET}"]
+            blocks = tree_blocks(colw)
+            left_b, rest = take(blocks, avail)
+            right_b, rest2 = take([(l, n) for l, n in rest], avail)
+            if rest2:  # keep one row of the right column for the note
+                right_b, rest2 = take([(l, n) for l, n in rest], avail - 1)
+            left = [l for b, _ in left_b for l in b]
+            right = [l for b, _ in right_b for l in b] + ([more_line(rest2)] if rest2 else [])
             sep = f" {hw.DIM}│{hw.RESET} "
             for i in range(max(len(left), len(right))):
-                a = hw.clip(left[i], colw) if i < len(left) else ""
-                body.append(hw.pad(a, colw) + sep + (hw.clip(right[i], colw) if i < len(right) else ""))
+                a_ = hw.clip(left[i], colw) if i < len(left) else ""
+                body.append(hw.pad(a_, colw) + sep + (hw.clip(right[i], colw) if i < len(right) else ""))
         else:
-            body = [line for b in single for line in b]
-        out += body + done_lines
+            got, rest = take(single, avail)
+            if rest:
+                got, rest = take(single, max(1, avail - 1))
+            body = [l for b, _ in got for l in b] + ([more_line(rest)] if rest else [])
+        out += body
     if len(out) > rows:
         out = out[:rows - 1] + [f"{hw.YELLOW}… {len(out) - rows + 1} more lines: enlarge the terminal{hw.RESET}"]
     return [hw.clip(line, cols) for line in out]
@@ -698,13 +848,13 @@ def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dic
     nodes = live["nodes"] if live else snap.get("nodes", {}).get(tree_id, [])
     word, colour = tree_word(tree, nodes)
     created = parse_ts(tree.get("created_at"))
-    cost = (tree.get("cost") or {}).get("usd")
+    cost = fmt_cost(tree)
     top = [f"{hw.DIM}[Esc] back{hw.RESET}   {hw.BOLD}{tree_title(tree, None)}{hw.RESET}"]
     meta = [str(tree.get("state") or "")]
     if word:
         meta.append(f"{getattr(hw, colour)}{word}{hw.RESET}")
-    if isinstance(cost, (int, float)):
-        meta.append(f"${cost:.2f}")
+    if cost:
+        meta.append(cost)
     if created is not None:
         meta.append(f"created {fmt_age(max(0, now - created))} ago")
     top.append("  ".join(m for m in meta if m))
@@ -717,7 +867,8 @@ def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dic
         lines += ["", f"{hw.YELLOW}WAITING ON YOU ({len(waiting)}){hw.RESET}"]
         for w in waiting:
             age = fmt_age(w["wait_secs"]) if isinstance(w.get("wait_secs"), (int, float)) else ""
-            lines.append(f"  {hw.BOLD}{w.get('branch') or ''}{hw.RESET}  {hw.DIM}{age}{hw.RESET}".rstrip())
+            reason = classify_question(w.get("question"), tree)[1]
+            lines.append(f"  {hw.BOLD}{w.get('branch') or ''}{hw.RESET}  {reason}  {hw.DIM}{age}{hw.RESET}".rstrip())
             lines += wrap(w.get("question") or "", cols, "    ")
     branches = tree.get("branches") or []
     if branches:

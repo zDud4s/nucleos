@@ -36,7 +36,7 @@ NOW = time.time()
 
 def iso(ago_s: float) -> str:
     t = time.gmtime(NOW - ago_s)
-    return time.strftime("%Y-%m-%dT%H:%M:%S", t) + ".123456789+00:00"
+    return time.strftime("%Y-%m-%dT%H:%M:%S", t) + ".000000000+00:00"
 
 
 def plain(lines) -> list[str]:
@@ -76,8 +76,9 @@ class TreeViewTests(unittest.TestCase):
         out = self.render(snap([tree("t1", waiting=2, usd=4.1)], {"t1": NODES}))
         text = "\n".join(out)
         self.assertIn("[b] broker   [t] trees", out[0])
-        self.assertIn("TREES (1)", text)
-        self.assertRegex(text, r"▾ t1 +1/3 +\$4\.10 +2 waiting on you")
+        self.assertRegex(text, r"TREES +0 running · 1 waiting on you \(2 questions\) · 0 finished")
+        self.assertIn("WAITING ON YOU (1)", text)
+        self.assertRegex(text, r"▾ t1 +1/3 +\$4\.10")
         self.assertRegex(text, r"├ ● topicos-api +running +\d+s")
         self.assertRegex(text, r"├ ○ topicos-docs +planned")
         self.assertRegex(text, r"└ ✓ 1 done")
@@ -118,7 +119,8 @@ class TreeViewTests(unittest.TestCase):
         raw = "\n".join(T.render_trees(snap([tree("t1", waiting=1)], {"t1": NODES}), 120, 40, None, NOW))
         self.assertIn(f"{W.YELLOW}1 waiting on you", raw)
         out = "\n".join(self.render(snap([tree("t1")], {"t1": NODES})))
-        self.assertNotIn("waiting on you", out)
+        self.assertIn("0 waiting on you", out)
+        self.assertNotIn("WAITING ON YOU", out)
 
     def test_unreachable_daemon_is_one_dim_line(self):
         err = "daemon not reachable at http://127.0.0.1:8791"
@@ -133,11 +135,12 @@ class TreeViewTests(unittest.TestCase):
                  tree("live", ago=10)]
         out = self.render(snap(trees, {"live": NODES}))
         text = "\n".join(out)
-        self.assertIn("TREES (1)", text)
+        self.assertRegex(text, r"TREES +1 running · 1 waiting on you \(3 questions\) · 2 finished")
         self.assertLess(text.index("▾ live"), text.index("▸ fin"))
         self.assertRegex(text, r"▸ fin +finished +\$2\.50")
-        self.assertNotIn("old", text.replace("topicos", ""))
-        self.assertNotIn("stale", text)
+        self.assertNotIn("▸ old", text)
+        self.assertIn("+1 older", text)
+        self.assertIn("▾ stale", text)  # parked for good, but the owner still owes it an answer
 
     def test_timeline_keeps_a_finished_tree_recent(self):
         t = tree("tl", state="finished", branches=("merged",), ago=9 * 3600,
@@ -148,7 +151,7 @@ class TreeViewTests(unittest.TestCase):
         many = [tree(f"t{i}") for i in range(30)]
         out = self.render(snap(many), cols=30, rows=10)
         self.assertEqual(len(out), 10)
-        self.assertIn("more lines", out[-1])
+        self.assertIn("more trees not shown", out[-1])
         self.assertTrue(all(len(l) <= 30 for l in out))
 
     def test_job_matches_leaf_by_agent_or_worktree_name(self):
@@ -318,9 +321,10 @@ class AttentionTests(unittest.TestCase):
         line = lambda name: [l for l in raw if name in l][0]  # noqa: E731
         self.assertIn(f"{W.RED}50m", line("quiet"))
         for name in ("parked-one", "named"):
-            self.assertRegex(plain([line(name)])[0], r"\? +" + name + r" +waiting +50m")
+            age = "1h00" if name == "named" else "50m"  # a named leaf shows how long the owner kept it
+            self.assertRegex(plain([line(name)])[0], r"\? +" + name + r" +waiting +" + age)
             self.assertIn(f"{W.YELLOW}?", line(name))
-            self.assertIn(f"{W.DIM}50m", line(name))
+            self.assertIn(f"{W.DIM}{age}", line(name))
             self.assertNotIn(f"{W.RED}50m", line(name))
 
     def test_wide_panel_sits_right_after_the_content(self):
@@ -332,20 +336,21 @@ class AttentionTests(unittest.TestCase):
     def test_waiting_question_is_a_dim_truncated_line(self):
         t = ask(tree("t1"), "word " * 80)
         raw = T.render_trees(snap([t], {"t1": leafnodes(("a", "running", 5))}), 80, 40, None, NOW)
-        q = [l for l in raw if "?" in plain([l])[0]][0]
+        q = [l for l in raw if plain([l])[0].startswith("  ? ")][0]
         self.assertTrue(q.startswith(W.DIM))
-        self.assertTrue(plain([q])[0].startswith("  ? word"))
+        self.assertTrue(plain([q])[0].startswith("  ? b0: word"))
+        self.assertTrue(plain([q])[0].endswith("1h00"))
         self.assertLessEqual(len(plain([q])[0]), 80)
 
     def test_two_columns_at_200_cols_never_split_a_tree(self):
         trees = [tree(f"t{i}", ago=i) for i in range(6)]
         nodes = {t["id"]: leafnodes(("a", "running", 5), ("b", "running", 5), ("c", "running", 5))
                  for t in trees}
-        out = self.lines(trees, nodes, cols=200, rows=10)
+        out = self.lines(trees, nodes, cols=200, rows=12)
         body = out[2:]
         left_heads = [l for l in body if l.startswith("▾")]
-        self.assertEqual(len(left_heads), 2)  # 4 lines per tree, 8 rows: two per column
-        self.assertTrue(all(" │ " in l for l in body[:8]))
+        self.assertEqual(len(left_heads), 2)  # 4 lines per tree plus a title, 10 rows: two per column
+        self.assertTrue(all(" │ " in l for l in body[:9]))
         right_cells = [l.split(" │ ", 1)[1].strip() for l in body if " │ " in l]
         self.assertTrue(any(c.startswith("▾ t") for c in right_cells))
 
@@ -475,9 +480,6 @@ class DetailTests(unittest.TestCase):
         client.get.assert_any_call("/nodes/tree/r?view=full", T.NODES_TIMEOUT)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class DetailPolishTests(unittest.TestCase):
     def test_branches_hide_dropped_dim_merged_and_blank_gates(self):
@@ -495,3 +497,104 @@ class DetailPolishTests(unittest.TestCase):
         self.assertTrue([l for l in raw if "b1" in l][0].startswith(W.DIM))
         self.assertNotIn("Closed by the tree driver", text)
         self.assertIn("Real summary", text)
+
+
+def waitq(question, branch="b0", secs=7200, node_id=None):
+    return {"decision_id": "d", "question": question, "wait_secs": secs, "branch": branch, "node_id": node_id}
+
+
+class WaitingTreeTests(unittest.TestCase):
+    def lines(self, trees, nodes=None, cols=120, rows=60):
+        return plain(T.render_trees(snap(trees, nodes or {}), cols, rows, None, NOW))
+
+    def parked(self, tid, *qs):
+        t = tree(tid, branches=("parked", "merged"), ago=40 * 3600)
+        t["waiting"] = list(qs) or [waitq("Tree x (Finish the spec at ...")]
+        t["waiting_on_owner"] = True
+        return t
+
+    def test_parked_only_tree_with_a_decision_is_shown_and_counted(self):
+        out = "\n".join(self.lines([self.parked("p1"), tree("run", ago=5), tree("fin", state="finished",
+                                    branches=("merged",), ago=60)], {"run": NODES}))
+        self.assertRegex(out, r"TREES +1 running · 1 waiting on you · 1 finished")
+        self.assertIn("WAITING ON YOU (1)", out)
+        self.assertRegex(out, r"▾ p1 .*parked")
+        self.assertIn("? b0: parked >24h: keep or drop?", out)
+        self.assertLess(out.index("WAITING ON YOU"), out.index("RUNNING (1)"))
+        self.assertLess(out.index("RUNNING (1)"), out.index("FINISHED (1)"))
+
+    def test_running_and_waiting_tree_goes_in_waiting_only(self):
+        t = ask(tree("both"))
+        sec = T.split_sections([t, tree("run")], NOW)
+        self.assertEqual([x["id"] for x in sec["waiting"]], ["both"])
+        self.assertEqual([x["id"] for x in sec["running"]], ["run"])
+
+    def test_totals_cover_every_tree_even_those_cut_by_rows(self):
+        trees = [self.parked(f"p{i}") for i in range(20)] + [tree("run")]
+        out = self.lines(trees, rows=12)
+        self.assertRegex(out[1], r"1 running · 20 waiting on you · 0 finished")
+        self.assertRegex(out[-1], r"… \d+ more trees not shown")
+        self.assertEqual(len(out), 12)
+        shown = len([l for l in out if l.startswith("▾")])
+        self.assertEqual(int(re.search(r"… (\d+) more", out[-1]).group(1)), 21 - shown)
+
+    def test_classified_reasons(self):
+        c = lambda q: T.classify_question(q)[1]  # noqa: E731
+        self.assertEqual(c("The gate of branch x failed after 4 automatic fixes and a rescue run; last findings: =="),
+                         "gate red after 4 fixes")
+        self.assertEqual(c("The gate of branch x failed after 4 automatic fixes; FAIL core: fmt, shell: tsc, x: y"),
+                         "gate red after 4 fixes: core: fmt, shell: tsc")
+        self.assertEqual(c("Branch a cannot merge into s: it changed files outside its declared paths [x]"),
+                         "changed files outside its paths")
+        self.assertEqual(c("node 1 of branch x reported blocked; how? Blocked reason: waits-for: tree/spec-abc"),
+                         "blocked: waits for tree/spec-abc")
+        self.assertEqual(c("node 1 of branch x reported blocked; (3) a resource is missing"),
+                         "blocked: needs approval")
+        self.assertEqual(c("node 1 of branch x reported blocked; how should it go on?"), "blocked")
+        self.assertEqual(c("Tree t has had only parked branches for over 24 hours"), "parked >24h: keep or drop?")
+        self.assertEqual(c("merging spec/a into the branch to catch it up failed: boom"), "merge into branch failed")
+        self.assertEqual(c("x" * 100), "x" * 59 + "…")
+        self.assertEqual(c("node 5e94bae7-7cd7-4fbb-b956-06c403fa81a4 of branch root en..."), "node needs a decision")
+        self.assertEqual(c("The gate of branch d waited 5 h in total on infrastructure"),
+                         "gate gave up waiting for the build machine")
+        self.assertEqual(c("Tree t1 (Finish the spec at ..."), "tree needs an answer")
+
+    def test_list_shows_reasons_not_node_ids_max_three_then_more(self):
+        qs = [waitq("node 6f1c-uuid of branch b reported blocked; how should it go on? waits-for: tree/x", f"b{i}",
+                    3600 * (i + 1)) for i in range(5)]
+        out = "\n".join(self.lines([self.parked("p1", *qs)]))
+        self.assertIn("? b0: blocked: waits for tree/x  1h00", out)
+        self.assertNotIn("6f1c-uuid", out)
+        self.assertEqual(len([l for l in out.split("\n") if l.startswith("  ? ")]), 3)
+        self.assertIn("+ 2 more", out)
+
+    def test_gate_decision_shows_red_gate_without_last_status(self):
+        t = self.parked("g1", waitq("The gate of branch voice failed after 4 automatic fixes", "voice"))
+        raw = "\n".join(T.render_trees(snap([t], {}), 120, 40, None, NOW))
+        self.assertIn(f"{W.RED}gate ✗ voice", raw)
+
+    def test_wait_age_comes_from_the_decision_not_the_node(self):
+        t = tree("t1", branches=("building",))
+        t["branches"][0]["name"] = "quiet"
+        t["waiting_on_owner"] = True
+        t["waiting"] = [waitq("node n0 of branch quiet reported blocked", "quiet", 3 * 3600, "n0")]
+        nodes = leafnodes(("quiet", "running", 5 * 60))
+        line = [l for l in self.lines([t], {"t1": nodes}) if "quiet" in l and "waiting" in l and "?" in l][0]
+        self.assertRegex(line, r"waiting +3h00")
+
+    def test_cost_marks_unmeasured_runs_and_hides_a_bare_zero(self):
+        t = tree("t1", usd=0.0)
+        t["cost"] = {"runs": 0, "usd": 0.0}
+        self.assertEqual(T.fmt_cost(t), "")
+        t["cost"] = {"runs": 4, "usd": 2.5, "unmeasured_runs": 1}
+        self.assertEqual(T.fmt_cost(t), "$2.50+")
+        t["cost"] = {"runs": 4, "usd": 2.5}
+        self.assertEqual(T.fmt_cost(t), "$2.50")
+
+    def test_progress_without_nodes_ignores_dropped_branches(self):
+        t = tree("t1", branches=("merged", "dropped", "dropped", "building"))
+        self.assertEqual(T.leaf_stats(t, []), (1, 2))
+
+
+if __name__ == "__main__":
+    unittest.main()
