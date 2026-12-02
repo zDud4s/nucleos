@@ -34,6 +34,13 @@ build against them, don't reshape them:
 - **New tables** (`feed`, `proposals`, `budget_ledger`, …) → a new numbered migration under
   `migrations/` **and a new domain module each, owning its own SQL** (the `runs.rs` pattern) — never
   bloat `storage.rs`, which stays table-agnostic.
+- **Data backfills** → **migrations carry DDL only; data backfills go through the background backfill
+  runner with a done marker.** A migration never `UPDATE`s / `DELETE`s / `INSERT … SELECT`s existing
+  rows (it holds the write lock at startup). Register the fill with
+  `backfill::register(name, batch_fn)` (`backfill.rs`): `batch_fn(pool)` does one bounded, idempotent
+  batch and returns the rows handled (`Ok(0)` = finished); `main` runs it on a task after
+  `storage::open` in batches with a yield and retry on busy, and writes the `backfills` marker
+  (migration 0375). `scripts/check_invariants.py` flags new migrations (> 0358) with data statements.
 - **New cross-cutting deps** → add a field to `state.rs`'s `AppState`, nowhere else.
 
 Rule of thumb: a new concern = a new file (+ its migration), wired in `main.rs` and routed in
