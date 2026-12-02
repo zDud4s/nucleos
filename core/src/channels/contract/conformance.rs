@@ -364,6 +364,17 @@ fn outbox_fixtures_carry_their_buttons_and_silence() {
 }
 
 #[test]
+fn lane_orders_the_mixed_response_and_answers_immediately() {
+    // C.8: response-mixed is [send, answer_action]; answer-action alone is Immediate.
+    let mixed = decode::<OutboxResponseShape>(&read("outbox/response-mixed.json")).expect("mixed");
+    assert_eq!(mixed.lane(), vec![Lane::Ordered, Lane::Immediate]);
+    let answer = decode::<OutActionShape>(&read("outbox/answer-action.json")).expect("answer");
+    assert_eq!(answer.lane(), Lane::Immediate);
+    let send = decode::<OutActionShape>(&read("outbox/send-text.json")).expect("send");
+    assert_eq!(send.lane(), Lane::Ordered);
+}
+
+#[test]
 fn event_time_is_kept_verbatim() {
     let event = value_of("event", "events/message-group-image.json");
     assert_eq!(event["at"], "2026-10-19T10:31:00+01:00");

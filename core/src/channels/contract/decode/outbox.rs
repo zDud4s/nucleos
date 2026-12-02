@@ -99,6 +99,30 @@ pub struct OutboxWire {
     pub ephemeral: Vec<EphemeralWire>,
 }
 
+/// The delivery lane of an outbox action (§6.1): `answer_action` is `Immediate` (it expires
+/// quickly and never waits behind the conversation's queue), `send` and `edit` are `Ordered`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Ordered,
+    Immediate,
+}
+
+impl OutActionWire {
+    pub fn lane(&self) -> Lane {
+        match self.kind {
+            OutActionType::AnswerAction => Lane::Immediate,
+            OutActionType::Send | OutActionType::Edit => Lane::Ordered,
+        }
+    }
+}
+
+impl OutboxWire {
+    /// The lane of each action, in the order they were delivered.
+    pub fn lane(&self) -> Vec<Lane> {
+        self.actions.iter().map(OutActionWire::lane).collect()
+    }
+}
+
 fn validate_out_part(part: &OutPartWire, at: &str) -> Result<(), ContractError> {
     let present = [
         ("text", part.text.is_some()),
