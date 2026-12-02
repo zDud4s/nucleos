@@ -1157,7 +1157,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::execution::git_exec::testkit::{initialize_repo, space_free_tempdir};
+    use crate::execution::git_exec::testkit::{RepoSpec, committed_repo, space_free_tempdir};
     use crate::state::AppState;
     use crate::tree_job::commands::{self, CommandRun, Invocation, RunOutcome};
 
@@ -1266,9 +1266,13 @@ mod tests {
         fn new() -> Checkout {
             let container = space_free_tempdir("tree-open-");
             let repo = container.path().join("repo");
-            initialize_repo(&repo);
-            // `initialize_repo` takes the machine's `init.defaultBranch`.
-            git(&repo, &["branch", "-M", INTEGRATION]);
+            committed_repo(
+                &repo,
+                &RepoSpec {
+                    branch: Some(INTEGRATION),
+                    autocrlf_false: true,
+                },
+            );
             let dev_home = container.path().join("dev-home");
             std::fs::create_dir_all(&dev_home).unwrap();
             Checkout {

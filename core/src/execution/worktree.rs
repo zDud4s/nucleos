@@ -1714,29 +1714,15 @@ mod tests {
     /// `an_orphan_at_the_legacy_sibling_root_is_still_collected`, which needs the repository at a
     /// specific child of a wrapper directory — can still build one without repeating it.
     fn init_repo_at(path: &Path) {
-        assert!(git_ok(path, &[OsStr::new("init")]));
-        assert!(git_ok(
+        // Several tests below stand on `master` (`checkout master`, `Some("master")`) and so rely
+        // on the machine's default branch, hence `branch: None`.
+        crate::execution::git_exec::testkit::committed_repo(
             path,
-            &[
-                OsStr::new("config"),
-                OsStr::new("user.email"),
-                OsStr::new("test@x"),
-            ],
-        ));
-        assert!(git_ok(
-            path,
-            &[
-                OsStr::new("config"),
-                OsStr::new("user.name"),
-                OsStr::new("test"),
-            ],
-        ));
-        std::fs::write(path.join("seed.txt"), "seed\n").expect("write seed file");
-        assert!(git_ok(path, &[OsStr::new("add"), OsStr::new("-A")]));
-        assert!(git_ok(
-            path,
-            &[OsStr::new("commit"), OsStr::new("-m"), OsStr::new("seed"),],
-        ));
+            &crate::execution::git_exec::testkit::RepoSpec {
+                branch: None,
+                autocrlf_false: false,
+            },
+        );
     }
 
     fn init_repo() -> tempfile::TempDir {
