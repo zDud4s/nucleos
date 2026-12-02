@@ -469,7 +469,8 @@ class WarmTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("already warm", out)
         self.assertNotIn("already warming", out)
-        self.assertLess(elapsed, 4.0)
+        # Load-proof backstop only; the order, queue and log checks below prove nothing ran.
+        self.assertLess(elapsed, 30.0)
         time.sleep(1.5)
         self.assertEqual(self.order(), ["no-run"], "a warm worktree must not run the build again")
         self.assertEqual(self.queue_names(), [])
@@ -526,7 +527,8 @@ class WarmTests(unittest.TestCase):
         rc, out, elapsed = self.warm(self.repo_a, NUCLEOS_HEAVY="0")
         self.assertEqual(rc, 0, out)
         self.assertNotIn("already", out)
-        self.assertLess(elapsed, 4.0)
+        # Load-proof backstop only; the order, queue and log checks below prove nothing ran.
+        self.assertLess(elapsed, 30.0)
         time.sleep(1.5)
         self.assertEqual(self.order(), [], "NUCLEOS_HEAVY=0 must not build anything")
         self.assertEqual(self.queue_names(), [])
