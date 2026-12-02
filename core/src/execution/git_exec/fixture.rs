@@ -82,10 +82,10 @@ fn run(dest: &Path, args: &[&str]) {
 /// `user.email=test@x` and `user.name=test` in the repository's own config. Zero git spawns when
 /// the template exists, three otherwise.
 pub fn committed_repo(dest: &Path, spec: &RepoSpec) {
-    if let Some(root) = template_root() {
-        if copy_from_template(&root, dest, spec) {
-            return;
-        }
+    if let Some(root) = template_root()
+        && copy_from_template(&root, dest, spec)
+    {
+        return;
     }
     build_plain(dest, spec);
 }
@@ -486,10 +486,10 @@ fn template_key(spec: &RepoSpec) -> Option<String> {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
             files.push(PathBuf::from(xdg).join("git").join("config"));
         }
-        if cfg!(windows) {
-            if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-                files.push(PathBuf::from(appdata).join("Git").join("config"));
-            }
+        if cfg!(windows)
+            && let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty())
+        {
+            files.push(PathBuf::from(appdata).join("Git").join("config"));
         }
     }
 
@@ -655,10 +655,10 @@ fn copy_and_verify(template: &Path, expected: &str, dest: &Path) -> bool {
 /// Copies the template into `dest` (which must be absent or empty). `false` means nothing usable
 /// was produced and `dest` is empty again, so the caller can build plainly.
 fn copy_from_template(root: &Path, dest: &Path, spec: &RepoSpec) -> bool {
-    if let Ok(mut entries) = std::fs::read_dir(dest) {
-        if entries.next().is_some() {
-            return false;
-        }
+    if let Ok(mut entries) = std::fs::read_dir(dest)
+        && entries.next().is_some()
+    {
+        return false;
     }
     let Some(template) = ensure_template(root, spec) else {
         return false;
