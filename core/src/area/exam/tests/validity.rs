@@ -509,8 +509,8 @@ async fn a_suspended_exam_records_rounds_but_neither_decides_nor_retires() {
             &|_| true,
             ExamPromotion::Suspended,
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         rounds += report.rounds_run;
         assert_eq!(
             (report.promoted, report.expired, report.tasks_retired),
@@ -524,16 +524,10 @@ async fn a_suspended_exam_records_rounds_but_neither_decides_nor_retires() {
 
     // The same state with the effects live retires the flat tasks.
     let now = start + chrono::Duration::hours(25 * 2);
-    let report = run_due_with_promotion(
-        &pool,
-        &runner,
-        &exec,
-        now,
-        &|_| true,
-        ExamPromotion::Active,
-    )
-        .await
-        .unwrap();
+    let report =
+        run_due_with_promotion(&pool, &runner, &exec, now, &|_| true, ExamPromotion::Active)
+            .await
+            .unwrap();
     assert!(report.tasks_retired > 0, "{report:?}");
     assert!(live_tasks(&pool, "research").await.unwrap().len() < 5);
 }
