@@ -12,6 +12,7 @@ mod launch_config;
 mod recurrence;
 mod rounds;
 mod sprt;
+mod sprt_sim;
 mod suspension;
 mod tasks;
 mod validity;

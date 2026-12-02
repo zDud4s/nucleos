@@ -76,6 +76,7 @@ the contract, not a snapshot.
 | `area/exam/sprt.rs` | Wald's sequential probability ratio test over the exam's pair outcomes: constants, boundaries and the pure decision. |
 | `area/exam/tests.rs` | Parent of the exam's tests: the fixtures more than one of them needs (scripted runner and executor, seeded agents, trial rows). |
 | `area/exam/tests/sprt.rs` | The pure SPRT decision: boundaries, fastest promotion and expiry, ties and the pair cap. |
+| `area/exam/tests/sprt_sim.rs` | Seeded Monte Carlo check of the SPRT rule's alpha and power with ties, the pair cap and task reuse. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
 | `area/exam/tests/history.rs` | Ignored integrated check of migrations 0358..0362 on a copy of the production history: old results invalidated with their reason, wrongly retired tasks restored, schema triggers and index, idempotency. |
 | `area/exam/tests/history.rs` | Ignored integrated check of migrations 0358..0362 (exam result validity, restored tasks, the v2 audit constraint on result rows) on a copy of a production history snapshot; the source is only read. |
