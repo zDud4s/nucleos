@@ -30,18 +30,25 @@ use windows_sys::Win32::System::StationsAndDesktops::GetProcessWindowStation;
 use super::launch::OwnedSid;
 
 /// Window station and standard rights (winuser.h, winnt.h), spelled out so no extra feature is
-/// needed for four constants.
+/// needed for five constants.
 const WINSTA_ENUMDESKTOPS: u32 = 0x0001;
 const WINSTA_READATTRIBUTES: u32 = 0x0002;
 const WINSTA_ACCESSGLOBALATOMS: u32 = 0x0020;
+const WINSTA_EXITWINDOWS: u32 = 0x0040;
 const READ_CONTROL: u32 = 0x0002_0000;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 
 /// The least `user32` needs to initialise: reach the station's atom table, read its attributes and
-/// DACL, and find desktops in it. No clipboard, screen, desktop creation, attribute writing or
-/// logoff rights.
-const SANDBOX_ACCESS: u32 =
-    WINSTA_ACCESSGLOBALATOMS | WINSTA_READATTRIBUTES | WINSTA_ENUMDESKTOPS | READ_CONTROL;
+/// DACL, find desktops in it, and `WINSTA_EXITWINDOWS`. The last one is part of the station's
+/// GENERIC_EXECUTE, which `user32` asks for at connect: measured on Windows 11 26300, every grant
+/// without it fails 0xc0000142 and this exact set starts a child. It allows no logoff here: the job
+/// sets JOB_OBJECT_UILIMIT_EXITWINDOWS and the account holds no shutdown privilege. No clipboard,
+/// screen, desktop creation or attribute writing rights.
+const SANDBOX_ACCESS: u32 = WINSTA_ACCESSGLOBALATOMS
+    | WINSTA_READATTRIBUTES
+    | WINSTA_ENUMDESKTOPS
+    | WINSTA_EXITWINDOWS
+    | READ_CONTROL;
 
 // ---------------------------------------------------------------------------------------------
 // Reference counting (no OS calls)
