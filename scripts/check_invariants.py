@@ -339,9 +339,53 @@ def begin_problems(root):
     return begin_problems_for(begin_counts(root), allowed)
 
 
+DDL_ONLY_FROM = 359  # migrations numbered above 358 carry DDL only (G13)
+# New migrations allowed a data statement, with the reason; keep empty unless the owner agrees.
+DATA_MIGRATION_ALLOWLIST = {
+    "0375_backfill_markers.sql",
+    "0375_backfills.sql",
+}
+DATA_STATEMENT_RE = re.compile(
+    r"^\s*(UPDATE\s|DELETE\s+FROM\s|INSERT\s+(OR\s+\w+\s+)?INTO\s[^;]*\bSELECT\b)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
+
+
+def strip_sql_comments(text):
+    return "\n".join(line.split("--", 1)[0] for line in text.split("\n"))
+
+
+def data_migration_problems(root):
+    """A migration above 0358 holding UPDATE / DELETE FROM / INSERT..SELECT must not exist: the
+    fill goes through `backfill::register` (core/src/backfill.rs) instead."""
+    problems = []
+    for path in sorted((Path(root) / "core" / "migrations").glob("*.sql")):
+        number = path.name.split("_", 1)[0]
+        if not number.isdigit() or int(number) < DDL_ONLY_FROM:
+            continue
+        if path.name in DATA_MIGRATION_ALLOWLIST:
+            continue
+        text = strip_sql_comments(path.read_text(encoding="utf-8", errors="replace"))
+        # Statements inside a trigger body (CREATE TRIGGER ... BEGIN ... END) are DDL, not a fill.
+        text = re.sub(r"CREATE\s+TRIGGER\b.*?\bEND\s*;", "", text, flags=re.I | re.S)
+        if DATA_STATEMENT_RE.search(text):
+            problems.append(
+                f"core/migrations/{path.name}: a data statement (UPDATE / DELETE FROM / INSERT..SELECT) "
+                f"in a migration: migrations carry DDL only; register the fill with "
+                f"`backfill::register(name, batch_fn)` (core/src/backfill.rs), or add the file to "
+                f"DATA_MIGRATION_ALLOWLIST with the owner's agreement"
+            )
+    return problems
+
+
 def main(root=ROOT):
     core = Path(root) / "core"
-    problems = module_map_problems(core) + file_size_problems(core) + begin_problems(root)
+    problems = (
+        module_map_problems(core)
+        + file_size_problems(core)
+        + begin_problems(root)
+        + data_migration_problems(root)
+    )
     for problem in problems:
         print(problem)
     return 1 if problems else 0
