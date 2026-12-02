@@ -541,7 +541,7 @@ pub(super) async fn prune_transcripts_in_batches(
 }
 
 /// The default window of the shorter pass over the modes that produce the bulk (see
-/// [`BULK_MODES`]). Measured on the live database (2026-12-02, 5.8 GiB): `runs.stdout` of
+/// [`BULK_MODES`]). Measured on a 5.8 GiB live database:`runs.stdout` of
 /// worktree and shadow runs was 1.48 of the 1.50 GB of stdout, and `run_events` payload 1.6 GB,
 /// against 2 KB for assistant runs and 2 MB for `real` ones. Nothing reads those transcripts after
 /// the run's gate and landing (minutes), so a week keeps every use of them at half the footprint.
@@ -625,7 +625,7 @@ pub(super) async fn prune_scope_in_batches(
 
     // `AssertSqlSafe` because sqlx otherwise takes only `&'static str`; only a row of `?` is
     // interpolated. Events go first, so a crash in the gap leaves work to redo rather than a run
-    // claiming events it no longer has. In batches so the write lock is not held for a backlog.
+    // claiming events it does not have. In batches so the write lock is not held for a backlog.
     let batch_sql = format!(
         "DELETE FROM run_events
           WHERE id IN (SELECT e.id FROM run_events e JOIN runs r ON r.id = e.run_id
