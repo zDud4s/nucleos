@@ -2,6 +2,16 @@
 
 use super::*;
 
+#[test]
+fn the_exam_constants_are_the_f7_defaults() {
+    assert_eq!(EXAM_K, 5);
+    assert_eq!(EXAM_ROUNDS, 2);
+    assert!((EXAM_MARGIN - 0.2).abs() < 1e-12);
+    assert_eq!(crate::knowledge::TRIAL_IDLE_RUNS, 100);
+    assert_eq!(crate::knowledge::TRIAL_MAX_DAYS, 60);
+    assert_eq!(crate::knowledge::TRIAL_COOLOFF_DAYS, 30);
+}
+
 pub(super) async fn setup_n_trial_rows_with_tasks(
     rows: usize,
     tasks: usize,

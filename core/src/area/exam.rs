@@ -1,4 +1,14 @@
 //! The exam task bank: key validation, pure scoring and the exam constants.
+//!
+//! Where each kind is scored (spec F7, R7.2 / R7.10), never by an LLM judge:
+//! - *coding*: the hidden tests run in a throw-away directory under the OS temp dir, through the
+//!   sandboxed Python interpreter (`SandboxPython`, see `coding.rs`); the candidate never sees the
+//!   expected answers, and an infrastructure failure is never a score.
+//! - *review*: the output is matched against the seeded defects' regexes; score = found / seeded.
+//! - *research*: the normalised output must contain one of the cited answers; score 1 or 0.
+//!
+//! Real use only retires (`real_use.rs`): `credit_rows` records exposure, its green rate is not a
+//! promotion criterion and nothing here or in the consolidator promotes on `outcome_count`.
 
 use sqlx::SqlitePool;
 
