@@ -869,6 +869,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_capability_does_not_fall_back() {
+        let state = crate::channels::testkit::state().await;
+        let id = push(&state).await;
+        deliver(&state, at(0)).await;
+
+        let got = settle(
+            &state,
+            id,
+            failed(false, None, "unsupported_capability"),
+            at(1),
+        )
+        .await;
+        assert_eq!(got, outcome(ActionState::Failed, false));
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channel_outbox")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
     async fn a_permanent_failure_without_fallback_just_fails() {
         let state = crate::channels::testkit::state().await;
         let id = push(&state).await;
