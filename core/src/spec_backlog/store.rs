@@ -512,7 +512,7 @@ struct QuestionRow {
     reopened_by: Option<String>,
 }
 
-fn new_question_id() -> String {
+pub(super) fn new_question_id() -> String {
     let bytes = rand::rng().random::<[u8; 8]>();
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     format!("sq-{hex}")

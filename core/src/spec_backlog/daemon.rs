@@ -921,6 +921,8 @@ async fn run_triage_rules(state: &AppState) {
 
 /// Sweeps the finish intents every `SWEEP_EVERY`, the first time one period after it starts.
 pub async fn run_sweep_loop(state: AppState) {
+    // The triage worker rides with the sweeper: started once, where the daemon already starts this loop.
+    tokio::spawn(super::triage_job::run_triage_loop(state.clone()));
     let mut ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + SWEEP_EVERY, SWEEP_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
