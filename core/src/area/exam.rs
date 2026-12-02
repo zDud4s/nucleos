@@ -91,17 +91,32 @@ pub(crate) use valid_result_sql;
 /// [`valid_result_sql!`] without alias, for code that needs a `&str` value.
 pub const VALID_RESULT_SQL: &str = valid_result_sql!();
 
-/// Environment variable that switches the automatic exam side effects on (`1`/`true`).
-pub const EXAM_EFFECTS_ENV: &str = "NUCLEOS_EXAM_EFFECTS";
+/// Environment variable that switches the automatic exam side effects on (`1`/`true`/`on`).
+pub const EXAM_PROMOTION_ENV: &str = "NUCLEOS_EXAM_EFFECTS";
 
-/// Whether the automatic side effects of an exam round are suspended: promotion, expiry or
-/// rejection by exam verdict, and `retire_flat_tasks`. Suspended by default: every result recorded
-/// before the exam protocol was fixed was invalid, and no verdict should act until the new rounds
-/// have been looked at. Exams keep running and recording while suspended. This is the ONE switch;
-/// it gates nothing outside the exam subsystem.
-pub fn exam_effects_suspended() -> bool {
-    !std::env::var(EXAM_EFFECTS_ENV)
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+/// Whether exam verdicts and the side effects hanging off them may act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExamPromotion {
+    /// Rounds still run and record, and the verdict is only logged: no promotion, no expiry of a
+    /// trial row by exam verdict or by age, no `retire_flat_tasks`.
+    Suspended,
+    /// Verdicts promote or expire the trial row, and flat tasks are retired.
+    Active,
+}
+
+/// The ONE switch, read by production (`run_due`, the consolidate sweep). Suspended by default:
+/// every result recorded before the exam protocol was fixed was invalid, and the exam never varied
+/// the prompt between its two conditions before that, so no verdict should act until the new
+/// rounds have been looked at. `NUCLEOS_EXAM_EFFECTS=1` turns it on. It gates nothing outside the
+/// exam subsystem.
+pub fn exam_promotion() -> ExamPromotion {
+    let on = std::env::var(EXAM_PROMOTION_ENV)
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
+    if on {
+        ExamPromotion::Active
+    } else {
+        ExamPromotion::Suspended
+    }
 }
 
 fn non_blank(v: Option<&serde_json::Value>) -> bool {
@@ -312,42 +327,33 @@ impl AttemptClock {
 static ATTEMPTS: std::sync::LazyLock<AttemptClock> =
     std::sync::LazyLock::new(AttemptClock::default);
 
-/// Runs the due exam rounds of the daemon with the real agent runner and the sandboxed interpreter.
+/// Runs the due exam rounds of the daemon with the real agent runner and the sandboxed interpreter,
+/// under the process-wide switch ([`exam_promotion`]).
 pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport> {
     let due = |id: i64| ATTEMPTS.try_take(id, std::time::Instant::now());
-    run_due_with(
+    run_due_with_promotion(
         &state.pool,
         &RunExamRunner { state },
         &SandboxPython,
         chrono::Utc::now(),
         &due,
+        exam_promotion(),
     )
     .await
 }
 
-/// [`run_due_with_effects`] with the process-wide gate ([`exam_effects_suspended`]).
-pub async fn run_due_with(
-    pool: &SqlitePool,
-    runner: &dyn ExamRunner,
-    exec: &dyn CodeExec,
-    now: chrono::DateTime<chrono::Utc>,
-    due: &(dyn Fn(i64) -> bool + Sync),
-) -> sqlx::Result<ExamReport> {
-    run_due_with_effects(pool, runner, exec, now, due, exam_effects_suspended()).await
-}
-
 /// At most ONE round (of the first due in-flight trial row), then the verdict of that round.
 /// `due(knowledge_id)` says whether the row may be attempted now; it is asked once per row, just
-/// before the round, so the attempt is recorded whatever the outcome. With `suspended` the round is
-/// still run and recorded, but its verdict is only logged: no promotion, no expiry, no task
-/// retirement.
-pub async fn run_due_with_effects(
+/// before the round, so the attempt is recorded whatever the outcome. When `promotion` is
+/// `Suspended` the round is still run and recorded, but its verdict is only logged: no promotion,
+/// no expiry, no task retirement.
+pub async fn run_due_with_promotion(
     pool: &SqlitePool,
     runner: &dyn ExamRunner,
     exec: &dyn CodeExec,
     now: chrono::DateTime<chrono::Utc>,
     due: &(dyn Fn(i64) -> bool + Sync),
-    suspended: bool,
+    promotion: ExamPromotion,
 ) -> sqlx::Result<ExamReport> {
     let _guard = EXAM_LOCK.lock().await;
     let mut report = ExamReport::default();
@@ -372,13 +378,13 @@ pub async fn run_due_with_effects(
             }
             let gains = round_gains(pool, id).await?;
             let rounds = gains.len();
-            if suspended {
+            if promotion == ExamPromotion::Suspended {
                 tracing::info!(
                     area = %slug,
                     knowledge_id = id,
                     rounds,
                     verdict = ?decide(&gains),
-                    "area exam: effects suspended, verdict not applied"
+                    "area exam: promotion suspended, verdict not applied"
                 );
                 return Ok(report);
             }

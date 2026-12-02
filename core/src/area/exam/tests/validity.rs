@@ -492,14 +492,6 @@ async fn invalid_results_never_retire_a_task() {
     assert_eq!(live_tasks(&pool, "review").await.unwrap(), vec![2, 3, 4, 5]);
 }
 
-#[test]
-fn the_exam_effects_are_suspended_by_default() {
-    // The gate reads the environment; only assert the default when nobody switched it on.
-    if std::env::var(EXAM_EFFECTS_ENV).is_err() {
-        assert!(exam_effects_suspended());
-    }
-}
-
 #[tokio::test]
 async fn a_suspended_exam_records_rounds_but_neither_decides_nor_retires() {
     let (pool, k) = setup_area_with_tasks(5).await;
@@ -509,7 +501,14 @@ async fn a_suspended_exam_records_rounds_but_neither_decides_nor_retires() {
     let mut rounds = 0;
     for i in 0..2 {
         let now = start + chrono::Duration::hours(25 * i);
-        let report = run_due_with_effects(&pool, &runner, &exec, now, &|_| true, true)
+        let report = run_due_with_promotion(
+            &pool,
+            &runner,
+            &exec,
+            now,
+            &|_| true,
+            ExamPromotion::Suspended,
+        )
             .await
             .unwrap();
         rounds += report.rounds_run;
@@ -525,7 +524,14 @@ async fn a_suspended_exam_records_rounds_but_neither_decides_nor_retires() {
 
     // The same state with the effects live retires the flat tasks.
     let now = start + chrono::Duration::hours(25 * 2);
-    let report = run_due_with_effects(&pool, &runner, &exec, now, &|_| true, false)
+    let report = run_due_with_promotion(
+        &pool,
+        &runner,
+        &exec,
+        now,
+        &|_| true,
+        ExamPromotion::Active,
+    )
         .await
         .unwrap();
     assert!(report.tasks_retired > 0, "{report:?}");

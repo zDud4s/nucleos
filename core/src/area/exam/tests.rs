@@ -10,11 +10,12 @@ mod launch;
 mod launch_config;
 mod recurrence;
 mod rounds;
+mod suspension;
 mod tasks;
 mod validity;
 mod verdicts;
 
-/// `run_due_with` with the exam effects live: the tests of promotion, expiry and retirement exercise
+/// `run_due_with_promotion` with the exam effects live: the tests of promotion, expiry and retirement exercise
 /// those effects, whatever the process-wide gate says.
 async fn run_due_live(
     pool: &sqlx::SqlitePool,
@@ -23,7 +24,7 @@ async fn run_due_live(
     now: chrono::DateTime<chrono::Utc>,
     due: &(dyn Fn(i64) -> bool + Sync),
 ) -> sqlx::Result<ExamReport> {
-    run_due_with_effects(pool, runner, exec, now, due, false).await
+    run_due_with_promotion(pool, runner, exec, now, due, ExamPromotion::Active).await
 }
 
 /// A scripted [`CodeExec`]: replies, fails, records the dir it was given, or panics when called.
