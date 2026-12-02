@@ -26,6 +26,8 @@ pub mod assistants;
 pub mod attention;
 pub mod auth;
 pub mod automations;
+pub mod backfill;
+pub mod fts_kinds;
 pub use nucleos_base::autostart;
 pub use nucleos_base::backup;
 pub mod backoff_store;
