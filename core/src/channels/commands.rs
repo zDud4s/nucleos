@@ -678,6 +678,7 @@ mod tests {
         assert_eq!(route("  Approve   7 "), Intent::Approve(7));
         assert_eq!(route("reject 3"), Intent::Reject(3));
         assert_eq!(route("REJECT 3"), Intent::Reject(3));
+        assert_eq!(route("reject 12"), Intent::Reject(12));
         assert_eq!(route("approve"), chat("approve"));
         assert_eq!(route("approve x"), chat("approve x"));
         assert_eq!(route("approve 1 2"), chat("approve 1 2"));
