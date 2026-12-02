@@ -24,6 +24,21 @@
         "boolean",
         "null"
       ]
+    },
+    "topics": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Category (`trabalho`, `verificacao`, `limpeza`, `falhas`, `outros`) to `conversation_ref`.\nA value here wins over the topic the daemon created.",
+      "type": "object"
+    },
+    "topics_auto": {
+      "default": true,
+      "description": "Whether the daemon creates the category topics itself. Absent = on.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     }
   },
   "title": "ChannelConfig",

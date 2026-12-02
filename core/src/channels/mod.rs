@@ -19,6 +19,7 @@ pub mod telegram_switch;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 pub mod tokens;
+pub mod topics;
 
 use std::collections::HashMap;
 use std::path::Path;
