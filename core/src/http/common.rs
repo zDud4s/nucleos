@@ -291,6 +291,13 @@ pub(super) fn within_length(
 /// remote"). `get_project_github_repo` shares it.
 pub(super) const DETECT_GIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The git config write that records the integration branch gets its own budget, not what is left
+/// of `DETECT_GIT_BUDGET` after the DB read; the read of the current value is short.
+pub(super) const INTEGRATION_CONFIG_WRITE_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(10);
+pub(super) const INTEGRATION_CONFIG_READ_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
 /// A switched-off pillar and an absent `gh` are 503 (the machine cannot serve the request); a
 /// missing token is 403; a timeout is 504.
 pub(super) fn github_failure_status(failure: &crate::integrations::github::Failure) -> StatusCode {
