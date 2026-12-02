@@ -215,6 +215,25 @@ func (d Destination) body() map[string]any {
 	return request
 }
 
+// CreateForumTopic opens a topic in a forum supergroup and returns its message_thread_id, the
+// ThreadID a Destination needs to write into it.
+func (c *Client) CreateForumTopic(ctx context.Context, chatID int64, name string) (int64, error) {
+	raw, err := c.callContext(ctx, "createForumTopic", map[string]any{"chat_id": chatID, "name": name})
+	if err != nil {
+		return 0, err
+	}
+	var topic struct {
+		MessageThreadID int64 `json:"message_thread_id"`
+	}
+	if err := json.Unmarshal(raw, &topic); err != nil {
+		return 0, fmt.Errorf("decode telegram createForumTopic result: %w", err)
+	}
+	if topic.MessageThreadID == 0 {
+		return 0, errors.New("telegram createForumTopic result has no message_thread_id")
+	}
+	return topic.MessageThreadID, nil
+}
+
 type CallbackQuery struct {
 	ID      string   `json:"id"`
 	Data    string   `json:"data"`
