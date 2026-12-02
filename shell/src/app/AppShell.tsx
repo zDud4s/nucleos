@@ -71,6 +71,16 @@ function Frame() {
   const health = useSystemHealth(POLL.slow);
   /** The six decision lists share one count, so the rail cannot drift from Waiting. */
   const waiting = useWaitingCount();
+  const navigateTo = useNavigate();
+  // The decisions badge leads to the Decisions section of Waiting; the section is rendered after
+  // the route settles, so the scroll waits one frame.
+  const openDecisions = () => {
+    void navigateTo({ to: "/waiting" }).then(() => {
+      requestAnimationFrame(() =>
+        document.getElementById("waiting-decisions")?.scrollIntoView({ block: "start" }),
+      );
+    });
+  };
   /**
    * Unread turns, summed across every conversation. `undefined` until the list has answered once,
    * read through `unreadTotal` rather than `.length` because a chat's badge is `waiting`.
@@ -123,7 +133,7 @@ function Frame() {
           besideSystem={
             <>
               <NotificationsDrawer />
-              <OwnerDecisionsInbox />
+              <OwnerDecisionsInbox onOpen={openDecisions} />
             </>
           }
         >
