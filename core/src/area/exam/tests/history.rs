@@ -271,7 +271,7 @@ async fn migrations_0358_to_0362_on_the_production_history() {
     let insert = "INSERT INTO area_exam_results
         (knowledge_id, task_id, round, condition, score, created_at, protocol_version)
         VALUES (247, 15, 99, 'with', 1.0, '2026-12-02T00:00:00Z', ?)";
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::storage::begin_write(&pool).await.unwrap();
     assert!(
         sqlx::query(insert)
             .bind(2_i64)
