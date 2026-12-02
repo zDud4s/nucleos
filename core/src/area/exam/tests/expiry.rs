@@ -69,7 +69,7 @@ async fn an_in_flight_row_never_shown_in_100_area_runs_expires_counting_all_proj
     seed_area_runs(&pool, "c1", 60, "projA").await;
     seed_area_runs(&pool, "c1", 40, "projB").await;
     let now = Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap();
-    assert_eq!(expire_area_trials(&pool, now).await.unwrap(), 1);
+    assert_eq!(expire_live(&pool, now).await.unwrap(), 1);
     assert_eq!(row_status(&pool, k).await, "expired");
 }
 
@@ -80,12 +80,12 @@ async fn ninety_nine_area_runs_do_not_expire_it_and_a_shown_row_is_exempt_from_i
     let idle = trial_row_at(&pool, "coding", "x", "2026-11-01T00:00:00+00:00").await;
     seed_area_runs(&pool, "c1", 99, "projA").await;
     let now = Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap();
-    assert_eq!(expire_area_trials(&pool, now).await.unwrap(), 0);
+    assert_eq!(expire_live(&pool, now).await.unwrap(), 0);
     assert_eq!(row_status(&pool, idle).await, "active");
     let shown = trial_row_at(&pool, "coding", "y", "2026-11-01T00:00:00+00:00").await;
     set_shown_count(&pool, shown, 1).await;
     seed_area_runs(&pool, "c1", 5, "projB").await; // 104 runs total
-    expire_area_trials(&pool, now).await.unwrap();
+    expire_live(&pool, now).await.unwrap();
     assert_eq!(row_status(&pool, shown).await, "active");
     assert_eq!(row_status(&pool, idle).await, "expired"); // 104 >= 100 and never shown
 }
@@ -103,7 +103,7 @@ async fn exam_runs_do_not_count_as_area_runs() {
         0
     );
     assert_eq!(
-        expire_area_trials(&pool, Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap())
+        expire_live(&pool, Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap())
             .await
             .unwrap(),
         0
@@ -122,10 +122,10 @@ async fn age_expires_in_flight_rows_at_60_days_and_waiting_rows_only_at_180() {
         trial_row_at(&pool, "coding", "d", old).await,
     ];
     let now = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap();
-    assert_eq!(expire_area_trials(&pool, now).await.unwrap(), 3);
+    assert_eq!(expire_live(&pool, now).await.unwrap(), 3);
     assert_eq!(row_status(&pool, rows[3]).await, "active"); // a waiting row survives 121 days
     let later = Utc.with_ymd_and_hms(2027, 2, 15, 0, 0, 0).unwrap(); // > 180 days
-    assert_eq!(expire_area_trials(&pool, later).await.unwrap(), 1);
+    assert_eq!(expire_live(&pool, later).await.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -136,7 +136,7 @@ async fn an_area_row_is_never_judged_by_the_green_rate_thresholds() {
     set_counts(&pool, k, 3, 12, 0).await;
     permanent_area_row(&pool, "coding", "y", 20, 20).await;
     assert_eq!(
-        expire_area_trials(&pool, Utc.with_ymd_and_hms(2026, 11, 21, 0, 0, 0).unwrap())
+        expire_live(&pool, Utc.with_ymd_and_hms(2026, 11, 21, 0, 0, 0).unwrap())
             .await
             .unwrap(),
         0

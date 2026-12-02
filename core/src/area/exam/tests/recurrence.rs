@@ -245,7 +245,7 @@ async fn real_use_never_promotes_however_green_the_runs_are() {
         .await
         .unwrap();
     // The consolidate pass lives in nucleos-app; its own tests pin that it leaves area rows alone.
-    expire_area_trials(&pool, Utc::now()).await.unwrap();
+    expire_live(&pool, Utc::now()).await.unwrap();
     assert_eq!(
         row_state(&pool, k).await,
         ("active".to_string(), 1),

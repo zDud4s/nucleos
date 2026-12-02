@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-use super::{EXAM_WAIT_MAX_DAYS, REAL_USE_RECUR, in_flight};
+use super::{EXAM_WAIT_MAX_DAYS, ExamPromotion, REAL_USE_RECUR, in_flight};
 use crate::knowledge::{TRIAL_IDLE_RUNS, TRIAL_MAX_DAYS, expire_trial, revert};
 
 /// Runs of the area's agents (any project, any team) created after `since`. Exam runs write neither
@@ -166,11 +166,22 @@ pub async fn demote_by_real_use(
 /// Withdraws overdue area trial rows, across every area, and returns how many it expired. Per row, in
 /// order: an in-flight row never shown in `TRIAL_IDLE_RUNS` area runs; an in-flight row older than
 /// `TRIAL_MAX_DAYS`; a waiting row older than `EXAM_WAIT_MAX_DAYS`. Age counts from `trial_started_at`.
-pub async fn expire_area_trials(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<usize> {
+///
+/// While the exam is `Suspended` the time-based expiry does not run: a row the exam is examining or
+/// waiting on keeps its trial slot until verdicts act again. Expiry by real use (the target failure
+/// recurring in runs) is not an exam verdict, so it runs either way.
+pub async fn expire_area_trials(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    promotion: ExamPromotion,
+) -> sqlx::Result<usize> {
     let now_text = now.to_rfc3339();
     let mut expired = 0;
     for area in crate::area::list_areas(pool).await? {
         expired += demote_by_real_use(pool, &area.slug, now).await?;
+        if promotion == ExamPromotion::Suspended {
+            continue;
+        }
         let flying = in_flight(pool, &area.slug).await?;
         let trials: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
             "SELECT id, shown_count, trial_started_at FROM knowledge

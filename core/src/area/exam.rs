@@ -52,6 +52,109 @@ pub const EXAM_WAIT_MAX_DAYS: i64 = 180;
 /// Real-use recurrences that demote a promoted principle.
 pub const REAL_USE_RECUR: i64 = 2;
 
+/// The protocol version stamped on every result row the current binary writes. A row below it, or
+/// without one (an older binary), is not evidence. The literal 2 in migrations 0360/0361 is this
+/// value; a test keeps them equal.
+pub const EXAM_PROTOCOL_VERSION: i64 = 2;
+
+/// The protocol version as a string literal, so it can be spliced into `concat!`.
+macro_rules! exam_protocol_version {
+    () => {
+        "2"
+    };
+}
+pub(crate) use exam_protocol_version;
+
+/// The predicate body, every column prefixed by `$p` ("" or "alias."). Private to the two macros
+/// below. It is also the text of the partial unique index in migration 0360 and the logic of the
+/// `trg_area_exam_results_v2_*` triggers there; `the_valid_index_uses_the_macro_predicate` pins it.
+/// Mandatory audit of a v2 row: subject, principle row, runner, model and prompt hash always;
+/// `principle_hash` exactly for the "with" condition. `effort` stays optional (a router may leave
+/// the engine's default effort unset).
+macro_rules! valid_result_body {
+    ($p:expr) => {
+        concat!(
+            $p,
+            "invalidated_at IS NULL AND ",
+            $p,
+            "protocol_version >= ",
+            $crate::area::exam::exam_protocol_version!(),
+            " AND ",
+            $p,
+            "subject_agent_id IS NOT NULL",
+            " AND ",
+            $p,
+            "principle_knowledge_id IS NOT NULL",
+            " AND ",
+            $p,
+            "runner IS NOT NULL",
+            " AND ",
+            $p,
+            "model IS NOT NULL",
+            " AND ",
+            $p,
+            "prompt_hash IS NOT NULL",
+            " AND ((",
+            $p,
+            "condition = 'with' AND ",
+            $p,
+            "principle_hash IS NOT NULL)",
+            " OR (",
+            $p,
+            "condition = 'without' AND ",
+            $p,
+            "principle_hash IS NULL))"
+        )
+    };
+}
+
+/// THE validity predicate of an exam result: not invalidated, written by a trusted protocol, and
+/// carrying the mandatory launch audit. `valid_result_sql!()` is for a query over one table,
+/// `valid_result_sql!("r")` qualifies the columns with an alias. A NULL version is not `>= 2`, so
+/// old-binary rows are invalid; test the negation as `(<predicate>) IS NOT 1`, never
+/// `NOT (<predicate>)` (NULL-unsafe).
+macro_rules! valid_result_sql {
+    () => {
+        $crate::area::exam::valid_result_body!("")
+    };
+    ($alias:literal) => {
+        $crate::area::exam::valid_result_body!(concat!($alias, "."))
+    };
+}
+pub(crate) use valid_result_body;
+pub(crate) use valid_result_sql;
+
+/// [`valid_result_sql!`] without alias, for code that needs a `&str` value.
+pub const VALID_RESULT_SQL: &str = valid_result_sql!();
+
+/// Environment variable that switches the automatic exam side effects on (`1`/`true`/`on`).
+pub const EXAM_PROMOTION_ENV: &str = "NUCLEOS_EXAM_EFFECTS";
+
+/// Whether exam verdicts and the side effects hanging off them may act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExamPromotion {
+    /// Rounds still run and record, and the verdict is only logged: no promotion, no expiry of a
+    /// trial row by exam verdict or by age, no `retire_flat_tasks`.
+    Suspended,
+    /// Verdicts promote or expire the trial row, and flat tasks are retired.
+    Active,
+}
+
+/// The ONE switch, read by production (`run_due`, the consolidate sweep). Suspended by default:
+/// every result recorded before the exam protocol was fixed was invalid, and the exam never varied
+/// the prompt between its two conditions before that, so no verdict should act until the new
+/// rounds have been looked at. `NUCLEOS_EXAM_EFFECTS=1` turns it on. It gates nothing outside the
+/// exam subsystem.
+pub fn exam_promotion() -> ExamPromotion {
+    let on = std::env::var(EXAM_PROMOTION_ENV)
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
+    if on {
+        ExamPromotion::Active
+    } else {
+        ExamPromotion::Suspended
+    }
+}
+
 fn non_blank(v: Option<&serde_json::Value>) -> bool {
     v.and_then(|v| v.as_str())
         .is_some_and(|s| !s.trim().is_empty())
@@ -213,6 +316,9 @@ pub use real_use::*;
 mod verdict;
 pub use verdict::*;
 
+mod restore;
+pub use restore::*;
+
 /// What one `run_due` pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ExamReport {
@@ -257,28 +363,33 @@ impl AttemptClock {
 static ATTEMPTS: std::sync::LazyLock<AttemptClock> =
     std::sync::LazyLock::new(AttemptClock::default);
 
-/// Runs the due exam rounds of the daemon with the real agent runner and the sandboxed interpreter.
+/// Runs the due exam rounds of the daemon with the real agent runner and the sandboxed interpreter,
+/// under the process-wide switch ([`exam_promotion`]).
 pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport> {
     let due = |id: i64| ATTEMPTS.try_take(id, std::time::Instant::now());
-    run_due_with(
+    run_due_with_promotion(
         &state.pool,
         &RunExamRunner { state },
         &SandboxPython,
         chrono::Utc::now(),
         &due,
+        exam_promotion(),
     )
     .await
 }
 
 /// At most ONE round (of the first due in-flight trial row), then the verdict of that round.
 /// `due(knowledge_id)` says whether the row may be attempted now; it is asked once per row, just
-/// before the round, so the attempt is recorded whatever the outcome.
-pub async fn run_due_with(
+/// before the round, so the attempt is recorded whatever the outcome. When `promotion` is
+/// `Suspended` the round is still run and recorded, but its verdict is only logged: no promotion,
+/// no expiry, no task retirement.
+pub async fn run_due_with_promotion(
     pool: &SqlitePool,
     runner: &dyn ExamRunner,
     exec: &dyn CodeExec,
     now: chrono::DateTime<chrono::Utc>,
     due: &(dyn Fn(i64) -> bool + Sync),
+    promotion: ExamPromotion,
 ) -> sqlx::Result<ExamReport> {
     let _guard = EXAM_LOCK.lock().await;
     let mut report = ExamReport::default();
@@ -303,6 +414,16 @@ pub async fn run_due_with(
             }
             let gains = round_gains(pool, id).await?;
             let rounds = gains.len();
+            if promotion == ExamPromotion::Suspended {
+                tracing::info!(
+                    area = %slug,
+                    knowledge_id = id,
+                    rounds,
+                    verdict = ?decide(&gains),
+                    "area exam: promotion suspended, verdict not applied"
+                );
+                return Ok(report);
+            }
             match decide(&gains) {
                 Decision::Promote => {
                     let g = gains.last().map_or(0.0, |r| r.gain);

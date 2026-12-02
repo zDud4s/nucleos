@@ -36,6 +36,8 @@ pub struct AreaRowView {
     pub outcome_count: i64,
     pub green_count: i64,
     pub exam: Option<ExamView>,
+    /// `pending_exam_revalidation` while the promotion rests on an exam that never varied the prompt.
+    pub revalidation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,6 +79,7 @@ type RowTuple = (
     i64,
     i64,
     Option<f64>,
+    Option<String>,
 );
 
 /// One area with its active rows, permanent first then trial, `id` ascending; `None` for an
@@ -85,11 +88,13 @@ pub async fn detail(pool: &SqlitePool, slug: &str) -> sqlx::Result<Option<AreaDe
     let Some(area) = super::get_area(pool, slug).await? else {
         return Ok(None);
     };
+    let valid_e = super::exam::valid_result_sql!("e");
     let sql = format!(
         "SELECT k.id, k.title, k.body, k.trial, k.source, k.evidence, k.trial_started_at,
                 k.shown_count, k.outcome_count, k.green_count,
-                COALESCE((SELECT MAX(e.round) FROM area_exam_results e WHERE e.knowledge_id = k.id), 0),
-                {GAIN_SQL}
+                COALESCE((SELECT MAX(e.round) FROM area_exam_results e
+                          WHERE e.knowledge_id = k.id AND {valid_e}), 0),
+                {GAIN_SQL}, k.revalidation
          FROM knowledge k
          WHERE k.scope_kind = 'area' AND k.scope_id = ? AND k.status = 'active'
          ORDER BY k.trial, k.id"
@@ -117,6 +122,7 @@ pub async fn detail(pool: &SqlitePool, slug: &str) -> sqlx::Result<Option<AreaDe
                     rounds: t.10,
                     gain: t.11,
                 }),
+                revalidation: t.12,
             }
         })
         .collect();
