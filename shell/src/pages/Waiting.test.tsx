@@ -226,6 +226,10 @@ function waitingFetch(state: WaitingWorld): (path: string, init?: RequestInit) =
         return state.exclusions;
       case "/vcs/requests":
         return state.vcs;
+      case "/decisions?status=open":
+      case "/decisions?status=closed":
+      case "/decisions?status=answered":
+        return [];
       case "/waiting/git":
         return state.vcsWaiting ?? state.vcs.filter((row) => VCS_WANTS_A_PERSON.includes(row.status));
       default:
@@ -572,6 +576,7 @@ describe("Waiting - a section with nothing in it", () => {
       "Recruitment",
       "Contact merges",
       "Keep jobs apart?",
+      "Decisions",
       "Git queue",
     ];
     const line = await waitFor(() => {
@@ -1230,8 +1235,10 @@ describe("Waiting - the sections that are not there", () => {
       "Keep jobs apart?",
       "Git queue",
     ]);
-    // Nothing is empty, so there is no absence line.
-    expect(screen.queryByText(/^Nothing waiting in:/)).toBeNull();
+    // Only Decisions is empty here, so it is the only name on the absence line.
+    const quiet = screen.getByText(/^Nothing waiting in:/).textContent ?? "";
+    expect(quiet).toContain("Decisions");
+    for (const name of headings) expect(quiet).not.toContain(name ?? "");
   });
 });
 

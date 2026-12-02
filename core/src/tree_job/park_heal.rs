@@ -209,6 +209,16 @@ pub(super) async fn surface_stale(
     decisions::ask_ownerless(pool, &id, &question)
         .await
         .map_err(|e| e.to_string())?;
+    // Structured cause, so the triage rules never read this question's text and `tree_id` is filled.
+    crate::spec_backlog::triage_rules::set_cause(
+        pool,
+        &id,
+        &crate::spec_backlog::triage_rules::Cause::StalePark {
+            tree: job.id.clone(),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(true)
 }
 

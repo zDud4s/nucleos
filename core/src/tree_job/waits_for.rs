@@ -26,6 +26,7 @@ use super::engine::apply_transition;
 use super::http::job_lock;
 use super::model::{Branch, JOB_TERMINAL_STATE, Manifest};
 use super::relaunch::{budget_refusal, relaunch_node, run_is_live};
+use super::rescue;
 use super::store;
 use crate::state::AppState;
 
@@ -275,6 +276,9 @@ pub(super) async fn try_wait(
 /// One step for one job: releases the branches whose sibling landed and starts their nodes again.
 /// Takes the job lock itself: the caller must not hold it.
 pub(super) async fn release(state: &AppState, job_id: &str) -> Result<(), String> {
+    if let Err(error) = close_decided(state, job_id).await {
+        tracing::warn!(job = job_id, %error, "could not close the waits-for decisions");
+    }
     let pool = &state.pool;
     let (resumed, feature_branch) = {
         let lock = job_lock(job_id);
@@ -313,6 +317,145 @@ pub(super) async fn release(state: &AppState, job_id: &str) -> Result<(), String
         {
             tracing::warn!(job = job_id, %node, %error, "could not start a node again after its sibling landed");
         }
+    }
+    Ok(())
+}
+
+/// Puts the branch parked on `decision_id` back to the state it parked from, as the owner's answer
+/// does. `None` when no branch is parked on that decision.
+pub(super) fn unpark_on_decision(manifest: &mut Manifest, decision_id: &str) -> Option<Resumed> {
+    let branch = manifest.branches.values_mut().find(|branch| {
+        branch.state == PARKED
+            && branch
+                .park
+                .as_ref()
+                .and_then(|park| park.get("decision_id"))
+                .and_then(Value::as_str)
+                == Some(decision_id)
+    })?;
+    let prev_state = branch
+        .park
+        .as_ref()
+        .and_then(|park| park.get("prev_state"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    apply_transition(branch, &prev_state).ok()?;
+    branch.park = None;
+    Some(Resumed {
+        branch: branch.name.clone(),
+        node: branch.node_id.clone(),
+        sibling: String::new(),
+        landed: true,
+    })
+}
+
+/// D1b: closes the open decisions of `job_id` whose structured cause is `waits-for: <sibling>` once
+/// that sibling landed. The side effects are the owner's answer's: the branch leaves its park, the
+/// manifest is saved, the node starts again with the same sentence as [`release`], and the
+/// conductor sweep wakes. The close records `rule:waits_for_sibling`, so `reopen` reverts the row
+/// only. A sibling that is live, dropped or gone, or a budget that refuses a paid run, leaves the
+/// decision open for the owner. Takes the job lock itself: the caller must not hold it.
+pub(super) async fn close_decided(state: &AppState, job_id: &str) -> Result<(), String> {
+    use crate::spec_backlog::triage_rules::{Cause, Reason, close_decision_by_rule, set_cause};
+    let pool = &state.pool;
+    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, node_id, cause FROM decisions WHERE tree_id = ? AND status = 'open' \
+         AND reopened_at IS NULL AND (cause IS NULL OR cause = '' OR cause LIKE '%waits_for%') \
+         ORDER BY at, id",
+    )
+    .bind(job_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let run_id = format!("waits-for-{job_id}");
+    for (id, node_id, cause) in rows {
+        let Some(node_id) = node_id else { continue };
+        let known = cause
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<Cause>(json).ok());
+        let target = match known {
+            Some(Cause::WaitsFor { sibling }) => sibling,
+            Some(_) => continue,
+            None => {
+                // A decision opened from a blocked report that only named a sibling: the node's own
+                // handoff says so (never the question's text), and its branch is parked on this
+                // very decision. The structured cause is recorded the first time it is seen.
+                let Some(target) = rescue::handoff_text(pool, &node_id)
+                    .await
+                    .as_deref()
+                    .and_then(target_of)
+                else {
+                    continue;
+                };
+                let parked_here = store::load(pool, job_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|job| {
+                        job.manifest.branches.values().any(|branch| {
+                            branch
+                                .park
+                                .as_ref()
+                                .and_then(|park| park.get("decision_id"))
+                                .and_then(Value::as_str)
+                                == Some(id.as_str())
+                        })
+                    });
+                if !parked_here {
+                    continue;
+                }
+                let cause = Cause::WaitsFor {
+                    sibling: target.clone(),
+                };
+                if let Err(error) = set_cause(pool, &id, &cause).await {
+                    tracing::warn!(job = job_id, %error, "could not record the waits-for cause");
+                    continue;
+                }
+                target
+            }
+        };
+        let feature_branch = {
+            let lock = job_lock(job_id);
+            let _held = lock.lock().await;
+            let Some(mut job) = store::load(pool, job_id).await.map_err(|e| e.to_string())? else {
+                continue;
+            };
+            if job.state == JOB_TERMINAL_STATE || super::after::is_waiting(&job) {
+                continue;
+            }
+            let Some(me) = job
+                .manifest
+                .branches
+                .values()
+                .find(|branch| branch.node_id.as_deref() == Some(node_id.as_str()))
+                .map(|branch| branch.name.clone())
+            else {
+                continue;
+            };
+            if !sibling(&job.manifest, &me, &target).is_some_and(landed) {
+                continue;
+            }
+            if budget_refusal(pool, &node_id).await.is_some() {
+                continue;
+            }
+            if unpark_on_decision(&mut job.manifest, &id).is_none() {
+                continue;
+            }
+            persist(pool, &mut job).await?;
+            if !close_decision_by_rule(pool, &run_id, &id, Reason::WaitsForSibling)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                continue;
+            }
+            job.feature_branch.clone()
+        };
+        if let Err(error) =
+            start_node_again(state, &node_id, &target, feature_branch.as_deref()).await
+        {
+            tracing::warn!(job = job_id, node = %node_id, %error, "could not start a node again after its waits-for decision closed");
+        }
+        crate::conductor::sweep::wake();
     }
     Ok(())
 }
@@ -444,6 +587,25 @@ mod tests {
         assert_eq!(resumed.len(), 1);
         assert!(!resumed[0].landed);
         assert_eq!(m.branches["a"].state, "building");
+    }
+
+    #[test]
+    fn only_the_branch_parked_on_that_decision_is_unparked() {
+        let mut m = manifest(vec![
+            code_branch("api", "building", Some("api-node")),
+            code_branch("db", "building", Some("db-node")),
+        ]);
+        let api = m.branches.get_mut("api").unwrap();
+        apply_transition(api, PARKED).unwrap();
+        api.park = Some(json!({ "prev_state": "building", "decision_id": "d-1" }));
+        assert!(unpark_on_decision(&mut m, "d-2").is_none());
+        assert_eq!(m.branches["api"].state, "parked");
+        let resumed = unpark_on_decision(&mut m, "d-1").unwrap();
+        assert_eq!(resumed.branch, "api");
+        assert_eq!(resumed.node.as_deref(), Some("api-node"));
+        assert_eq!(m.branches["api"].state, "building");
+        assert!(m.branches["api"].park.is_none());
+        assert!(unpark_on_decision(&mut m, "d-1").is_none());
     }
 
     #[test]
