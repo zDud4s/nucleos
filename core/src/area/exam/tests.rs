@@ -236,7 +236,7 @@ impl ScriptedRunner {
 impl ExamRunner for ScriptedRunner {
     async fn run(
         &self,
-        _subject: &str,
+        subject: &str,
         principle: Option<&Principle>,
         task_prompt: &str,
     ) -> Result<ExamOutput, String> {
@@ -276,7 +276,16 @@ impl ExamRunner for ScriptedRunner {
         Ok(ExamOutput {
             text,
             run_id: None,
-            audit: None,
+            // A complete synthetic audit: the database refuses a valid-looking row without one.
+            audit: Some(LaunchAudit {
+                subject: subject.to_string(),
+                principle_id: principle.map(|p| p.id),
+                principle_hash: principle.map(|p| format!("hash-{}", p.id)),
+                runner: Some("scripted".to_string()),
+                model: Some("scripted-model".to_string()),
+                effort: None,
+                prompt_hash: format!("prompt-{}-{}", principle.is_some(), task_prompt),
+            }),
         })
     }
 }

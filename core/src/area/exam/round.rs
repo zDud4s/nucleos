@@ -431,20 +431,24 @@ pub async fn run_round(
                 Ok(output) => output,
                 Err(why) => return Ok(RoundOutcome::Infra(why)),
             };
-            let audit = output.audit.clone().unwrap_or_default();
+            // A v2 row is a verifiable contract: no audit, or an audit without an engine, means no
+            // row at all (the database trigger would refuse it anyway). Effort alone may be unset.
+            let Some(audit) = output.audit.clone() else {
+                return Ok(RoundOutcome::Infra(format!(
+                    "task {task_id}'s {condition} answer carries no launch audit"
+                )));
+            };
+            if audit.runner.is_none() || audit.model.is_none() {
+                return Ok(RoundOutcome::Infra(format!(
+                    "the engine of task {task_id}'s {condition} answer is unknown; the pair cannot be pinned"
+                )));
+            }
             if pin.is_none() {
                 pin = audit.runner.clone().map(|runner| PairPin {
                     runner,
                     model: audit.model.clone(),
                     effort: audit.effort.clone(),
                 });
-                // A real run whose engine is unknown must not let the other condition run unpinned:
-                // fail the pair before any row is written.
-                if pin.is_none() && output.audit.is_some() {
-                    return Ok(RoundOutcome::Infra(format!(
-                        "the engine of task {task_id}'s first answer is unknown; the pair cannot be pinned"
-                    )));
-                }
             }
             let score = match score_task(kind, &key, &output.text, exec).await {
                 Scored::Score(s) => s,
@@ -464,13 +468,15 @@ pub async fn run_round(
             .bind(score)
             .bind(output.run_id)
             .bind(chrono::Utc::now().to_rfc3339())
-            .bind(output.audit.as_ref().map(|a| a.subject.clone()))
-            .bind(audit.principle_id)
+            .bind(&audit.subject)
+            // The principle under test, for both conditions: the "without" answer is the baseline
+            // of that very principle, only its hash stays NULL.
+            .bind(knowledge_id)
             .bind(audit.principle_hash)
             .bind(audit.runner)
             .bind(audit.model)
             .bind(audit.effort)
-            .bind(output.audit.as_ref().map(|a| a.prompt_hash.clone()))
+            .bind(&audit.prompt_hash)
             .bind(EXAM_PROTOCOL_VERSION)
             .execute(pool)
             .await?;

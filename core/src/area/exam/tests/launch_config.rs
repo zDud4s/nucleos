@@ -224,7 +224,7 @@ async fn result_rows_carry_the_launch_audit_and_the_pair_shares_one_engine() {
         assert_eq!(without.2.as_deref(), Some("subject"));
         assert_eq!(with.3, Some(k));
         assert!(with.4.is_some(), "the with row lost the principle hash");
-        assert_eq!((without.3, &without.4), (None, &None));
+        assert_eq!((without.3, &without.4), (Some(k), &None));
         assert!(with.5.is_some(), "the engine was not recorded");
         assert_eq!(with.5, without.5);
         assert_eq!(with.6, without.6);
