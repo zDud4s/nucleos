@@ -205,7 +205,8 @@ async fn migration_stamps_old_rows_invalid_and_restores_the_wrongly_retired_task
     }
     crate::testdb::apply_migrations_after(&pool, 358).await;
 
-    let rows: Vec<(Option<i64>, Option<String>, Option<String>, i64)> = sqlx::query_as(
+    type Stamped = (Option<i64>, Option<String>, Option<String>, i64);
+    let rows: Vec<Stamped> = sqlx::query_as(
         "SELECT protocol_version, invalidated_at, invalidated_reason, task_id FROM area_exam_results",
     )
     .fetch_all(&pool)
@@ -389,7 +390,7 @@ async fn the_valid_index_uses_the_macro_predicate() {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert!(sql.contains(&valid_result_sql!("NEW")), "{name}: {sql}");
+        assert!(sql.contains(valid_result_sql!("NEW")), "{name}: {sql}");
     }
 }
 
@@ -492,7 +493,7 @@ async fn an_update_that_strips_metadata_is_rejected() {
             "UPDATE area_exam_results SET {column} = NULL"
         )))
         .execute(&pool)
-            .await;
+        .await;
         assert!(out.is_err(), "stripping {column} was accepted");
     }
     // Promoting a row with no audit to v2 is the same strip, seen from the version.
@@ -786,7 +787,7 @@ async fn a_suspended_exam_records_rounds_but_neither_decides_nor_retires() {
         );
     }
     assert!(rounds >= 1, "the exam keeps running while suspended");
-    assert_eq!(round_gains(&pool, k).await.unwrap().len(), rounds as usize);
+    assert_eq!(round_gains(&pool, k).await.unwrap().len(), rounds);
     assert_eq!(row_state(&pool, k).await, ("active".to_string(), 1));
     assert_eq!(live_tasks(&pool, "research").await.unwrap().len(), 5);
 
