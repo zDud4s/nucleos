@@ -159,7 +159,7 @@ async fn one_call_of_run_due_runs_a_single_round_even_with_two_due_rows() {
     let first = trial_row(&pool, "research", "Principle 0").await;
     let second = trial_row(&pool, "research", "Principle 1").await;
     let runner = ScriptedRunner::recording();
-    let report = run_due_with(&pool, &runner, &FakeExec::panicking(), Utc::now(), &|_| {
+    let report = run_due_live(&pool, &runner, &FakeExec::panicking(), Utc::now(), &|_| {
         true
     })
     .await

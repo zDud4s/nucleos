@@ -71,7 +71,7 @@ type RoundTuple = (
 /// The finished rounds of a row, round ascending. A round is finished when it holds exactly `2 x n`
 /// rows, `n` distinct tasks, each in both conditions.
 pub async fn round_gains(pool: &SqlitePool, knowledge_id: i64) -> sqlx::Result<Vec<RoundGain>> {
-    let rows: Vec<RoundTuple> = sqlx::query_as(
+    let rows: Vec<RoundTuple> = sqlx::query_as(concat!(
         "SELECT round,
                 COUNT(*),
                 COUNT(DISTINCT task_id),
@@ -81,9 +81,10 @@ pub async fn round_gains(pool: &SqlitePool, knowledge_id: i64) -> sqlx::Result<V
                 AVG(CASE WHEN condition = 'without' THEN score END),
                 MIN(score),
                 MAX(score)
-         FROM area_exam_results WHERE knowledge_id = ?
-         GROUP BY round ORDER BY round",
-    )
+         FROM area_exam_results WHERE knowledge_id = ? AND ",
+        valid_result_sql!(),
+        " GROUP BY round ORDER BY round"
+    ))
     .bind(knowledge_id)
     .fetch_all(pool)
     .await?;
@@ -133,11 +134,13 @@ pub(super) async fn has_something_to_examine(
     if (flat as i64) < EXAM_MAX_UNINFORMATIVE {
         return Ok(true);
     }
-    let seen: Vec<i64> =
-        sqlx::query_scalar("SELECT DISTINCT task_id FROM area_exam_results WHERE knowledge_id = ?")
-            .bind(knowledge_id)
-            .fetch_all(pool)
-            .await?;
+    let seen: Vec<i64> = sqlx::query_scalar(concat!(
+        "SELECT DISTINCT task_id FROM area_exam_results WHERE knowledge_id = ? AND ",
+        valid_result_sql!()
+    ))
+    .bind(knowledge_id)
+    .fetch_all(pool)
+    .await?;
     Ok(live_tasks(pool, area)
         .await?
         .iter()
@@ -148,13 +151,15 @@ pub(super) async fn has_something_to_examine(
 /// identical over at least `NON_DISCRIMINATING_MIN_RESULTS` results. All zero means nobody ever
 /// passes it (`broken_key`); anything else is `non_discriminating`. Returns how many it retired.
 pub async fn retire_flat_tasks(pool: &SqlitePool, area: &str) -> sqlx::Result<usize> {
-    let flat: Vec<(i64, f64)> = sqlx::query_as(
+    // Only valid results are evidence: an invalid row never retires a task.
+    let flat: Vec<(i64, f64)> = sqlx::query_as(concat!(
         "SELECT t.id, MAX(r.score)
-         FROM area_exam_tasks t JOIN area_exam_results r ON r.task_id = t.id
-         WHERE t.area = ? AND t.retired_at IS NULL
+         FROM area_exam_tasks t JOIN area_exam_results r ON r.task_id = t.id AND ",
+        valid_result_sql!("r"),
+        " WHERE t.area = ? AND t.retired_at IS NULL
          GROUP BY t.id
-         HAVING COUNT(*) >= ? AND MIN(r.score) = MAX(r.score)",
-    )
+         HAVING COUNT(*) >= ? AND MIN(r.score) = MAX(r.score)"
+    ))
     .bind(area)
     .bind(NON_DISCRIMINATING_MIN_RESULTS)
     .fetch_all(pool)

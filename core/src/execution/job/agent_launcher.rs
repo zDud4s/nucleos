@@ -105,7 +105,7 @@ fn codex_profile(sandbox: Option<CodexSandbox>, web_search: bool) -> CodexProfil
     }
 }
 
-fn refused(error: LaunchError) -> LaunchRefused {
+pub(crate) fn refused(error: LaunchError) -> LaunchRefused {
     match error {
         LaunchError::PackageMissing(why) => LaunchRefused::Invalid(why),
         other => LaunchRefused::Unavailable(other.to_string()),
@@ -120,7 +120,7 @@ fn check_of(shape: OutputShape) -> Option<Arc<dyn OutputCheck>> {
     Some(Arc::new(ShapeCheck(shape)))
 }
 
-fn node_launch(
+pub(crate) fn node_launch(
     launch: AgentLaunch,
     effort: Option<&str>,
     label: &str,
@@ -179,6 +179,7 @@ async fn resolve(
         &task,
         "",
         ctx.node.contract.as_deref(),
+        None,
     )
     .await
     .map_err(refused)
