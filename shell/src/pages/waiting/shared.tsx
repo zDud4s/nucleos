@@ -219,6 +219,19 @@ export const QUEUES = {
       </>
     ),
   },
+  decisions: {
+    title: "Decisions",
+    id: "waiting-decisions",
+    index: (n) => pluralWord(n, "decision"),
+    says: "no decision is open",
+    why: (
+      <>
+        Questions that park a spec or a tree until somebody answers. Rules and
+        triage close the ones they can settle; those are under Auto-handled,
+        with the reason, and Reopen puts one back.
+      </>
+    ),
+  },
   git: {
     title: "Git queue",
     id: "waiting-git",

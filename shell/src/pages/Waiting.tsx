@@ -2,6 +2,7 @@ import { useMemo, type ReactNode } from "react";
 import { Link, useSearch } from "@tanstack/react-router";
 import { countWaitingDecisions, useActionApprovals, useContactMerges, useExclusionRequests, useOpenTeamActions, useRecruitProposals, useTeamActionProposals, useVcsRequests, useVcsWaiting, useWheelRequests } from "../data/waiting";
 import { apiFetch } from "../data/client";
+import { useAutoHandledDecisions, useOwnerDecisions } from "../data/owner-decisions";
 import { keys } from "../data/keys";
 import { registerPrefetcher } from "../lib/prefetch";
 import { PageHeader, Tip, usePaletteGroup } from "../ui";
@@ -12,6 +13,7 @@ import { ActionApprovalSection } from "./waiting/ActionApprovals";
 import { TeamActionSection } from "./waiting/TeamActions";
 import { RecruitmentSection } from "./waiting/Recruitment";
 import { ContactMergeSection } from "./waiting/ContactMerges";
+import { DecisionsSection } from "./waiting/Decisions";
 import { ExclusionRequestSection } from "./waiting/ExclusionRequests";
 import { GitQueuePanel } from "./waiting/GitQueue";
 import "./waiting.css";
@@ -87,6 +89,9 @@ export function Waiting() {
   const exclusions = onlyProject(reading(useExclusionRequests()), project);
   const vcs = onlyProject(reading(useVcsRequests()), project);
   const vcsWaiting = onlyProject(reading(useVcsWaiting()), project);
+  // Not narrowed by project: a decision belongs to a spec or a tree, and carries no project id.
+  const ownerDecisions = reading(useOwnerDecisions());
+  const handledDecisions = useAutoHandledDecisions();
 
   const decisions = countWaitingDecisions({
     wheel: wheel.rows,
@@ -157,6 +162,17 @@ export function Waiting() {
       queue: QUEUES.exclusions,
       rows: exclusions.rows,
       node: <ExclusionRequestSection key="exclusions" view={exclusions} />,
+    },
+    {
+      queue: QUEUES.decisions,
+      rows: ownerDecisions.rows?.filter((d) => d.status === "open"),
+      node: (
+        <DecisionsSection
+          key="decisions"
+          view={ownerDecisions}
+          handled={handledDecisions.data ?? []}
+        />
+      ),
     },
     {
       queue: QUEUES.git,
