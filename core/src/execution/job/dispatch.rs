@@ -83,6 +83,18 @@ impl NodeLaunch {
             builtin_tools: Vec::new(),
         }
     }
+
+    /// The engine-side half of this launch, as the run's router query carries it. The one mapping
+    /// from a launch to a route: a job node and an exam run both go through it.
+    pub fn route(&self) -> crate::execution::runs::NodeLaunchRoute {
+        crate::execution::runs::NodeLaunchRoute {
+            restrict_runners: self.restrict_runners.clone(),
+            pin: self.pin.clone(),
+            judged_later: self.output.is_some(),
+            effort: self.effort.clone(),
+            codex_profile: self.codex_profile.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for NodeLaunch {

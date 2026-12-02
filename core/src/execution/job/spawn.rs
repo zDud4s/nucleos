@@ -248,13 +248,7 @@ pub(super) async fn spawn_node(
         launch,
     } = spec;
     // The engine-side half of the launch travels to the run; the prompt is extended below.
-    let route = crate::execution::runs::NodeLaunchRoute {
-        restrict_runners: launch.restrict_runners.clone(),
-        pin: launch.pin.clone(),
-        judged_later: launch.output.is_some(),
-        effort: launch.effort.clone(),
-        codex_profile: launch.codex_profile.clone(),
-    };
+    let route = launch.route();
     let builtin_tools = launch.builtin_tools.clone();
     let prompt = launch.prompt;
 
