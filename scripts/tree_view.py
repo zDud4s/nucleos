@@ -482,13 +482,24 @@ def order_by_attention(active: list[dict], snap: dict, jobs: list[dict], now: fl
                                          -max_wait(t), -(last_activity(t) or 0)))
 
 
+def list_groups(snap: dict, jobs: list[dict], now: float) -> tuple[dict, list[dict], list[dict], int]:
+    """(sections, running, queue, both). `running`: every open tree with a branch not at rest, those
+    needing attention first, including the ones that also wait on the owner (`both` of them);
+    `queue`: the trees that only wait, oldest wait first."""
+    sec = split_sections(snap["overview"], now)
+    both = [t for t in sec["waiting"] if is_active(t)]
+    running = order_by_attention(sec["running"] + both, snap, jobs, now)
+    queue = [t for t in sec["waiting"] if not is_active(t)]
+    return sec, running, queue, len(both)
+
+
 def selectable_ids(snap: dict, jobs: list[dict] | None = None, now: float | None = None) -> list[str]:
-    """The tree ids the list shows as selectable headers, top to bottom."""
+    """The tree ids the list can select, top to bottom: running trees, then waiting-only ones."""
     now = time.time() if now is None else now
     if snap.get("overview") is None:
         return []
-    sec = split_sections(snap["overview"], now)
-    return [t["id"] for t in sec["waiting"] + order_by_attention(sec["running"], snap, jobs or [], now)]
+    _, running, queue, _ = list_groups(snap, jobs or [], now)
+    return [t["id"] for t in running + queue]
 
 
 def collapse_done(nodes: list[dict]) -> tuple[set[str], int]:
@@ -700,6 +711,65 @@ def finished_line(tree: dict) -> str:
     return f"{hw.DIM}▸ {tree_title(tree)}   finished" + (f"   {cost}" if cost else "") + hw.RESET
 
 
+TALLY_BUCKETS = (("parked", "parked >24h"), ("gate", "gate red"), ("blocked", "blocked"),
+                 ("merge", "merge failed"))
+
+
+def reason_tally(trees: list[dict]) -> str:
+    """`parked >24h 61 · gate red 30 · ...`: every open question of `trees` counted by the kind
+    `classify_question` gives it; kinds outside the named buckets count as `other`."""
+    counts: dict[str, int] = {}
+    named = {k for k, _ in TALLY_BUCKETS}
+    for t in trees:
+        qs = t.get("waiting") or []
+        if not qs:
+            counts["other"] = counts.get("other", 0) + 1
+        for w in qs:
+            kind = classify_question(w.get("question"), t)[0]
+            kind = kind if kind in named else "other"
+            counts[kind] = counts.get(kind, 0) + 1
+    labels = list(TALLY_BUCKETS) + [("other", "other")]
+    return " · ".join(f"{label} {counts[k]}" for k, label in labels if counts.get(k))
+
+
+def oldest_decision(tree: dict) -> dict | None:
+    waits = tree.get("waiting") or []
+    return max(waits, key=lambda w: w["wait_secs"] if isinstance(w.get("wait_secs"), (int, float)) else -1,
+               default=None)
+
+
+def waiting_cells(tree: dict) -> dict[str, str]:
+    hw = _hw()
+    done, total = leaf_stats(tree, [])
+    red = failing_gate(tree) or has_gate_decision(tree) is not None
+    return {"title": tree_title(tree), "progress": f"{done}/{total}" if total else "",
+            "cost": fmt_cost(tree), "gate": f"{hw.RED}gate ✗{hw.RESET}" if red else ""}
+
+
+def waiting_row(tree: dict, cells: dict[str, str], widths: dict[str, int], selected: bool,
+                width: int) -> str:
+    """One line per waiting tree: `? title  progress  cost  gate ✗  reason  age  +N more`, the reason
+    and age of its oldest open decision, N the other open questions."""
+    hw = _hw()
+    old = oldest_decision(tree)
+    reason = classify_question(old.get("question"), tree)[1] if old else "waiting on you"
+    age = fmt_age(old["wait_secs"]) if old and isinstance(old.get("wait_secs"), (int, float)) else ""
+    more = len(tree.get("waiting") or []) - 1
+    tail = ("  " + age if age else "") + (f"  +{more} more" if more > 0 else "")
+    title = f"{REVERSE}{hw.BOLD}{cells['title']}{hw.RESET}" if selected else f"{hw.BOLD}{cells['title']}{hw.RESET}"
+    parts = [hw.pad(title, widths["title"])]
+    if widths["progress"]:
+        parts.append(hw.pad(cells["progress"], widths["progress"]))
+    if widths["cost"]:
+        parts.append(lpad(cells["cost"], widths["cost"]))
+    if widths["gate"]:
+        parts.append(hw.pad(cells["gate"], widths["gate"]))
+    marker = f"{hw.CYAN}{hw.BOLD}›{hw.RESET}" if selected else f"{hw.YELLOW}?{hw.RESET}"
+    prefix = marker + " " + "  ".join(parts)
+    room = max(12, width - hw.visible_len(prefix) - 2 - len(tail))
+    return f"{prefix}  {hw.DIM}{trunc(reason, room)}{tail}{hw.RESET}"
+
+
 def totals_line(running: int, waiting: int, questions: int, finished: int) -> str:
     """`TREES  6 running · 30 waiting on you · 2 finished`, over every tree the daemon reports."""
     hw = _hw()
@@ -745,82 +815,96 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
         if not snap.get("error"):
             out.append(f"{hw.DIM}loading…{hw.RESET}")
     else:
-        sec = split_sections(trees, now)
+        sec, running, queue, both = list_groups(snap, jobs, now)
         waiting = sec["waiting"]
-        running = order_by_attention(sec["running"], snap, jobs, now)
         questions = sum(len(t.get("waiting") or []) or 1 for t in waiting)
-        out.append(totals_line(len(running), len(waiting), questions, sec["finished_all"]))
+        out.append(totals_line(len(sec["running"]), len(waiting), questions, sec["finished_all"]))
         node_map = snap.get("nodes", {})
-        shown = waiting + running
-        widths = head_widths([head_cells(t, node_map.get(t["id"], [])) for t in shown])
+        widths = head_widths([head_cells(t, node_map.get(t["id"], [])) for t in running])
+        wcells = {t["id"]: waiting_cells(t) for t in queue}
+        wwidths = {k: max((hw.visible_len(c[k]) for c in wcells.values()), default=0)
+                   for k in ("title", "progress", "cost", "gate")}
         avail = max(1, rows - len(out))
         wide = cols >= WIDE_COLS
+        sel = ui.get("sel")
 
-        def tree_blocks(width: int) -> list[tuple[list[str], int]]:
-            """(lines, trees) per block; a section title rides on the first block of its section."""
-            blocks: list[tuple[list[str], int]] = []
-            for title, group in ((f"WAITING ON YOU ({len(waiting)})", waiting),
-                                 (f"RUNNING ({len(running)})", running)):
-                for i, t in enumerate(group):
-                    lines = tree_block(t, node_map.get(t["id"], []), jobs, now, widths, width,
-                                       t["id"] == ui.get("sel"))
-                    blocks.append((([f"{hw.BOLD}{title}{hw.RESET}"] if i == 0 else []) + lines, 1))
-            fin = [finished_line(t) for t in sec["finished"]]
+        def build(width: int):
+            """(pinned, rest): lines as (text, weight in trees, tree id of a selectable head), the
+            running trees first and always whole, then the part that scrolls."""
+            pinned, rest = [], []
+            for i, t in enumerate(running):
+                lines = tree_block(t, node_map.get(t["id"], []), jobs, now, widths, width, t["id"] == sel)
+                if i == 0:
+                    pinned.append((f"{hw.BOLD}RUNNING ({len(running)}){hw.RESET}", 0, None))
+                pinned += [(l, 1 if j == 0 else 0, t["id"] if j == 0 else None) for j, l in enumerate(lines)]
+            if waiting:
+                title = f"{hw.BOLD}WAITING ON YOU ({len(waiting)}){hw.RESET}"
+                if both:
+                    title += f" {hw.DIM}(+{both} shown above){hw.RESET}"
+                rest.append((title, 0, None))
+                rest.append((f"{hw.DIM}{reason_tally(waiting)}{hw.RESET}", 0, None))
+                for t in queue:
+                    rest.append((waiting_row(t, wcells[t["id"]], wwidths, t["id"] == sel, width), 1, t["id"]))
             if sec["finished_all"]:
+                fin = sec["finished"]
                 older = sec["finished_all"] - len(fin)
-                fin = [f"{hw.DIM}FINISHED ({sec['finished_all']}){hw.RESET}"] + fin
+                rest.append((f"{hw.DIM}FINISHED ({sec['finished_all']}){hw.RESET}", 0, None))
+                rest += [(finished_line(t), 1, None) for t in fin]
                 if older:
-                    fin.append(f"{hw.DIM}  +{older} older{hw.RESET}")
-                blocks.append((fin, sec["finished_all"]))
-            return blocks
-
-        def take(blocks, cap):
-            """Whole blocks that fit `cap` lines, in order (always at least one)."""
-            got, used = [], 0
-            for i, (lines, _) in enumerate(blocks):
-                if got and used + len(lines) > cap:
-                    return got, blocks[i:]
-                got.append((lines, 1))
-                used += len(lines)
-            return got, []
-
-        def more_line(rest) -> str:
-            return f"{hw.DIM}… {sum(n for _, n in rest)} more trees not shown{hw.RESET}"
+                    rest.append((f"{hw.DIM}  +{older} older{hw.RESET}", older, None))
+            return pinned, rest
 
         body: list[str] = []
-        if wide:
-            # Size the question lines to the tree rows, so the broker panel sits right after them.
-            rows_w = max((hw.visible_len(l) for t in shown for l in tree_block(
+        side = cols - 3 - SIDE_COLS
+        if wide:  # size the question lines to the tree rows, so the broker panel sits right after them
+            rows_w = max((hw.visible_len(l) for t in running for l in tree_block(
                 t, node_map.get(t["id"], []), jobs, now, widths, cols, question=False)), default=0)
-            single = tree_blocks(max(40, min(rows_w, cols - 3 - SIDE_COLS)))
+            pinned, rest = build(max(40, min(rows_w, side)))
         else:
-            single = tree_blocks(cols)
-        if wide and sum(len(b[0]) for b in single) <= avail:
-            left = [line for b in single for line in b[0]]
-            lw = min(max((hw.visible_len(l) for l in left), default=0), cols - 3 - SIDE_COLS)
+            pinned, rest = build(cols)
+        if wide and len(pinned) + len(rest) <= avail:
+            left = [l for l, _, _ in pinned + rest]
+            lw = min(max((hw.visible_len(l) for l in left), default=0), side)
             right = broker_lines(jobs)
             sep = f" {hw.DIM}│{hw.RESET} "
             for i in range(max(len(left), len(right))):
                 a_ = hw.clip(left[i], lw) if i < len(left) else ""
                 body.append(hw.pad(a_, lw) + sep + (hw.clip(right[i], cols - lw - 3) if i < len(right) else ""))
-        elif wide:
-            colw = (cols - 3) // 2
-            blocks = tree_blocks(colw)
-            left_b, rest = take(blocks, avail)
-            right_b, rest2 = take([(l, n) for l, n in rest], avail)
-            if rest2:  # keep one row of the right column for the note
-                right_b, rest2 = take([(l, n) for l, n in rest], avail - 1)
-            left = [l for b, _ in left_b for l in b]
-            right = [l for b, _ in right_b for l in b] + ([more_line(rest2)] if rest2 else [])
-            sep = f" {hw.DIM}│{hw.RESET} "
-            for i in range(max(len(left), len(right))):
-                a_ = hw.clip(left[i], colw) if i < len(left) else ""
-                body.append(hw.pad(a_, colw) + sep + (hw.clip(right[i], colw) if i < len(right) else ""))
         else:
-            got, rest = take(single, avail)
-            if rest:
-                got, rest = take(single, max(1, avail - 1))
-            body = [l for b, _ in got for l in b] + ([more_line(rest)] if rest else [])
+            if wide:
+                pinned, rest = build(cols)
+            if len(pinned) > avail - 4:  # no room to pin the running trees: everything scrolls
+                pinned, rest = [], pinned + rest
+            body = [l for l, _, _ in pinned]
+            room = avail - len(pinned)
+            if len(rest) <= room:
+                body += [l for l, _, _ in rest]
+            else:
+                h = max(1, room - 2)  # two rows kept for the above / below notes
+                ids = [i for _, _, i in rest]
+                first = next((k for k, i in enumerate(ids) if i), 0)
+                top = max(0, min(int(ui.get("top") or 0), len(rest) - h))
+                if sel not in ids:
+                    top = 0  # the selection is a running tree: show the section from its title
+                else:
+                    at = ids.index(sel)
+                    if at < top:
+                        top = 0 if at <= first else at
+                    elif at >= top + h:
+                        top = at - h + 1
+                if top == 0:
+                    h = room - 1  # no note above: the row goes to the list
+                elif top + h >= len(rest):
+                    h = room - 1
+                    top = max(0, len(rest) - h)
+                ui["top"], ui["page"] = top, h
+                above = sum(w for _, w, _ in rest[:top])
+                below = sum(w for _, w, _ in rest[top + h:])
+                if above:
+                    body.append(f"{hw.DIM}… {above} above{hw.RESET}")
+                body += [l for l, _, _ in rest[top:top + h]]
+                if below:
+                    body.append(f"{hw.DIM}… {below} more below{hw.RESET}")
         out += body
     if len(out) > rows:
         out = out[:rows - 1] + [f"{hw.YELLOW}… {len(out) - rows + 1} more lines: enlarge the terminal{hw.RESET}"]
@@ -911,15 +995,18 @@ def handle_key(state: dict, key: str | None, order: list[str]) -> dict:
         sel = order[0] if order else None
     if screen == "detail":
         if key in ("esc", "backspace"):
-            return {"screen": "list", "sel": sel}
-        return {"screen": "detail", "sel": state.get("sel")}
+            return {**state, "screen": "list", "sel": sel}
+        return {**state, "screen": "detail", "sel": state.get("sel")}
     if key in ("down", "j") and sel is not None:
         sel = order[min(len(order) - 1, order.index(sel) + 1)]
     elif key in ("up", "k") and sel is not None:
         sel = order[max(0, order.index(sel) - 1)]
+    elif key in ("pgdn", "pgup") and sel is not None:
+        step = max(1, int(state.get("page") or 10))
+        sel = order[max(0, min(len(order) - 1, order.index(sel) + (step if key == "pgdn" else -step)))]
     elif key == "enter" and sel is not None:
-        return {"screen": "detail", "sel": sel}
-    return {"screen": "list", "sel": sel}
+        return {**state, "screen": "detail", "sel": sel}
+    return {**state, "screen": "list", "sel": sel}
 
 
 # ------------------------------------------------------------------ keys
@@ -929,10 +1016,13 @@ def decode_key(ch: str, nxt, sequences: bool = True) -> str | None:
     POSIX ones as ESC [ A / ESC [ B (`sequences`); a bare ESC is `esc`. `nxt()` reads the next
     char or None."""
     if ch in ("\x00", "\xe0"):
-        return {"H": "up", "P": "down"}.get(nxt() or "")
+        return {"H": "up", "P": "down", "I": "pgup", "Q": "pgdn"}.get(nxt() or "")
     if ch == "\x1b":
         if sequences and nxt() == "[":
-            return {"A": "up", "B": "down"}.get(nxt() or "")
+            c = nxt() or ""
+            if c in ("5", "6"):
+                return {"5": "pgup", "6": "pgdn"}[c] if nxt() == "~" else None
+            return {"A": "up", "B": "down"}.get(c)
         return "esc"
     if ch in ("\r", "\n"):
         return "enter"
