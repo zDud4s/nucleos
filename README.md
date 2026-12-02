@@ -6,7 +6,7 @@
 
 **Write the spec. NucleOS runs the agents, verifies the work and lands it. It only wakes you for the decisions that are yours.**
 
-[![CI](https://github.com/zDud4s/nucleos/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/zDud4s/nucleos/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/zDud4s/nucleos/ci.yml?branch=master&label=gates)](https://github.com/zDud4s/nucleos/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
 ![Status](https://img.shields.io/badge/status-pre--release-orange)
