@@ -342,6 +342,10 @@ def begin_problems(root):
 DDL_ONLY_FROM = 359  # migrations numbered above 358 carry DDL only (G13)
 # New migrations allowed a data statement, with the reason; keep empty unless the owner agrees.
 DATA_MIGRATION_ALLOWLIST = {
+    # Applied migrations whose fills predate the DDL-only rule (checksums must not change).
+    "0360_exam_result_validity.sql",
+    "0361_restore_wrongly_retired_exam_tasks.sql",
+    "0362_knowledge_revalidation.sql",
     "0375_backfill_markers.sql",
     "0375_backfills.sql",
 }

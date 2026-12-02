@@ -539,7 +539,7 @@ async fn invalidating_a_row_is_allowed() {
         .await
         .unwrap();
     assert_eq!(valid_count(&pool, 1).await, 0);
-    // An invalidated row may even lose its audit: it no longer claims to be evidence.
+    // An invalidated row may even lose its audit: it does not claim to be evidence.
     sqlx::query("UPDATE area_exam_results SET runner = NULL")
         .execute(&pool)
         .await
