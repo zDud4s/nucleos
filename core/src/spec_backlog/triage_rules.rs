@@ -29,6 +29,7 @@ pub enum Reason {
     StalePark,
     QueueLandConflict,
     InfraGate,
+    WaitsForSibling,
 }
 
 impl Reason {
@@ -40,6 +41,7 @@ impl Reason {
             Reason::StalePark => "stale_park",
             Reason::QueueLandConflict => "queue_land_conflict",
             Reason::InfraGate => "infra_gate",
+            Reason::WaitsForSibling => "waits_for_sibling",
         }
     }
 
@@ -59,6 +61,9 @@ pub enum Cause {
     QueueLandConflict,
     /// A red gate whose findings are all infrastructure, which `tree_job::retry` retries.
     InfraGate,
+    /// A node blocked only on `waits-for: <sibling>`; `tree_job::waits_for` closes the decision once
+    /// that sibling landed or is gone, which also resumes the branch.
+    WaitsFor { sibling: String },
 }
 
 impl Cause {
@@ -67,6 +72,7 @@ impl Cause {
             Cause::StalePark { .. } => Reason::StalePark,
             Cause::QueueLandConflict => Reason::QueueLandConflict,
             Cause::InfraGate => Reason::InfraGate,
+            Cause::WaitsFor { .. } => Reason::WaitsForSibling,
         }
     }
 }
@@ -193,6 +199,28 @@ async fn close_decision(
     .bind(reason.actor())
     .bind(Utc::now().to_rfc3339())
     .bind(duplicate_of)
+    .bind(run_id)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Closes one open tree decision for `reason` on behalf of a rule whose side effects the caller already
+/// applied (`tree_job::waits_for`). `false` when it was not open, or when the owner reopened it.
+pub async fn close_decision_by_rule(
+    pool: &SqlitePool,
+    run_id: &str,
+    id: &str,
+    reason: Reason,
+) -> Result<bool, StoreError> {
+    let result = sqlx::query(
+        "UPDATE decisions SET status = 'closed', closed_reason = ?, closed_by = ?, \
+         closed_at = ?, triage_run_id = ? WHERE id = ? AND status = 'open' AND reopened_at IS NULL",
+    )
+    .bind(reason.as_str())
+    .bind(reason.actor())
+    .bind(Utc::now().to_rfc3339())
     .bind(run_id)
     .bind(id)
     .execute(pool)
@@ -852,6 +880,65 @@ mod tests {
             reopen(&pool, "sq-missing", "owner").await,
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_waits_for_close_records_its_reason_and_reopen_reverts_it() {
+        let pool = crate::testdb::fresh_pool().await;
+        raw_decision(
+            &pool,
+            "d-w",
+            Some("t-1"),
+            "n-1",
+            "blocked",
+            "2026-12-01T00:00:00Z",
+        )
+        .await;
+        let cause = Cause::WaitsFor {
+            sibling: "db".to_owned(),
+        };
+        assert_eq!(cause.reason(), Reason::WaitsForSibling);
+        set_cause(&pool, "d-w", &cause).await.unwrap();
+        let stored: String = sqlx::query_scalar("SELECT cause FROM decisions WHERE id = 'd-w'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Cause>(&stored).unwrap(),
+            cause,
+            "the cause round-trips through its column"
+        );
+
+        assert!(
+            close_decision_by_rule(&pool, "waits-for-t-1", "d-w", Reason::WaitsForSibling)
+                .await
+                .unwrap()
+        );
+        let (status, reason, by): (String, String, String) = sqlx::query_as(
+            "SELECT status, closed_reason, closed_by FROM decisions WHERE id = 'd-w'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (status.as_str(), reason.as_str(), by.as_str()),
+            ("closed", "waits_for_sibling", "rule:waits_for_sibling")
+        );
+        assert!(
+            !close_decision_by_rule(&pool, "waits-for-t-1", "d-w", Reason::WaitsForSibling)
+                .await
+                .unwrap(),
+            "a closed row is not closed twice"
+        );
+
+        reopen(&pool, "d-w", "owner").await.unwrap();
+        assert_eq!(status_of(&pool, "decisions", "d-w").await, "open");
+        assert!(
+            !close_decision_by_rule(&pool, "waits-for-t-1", "d-w", Reason::WaitsForSibling)
+                .await
+                .unwrap(),
+            "a rule never closes what the owner reopened"
+        );
     }
 
     #[tokio::test]
