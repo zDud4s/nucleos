@@ -274,14 +274,14 @@ def test_check_and_clippy_skip_the_slot_but_test_still_waits() -> None:
         try:
             wait_for(a[1])
             for sub in ("check", "clippy"):
-                start = time.time()
+                # No wall-clock bound: a loaded machine starts processes slowly. A queued call would
+                # print the waiting message and, with the slot held throughout, exit 75.
                 result = slot_run(
                     slots, "cargo", sub, NUCLEOS_BUILD_SLOTS="1", NUCLEOS_BUILD_SLOT_TIMEOUT="30", PATH=path
                 )
                 assert result.returncode == 0, (sub, result.returncode, result.stderr)
                 assert f"fake cargo {sub}" in result.stdout, result.stdout
                 assert "waiting for a build slot" not in result.stderr, result.stderr
-                assert time.time() - start < 15, f"cargo {sub} waited for a slot"
             result = slot_run(
                 slots, "cargo", "test", NUCLEOS_BUILD_SLOTS="1", NUCLEOS_BUILD_SLOT_TIMEOUT="2", PATH=path
             )
