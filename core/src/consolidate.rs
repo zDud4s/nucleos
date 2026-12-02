@@ -120,8 +120,9 @@ pub async fn run_pass(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Pas
         report.expired += expire_unconfirmed(pool, &project, now).await?;
         report.expired += expire_trials(pool, &project, now).await?;
     }
-    report.expired += crate::area::exam::expire_area_trials(pool, now, crate::area::exam::exam_promotion())
-        .await?;
+    report.expired +=
+        crate::area::exam::expire_area_trials(pool, now, crate::area::exam::exam_promotion())
+            .await?;
     promote_to_machine(pool, now).await?;
     Ok(report)
 }
