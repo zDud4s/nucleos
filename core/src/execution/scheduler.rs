@@ -974,40 +974,14 @@ mod tests {
     }
 
     fn initialize_repo(repo: &FsPath) {
-        std::fs::create_dir_all(repo).expect("create repository directory");
-        for args in [
-            vec!["init"],
-            vec!["config", "user.email", "test@x"],
-            vec!["config", "user.name", "test"],
-        ] {
-            assert!(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(repo)
-                    .args(args)
-                    .status()
-                    .expect("git should start")
-                    .success()
-            );
-        }
-        std::fs::write(repo.join("seed.txt"), "seed\n").expect("write seed file");
-        assert!(
-            Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(["add", "-A"])
-                .status()
-                .expect("git should start")
-                .success()
-        );
-        assert!(
-            Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(["commit", "-m", "seed"])
-                .status()
-                .expect("git should start")
-                .success()
+        // Same repository as before (machine default branch, no autocrlf pin), in three spawns
+        // instead of six.
+        crate::execution::git_exec::testkit::committed_repo(
+            repo,
+            &crate::execution::git_exec::testkit::RepoSpec {
+                branch: None,
+                autocrlf_false: false,
+            },
         );
     }
 

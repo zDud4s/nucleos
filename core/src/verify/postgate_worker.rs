@@ -3043,6 +3043,20 @@ gate_after_land: true
         let container = space_free_tempdir("nucleos-correction-");
         let root = container.path().join("repo");
         crate::execution::git_exec::testkit::initialize_repo(&root);
+        // `initialize_repo` copies one template, so every such repository shares the seed sha;
+        // an empty commit of its own keeps the `(project, sha)` process-wide caches apart, as in
+        // `fixture`.
+        let serial = FIXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        git_in(
+            &root,
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                &format!("unique #{serial}"),
+            ],
+        );
         let roots = space_free_tempdir("nucleos-correction-wt-");
         let env = crate::execution::worktree::WorktreeRootOverride::set(&root, roots.path());
 
