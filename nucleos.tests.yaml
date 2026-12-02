@@ -96,6 +96,8 @@ tests:
         - scripts/check_invariants.py
         - scripts/fix_module_map.py
         - scripts/test-check-invariants.py
+        - scripts/merge_module_map.py
+        - scripts/test-fix-module-map.py
         - scripts/begin_allowlist.txt
         - scripts/test_begin_invariants.py
         - scripts/check-landing-branch-literal.py

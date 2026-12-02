@@ -133,6 +133,22 @@ cat > "$target/pre-merge-commit" <<'HOOK_EOF'
 #     by the daemon gate alone (`vcs::unqueueable_but_shared`).
 . "$(dirname "$0")/nucleos-queue-guard"
 queue_guard "merge" "git merge <branch>  /  git merge --no-ff <branch>" "git merge --abort"
+
+# Settle core/MODULE_MAP.md in the merge commit, for a clone whose merge driver is not configured
+# (scripts/merge_module_map.py): the union merge leaves duplicate or unsorted rows, and this
+# dedupes, sorts and strips spec references before the commit is made. Fail-soft: no interpreter,
+# no script or a failing fix leaves the merge as it is, and the gate names the defect.
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+[ -f "$root/scripts/fix_module_map.py" ] && [ -f "$root/core/MODULE_MAP.md" ] || exit 0
+for candidate in python3 python; do
+  if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "" >/dev/null 2>&1; then
+    if "$candidate" "$root/scripts/fix_module_map.py" >/dev/null 2>&1; then
+      git add -- core/MODULE_MAP.md >/dev/null 2>&1
+    fi
+    break
+  fi
+done
+exit 0
 HOOK_EOF
 
 cat > "$target/pre-push" <<'HOOK_EOF'
@@ -368,6 +384,26 @@ if [ -n "${NUCLEOS_RELEASE_BRANCH:-}" ]; then
 fi
 
 git config core.hooksPath "$hooks_dir"
+
+# The merge driver behind `merge=union` (.gitattributes): union, then the module map fix for
+# core/MODULE_MAP.md (scripts/merge_module_map.py). Git prefers a configured driver of that name
+# over its built-in union. Repository config, like core.hooksPath, so every worktree shares it, the
+# daemon's merge trees included. Run from the top of the tree being merged; if the script is missing
+# there (an older branch) or fails, the plain union runs, which is what an unconfigured clone gets.
+merge_py=""
+for candidate in python3 python; do
+  if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "" >/dev/null 2>&1; then
+    merge_py="$candidate"
+    break
+  fi
+done
+if [ -n "$merge_py" ]; then
+  git config merge.union.name "union, then settle core/MODULE_MAP.md"
+  git config merge.union.driver "$merge_py scripts/merge_module_map.py %O %A %B %P || git merge-file --union %A %O %B"
+  echo "merge.union.driver = $(git config merge.union.driver)"
+else
+  echo "warning: no python found; merge=union keeps git's built-in union (module map rows are not settled on merge)" >&2
+fi
 
 echo "installed: .githooks/{pre-commit,commit-msg,pre-merge-commit,pre-push,pre-rebase,post-checkout,reference-transaction,nucleos-queue-guard}"
 echo "core.hooksPath = $(git config core.hooksPath)"

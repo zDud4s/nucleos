@@ -822,6 +822,18 @@ if [ "$target" = hooks ] || [ "$target" = all ]; then
     run "release: manifest" . "$py" scripts/test-release-manifest.py
     run "release: install"  . "$py" scripts/test-install-scripts.py
     run "repo: invariants"  . "$py" scripts/test-check-invariants.py
+    # The checkout itself, not just the checker's unit tests: a duplicate, unsorted or dangling
+    # module map row fails here before it reaches master.
+    run "repo: invariants (checkout)" . "$py" scripts/check_invariants.py
+    run "repo: module map fix" . "$py" scripts/test-fix-module-map.py
+    # The published pages carry no spec reference; core/MODULE_MAP.md is one of them and a change
+    # to it selects this group. Needs only node and git (the manifest has no dependencies), so it
+    # runs without site/node_modules; a machine without node skips it, the shell group still runs it.
+    if command -v node >/dev/null 2>&1; then
+      run "site: spec refs" . node --test site/tests/spec-refs.test.mjs
+    else
+      echo "node missing — skipping site: spec refs (the shell group runs it)" >&2
+    fi
     run "repo: begin guard" . "$py" scripts/test_begin_invariants.py
     # The scripts of the bundled `nucleos-dev` workflow, which the daemon packages and every
     # project's controller runs from its library copy. Their tests used to run only from the
