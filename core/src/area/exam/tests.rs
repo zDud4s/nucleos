@@ -6,6 +6,7 @@ use chrono::{TimeZone, Utc};
 use serde_json::json;
 
 mod expiry;
+mod history;
 mod launch;
 mod launch_config;
 mod recurrence;
