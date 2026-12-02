@@ -1338,6 +1338,17 @@ mod tests {
             // When it was answered, and why it went obsolete.
             ("answered_at", 0, 0),
             ("obsolete_reason", 0, 0),
+            // Triage (D1a): how, by whom and when it was closed, and what it duplicates.
+            ("closed_reason", 0, 0),
+            ("closed_by", 0, 0),
+            ("closed_at", 0, 0),
+            ("duplicate_of", 0, 0),
+            ("citation", 0, 0),
+            ("proposed_answer", 0, 0),
+            ("triage_run_id", 0, 0),
+            ("reopened_at", 0, 0),
+            ("reopened_by", 0, 0),
+            ("cause", 0, 0),
         ]
         .into_iter()
         .map(|(name, not_null, pk)| (name.to_owned(), "TEXT".to_owned(), not_null, pk))
