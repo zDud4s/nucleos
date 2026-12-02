@@ -176,6 +176,16 @@ impl ExamRunner for RunExamRunner<'_> {
                     Ok(used) => {
                         let (runner, model, effort) = used.unwrap_or_default();
                         let fixed = route.pin.as_ref();
+                        // A run nothing routed (routing off, a bare runner) writes no engine to its row;
+                        // it launched on the daemon's own runner and that runner's configured model
+                        // (`--model` is always passed), so that is what the audit records.
+                        let models = crate::config::models_config_now();
+                        let runner = runner
+                            .or_else(|| fixed.map(|p| p.runner.as_str().to_string()))
+                            .unwrap_or_else(|| models.active_runner().to_string());
+                        let model = model
+                            .or_else(|| fixed.and_then(|p| p.model.clone()))
+                            .or_else(|| models.model_of(&runner).map(str::to_owned));
                         reply
                             .map(|text| ExamOutput {
                                 text,
@@ -184,16 +194,8 @@ impl ExamRunner for RunExamRunner<'_> {
                                     subject: subject.to_string(),
                                     principle_id: principle.map(|p| p.id),
                                     principle_hash: line.as_deref().map(sha256_hex),
-                                    // A run row nothing routed has no runner; elsewhere that means the
-                                    // daemon's own runner, recorded as `claude` (see `resume.rs`).
-                                    runner: Some(
-                                        runner
-                                            .or_else(|| {
-                                                fixed.map(|p| p.runner.as_str().to_string())
-                                            })
-                                            .unwrap_or_else(|| "claude".to_string()),
-                                    ),
-                                    model: model.or_else(|| fixed.and_then(|p| p.model.clone())),
+                                    runner: Some(runner),
+                                    model,
                                     effort: effort.or_else(|| fixed.and_then(|p| p.effort.clone())),
                                     prompt_hash: sha256_hex(&prompt),
                                 }),
