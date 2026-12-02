@@ -1,6 +1,7 @@
 //! Windows launch: `CreateProcessWithLogonW` suspended, into the kill-on-close job, then resumed.
 //!
-//! One launch is: a private desktop granted to the sandbox account, three named pipes with an explicit
+//! One launch is: a private desktop granted to the sandbox account, access to the window station for
+//! as long as the child is held ([`StationGrant`]), three named pipes with an explicit
 //! DACL (owner + account only), `CreateProcessWithLogonW` with `CREATE_SUSPENDED` and `dwLogonFlags = 0`
 //! (no profile), `AssignProcessToJobObject` while the process still cannot run, and only then
 //! `ResumeThread`. That order closes the race of `process_tree.rs`: no child ever runs outside the job.
@@ -56,6 +57,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::desktop::Desktop;
 use super::job::Job;
+use super::winsta::StationGrant;
 use crate::sandbox::Profile;
 
 /// `CreateRestrictedToken` flags (winnt.h): drop privileges, LUA token, check writes twice.
@@ -312,7 +314,9 @@ pub struct WinChild {
     stdout: Option<OwnedHandle>,
     stderr: Option<OwnedHandle>,
     exit: Option<u32>,
-    // Last, so the desktop outlives the processes that run on it.
+    // Last two, after `job`: the window station access and the desktop outlive the processes that
+    // use them. `None` only in tests whose child runs as the test's own account.
+    _station: Option<StationGrant>,
     desktop: Desktop,
 }
 
@@ -454,6 +458,9 @@ pub fn launch_suspended(spec: &LaunchSpec) -> Result<SuspendedChild, LaunchError
         // SAFETY: `sid` is a valid SID for the call.
         unsafe { desktop.grant_access(sid.0) }?;
     }
+    // A non-default `lpDesktop` needs access to the window station too, or `user32` fails in the
+    // child (0xc0000142). Dropped, and so revoked, on every early return below.
+    let station = StationGrant::acquire(&spec.logon.sid)?;
     let mut desktop_w = wide(&desktop.startup_name());
 
     let user_w = wide(&spec.logon.user);
@@ -545,6 +552,7 @@ pub fn launch_suspended(spec: &LaunchSpec) -> Result<SuspendedChild, LaunchError
             stdout: Some(stdout.server),
             stderr: Some(stderr.server),
             exit: None,
+            _station: Some(station),
             desktop,
         },
         thread,
@@ -555,10 +563,10 @@ pub fn launch_suspended(spec: &LaunchSpec) -> Result<SuspendedChild, LaunchError
 // Pipes and security descriptors
 // ---------------------------------------------------------------------------------------------
 
-struct OwnedSid(PSID);
+pub(super) struct OwnedSid(pub(super) PSID);
 
 impl OwnedSid {
-    fn parse(text: &str) -> io::Result<OwnedSid> {
+    pub(super) fn parse(text: &str) -> io::Result<OwnedSid> {
         let w = wide(text);
         let mut sid: PSID = null_mut();
         // SAFETY: `w` is NUL-terminated; the result is checked and freed with LocalFree.
@@ -1039,6 +1047,7 @@ mod tests {
             stdout: None,
             stderr: None,
             exit: None,
+            _station: None,
             desktop: Desktop::create().expect("desktop"),
         };
         (win, killer)
