@@ -13,6 +13,7 @@ mod recurrence;
 mod rounds;
 mod sprt;
 mod sprt_sim;
+mod stats;
 mod suspension;
 mod tasks;
 mod validity;
