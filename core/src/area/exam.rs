@@ -65,27 +65,42 @@ macro_rules! exam_protocol_version {
 }
 pub(crate) use exam_protocol_version;
 
-/// THE validity predicate of an exam result: not invalidated and written by a trusted protocol.
-/// `valid_result_sql!()` is for a query over one table, `valid_result_sql!("r")` qualifies the
-/// columns with an alias. A NULL version is not `>= 2`, so old-binary rows are invalid; test the
-/// negation as `(<predicate>) IS NOT 1`, never `NOT (<predicate>)` (NULL-unsafe).
-macro_rules! valid_result_sql {
-    () => {
+/// The predicate body, every column prefixed by `$p` ("" or "alias."). Private to the two macros
+/// below. It is also the text of the partial unique index in migration 0360 and the logic of the
+/// `trg_area_exam_results_v2_*` triggers there; `the_valid_index_uses_the_macro_predicate` pins it.
+/// Mandatory audit of a v2 row: subject, principle row, runner, model and prompt hash always;
+/// `principle_hash` exactly for the "with" condition. `effort` stays optional (a router may leave
+/// the engine's default effort unset).
+macro_rules! valid_result_body {
+    ($p:expr) => {
         concat!(
-            "invalidated_at IS NULL AND protocol_version >= ",
-            $crate::area::exam::exam_protocol_version!()
-        )
-    };
-    ($alias:literal) => {
-        concat!(
-            $alias,
-            ".invalidated_at IS NULL AND ",
-            $alias,
-            ".protocol_version >= ",
-            $crate::area::exam::exam_protocol_version!()
+            $p, "invalidated_at IS NULL AND ",
+            $p, "protocol_version >= ", $crate::area::exam::exam_protocol_version!(),
+            " AND ", $p, "subject_agent_id IS NOT NULL",
+            " AND ", $p, "principle_knowledge_id IS NOT NULL",
+            " AND ", $p, "runner IS NOT NULL",
+            " AND ", $p, "model IS NOT NULL",
+            " AND ", $p, "prompt_hash IS NOT NULL",
+            " AND ((", $p, "condition = 'with' AND ", $p, "principle_hash IS NOT NULL)",
+            " OR (", $p, "condition = 'without' AND ", $p, "principle_hash IS NULL))"
         )
     };
 }
+
+/// THE validity predicate of an exam result: not invalidated, written by a trusted protocol, and
+/// carrying the mandatory launch audit. `valid_result_sql!()` is for a query over one table,
+/// `valid_result_sql!("r")` qualifies the columns with an alias. A NULL version is not `>= 2`, so
+/// old-binary rows are invalid; test the negation as `(<predicate>) IS NOT 1`, never
+/// `NOT (<predicate>)` (NULL-unsafe).
+macro_rules! valid_result_sql {
+    () => {
+        $crate::area::exam::valid_result_body!("")
+    };
+    ($alias:literal) => {
+        $crate::area::exam::valid_result_body!(concat!($alias, "."))
+    };
+}
+pub(crate) use valid_result_body;
 pub(crate) use valid_result_sql;
 
 /// [`valid_result_sql!`] without alias, for code that needs a `&str` value.
