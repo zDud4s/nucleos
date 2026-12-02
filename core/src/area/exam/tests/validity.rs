@@ -147,7 +147,7 @@ async fn seed_scenario(pool: &sqlx::SqlitePool) {
 
 #[tokio::test]
 async fn migration_stamps_old_rows_invalid_and_restores_the_wrongly_retired_tasks() {
-    let pool = crate::testdb::pool_migrated_through(358).await;
+    let pool = crate::testdb::pool_migrated_through(359).await;
     seed_knowledge(&pool, 247, "review").await;
     for id in 15..=19 {
         seed_task_row(
@@ -179,7 +179,7 @@ async fn migration_stamps_old_rows_invalid_and_restores_the_wrongly_retired_task
             }
         }
     }
-    crate::testdb::apply_migrations_after(&pool, 358).await;
+    crate::testdb::apply_migrations_after(&pool, 359).await;
 
     let rows: Vec<(Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT protocol_version, invalidated_at, invalidated_reason FROM area_exam_results",
@@ -206,7 +206,7 @@ async fn migration_stamps_old_rows_invalid_and_restores_the_wrongly_retired_task
 
 #[tokio::test]
 async fn restoration_and_the_exam_start_clean_while_the_old_rows_stay_ignored() {
-    let pool = crate::testdb::pool_migrated_through(359).await;
+    let pool = crate::testdb::pool_migrated_through(360).await;
     seed_scenario(&pool).await;
     let before = knowledge_snapshot(&pool).await;
 
@@ -297,7 +297,7 @@ async fn restoration_and_the_exam_start_clean_while_the_old_rows_stay_ignored() 
 
 #[tokio::test]
 async fn restoration_happens_once_per_task() {
-    let pool = crate::testdb::pool_migrated_through(359).await;
+    let pool = crate::testdb::pool_migrated_through(360).await;
     seed_scenario(&pool).await;
     assert_eq!(restore_wrongly_retired_tasks(&pool).await.unwrap(), 5);
     assert_eq!(restore_wrongly_retired_tasks(&pool).await.unwrap(), 0);
