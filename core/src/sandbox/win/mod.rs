@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod accounts;
+pub mod acl;
 pub mod desktop;
 pub mod install;
 pub mod job;
