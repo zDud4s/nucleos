@@ -111,11 +111,62 @@ pub(super) fn may_have_held_index_lock(args: &[&OsStr]) -> bool {
     true
 }
 
+/// Whether a git command with this argv can have been holding `config.lock` when it was killed.
+///
+/// Only a subcommand that writes config does: `config` without a read-only flag, and `branch` with
+/// `--set-upstream-to` / `-u` / `--unset-upstream`. Looked at after the global options
+/// (`-c key=value`, `-C dir`).
+pub(super) fn may_have_held_config_lock(args: &[&OsStr]) -> bool {
+    let mut iter = args.iter().map(|argument| argument.to_string_lossy());
+    while let Some(argument) = iter.next() {
+        match argument.as_ref() {
+            "-c" | "-C" => {
+                iter.next();
+            }
+            option if option.starts_with('-') => {}
+            "config" => {
+                return !iter.any(|rest| {
+                    matches!(
+                        rest.as_ref(),
+                        "--get"
+                            | "--get-all"
+                            | "--get-regexp"
+                            | "--get-urlmatch"
+                            | "--get-color"
+                            | "--get-colorbool"
+                            | "--list"
+                            | "-l"
+                    )
+                });
+            }
+            "branch" => {
+                return iter.any(|rest| {
+                    rest.starts_with("--set-upstream-to")
+                        || rest == "--unset-upstream"
+                        || rest == "-u"
+                });
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Removes the `index.lock` a timed-out git was killed holding, when nothing of ours still runs there.
 ///
 /// A killed git never deletes its lock, which would wedge every later index-touching command in
 /// that checkout. Removed only when no other `run_git` is alive against the path; best effort.
 pub(super) async fn remove_stale_index_lock(repo: &Path) {
+    remove_stale_lock(repo, "index.lock").await;
+}
+
+/// Removes the `config.lock` a timed-out config-writing git was killed holding; same guard as
+/// [`remove_stale_index_lock`]. `--git-path` resolves it in the common dir, shared by worktrees.
+pub(super) async fn remove_stale_config_lock(repo: &Path) {
+    remove_stale_lock(repo, "config.lock").await;
+}
+
+async fn remove_stale_lock(repo: &Path, name: &str) {
     if in_flight::any(repo) {
         return;
     }
@@ -123,7 +174,7 @@ pub(super) async fn remove_stale_index_lock(repo: &Path) {
     command
         .arg("-C")
         .arg(repo)
-        .args(["rev-parse", "--git-path", "index.lock"])
+        .args(["rev-parse", "--git-path", name])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(10), command.output()).await
@@ -150,13 +201,13 @@ pub(super) async fn remove_stale_index_lock(repo: &Path) {
     match tokio::fs::remove_file(&lock).await {
         Ok(()) => tracing::warn!(
             path = %lock.display(),
-            "removed the index.lock a timed-out git left behind"
+            "removed the {name} a timed-out git left behind"
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => tracing::warn!(
             path = %lock.display(),
             %error,
-            "could not remove the index.lock a timed-out git left behind"
+            "could not remove the {name} a timed-out git left behind"
         ),
     }
 }
@@ -271,6 +322,9 @@ pub async fn run_git(
             if may_have_held_index_lock(args) {
                 remove_stale_index_lock(repo).await;
             }
+            if may_have_held_config_lock(args) {
+                remove_stale_config_lock(repo).await;
+            }
             return Err(format!(
                 "git {} timed out after {timeout:?}",
                 rendered(args)
@@ -367,4 +421,59 @@ pub(super) fn tail(stdout: &[u8], stderr: &[u8]) -> String {
     // bare 8 KiB cannot be told apart from the tail of a 2 MB one, and two spellings of the same
     // notice would make the row harder to read than one.
     format!("…[output truncated; showing tail]\n{}", &combined[start..])
+}
+
+#[cfg(test)]
+mod config_lock_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn held(parts: &[&str]) -> bool {
+        let owned: Vec<OsString> = parts.iter().map(OsString::from).collect();
+        let refs: Vec<&OsStr> = owned.iter().map(|a| a.as_os_str()).collect();
+        may_have_held_config_lock(&refs)
+    }
+
+    #[test]
+    fn a_config_write_may_hold_the_config_lock_and_a_read_does_not() {
+        assert!(held(&["config", "user.name", "x"]));
+        assert!(held(&["-c", "a.b=1", "config", "--unset", "a.b"]));
+        assert!(!held(&["config", "--get", "user.name"]));
+        assert!(!held(&["config", "--get-all", "remote.origin.fetch"]));
+        assert!(!held(&["config", "--list"]));
+        assert!(!held(&["config", "-l"]));
+        assert!(!held(&["config", "--get-regexp", "^remote"]));
+        assert!(!held(&["config", "--get-urlmatch", "http", "https://x"]));
+    }
+
+    #[test]
+    fn only_the_upstream_forms_of_branch_write_config() {
+        assert!(held(&["branch", "--set-upstream-to=origin/main"]));
+        assert!(held(&["branch", "--set-upstream-to", "origin/main"]));
+        assert!(held(&["branch", "-u", "origin/main"]));
+        assert!(held(&["-C", "dir", "branch", "--unset-upstream"]));
+        assert!(!held(&["branch"]));
+        assert!(!held(&["branch", "--list"]));
+    }
+
+    #[test]
+    fn other_subcommands_never_hold_the_config_lock() {
+        assert!(!held(&["fetch", "origin"]));
+        assert!(!held(&["reset", "--hard"]));
+        assert!(!held(&["merge", "config"]));
+        assert!(!held(&[]));
+    }
+
+    #[tokio::test]
+    async fn a_running_sibling_keeps_the_config_lock_in_place() {
+        let dir = std::env::temp_dir().join(format!("nucleos-cfglock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let lock = dir.join("config.lock");
+        std::fs::write(&lock, "").expect("plant lock");
+        let _sibling = in_flight::Guard::enter(&dir);
+        remove_stale_config_lock(&dir).await;
+        assert!(lock.exists(), "a live sibling's config.lock was removed");
+        drop(_sibling);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
