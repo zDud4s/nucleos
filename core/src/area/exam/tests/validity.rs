@@ -539,7 +539,7 @@ async fn invalidating_a_row_is_allowed() {
         .await
         .unwrap();
     assert_eq!(valid_count(&pool, 1).await, 0);
-    // An invalidated row may even lose its audit: it no longer claims to be evidence.
+    // An invalidated row may even lose its audit: it does not claim to be evidence.
     sqlx::query("UPDATE area_exam_results SET runner = NULL")
         .execute(&pool)
         .await
@@ -634,7 +634,7 @@ async fn an_invalid_round_does_not_count_for_the_round_number_or_the_done_check(
         "{out:?}"
     );
     assert_eq!(valid_count(&pool, 1).await, 2 * EXAM_K as i64);
-    // Now round 1 is complete in valid rows: the next one is round 2.
+    // Round 1 is complete in valid rows: the next one is round 2.
     let out = run_round(&pool, &runner, &exec, "review", 1).await.unwrap();
     assert!(
         matches!(out, RoundOutcome::Finished { round: 2 }),
