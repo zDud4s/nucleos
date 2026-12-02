@@ -15,6 +15,8 @@ mod review;
 pub mod scan;
 pub mod store;
 mod stuck_audit;
+pub mod triage;
+pub mod triage_job;
 pub mod triage_rules;
 pub mod verdict;
 
