@@ -303,18 +303,29 @@ class CacheTests(unittest.TestCase):
 
     def test_state_cost_is_small(self) -> None:
         # Cost is counted in git invocations (load-independent), not wall time: a fixed
-        # handful, never one per file or per entry.
+        # handful, never one per file or per entry. git is faked: a real call returns None past
+        # its timeout on a loaded machine. The index path does not exist, so this is the longest
+        # path (with read-tree).
         calls: list[tuple] = []
-        real = hc._git
+        replies = {
+            ("rev-parse", "--show-toplevel"): str(self.repo).encode("utf-8") + b"\n",
+            ("rev-parse", "HEAD"): b"a" * 40 + b"\n",
+            ("rev-parse", "--path-format=absolute", "--git-path", "index"):
+                str(self.tmp / "no-index").encode("utf-8") + b"\n",
+            ("read-tree", "HEAD"): b"",
+            ("add", "-A"): b"",
+            ("write-tree",): b"b" * 40 + b"\n",
+        }
 
-        def counting(cwd, *args, **kw):
+        def fake(cwd, *args, **kw):
             calls.append(args)
-            return real(cwd, *args, **kw)
+            return replies.get(args)
 
-        hc._git = counting
-        self.addCleanup(setattr, hc, "_git", real)
+        self.addCleanup(setattr, hc, "_git", hc._git)
+        hc._git = fake
         st = hc.source_state(str(self.repo))
-        self.assertIsNotNone(st)
+        self.assertEqual(st, ("b" * 40, "a" * 40))
+        self.assertIn(("read-tree", "HEAD"), calls)
         self.assertLessEqual(len(calls), 6, calls)
 
     def test_store_is_bounded(self) -> None:
