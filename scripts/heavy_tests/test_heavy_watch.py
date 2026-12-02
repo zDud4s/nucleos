@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -309,7 +310,7 @@ class WatchTests(unittest.TestCase):
         text = "\n".join(out)
         self.assertIn("ALERTS", "\n".join(out[:6]))
         self.assertIn("exit 75", text)
-        self.assertIn("TARGET SLOTS", text)
+        self.assertIn("SLOTS", text)
         self.assertIn("QUEUED (40)", text)
 
     # ---- grouped one-line layout ---------------------------------------------------
@@ -335,16 +336,30 @@ class WatchTests(unittest.TestCase):
         rows = [l for l in text.split("\n") if "nextest nucleos-core" in l]
         self.assertEqual(len(rows), 1, text)
         row = rows[0]
-        self.assertIn("test 3/3", row)
+        self.assertIn(" test ", row)
+        # The phase carries no n/N: beside a test count it reads as one.
+        self.assertNotIn("3/3", row)
         self.assertIn("25%", row)
-        self.assertIn("50/200 tests", row)
+        self.assertIn("50/200", row)
         self.assertIn("2 failed", row)
         self.assertNotIn("prio", row)
         self.assertNotIn("weight", row)
         self.assertNotIn("pool-", row)
         for noise in ("no Claude session", "usually", "never ran", "slot none"):
             self.assertNotIn(noise, text)
-        self.assertIn("last finished: core::a::b", text)
+        self.assertIn("last: core::a::b", text)
+
+    def test_failed_count_is_not_clipped_at_120_cols(self) -> None:
+        wt = self.tmp / "a-rather-long-worktree-name-for-ticket-1"
+        (wt / ".git").mkdir(parents=True)
+        self.held_job(1, worktree=str(wt), argv=["cargo", "nextest", "run", "-p", "nucleos-core"])
+        (self.dir / "progress").mkdir()
+        (self.dir / "progress" / str(os.getpid())).write_text(json.dumps(
+            {"runner": "nextest", "binaries": 12, "tests_total": 200, "tests_done": 50,
+             "failed": 1, "last_test": "core::a::b"}), encoding="utf-8")
+        lines = self.plain(W.frame({}, 120)).split(chr(10))
+        self.assertTrue(any("1 failed" in l for l in lines))
+        self.assertTrue(all(len(l) <= 120 for l in lines if "1 failed" in l))
 
     def test_detail_lines_go_first_when_short(self) -> None:
         self.held_job(1)
@@ -363,15 +378,46 @@ class WatchTests(unittest.TestCase):
                                        acquired=time.time() - 300))
         self.held_job(1)
         lines = self.plain(W.frame({})).split("\n")
-        head = next(i for i, l in enumerate(lines) if "gates.sh core" in l)
         job = next(i for i, l in enumerate(lines) if "cargo test x" in l)
-        self.assertLess(head, job)
-        self.assertIn("gate", lines[head])
+        # The gate shares the group's first row with the job, named by its gates.sh argument
+        # (never the interpreter's path), under the table's column titles.
+        self.assertRegex(lines[job], r"\bcore\b")
+        self.assertNotIn("bash", lines[job])
+        self.assertTrue(any("GATE" in l and "WORKTREE" in l for l in lines[:job]))
         self.assertNotIn("WORKTREE LOCKS", "\n".join(lines))
-        # The job sits indented below its group header.
-        self.assertGreater(len(lines[job]) - len(lines[job].lstrip()),
-                           len(lines[head]) - len(lines[head].lstrip()))
-        self.assertEqual(sum(1 for l in lines if "gates.sh core" in l), 1)
+        self.assertEqual(sum(1 for l in lines if re.search(r"\bcore\b", l)), 1)
+        self.assertNotIn("between jobs", "\n".join(lines))
+
+    def test_gate_without_a_job_says_so(self) -> None:
+        self.write_lock("g", self.live(hold=True, prio=0, argv=["bash", "gates.sh", "all"],
+                                       acquired=time.time() - 300))
+        text = self.plain(W.frame({}))
+        row = next(l for l in text.split("\n") if "between jobs" in l)
+        self.assertRegex(row, r"\ball\b")
+
+    def test_cargo_job_names_several_crates_by_count(self) -> None:
+        argv = ["cargo", "nextest", "run", "-p", "a", "-p", "b", "-p", "c"]
+        self.assertEqual(W.job_kind({"argv": argv}), "nextest 3 crates")
+        self.assertEqual(W.job_kind({"argv": ["cargo", "nextest", "run", "-p", "a"]}), "nextest a")
+
+    def test_wide_right_column_sits_beside_the_left_one(self) -> None:
+        self.held_job(1)
+        wide = self.plain(W.render({}, 250, 40)).split("\n")
+        left = max(len(l.split("│")[0].rstrip()) for l in wide if "│" in l)
+        sep = next(l for l in wide if "QUEUED" in l).index("│")
+        # No gap: the separator follows the widest left line by one space.
+        self.assertEqual(sep, left + 1)
+
+    def test_slot_held_outside_the_broker_says_so(self) -> None:
+        slot_dir = self.dir / "target-slots"
+        slot_dir.mkdir(exist_ok=True)
+        rec = self.live(worktree=str(self.tmp))
+        with mock.patch.object(heavy, "_read_slot",
+                               side_effect=lambda d, k: rec if k == 1 else {}):
+            text = self.plain(W.frame({}))
+        line = next(l for l in text.split("\n") if "SLOTS" in l)
+        self.assertIn("(not in broker)", line)
+        self.assertNotIn("?", line)
 
     def test_vitest_job_is_labelled_by_its_root(self) -> None:
         root = self.tmp / "wt-vitest"
@@ -460,7 +506,7 @@ class WatchTests(unittest.TestCase):
         self.assertIn("stalled 76", text)
         self.assertIn("exit 101", text)
         self.assertIn("ticket-9", text)
-        self.assertIn("2m00 ago", text)
+        self.assertIn("2m  ticket-9", text)
         self.assertEqual(len(W.recent_runs(self.dir, 2)), 2)
 
     def test_failed_last_time_detail_line(self) -> None:
@@ -497,9 +543,12 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(W.denial_counts(self.tmp / "nope", now), [])
 
     def test_job_row_shows_predicted_and_peak_memory(self) -> None:
-        self.held_job(1, pred_mem_mb=13516.8, peak_mb_so_far=512.0)
-        self.assertIn("mem 0.5/13.2G", self.plain(W.frame({})))
+        self.held_job(1, pred_mem_mb=13516.8, peak_mb_so_far=13107.2)
+        self.assertIn("RAM 12.8 of 13.2G", self.plain(W.frame({})))
         self.assertEqual(W.mem_compact({}), "")
+        # Below half the prediction it says nothing; above it, red.
+        self.assertEqual(W.mem_compact({"pred_mem_mb": 13516.8, "peak_mb_so_far": 512.0}), "")
+        self.assertIn(W.RED, W.mem_compact({"pred_mem_mb": 1024.0, "peak_mb_so_far": 2048.0}))
 
     def test_disk_header_sparkline_colour_and_staleness(self) -> None:
         now = time.time()

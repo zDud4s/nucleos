@@ -90,7 +90,7 @@ def bar(used: int, total: int) -> str:
     cells = "".join(
         (RED if used >= total else YELLOW) + "█" + RESET if i < used else DIM + "░" + RESET
         for i in range(total))
-    return f"[{cells}] {used}/{total}"
+    return f"{cells} {used}/{total}"
 
 
 def meter(done: int, total: int, width: int = 24) -> str:
@@ -295,12 +295,14 @@ def frozen_for(rec: dict, now: float) -> float | None:
 
 
 def mem_compact(rec: dict) -> str:
-    """`mem 0.5/13.2G`: peak so far over the predicted peak, from the held record."""
+    """`RAM 12.8 of 12.9G`: the peak so far against the predicted peak, from the held record.
+    Shown only once the peak reaches half the prediction (below that it says nothing worth
+    reading); red once it passes the prediction."""
     pred, peak = _num(rec.get("pred_mem_mb")), _num(rec.get("peak_mb_so_far"))
-    if pred is None and peak is None:
+    if pred is None or peak is None or pred <= 0 or peak < pred / 2:
         return ""
-    return (f"mem {'-' if peak is None else f'{peak / 1024:.1f}'}/"
-            f"{'-' if pred is None else f'{pred / 1024:.1f}'}G")
+    colour = RED if peak > pred else DIM
+    return f"{colour}RAM {peak / 1024:.1f} of {pred / 1024:.1f}G{RESET}"
 
 
 EXIT_WORDS = {heavy.EXIT_QUEUE_TIMEOUT: "gave up 75", 76: "stalled 76"}
@@ -672,6 +674,9 @@ def stray_rustc(owned: set[int], primed: dict) -> list[dict]:
 WIDE_COLS = 160
 # Queue rows shown; the rest is a count, so a tall queue never pushes the slots off the screen.
 QUEUE_ROWS = 10
+# Cells in a job's progress bar, and the narrowest the right column may get when wide.
+BAR_W = 16
+SIDE_MIN = 60
 
 
 def pad(s: str, width: int) -> str:
@@ -709,7 +714,7 @@ def job_kind(rec: dict) -> str:
         name = {"test": "cargo test", "t": "cargo test", "": "cargo"}.get(sub, sub)
         if "--workspace" in rest:
             pkgs = ["workspace"]
-        extra = pkgs[0] + (f" +{len(pkgs) - 1}" if len(pkgs) > 1 else "") if pkgs else ""
+        extra = (pkgs[0] if len(pkgs) == 1 else f"{len(pkgs)} crates") if pkgs else ""
         return f"{name} {extra}".strip()
     if "vitest" in rest or stem == "vitest":
         return "vitest"
@@ -719,6 +724,34 @@ def job_kind(rec: dict) -> str:
             return f"{stem} test"
         return f"{stem} {first}".strip()
     return f"{stem} {Path(first).name}".strip() if first else stem
+
+
+def gate_arg(rec: dict) -> str | None:
+    """The gate a worktree lock's holder runs, by its gates.sh argument (`all`, `core`, ...),
+    `gate` for a holding run that is not gates.sh; None for a lock that is no gate (a lone
+    broker job holds its own tree)."""
+    args = [str(a) for a in rec.get("argv") or []]
+    for i, a in enumerate(args):
+        if Path(a).name == "gates.sh":
+            return args[i + 1] if i + 1 < len(args) else "gate"
+    return "gate" if rec.get("hold") else None
+
+
+def fmt_short(s: float) -> str:
+    """A duration in at most two units and no seconds past a minute: `42s`, `31m`, `1h51`."""
+    s = int(s)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    return f"{s // 3600}h{s % 3600 // 60:02d}"
+
+
+def tbar(done: float, total: float, width: int = 12) -> str:
+    """A bracketless bar and its percentage, for a table cell."""
+    frac = min(1.0, done / total) if total else 0.0
+    filled = int(frac * width)
+    return f"{CYAN}{'█' * filled}{RESET}{DIM}{'░' * (width - filled)}{RESET} {int(frac * 100):>3}%"
 
 
 def usual_s(rec: dict) -> float | None:
@@ -737,39 +770,40 @@ def cpu_compact(rec: dict, used: float | None, field: str) -> str:
     runs, _ = _past_runs(rec, field)
     vals = [float(r[field]) for r in runs]
     if len(vals) < 2:
-        return f"{fmt_age(used)} {DIM}cpu{RESET}"
+        return f"{DIM}{fmt_short(used)} cpu{RESET}"
     usual = statistics.median(vals)
     if used > usual:
-        return f"{fmt_age(used)} {DIM}cpu, over usual{RESET}"
-    return f"{meter(int(min(used, usual * 0.99) * 10), int(usual * 10), 10)} {DIM}cpu est{RESET}"
+        return f"{DIM}{fmt_short(used)} cpu, over usual{RESET}"
+    return f"{tbar(min(used, usual * 0.99), usual, BAR_W)} {DIM}cpu est{RESET}"
 
 
-def job_lines(f: Path, r: dict, slot: int | None, primed: dict, owned: set[int]) -> list[str]:
-    """One table row for a running job, then its optional dim detail lines (marked so `fit`
-    drops them first when the screen is short)."""
+def job_cells(f: Path, r: dict, primed: dict, owned: set[int]) -> tuple[dict, list]:
+    """The table cells of a running job (`job`, `phase`, `progress`, `time`, `notes`) and its
+    optional dim detail lines as (rank, text), which `fit` drops first, lowest rank last."""
     phases = phases_of(r.get("argv") or [])
     prog = read_progress(r.get("pid"))
     now = current_phase(phases, prog)
-    phase = f"{BOLD}{YELLOW}{now}{RESET} {DIM}{phases.index(now) + 1}/{len(phases)}{RESET}"
+    # The phase name alone: a `3/3` beside it reads as a test count.
+    phase = f"{YELLOW}{now}{RESET}"
     failed = 0
     details: list[tuple[int, str]] = []
     if now == "compile":
         done, total = prog.get("units_done") or 0, prog.get("units_total") or 0
-        prog_txt = f"{meter(done, total, 10)} {done}/{total} {DIM}units{RESET}"
+        prog_txt = f"{tbar(done, total, BAR_W)}  {DIM}{done}/{total}{RESET}"
     elif now == "test":
         total, done = prog.get("tests_total"), prog.get("tests_done") or 0
         failed = prog.get("failed") or 0
         if total:
             # A test that re-runs its own binary adds its child's `test ... ok` line.
             done = min(done, total)
-            prog_txt = f"{meter(done, total, 10)} {done}/{total} {DIM}tests{RESET}"
+            prog_txt = f"{tbar(done, total, BAR_W)}  {DIM}{done}/{total}{RESET}"
         else:
             prog_txt = f"{DIM}starting…{RESET}"
         if prog.get("last_test"):
             # Runners report a test when it ends: the latest to finish is as close to "what is
-            # running" as their output gets.
+            # running" as their output gets. Its tail (module and test) is what tells tests apart.
             name = prog["last_test"]
-            details.append((3, f"last finished: {name if len(name) <= 90 else '…' + name[-89:]}"))
+            details.append((3, f"last: {name if len(name) <= 90 else '…' + name[-89:]}"))
     else:
         prog_txt = cpu_compact(r, prog.get("cpu_s"), "cpu_s" if now == "run" else "prep_cpu_s")
         if prog.get("step"):
@@ -778,37 +812,31 @@ def job_lines(f: Path, r: dict, slot: int | None, primed: dict, owned: set[int])
     if ff:
         details.append((1, f"failed last time: {ff}"))
     usual = usual_s(r)
-    extras = []
-    if failed:
-        extras.append(f"{RED}{failed} failed{RESET}")
-    prio = heavy._int_prio(r.get("prio"))
-    if prio != 0:
-        extras.append(f"{DIM}prio {prio}{RESET}")
-    if int(r.get("weight") or 1) != 1:
-        extras.append(f"{DIM}w{r.get('weight')}{RESET}")
-    if slot:
-        extras.append(f"{DIM}pool-{slot}{RESET}")
+    notes = []
     frozen = frozen_for(r, time.time())
     if frozen is not None:
-        extras.insert(0, f"{RED if frozen >= 60 else YELLOW}FROZEN"
-                         f"{' ' + fmt_age(frozen) if frozen else ''}{RESET}")
+        notes.append(f"{RED if frozen >= 60 else YELLOW}FROZEN"
+                     f"{' ' + fmt_age(frozen) if frozen else ''}{RESET}")
+    if failed:
+        notes.append(f"{RED}{failed} failed{RESET}")
     if mem_compact(r):
-        extras.append(f"{DIM}{mem_compact(r)}{RESET}")
+        notes.append(mem_compact(r))
+    prio = heavy._int_prio(r.get("prio"))
+    if prio != 0:
+        notes.append(f"{DIM}prio {prio}{RESET}")
+    if int(r.get("weight") or 1) != 1:
+        notes.append(f"{DIM}weight {r.get('weight')}{RESET}")
     if r.get("session"):
         title = session_title(str(r["session"])) or "untitled"
-        extras.append(f"{DIM}{title[:24]}{RESET}")
-    row = ("    " + pad(tag(r.get("pid")), 5) + " " + pad(job_kind(r)[:22], 22) + " "
-           + pad(phase, 10) + " " + pad(prog_txt, 32) + " "
-           + pad(fmt_age(age_s(f, r)), 6)
-           + pad(f"{DIM}~{fmt_age(usual)}{RESET}" if usual else "", 7)
-           + "  ".join(extras))
+        notes.append(f"{DIM}{title[:24]}{RESET}")
+    # Elapsed against the usual wall time of the same command.
+    took = fmt_short(age_s(f, r)) + (f" {DIM}/ ~{fmt_short(usual)}{RESET}" if usual else "")
     infos, tree = job_tree(r.get("pid"), primed)
     owned |= tree
-    out = [row.rstrip()]
-    for rank, text in sorted(details + [(i, rustc_line(info, "rustc ")) for i, info in
-                                        enumerate(infos)], key=lambda d: d[0]):
-        out.append(f"{RUSTC_MARK}{rank}{RUSTC_MARK}      {DIM}{text}{RESET}")
-    return out
+    details += [(i, rustc_line(info, "rustc ")) for i, info in enumerate(infos)]
+    cells = {"job": job_kind(r), "phase": phase, "progress": prog_txt, "time": took,
+             "notes": f" {DIM}·{RESET} ".join(notes)}
+    return cells, sorted(details, key=lambda d: d[0])
 
 
 def admission_words(dyn: dict | None, used: int, cap: int) -> str:
@@ -820,7 +848,7 @@ def admission_words(dyn: dict | None, used: int, cap: int) -> str:
     return f"{YELLOW}full{RESET}" if used >= cap else f"{GREEN}admitting{RESET}"
 
 
-def build(primed: dict) -> dict:
+def build(primed: dict, cols: int = 10**6) -> dict:
     """The frame's parts: `header`, `footer`, `alerts`, `running` (lines of the left column)
     and `side` (queue, slots, health, orphans, stray rustc)."""
     d = heavy.state_dir()
@@ -875,55 +903,96 @@ def build(primed: dict) -> dict:
         groups.setdefault(job_worktree(lock["rec"]), {"lock": lock, "jobs": []})
     for f, r in held:
         groups.setdefault(job_worktree(r), {"lock": None, "jobs": []})["jobs"].append((f, r))
-    running = [f"{BOLD}RUNNING ({len(held)}){RESET}"]
     owned: set[int] = set()
+    # One table: a row per job, a gate-only row for a lock with no job. Rows are collected as
+    # cells first so every column is as wide as its widest cell.
+    titles = ["WORKTREE", "GATE", "JOB", "PHASE", "PROGRESS", "TIME", "NOTES"]
+    table: list[dict] = []
+    name_w = min(30 if cols >= WIDE_COLS else 20, max((len(wt) for wt in groups), default=0))
     for wt, g in groups.items():
         lock = g["lock"]
+        name = wt if len(wt) <= name_w else wt[:name_w - 1] + "…"
+        gate = f"{DIM}·{RESET}"
+        lock_notes: list[str] = []
         if lock is not None:
             rec = lock["rec"]
-            line = (f"  {BOLD}{wt}{RESET}  {tag(rec.get('pid'))} {short_argv(rec, 44)}  "
-                    f"{fmt_age(lock['age'])}")
+            gate = f"{gate_arg(rec) or 'gate'} {DIM}{fmt_short(lock['age'])}{RESET}"
             lprio = heavy._int_prio(rec.get("prio"))
             if lprio != 0:
-                line += f"  prio {lprio}"
+                lock_notes.append(f"prio {lprio}")
             if is_warm(rec):
-                line += f"  {YELLOW}WARM{RESET}"
-            if rec.get("hold"):
-                line += f"  {YELLOW}gate: agents fail fast{RESET}"
-            running.append(line)
+                lock_notes.append(f"{YELLOW}WARM{RESET}")
+            lefts = []
             for prio, wage, wrec in lock["waiters"]:
-                wcap = waiter_cap(wrec)
-                left = exit75_in(wage, wcap)
-                text = (f"    waits  prio {prio}  {fmt_age(wage)}  {session_label(wrec, 30)}"
-                        f"  ~{fmt_age(max(0, wcap - wage))} left")
+                left = exit75_in(wage, waiter_cap(wrec))
                 if left is not None:
-                    text = (f"{RED}{text.replace(RESET, RESET + RED)}"
-                            f"  exit 75 in ~{fmt_age(left)}{RESET}")
+                    lefts.append(left)
                     alerts.append(f"{RED}waiter on {wt} (prio {prio}) waited {fmt_age(wage)}: "
                                   f"exit 75 in ~{fmt_age(left)}{RESET}")
-                running.append(text)
-        else:
-            running.append(f"  {BOLD}{wt}{RESET}")
+            if lefts:
+                lock_notes.append(f"{RED}{len(lock['waiters'])} waiting, "
+                                  f"exit 75 in ~{fmt_age(min(lefts))}{RESET}")
+            elif lock["waiters"]:
+                lock_notes.append(f"{YELLOW}{len(lock['waiters'])} waiting{RESET}")
+        first = True
+        if not g["jobs"]:
+            table.append({"wt": name, "gate": gate, "job": f"{DIM}·{RESET}",
+                          "phase": f"{DIM}between jobs{RESET}", "span": True, "progress": "",
+                          "time": fmt_short(lock["age"]) if lock else "",
+                          "notes": f" {DIM}·{RESET} ".join(lock_notes), "details": []})
         for f, r in g["jobs"]:
-            running.extend(job_lines(f, r, slot_of.get(r.get("pid")), primed, owned))
-    if not groups:
+            cells, details = job_cells(f, r, primed, owned)
+            notes = (lock_notes if first else []) + ([cells["notes"]] if cells["notes"] else [])
+            table.append({"wt": name if first else "", "gate": gate if first else "",
+                          "job": cells["job"], "phase": cells["phase"],
+                          "progress": cells["progress"], "time": cells["time"],
+                          "notes": f" {DIM}·{RESET} ".join(notes), "details": details})
+            first = False
+    running = [f"{BOLD}RUNNING ({len(held)}){RESET}"]
+    if table:
+        keys = ["wt", "gate", "job", "phase", "progress", "time"]
+        w = {k: max((visible_len(t[k]) for t in table if not (k == "phase" and t.get("span"))),
+                    default=0) for k in keys}
+        for k, title in zip(keys, titles):
+            w[k] = max(w[k], len(title))
+        running.append(" " + DIM + "  ".join(pad(t, w[k]) for k, t in zip(keys, titles))
+                       + "  NOTES" + RESET)
+        job_col = 1 + w["wt"] + 2 + w["gate"] + 2
+        for t in table:
+            if t.get("span"):
+                mid = pad(t["phase"], w["phase"] + 2 + w["progress"])
+            else:
+                mid = pad(t["phase"], w["phase"]) + "  " + pad(t["progress"], w["progress"])
+            base = (" " + pad(t["wt"], w["wt"]) + "  " + pad(t["gate"], w["gate"]) + "  "
+                    + pad(t["job"], w["job"]) + "  " + mid + "  " + pad(t["time"], w["time"]))
+            line = base + "  " + t["notes"]
+            if cols < WIDE_COLS and t["notes"] and visible_len(line) > cols:
+                # Too wide for the screen: the notes (FROZEN, "N failed") go on their own
+                # line under the row rather than being clipped.
+                running.append(base.rstrip())
+                running.append(" " * job_col + t["notes"])
+            else:
+                running.append(line.rstrip())
+            for rank, text in t["details"]:
+                running.append(f"{RUSTC_MARK}{rank}{RUSTC_MARK}" + " " * job_col
+                               + f"{DIM}{text}{RESET}")
+    else:
         running.append(f"  {DIM}(nothing){RESET}")
 
     side: list[str] = []
-    side.append(f"{BOLD}QUEUED ({len(queue)}){RESET}")
+    side.append(f"{BOLD}QUEUED ({len(queue)}){RESET}" + ("" if queue else f"  {DIM}empty{RESET}"))
     for i, (f, r) in enumerate(queue[:QUEUE_ROWS], 1):
         reason = queue_reason(i, r, used, dcap, dyn)
         if r.get("wait_why"):
             reason += f" [{', '.join(str(w) for w in r['wait_why'])}]"
         n_retry = retries(r, rows, now)
         prio = heavy._int_prio(r.get("prio"))
-        side.append(f"  {i}. {job_worktree(r):<16} {job_kind(r)[:22]:<22} prio {prio}  "
-                    f"{fmt_age(age_s(f, r)):>5}  {DIM}{reason}{RESET}"
+        side.append(f"  {i}. {job_worktree(r)[:18]:<18} {job_kind(r)[:16]:<16} "
+                    f"{fmt_short(age_s(f, r)):>5}  {DIM}{reason}{RESET}"
+                    + (f"  prio {prio}" if prio != 0 else "")
                     + (f"  {RED}{n_retry} retries/1h{RESET}" if n_retry else ""))
     if len(queue) > QUEUE_ROWS:
         side.append(f"  {DIM}… {len(queue) - QUEUE_ROWS} more{RESET}")
-    if not queue:
-        side.append(f"  {DIM}(empty){RESET}")
     denied = denial_counts(d, now)
     if denied:
         side.append(f"  {DIM}denied 1h: "
@@ -933,33 +1002,44 @@ def build(primed: dict) -> dict:
     recent = recent_runs(d)
     if recent:
         side.append(f"{BOLD}RECENT{RESET}")
+        marks = []
         for r in reversed(recent):
             code = r.get("exit")
-            mark = (f"{GREEN}✓{RESET}" if code == 0 else
-                    f"{RED}✗ {EXIT_WORDS.get(code, f'exit {code}')}{RESET}")
+            marks.append((r, f"{GREEN}✓{RESET}" if code == 0 else
+                          f"{RED}✗ {EXIT_WORDS.get(code, f'exit {code}')}{RESET}"))
+        mark_w = max(visible_len(m) for _, m in marks)
+        for r, mark in marks:
             end = ts_epoch(r.get("end"))
             dur = _num(r.get("run_s"))
-            side.append(f"  {pad(mark, 12)} {job_worktree(r)[:14]:<14} {job_kind(r)[:20]:<20} "
-                        f"{fmt_age(dur) if dur is not None else '-':>6} "
-                        f"{DIM}{fmt_age(max(0, now - end)) + ' ago' if end else ''}{RESET}")
+            ago = fmt_short(max(0, now - end)) if end else ""
+            side.append(f"  {pad(mark, mark_w)} {DIM}{ago:>4}{RESET}  {job_worktree(r)[:20]:<20} "
+                        f"{job_kind(r)[:20]:<20} {fmt_age(dur) if dur is not None else '-':>6}")
         side.append("")
 
     parts = []
+    lock_wt = {l["rec"].get("pid"): job_worktree(l["rec"]) for l in live_locks}
     for k, rec in slots.items():
         if heavy._slot_busy(rec):
-            who = f"{colour_of(rec.get('pid'))}{short_wt(rec.get('worktree'))}{RESET}"
+            name = short_wt(rec.get("worktree"))
+            if name == "-":
+                # A slot pinned by a hold-worktree session may record no worktree: the session
+                # is the gate holding a worktree lock, so name that worktree.
+                name = lock_wt.get(rec.get("session"), "busy")
+            who = f"{colour_of(rec.get('pid'))}{name}{RESET}"
             if rec.get("pid") not in held_pids:
-                who += f"{YELLOW}?{RESET}"
+                who += (f" {DIM}(pinned between jobs){RESET}" if heavy._session_alive(rec)
+                        else f" {DIM}(not in broker){RESET}")
             parts.append(f"pool-{k} {who}")
         else:
             parts.append(f"{DIM}pool-{k} free{RESET}")
-    side.append(f"{BOLD}TARGET SLOTS{RESET}  " + f" {DIM}·{RESET} ".join(parts))
+    side.append(f"{BOLD}SLOTS{RESET}  " + f" {DIM}·{RESET} ".join(parts))
 
     h = health(rows, read_mutex_tail(d), now)
     med = h["wait_token_med"]
-    side.append(f"{BOLD}HEALTH 3h{RESET}  runs {h['runs']}  exit75 {h['exit75']}  "
-                f"exit101 {h['exit101']}  wait median {'-' if med is None else f'{med:.0f}s'}  "
-                f"mutex slow {h['mutex_slow']} timeout {h['mutex_timeout']}")
+    dot = f" {DIM}·{RESET} "
+    side.append(f"{BOLD}HEALTH 3h{RESET}  runs {h['runs']}{dot}exit75 {h['exit75']}{dot}"
+                f"exit101 {h['exit101']}{dot}wait med {'-' if med is None else f'{med:.0f}s'}{dot}"
+                f"mutex slow {h['mutex_slow']}/timeout {h['mutex_timeout']}")
     if h["mutex_timeout"]:
         alerts.append(f"{RED}broker mutex timed out {h['mutex_timeout']}x in the last 3h{RESET}")
 
@@ -979,7 +1059,7 @@ def build(primed: dict) -> dict:
     if stale:
         side.append("")
         side.append(f"{BOLD}ORPHAN LOCKS ({len(stale)}){RESET} "
-                    f"{DIM}dead pid; the next broker call on that worktree takes it over{RESET}")
+                    f"{DIM}dead pid, taken over next call{RESET}")
         for r in stale:
             side.append(f"  {RED}✗{RESET} {job_worktree(r):<28} {DIM}{short_argv(r)}{RESET}")
 
@@ -987,10 +1067,10 @@ def build(primed: dict) -> dict:
     if strays:
         side.append("")
         side.append(f"{BOLD}RUSTC OUTSIDE THE BROKER ({len(strays)}){RESET} "
-                    f"{DIM}cargo started without heavy.py (IDE, tauri dev, NUCLEOS_HEAVY=0){RESET}")
+                    f"{DIM}cargo started without heavy.py{RESET}")
         side.extend(rustc_line(i, "  ", with_target=True) for i in strays)
 
-    footer = f"{DIM}Ctrl+C to quit  ·  {d}{RESET}"
+    footer = f"{DIM}Ctrl+C to quit  ·  GATE: agents on that tree fail fast  ·  {d}{RESET}"
     if psutil is None:
         footer += f"  {DIM}(pip install psutil to see rustc and RAM){RESET}"
     return {"header": header, "footer": footer,
@@ -1002,15 +1082,18 @@ def frame(primed: dict, cols: int = 120, rows: int | None = None) -> str:
     """The screen as text. Narrow (`cols` < WIDE_COLS): one column, alerts first. Wide: running
     groups left, alerts/queue/slots/health right, each column fitted to `rows` on its own.
     With `rows` None a narrow frame is returned unfitted, detail lines still marked for `fit`."""
-    s = build(primed)
+    s = build(primed, cols)
     if cols < WIDE_COLS:
-        lines = [s["header"]] + s["alerts"] + [""] + s["running"] + [""] + s["side"] + ["", s["footer"]]
+        lines = [s["header"], ""] + s["alerts"] + [""] + s["running"] + [""] + s["side"] + ["", s["footer"]]
         text = "\n".join(lines)
         return text if rows is None else "\n".join(fit(text, rows))
-    room = 10**6 if rows is None else max(3, rows - 2)
+    room = 10**6 if rows is None else max(3, rows - 3)
     left = fit("\n".join(s["running"]), room)
     right = fit("\n".join(s["alerts"] + ([""] if s["alerts"] else []) + s["side"]), room)
-    lw = max(90, int((cols - 3) * 0.6))
+    # The left column is as wide as its widest line (so the right one sits right beside it,
+    # never across a gap), short of what leaves the right column SIDE_MIN.
+    need = max((visible_len(l) for l in left), default=0)
+    lw = max(40, min(need, cols - 3 - SIDE_MIN))
     rw = cols - lw - 3
     sep = f" {DIM}│{RESET} "
     body = []
@@ -1018,7 +1101,7 @@ def frame(primed: dict, cols: int = 120, rows: int | None = None) -> str:
         a = clip(left[i], lw) if i < len(left) else ""
         b = clip(right[i], rw) if i < len(right) else ""
         body.append(pad(a, lw) + sep + b)
-    return "\n".join([s["header"]] + body + [s["footer"]])
+    return "\n".join([s["header"], ""] + body + [s["footer"]])
 
 
 def fit(text: str, rows: int) -> list[str]:
