@@ -35,7 +35,7 @@ fn boundaries_match_the_spec() {
     assert!((sprt_promote_boundary() - (0.8f64 / 0.05).ln()).abs() < 1e-12);
     assert!((sprt_expire_boundary() - (-1.5581)).abs() < 1e-3);
     assert!((sprt_win_step() - 0.4055).abs() < 1e-3);
-    assert!((sprt_loss_step() - (-0.6931)).abs() < 1e-3);
+    assert!((sprt_loss_step() - (-std::f64::consts::LN_2)).abs() < 1e-3);
 }
 
 #[test]
