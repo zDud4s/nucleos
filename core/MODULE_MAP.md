@@ -73,7 +73,9 @@ the contract, not a snapshot.
 | `area/exam/real_use.rs` | Real use of an area's trial rows: the expiry the consolidate sweep applies to them (never examined, never proved in time) and the demotion when the target failure recurs. |
 | `area/exam/restore.rs` | Causal restoration of exam tasks retired on invalid results alone: runs the data-only migration 0361 text, records the original retirement before clearing it, never deletes. |
 | `area/exam/round.rs` | One exam round: the same sample of tasks answered by the area's subject agent with and without the principle on trial, scored mechanically and written one result row at a time. |
+| `area/exam/sprt.rs` | Wald's sequential probability ratio test over the exam's pair outcomes: constants, boundaries and the pure decision. |
 | `area/exam/tests.rs` | Parent of the exam's tests: the fixtures more than one of them needs (scripted runner and executor, seeded agents, trial rows). |
+| `area/exam/tests/sprt.rs` | The pure SPRT decision: boundaries, fastest promotion and expiry, ties and the pair cap. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
 | `area/exam/tests/history.rs` | Ignored integrated check of migrations 0358..0362 on a copy of the production history: old results invalidated with their reason, wrongly retired tasks restored, schema triggers and index, idempotency. |
 | `area/exam/tests/history.rs` | Ignored integrated check of migrations 0358..0362 (exam result validity, restored tasks, the v2 audit constraint on result rows) on a copy of a production history snapshot; the source is only read. |

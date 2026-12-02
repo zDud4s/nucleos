@@ -319,6 +319,9 @@ pub use verdict::*;
 mod restore;
 pub use restore::*;
 
+mod sprt;
+pub use sprt::*;
+
 /// What one `run_due` pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ExamReport {
