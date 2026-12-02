@@ -524,11 +524,25 @@ pub async fn prune_transcripts(
     retain_days: i64,
     now: chrono::DateTime<chrono::Utc>,
 ) -> sqlx::Result<PrunedTranscripts> {
-    if retain_days <= 0 {
+    prune_transcripts_in_batches(pool, retain_days, now, PRUNE_BATCH)
+        .await
+        .map(|(pruned, _)| pruned)
+}
+
+/// [`prune_transcripts`] with the batch size explicit; also answers how many write statements ran
+/// (events and runs together), which is what lets a test prove the work was split.
+pub(super) async fn prune_transcripts_in_batches(
+    pool: &sqlx::SqlitePool,
+    retain_days: i64,
+    now: chrono::DateTime<chrono::Utc>,
+    batch: u64,
+) -> sqlx::Result<(PrunedTranscripts, u64)> {
+    if retain_days <= 0 || batch == 0 {
         // Zero would empty every transcript on the machine at the next sweep, which is not a
         // retention policy but a typo with a plausible-looking value.
-        return Ok(PrunedTranscripts::default());
+        return Ok((PrunedTranscripts::default(), 0));
     }
+    let mut statements = 0u64;
 
     // Computed here rather than with SQLite's `datetime('now', '-N days')`, and the difference is
     // not stylistic: `completed_at` is RFC 3339 text and `datetime()` returns a space-separated
@@ -553,7 +567,7 @@ pub async fn prune_transcripts(
     let batch_sql = format!(
         "DELETE FROM run_events
           WHERE id IN (SELECT e.id FROM run_events e JOIN runs r ON r.id = e.run_id
-                        WHERE {} LIMIT {PRUNE_BATCH})",
+                        WHERE {} LIMIT {batch})",
         past_the_window("r.")
     );
     let mut events = 0;
@@ -569,32 +583,47 @@ pub async fn prune_transcripts(
             .await?
             .rows_affected();
         events += removed;
-        if removed < PRUNE_BATCH {
+        statements += 1;
+        if removed < batch {
             break;
         }
+        tokio::task::yield_now().await;
     }
     let past_the_window = past_the_window("");
 
     // The `IS NOT NULL` guard is what makes the count mean something: without it every sweep
     // rewrites every old row for ever and reports them all as freshly pruned. Assistant turns are
     // exempt from this half: their `stdout` is the reply the chat history is rebuilt from.
-    let mut update = sqlx::query(sqlx::AssertSqlSafe(format!(
+    // Batched like the events above; the guard shrinks the selection each pass, so the loop ends.
+    let update_sql = format!(
         "UPDATE runs SET stdout = NULL, stderr = NULL, gate_output = NULL
-          WHERE {past_the_window}
-            AND (mode IS NULL OR mode <> 'assistant')
-            AND (stdout IS NOT NULL OR stderr IS NOT NULL OR gate_output IS NOT NULL)"
-    )));
-    for status in TERMINAL_RUN_STATUSES {
-        update = update.bind(status);
+          WHERE id IN (SELECT id FROM runs
+                        WHERE {past_the_window}
+                          AND (mode IS NULL OR mode <> 'assistant')
+                          AND (stdout IS NOT NULL OR stderr IS NOT NULL OR gate_output IS NOT NULL)
+                        LIMIT {batch})"
+    );
+    let mut runs = 0;
+    loop {
+        let mut update = sqlx::query(sqlx::AssertSqlSafe(update_sql.clone()));
+        for status in TERMINAL_RUN_STATUSES {
+            update = update.bind(status);
+        }
+        let cleared = update
+            .bind(&cutoff)
+            .bind(&cutoff)
+            .execute(pool)
+            .await?
+            .rows_affected();
+        runs += cleared;
+        statements += 1;
+        if cleared < batch {
+            break;
+        }
+        tokio::task::yield_now().await;
     }
-    let runs = update
-        .bind(&cutoff)
-        .bind(&cutoff)
-        .execute(pool)
-        .await?
-        .rows_affected();
 
-    Ok(PrunedTranscripts { runs, events })
+    Ok((PrunedTranscripts { runs, events }, statements))
 }
 
 /// How often retention runs while the daemon is up. Hourly rather than tied to a read, for the
@@ -894,5 +923,93 @@ mod cut_chat_answer_tests {
             "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Half an answer\"}]}}\n",
         );
         assert_eq!(cut_chat_answer(seen).as_deref(), Some("Half an answer"));
+    }
+}
+
+#[cfg(test)]
+mod prune_batch_tests {
+    use super::*;
+
+    async fn insert_run(
+        pool: &sqlx::SqlitePool,
+        status: &str,
+        completed_at: &str,
+        mode: Option<&str>,
+    ) -> i64 {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO runs (project_id, cwd, prompt, status, stdout, stderr, gate_output,
+                               created_at, completed_at)
+             VALUES ('proj', '/tmp', 'ask', ?, 'out', 'err', 'gate',
+                     '2026-01-01T00:00:00+00:00', ?)
+             RETURNING id",
+        )
+        .bind(status)
+        .bind(completed_at)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if let Some(mode) = mode {
+            sqlx::query("UPDATE runs SET mode = ?, chat_id = 'chat-1' WHERE id = ?")
+                .bind(mode)
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO run_events (run_id, seq, kind, payload, created_at)
+             VALUES (?, 0, 'assistant', 'x', ?)",
+        )
+        .bind(id)
+        .bind(completed_at)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn state_of(pool: &sqlx::SqlitePool, id: i64) -> (Option<String>, i64) {
+        let stdout: Option<String> = sqlx::query_scalar("SELECT stdout FROM runs WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run_events WHERE run_id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        (stdout, events)
+    }
+
+    /// More matching rows than one batch: all cleared over several statements; the rest untouched.
+    #[tokio::test]
+    async fn a_backlog_larger_than_one_batch_is_pruned_in_several() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-08-08T12:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let old_at = "2026-01-01T00:00:00+00:00";
+        let mut old = Vec::new();
+        for _ in 0..8 {
+            old.push(insert_run(&pool, "completed", old_at, None).await);
+        }
+        let recent = insert_run(&pool, "completed", "2026-08-07T00:00:00+00:00", None).await;
+        let running = insert_run(&pool, "running", "2020-01-01T00:00:00+00:00", None).await;
+        let assistant = insert_run(&pool, "completed", old_at, Some("assistant")).await;
+
+        // Batch of 3: 9 old event rows -> 3 full DELETEs + 1 empty; 8 runs -> 3 + 3 + 2 = 3 UPDATEs.
+        let (pruned, statements) = prune_transcripts_in_batches(&pool, 30, now, 3)
+            .await
+            .unwrap();
+
+        assert_eq!(pruned, PrunedTranscripts { runs: 8, events: 9 });
+        assert_eq!(statements, 7, "the work must have run as several batches");
+        for id in old {
+            assert_eq!(state_of(&pool, id).await, (None, 0));
+        }
+        assert_eq!(state_of(&pool, recent).await, (Some("out".into()), 1));
+        assert_eq!(state_of(&pool, running).await, (Some("out".into()), 1));
+        assert_eq!(state_of(&pool, assistant).await, (Some("out".into()), 0));
     }
 }
