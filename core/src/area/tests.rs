@@ -435,12 +435,14 @@ async fn seed_area_row(
 async fn exam(pool: &SqlitePool, knowledge_id: i64, with: f64, without: f64) {
     for (condition, score) in [("with", with), ("without", without)] {
         sqlx::query(
-            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at)
-             VALUES (?, 1, 1, ?, ?, 't')",
+            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash)
+             VALUES (?, 1, 1, ?, ?, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?)",
         )
         .bind(knowledge_id)
         .bind(condition)
         .bind(score)
+        .bind(exam::EXAM_PROTOCOL_VERSION)
+        .bind(if condition == "with" { Some("hash") } else { None::<&str> })
         .execute(pool)
         .await
         .unwrap();
@@ -758,24 +760,28 @@ async fn detail_lists_permanent_before_trial_and_null_exam_for_permanent() {
 async fn exam_gain_is_mean_with_minus_mean_without_of_the_newest_round() {
     let pool = pool().await;
     let id = insert_area_row(&pool, "coding", "t1", 1).await;
-    for (round, condition, score) in [
-        (1, "with", 0.5),
-        (1, "with", 0.5),
-        (1, "without", 0.5),
-        (1, "without", 0.5),
-        (2, "with", 1.0),
-        (2, "with", 0.8),
-        (2, "without", 0.4),
-        (2, "without", 0.2),
+    // Two tasks per round: the valid-result unique index allows one row per (task, condition).
+    for (round, task, condition, score) in [
+        (1, 1, "with", 0.5),
+        (1, 2, "with", 0.5),
+        (1, 1, "without", 0.5),
+        (1, 2, "without", 0.5),
+        (2, 1, "with", 1.0),
+        (2, 2, "with", 0.8),
+        (2, 1, "without", 0.4),
+        (2, 2, "without", 0.2),
     ] {
         sqlx::query(
-            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at)
-             VALUES (?, 1, ?, ?, ?, 't')",
+            "INSERT INTO area_exam_results (knowledge_id, task_id, round, condition, score, created_at, protocol_version, subject_agent_id, principle_knowledge_id, runner, model, prompt_hash, principle_hash)
+             VALUES (?, ?, ?, ?, ?, 't', ?, 'subject', 1, 'runner', 'model', 'prompt', ?)",
         )
         .bind(id)
+        .bind(task)
         .bind(round)
         .bind(condition)
         .bind(score)
+        .bind(exam::EXAM_PROTOCOL_VERSION)
+        .bind(if condition == "with" { Some("hash") } else { None::<&str> })
         .execute(&pool)
         .await
         .unwrap();

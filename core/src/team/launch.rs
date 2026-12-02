@@ -343,6 +343,7 @@ pub(super) async fn spawn_agent(
         &prompt,
         &block,
         None,
+        None,
     )
     .await
     {

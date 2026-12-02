@@ -6,10 +6,35 @@ use chrono::{TimeZone, Utc};
 use serde_json::json;
 
 mod expiry;
+mod history;
+mod launch;
+mod launch_config;
 mod recurrence;
 mod rounds;
+mod suspension;
 mod tasks;
+mod validity;
 mod verdicts;
+
+/// `run_due_with_promotion` with the exam effects live: the tests of promotion, expiry and retirement exercise
+/// those effects, whatever the process-wide gate says.
+async fn run_due_live(
+    pool: &sqlx::SqlitePool,
+    runner: &dyn ExamRunner,
+    exec: &dyn CodeExec,
+    now: chrono::DateTime<chrono::Utc>,
+    due: &(dyn Fn(i64) -> bool + Sync),
+) -> sqlx::Result<ExamReport> {
+    run_due_with_promotion(pool, runner, exec, now, due, ExamPromotion::Active).await
+}
+
+/// `expire_area_trials` with the exam live, for the tests of expiry by age and idleness.
+async fn expire_live(
+    pool: &sqlx::SqlitePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> sqlx::Result<usize> {
+    expire_area_trials(pool, now, ExamPromotion::Active).await
+}
 
 /// A scripted [`CodeExec`]: replies, fails, records the dir it was given, or panics when called.
 struct FakeExec {
@@ -212,7 +237,7 @@ impl ScriptedRunner {
 impl ExamRunner for ScriptedRunner {
     async fn run(
         &self,
-        _subject: &str,
+        subject: &str,
         principle: Option<&Principle>,
         task_prompt: &str,
     ) -> Result<ExamOutput, String> {
@@ -249,7 +274,20 @@ impl ExamRunner for ScriptedRunner {
             _ if principle.is_some() => task_prompt.replace("question", "answer"),
             _ => "no idea".to_string(),
         };
-        Ok(ExamOutput { text, run_id: None })
+        Ok(ExamOutput {
+            text,
+            run_id: None,
+            // A complete synthetic audit: the database refuses a valid-looking row without one.
+            audit: Some(LaunchAudit {
+                subject: subject.to_string(),
+                principle_id: principle.map(|p| p.id),
+                principle_hash: principle.map(|p| format!("hash-{}", p.id)),
+                runner: Some("scripted".to_string()),
+                model: Some("scripted-model".to_string()),
+                effort: None,
+                prompt_hash: format!("prompt-{}-{}", principle.is_some(), task_prompt),
+            }),
+        })
     }
 }
 
