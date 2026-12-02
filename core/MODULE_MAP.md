@@ -77,6 +77,7 @@ the contract, not a snapshot.
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
 | `area/exam/tests/history.rs` | Ignored integrated check of migrations 0358..0362 on a copy of the production history: old results invalidated with their reason, wrongly retired tasks restored, schema triggers and index, idempotency. |
 | `area/exam/tests/history.rs` | Ignored integrated check of migrations 0358..0362 (exam result validity, restored tasks, the v2 audit constraint on result rows) on a copy of a production history snapshot; the source is only read. |
+| `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot; the source is only read. |
 | `area/exam/tests/launch.rs` | The real `RunExamRunner` against a fake CLI: what the two conditions hand the runner (the principle reaches the prompt, and only it differs). |
 | `area/exam/tests/launch_config.rs` | The two conditions of a pair run on one recorded engine/model/effort/tool configuration, with no machine knowledge, and the result rows carry that audit. |
 | `area/exam/tests/recurrence.rs` | Demotion of an area row by real use: the target failure recurring in runs that showed it. |
