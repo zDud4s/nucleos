@@ -701,6 +701,55 @@ pub async fn expire_vanished_worktrees(pool: &SqlitePool) -> sqlx::Result<Vec<i6
     Ok(ended)
 }
 
+/// Several rows as a reader sees them, in one query. Ids with no row are absent from the map.
+pub async fn get_many(
+    pool: &SqlitePool,
+    ids: &[i64],
+) -> sqlx::Result<std::collections::HashMap<i64, State>> {
+    let mut out = std::collections::HashMap::with_capacity(ids.len());
+    // SQLite caps bound variables; one query per chunk keeps a huge plan inside it.
+    for chunk in ids.chunks(500) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT id, status, exit_code, duration_ms, output_tail, interruptions, failed_tests \
+             FROM verify_runs WHERE id IN ({marks})"
+        );
+        #[allow(clippy::type_complexity)]
+        let mut query = sqlx::query_as::<
+            _,
+            (
+                i64,
+                String,
+                Option<i64>,
+                Option<i64>,
+                Option<String>,
+                i64,
+                Option<String>,
+            ),
+        >(sqlx::AssertSqlSafe(sql));
+        for id in chunk {
+            query = query.bind(id);
+        }
+        for (id, status, exit_code, duration_ms, output_tail, interruptions, failed_tests) in
+            query.fetch_all(pool).await?
+        {
+            out.insert(
+                id,
+                State {
+                    id,
+                    status,
+                    exit_code,
+                    duration_ms,
+                    output_tail,
+                    interruptions,
+                    failed_tests: failed_tests.and_then(|json| serde_json::from_str(&json).ok()),
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
 /// One row as a reader sees it.
 pub async fn get(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<State>> {
     // The tuple is the `SELECT`'s own shape and lives only until the `map` below builds `State`;
@@ -974,6 +1023,24 @@ mod tests {
 
     async fn test_pool() -> SqlitePool {
         crate::testdb::fresh_pool().await
+    }
+
+    #[tokio::test]
+    async fn get_many_reads_every_unit_in_one_call_and_skips_missing_ids() {
+        let pool = test_pool().await;
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            let request = queue_request(ORIGIN_VERIFY, n, "/w", &["x"]);
+            ids.push(enqueue(&pool, &request, 1_000).await.unwrap().id);
+        }
+        ids.push(9_999_999);
+        let got = get_many(&pool, &ids).await.unwrap();
+        assert_eq!(got.len(), 3);
+        for id in &ids[..3] {
+            let one = get(&pool, *id).await.unwrap().unwrap();
+            assert_eq!(got[id].status, one.status);
+        }
+        assert!(get_many(&pool, &[]).await.unwrap().is_empty());
     }
 
     fn queue_request(origin: &str, origin_id: i64, worktree: &str, argv: &[&str]) -> Request {

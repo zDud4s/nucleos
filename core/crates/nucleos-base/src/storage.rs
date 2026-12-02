@@ -335,10 +335,41 @@ pub const BEGIN_WRITE_PAUSE: std::time::Duration = std::time::Duration::from_mil
 pub async fn begin_write(
     pool: &SqlitePool,
 ) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
-    retry_busy(BEGIN_WRITE_ATTEMPTS, BEGIN_WRITE_PAUSE, is_busy, || {
-        pool.begin_with("BEGIN IMMEDIATE")
+    let gate = write_gate(pool);
+    retry_busy(BEGIN_WRITE_ATTEMPTS, BEGIN_WRITE_PAUSE, is_busy, || async {
+        // Per attempt, so the pause between attempts does not hold a slot.
+        let _slot = gate
+            .acquire()
+            .await
+            .expect("the write gate is never closed");
+        pool.begin_with("BEGIN IMMEDIATE").await
     })
     .await
+}
+
+/// How many writers may be inside [`begin_write`]'s `BEGIN IMMEDIATE` (waiting for, or taking,
+/// SQLite's single write lock) at once, per database. Writers beyond it wait on an async semaphore
+/// WITHOUT a pool connection, so a burst of writers queued on the one WAL writer pins at most this
+/// many connections and the rest of the shared pool stays free for readers (hooks).
+pub const WRITE_GATE_PERMITS: usize = 2;
+
+/// The writer gate of the database `pool` is on: one semaphore per database file for the process,
+/// shared by every pool (and clone) on it, so the callers' signatures need no new argument.
+fn write_gate(pool: &SqlitePool) -> std::sync::Arc<tokio::sync::Semaphore> {
+    static GATES: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<std::path::PathBuf, std::sync::Arc<tokio::sync::Semaphore>>,
+        >,
+    > = std::sync::OnceLock::new();
+    let key = pool.connect_options().get_filename().to_path_buf();
+    let mut gates = GATES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates
+        .entry(key)
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(WRITE_GATE_PERMITS)))
+        .clone()
 }
 
 /// Folds the write-ahead log back into the database file and truncates it to nothing. Returns
@@ -878,6 +909,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, (1..=WRITERS).collect::<Vec<_>>());
+        db.close().await;
+    }
+
+    /// G4: a burst of writers queued behind a held write lock must not take the readers'
+    /// connections. Real WAL file, production busy_timeout and acquire timeout.
+    #[tokio::test]
+    async fn a_burst_of_writers_does_not_starve_readers_of_connections() {
+        const WRITERS: usize = 40;
+        let db = counter_db().await;
+        let holder = begin_write(&db.pool).await.unwrap();
+        let mut tasks = Vec::new();
+        for n in 0..WRITERS {
+            let pool = db.pool.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut tx = begin_write(&pool).await?;
+                sqlx::query("INSERT INTO g2_counter (n) VALUES (?)")
+                    .bind(n as i64 + 1000)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await
+            }));
+        }
+        // Let the burst reach the lock.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Readers still get a connection at once, several at a time, while the writers wait.
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            let mut held = Vec::new();
+            // The holder pins one connection and the gate lets WRITE_GATE_PERMITS waiters pin one each.
+            for _ in 0..(POOL_MAX_CONNECTIONS as usize - WRITE_GATE_PERMITS - 1) {
+                held.push(
+                    tokio::time::timeout(std::time::Duration::from_secs(1), db.pool.acquire())
+                        .await
+                        .expect("a reader waited for a connection under a write burst")
+                        .unwrap(),
+                );
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+            drop(held);
+        }
+        holder.rollback().await.unwrap();
+        for task in tasks {
+            task.await.unwrap().expect("a queued writer lost");
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM g2_counter")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, WRITERS as i64);
         db.close().await;
     }
 

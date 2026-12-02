@@ -381,11 +381,17 @@ async fn terminal_feed(
     report: &mut SweepReport,
 ) -> sqlx::Result<()> {
     let since = now - Duration::hours(TERMINAL_LOOKBACK_HOURS);
-    let runs: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM runs WHERE status = 'timed_out' AND completed_at >= ?")
-            .bind(since.to_rfc3339())
-            .fetch_all(&state.pool)
-            .await?;
+    // The already-announced rows are filtered out in the same query (indexed by `feed_by_subject`),
+    // so a settled pass returns nothing and does no per-node work. Nothing is remembered between
+    // passes, so a restart or a node closed between sweeps cannot be lost.
+    let runs: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM runs WHERE status = 'timed_out' AND completed_at >= ? \
+         AND NOT EXISTS (SELECT 1 FROM feed f WHERE f.kind = 'run_timed_out' \
+                         AND f.subject = 'run:' || runs.id)",
+    )
+    .bind(since.to_rfc3339())
+    .fetch_all(&state.pool)
+    .await?;
     for id in runs {
         let subject = Subject::Run(id).key();
         if insert_feed(
@@ -404,7 +410,9 @@ async fn terminal_feed(
     }
     let nodes: Vec<(String, String)> = sqlx::query_as(
         "SELECT id, status FROM work_nodes WHERE kind != 'root' AND status IN ('done', 'failed', 'handoff') AND closed_at >= ? \
-         AND COALESCE(summary, '') NOT LIKE 'Liveness sweep:%'",
+         AND COALESCE(summary, '') NOT LIKE 'Liveness sweep:%' \
+         AND NOT EXISTS (SELECT 1 FROM feed f WHERE f.kind = 'node_' || work_nodes.status \
+                         AND f.subject = 'node:' || work_nodes.id)",
     ).bind(since.to_rfc3339()).fetch_all(&state.pool).await?;
     for (id, status) in nodes {
         if report.marked_nodes.contains(&id) {
@@ -1850,6 +1858,47 @@ mod tests {
     #[tokio::test]
     async fn node_handoff_gets_one_feed_line() {
         assert_one_node_line("handoff", "node_handoff").await;
+    }
+
+    /// A settled pass reports nothing and adds no row; a node closed after it is still fed.
+    #[tokio::test]
+    async fn a_node_closed_after_a_settled_pass_is_still_fed() {
+        let state = state().await;
+        let now = Utc::now();
+        for n in 0..5 {
+            seed_closed_node(
+                &state,
+                &format!("old{n}"),
+                "leaf",
+                "done",
+                now - minutes(30),
+            )
+            .await;
+        }
+        tick(&state, &[], &limits(), now).await.unwrap();
+        let total = |state: &AppState| {
+            let pool = state.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM feed WHERE kind = 'node_done'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(total(&state).await, 5);
+
+        let settled = tick(&state, &[], &limits(), now + minutes(1))
+            .await
+            .unwrap();
+        assert!(settled.reported.is_empty());
+        assert_eq!(total(&state).await, 5);
+
+        seed_closed_node(&state, "late", "leaf", "done", now + minutes(1)).await;
+        let next = tick(&state, &[], &limits(), now + minutes(2))
+            .await
+            .unwrap();
+        assert_eq!(next.reported, [("node_done".to_owned(), node_key("late"))]);
+        assert_eq!(total(&state).await, 6);
     }
 
     /// `work_nodes::feed_line` already announces these as `work_tree_finished`.
