@@ -73,15 +73,18 @@ the contract, not a snapshot.
 | `area/exam/real_use.rs` | Real use of an area's trial rows: the expiry the consolidate sweep applies to them (never examined, never proved in time) and the demotion when the target failure recurs. |
 | `area/exam/restore.rs` | Causal restoration of exam tasks retired on invalid results alone: runs the data-only migration 0361 text, records the original retirement before clearing it, never deletes. |
 | `area/exam/round.rs` | One exam round: the same sample of tasks answered by the area's subject agent with and without the principle on trial, scored mechanically and written one result row at a time. |
+| `area/exam/sprt.rs` | Wald's sequential probability ratio test over the exam's pair outcomes: constants, boundaries and the pure decision. |
+| `area/exam/stats.rs` | Exact binomial and Fisher tests, and the A/A verdict and infrastructure-asymmetry predicates built on them. |
 | `area/exam/tests.rs` | Parent of the exam's tests: the fixtures more than one of them needs (scripted runner and executor, seeded agents, trial rows). |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
-| `area/exam/tests/history.rs` | Ignored integrated check of migrations 0358..0362 on a copy of the production history: old results invalidated with their reason, wrongly retired tasks restored, schema triggers and index, idempotency. |
-| `area/exam/tests/history.rs` | Ignored integrated check of migrations 0358..0362 (exam result validity, restored tasks, the v2 audit constraint on result rows) on a copy of a production history snapshot; the source is only read. |
 | `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot; the source is only read. |
 | `area/exam/tests/launch.rs` | The real `RunExamRunner` against a fake CLI: what the two conditions hand the runner (the principle reaches the prompt, and only it differs). |
 | `area/exam/tests/launch_config.rs` | The two conditions of a pair run on one recorded engine/model/effort/tool configuration, with no machine knowledge, and the result rows carry that audit. |
 | `area/exam/tests/recurrence.rs` | Demotion of an area row by real use: the target failure recurring in runs that showed it. |
 | `area/exam/tests/rounds.rs` | One exam round: subject choice, which tasks, what each condition carries. |
+| `area/exam/tests/sprt.rs` | The pure SPRT decision: boundaries, fastest promotion and expiry, ties and the pair cap. |
+| `area/exam/tests/sprt_sim.rs` | Seeded Monte Carlo check of the SPRT rule's alpha and power with ties, the pair cap and task reuse. |
+| `area/exam/tests/stats.rs` | Known values and edges of the exact tests, and the thresholds of the A/A and infrastructure predicates. |
 | `area/exam/tests/suspension.rs` | The exam-promotion switch: suspended keeps status, results and trial slots (no promotion, no expiry by age), active promotes, and the revalidation backfill. |
 | `area/exam/tests/tasks.rs` | The task bank: key validation, scoring and the coding harness. |
 | `area/exam/tests/validity.rs` | Exam result validity: old rows kept but ignored by every reader, causal task restoration, the migration flow, and the suspended automatic effects. |
