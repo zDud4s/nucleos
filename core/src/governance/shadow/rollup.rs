@@ -217,6 +217,70 @@ pub async fn prune(
     Ok(pruned)
 }
 
+/// How long a decision keeps the raw `tool_response` it recorded as its `outcome`. Shorter than
+/// [`RAW_RETENTION_DAYS`] because the outcome is the bulky half of a row and nothing parses it back
+/// (`shadow.rs` stores it for the judge's reading in the minutes after the call). The row, its
+/// verdict and `outcome_event` / `outcome_at` stay until [`prune`] folds the row at 30 days.
+pub const OUTCOME_RETENTION_DAYS: i64 = 7;
+
+/// How many rows one UPDATE of [`trim_outcomes`] rewrites.
+const TRIM_BATCH: u64 = 500;
+
+/// Empties the `outcome` of every decision created before the day `retain_days` back, leaving the
+/// row. The empty string, not NULL, on purpose: `record_outcome` matches `outcome IS NULL`, so a
+/// NULL would let a late outcome of an identical call attach to a row that is long finished.
+/// Spares what [`prune`] spares ([`PRUNABLE`]): a row a person is still going to look at keeps its
+/// outcome. Batched; `retain_days <= 0` does nothing. Returns the rows emptied.
+pub async fn trim_outcomes(
+    pool: &SqlitePool,
+    retain_days: i64,
+    now: DateTime<Utc>,
+) -> sqlx::Result<u64> {
+    trim_outcomes_in_batches(pool, retain_days, now, TRIM_BATCH)
+        .await
+        .map(|(rows, _)| rows)
+}
+
+/// [`trim_outcomes`] with the batch size explicit; also answers how many statements ran.
+async fn trim_outcomes_in_batches(
+    pool: &SqlitePool,
+    retain_days: i64,
+    now: DateTime<Utc>,
+    batch: u64,
+) -> sqlx::Result<(u64, u64)> {
+    if retain_days <= 0 || batch == 0 {
+        return Ok((0, 0));
+    }
+    // Same date cutoff as `prune`; `?1` is the open lower bound `PRUNABLE` expects.
+    let cutoff = (now.date_naive() - Duration::days(retain_days)).to_string();
+    // `AssertSqlSafe`: `PRUNABLE` is a private const and `batch` a number; the dates are bound.
+    // The `<> ''` guard shrinks the selection every pass, so the loop ends.
+    let sql = format!(
+        "UPDATE shadow_decisions SET outcome = '' WHERE id IN (
+             SELECT shadow_decisions.id
+             FROM shadow_decisions LEFT JOIN runs ON runs.id = shadow_decisions.run_id
+             WHERE {PRUNABLE}
+               AND shadow_decisions.outcome IS NOT NULL AND shadow_decisions.outcome <> ''
+             LIMIT {batch})"
+    );
+    let (mut rows, mut statements) = (0u64, 0u64);
+    loop {
+        let emptied = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind("")
+            .bind(&cutoff)
+            .execute(pool)
+            .await?
+            .rows_affected();
+        rows += emptied;
+        statements += 1;
+        if emptied < batch {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok((rows, statements))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +628,135 @@ mod tests {
         decision(&pool, worktree, (OLD, "net", "allow", None, "a")).await;
         assert_eq!(prune(&pool, 0, now()).await.unwrap(), Pruned::default());
         assert_eq!(raw_count(&pool).await, 1);
+    }
+
+    /// Older than the 7-day outcome window, younger than the 30-day row window.
+    const MID: &str = "2026-10-20";
+
+    async fn with_outcome(pool: &SqlitePool, id: i64) {
+        sqlx::query(
+            "UPDATE shadow_decisions SET outcome = '{\"big\":\"payload\"}',
+                    outcome_at = '2026-10-20T10:00:01+00:00', outcome_event = 'PostToolUse'
+             WHERE id = ?",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// `(outcome, outcome_event, decision)` of one row.
+    async fn outcome_of(pool: &SqlitePool, id: i64) -> (Option<String>, Option<String>, String) {
+        sqlx::query_as("SELECT outcome, outcome_event, decision FROM shadow_decisions WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_old_outcome_is_emptied_but_the_row_and_its_metadata_stay() {
+        let pool = crate::testdb::fresh_pool().await;
+        let worktree = run(&pool, "p", "worktree").await;
+        let old = decision(&pool, worktree, (MID, "net", "allow", None, "a")).await;
+        let recent = decision(&pool, worktree, (RECENT, "net", "allow", None, "b")).await;
+        let no_outcome = decision(&pool, worktree, (MID, "net", "deny", None, "c")).await;
+        with_outcome(&pool, old).await;
+        with_outcome(&pool, recent).await;
+
+        let rows = trim_outcomes(&pool, OUTCOME_RETENTION_DAYS, now())
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(raw_count(&pool).await, 3, "no row is deleted");
+        assert_eq!(
+            outcome_of(&pool, old).await,
+            (
+                Some(String::new()),
+                Some("PostToolUse".into()),
+                "allow".into()
+            )
+        );
+        assert_eq!(
+            outcome_of(&pool, recent).await.0.as_deref(),
+            Some("{\"big\":\"payload\"}"),
+            "inside the window"
+        );
+        assert_eq!(
+            outcome_of(&pool, no_outcome).await.0,
+            None,
+            "still waiting for its outcome"
+        );
+
+        assert_eq!(
+            trim_outcomes(&pool, OUTCOME_RETENTION_DAYS, now())
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_outcome_does_not_attach_to_a_trimmed_row() {
+        let pool = crate::testdb::fresh_pool().await;
+        let worktree = run(&pool, "p", "worktree").await;
+        let old = decision(&pool, worktree, (MID, "net", "allow", None, "a")).await;
+        with_outcome(&pool, old).await;
+        trim_outcomes(&pool, OUTCOME_RETENTION_DAYS, now())
+            .await
+            .unwrap();
+
+        let attached = sqlx::query(
+            "UPDATE shadow_decisions SET outcome = 'late' WHERE id = ? AND outcome IS NULL",
+        )
+        .bind(old)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(
+            attached, 0,
+            "the matcher record_outcome uses still skips it"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_outcome_a_person_will_still_look_at_is_kept() {
+        let pool = crate::testdb::fresh_pool().await;
+        let shadow = run(&pool, "p", "shadow").await;
+        let unreviewed = decision(&pool, shadow, (MID, "net", "allow", None, "a")).await;
+        let reviewed = decision(&pool, shadow, (MID, "net", "allow", Some("reject"), "b")).await;
+        with_outcome(&pool, unreviewed).await;
+        with_outcome(&pool, reviewed).await;
+
+        assert_eq!(
+            trim_outcomes(&pool, OUTCOME_RETENTION_DAYS, now())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            outcome_of(&pool, unreviewed).await.0.as_deref(),
+            Some("{\"big\":\"payload\"}"),
+            "the review queue still serves it"
+        );
+        assert_eq!(outcome_of(&pool, reviewed).await.0.as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn the_trim_runs_in_batches_and_a_non_positive_window_does_nothing() {
+        let pool = crate::testdb::fresh_pool().await;
+        let worktree = run(&pool, "p", "worktree").await;
+        for n in 0..5 {
+            let id = decision(&pool, worktree, (MID, "net", "allow", None, &n.to_string())).await;
+            with_outcome(&pool, id).await;
+        }
+        assert_eq!(trim_outcomes(&pool, 0, now()).await.unwrap(), 0);
+
+        let (rows, statements) = trim_outcomes_in_batches(&pool, OUTCOME_RETENTION_DAYS, now(), 2)
+            .await
+            .unwrap();
+        assert_eq!(rows, 5);
+        assert_eq!(statements, 3, "2 + 2 + 1, not one statement for everything");
     }
 }
