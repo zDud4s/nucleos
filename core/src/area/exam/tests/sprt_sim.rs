@@ -7,9 +7,9 @@ use rand::{RngExt, SeedableRng};
 
 /// Most times one task serves one principle. PART 2 sets `EXAM_REUSE_CAP` to this value.
 ///
-/// Provisional at 3, the spec's cap: it was written without running the simulation, so it is settled
-/// only once `alpha_heterogeneous_null_is_at_most_five_percent` has passed. If that test fails, lower
-/// this to 2, then 1 (spec criterion 12).
+/// Settled at 3, the spec's cap: `alpha_heterogeneous_null_is_at_most_five_percent` and the
+/// homogeneous one passed at this value in the gate of 2026-12-02. If a later change turns either
+/// red, lower this to 2, then 1 (spec criterion 12).
 const SIM_REUSE_CAP: i64 = 3;
 const TRIALS: u32 = 4000;
 const SEED: u64 = 0xE7A31;
