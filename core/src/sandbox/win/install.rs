@@ -831,6 +831,31 @@ mod tests {
         assert!(result.starts_with("denied"), "got {result:?}");
     }
 
+    /// The child starts (no 0xc0000142) and its window station access goes with it. Run it alone:
+    /// another live launch of the same account would rightly still hold the entry.
+    #[test]
+    #[ignore = "needs an elevated session and the installed sandbox"]
+    fn a_trivial_child_starts_and_leaves_no_window_station_entry() {
+        use super::super::launch::{LaunchSpec, launch};
+        use super::super::winsta::tests::station_has_ace_for;
+        let logon = probe_logon();
+        let sid = logon.sid.clone();
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let spec = LaunchSpec {
+            logon,
+            program: format!("{root}\\System32\\cmd.exe"),
+            args: vec!["/c".into(), "exit".into(), "0".into()],
+            cwd: Some(std::path::PathBuf::from(format!("{root}\\System32"))),
+            env: [("SystemRoot".to_string(), root.clone())].into(),
+            executor: None,
+        };
+        let mut child = launch(&spec).expect("launch cmd");
+        assert!(station_has_ace_for(&sid).expect("read the station DACL"));
+        assert_eq!(child.wait().expect("wait"), 0);
+        drop(child);
+        assert!(!station_has_ace_for(&sid).expect("read the station DACL"));
+    }
+
     /// Whether this process holds an elevated token.
     fn is_elevated() -> bool {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
