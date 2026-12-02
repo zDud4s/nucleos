@@ -423,8 +423,8 @@ pub struct Button {
     pub token: String,
 }
 
-// The decode layer (`decode`, `Shape`, `ErrorCode`, `ContractError`, `ErrorResponse`)
-// uses its own raw serde types and arrives with D1-D3/FX; nothing above changes.
+// The decode layer (`decode`, `Shape`, `ErrorCode`, `ContractError`, `ErrorResponse`) lives in
+// `contract/decode.rs` and uses its own raw serde types.
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
