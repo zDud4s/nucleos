@@ -119,15 +119,41 @@ pub struct ChannelConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = true))]
     pub stream_edits: Option<bool>,
+    /// Category (`trabalho`, `verificacao`, `limpeza`, `falhas`, `outros`) to `conversation_ref`.
+    /// A value here wins over the topic the daemon created.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub topics: BTreeMap<String, String>,
+    /// Whether the daemon creates the category topics itself. Absent = on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = true))]
+    pub topics_auto: Option<bool>,
 }
 
 /// Registry marker only: the real names are `channels/<id>`, built per manifest by `DocType::dynamic`.
 impl crate::settings::Document for ChannelConfig {
     const NAME: &'static str = "channels";
     const KIND: crate::settings::Kind = crate::settings::Kind::Machine;
+
+    fn finish(self) -> Result<Self, String> {
+        let unknown = self
+            .topics
+            .keys()
+            .find(|key| super::routing::Category::from_key(key).is_none());
+        match unknown {
+            Some(key) => Err(format!(
+                "topics: unknown category `{key}`; expected trabalho, verificacao, limpeza, falhas or outros"
+            )),
+            None => Ok(self),
+        }
+    }
 }
 
 impl ChannelConfig {
+    /// `topics_auto` with its default: on unless the file says `topics_auto: false`.
+    pub fn topics_auto(&self) -> bool {
+        self.topics_auto.unwrap_or(true)
+    }
+
     /// `stream_edits` with its default: on unless the file says `stream_edits: false`.
     pub fn stream_edits(&self) -> bool {
         self.stream_edits.unwrap_or(true)
@@ -952,6 +978,7 @@ mod tests {
             doctrine: Some("be brief".to_owned()),
             projects: BTreeMap::from([("nucleos".to_owned(), "-100:5".to_owned())]),
             stream_edits: Some(false),
+            ..Default::default()
         };
         let json = serde_json::to_value(&config).expect("a channel config serialises");
         assert_eq!(json["doctrine"], "be brief");
@@ -1061,6 +1088,7 @@ mod tests {
                 ("beta".to_string(), "-1:6".to_string()),
             ]),
             stream_edits: None,
+            ..Default::default()
         };
         assert_eq!(
             project_for_conversation(&config, "-1:6").as_deref(),

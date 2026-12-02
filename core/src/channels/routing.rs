@@ -12,10 +12,12 @@ use crate::state::AppState;
 
 mod alerts;
 mod announce;
+mod category;
 mod policy;
 mod seed;
 pub use crate::channels::outbox::NOTIFICATION_TTL;
 pub use alerts::SpendGate;
+pub use category::{Category, category_of};
 pub use policy::{PolicyError, channel_overrides, passes, put_channel_policy, resolved_policy};
 pub use seed::{
     advance_turn_watermark, reseed, reseed_at, routing_state, seed, seed_all, seed_at,
