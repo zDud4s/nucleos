@@ -27,7 +27,7 @@ const CLAIM_TICKET_LEAF: &str = "When a ticket is offered to you and it is indep
 const LEAF_TOO_LARGE: &str = "You are a leaf and a leaf does not open branches. If the work is too large for this node, make the best leaf you can and say in your report summary that your context ran out and list the work left.";
 
 /// The first line of every node prompt, the root's included, and the marker that makes
-/// `node_prompt` a no-op on a stored prompt.
+/// `node_prompt_with_spec` a no-op on a stored prompt.
 pub(super) const HEADLESS_PREAMBLE: &str = "You are a headless node of a tree: ignore conductor routing, `manual:`, `/compact` and `wait_advice`; this prompt and your cockpit are your instructions.";
 
 const NODE_PROMPT_HEADER: &str = HEADLESS_PREAMBLE;
@@ -45,7 +45,7 @@ pub(super) const ORCHESTRATOR_READING_RULES: &str = "Before adding a module, Gre
 const RED_EXPECTED_RULE: &str = "If you write tests that the gate must see red (the RED half of RED/GREEN), close with `red_expected: [<test names>]` in your report: the gate of that commit must be red on exactly those tests, which counts as success and spends no fix. You never run the tests yourself.";
 
 /// What every node, root included, is told about problems outside its owned paths. Appended once
-/// by `node_prompt` and by `root_prompt`.
+/// by `node_prompt_with_spec` and by `root_prompt`.
 pub(super) const TICKET_RULES: &str = "Problems outside your owned paths are not yours to fix. Report them with mcp__nucleos__task_report (key, title, paths), do the part of your work that does not depend on the fix, and do not wait in-run (a headless run has nobody to wake it). A prerequisite on an unlanded sibling uses the `waits-for:` first line of `## Blocked reason` (see Autonomy); otherwise, if you cannot continue without the fix, close the node `blocked` and name the ticket key on a later line of `## Blocked reason`. If you truly need a path you do not own, ask your parent with node_update widen_paths; if a sibling owns it you are refused: report a ticket and it goes to that sibling. Shared files (core/AGENTS.md, ask_daemon.py, core/migrations/) you may edit. A repeated migration number or an unresolved conflict at land is a ticket, not yours to renumber or resolve twice. When a ticket is offered to you and it is independent of your work, claim it and start a branch (a leaf) for it with tree_branch_start, then carry on. The daemon launches a new tree for a ticket nobody claims; it never starts a leaf for one you hold.";
 
 /// What every node is told about cargo and formatting: the one leaf cargo rule, verbatim.
@@ -66,10 +66,8 @@ pub(super) fn node_schema_diet(kind: &str) -> Vec<String> {
     }
 }
 
-/// Gives a tree node the protocol it needs to split work and report its result.
-///
-/// A relaunch receives the already stored prompt, so the marker must make this a no-op after the
-/// first launch rather than accumulating a second copy of the instructions.
+/// `node_prompt_with_spec` for a tree with no spec path, as the tests build it.
+#[cfg(test)]
 pub(super) fn node_prompt(
     node_id: &str,
     root_id: &str,
@@ -81,7 +79,11 @@ pub(super) fn node_prompt(
     node_prompt_with_spec(node_id, root_id, tree_job_id, kind, task, report_file, None)
 }
 
-/// `node_prompt` plus the tree's spec path, which the autonomy block points the node at.
+/// Gives a tree node the protocol it needs to split work and report its result. `spec_path` is the
+/// tree's spec, which the autonomy block points the node at.
+///
+/// A relaunch receives the already stored prompt, so the marker must make this a no-op after the
+/// first launch rather than accumulating a second copy of the instructions.
 pub(super) fn node_prompt_with_spec(
     node_id: &str,
     root_id: &str,
