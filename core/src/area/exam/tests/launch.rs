@@ -69,7 +69,10 @@ async fn exam_without_condition_omits_the_principle() {
         .await
         .unwrap();
     let prompt = last_prompt(&runner);
-    assert!(!prompt.contains("Principle:"), "unexpected principle: {prompt}");
+    assert!(
+        !prompt.contains("Principle:"),
+        "unexpected principle: {prompt}"
+    );
     assert!(prompt.contains(TASK), "the task was lost: {prompt}");
 }
 
@@ -88,5 +91,8 @@ async fn exam_conditions_differ_only_by_the_principle() {
     let stripped = with
         .replace(&format!("\n\n{line}"), "")
         .replace(&format!("{line}\n\n"), "");
-    assert_eq!(stripped, without, "the conditions differ by more than the principle");
+    assert_eq!(
+        stripped, without,
+        "the conditions differ by more than the principle"
+    );
 }

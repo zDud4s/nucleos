@@ -975,8 +975,7 @@ async fn create_run_with_policy(
     // Read here rather than in `spawn_run`: provisioned job nodes are already briefed, and that
     // lower seam also launches handoff successors and approval resumes. Appended to the prompt so
     // Codex can receive it; triage and provisioned runs stay untouched.
-    let prompt = if standalone && with_briefing && mode != crate::integrations::email::TRIAGE_MODE
-    {
+    let prompt = if standalone && with_briefing && mode != crate::integrations::email::TRIAGE_MODE {
         let context = crate::knowledge::Context::for_project(project_id.as_deref());
         match crate::brief::for_prompt(&state.pool, &context, &prompt, "run").await {
             Some(briefing) => {

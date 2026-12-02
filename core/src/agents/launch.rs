@@ -673,7 +673,10 @@ mod tests {
         };
         let with = launch(Some("Principle: be exact.")).await;
         let without = launch(None).await;
-        assert_eq!(with.prompt, format!("{}\n\nPrinciple: be exact.", without.prompt));
+        assert_eq!(
+            with.prompt,
+            format!("{}\n\nPrinciple: be exact.", without.prompt)
+        );
         assert!(!with.prompt.contains("AGENT-ROW-PROMPT"));
         assert!(!without.prompt.contains("Principle:"));
         assert_eq!(with.tool_policy, without.tool_policy);
