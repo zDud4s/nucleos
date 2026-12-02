@@ -89,6 +89,15 @@ impl PassReport {
 }
 
 pub async fn run_pass(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<PassReport> {
+    run_pass_with(pool, now, crate::area::exam::exam_promotion()).await
+}
+
+/// [`run_pass`] with the exam switch passed in, so a test need not touch the environment.
+async fn run_pass_with(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    promotion: crate::area::exam::ExamPromotion,
+) -> sqlx::Result<PassReport> {
     let mut report = PassReport {
         merged: merge_duplicates(pool, now).await?,
         ..PassReport::default()
@@ -120,9 +129,7 @@ pub async fn run_pass(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Pas
         report.expired += expire_unconfirmed(pool, &project, now).await?;
         report.expired += expire_trials(pool, &project, now).await?;
     }
-    report.expired +=
-        crate::area::exam::expire_area_trials(pool, now, crate::area::exam::exam_promotion())
-            .await?;
+    report.expired += crate::area::exam::expire_area_trials(pool, now, promotion).await?;
     promote_to_machine(pool, now).await?;
     Ok(report)
 }
@@ -743,7 +750,7 @@ mod tests {
 
     use super::{
         CONSOLIDATION_INTERVAL, archive_countless_rows, due, expire_trials, expire_unconfirmed,
-        merge_duplicates, promote_to_machine, run_pass,
+        merge_duplicates, promote_to_machine, run_pass, run_pass_with,
     };
     use crate::knowledge::{Known, Scope, approved, failure_signature, for_scope};
 
@@ -2902,7 +2909,10 @@ Finished in 3.2s\n";
     async fn run_pass_expires_overdue_area_trials_even_when_there_are_no_projects() {
         let pool = test_pool().await;
         let k = insert_raw_area_trial(&pool, "coding", "2026-06-01T00:00:00+00:00").await;
-        let report = run_pass(&pool, at(1)).await.unwrap();
+        // Age expiry only acts while the exam is not suspended.
+        let report = run_pass_with(&pool, at(1), crate::area::exam::ExamPromotion::Active)
+            .await
+            .unwrap();
         assert_eq!(report.expired, 1);
         assert_eq!(status_of(&pool, k).await, "expired");
     }

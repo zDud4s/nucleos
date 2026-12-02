@@ -24,6 +24,8 @@
 1 core/src/analytics/devtime/tasks.rs
 1 core/src/analytics_pipeline/sampler.rs
 1 core/src/area/admission.rs
+# A test transaction whose first statement is an INSERT.
+1 core/src/area/exam/tests/history.rs
 4 core/src/area/study.rs
 1 core/src/area/study/ingest.rs
 2 core/src/brief.rs
