@@ -255,9 +255,11 @@ def retries(rec: dict, rows: list[dict], now: float, window: float = 3600) -> in
     return n
 
 
-def read_mutex_tail(d: Path, max_bytes: int = 262144) -> list[dict]:
+def read_jsonl_tail(d: Path, name: str, max_bytes: int = 262144) -> list[dict]:
+    """The dict rows in the last `max_bytes` of `<state>/<name>` (a cut first line is skipped
+    as unparsable). Missing or unreadable file: no rows."""
     try:
-        with open(Path(d) / "mutex.jsonl", "rb") as fh:
+        with open(Path(d) / name, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             fh.seek(max(0, fh.tell() - max_bytes))
             data = fh.read()
@@ -272,6 +274,126 @@ def read_mutex_tail(d: Path, max_bytes: int = 262144) -> list[dict]:
         if isinstance(row, dict):
             rows.append(row)
     return rows
+
+
+def read_mutex_tail(d: Path, max_bytes: int = 262144) -> list[dict]:
+    return read_jsonl_tail(d, "mutex.jsonl", max_bytes)
+
+
+def _num(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def frozen_for(rec: dict, now: float) -> float | None:
+    """Seconds a held job has been frozen by the broker (RAM below the floor), 0 when the
+    record only says True, None when it is not frozen."""
+    sus = rec.get("suspended")
+    if sus is True:
+        return 0.0
+    t = _num(sus)
+    return max(0.0, now - t) if t else None
+
+
+def mem_compact(rec: dict) -> str:
+    """`mem 0.5/13.2G`: peak so far over the predicted peak, from the held record."""
+    pred, peak = _num(rec.get("pred_mem_mb")), _num(rec.get("peak_mb_so_far"))
+    if pred is None and peak is None:
+        return ""
+    return (f"mem {'-' if peak is None else f'{peak / 1024:.1f}'}/"
+            f"{'-' if pred is None else f'{pred / 1024:.1f}'}G")
+
+
+EXIT_WORDS = {heavy.EXIT_QUEUE_TIMEOUT: "gave up 75", 76: "stalled 76"}
+
+
+def recent_runs(d: Path, n: int = 6) -> list[dict]:
+    """The last `n` finished runs of the broker log (tail-read), oldest first."""
+    rows = [r for r in read_jsonl_tail(d, "log.jsonl", 262144) if r.get("end")]
+    return rows[-n:]
+
+
+def denial_counts(d: Path, now: float, window: float = 3600) -> list[tuple[str, int]]:
+    """Admission denial reasons over the window, most frequent first."""
+    counts: dict[str, int] = {}
+    for r in read_jsonl_tail(d, "denials.jsonl", 262144):
+        t = _num(r.get("ts"))
+        if t is None or now - t > window:
+            continue
+        adm = r.get("adm")
+        why = adm.get("why") if isinstance(adm, dict) else None
+        for w in why if isinstance(why, list) else []:
+            counts[str(w)] = counts.get(str(w), 0) + 1
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+def disk_header(d: Path, now: float, max_age: float = 60) -> str:
+    """` disk 26% ▁▂▅` for the header, empty when disk.json is missing, corrupt or stale."""
+    try:
+        rec = json.loads((Path(d) / "disk.json").read_text(encoding="utf-8"))
+        pct, ts = float(rec["busy_pct"]), float(rec["ts"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    if now - ts > max_age:
+        return ""
+    hist = rec.get("hist")
+    vals = []
+    for pt in (hist if isinstance(hist, list) else [])[-10:]:
+        try:
+            vals.append(float(pt[1]))
+        except (TypeError, ValueError, IndexError):
+            continue
+    spark = "".join(SPARK[max(0, min(7, int(v / 100 * 8)))] for v in vals)
+    colour = RED if pct >= 85 else (YELLOW if pct >= 60 else GREEN)
+    return f"   disk {colour}{pct:.0f}%{RESET}" + (f" {colour}{spark}{RESET}" if spark else "")
+
+
+# failfirst records by file: path -> (mtime, rec), so a frame stats files and parses only
+# what changed.
+_failfirst_cache: dict = {}
+
+
+def failed_last_time(d: Path, rec: dict) -> str:
+    """`first id (+N more)` of the tests that failed last time for this worktree + argv, or
+    "" (no record, or it names no test)."""
+    wt, argv = rec.get("worktree"), [str(a) for a in rec.get("argv") or []]
+    if not wt or not argv:
+        return ""
+    ff_dir = Path(d) / "failfirst"
+    found = None
+    try:
+        import heavy_failfirst  # type: ignore
+        found = ff_dir / f"{heavy_failfirst._key(str(wt), argv)}.json"
+        if not found.exists():
+            found = None
+    except Exception:  # fall back to scanning the records
+        pass
+    candidates = [found] if found else []
+    if not candidates:
+        try:
+            candidates = list(ff_dir.glob("*.json"))
+        except OSError:
+            return ""
+    norm = os.path.normcase(os.path.normpath(str(wt)))
+    for path in candidates:
+        try:
+            mt = path.stat().st_mtime
+            cached = _failfirst_cache.get(path)
+            if cached is None or cached[0] != mt:
+                cached = (mt, json.loads(path.read_text(encoding="utf-8")))
+                _failfirst_cache[path] = cached
+        except (OSError, ValueError):
+            continue
+        r = cached[1]
+        if not isinstance(r, dict) or not isinstance(r.get("ids"), list) or not r["ids"]:
+            continue
+        if (os.path.normcase(os.path.normpath(str(r.get("worktree")))) == norm
+                and [str(a) for a in r.get("argv") or []] == argv):
+            ids = r["ids"]
+            return str(ids[0]) + (f" (+{len(ids) - 1} more)" if len(ids) > 1 else "")
+    return ""
 
 
 def health(rows: list[dict], mutex_rows: list[dict], now: float, window: float = 3 * 3600) -> dict:
@@ -652,6 +774,9 @@ def job_lines(f: Path, r: dict, slot: int | None, primed: dict, owned: set[int])
         prog_txt = cpu_compact(r, prog.get("cpu_s"), "cpu_s" if now == "run" else "prep_cpu_s")
         if prog.get("step"):
             details.append((2, f"step: {prog['step']}"))
+    ff = failed_last_time(heavy.state_dir(), r)
+    if ff:
+        details.append((1, f"failed last time: {ff}"))
     usual = usual_s(r)
     extras = []
     if failed:
@@ -663,11 +788,17 @@ def job_lines(f: Path, r: dict, slot: int | None, primed: dict, owned: set[int])
         extras.append(f"{DIM}w{r.get('weight')}{RESET}")
     if slot:
         extras.append(f"{DIM}pool-{slot}{RESET}")
+    frozen = frozen_for(r, time.time())
+    if frozen is not None:
+        extras.insert(0, f"{RED if frozen >= 60 else YELLOW}FROZEN"
+                         f"{' ' + fmt_age(frozen) if frozen else ''}{RESET}")
+    if mem_compact(r):
+        extras.append(f"{DIM}{mem_compact(r)}{RESET}")
     if r.get("session"):
         title = session_title(str(r["session"])) or "untitled"
         extras.append(f"{DIM}{title[:24]}{RESET}")
     row = ("    " + pad(tag(r.get("pid")), 5) + " " + pad(job_kind(r)[:22], 22) + " "
-           + pad(phase, 10) + " " + pad(prog_txt, 36) + " "
+           + pad(phase, 10) + " " + pad(prog_txt, 32) + " "
            + pad(fmt_age(age_s(f, r)), 6)
            + pad(f"{DIM}~{fmt_age(usual)}{RESET}" if usual else "", 7)
            + "  ".join(extras))
@@ -716,6 +847,12 @@ def build(primed: dict) -> dict:
     if dyn is not None and dyn["idle"] is not None:
         header += f"{DIM}   idle {dyn['idle']:.1f} cores{RESET}"
     header += "   " + admission_words(dyn, used, dcap)
+    header += disk_header(d, now)
+    for _, r in held:
+        fz = frozen_for(r, now)
+        if fz is not None:
+            alerts.append(f"{RED}{tag(r.get('pid'))} frozen for {fmt_age(fz)} "
+                          f"(RAM below floor){RESET}")
 
     slots: dict[int, dict] = {}
     try:
@@ -787,7 +924,25 @@ def build(primed: dict) -> dict:
         side.append(f"  {DIM}… {len(queue) - QUEUE_ROWS} more{RESET}")
     if not queue:
         side.append(f"  {DIM}(empty){RESET}")
+    denied = denial_counts(d, now)
+    if denied:
+        side.append(f"  {DIM}denied 1h: "
+                    + " · ".join(f"{w} {n}" for w, n in denied[:5]) + RESET)
     side.append("")
+
+    recent = recent_runs(d)
+    if recent:
+        side.append(f"{BOLD}RECENT{RESET}")
+        for r in reversed(recent):
+            code = r.get("exit")
+            mark = (f"{GREEN}✓{RESET}" if code == 0 else
+                    f"{RED}✗ {EXIT_WORDS.get(code, f'exit {code}')}{RESET}")
+            end = ts_epoch(r.get("end"))
+            dur = _num(r.get("run_s"))
+            side.append(f"  {pad(mark, 12)} {job_worktree(r)[:14]:<14} {job_kind(r)[:20]:<20} "
+                        f"{fmt_age(dur) if dur is not None else '-':>6} "
+                        f"{DIM}{fmt_age(max(0, now - end)) + ' ago' if end else ''}{RESET}")
+        side.append("")
 
     parts = []
     for k, rec in slots.items():

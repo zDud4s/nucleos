@@ -433,6 +433,96 @@ class WatchTests(unittest.TestCase):
         W.prune_primed(primed)
         self.assertEqual(list(primed), [3])
 
+    # ---- extra broker data ---------------------------------------------------------
+    def jsonl(self, name: str, rows: list, raw: str = "") -> None:
+        (self.dir / name).write_text(
+            raw + "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def test_frozen_job_shows_in_row_and_alerts(self) -> None:
+        self.held_job(1, suspended=time.time() - 130)
+        text = self.plain(W.frame({}))
+        self.assertRegex(text, r"FROZEN 2m\d\d")
+        self.assertRegex(text, r"frozen for 2m\d\d \(RAM below floor\)")
+        self.assertEqual(W.frozen_for({"suspended": False}, time.time()), None)
+        self.assertEqual(W.frozen_for({"suspended": True}, time.time()), 0.0)
+
+    def test_recent_runs_section_labels_exit_codes(self) -> None:
+        now = time.time()
+        wt = str(self.tmp / "ticket-9")
+        base = {"worktree": wt, "argv": ["cargo", "nextest", "run", "-p", "nucleos-core"],
+                "run_s": 65, "end": stamp(now - 120)}
+        self.jsonl("log.jsonl", [dict(base, exit=0), dict(base, exit=75), dict(base, exit=76),
+                                 dict(base, exit=101)], raw='{"cut": tru\n')
+        text = self.plain(W.frame({}))
+        self.assertIn("RECENT", text)
+        self.assertIn("✓", text)
+        self.assertIn("gave up 75", text)
+        self.assertIn("stalled 76", text)
+        self.assertIn("exit 101", text)
+        self.assertIn("ticket-9", text)
+        self.assertIn("2m00 ago", text)
+        self.assertEqual(len(W.recent_runs(self.dir, 2)), 2)
+
+    def test_failed_last_time_detail_line(self) -> None:
+        import heavy_failfirst as ff
+        argv = ["cargo", "nextest", "run", "-p", "nucleos-core"]
+        wt = self.tmp / "ticket-2"
+        (wt / ".git").mkdir(parents=True)
+        (self.dir / "failfirst").mkdir()
+        rec = {"worktree": str(wt), "argv": ff.normalize(argv), "runner": "nextest",
+               "ids": ["a::t1", "a::t2", "b::t3"], "complete": True, "ts": time.time()}
+        (self.dir / "failfirst" / f"{ff._key(str(wt), argv)}.json").write_text(
+            json.dumps(rec), encoding="utf-8")
+        (self.dir / "failfirst" / "junk.json").write_text("{not json", encoding="utf-8")
+        self.held_job(1, worktree=str(wt), argv=argv)
+        self.assertIn("failed last time: a::t1 (+2 more)", self.plain(W.frame({})))
+        # Another worktree with the same argv gets nothing.
+        self.assertEqual(W.failed_last_time(self.dir, {"worktree": str(self.tmp), "argv": argv}), "")
+
+    def test_failed_last_time_falls_back_to_scanning(self) -> None:
+        argv = ["cargo", "test"]
+        (self.dir / "failfirst").mkdir()
+        (self.dir / "failfirst" / "odd-name.json").write_text(json.dumps(
+            {"worktree": str(self.tmp), "argv": argv, "ids": ["only"]}), encoding="utf-8")
+        self.assertEqual(W.failed_last_time(self.dir, {"worktree": str(self.tmp), "argv": argv}),
+                         "only")
+
+    def test_denials_counted_over_the_last_hour(self) -> None:
+        now = time.time()
+        row = lambda t, why: {"ts": t, "cls": "c", "held_n": 1, "adm": {"rule": "x", "why": why}}
+        self.jsonl("denials.jsonl", [row(now - 60, ["suite_cap", "ram"]), row(now - 90, ["ram"]),
+                                     row(now - 7200, ["disk"]), {"ts": now, "adm": None}])
+        self.assertEqual(W.denial_counts(self.dir, now), [("ram", 2), ("suite_cap", 1)])
+        self.assertIn("denied 1h: ram 2 · suite_cap 1", self.plain(W.frame({})))
+        self.assertEqual(W.denial_counts(self.tmp / "nope", now), [])
+
+    def test_job_row_shows_predicted_and_peak_memory(self) -> None:
+        self.held_job(1, pred_mem_mb=13516.8, peak_mb_so_far=512.0)
+        self.assertIn("mem 0.5/13.2G", self.plain(W.frame({})))
+        self.assertEqual(W.mem_compact({}), "")
+
+    def test_disk_header_sparkline_colour_and_staleness(self) -> None:
+        now = time.time()
+        def write(pct, ts, hist):
+            (self.dir / "disk.json").write_text(json.dumps(
+                {"busy_pct": pct, "queue": 0, "disks": ["C:"], "ts": ts, "hist": hist}),
+                encoding="utf-8")
+        write(26.0, now - 5, [[now - i, v] for i, v in enumerate([0, 50, 100, 12])])
+        out = W.disk_header(self.dir, now)
+        self.assertIn("disk", W.ANSI.sub("", out))
+        self.assertIn("26%", out)
+        self.assertEqual(W.ANSI.sub("", out).split()[-1], "▁▅█▁")
+        self.assertIn(W.GREEN, out)
+        write(70.0, now, [])
+        self.assertIn(W.YELLOW, W.disk_header(self.dir, now))
+        write(90.0, now, [])
+        self.assertIn(W.RED, W.disk_header(self.dir, now))
+        write(90.0, now - 120, [])
+        self.assertEqual(W.disk_header(self.dir, now), "")
+        (self.dir / "disk.json").write_text("garbage", encoding="utf-8")
+        self.assertEqual(W.disk_header(self.dir, now), "")
+        self.assertIn("disk", self.plain(W.frame({})) + "disk")
+
 
 if __name__ == "__main__":
     unittest.main()
