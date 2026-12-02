@@ -69,45 +69,53 @@ def snap(trees, nodes=None, error=None):
 
 
 class TreeViewTests(unittest.TestCase):
-    def render(self, s, jobs=None, cols=200, rows=40):
-        return plain(T.render_trees(s, cols, rows, jobs, NOW))
+    def render(self, s, jobs=None, cols=120, rows=40, ui=None):
+        return plain(T.render_trees(s, cols, rows, jobs, NOW, ui))
 
     def test_nesting_connectors_and_icons(self):
         out = self.render(snap([tree("t1", waiting=2, usd=4.1)], {"t1": NODES}))
         text = "\n".join(out)
         self.assertIn("[b] broker   [t] trees", out[0])
         self.assertIn("TREES (1)", text)
-        self.assertRegex(text, r"▾ t1 +running +\$4\.10 +2 waiting on you")
-        self.assertRegex(text, r"├ ● topicos-api +leaf +running")
-        self.assertRegex(text, r"├ ✓ topicos-ui +leaf +done")
-        self.assertRegex(text, r"└ ○ topicos-docs +leaf +planned")
+        self.assertRegex(text, r"▾ t1 +1/3 +\$4\.10 +2 waiting on you")
+        self.assertRegex(text, r"├ ● topicos-api +running +\d+s")
+        self.assertRegex(text, r"├ ○ topicos-docs +planned")
+        self.assertRegex(text, r"└ ✓ 1 done")
+        self.assertNotIn("topicos-ui", text)  # a done leaf is only counted
 
     def test_ctx_percent_only_with_budget_and_peak(self):
         out = "\n".join(self.render(snap([tree("t1")], {"t1": NODES})))
         self.assertIn("ctx 61%", out)
-        self.assertNotIn("ctx 61%", [l for l in out.split("\n") if "topicos-ui" in l][0])
+        self.assertNotIn("ctx 61%", [l for l in out.split("\n") if "topicos-docs" in l][0])
 
     def test_children_of_an_orchestrator_nest_below_it(self):
         nodes = [node("r", None, "root", "root", "running"),
                  node("o", "r", "orch", "orchestrator", "running"),
-                 node("l1", "o", "leaf1", "leaf", "done"),
+                 node("l1", "o", "leaf1", "leaf", "planned"),
                  node("l2", "o", "leaf2", "leaf", "failed")]
         out = self.render(snap([tree("t1")], {"t1": nodes}))
         text = "\n".join(out)
-        self.assertRegex(text, r"└ ● orch +orchestrator +running")
-        self.assertRegex(text, r"\s{2}├ ✓ leaf1")
+        self.assertRegex(text, r"└ ● orch +orch +running")
+        self.assertRegex(text, r"\s{2}├ ○ leaf1")
         self.assertRegex(text, r"\s{2}└ ✗ leaf2")
 
+    def test_no_leaf_kind_cell_and_running_tree_has_no_state_word(self):
+        text = "\n".join(self.render(snap([tree("t1")], {"t1": NODES})))
+        self.assertNotIn("leaf", text)
+        self.assertNotIn("running   ", text.split("\n")[2])  # the header
+        failed = [node("r", None, "root", "root", "running"), node("a", "r", "x", "leaf", "failed")]
+        self.assertRegex("\n".join(self.render(snap([tree("t2")], {"t2": failed}))), r"▾ t2 +failed")
+
     def test_colours_follow_status(self):
-        raw = "\n".join(T.render_trees(snap([tree("t1")], {"t1": NODES}), 200, 40, None, NOW))
+        raw = "\n".join(T.render_trees(snap([tree("t1")], {"t1": NODES}), 120, 40, None, NOW))
         self.assertIn(f"{W.CYAN}●", raw)
-        self.assertIn(f"{W.GREEN}✓", raw)
+        self.assertIn(f"{W.GREEN}✓", T.icon("done"))
         self.assertIn(f"{W.DIM}○", raw)
         self.assertIn(f"{W.YELLOW}", T.icon("blocked"))
         self.assertIn(f"{W.RED}", T.icon("failed"))
 
     def test_waiting_tag_is_yellow_and_absent_when_not_waiting(self):
-        raw = "\n".join(T.render_trees(snap([tree("t1", waiting=1)], {"t1": NODES}), 200, 40, None, NOW))
+        raw = "\n".join(T.render_trees(snap([tree("t1", waiting=1)], {"t1": NODES}), 120, 40, None, NOW))
         self.assertIn(f"{W.YELLOW}1 waiting on you", raw)
         out = "\n".join(self.render(snap([tree("t1")], {"t1": NODES})))
         self.assertNotIn("waiting on you", out)
@@ -155,6 +163,8 @@ class TreeViewTests(unittest.TestCase):
         other = dict(job, worktree="elsewhere")
         out = "\n".join(self.render(snap([tree("t1")], {"t1": NODES}), [other]))
         self.assertNotIn("nextest", out)
+        wide = "\n".join(self.render(snap([tree("t1")], {"t1": NODES}), [other], cols=200))
+        self.assertIn("BROKER  jobs 1", wide)  # unmatched jobs still show in the side summary
 
     def test_poller_reports_unreachable_and_keeps_old_data(self):
         client = mock.Mock(url="http://127.0.0.1:1")
@@ -184,6 +194,258 @@ class TreeViewTests(unittest.TestCase):
         with mock.patch.object(sys.stdin, "isatty", return_value=False):
             with T.Keys() as keys:
                 self.assertIsNone(keys.read())
+
+
+def leafnodes(*specs):
+    """(title, status, age_s) leaves under a root."""
+    out = [node("r", None, "root", "root", "running")]
+    for i, (title, status, age) in enumerate(specs):
+        out.append(node(f"n{i}", "r", title, "leaf", status, updated_at=iso(age)))
+    return out
+
+
+def gated(t, status=None, failure=None, green=1, total=3):
+    t["branches"][0]["gates"] = {"total": total, "green": green, "last_status": status,
+                                 "last_failure": failure}
+    return t
+
+
+def ask(t, question="should I go on?", secs=3600, branch="b0"):
+    t["waiting_on_owner"] = True
+    t["waiting"] = [{"decision_id": "d1", "question": question, "wait_secs": secs, "branch": branch,
+                     "node_id": "n0"}]
+    return t
+
+
+class AttentionTests(unittest.TestCase):
+    def lines(self, trees, nodes, cols=120, rows=60, jobs=None, ui=None):
+        return plain(T.render_trees(snap(trees, nodes), cols, rows, jobs, NOW, ui))
+
+    def test_attention_order_waiting_then_problem_then_rest(self):
+        ok = leafnodes(("a", "running", 30))
+        bad = leafnodes(("a", "failed", 30))
+        trees = [tree("calm", ago=10), tree("red", ago=20), tree("ask", ago=900)]
+        ask(trees[2])
+        text = "\n".join(self.lines(trees, {"calm": ok, "red": bad, "ask": ok}))
+        self.assertLess(text.index("▾ ask"), text.index("▾ red"))
+        self.assertLess(text.index("▾ red"), text.index("▾ calm"))
+
+    def test_stale_leaf_and_failing_gate_count_as_problems(self):
+        old = leafnodes(("a", "running", 50 * 60))
+        trees = [tree("calm", ago=10), tree("stale", ago=500), gated(tree("gate", ago=600), "red", "boom")]
+        text = "\n".join(self.lines(trees, {"calm": leafnodes(("a", "running", 30)), "stale": old,
+                                             "gate": leafnodes(("a", "running", 30))}))
+        self.assertLess(text.index("▾ stale"), text.index("▾ calm"))
+        self.assertLess(text.index("▾ gate"), text.index("▾ calm"))
+
+    def test_done_leaves_collapse_into_one_row_with_progress(self):
+        nodes = leafnodes(("d1", "done", 5), ("d2", "done", 5), ("d3", "done", 5), ("r1", "running", 5))
+        out = self.lines([tree("t1")], {"t1": nodes})
+        text = "\n".join(out)
+        self.assertRegex(text, r"▾ t1 +3/4")
+        self.assertRegex(text, r"└ ✓ 3 done")
+        self.assertNotIn("d1", text)
+        alldone = self.lines([tree("t2")], {"t2": leafnodes(("d1", "done", 5), ("d2", "done", 5))})
+        self.assertEqual([l for l in alldone if "done" in l], ["  └ ✓ 2 done"])
+
+    def test_done_orchestrator_subtree_collapses_but_open_one_stays(self):
+        nodes = [node("r", None, "root", "root", "running"),
+                 node("o", "r", "orch", "orchestrator", "running"),
+                 node("m", "o", "mid", "orchestrator", "done"),
+                 node("g", "m", "deep-done", "leaf", "done"),
+                 node("l", "o", "live", "leaf", "running")]
+        text = "\n".join(self.lines([tree("t1")], {"t1": nodes}))
+        self.assertIn("live", text)
+        self.assertNotIn("deep-done", text)
+        self.assertRegex(text, r"✓ 1 done")
+
+    def test_stale_colouring_thresholds_and_job_counts_as_activity(self):
+        nodes = leafnodes(("fresh", "running", 14 * 60), ("warm", "running", 15 * 60 + 30),
+                          ("cold", "running", 45 * 60 + 30))
+        raw = T.render_trees(snap([tree("t1")], {"t1": nodes}), 120, 40, None, NOW)
+        def line(name):
+            return [l for l in raw if name in l][0]
+        self.assertIn("14m", plain([line("fresh")])[0])
+        self.assertNotIn(W.YELLOW, line("fresh"))
+        self.assertIn(f"{W.YELLOW}15m", line("warm"))
+        self.assertIn(f"{W.RED}45m", line("cold"))
+        job = {"kind": "nextest", "phase": "test", "pct": 5, "elapsed": "1m", "failed": 0,
+               "agent": None, "session": None, "worktree": "t1-cold"}
+        raw = T.render_trees(snap([tree("t1")], {"t1": nodes}), 120, 40, [job], NOW)
+        self.assertNotIn(f"{W.RED}45m", line("cold"))
+
+    def test_age_falls_back_to_the_branch_timeline(self):
+        t = tree("t1")
+        t["branches"][0]["name"] = "a"
+        t["branches"][0]["timeline"] = [{"at": iso(120)}, {"at": iso(7200)}]
+        n = node("n0", "r", "a", "leaf", "running")
+        del n["updated_at"]
+        self.assertAlmostEqual(T.node_age(n, t, NOW), 120, delta=2)
+
+    def test_headers_align_across_trees(self):
+        trees = [tree("short", usd=1.5), ask(tree("a-much-longer-tree-name", usd=123.4))]
+        nodes = {"short": leafnodes(("a", "running", 5)), "a-much-longer-tree-name": leafnodes(("a", "running", 5))}
+        out = self.lines(trees, nodes)
+        heads = [l for l in out if l.startswith("▾")]
+        self.assertEqual(len(heads), 2)
+        short = [h for h in heads if "short" in h][0]
+        long_ = [h for h in heads if "longer" in h][0]
+        self.assertEqual(short.index("0/1"), long_.index("0/1"))
+        self.assertEqual(short.index("$1.50") + len("$1.50"), long_.index("$123.40") + len("$123.40"))
+
+    def test_gate_marker_red_or_dim_count(self):
+        bad = gated(tree("bad"), "red", "boom")
+        good = gated(tree("good"), "green")
+        nodes = {"bad": leafnodes(("a", "running", 5)), "good": leafnodes(("a", "running", 5))}
+        raw = T.render_trees(snap([bad, good], nodes), 120, 40, None, NOW)
+        self.assertIn(f"{W.RED}gate ✗ b0", "\n".join(raw))
+        self.assertIn(f"{W.DIM}gates 1/3", "\n".join(raw))
+        self.assertNotIn("gates", plain([l for l in raw if "bad" in l][0])[0].replace("gate ✗", ""))
+
+    def test_waiting_question_is_a_dim_truncated_line(self):
+        t = ask(tree("t1"), "word " * 80)
+        raw = T.render_trees(snap([t], {"t1": leafnodes(("a", "running", 5))}), 80, 40, None, NOW)
+        q = [l for l in raw if "?" in plain([l])[0]][0]
+        self.assertTrue(q.startswith(W.DIM))
+        self.assertTrue(plain([q])[0].startswith("  ? word"))
+        self.assertLessEqual(len(plain([q])[0]), 80)
+
+    def test_two_columns_at_200_cols_never_split_a_tree(self):
+        trees = [tree(f"t{i}", ago=i) for i in range(6)]
+        nodes = {t["id"]: leafnodes(("a", "running", 5), ("b", "running", 5), ("c", "running", 5))
+                 for t in trees}
+        out = self.lines(trees, nodes, cols=200, rows=10)
+        body = out[2:]
+        left_heads = [l for l in body if l.startswith("▾")]
+        self.assertEqual(len(left_heads), 2)  # 4 lines per tree, 8 rows: two per column
+        self.assertTrue(all(" │ " in l for l in body[:8]))
+        right_cells = [l.split(" │ ", 1)[1].strip() for l in body if " │ " in l]
+        self.assertTrue(any(c.startswith("▾ t") for c in right_cells))
+
+    def test_short_list_gets_a_broker_summary_at_200_cols(self):
+        job = {"kind": "nextest", "phase": "test", "pct": 5, "elapsed": "1m", "failed": 0,
+               "agent": None, "session": None, "worktree": "zzz"}
+        out = self.lines([tree("t1")], {"t1": NODES}, cols=200, jobs=[job])
+        self.assertTrue(any("BROKER  jobs 1" in l for l in out))
+
+
+class KeyStateTests(unittest.TestCase):
+    ORDER = ["a", "b", "c"]
+
+    def step(self, state, *keys):
+        for k in keys:
+            state = T.handle_key(state, k, self.ORDER)
+        return state
+
+    def test_selection_moves_and_clamps(self):
+        s = {"screen": "list", "sel": None}
+        self.assertEqual(self.step(s, None)["sel"], "a")
+        self.assertEqual(self.step(s, "down", "j")["sel"], "c")
+        self.assertEqual(self.step(s, "down", "down", "down", "down")["sel"], "c")
+        self.assertEqual(self.step(s, "down", "up", "up", "k")["sel"], "a")
+
+    def test_enter_opens_and_esc_or_backspace_returns(self):
+        s = self.step({"screen": "list", "sel": None}, "down", "enter")
+        self.assertEqual(s, {"screen": "detail", "sel": "b"})
+        self.assertEqual(self.step(s, "down")["sel"], "b")  # arrows do nothing in detail
+        self.assertEqual(self.step(s, "esc"), {"screen": "list", "sel": "b"})
+        self.assertEqual(self.step(s, "backspace"), {"screen": "list", "sel": "b"})
+
+    def test_selection_survives_a_reorder_by_id_and_a_vanished_tree_resets(self):
+        s = T.handle_key({"screen": "list", "sel": "c"}, None, ["c", "a", "b"])
+        self.assertEqual(s["sel"], "c")
+        s = T.handle_key({"screen": "list", "sel": "gone"}, None, ["a"])
+        self.assertEqual(s["sel"], "a")
+
+    def test_enter_with_nothing_to_select_stays_on_the_list(self):
+        self.assertEqual(T.handle_key({"screen": "list", "sel": None}, "enter", []),
+                         {"screen": "list", "sel": None})
+
+    def test_decode_windows_and_posix_arrows(self):
+        feed = lambda *c: iter(c).__next__  # noqa: E731
+        self.assertEqual(T.decode_key("\xe0", feed("H"), sequences=False), "up")
+        self.assertEqual(T.decode_key("\x00", feed("P"), sequences=False), "down")
+        self.assertEqual(T.decode_key("\x1b", feed("[", "A")), "up")
+        self.assertEqual(T.decode_key("\x1b", feed("[", "B")), "down")
+        self.assertEqual(T.decode_key("\x1b", lambda: None), "esc")
+        self.assertEqual(T.decode_key("\x1b", lambda: None, sequences=False), "esc")
+        self.assertEqual(T.decode_key("\r", lambda: None), "enter")
+        self.assertEqual(T.decode_key("\x08", lambda: None), "backspace")
+        self.assertEqual(T.decode_key("J", lambda: None), "j")
+
+    def test_selected_header_is_marked(self):
+        t = [tree("t1"), tree("t2", ago=500)]
+        nodes = {"t1": leafnodes(("a", "running", 5)), "t2": leafnodes(("a", "running", 5))}
+        out = plain(T.render_trees(snap(t, nodes), 120, 40, None, NOW, {"screen": "list", "sel": "t2"}))
+        self.assertTrue([l for l in out if "t2" in l][0].startswith("›"))
+        self.assertTrue([l for l in out if "t1" in l][0].startswith("▾"))
+
+
+class DetailTests(unittest.TestCase):
+    def setUp(self):
+        self.t = ask(gated(tree("t1", branches=("building", "parked"), ago=3 * 3600 + 30), "red",
+                           "the gate failed: " + "x" * 400), "A long question " * 12, secs=7200)
+        self.nodes = [node("r", None, "root", "root", "running"),
+                      node("o", "r", "orch", "orchestrator", "running", summary="orch summary"),
+                      node("m", "o", "mid", "orchestrator", "running"),
+                      node("d3", "m", "deep-leaf", "leaf", "running", summary="deep summary",
+                           budget_tokens=100, context_peak=50, updated_at=iso(50 * 60 + 30)),
+                      node("done", "r", "finished-leaf", "leaf", "done", summary="all good")]
+
+    def render(self, rows=60, cols=120, detail=True):
+        s = snap([self.t], {"t1": []})
+        s["detail"] = {"id": "t1", "nodes": self.nodes, "goal": "Ship it " * 40} if detail else None
+        return plain(T.render_trees(s, cols, rows, None, NOW, {"screen": "detail", "sel": "t1"}))
+
+    def test_sections_questions_branches_and_full_depth_nodes(self):
+        out = self.render()
+        text = "\n".join(out)
+        self.assertIn("[Esc] back", out[0])
+        self.assertIn("$1.00", text)
+        self.assertIn("created 3h00 ago", text)
+        self.assertLessEqual(len([l for l in out if l.strip().startswith(("Ship", "it"))]), 3)
+        self.assertIn("WAITING ON YOU (1)", text)
+        self.assertIn(" ".join(["A long question"] * 12).strip(), " ".join(text.split()))
+        self.assertRegex(text, r"b0 +building +gates 1/3 +✗ the gate failed: x+…")
+        self.assertRegex(text, r"b1 +parked")
+        self.assertRegex(text, r"└ ● orch +orch +running")
+        self.assertRegex(text, r"deep-leaf +running +50m +ctx 50%")
+        self.assertRegex(text, r"finished-leaf +done")
+        self.assertIn("deep summary", text)
+        self.assertIn("all good", text)
+        self.assertTrue(all(len(l) <= 120 for l in out))
+
+    def test_failure_is_one_red_line(self):
+        raw = T.render_trees(dict(snap([self.t], {}), detail={"id": "t1", "nodes": self.nodes}), 120, 60,
+                             None, NOW, {"screen": "detail", "sel": "t1"})
+        fail = [l for l in raw if "the gate failed" in l]
+        self.assertEqual(len(fail), 1)
+        self.assertIn(W.RED, fail[0])
+
+    def test_summaries_drop_first_when_the_screen_is_short(self):
+        full = self.render(rows=60)
+        short = self.render(rows=len(full) - 1)
+        self.assertFalse(any("deep summary" in l for l in short))
+        self.assertTrue(any("deep-leaf" in l for l in short))
+        self.assertLessEqual(len(short), len(full) - 1)
+
+    def test_falls_back_to_brief_nodes_before_the_detail_poll_lands(self):
+        s = snap([self.t], {"t1": self.nodes})
+        out = plain(T.render_trees(s, 120, 60, None, NOW, {"screen": "detail", "sel": "t1"}))
+        self.assertTrue(any("deep-leaf" in l for l in out))
+
+    def test_poller_fetches_the_full_view_of_the_selected_tree_only(self):
+        client = mock.Mock(url="u")
+        client.get.side_effect = lambda path, timeout=1.0: (
+            {"root_node_id": "r"} if path == "/trees/t1" else {"nodes": self.nodes, "goal": "g"})
+        p = T.Poller(client)
+        p.poll_detail()
+        self.assertIsNone(p.snapshot()["detail"])
+        client.get.assert_not_called()
+        p.select("t1")
+        p.poll_detail()
+        self.assertEqual(p.snapshot()["detail"]["goal"], "g")
+        client.get.assert_any_call("/nodes/tree/r?view=full", T.NODES_TIMEOUT)
 
 
 if __name__ == "__main__":

@@ -1170,6 +1170,7 @@ def main() -> int:
     poller = tree_view.Poller()
     poller.start()
     screen = "broker"
+    ui = {"screen": "list", "sel": None}  # the trees screen: the list, or one tree in detail
     # Alternate screen (no scrollback to push frames into, as htop and less do), cursor
     # hidden, line wrap off so a long line costs one row; each frame is drawn over the last
     # from the top-left instead of clearing the screen, which is what made the VS Code
@@ -1181,7 +1182,10 @@ def main() -> int:
                 size = shutil.get_terminal_size((120, 40))
                 rows = max(5, size.lines)
                 if screen == "trees":
-                    out = tree_view.render_trees(poller.snapshot(), size.columns, rows, held_jobs())
+                    snap, jobs = poller.snapshot(), held_jobs()
+                    ui = tree_view.handle_key(ui, None, tree_view.selectable_ids(snap, jobs))
+                    poller.select(ui["sel"] if ui["screen"] == "detail" else None)
+                    out = tree_view.render_trees(snap, size.columns, rows, jobs, ui=ui)
                 else:
                     out = [tree_view.tabs("broker")] + render(primed, size.columns, rows - 1)
                     prune_primed(primed)
@@ -1192,6 +1196,10 @@ def main() -> int:
                     return 0
                 if key in ("t", "b"):
                     screen = "trees" if key == "t" else "broker"
+                    ui = {"screen": "list", "sel": ui["sel"]}
+                elif screen == "trees" and key:
+                    snap = poller.snapshot()
+                    ui = tree_view.handle_key(ui, key, tree_view.selectable_ids(snap, held_jobs()))
     except KeyboardInterrupt:
         return 0
     finally:
