@@ -18,6 +18,8 @@ mod changed;
 mod compute;
 mod discard;
 mod executor;
+#[cfg(any(test, feature = "testkit"))]
+mod fixture;
 mod ops;
 mod publish;
 mod repo;
@@ -53,6 +55,8 @@ pub mod testkit {
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    pub use super::fixture::{RepoSpec, committed_repo, spawn_count};
 
     pub fn git_ok(dir: &Path, args: &[&OsStr]) -> bool {
         Command::new("git")
@@ -97,40 +101,16 @@ pub mod testkit {
     /// `pub` for `runs.rs`, which needs a real repository to test the approval path against —
     /// the same reason `space_free_tempdir` above is.
     pub fn initialize_repo(repo: &Path) {
-        std::fs::create_dir_all(repo).expect("create repository directory");
-        assert!(git_ok(repo, &[OsStr::new("init")]));
-        assert!(git_ok(
+        // `autocrlf_false` is not optional here: tests assert a checked-out file's bytes, and
+        // `core.autocrlf` is `true` from the system config on a default Windows install, so a byte
+        // comparison would fail. The branch stays the machine's `init.defaultBranch`, as before.
+        committed_repo(
             repo,
-            &[
-                OsStr::new("config"),
-                OsStr::new("user.email"),
-                OsStr::new("test@x")
-            ]
-        ));
-        assert!(git_ok(
-            repo,
-            &[
-                OsStr::new("config"),
-                OsStr::new("user.name"),
-                OsStr::new("test")
-            ]
-        ));
-        // Not optional: tests assert a checked-out file's bytes, and `core.autocrlf` is `true` from
-        // the system config on a default Windows install, so a byte comparison would fail.
-        assert!(git_ok(
-            repo,
-            &[
-                OsStr::new("config"),
-                OsStr::new("core.autocrlf"),
-                OsStr::new("false")
-            ]
-        ));
-        std::fs::write(repo.join("seed.txt"), "seed\n").expect("write seed file");
-        assert!(git_ok(repo, &[OsStr::new("add"), OsStr::new("-A")]));
-        assert!(git_ok(
-            repo,
-            &[OsStr::new("commit"), OsStr::new("-m"), OsStr::new("seed")]
-        ));
+            &RepoSpec {
+                branch: None,
+                autocrlf_false: true,
+            },
+        );
     }
 
     pub fn init_contained_repo(prefix: &str) -> (tempfile::TempDir, PathBuf) {
@@ -143,11 +123,15 @@ pub mod testkit {
     /// `master` with a `feat/x` that touched one file, and back on `master`. Every test in this task
     /// starts here.
     pub fn repo_with_a_branch_to_merge(prefix: &str) -> (tempfile::TempDir, PathBuf) {
-        let (container, repo) = init_contained_repo(prefix);
-        assert!(git_ok(
+        let container = space_free_tempdir(prefix);
+        let repo = container.path().join("repo");
+        committed_repo(
             &repo,
-            &[OsStr::new("branch"), OsStr::new("-M"), OsStr::new("master")]
-        ));
+            &RepoSpec {
+                branch: Some("master"),
+                autocrlf_false: true,
+            },
+        );
         assert!(git_ok(
             &repo,
             &[

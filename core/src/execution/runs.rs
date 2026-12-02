@@ -812,30 +812,16 @@ pub mod tests {
     }
 
     fn initialize_repo(repo: &FsPath) {
-        std::fs::create_dir_all(repo).expect("create repository directory");
-        assert!(git_ok(repo, &[OsStr::new("init")]));
-        assert!(git_ok(
+        // Same repository as before (machine default branch, no autocrlf pin), in three spawns
+        // instead of six. Tests below that name `master` rely on that default, so `branch` stays
+        // `None`.
+        crate::execution::git_exec::testkit::committed_repo(
             repo,
-            &[
-                OsStr::new("config"),
-                OsStr::new("user.email"),
-                OsStr::new("test@x"),
-            ],
-        ));
-        assert!(git_ok(
-            repo,
-            &[
-                OsStr::new("config"),
-                OsStr::new("user.name"),
-                OsStr::new("test"),
-            ],
-        ));
-        std::fs::write(repo.join("seed.txt"), "seed\n").expect("write seed file");
-        assert!(git_ok(repo, &[OsStr::new("add"), OsStr::new("-A")]));
-        assert!(git_ok(
-            repo,
-            &[OsStr::new("commit"), OsStr::new("-m"), OsStr::new("seed"),],
-        ));
+            &crate::execution::git_exec::testkit::RepoSpec {
+                branch: None,
+                autocrlf_false: false,
+            },
+        );
     }
 
     pub fn init_contained_repo(prefix: &str) -> (tempfile::TempDir, PathBuf) {
