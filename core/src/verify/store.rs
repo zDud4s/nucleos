@@ -388,6 +388,21 @@ pub const NOT_RERUN_MARK: &str = "[not re-run:";
 /// How long an empty "nothing changed" request keeps answering the same caller's repeats.
 pub const NOTHING_CHANGED_WINDOW_SECS: i64 = 600;
 
+/// The lines `scripts/gates.sh` writes under `gates FAILED:` when the checkout was not set up; the
+/// last one comes from the copies of the script on older branches. `frontend build failed` is not
+/// here: it can be a real error in the code.
+const ENVIRONMENT_FAILURE_LINES: [&str; 3] = [
+    "  shell: deps not installed",
+    "  site: deps not installed",
+    "  shell/src-tauri: frontend not built",
+];
+
+/// Whole lines only: test output may quote the words. `lines` also takes the CR of a CRLF.
+fn environment_failure(tail: &str) -> bool {
+    tail.lines()
+        .any(|line| ENVIRONMENT_FAILURE_LINES.contains(&line))
+}
+
 /// A finished `verify_runs` row at the same worktree and fingerprint as a unit about to be queued.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PriorRun {
@@ -404,7 +419,10 @@ pub struct PriorRun {
 /// existed, a `failed` row with the broker's exit 75/76 and its `heavy:` line: unmeasured, not red.
 /// A `failed` row whose tail is a compiler process dying without a diagnostic
 /// (`tree_job::infrastructure_failure`) is skipped too, as are the `[not re-run:` copies of one:
-/// replaying it would keep the gate's back-off from ever measuring again.
+/// replaying it would keep the gate's back-off from ever measuring again. So is a `failed` row, and
+/// its copies, whose tail holds an environment-setup line of the gate's failure summary
+/// ([`ENVIRONMENT_FAILURE_LINES`]): the fingerprint does not cover installed dependencies or built
+/// frontends, so only running the unit again can tell whether they are there now.
 pub async fn prior_run(
     pool: &SqlitePool,
     worktree: &str,
@@ -440,12 +458,11 @@ pub async fn prior_run(
             exit_code: row.try_get("exit_code")?,
             output_tail: row.try_get("output_tail")?,
         };
-        let infra = found.status == verify_runs::STATUS_FAILED
-            && found
-                .output_tail
-                .as_deref()
-                .is_some_and(|tail| infrastructure_failure(tail).is_some());
-        if !infra {
+        let unmeasured = found.status == verify_runs::STATUS_FAILED
+            && found.output_tail.as_deref().is_some_and(|tail| {
+                infrastructure_failure(tail).is_some() || environment_failure(tail)
+            });
+        if !unmeasured {
             return Ok(Some(found));
         }
     }
@@ -1193,6 +1210,45 @@ mod tests {
             .unwrap();
         assert!(copied.starts_with(NOT_RERUN_MARK), "{copied}");
         assert_eq!(prior(&pool, "/w/a", None).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_environment_setup_red_and_its_not_rerun_copy_are_never_replayed() {
+        let tails = [
+            "shell/node_modules missing\n\ngates FAILED:\n  shell: deps not installed\n",
+            "gates FAILED:\n  site: deps not installed\n",
+            "shell/dist missing\r\n\r\ngates FAILED:\r\n  shell/src-tauri: frontend not built\r\n",
+        ];
+        for tail in tails {
+            let pool = test_pool().await;
+            let id = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+            assert_eq!(prior(&pool, "/w/a", None).await, None, "{tail}");
+
+            let replayed = PriorRun {
+                id,
+                status: verify_runs::STATUS_FAILED.into(),
+                exit_code: Some(1),
+                output_tail: Some(tail.into()),
+            };
+            let args = argv(&["run-tests", "core"]);
+            record_prior_skip(
+                &pool, "alpha", "/w/a", "own", 9, None, "test", &args, "fp1:a", &replayed,
+            )
+            .await
+            .unwrap();
+            assert_eq!(prior(&pool, "/w/a", None).await, None, "copy of {tail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_red_that_only_quotes_an_environment_line_is_still_replayed() {
+        let pool = test_pool().await;
+        let tail = "assertion failed: \"  shell: deps not installed\"\n\
+                    note:   site: deps not installed\n\
+                    shell/src-tauri: frontend not built\n\
+                    gates FAILED:\n  shell/src-tauri: frontend build failed\n";
+        let red = finished(&pool, "/w/a", None, verify_runs::STATUS_FAILED, Some(tail)).await;
+        assert_eq!(prior(&pool, "/w/a", None).await.unwrap().id, red);
     }
 
     #[tokio::test]
