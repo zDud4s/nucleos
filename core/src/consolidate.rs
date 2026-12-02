@@ -2903,8 +2903,13 @@ Finished in 3.2s\n";
         let pool = test_pool().await;
         let k = insert_raw_area_trial(&pool, "coding", "2026-06-01T00:00:00+00:00").await;
         let report = run_pass(&pool, at(1)).await.unwrap();
-        assert_eq!(report.expired, 1);
-        assert_eq!(status_of(&pool, k).await, "expired");
+        // Expiry by age is an effect of the exam, so it follows the exam's switch.
+        let (expired, status) = match crate::area::exam::exam_promotion() {
+            crate::area::exam::ExamPromotion::Active => (1, "expired"),
+            crate::area::exam::ExamPromotion::Suspended => (0, "active"),
+        };
+        assert_eq!(report.expired, expired);
+        assert_eq!(status_of(&pool, k).await, status);
     }
 
     #[tokio::test]
