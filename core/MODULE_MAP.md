@@ -79,6 +79,7 @@ the contract, not a snapshot.
 | `area/exam/tests/launch_config.rs` | The two conditions of a pair run on one recorded engine/model/effort/tool configuration, with no machine knowledge, and the result rows carry that audit. |
 | `area/exam/tests/recurrence.rs` | Demotion of an area row by real use: the target failure recurring in runs that showed it. |
 | `area/exam/tests/rounds.rs` | One exam round: subject choice, which tasks, what each condition carries. |
+| `area/exam/tests/suspension.rs` | The exam-promotion switch: suspended keeps status and results, active promotes, and the revalidation backfill. |
 | `area/exam/tests/tasks.rs` | The task bank: key validation, scoring and the coding harness. |
 | `area/exam/tests/validity.rs` | Exam result validity: old rows kept but ignored by every reader, causal task restoration, the migration flow, and the suspended automatic effects. |
 | `area/exam/tests/verdicts.rs` | The verdict over rounds, `run_due`, and the retirement of tasks that do not discriminate. |

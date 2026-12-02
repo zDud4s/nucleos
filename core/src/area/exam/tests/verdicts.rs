@@ -2,7 +2,10 @@
 
 use super::*;
 
-async fn setup_n_trial_rows_with_tasks(rows: usize, tasks: usize) -> (sqlx::SqlitePool, Vec<i64>) {
+pub(super) async fn setup_n_trial_rows_with_tasks(
+    rows: usize,
+    tasks: usize,
+) -> (sqlx::SqlitePool, Vec<i64>) {
     let pool = crate::testdb::fresh_pool().await;
     seed_agent(&pool, "subject", Some("research"), "package").await;
     seed_research_tasks(&pool, tasks).await;
