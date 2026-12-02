@@ -1,0 +1,2 @@
+-- STRAY: created by mistake, to be deleted (see the node handoff, Pending deletions). The real 0375 is
+-- 0375_backfill_markers.sql. This file must not exist when the migrations are built.
