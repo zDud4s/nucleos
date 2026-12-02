@@ -770,13 +770,27 @@ def waiting_row(tree: dict, cells: dict[str, str], widths: dict[str, int], selec
     return f"{prefix}  {hw.DIM}{trunc(reason, room)}{tail}{hw.RESET}"
 
 
-def totals_line(running: int, waiting: int, questions: int, finished: int) -> str:
-    """`TREES  6 running · 30 waiting on you · 2 finished`, over every tree the daemon reports."""
+def totals_line(running: int, also: int, waiting: int, finished: int, questions: int) -> str:
+    """`TREES 840  ·  13 running (8 also waiting on you)  ·  101 only waiting on you  ·  719 finished
+    ·  209 open questions`. The three tree counts add up to the total."""
     hw = _hw()
-    ask = f"{waiting} waiting on you" + (f" ({questions} questions)" if questions != waiting else "")
-    dot = f" {hw.DIM}·{hw.RESET} "
-    return (f"{hw.BOLD}TREES{hw.RESET}  {hw.CYAN}{running} running{hw.RESET}{dot}"
-            f"{hw.YELLOW if waiting else hw.DIM}{ask}{hw.RESET}{dot}{hw.DIM}{finished} finished{hw.RESET}")
+    total = running + waiting + finished
+    run = f"{running} running" + (f" ({also} also waiting on you)" if also else "")
+    dot = f"  {hw.DIM}·{hw.RESET}  "
+    return (f"{hw.BOLD}TREES {total}{hw.RESET}{dot}{hw.CYAN}{run}{hw.RESET}{dot}"
+            f"{hw.YELLOW if waiting else hw.DIM}{waiting} only waiting on you{hw.RESET}{dot}"
+            f"{hw.DIM}{finished} finished{hw.RESET}{dot}"
+            f"{hw.YELLOW if questions else hw.DIM}{questions} open questions{hw.RESET}")
+
+
+def hidden_note(kinds: list[str], weights: list[int], tail: str) -> str:
+    """`… 101 waiting · 719 finished below`: what a scroll cut hides, by kind."""
+    count: dict[str, int] = {}
+    for k, w in zip(kinds, weights):
+        if w:
+            count[k] = count.get(k, 0) + w
+    parts = [f"{count[k]} {k}" for k in ("running", "waiting", "finished") if count.get(k)]
+    return "… " + " · ".join(parts) + " " + tail
 
 
 def tabs(active: str) -> str:
@@ -818,7 +832,7 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
         sec, running, queue, both = list_groups(snap, jobs, now)
         waiting = sec["waiting"]
         questions = sum(len(t.get("waiting") or []) or 1 for t in waiting)
-        out.append(totals_line(len(sec["running"]), len(waiting), questions, sec["finished_all"]))
+        out.append(totals_line(len(running), both, len(queue), sec["finished_all"], questions))
         node_map = snap.get("nodes", {})
         widths = head_widths([head_cells(t, node_map.get(t["id"], [])) for t in running])
         wcells = {t["id"]: waiting_cells(t) for t in queue}
@@ -828,23 +842,27 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
         wide = cols >= WIDE_COLS
         sel = ui.get("sel")
 
+        pk: list[str] = []  # the kind of each pinned / scrolling line, for the scroll notes
+        rk: list[str] = []
+
         def build(width: int):
             """(pinned, rest): lines as (text, weight in trees, tree id of a selectable head), the
             running trees first and always whole, then the part that scrolls."""
             pinned, rest = [], []
+            pk.clear()
+            rk.clear()
             for i, t in enumerate(running):
                 lines = tree_block(t, node_map.get(t["id"], []), jobs, now, widths, width, t["id"] == sel)
                 if i == 0:
                     pinned.append((f"{hw.BOLD}RUNNING ({len(running)}){hw.RESET}", 0, None))
                 pinned += [(l, 1 if j == 0 else 0, t["id"] if j == 0 else None) for j, l in enumerate(lines)]
-            if waiting:
-                title = f"{hw.BOLD}WAITING ON YOU ({len(waiting)}){hw.RESET}"
-                if both:
-                    title += f" {hw.DIM}(+{both} shown above){hw.RESET}"
-                rest.append((title, 0, None))
+                pk.extend(["running"] * (len(pinned) - len(pk)))
+            if queue:
+                rest.append((f"{hw.BOLD}WAITING ON YOU ({len(queue)}){hw.RESET}", 0, None))
                 rest.append((f"{hw.DIM}{reason_tally(waiting)}{hw.RESET}", 0, None))
                 for t in queue:
                     rest.append((waiting_row(t, wcells[t["id"]], wwidths, t["id"] == sel, width), 1, t["id"]))
+                rk.extend(["waiting"] * len(rest))
             if sec["finished_all"]:
                 fin = sec["finished"]
                 older = sec["finished_all"] - len(fin)
@@ -852,6 +870,7 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
                 rest += [(finished_line(t), 1, None) for t in fin]
                 if older:
                     rest.append((f"{hw.DIM}  +{older} older{hw.RESET}", older, None))
+                rk.extend(["finished"] * (len(rest) - len(rk)))
             return pinned, rest
 
         body: list[str] = []
@@ -875,6 +894,7 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
                 pinned, rest = build(cols)
             if len(pinned) > avail - 4:  # no room to pin the running trees: everything scrolls
                 pinned, rest = [], pinned + rest
+                rk[:] = pk + rk
             body = [l for l, _, _ in pinned]
             room = avail - len(pinned)
             if len(rest) <= room:
@@ -898,13 +918,14 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
                     h = room - 1
                     top = max(0, len(rest) - h)
                 ui["top"], ui["page"] = top, h
-                above = sum(w for _, w, _ in rest[:top])
-                below = sum(w for _, w, _ in rest[top + h:])
-                if above:
-                    body.append(f"{hw.DIM}… {above} above{hw.RESET}")
+                wts = [w for _, w, _ in rest]
+                above = hidden_note(rk[:top], wts[:top], "above")
+                below = hidden_note(rk[top + h:], wts[top + h:], "below")
+                if above != "…  above":
+                    body.append(f"{hw.DIM}{above}{hw.RESET}")
                 body += [l for l, _, _ in rest[top:top + h]]
-                if below:
-                    body.append(f"{hw.DIM}… {below} more below{hw.RESET}")
+                if below != "…  below":
+                    body.append(f"{hw.DIM}{below}{hw.RESET}")
         out += body
     if len(out) > rows:
         out = out[:rows - 1] + [f"{hw.YELLOW}… {len(out) - rows + 1} more lines: enlarge the terminal{hw.RESET}"]

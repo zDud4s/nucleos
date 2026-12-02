@@ -76,8 +76,9 @@ class TreeViewTests(unittest.TestCase):
         out = self.render(snap([tree("t1", waiting=2, usd=4.1)], {"t1": NODES}))
         text = "\n".join(out)
         self.assertIn("[b] broker   [t] trees", out[0])
-        self.assertRegex(text, r"TREES +0 running · 1 waiting on you \(2 questions\) · 0 finished")
-        self.assertIn("WAITING ON YOU (1)", text)
+        self.assertRegex(text, r"TREES 1 +· +1 running \(1 also waiting on you\) +· +0 only waiting on you +· +0 finished +· +2 open questions")
+        self.assertIn("RUNNING (1)", text)
+        self.assertNotIn("WAITING ON YOU", text)
         self.assertRegex(text, r"▾ t1 +1/3 +\$4\.10")
         self.assertRegex(text, r"├ ● topicos-api +running +\d+s")
         self.assertRegex(text, r"├ ○ topicos-docs +planned")
@@ -117,9 +118,9 @@ class TreeViewTests(unittest.TestCase):
 
     def test_waiting_tag_is_yellow_and_absent_when_not_waiting(self):
         raw = "\n".join(T.render_trees(snap([tree("t1", waiting=1)], {"t1": NODES}), 120, 40, None, NOW))
-        self.assertIn(f"{W.YELLOW}1 waiting on you", raw)
+        self.assertIn(f"{W.YELLOW}1 open questions", raw)
         out = "\n".join(self.render(snap([tree("t1")], {"t1": NODES})))
-        self.assertIn("0 waiting on you", out)
+        self.assertIn("0 open questions", out)
         self.assertNotIn("WAITING ON YOU", out)
 
     def test_unreachable_daemon_is_one_dim_line(self):
@@ -135,7 +136,7 @@ class TreeViewTests(unittest.TestCase):
                  tree("live", ago=10)]
         out = self.render(snap(trees, {"live": NODES}))
         text = "\n".join(out)
-        self.assertRegex(text, r"TREES +1 running · 1 waiting on you \(3 questions\) · 2 finished")
+        self.assertRegex(text, r"TREES 4 +· +1 running +· +1 only waiting on you +· +2 finished +· +3 open questions")
         self.assertLess(text.index("▾ live"), text.index("▸ fin"))
         self.assertRegex(text, r"▸ fin +finished +\$2\.50")
         self.assertNotIn("▸ old", text)
@@ -151,7 +152,7 @@ class TreeViewTests(unittest.TestCase):
         many = [tree(f"t{i}") for i in range(30)]
         out = self.render(snap(many), cols=30, rows=10)
         self.assertEqual(len(out), 10)
-        self.assertRegex(out[-1], r"… \d+ more below")
+        self.assertRegex(out[-1], r"… \d+ running below")
         self.assertTrue(all(len(l) <= 30 for l in out))
 
     def test_job_matches_leaf_by_agent_or_worktree_name(self):
@@ -349,7 +350,7 @@ class AttentionTests(unittest.TestCase):
         out = self.lines(trees, nodes, cols=200, rows=12)
         self.assertEqual(len(out), 12)
         self.assertFalse(any(" │ " in l for l in out))
-        self.assertRegex(out[-1], r"… \d+ more below")
+        self.assertRegex(out[-1], r"… \d+ running below")
 
     def test_short_list_gets_a_broker_summary_at_200_cols(self):
         job = {"kind": "nextest", "phase": "test", "pct": 5, "elapsed": "1m", "failed": 0,
@@ -513,7 +514,7 @@ class WaitingTreeTests(unittest.TestCase):
     def test_parked_only_tree_with_a_decision_is_shown_and_counted(self):
         out = "\n".join(self.lines([self.parked("p1"), tree("run", ago=5), tree("fin", state="finished",
                                     branches=("merged",), ago=60)], {"run": NODES}))
-        self.assertRegex(out, r"TREES +1 running · 1 waiting on you · 1 finished")
+        self.assertRegex(out, r"TREES 3 +· +1 running +· +1 only waiting on you +· +1 finished +· +1 open questions")
         self.assertIn("WAITING ON YOU (1)", out)
         self.assertRegex(out, r"\? p1 .*parked >24h: keep or drop\?")
         self.assertLess(out.index("RUNNING (1)"), out.index("WAITING ON YOU"))
@@ -529,18 +530,44 @@ class WaitingTreeTests(unittest.TestCase):
         out = "\n".join(self.lines([ask(tree("both")), tree("run"), self.parked("p1")],
                                   {"both": NODES, "run": NODES}))
         self.assertIn("RUNNING (2)", out)
-        self.assertIn("WAITING ON YOU (2) (+1 shown above)", out)
+        self.assertIn("WAITING ON YOU (1)", out)
+        self.assertNotIn("shown above", out)
+        self.assertRegex(out, r"TREES 3 +· +2 running \(1 also waiting on you\) +· +1 only waiting on you +· +0 finished")
         self.assertEqual(out.count("both"), 1)
         self.assertIn("  ? b0: ", out)
 
     def test_totals_cover_every_tree_even_those_cut_by_rows(self):
         trees = [self.parked(f"p{i}") for i in range(20)] + [tree("run")]
         out = self.lines(trees, rows=12)
-        self.assertRegex(out[1], r"1 running · 20 waiting on you · 0 finished")
-        self.assertRegex(out[-1], r"… \d+ more below")
+        self.assertRegex(out[1], r"TREES 21 +· +1 running +· +20 only waiting on you +· +0 finished")
+        self.assertRegex(out[-1], r"… \d+ waiting below")
         self.assertEqual(len(out), 12)
         shown = len([l for l in out if l.startswith("? ")])
-        self.assertEqual(int(re.search(r"… (\d+) more", out[-1]).group(1)), 20 - shown)
+        self.assertEqual(int(re.search(r"… (\d+) waiting", out[-1]).group(1)), 20 - shown)
+
+    def test_header_counts_add_up_and_agree_with_sections(self):
+        trees = ([self.parked(f"p{i}", waitq("a"), waitq("b")) for i in range(4)]
+                 + [ask(tree("both")), tree("run")]
+                 + [tree(f"f{i}", state="finished", branches=("merged",), ago=3600 * 10 + i) for i in range(7)])
+        out = "\n".join(self.lines(trees, {"both": NODES, "run": NODES}, rows=80))
+        m = re.search(r"TREES (\d+) +· +(\d+) running \((\d+) also waiting on you\) +· +(\d+) only waiting on you"
+                      r" +· +(\d+) finished +· +(\d+) open questions", out)
+        total, a, k, w, f, q = map(int, m.groups())
+        self.assertEqual(a + w + f, total)
+        self.assertEqual(total, len(trees))
+        self.assertEqual((a, k, w, f, q), (2, 1, 4, 7, 9))
+        self.assertIn(f"RUNNING ({a})", out)
+        self.assertIn(f"WAITING ON YOU ({w})", out)
+        self.assertIn(f"FINISHED ({f})", out)
+        rows_ = out.split("\n")
+        tally = rows_[next(n for n, l in enumerate(rows_) if "WAITING ON YOU" in l) + 1]
+        self.assertEqual(sum(int(n) for n in re.findall(r"(\d+)(?: ·|$)", tally.strip())), q)
+
+    def test_scroll_notes_name_what_is_hidden(self):
+        trees = ([self.parked(f"p{i:02}", waitq("a", secs=5000 + i)) for i in range(30)]
+                 + [tree(f"f{i}", state="finished", branches=("merged",), ago=60 + i) for i in range(10)])
+        out = self.lines(trees, rows=14)
+        self.assertRegex(out[-1], r"^… \d+ waiting · \d+ finished below$")
 
     def test_classified_reasons(self):
         c = lambda q: T.classify_question(q)[1]  # noqa: E731
@@ -611,7 +638,7 @@ class WaitingTreeTests(unittest.TestCase):
         self.assertEqual(len(out), 50)
         self.assertEqual(len([l for l in out if l.startswith("▾ run")]), 5)
         self.assertIn("RUNNING (5)", "\n".join(out))
-        self.assertTrue(out[-1].startswith("… ") and "more below" in out[-1])
+        self.assertRegex(out[-1], r"^… \d+ waiting below$")
         self.assertEqual([l for l in out if l.startswith("? ")][0][:6], "? p199")  # oldest wait first
 
     def test_scrolling_keeps_the_selection_drawn(self):
