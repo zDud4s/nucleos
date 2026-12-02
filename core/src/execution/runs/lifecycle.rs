@@ -537,6 +537,56 @@ pub(super) async fn prune_transcripts_in_batches(
     now: chrono::DateTime<chrono::Utc>,
     batch: u64,
 ) -> sqlx::Result<(PrunedTranscripts, u64)> {
+    prune_scope_in_batches(pool, retain_days, now, batch, &[]).await
+}
+
+/// The default window of the shorter pass over the modes that produce the bulk (see
+/// [`BULK_MODES`]). Measured on a 5.8 GiB live database:`runs.stdout` of
+/// worktree and shadow runs was 1.48 of the 1.50 GB of stdout, and `run_events` payload 1.6 GB,
+/// against 2 KB for assistant runs and 2 MB for `real` ones. Nothing reads those transcripts after
+/// the run's gate and landing (minutes), so a week keeps every use of them at half the footprint.
+pub const DEFAULT_BULK_TRANSCRIPT_RETENTION_DAYS: i64 = 7;
+
+/// The run modes whose transcript is bulk nobody rebuilds a conversation from. Assistant turns
+/// (their `stdout` is the chat's reply) and `real`/unset modes keep the general window.
+pub(super) const BULK_MODES: &[&str] = &["worktree", "shadow"];
+
+/// The shorter window, overridable like [`transcript_retention_days`]. Never longer than the
+/// general window: an operator who shortens that one shortens this one too.
+pub(super) fn bulk_transcript_retention_days() -> i64 {
+    let bulk = std::env::var("NUCLEOS_BULK_TRANSCRIPT_RETENTION_DAYS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_BULK_TRANSCRIPT_RETENTION_DAYS);
+    let general = transcript_retention_days();
+    if bulk > 0 && general > 0 {
+        bulk.min(general)
+    } else {
+        // A non-positive value disables its pass; the general one is never overridden by it.
+        bulk
+    }
+}
+
+/// [`prune_transcripts`] for the [`BULK_MODES`] only, on its own window. Same rules otherwise:
+/// terminal runs only, batched, the row and its metadata kept.
+pub async fn prune_bulk_transcripts(
+    pool: &sqlx::SqlitePool,
+    retain_days: i64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> sqlx::Result<PrunedTranscripts> {
+    prune_scope_in_batches(pool, retain_days, now, PRUNE_BATCH, BULK_MODES)
+        .await
+        .map(|(pruned, _)| pruned)
+}
+
+/// The shared body. `modes` empty means every mode; otherwise only runs of those modes.
+pub(super) async fn prune_scope_in_batches(
+    pool: &sqlx::SqlitePool,
+    retain_days: i64,
+    now: chrono::DateTime<chrono::Utc>,
+    batch: u64,
+    modes: &[&str],
+) -> sqlx::Result<(PrunedTranscripts, u64)> {
     if retain_days <= 0 || batch == 0 {
         // Zero would empty every transcript on the machine at the next sweep, which is not a
         // retention policy but a typo with a plausible-looking value.
@@ -554,16 +604,28 @@ pub(super) async fn prune_transcripts_in_batches(
     // some older path left half-written; ageing it from when it was created is what keeps it from
     // being immortal. Written as `OR (... IS NULL AND ...)` rather than a COALESCE so the
     // `runs_by_completed` / `runs_by_created` indexes can serve it; it binds the cutoff twice.
+    // A mode filter, when asked for, goes last so its binds follow the two cutoffs.
+    let mode_filter = |alias: &str| {
+        if modes.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " AND {alias}mode IN ({})",
+                vec!["?"; modes.len()].join(", ")
+            )
+        }
+    };
     let past_the_window = |alias: &str| {
         format!(
             "{alias}status IN ({placeholders}) AND ({alias}completed_at < ? \
-             OR ({alias}completed_at IS NULL AND {alias}created_at < ?))"
+             OR ({alias}completed_at IS NULL AND {alias}created_at < ?)){}",
+            mode_filter(alias)
         )
     };
 
     // `AssertSqlSafe` because sqlx otherwise takes only `&'static str`; only a row of `?` is
     // interpolated. Events go first, so a crash in the gap leaves work to redo rather than a run
-    // claiming events it no longer has. In batches so the write lock is not held for a backlog.
+    // claiming events it does not have. In batches so the write lock is not held for a backlog.
     let batch_sql = format!(
         "DELETE FROM run_events
           WHERE id IN (SELECT e.id FROM run_events e JOIN runs r ON r.id = e.run_id
@@ -576,12 +638,11 @@ pub(super) async fn prune_transcripts_in_batches(
         for status in TERMINAL_RUN_STATUSES {
             delete = delete.bind(status);
         }
-        let removed = delete
-            .bind(&cutoff)
-            .bind(&cutoff)
-            .execute(pool)
-            .await?
-            .rows_affected();
+        delete = delete.bind(&cutoff).bind(&cutoff);
+        for mode in modes {
+            delete = delete.bind(*mode);
+        }
+        let removed = delete.execute(pool).await?.rows_affected();
         events += removed;
         statements += 1;
         if removed < batch {
@@ -609,12 +670,11 @@ pub(super) async fn prune_transcripts_in_batches(
         for status in TERMINAL_RUN_STATUSES {
             update = update.bind(status);
         }
-        let cleared = update
-            .bind(&cutoff)
-            .bind(&cutoff)
-            .execute(pool)
-            .await?
-            .rows_affected();
+        update = update.bind(&cutoff).bind(&cutoff);
+        for mode in modes {
+            update = update.bind(*mode);
+        }
+        let cleared = update.execute(pool).await?.rows_affected();
         runs += cleared;
         statements += 1;
         if cleared < batch {
@@ -711,6 +771,17 @@ pub async fn run_retention_loop(
             ),
             Err(error) => tracing::warn!(%error, "runs: transcript retention sweep failed"),
         }
+        // The shorter window of the bulk modes (worktree, shadow); a no-op once the general
+        // window above has caught up, and while it is the longer of the two.
+        match prune_bulk_transcripts(&state.pool, bulk_transcript_retention_days(), now).await {
+            Ok(pruned) if pruned == PrunedTranscripts::default() => {}
+            Ok(pruned) => tracing::info!(
+                runs = pruned.runs,
+                events = pruned.events,
+                "runs: worktree and shadow transcripts past the short retention window"
+            ),
+            Err(error) => tracing::warn!(%error, "runs: bulk transcript retention sweep failed"),
+        }
         if let Some(data) = crate::daemon_client::data_dir() {
             match crate::execution::output_filter::prune_logs(
                 &state.pool,
@@ -766,6 +837,21 @@ pub async fn run_retention_loop(
         // Folds, then deletes: a shadow decision past the window leaves its counts in the daily
         // rollup the scoreboard, readiness and analytics read, in the same transaction that removes
         // it.
+        // Before the fold below: the blob goes at a week, the row at thirty days.
+        match crate::governance::shadow::rollup::trim_outcomes(
+            &state.pool,
+            crate::governance::shadow::rollup::OUTCOME_RETENTION_DAYS,
+            now,
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(rows) => tracing::info!(
+                rows,
+                "shadow: decision outcomes past the short window emptied"
+            ),
+            Err(error) => tracing::warn!(%error, "shadow: outcome retention sweep failed"),
+        }
         match crate::governance::shadow::rollup::prune(
             &state.pool,
             crate::governance::shadow::rollup::RAW_RETENTION_DAYS,
@@ -1011,5 +1097,71 @@ mod prune_batch_tests {
         assert_eq!(state_of(&pool, recent).await, (Some("out".into()), 1));
         assert_eq!(state_of(&pool, running).await, (Some("out".into()), 1));
         assert_eq!(state_of(&pool, assistant).await, (Some("out".into()), 0));
+    }
+
+    /// The short pass reaches worktree and shadow runs of every terminal status, in batches, and
+    /// leaves what the UI shows: the assistant's reply, `real` runs, runs inside the window and
+    /// runs still going.
+    #[tokio::test]
+    async fn the_bulk_pass_empties_worktree_and_shadow_runs_and_keeps_what_the_ui_shows() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-08-08T12:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let eight_days = "2026-07-31T00:00:00+00:00";
+        let yesterday = "2026-08-07T00:00:00+00:00";
+
+        let mut bulk = Vec::new();
+        for status in ["completed", "failed", "cancelled", "superseded"] {
+            bulk.push(insert_run(&pool, status, eight_days, Some("worktree")).await);
+            bulk.push(insert_run(&pool, status, eight_days, Some("shadow")).await);
+        }
+        let in_window = insert_run(&pool, "completed", yesterday, Some("worktree")).await;
+        let still_running = insert_run(&pool, "running", eight_days, Some("worktree")).await;
+        let assistant = insert_run(&pool, "completed", eight_days, Some("assistant")).await;
+        let real = insert_run(&pool, "completed", eight_days, Some("real")).await;
+        let unset = insert_run(&pool, "completed", eight_days, None).await;
+
+        // Batch of 3: 8 events -> 3 + 3 + 2 (short, stops) = 3 DELETEs; 8 runs -> 3 + 3 + 2 = 3 UPDATEs.
+        let (pruned, statements) = prune_scope_in_batches(&pool, 7, now, 3, BULK_MODES)
+            .await
+            .unwrap();
+
+        assert_eq!(pruned, PrunedTranscripts { runs: 8, events: 8 });
+        assert_eq!(statements, 6, "the work must have run as several batches");
+        for id in bulk {
+            assert_eq!(state_of(&pool, id).await, (None, 0));
+        }
+        let kept = (Some("out".to_string()), 1);
+        assert_eq!(state_of(&pool, in_window).await, kept);
+        assert_eq!(state_of(&pool, still_running).await, kept);
+        assert_eq!(state_of(&pool, real).await, kept);
+        assert_eq!(state_of(&pool, unset).await, kept);
+        // The assistant's stdout is the chat reply: its events are not touched by this pass either.
+        assert_eq!(state_of(&pool, assistant).await, kept);
+
+        // The general window, 14 days by default, is a separate pass and still sees none of them.
+        let (general, _) = prune_transcripts_in_batches(&pool, 14, now, 3)
+            .await
+            .unwrap();
+        assert_eq!(general, PrunedTranscripts::default());
+        assert_eq!(state_of(&pool, assistant).await, kept);
+    }
+
+    /// The bulk window never outlasts the general one, and zero disables rather than empties all.
+    #[tokio::test]
+    async fn a_non_positive_bulk_window_prunes_nothing() {
+        let pool = crate::testdb::fresh_pool().await;
+        let now = chrono::Utc::now();
+        let id = insert_run(
+            &pool,
+            "completed",
+            "2020-01-01T00:00:00+00:00",
+            Some("worktree"),
+        )
+        .await;
+        let pruned = prune_bulk_transcripts(&pool, 0, now).await.unwrap();
+        assert_eq!(pruned, PrunedTranscripts::default());
+        assert_eq!(state_of(&pool, id).await, (Some("out".into()), 1));
     }
 }
