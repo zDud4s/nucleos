@@ -227,7 +227,7 @@ def split_trees(trees: list[dict], now: float) -> tuple[list[dict], list[dict]]:
 # ------------------------------------------------------------------ drawing
 
 ICONS = {"running": ("●", "CYAN"), "done": ("✓", "GREEN"), "failed": ("✗", "RED"),
-         "blocked": ("!", "YELLOW"), "handoff": ("!", "YELLOW"), "planned": ("○", "DIM")}
+         "blocked": ("!", "YELLOW"), "waiting": ("?", "YELLOW"), "handoff": ("!", "YELLOW"), "planned": ("○", "DIM")}
 STALE_YELLOW_S = 15 * 60  # a running leaf quiet this long turns yellow ...
 STALE_RED_S = 45 * 60  # ... and red from here
 WIDE_COLS = 160  # from this width the list uses two columns, or a broker summary on the right
@@ -319,6 +319,23 @@ def failing_gate(tree: dict) -> str | None:
     return None
 
 
+def has_gate_status(tree: dict) -> bool:
+    """True when at least one branch has a recorded gate run (`last_status`); live data often has
+    none, and `gates 0/29` would then read as a failure."""
+    return any((b.get("gates") or {}).get("last_status") for b in tree.get("branches") or [])
+
+
+def waits_on_owner(tree: dict, node: dict) -> bool:
+    """A running leaf whose branch is parked, or that a pending question names, is waiting on the
+    owner rather than quiet."""
+    if node.get("status") != "running" or not is_leaf(node):
+        return False
+    if any(b.get("name") == node.get("title") and b.get("state") == "parked"
+           for b in tree.get("branches") or []):
+        return True
+    return any(w.get("node_id") == node.get("id") for w in tree.get("waiting") or [])
+
+
 def tree_word(tree: dict, nodes: list[dict]) -> tuple[str, str]:
     """(word, colour name) of the tree state, empty while it is simply running."""
     if tree.get("state") == "finished" or not is_active(tree):
@@ -341,7 +358,7 @@ def tree_problem(tree: dict, nodes: list[dict], jobs: list[dict], now: float) ->
             continue
         if n.get("status") in ("failed", "blocked", "handoff"):
             return True
-        if n.get("status") == "running" and not leaf_job(tree, n, jobs):
+        if n.get("status") == "running" and not waits_on_owner(tree, n) and not leaf_job(tree, n, jobs):
             age = node_age(n, tree, now)
             if age is not None and age >= STALE_RED_S:
                 return True
@@ -472,21 +489,24 @@ def node_lines(tree: dict, nodes: list[dict], jobs: list[dict], now: float, widt
     real = [n for n, _ in rows if n["id"] != DONE_ID]
     tw = min(max((len(str(n.get("title") or n["id"])) for n in real), default=0), 40 if detail else 30)
     orch = any(n.get("kind") == "orchestrator" for n in real)
-    sw = max((len(str(n.get("status") or "")) for n in real), default=0)
+    waits = {n["id"] for n in real if waits_on_owner(tree, n)}
+    shown = lambda n: "waiting" if n["id"] in waits else str(n.get("status") or "")  # noqa: E731
+    sw = max((len(shown(n)) for n in real), default=0)
     out = []
     for n, prefix in rows:
         if n["id"] == DONE_ID:
             out.append(f"{hw.DIM}{prefix}✓ {n['title']}{hw.RESET}")
             continue
-        status = str(n.get("status") or "")
+        status = shown(n)
         colour = {"done": hw.GREEN, "failed": hw.RED, "blocked": hw.YELLOW, "handoff": hw.YELLOW,
-                  "planned": hw.DIM}.get(status, "")
+                  "waiting": hw.YELLOW, "planned": hw.DIM}.get(status, "")
         job = leaf_job(tree, n, jobs) if status == "running" else None
         age = ""
-        if is_leaf(n) and status == "running":
+        if is_leaf(n) and status in ("running", "waiting"):
             secs = node_age(n, tree, now)
             if job is None and secs is not None:
-                age = f"{age_colour(secs)}{fmt_age(secs)}{hw.RESET}"
+                tint = hw.DIM if status == "waiting" else age_colour(secs)
+                age = f"{tint}{fmt_age(secs)}{hw.RESET}"
         cells = [hw.pad(trunc(str(n.get("title") or n["id"]), tw), tw)]
         if orch:
             cells.append(hw.pad(f"{hw.DIM}orch{hw.RESET}" if n.get("kind") == "orchestrator" else "", 4))
@@ -499,7 +519,7 @@ def node_lines(tree: dict, nodes: list[dict], jobs: list[dict], now: float, widt
             extra.append(job_text(job))
         out.append((f"{hw.DIM}{prefix}{hw.RESET}{icon(status)} " + "  ".join(cells)
                     + (("  " + "   ".join(extra)) if extra else "")).rstrip())
-        if detail and n.get("summary"):
+        if detail and n.get("summary") and not str(n["summary"]).startswith("Closed by the tree driver"):
             cont = prefix[:-2] + ("  " if prefix.endswith("└ ") else "│ ") + "  "
             out.append(f"{hw.RUSTC_MARK}0{hw.RUSTC_MARK}{hw.DIM}"
                        f"{trunc(cont + one_line(n['summary']), width)}{hw.RESET}")
@@ -522,7 +542,7 @@ def head_cells(tree: dict, nodes: list[dict]) -> dict[str, str]:
     if bad:
         gate = f"{hw.RED}gate ✗ {bad}{hw.RESET}"
     else:
-        gate = f"{hw.DIM}gates {g_green}/{g_total}{hw.RESET}" if g_total else ""
+        gate = f"{hw.DIM}gates {g_green}/{g_total}{hw.RESET}" if g_total and has_gate_status(tree) else ""
     return {"title": tree_title(tree), "state": f"{getattr(hw, colour)}{word}{hw.RESET}" if word else "",
             "progress": f"{done}/{total}" if total else "",
             "cost": f"${cost:.2f}" if isinstance(cost, (int, float)) else "",
@@ -552,11 +572,11 @@ def head_line(cells: dict[str, str], widths: dict[str, int], selected: bool) -> 
 
 
 def tree_block(tree: dict, nodes: list[dict], jobs: list[dict], now: float, widths: dict[str, int],
-               width: int, selected: bool = False) -> list[str]:
+               width: int, selected: bool = False, question: bool = True) -> list[str]:
     hw = _hw()
     lines = [head_line(head_cells(tree, nodes), widths, selected)]
     waiting = tree.get("waiting") or []
-    if tree.get("waiting_on_owner") and waiting and waiting[0].get("question"):
+    if question and tree.get("waiting_on_owner") and waiting and waiting[0].get("question"):
         lines.append(f"{hw.DIM}{trunc('  ? ' + one_line(waiting[0]['question']), width)}{hw.RESET}")
     return lines + node_lines(tree, nodes, jobs, now, width, collapse=True)
 
@@ -618,7 +638,13 @@ def render_trees(snap: dict, cols: int, rows: int, jobs: list[dict] | None = Non
                                t["id"] == ui.get("sel")) for t in active]
 
         wide = cols >= WIDE_COLS
-        single = blocks(min(cols, 110) if wide else cols)
+        if wide:
+            # Size the question lines to the tree rows, so the broker panel sits right after them.
+            rows_w = max((hw.visible_len(l) for t in active for l in tree_block(
+                t, node_map.get(t["id"], []), jobs, now, widths, cols, question=False)), default=0)
+            single = blocks(max(40, min(rows_w, cols - 3 - SIDE_COLS)))
+        else:
+            single = blocks(cols)
         body: list[str] = []
         if wide and sum(len(b) for b in single) <= avail:
             left = [line for b in single for line in b]
@@ -698,10 +724,12 @@ def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dic
         lines += ["", f"{hw.BOLD}BRANCHES{hw.RESET}"]
         nw = min(30, max(len(str(b.get("name"))) for b in branches))
         sw = max(len(str(b.get("state"))) for b in branches)
-        for b in branches:
+        gw = 14 if has_gate_status(tree) else 0
+        shown_b = [b for b in branches if b.get("state") != "dropped"]
+        for b in shown_b:
             g = b.get("gates") or {}
-            gate = f"{g.get('green', 0)}/{g.get('total', 0)}"
             status = g.get("last_status")
+            gate = f"gates {g.get('green', 0)}/{g.get('total', 0)}" if status else ""
             tail = ""
             if status == "green":
                 tail = f"{hw.GREEN}green{hw.RESET}"
@@ -709,8 +737,11 @@ def render_detail(snap: dict, tree_id: str, cols: int, rows: int, jobs: list[dic
                 fail = one_line(g.get("last_failure") or status)
                 room = max(10, cols - nw - sw - 12)
                 tail = f"{hw.RED}✗ {trunc(fail, room)}{hw.RESET}"
-            lines.append(f"  {hw.pad(trunc(str(b.get('name')), nw), nw)}  {hw.pad(str(b.get('state')), sw)}  "
-                         f"{hw.DIM}gates {gate}{hw.RESET}  {tail}".rstrip())
+            row = (f"  {hw.pad(trunc(str(b.get('name')), nw), nw)}  {hw.pad(str(b.get('state')), sw)}  "
+                   f"{hw.DIM}{hw.pad(gate, gw)}{hw.RESET}  {tail}").rstrip()
+            lines.append(f"{hw.DIM}{row}{hw.RESET}" if b.get("state") == "merged" else row)
+        if len(shown_b) < len(branches):
+            lines.append(f"  {hw.DIM}+{len(branches) - len(shown_b)} dropped{hw.RESET}")
     done, total = leaf_stats(tree, nodes)
     lines += ["", f"{hw.BOLD}NODES{hw.RESET}  {hw.DIM}{done}/{total}{hw.RESET}"]
     if not nodes:

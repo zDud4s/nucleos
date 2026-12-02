@@ -302,6 +302,33 @@ class AttentionTests(unittest.TestCase):
         self.assertIn(f"{W.DIM}gates 1/3", "\n".join(raw))
         self.assertNotIn("gates", plain([l for l in raw if "bad" in l][0])[0].replace("gate ✗", ""))
 
+    def test_gates_cell_is_empty_without_any_status(self):
+        t = gated(tree("t1"), None, green=0, total=29)
+        out = self.lines([t], {"t1": leafnodes(("a", "running", 5))})
+        self.assertNotIn("gates", "\n".join(out))
+
+    def test_leaf_waiting_on_the_owner_is_not_stale(self):
+        t = tree("t1", branches=("building", "parked"))
+        t["branches"][0]["name"], t["branches"][1]["name"] = "quiet", "parked-one"
+        ask(t, branch="x")
+        t["waiting"][0]["node_id"] = "n2"
+        nodes = leafnodes(("quiet", "running", 50 * 60), ("parked-one", "running", 50 * 60),
+                          ("named", "running", 50 * 60))
+        raw = T.render_trees(snap([t], {"t1": nodes}), 120, 40, None, NOW)
+        line = lambda name: [l for l in raw if name in l][0]  # noqa: E731
+        self.assertIn(f"{W.RED}50m", line("quiet"))
+        for name in ("parked-one", "named"):
+            self.assertRegex(plain([line(name)])[0], r"\? +" + name + r" +waiting +50m")
+            self.assertIn(f"{W.YELLOW}?", line(name))
+            self.assertIn(f"{W.DIM}50m", line(name))
+            self.assertNotIn(f"{W.RED}50m", line(name))
+
+    def test_wide_panel_sits_right_after_the_content(self):
+        t = ask(tree("t1"), "word " * 80)
+        out = self.lines([t], {"t1": leafnodes(("a", "running", 5))}, cols=200)
+        head = [l for l in out if l.startswith("▾")][0]
+        self.assertLess(head.index(" │ "), 70)
+
     def test_waiting_question_is_a_dim_truncated_line(self):
         t = ask(tree("t1"), "word " * 80)
         raw = T.render_trees(snap([t], {"t1": leafnodes(("a", "running", 5))}), 80, 40, None, NOW)
@@ -450,3 +477,21 @@ class DetailTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DetailPolishTests(unittest.TestCase):
+    def test_branches_hide_dropped_dim_merged_and_blank_gates(self):
+        t = tree("t1", branches=("building", "merged", "dropped", "dropped"))
+        nodes = [node("r", None, "root", "root", "running"),
+                 node("n", "r", "a", "leaf", "done", summary="Closed by the tree driver: x"),
+                 node("m", "r", "b", "leaf", "done", summary="Real summary")]
+        s = snap([t], {})
+        s["detail"] = {"id": "t1", "nodes": nodes, "goal": None}
+        raw = T.render_trees(s, 120, 60, None, NOW, {"screen": "detail", "sel": "t1"})
+        text = "\n".join(plain(raw))
+        self.assertNotRegex(text, r"b2 ")
+        self.assertIn("+2 dropped", text)
+        self.assertNotIn("gates", text)
+        self.assertTrue([l for l in raw if "b1" in l][0].startswith(W.DIM))
+        self.assertNotIn("Closed by the tree driver", text)
+        self.assertIn("Real summary", text)
