@@ -178,8 +178,16 @@ class WatchTests(unittest.TestCase):
         self.dynamic({"logical": 12, "total_mb": 16000, "avail_mb": 8000, "busy_cores": 2.0})
         text = W.frame({})
         self.assertIn("jobs ", text)
-        self.assertIn("admission dynamic:", text)
-        self.assertIn("idle 10.0/1.0 cores", text)
+        self.assertIn("admitting", text)
+        self.assertIn("idle 10.0 cores", text)
+        self.assertNotIn("admission dynamic:", text)
+
+    def test_header_says_why_admission_holds(self) -> None:
+        self.dynamic({"logical": 12, "total_mb": 16000, "avail_mb": 400, "busy_cores": 2.0})
+        f = self.dir / "held" / "1"
+        f.write_text(json.dumps(self.live()), encoding="utf-8")
+        text = W.frame({})
+        self.assertIn("holding: RAM 0.4 < 3.9 GB", text.split("\n")[0])
 
     def test_dynamic_frame_has_no_weight_suffix_with_more_than_four_held(self) -> None:
         # Guards an applied fix: above the static capacity of 4, the head's reason must not
@@ -303,6 +311,104 @@ class WatchTests(unittest.TestCase):
         self.assertIn("exit 75", text)
         self.assertIn("TARGET SLOTS", text)
         self.assertIn("QUEUED (40)", text)
+
+    # ---- grouped one-line layout ---------------------------------------------------
+    def held_job(self, n: int, **kw) -> Path:
+        f = self.dir / "held" / str(n)
+        f.write_text(json.dumps(self.live(prio=0, **kw)), encoding="utf-8")
+        os.utime(f, (time.time() - 90, time.time() - 90))
+        return f
+
+    def plain(self, lines) -> str:
+        return W.ANSI.sub("", "\n".join(lines) if not isinstance(lines, str) else lines)
+
+    def test_job_is_one_row_without_default_noise(self) -> None:
+        wt = self.tmp / "ticket-1"
+        (wt / ".git").mkdir(parents=True)
+        self.held_job(1, worktree=str(wt), argv=["cargo", "nextest", "run", "-p", "nucleos-core"])
+        pid = os.getpid()
+        (self.dir / "progress").mkdir()
+        (self.dir / "progress" / str(pid)).write_text(json.dumps(
+            {"runner": "nextest", "binaries": 12, "tests_total": 200, "tests_done": 50,
+             "failed": 2, "last_test": "core::a::b"}), encoding="utf-8")
+        text = self.plain(W.frame({}))
+        rows = [l for l in text.split("\n") if "nextest nucleos-core" in l]
+        self.assertEqual(len(rows), 1, text)
+        row = rows[0]
+        self.assertIn("test 3/3", row)
+        self.assertIn("25%", row)
+        self.assertIn("50/200 tests", row)
+        self.assertIn("2 failed", row)
+        self.assertNotIn("prio", row)
+        self.assertNotIn("weight", row)
+        self.assertNotIn("pool-", row)
+        for noise in ("no Claude session", "usually", "never ran", "slot none"):
+            self.assertNotIn(noise, text)
+        self.assertIn("last finished: core::a::b", text)
+
+    def test_detail_lines_go_first_when_short(self) -> None:
+        self.held_job(1)
+        (self.dir / "progress").mkdir()
+        (self.dir / "progress" / str(os.getpid())).write_text(json.dumps(
+            {"runner": "nextest", "tests_total": 10, "tests_done": 1, "last_test": "t::x"}),
+            encoding="utf-8")
+        full = self.plain(W.fit(W.frame({}), 100))
+        self.assertIn("t::x", full)
+        short = self.plain(W.fit(W.frame({}), len(full.split("\n")) - 1))
+        self.assertNotIn("t::x", short)
+        self.assertIn("detail lines not shown", short)
+
+    def test_jobs_group_under_the_gate_lock(self) -> None:
+        self.write_lock("g", self.live(hold=True, prio=0, argv=["bash", "gates.sh", "core"],
+                                       acquired=time.time() - 300))
+        self.held_job(1)
+        lines = self.plain(W.frame({})).split("\n")
+        head = next(i for i, l in enumerate(lines) if "gates.sh core" in l)
+        job = next(i for i, l in enumerate(lines) if "cargo test x" in l)
+        self.assertLess(head, job)
+        self.assertIn("gate", lines[head])
+        self.assertNotIn("WORKTREE LOCKS", "\n".join(lines))
+        # The job sits indented below its group header.
+        self.assertGreater(len(lines[job]) - len(lines[job].lstrip()),
+                           len(lines[head]) - len(lines[head].lstrip()))
+        self.assertEqual(sum(1 for l in lines if "gates.sh core" in l), 1)
+
+    def test_vitest_job_is_labelled_by_its_root(self) -> None:
+        root = self.tmp / "wt-vitest"
+        (root / ".git").mkdir(parents=True)
+        self.assertEqual(W.job_worktree({"worktree": str(self.tmp),
+                                         "argv": ["npx", "vitest", "run", "--root", str(root)]}),
+                         "wt-vitest")
+        self.assertEqual(W.job_worktree({"argv": ["x", f"--root={root}"]}), "wt-vitest")
+        self.assertEqual(W.job_kind({"argv": ["npx", "vitest", "run"]}), "vitest")
+        self.assertEqual(W.job_kind({"argv": ["npm", "test"]}), "npm test")
+        self.held_job(1, argv=["npx", "vitest", "run", "--root", str(root)])
+        self.assertIn("wt-vitest", self.plain(W.frame({})))
+
+    def test_wide_terminal_uses_two_columns_and_narrow_one(self) -> None:
+        self.held_job(1)
+        q = self.dir / "queue" / f"1-{time.time_ns()}-{os.getpid()}"
+        q.write_text(json.dumps(self.live()), encoding="utf-8")
+        wide = W.render({}, 200, 40)
+        queued = next(l for l in wide if "QUEUED" in l)
+        running = next(l for l in wide if "RUNNING" in l)
+        # Same row, right column starts after the left one.
+        self.assertEqual(wide.index(queued), wide.index(running))
+        self.assertGreater(self.plain(queued).index("QUEUED"), 60)
+        self.assertTrue(all(W.visible_len(l) <= 200 for l in wide))
+        narrow = self.plain(W.render({}, 120, 60))
+        lines = narrow.split("\n")
+        self.assertLess(next(i for i, l in enumerate(lines) if "RUNNING" in l),
+                        next(i for i, l in enumerate(lines) if "QUEUED" in l))
+        self.assertTrue(all("QUEUED" not in l or l.index("QUEUED") < 5 for l in lines))
+
+    def test_wide_columns_are_fitted_independently(self) -> None:
+        for i in range(30):
+            self.held_job(i + 1)
+        out = W.render({}, 200, 12)
+        self.assertLessEqual(len(out), 12)
+        self.assertIn("QUEUED", self.plain(out))
+        self.assertIn("enlarge the terminal", self.plain(out))
 
     def test_render_turns_a_frame_error_into_a_footer(self) -> None:
         with mock.patch.object(W, "frame", side_effect=RuntimeError("boom")):
