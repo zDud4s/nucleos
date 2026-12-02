@@ -3,11 +3,9 @@
  *
  * The host does not register them itself: they are configured in `~/.nucleos/voice.yaml`, which only the
  * daemon reads, so the webview reads `GET /voice/config` and hands them over
- * (`shell/src-tauri/src/lib.rs` says the same from the other side). Until 2026-09-21 the Voice page
- * did that handing over, which meant a "global" chord did not exist until somebody had opened the
- * Voice page since the app started. The conversation chord is answered from every page now
- * (`app/ConversationChord.tsx`), and a chord answered everywhere and registered from one page is
- * still a chord that works on one page. So the shell registers them, and the page reads the outcome.
+ * (`shell/src-tauri/src/lib.rs` says the same from the other side). The conversation chord is
+ * answered from every page (`app/ConversationChord.tsx`), so the shell registers them, not one
+ * page, and the Voice page only reads the outcome.
  *
  * A query rather than an effect because two components ask and one registration must happen: the
  * shell mounts it always and the Voice page mounts it to show what came back. The chords are the key,

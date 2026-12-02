@@ -18,34 +18,23 @@ import { DAEMON_NAME } from "../copy";
 import { inputFromStamp, occurrenceMinutes, stampFromInput } from "../lib/calendar-grid";
 import { UI_LOCALE } from "../lib/locale";
 import { formatSpan } from "../lib/when";
-import { Badge, Button, ConfirmButton, ErrorNote, Modal, Quiet, RefusalNote, Row, Rows, Select, TimeField, toastManager } from "../ui";
+import { Badge, Button, ConfirmButton, ErrorNote, Modal, Quiet, RefusalNote, Row, Rows, Select, Switch, TimeField, toastManager } from "../ui";
 import { placementOf, slotStamp, type Slot } from "./slot";
 
 /**
  * The selected day: what is on it, what you can do to it, and a form to add to
  * it — as a modal over the grid, opened by clicking the day.
  *
- * **This is the half of the redesign that is not the grid.** The page used to
- * draw a month you could not touch and then, below it, a flat list of every
- * occurrence in the six-week window — each with four controls, none with any
- * spatial context. So the grid showed without letting you act, the list let
- * you act without showing where, and a busy month was a wall. The grid selects
- * a day; this reads whichever day that is. One day at a time is also what
- * makes the controls affordable: four per occurrence is fine for a Tuesday and
- * unreadable for forty.
+ * The grid selects a day; this reads whichever day that is. One day at a time
+ * is what makes the per-occurrence controls affordable.
  *
- * **A modal, not a panel under the grid.** As a panel it was always there,
- * always the height of a form, and on a month view it sat below the fold — so
- * the day you had just clicked answered somewhere you could not see. Opened on
- * the click, the answer lands where the eye already is, and the grid gets the
- * whole page back. Only a click (or Enter) opens it: arrowing across the grid
- * and dropping a dragged chip still only move the selection, because a dialog
- * that sprang up on every arrow press would make the keyboard useless.
+ * **A modal, not a panel under the grid:** a panel sat below the fold on the
+ * month view. Only a click (or Enter) opens it: arrowing across the grid and
+ * dropping a dragged chip only move the selection, because a dialog springing
+ * up on every arrow press would make the keyboard useless.
  *
- * The draft form lives here rather than in a panel of its own because design
- * §6.14 asks for it "inline no slot clicado" — an event drafted from this
- * sheet starts on the day you are looking at, and in the week view at the hour
- * you clicked.
+ * The draft form lives here: an event drafted from this sheet starts on the
+ * day you are looking at, and in the week view at the hour you clicked.
  */
 
 export interface DaySheetProps {
@@ -133,17 +122,13 @@ function workStartHour(config: CalendarConfigView | undefined): number {
  * toggle is off: {@link CreateEventRequest}'s header explains why that
  * distinction is the one the daemon actually reads.
  *
- * **The start is seeded, not typed.** It used to be an empty `datetime-local`
- * a person filled in by hand while looking at a grid that already said which
- * day they meant. Re-seeding when the selection moves — and only then — is
- * done with the documented "adjust state while rendering" pattern rather than
+ * **The start is seeded, not typed.** Re-seeding when the selection moves —
+ * and only then — uses the "adjust state while rendering" pattern rather than
  * an effect, so a half-typed title survives clicking to another day while the
  * date underneath it follows the grid.
  *
- * **And the day is not asked at all.** The sheet is opened FROM a day, so the
- * only thing left to choose is the time in it: the day comes from the slot,
- * always, and the control is a {@link TimeField}. A date field here offered to
- * put the event on a day other than the one the heading names.
+ * The day is never asked: it always comes from the slot, and the control is a
+ * {@link TimeField}, so the event cannot land on a day other than the heading's.
  */
 export function DraftEventForm({
   slot,
@@ -243,10 +228,7 @@ export function DraftEventForm({
           />
           <span>min</span>
         </label>
-        <label className="calendar-draft-inline calendar-draft-repeats">
-          <input type="checkbox" checked={repeats} onChange={(event) => setRepeats(event.target.checked)} />
-          <span>Repeats</span>
-        </label>
+        <Switch label="Repeats" checked={repeats} onChange={setRepeats} />
         {repeats && (
           <label className="calendar-draft-inline">
             <span>every</span>
@@ -300,10 +282,8 @@ function lengthOf(minutes: number): string {
  * One line of the day's agenda — clock, name, length — that opens onto its
  * controls.
  *
- * **Closed by default.** Every occurrence used to carry all four controls at
- * once, a date field among them, so five meetings were twenty controls and the
- * day could not be read as a day. The line is the read; the controls are the
- * act, and they appear only under the one line being acted on.
+ * **Closed by default:** the line is the read; the controls are the act, and
+ * appear only under the one line being acted on.
  */
 export function OccurrenceRow({
   occurrence,
@@ -356,11 +336,10 @@ export function OccurrenceRow({
  * occurrence id, because there is no such thing.
  *
  * **`occurrence_local` is the ORIGINAL start and stays the original after a
- * move**, which is what makes moving the same occurrence twice relocate it
- * instead of forging a second exception row. The move control is therefore
- * seeded from where the occurrence *is now* — `placementOf`'s instant — while
- * the request still addresses it by where it *was*. Seeding the control from
- * `occurrence_local` would have made the second move offer to undo the first.
+ * move**, so moving twice relocates the occurrence instead of forging a second
+ * exception row. The move control is seeded from where the occurrence *is now*
+ * (`placementOf`'s instant) while the request addresses where it *was*;
+ * seeding from `occurrence_local` would make the second move undo the first.
  */
 export function OccurrenceActions({ occurrence }: { occurrence: EventOccurrence }) {
   const cancel = useCancelOccurrence();

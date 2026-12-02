@@ -2,11 +2,9 @@
 
 // Package pool keeps one browser per profile, and routes each session to the right one.
 //
-// It exists because the two halves of this sidecar disagree about what a "session" is. The núcleo
-// asks for a session on a URL and expects the profile of spec §5.3 to be honoured; a chrome.Driver
-// is already bound to a profile — its --user-data-dir was fixed on the command line and its fence
-// policy at Connect. Something has to stand between them and decide which browser a request belongs
-// to. That is this package, and it is the only thing here that knows more than one browser exists.
+// The núcleo asks for a session on a URL and expects its profile to be honoured; a chrome.Driver is
+// already bound to a profile (--user-data-dir fixed on the command line, fence policy at Connect).
+// This package stands between them and is the only thing that knows more than one browser exists.
 //
 // # One browser per profile, and never two
 //
@@ -18,9 +16,8 @@
 // # What it does not do
 //
 // It does not decide anything. Which profile, and what that profile admits, arrive in the request
-// from the núcleo (spec §5.3, §6.1); the pool's judgement is limited to refusing a request it cannot
-// carry out honestly — a profile it may not create, a site list that disagrees with the one a live
-// browser was launched with, one session too many.
+// from the núcleo; the pool only refuses a request it cannot carry out honestly (a profile it may not
+// create, a site list that disagrees with a live browser's, one session too many).
 package pool
 
 import (
@@ -29,6 +26,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,60 +37,52 @@ import (
 )
 
 const (
-	// discardWithin bounds how long an ephemeral profile's directory is chased. Generous against a
-	// slow machine and free against a person, because nothing is waiting on it: release runs after
-	// the caller already has its answer. What it must not do is wait for ever, and see discard for
-	// why a directory held open for ever is a different fault wearing this one's clothes.
+	// discardWithin bounds how long an ephemeral profile's directory is chased. Nothing waits on it
+	// (release runs after the caller has its answer), but it must not wait for ever: a directory held
+	// open for ever is a different fault.
 	discardWithin = 5 * time.Second
-	// discardRetry is the gap between attempts. Short, because what it waits out is a handful of
-	// processes finishing their exit, not an interval anybody chose.
+	// discardRetry is the gap between attempts: a handful of processes finishing their exit.
 	discardRetry = 100 * time.Millisecond
 )
 
 // Instance is one running browser: a driver, plus the ability to be shut down gracefully.
 //
-// Shutdown is separate from browser.Driver.Close — which ends a session — because spec §4.2 measured
-// that the difference matters: with a graceful browser close everything in the profile survives, and
-// with a kill a write from seconds earlier comes back empty. The profile is the identity, so losing
-// its last write is losing a login.
+// Shutdown is separate from browser.Driver.Close (which ends a session) because the difference was
+// measured: after a graceful browser close everything in the profile survives, after a kill a write
+// from seconds earlier comes back empty. Losing the profile's last write is losing a login.
 type Instance interface {
 	browser.Driver
 	Shutdown(ctx context.Context)
 }
 
 // Launcher starts a browser over a prepared profile directory. The seam that keeps this package
-// testable without Chrome — the same role search.Provider plays in the web sidecar.
+// testable without Chrome.
 //
-// Two methods and not one with a mode argument, because the two are not the same function with a
-// flag: one takes a fence policy and refuses to build a command line without a proxy, and the other
-// takes none and must not have one (spec §6.4). A single Launch(mode) would have a policy parameter
-// that is required half the time and ignored the other half, and "ignored" is how a fence goes
+// Separate methods and not one with a mode argument: Launch takes a fence policy and refuses to
+// build a command line without a proxy, LaunchHuman takes none and must not have one. A single
+// Launch(mode) would have a policy parameter ignored half the time, which is how a fence goes
 // missing without anybody deleting it.
 type Launcher interface {
 	Launch(ctx context.Context, dir string, policy fence.Policy) (Instance, error)
-	// LaunchHuman starts a headful browser with no fence, for spec §4.2's handover.
+	// LaunchHuman starts a headful browser with no fence, for the handover.
 	LaunchHuman(ctx context.Context, dir string) (Instance, error)
 	// LaunchVisible starts the agent's browser headful but fenced: same policy as Launch, with a
-	// window. A third method for the same reason as the two above — visibility changes the command
-	// line, and a boolean on Launch would be a flag that is easy to forget to thread.
+	// window. Visibility changes the command line, and a boolean on Launch is easy to forget to thread.
 	LaunchVisible(ctx context.Context, dir string, policy fence.Policy) (Instance, error)
 	Name() string
 }
 
-// ErrTooManySessions is spec §9.6's ceiling, and it lives in `browser` now — see the comment there
-// for why moving it was a bug fix rather than tidying. Kept as an alias so a caller that already
-// names it keeps compiling, and so this package still reads as the thing that enforces the ceiling.
+// ErrTooManySessions is the session ceiling; it lives in `browser` (see the comment there) and is
+// aliased here so this package reads as the thing that enforces it.
 var ErrTooManySessions = browser.ErrTooManySessions
 
 // ErrPolicyChanged means the núcleo sent a site list that differs from the one the live browser for
 // that profile was launched with.
 //
 // It is refused rather than applied. A fence policy is fixed at Connect and read by both the CDP
-// interception and the proxy; swapping it under a browser with live pages would change what is
-// allowed halfway through loading a document, which is the one moment the decision has to be stable
-// (spec §5.4: the decision must precede the execution). Once the profile goes idle the pool
-// relaunches on the new list by itself, and the case that reaches this error is narrow: a list that
-// changed while a session on that profile was still open.
+// interception and the proxy; swapping it under live pages would change what is allowed halfway
+// through loading a document, and the decision must precede the execution. Once the profile goes
+// idle the pool relaunches on the new list by itself.
 var ErrPolicyChanged = errors.New("pool: the site list changed while a session on this profile was open")
 
 // ErrForgotten means the profile was forgotten (or the pool shut down) while an open on it was still
@@ -110,9 +100,8 @@ type Pool struct {
 	running  map[profile.Ref]*entry
 	sessions map[browser.SessionID]placed
 	counter  int
-	// pending counts opens that have been admitted but have not produced a session yet. Without it
-	// the ceiling is checked against a number that is always out of date by exactly the duration of a
-	// navigation, and two concurrent opens both pass a limit of one.
+	// pending counts opens admitted but not yet producing a session. Without it two concurrent opens
+	// both pass a limit of one.
 	pending int
 	// watchers are the open Watch calls, so a session that ends can end its viewers (watch.go).
 	watchers map[browser.SessionID]map[*viewer]struct{}
@@ -122,14 +111,18 @@ type Pool struct {
 	embeddedProjects map[string]*embeddedProject
 	// embeddedHTTP is the client for the DevTools HTTP endpoint; nil takes the default (a test seam).
 	embeddedHTTP *http.Client
+	// ownerTabs holds the attached owner tabs by "<cdp_http>|<target_id>": one attach per tab
+	// (ownertab.go). A nil value is an attach in flight.
+	ownerTabs map[string]*ownerInstance
+	// ownerTune shortens the owner-tab timings; nil takes the package defaults (a test seam).
+	ownerTune *ownerTuning
 }
 
 // placed is one session: the browser it lives in, and the id THAT browser knows it by.
 //
-// The two ids are not decoration. A driver numbers its sessions from one, so the first session of
-// every browser is called the same thing — and the moment a second profile is open, one map keyed by
-// the driver's id has two sessions claiming one key. The pool routes, so the pool owns the namespace
-// it routes in: callers get an id minted here, and each driver keeps hearing its own.
+// A driver numbers its sessions from one, so with two profiles open a map keyed by the driver's id
+// would have two sessions claiming one key. Callers get an id minted here; each driver keeps
+// hearing its own.
 type placed struct {
 	holder *entry
 	inner  browser.SessionID
@@ -138,22 +131,19 @@ type placed struct {
 // entry is one browser, or one that is still starting.
 //
 // ready is closed when the launch finishes, successfully or not. A second caller for the same profile
-// waits on it instead of launching in parallel — see the package comment on why two Chromes over one
-// profile directory is worse than slow.
+// waits on it instead of launching in parallel (see the package comment).
 type entry struct {
 	ref profile.Ref
-	// fenced is the whole placement reduced to one comparable string — the sites this browser
-	// admits AND the ones it may submit a form to. Both, and it used to be only the first: a write
-	// grant withdrawn while a browser was up changed no origin, so the fingerprint matched, and the
-	// pool handed back a browser still fenced by the permission that had just been taken away. A
-	// revocation that does not reach the process enforcing it is a revocation in name.
+	// fenced is the whole placement reduced to one comparable string: the sites this browser admits
+	// AND the ones it may submit a form to. A write grant withdrawn while a browser is up changes no
+	// origin, so the readable list alone would match and the pool would hand back a browser still
+	// fenced by the revoked permission.
 	fenced string
 	ready  chan struct{}
 	driver Instance
 	err    error
-	// human marks the browser a person is driving. It is not a property of the session but of the
-	// BROWSER, because that is what spec §4.1 bounds: one process per profile, and while it is the
-	// headful one there is nowhere for an agent session on that profile to be put.
+	// human marks the browser a person is driving. A property of the BROWSER, not the session: one
+	// process per profile, and while it is the headful one an agent session has nowhere to be put.
 	human bool
 	// person marks a browser whose one session a person is driving with the fence lifted. Like human
 	// it belongs to the BROWSER, and it is read and written under Pool.mu.
@@ -174,7 +164,7 @@ type entry struct {
 	opening int
 }
 
-// New builds a pool. maxSessions is spec §8's max_sessions; limits are its profile ceilings.
+// New builds a pool. maxSessions is the max_sessions setting; limits are the profile ceilings.
 func New(launcher Launcher, store profile.Store, limits profile.Limits, maxSessions int) *Pool {
 	if maxSessions < 1 {
 		maxSessions = 1
@@ -333,9 +323,9 @@ func (p *Pool) Close(ctx context.Context, id browser.SessionID) error {
 
 // Shutdown stops every browser and discards every ephemeral profile.
 //
-// It is not optional housekeeping. Spec §9.3 measured that the process the launcher spawned is not
-// the browser: without this, the sidecar exits, Chrome keeps running with our argv, the profile stays
-// locked, and the next launch silently inherits it.
+// Not optional: the process the launcher spawned is not the browser (measured). Without this the
+// sidecar exits, Chrome keeps running with our argv, the profile stays locked, and the next launch
+// silently inherits it.
 func (p *Pool) Shutdown(ctx context.Context) {
 	p.mu.Lock()
 	holders := make([]*entry, 0, len(p.running))
@@ -350,7 +340,10 @@ func (p *Pool) Shutdown(ctx context.Context) {
 	p.sessions = map[browser.SessionID]placed{}
 	embeddedGone := p.embeddedProjects
 	p.embeddedProjects = nil
+	ownerGone := p.ownerTabs
+	p.ownerTabs = nil
 	p.mu.Unlock()
+	p.shutdownOwnerTabs(ctx, ownerGone)
 
 	p.endWatchers(browser.EndGone, gone...)
 	p.endPanelListeners(browser.PanelSessionClosed, gone...)
@@ -373,7 +366,7 @@ func (p *Pool) finishOpening(holder *entry) {
 	p.mu.Unlock()
 }
 
-// reserve takes one of spec §9.6's session slots, or refuses.
+// reserve takes one of the session slots, or refuses.
 func (p *Pool) reserve() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -433,10 +426,9 @@ func (p *Pool) acquire(ctx context.Context, placement browser.Placement, policy 
 		personDriving := existing.person
 		p.mu.Unlock()
 		if existing.human || personDriving {
-			// Spec §4.1 and §4.4: while a person is driving this profile, the agent does not get a
-			// browser in it. Refused rather than queued or relaunched — relaunching would take the
-			// window out from under someone mid-login, and queueing would hold an HTTP request open
-			// for as long as a person takes, which spec §4.4 rule 2 says has no bound at all.
+			// While a person is driving this profile, the agent gets no browser in it. Refused rather
+			// than queued or relaunched: relaunching would take the window out from under someone
+			// mid-login, and queueing would hold an HTTP request open for an unbounded time.
 			return nil, fmt.Errorf("%w: %s", browser.ErrPersonIsDriving, placement.Profile)
 		}
 		if existing.visible != visible {
@@ -524,9 +516,8 @@ func (p *Pool) start(ctx context.Context, holder *entry, policy fence.Policy) {
 // release drops a session and, when it was the last one, the browser and the profile with it.
 //
 // Shutting down an idle browser rather than keeping it warm costs a relaunch on the next session and
-// buys three things: the graceful close that flushes the profile to disk (spec §4.2), the hundreds of
-// megabytes §9.6 cares about, and — on Windows especially — a directory nothing is holding open when
-// an ephemeral profile has to be deleted.
+// buys: the graceful close that flushes the profile to disk, the hundreds of megabytes of memory,
+// and (on Windows especially) a directory nothing holds open when an ephemeral profile is deleted.
 func (p *Pool) release(ctx context.Context, holder *entry, id browser.SessionID) {
 	p.mu.Lock()
 	if id != "" {
@@ -559,22 +550,15 @@ func (p *Pool) release(ctx context.Context, holder *entry, id browser.SessionID)
 //
 // # Why it chases instead of asking once
 //
-// It used to be one call with the error thrown away, and the promise underneath it — spec §5.1, an
-// ephemeral profile dies with its run — quietly did not hold. The removal RACES the browser's own
-// death. Stop() issues `taskkill /T /F` and then waits on the launcher's pid, which spec §9.3 says
-// is not the browser: the renderers it just killed can still be exiting, still holding handles into
-// the profile directory, when RemoveAll walks it. On Windows an open handle is enough to make a file
-// undeletable, so the call fails, and `_ =` meant nothing anywhere said so.
+// The removal RACES the browser's own death. Stop() issues `taskkill /T /F` and then waits on the
+// launcher's pid, which is not the browser: renderers it just killed can still be exiting, holding
+// handles into the profile directory, when RemoveAll walks it. On Windows an open handle makes a
+// file undeletable. MEASURED: the "directory is gone the instant the last session closes" assertion
+// fails intermittently and passes in isolation, the shape of a race. The window is short, so this
+// asks again, bounded because a profile held open FOREVER is a different fault and must not hang.
 //
-// MEASURED against the gate: the assertion that the directory is gone the instant the last session
-// closes fails intermittently and passes in isolation, which is the shape of a race and not of a
-// slow machine. The window is short — the handles go as the processes finish — so this asks again
-// rather than waiting once for a guessed interval, and the total is bounded because a profile that
-// something is holding open FOREVER is a different fault and must not become a hang here.
-//
-// The final failure is still swallowed, and that is a decision rather than an oversight: this
-// package has nowhere to report to, and Store.SweepEphemeral takes the leftovers at the next start.
-// It is a backstop and not a fix — until that start, a profile the spec says is gone is on disk.
+// The final failure is swallowed on purpose: this package has nowhere to report to, and
+// Store.SweepEphemeral takes the leftovers at the next start. A backstop, not a fix.
 func (p *Pool) discard(ref profile.Ref) {
 	if ref.Persistent() {
 		return
@@ -584,13 +568,9 @@ func (p *Pool) discard(ref profile.Ref) {
 
 // chase repeats an attempt until it succeeds or the window closes, and hands back the last error.
 //
-// A free function taking the attempt rather than a loop inside discard, because the thing worth
-// testing is the chasing and the caller it exists for cannot be made to fail on demand: profile.Store
-// is a concrete type over a real directory, so a test that went in through discard would be a test of
-// the filesystem's mood on the day it ran.
-//
-// It always attempts at least once, including when the window is zero or negative. A caller that
-// passed no window meant "try", not "do nothing".
+// A free function taking the attempt, because profile.Store is a concrete type over a real
+// directory and cannot be made to fail on demand. It always attempts at least once, even when the
+// window is zero or negative.
 func chase(attempt func() error, within, gap time.Duration) error {
 	deadline := time.Now().Add(within)
 	for {
@@ -614,16 +594,31 @@ func (p *Pool) lookup(id browser.SessionID) (placed, error) {
 
 // fingerprintOf reduces a placement's two lists to something comparable.
 //
-// Normalised and sorted, so that a list the núcleo happened to send in a different order does not
-// look like a different policy and tear down a working browser. Entries that normalise to nothing are
-// dropped here for the same reason fence.Policy rejects them: they must not be the difference between
-// two fingerprints when they are not the difference between two policies.
+// Normalised and sorted, so a different send order does not look like a different policy and tear
+// down a working browser. Entries that normalise to nothing are dropped for the same reason
+// fence.Policy rejects them.
 //
-// BOTH lists, and they are kept apart by the separator rather than merged: a profile that may read
-// two sites and write to neither must not fingerprint the same as one that may read one and write to
-// the other, and concatenating the two lists into one bag is exactly how it would.
+// BOTH lists, kept apart by the separator rather than merged: reading two sites and writing to
+// neither must not fingerprint like reading one and writing to the other.
 func fingerprintOf(placement browser.Placement) string {
-	return normalisedList(placement.Origins) + " | " + normalisedList(placement.Writable)
+	return normalisedList(placement.Origins) + " | " + normalisedList(placement.Writable) +
+		" | " + sortedStrings(placement.LocalOrigins) + " | " + sortedInts(placement.ForbiddenPorts)
+}
+
+func sortedStrings(values []string) string {
+	sorted := append([]string(nil), values...)
+	sort.Strings(sorted)
+	return strings.Join(sorted, " ")
+}
+
+func sortedInts(values []int) string {
+	sorted := append([]int(nil), values...)
+	sort.Ints(sorted)
+	parts := make([]string, len(sorted))
+	for i, value := range sorted {
+		parts[i] = strconv.Itoa(value)
+	}
+	return strings.Join(parts, " ")
 }
 
 func normalisedList(origins []string) string {

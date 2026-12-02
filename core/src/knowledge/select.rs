@@ -11,21 +11,21 @@ pub(super) const NEUTRAL_UTILITY: f64 = 0.5;
 pub(super) const NEUTRAL_RECENCY: f64 = 0.5;
 
 /// The weight of each signal. Two tables, each summing to 1.0: one for a briefing that has a query
-/// vector and one for a briefing that has none (spec 5.2).
+/// vector and one for a briefing that has none.
 pub(super) struct Weights {
-    /// Confirmed by owner 2026-09-23. The text match against this very work is the most direct evidence of relevance, but it is 0.0 for every row on day one, so it cannot be the whole score.
+    /// The text match against this very work is the most direct evidence of relevance, but it is 0.0 for every row on day one, so it cannot be the whole score.
     pub(super) fts: f64,
-    /// SIM: confirmed by owner 2026-10-06 (destilador spec 5.2); taken from FTS because both measure relevance to the task.
+    /// Similarity; taken from FTS because both measure relevance to the task.
     pub(super) sim: f64,
-    /// Confirmed by owner 2026-09-23. Files and map communities overlap: the signal this project has for free because it already builds the map (spec §5.1).
+    /// Files and map communities overlap: the signal this project has for free because it already builds the map.
     pub(super) structure: f64,
-    /// Confirmed by owner 2026-09-23. Measured outcomes. When the other signals are equal,
+    /// Measured outcomes. When the other signals are equal,
     /// `use_ * NEUTRAL_UTILITY >= recency` guarantees that a never-shown row never scores below a
-    /// failed row. At the extreme they tie, and `(layer, kind, id)` breaks the tie (spec §5.4).
+    /// failed row. At the extreme they tie, and `(layer, kind, id)` breaks the tie.
     pub(super) use_: f64,
-    /// Confirmed by owner 2026-09-23. The chain already decides entitlement; specificity only tips a contradiction towards the most specific scope (spec §3.4).
+    /// The chain already decides entitlement; specificity only tips a contradiction towards the most specific scope.
     pub(super) scope: f64,
-    /// Confirmed by owner 2026-09-23. Decay (spec §8.1) measures less than it seems — run-less contexts leave no trace to refresh it (D15) — so it weighs least.
+    /// Decay measures less than it seems — run-less contexts leave no trace to refresh it — so it weighs least.
     pub(super) recency: f64,
 }
 
@@ -79,7 +79,7 @@ pub(super) fn scored_candidates<'a>(
                 // the best match is 1). Without one (no-embedder path) `brief::lift_fts` lifts
                 // it onto `[MIN_RELEVANCE, 1.0]` for rows at or above its floor, and leaves a
                 // weaker row at its raw share, which the gate then drops. The clamp keeps
-                // out-of-contract input from outweighing the rest (spec 5.5).
+                // out-of-contract input from outweighing the rest.
                 s_fts: finite_or_zero(row.s_fts).clamp(0.0, 1.0),
                 s_sim: finite_or_zero(row.s_sim).clamp(0.0, 1.0),
                 s_scope: scope_specificity(row, context)?,
@@ -216,7 +216,7 @@ pub(super) fn median_measured_utility(known: &[Known]) -> f64 {
         .filter(|row| row.outcome_count > 0)
         .map(|row| row.green_count as f64 / row.outcome_count as f64)
         .collect();
-    // An unmeasured row is never scored as worse than even (owner, 2026-09-24).
+    // An unmeasured row is never scored as worse than even.
     median(measured)
         .map(|m| m.max(NEUTRAL_UTILITY))
         .unwrap_or(NEUTRAL_UTILITY)
@@ -280,6 +280,7 @@ pub(super) fn same_scope(row: &Known, scope: &Scope) -> bool {
 pub(super) fn scope_heading(scope: &Scope) -> String {
     match scope {
         Scope::Machine => "\n\nHouse-wide knowledge:".into(),
+        Scope::Area(id) => format!("\n\nCraft principles for area {id}:"),
         Scope::Project(id) => format!("\n\nKnowledge about project {id}:"),
         Scope::Team(id) => format!("\n\nKnowledge for team {id}:"),
         Scope::Agent(id) => format!("\n\nKnowledge for agent {id}:"),
@@ -425,13 +426,15 @@ pub(super) fn select_pass<'a>(
 ///
 /// Consolidator measurements count only when they have both their episodic shape and a measured
 /// observation count. `recall` shares this rule with briefing admission rather than inventing a
-/// second meaning for `active`. A third exception is opened deliberately, by owner decision D3: a
-/// distilled episode (`source = 'distiller'`, active on trial) reaches a node unapproved, spec
-/// `<state_dir>/specs/2026-10-05-destilador-design.md` section 4.6. This function must NOT be
+/// second meaning for `active`. A third exception is opened deliberately: a
+/// distilled episode (`source = 'distiller'`, active on trial) reaches a node unapproved. This function must NOT be
 /// narrowed to say so: a distilled semantic or procedural row a person approved is `active` with
 /// `source = 'distiller'` too, and it is approved. A proposed one never gets here. The other named
 /// exception is not approval: `admitted` separately requires a same-job working row with
 /// well-tagged evidence.
+///
+/// `active` includes `trial = 1`: a distilled lesson on trial is admitted to prompts at once, so
+/// "approved" here means admissible, not permanent. Only the owner's confirm clears `trial`.
 pub fn approved(row: &Known) -> bool {
     match row.status.as_str() {
         "active" if row.source == "consolidator" => {
@@ -446,8 +449,7 @@ pub fn approved(row: &Known) -> bool {
 // `select` is the last thing between a `proposed` row and a node's prompt, and something that
 // reaches a prompt unapproved makes the approval decorative, which is the entire mechanism.
 // The named exceptions are a measured consolidator observation, a working fact with well-tagged
-// evidence read inside the same job, and -- opened deliberately by owner decision D3, spec
-// `<state_dir>/specs/2026-10-05-destilador-design.md` section 4.6 -- a distilled episode (`source =
+// evidence read inside the same job, and -- opened deliberately -- a distilled episode (`source =
 // 'distiller'`) active on trial, which `approved` already lets through; spelling their complete
 // shapes here keeps a fourth one out.
 pub(super) fn admitted(row: &Known, context: &Context) -> bool {
@@ -495,7 +497,7 @@ pub(super) fn textual_relevance(row: &Known, context: &Context) -> f64 {
 
 /// Select a bounded briefing without doing I/O.
 ///
-/// Admission applies spec §4.5 first: approved rows plus the two named exceptions, measured
+/// Admission applies first: approved rows plus the two named exceptions, measured
 /// consolidator observations and same-job working facts with well-tagged evidence. Structure then
 /// owns its bytes first. Populated layers claim their item floors, and candidates left over compete in
 /// [`ordered_candidates`] order. The first pass discovers which scope groups are cut; the second
@@ -573,7 +575,7 @@ pub fn select(known: &[Known], context: &Context, budget: &Budget) -> Brief {
 /// Appended to the brief and never replacing it, exactly as `notes::render` is — a node handed a
 /// standing instruction instead of its task does the standing instruction.
 /// It trusts [`select`] for admission and holds no second copy of the rule.
-#[cfg_attr(not(test), allow(dead_code))] // Tests only since Task 3.4; production goes through brief::of.
+#[cfg_attr(not(test), allow(dead_code))] // Tests only; production goes through brief::of.
 pub fn render(known: &[Known], context: &Context) -> Option<String> {
     select(known, context, &Budget::default()).block
 }

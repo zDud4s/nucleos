@@ -4,6 +4,7 @@ import { isApiRefusal } from "../data/client";
 import { useProjectRecord, useRemoveProject } from "../data/projects";
 import { heldBy, onRecord } from "../data/roster";
 import { Button } from "../ui/Button";
+import { Checkbox } from "../ui/Checkbox";
 import { ConfirmButton } from "../ui/ConfirmButton";
 import { ErrorNote } from "../ui/ErrorNote";
 import { RefusalNote } from "../ui/RefusalNote";
@@ -21,11 +22,9 @@ import { DAEMON_NAME } from "../copy";
  * **A plain remove is one press; remove-and-forget is armed and confirmed.** The plain remove is
  * reversible — the folder stays, the history stays, adding the project back finds both — so the
  * reading above the button IS its interlock: a folder path, what is on record, and a checkbox in
- * between. Ticking that box turns it into the one irreversible act on this page, and this panel used
- * to give it the weaker ceremony of the two: one click deleted 58 runs under a sentence that still
- * said "nothing on disk is touched". So with the box ticked the button becomes a `ConfirmButton`,
- * which is where the two-click arming earns its place, and the sentence stops promising what is no
- * longer true.
+ * between. Ticking that box turns it into the one irreversible act on this page, so with the box
+ * ticked the button becomes a `ConfirmButton` (two-click arming) and the sentence stops promising
+ * that nothing on disk is touched.
  */
 export interface RemoveProjectProps {
   /** The panel's id, so the toggle that opened it can point at it with `aria-controls`. */
@@ -160,8 +159,7 @@ export function RemoveProject({
         <p className="text-xs text-text-muted">{projectId} has nothing on record.</p>
       ) : (
         <label className="ws-dialog-option">
-          <input
-            type="checkbox"
+          <Checkbox
             checked={forget}
             onChange={(event) => setForget(event.target.checked)}
           />
@@ -205,21 +203,20 @@ export function RemoveProject({
             }}
           />
         ) : (
-          // The app tried and could not: the error rung, next to the button that caused it. It was
-          // faint 12px text — the one failure on this page that read quieter than a column label.
+          // The app tried and could not: the error rung, next to the button that caused it.
           <ErrorNote>the {DAEMON_NAME} is not responding: nothing was removed</ErrorNote>
         ))}
 
       {/* Drawn inside a modal: the answer row on its bottom edge, right-aligned, the act last. */}
       <div className="ws-dialog-actions">
         <Button variant="ghost" onClick={onCancel}>
-          cancel
+          Cancel
         </Button>
         {forgetting ? (
           <ConfirmButton
             variant="danger-solid"
-            label={removal.isPending ? "removing…" : "remove and forget"}
-            confirmLabel={`delete ${has} for good`}
+            label={removal.isPending ? "Removing…" : "Remove and forget"}
+            confirmLabel={`Delete ${has} for good`}
             subject={projectId}
             describedBy={consequenceId}
             disabled={disabled}
@@ -227,7 +224,7 @@ export function RemoveProject({
           />
         ) : (
           <Button variant="danger-solid" disabled={disabled} onClick={remove}>
-            {removal.isPending ? "removing…" : "remove"}
+            {removal.isPending ? "Removing…" : "Remove"}
           </Button>
         )}
       </div>

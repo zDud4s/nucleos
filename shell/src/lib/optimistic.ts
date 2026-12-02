@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient, type QueryKey } from "@tanstack/react-query";
 
 /**
- * Optimistic mutation helper (#6).
+ * Optimistic mutation helper.
  *
  *   const m = useOptimisticMutation({
  *     queryKey, mutationFn: (v) => api(v),

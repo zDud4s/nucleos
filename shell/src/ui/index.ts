@@ -48,6 +48,7 @@ export {
 } from "./Palette";
 export { Panel, type PanelProps, type PanelVariant } from "./Panel";
 export { ProviderMark, type ProviderMarkProps } from "./ProviderMark";
+export { PlayerCard, type PlayerCardProps, type PlayerStat } from "./PlayerCard";
 export { QueryState, type QueryLike, type QueryStateProps } from "./QueryState";
 export { Quiet, QuietTips, type QuietProps } from "./Quiet";
 export { Ring, type RingProps, type RingTrack } from "./Ring";
@@ -74,6 +75,7 @@ export {
   type Stage,
   type StageKey,
 } from "./RunPipeline";
+export { chainLegs, partOfText, reasonLabel, type RunChain } from "./runChain";
 /**
  * A container and its item in one module — the third recorded exception to one
  * primitive per file. See the header of `Rows.tsx`: a row exists only inside
@@ -82,6 +84,7 @@ export {
  */
 export { Row, Rows, type RowProps, type RowsProps } from "./Rows";
 export { Section, type SectionProps } from "./Section";
+export { SectionHead, type SectionHeadProps } from "./SectionHead";
 export { SectionTitle, type SectionTitleProps } from "./SectionTitle";
 export { ShareBar, type ShareBarProps, type ShareItem } from "./ShareBar";
 export { SlotPips, type SlotPipsProps } from "./SlotPips";
@@ -104,6 +107,7 @@ export { StepLine, type StepLineProps, type StepPoint, type StepSeries } from ".
 export { Teach, type TeachProps } from "./Teach";
 export { Tip, type TipProps, type TipState } from "./Tip";
 export { Term, type TermProps } from "./Term";
+export { LearnMore, type LearnMoreProps } from "./LearnMore";
 export { Well, type WellProps } from "./Well";
 export { Who, type WhoProps } from "./Who";
 export { readState, type StateDomain, type StateReading } from "./state-map";
@@ -149,12 +153,19 @@ export type { ListFilterProps, ListFilterChip } from "./ListFilter";
 export { Segmented, type SegmentedOption, type SegmentedProps } from "./Segmented";
 export { Select, type SelectProps } from "./Select";
 export { Switch, type SwitchProps } from "./Switch";
+export { Checkbox, Radio, type CheckboxProps, type RadioProps } from "./Checkbox";
 export { Callout, type CalloutProps } from "./Callout";
+export { ClampedText, type ClampedTextProps } from "./ClampedText";
 export { Drawer, type DrawerProps } from "./Drawer";
+export { SheetButton, type SheetButtonProps } from "./SheetButton";
 /**
  * A table and its two cells in one module — the exception to one primitive per file `Rows.tsx`
  * records: `num` and `muted` mean nothing on a cell outside a `.ui-table`.
  */
 export { Table, Td, Th, type TableProps, type TdProps, type ThProps } from "./Table";
 export { LinkTabs, type LinkTab, type LinkTabsProps } from "./LinkTabs";
+export { PageTransition, type PageTransitionProps } from "./PageTransition";
+export { StateView, type StateViewKind, type StateViewProps } from "./StateView";
+export { LOADING_DELAY_MS, LOADING_MIN_MS, useDelayedLoading } from "./useDelayedLoading";
+export { LogoMark, type LogoMarkProps, type LogoMode } from "./LogoMark";
 export { toastManager, Toaster, ToastProvider, useToastOnce, type ToastOptions, type ToastType } from "./toast";

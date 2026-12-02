@@ -9,23 +9,18 @@ import { useHiddenProviders } from "./notch-providers";
 /**
  * The two windows every provider is drawn with, outermost first.
  *
- * Fixed here rather than taken from the answer, and that is the point: a provider whose quota could
- * not be read carries no windows at all, and a notch built from whatever arrived would silently
- * lose its rings instead of drawing them dashed. The names are the daemon's vocabulary (`5h`,
- * `7d`), not the vendor's.
+ * Fixed here rather than taken from the answer: a provider whose quota could not be read carries
+ * no windows, and the notch would silently lose its rings instead of drawing them dashed. The names
+ * are the daemon's vocabulary (`5h`, `7d`).
  */
 const WINDOWS = ["7d", "5h"] as const;
 
 /**
  * How long the panel stays open after the pointer leaves it.
  *
- * **Folding on the instant was the other half of the bumpy hover.** A pointer that slips a pixel
- * past the rounded corner, or across the edge while the floating window is still being resized
- * round the panel, reads as a leave — and a notch that folds on every leave and unfolds on every
- * enter flickers between the two for as long as somebody is trying to read it. A quarter of a
- * second is long enough to forgive that and short enough that a notch the pointer has really left
- * is already going by the time anybody looks back. A pointer that returns in the meantime cancels
- * it, so the panel never folds under somebody reading it.
+ * Folding on the instant flickers: a pointer that slips a pixel past the rounded corner, or across
+ * the edge while the floating window is being resized, reads as a leave. A quarter of a second
+ * forgives that; a pointer that returns in the meantime cancels the fold.
  */
 const LINGER_MS = 240;
 
@@ -43,10 +38,12 @@ const FOLD_MS = 140;
 const TAIL_AT = 26;
 
 /**
- * The rings' outer diameter on the rail. `.app-main-notched` and the flare radii in `app.css` are
- * measured off it (38 + `--space-3` either side = a 62px rail) and have to follow it.
+ * The rings' outer diameter on the rail, and their finer track (B2 board: 32px, 2.5px tracks, 2px
+ * apart). The 46px gutter `--gutter-notch` is measured off it and has to follow it.
  */
-const RING_SIZE = 38;
+const RING_SIZE = 32;
+const RING_STROKE = 2.5;
+const RING_GAP = 2;
 
 /**
  * How far a press has to move, in screen pixels, before it is a drag rather than a click. Four is
@@ -129,11 +126,10 @@ type Phase = "folded" | "open" | "folding";
 
 export interface QuotaNotchProps {
   /**
-   * Which host is drawing it (design D8). `contained` is the right edge of the page area, `global`
-   * a window of its own against the right edge of the screen. Both are folded at rest and unfold
-   * when the pointer reaches them, or when focus does. Focus is the weaker of the two in the
-   * floating host, and deliberately said so: that window is outside the Alt+Tab order, so focus
-   * only ever arrives after a click or from assistive tech (see the move control below).
+   * Which host is drawing it. `contained` is the right edge of the page area, `global` a window of
+   * its own against the right edge of the screen. Both unfold on pointer or focus. Focus is weaker
+   * in the floating host: that window is outside the Alt+Tab order, so focus only arrives after a
+   * click or from assistive tech (see the move control below).
    */
   host?: NotchMode;
   /**
@@ -167,56 +163,37 @@ export interface QuotaNotchProps {
  * How much of each assistant's usage window is gone, hanging off an edge.
  *
  * **Any edge of the screen, and the edge decides the axis.** Left and right keep a vertical column;
- * top and bottom lay the readings out side by side (`data-edge`, `app.css`). The right edge is where
- * it starts, because it is the edge with the most room to grow into; dragging the rail to another
- * edge moves it there (`follow`), and the bubble always opens away from the edge it hangs from.
+ * top and bottom lay the readings out side by side (`data-edge`, `app.css`). It starts on the right
+ * edge; dragging the rail moves it (`follow`), and the bubble always opens away from its edge.
  *
- * **Folded at rest, in both hosts, and that changed.** The contained host used to be drawn open
- * always, on the argument that a page has room to spare. A lateral column makes that argument
- * false: open always, it is a wall down the right-hand side of whatever page is in front. So both
- * hosts now show the rings alone until somebody asks, and the asking is a hover or a focus.
+ * **Folded at rest, in both hosts.** Open always, a lateral column is a wall down the side of
+ * whatever page is in front, so both hosts show the rings alone until hover or focus.
  *
  * **The panel opens from where the rings are, and it waits before it goes.** Both hosts hang the
- * notch by the top of its FOLDED drawing — `--quota-notch-rest` here, `rest` in `notch_fit` for
- * the floating window — so unfolding grows the drawing down and to the left, and the first ring
- * stays exactly where the pointer found it. Centred on its own height, as it was, every unfold
- * moved the rings away by half of what it grew. And leaving folds only after `LINGER_MS`, so a
- * pointer that slips off an edge for a moment is not answered with a fold and a re-open.
+ * notch by the top of its FOLDED drawing (`--quota-notch-rest` here, `rest` in `notch_fit` for the
+ * floating window), so unfolding grows the drawing down and left and the first ring stays under the
+ * pointer. Leaving folds only after `LINGER_MS`.
  *
- * **One component, two hosts.** Nothing about the reading changes between them — only which way
- * the move control points. The contained host is also the recoil if the floating window misbehaves
- * (risk R1), which is why it keeps working with no Rust side at all.
+ * **One component, two hosts.** Only the direction of the move control differs. The contained host
+ * is also the fallback if the floating window misbehaves, so it works with no Rust side at all.
  *
  * **A folded notch must not draw an old answer like a live one.** `GET /quota` answers 200 with
- * `source: "stored"` when the quota sidecar cannot be reached, carrying whatever figures were
- * last recorded — so an outage arrives as numbers rather than as an error. Unfolded, the notch
- * says "last known" in words. Folded, which is where it spends its life, it said nothing whatever,
- * and that is the one thing this app forbids itself: stale and current may never render as one. So
- * the whole drawing carries `data-stored`, and the rail's readings go quiet (`app.css`). It was a
- * dashed edge once, and the owner did not want a frame flickering round the notch every time the
- * sidecar missed a refresh. No tone either way, because `.ui-note-stale` settled the house style:
- * say stale without borrowing a colour that would claim something about the quota instead of
- * about the reading of it.
+ * `source: "stored"` when the quota sidecar cannot be reached, carrying the last recorded figures.
+ * Stale and current may never render as one, so the whole drawing carries `data-stored` and the
+ * rail's readings go quiet (`app.css`). No dashed edge (it flickered on every missed refresh) and
+ * no tone (`.ui-note-stale` is the house style: say stale without claiming something about the
+ * quota itself).
  *
- * **The rail never changes shape; the reading opens beside it.** The unfolded notch used to grow
- * the rail itself into a wide panel holding every provider at once. It now opens a bubble to the
- * left of the rail for ONE provider — the ring under the pointer — with a tail pointing at that
- * ring, which is the owner's reference for this design. The rail keeps its width, its flared ends
- * and its rings exactly where they were, so nothing the pointer is on moves.
+ * **The rail never changes shape; the reading opens beside it.** A bubble opens to the left of the
+ * rail for ONE provider (the ring under the pointer), with a tail pointing at that ring, so
+ * nothing the pointer is on moves.
  *
- * **A mark on the rail, a name in the bubble.** On the rail the provider is a glyph inside its ring:
- * at that size the word cost more room than the drawing it labelled. The bubble has the room, and
- * titles itself with the mark and the name — the first thing a reader of it wants to know, and the
- * one thing the ring beside it could only imply. Colour reinforces and never states.
+ * **A mark on the rail, a name in the bubble.** On the rail the provider is a glyph inside its
+ * ring; the bubble titles itself with the mark and the name. Colour reinforces and never states.
  *
- * **One figure at rest, and that is a reversal.** The folded notch used to be arcs alone — the
- * numbers waited for the pointer — and the owner's reference for this design puts a percentage
- * under every ring, which is what the rest of the drawing was already implying and refusing to
- * say. An arc answers *roughly how much*; the number beside it is what somebody decides on, and
- * making them hover for it costs a gesture to read the one thing the notch exists for. So each
- * ring now carries the fullest of its windows, WITH that window's name — a bare percentage over
- * two windows would be a figure nobody can attribute. Everything else still waits for the pointer:
- * the second window, the resets, the fidelity and the way to the other host.
+ * **One figure at rest.** Each ring carries the fullest of its windows WITH that window's name (a
+ * bare percentage over two windows could not be attributed). The second window, the resets, the
+ * fidelity and the way to the other host wait for the pointer.
  */
 export function QuotaNotch({ host = "contained", onMove, line, place, onPlace }: QuotaNotchProps) {
   const quota = useQuota();
@@ -234,8 +211,8 @@ export function QuotaNotch({ host = "contained", onMove, line, place, onPlace }:
   const drawing = useRef<HTMLDivElement>(null);
   const rail = useRef<HTMLDivElement>(null);
   // The drawing's length along its edge folded — its height on a side edge, its width on the top or
-  // bottom — for the contained host to hang from (`app.css`, `.quota-notch-contained`). Measured rather than derived: it is two rings or three, the flares
-  // and some padding, and a sum of tokens written out here would be one more thing to keep equal.
+  // bottom — for the contained host to hang from (`app.css`, `.quota-notch-contained`). Measured
+  // rather than derived, so there is no sum of tokens to keep equal.
   const [rest, setRest] = useState<number | undefined>(undefined);
   // Where the bubble sits and where its tail points, both measured along the edge from the drawing's
   // start — its top on a side edge, its left on the top or bottom.
@@ -282,9 +259,7 @@ export function QuotaNotch({ host = "contained", onMove, line, place, onPlace }:
     );
   }, [reached, active, count, vertical]);
 
-  // Nothing until the first answer. A notch drawn empty would say "nothing is burned", which is the
-  // most misleading thing this feature could claim — and it would say it at exactly the moment
-  // nobody has measured anything yet.
+  // Nothing until the first answer: an empty notch would say "nothing is burned".
   // The same holds when every provider there is has been hidden: the owner asked for no notch.
   if (quota.data === undefined || visible.length === 0) return null;
 
@@ -304,9 +279,8 @@ export function QuotaNotch({ host = "contained", onMove, line, place, onPlace }:
     setPhase("open");
   };
 
-  // Every step of a drag goes to the host once per frame at most. The floating host answers each
-  // with a fit, which moves a window — sixty of those a second is the ceiling worth paying, and a
-  // pointer reports far more often than that on a fast mouse.
+  // Every step of a drag goes to the host once per frame at most: the floating host answers each
+  // with a fit that moves a window, and a fast mouse reports far more often than 60 Hz.
   const carry = (next: NotchPlace) => {
     if (onPlace === undefined) return;
     if (pending.current !== null) {
@@ -586,14 +560,16 @@ export function QuotaNotch({ host = "contained", onMove, line, place, onPlace }:
               >
                 {/*
                   Smaller than `Ring`'s default, on the owner's call: the notch was taking more of
-                  the edge than its reading is worth. At 38 the hole is 16px, so the mark drops to
-                  12 to keep air round it. `RING_SIZE` drives the rail's width in `app.css`.
+                  the edge than its reading is worth. At 32 the hole is 14px, so the mark is
+                  10 to keep air round it. `RING_SIZE` drives the rail's width in `app.css`.
                 */}
                 <Ring
                   label={provider.provider}
                   tracks={tracks}
                   size={RING_SIZE}
-                  mark={<ProviderMark provider={provider.provider} size={12} />}
+                  stroke={RING_STROKE}
+                  gap={RING_GAP}
+                  mark={<ProviderMark provider={provider.provider} size={10} />}
                 />
                 {/*
                   The one figure the notch says at rest: the window with least left in it, named. A
@@ -653,17 +629,13 @@ function tracksOf(provider: QuotaProvider): RingTrack[] {
 /**
  * The window with least left in it, or nothing when none of them is a live figure.
  *
- * **A stale window is not a candidate, and that is the whole care in this function.** `stale` means
- * the figure is real and the window it describes has already rolled over — so the number is almost
- * certainly no longer true, and what is left of that window is probably all of it. The panel can
- * print such a figure because it prints "reset 2h ago" beside it; the rest figure has one line and
- * no room to say so, and 97% under a ring whose arc is grey would be the app drawing stale and
- * current as one thing (`PRODUCT.md`). A provider with nothing but stale windows says the same dash
- * as one nobody could read at all: no current figure. The arcs still carry the reading, and the
- * hover text still explains it.
+ * **A stale window is not a candidate.** `stale` means the window has already rolled over, so the
+ * figure is almost certainly no longer true. The panel prints it beside "reset 2h ago"; the rest
+ * figure has no room for that, and 97% under a grey arc would draw stale and current as one thing
+ * (`PRODUCT.md`). A provider with only stale windows gets the same dash as an unreadable one; the
+ * arcs and hover text still carry the reading.
  *
- * Ties go to the outermost track, which is the order `WINDOWS` is written in — two windows at the
- * same percentage are the same news, and the long one is the one that stays true longer.
+ * Ties go to the outermost track (the order of `WINDOWS`).
  */
 function fullest(tracks: RingTrack[]): RingTrack | undefined {
   return tracks
@@ -677,10 +649,8 @@ function fullest(tracks: RingTrack[]): RingTrack | undefined {
 /**
  * The bar's tone, from the one map — the same reading `Ring` paints its arc with.
  *
- * Never chosen here, for the reason the ring gives: a bar and an arc drawn from the same track may
- * not disagree about what it means, and `readState` is what makes that structural rather than
- * remembered. A state the map has no reading for falls to `off`, the tone with the least claim in
- * it.
+ * A bar and an arc drawn from the same track may not disagree, and `readState` makes that
+ * structural. A state the map has no reading for falls to `off`.
  */
 function toneOf(track: RingTrack): string {
   return readState(track.domain, track.state)?.tone ?? "off";
@@ -709,14 +679,11 @@ function windowTitle(name: string): string {
 /**
  * When a window reopens, in the words this app already uses for a time.
  *
- * Through `relativeText` rather than a second formatter, and that is worth naming because the
- * reference design this came from writes two units — "Resets in 3 Days 3h". One spelling of a
- * duration beats fidelity to it: a second one drifts, and this app has said "in 3d" everywhere
- * else since long before the notch existed.
+ * Goes through `relativeText` rather than a second formatter: one spelling of a duration ("in 3d")
+ * beats fidelity to a reference design that writes two units.
  *
- * The verb carries the sign, because a reset in the past is not a countdown and must not read like
- * one. A window with no announced reset says so: that is a real answer from a provider, not a
- * missing field.
+ * The verb carries the sign, because a reset in the past is not a countdown. A window with no
+ * announced reset says so: that is a real answer from a provider, not a missing field.
  */
 function resetPhrase(provider: QuotaProvider, name: string, now: number): string {
   const window = provider.windows.find((candidate) => candidate.window === name);
@@ -740,15 +707,11 @@ function fidelityPhrase(provider: QuotaProvider, now: number): string {
 /**
  * The hover text: the fidelity, the age, and each window in words.
  *
- * It carries the provider's NAME, which the drawing no longer prints. That is the trade the mark
- * makes: a glyph is recognised faster than a word is read, and the word is one hover away for
- * anybody who does not know the glyph yet.
+ * It carries the provider's NAME, which the drawing no longer prints (the glyph stands for it).
  */
 function titleOf(provider: QuotaProvider): string {
-  // The vendor's own word for how bad this is, when it sent one. `QuotaProvider.severity` is
-  // documented as shown and never acted on, and it was neither: the field arrived, nothing drew
-  // it, and the doc described a plan. Here is where it belongs — beside the fidelity, which is
-  // the other fact about the READING rather than about one window of it.
+  // The vendor's own word for how bad this is, when it sent one. `QuotaProvider.severity` is shown
+  // and never acted on; it sits beside the fidelity, the other fact about the READING.
   const said = provider.severity.trim() === "" ? "" : ` · ${provider.severity.trim()}`;
   const head = `${provider.provider} (${provider.fidelity})${said}`;
   if (provider.windows.length === 0) {

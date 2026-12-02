@@ -2,9 +2,7 @@
 //!
 //! A linked worktree is a checkout of TRACKED files, and the workflow lives in gitignored ones —
 //! `.claude/skills`, `.claude/agents`, `.agents/skills` — so a chat rooted in a worktree finds no
-//! skills, no phase cockpits and no classifier hook, and falls to `McpOnly` without a word (the
-//! chats-as-a-development-environment design, P5). The owner's answer to its Q8 (decision of
-//! 2026-10-11): the chat seeds the workflow itself, but only into a worktree that has NONE of it,
+//! skills, no phase cockpits and no classifier hook, and falls to `McpOnly` without a word. The owner's decision: the chat seeds the workflow itself, but only into a worktree that has NONE of it,
 //! never over a version of its own, and never `.ai/` — that holds memory, plans and state only
 //! that worktree may have, and a copy would overwrite them with no backup.
 //!
@@ -166,7 +164,10 @@ mod tests {
     /// A main checkout with the workflow and a linked worktree beside it, laid out the way git
     /// leaves them, without running git.
     fn checkout_and_worktree(hook: bool) -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let root = tempfile::TempDir::new().unwrap();
+        // Canonical temp root: `seed_if_empty` canonicalizes the main checkout, and CI's TEMP is an
+        // 8.3 short name whose spelling would key a different unit config dir than the wiring above.
+        let root = tempfile::TempDir::new_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
         let main = root.path().join("main");
         let tree = root.path().join("tree");
         let private = main.join(".git/worktrees/tree");
@@ -242,13 +243,18 @@ mod tests {
     fn a_chat_folder_wired_with_the_old_timeout_is_raised() {
         let (_root, _main, tree) = checkout_and_worktree(true);
         crate::governance::autopilot::wire_classifier_hook(&tree).unwrap();
-        let settings_path = tree.join(".claude/settings.json");
+        let settings_path = crate::engines::unit_config::settings_file(
+            &crate::engines::unit_config::unit_config_dir(&tree),
+        );
         let mut settings: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
         for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
             settings["hooks"][event][0]["hooks"][0]["timeout"] = serde_json::json!(3600);
         }
         std::fs::write(&settings_path, settings.to_string()).unwrap();
+        // The hook lives outside the tree now, so the folder needs a workflow of its own to count
+        // as one that is not seeded.
+        std::fs::create_dir_all(tree.join(".claude/skills/mine")).unwrap();
         // A folder with a workflow of its own, but nothing wired: it must gain no settings.
         let (_other_root, _other_main, unwired) = checkout_and_worktree(false);
         std::fs::create_dir_all(unwired.join(".claude/skills/mine")).unwrap();
@@ -265,7 +271,12 @@ mod tests {
                 "{event}"
             );
         }
-        assert!(!unwired.join(".claude/settings.json").exists());
+        assert!(
+            !crate::engines::unit_config::settings_file(
+                &crate::engines::unit_config::unit_config_dir(&unwired)
+            )
+            .exists()
+        );
     }
 
     #[test]

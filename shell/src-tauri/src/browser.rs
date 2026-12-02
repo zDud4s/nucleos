@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::browser_agent::{
-    agent_args, free_loopback_port, generation_dir_name, is_keepalive_tab_id, keepalive_label_for,
-    keepalive_tab_id, rebuild_decision, RebuildDecision,
+    agent_args, cdp_http_of, free_loopback_port, generation_dir_name, is_keepalive_tab_id,
+    keepalive_label_for, keepalive_tab_id, owner_args, rebuild_decision, RebuildDecision,
 };
 use serde::{Deserialize, Serialize};
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
@@ -42,7 +42,7 @@ use tauri::{
 
 /// Every event goes to the main window only: a browser tab's URL and title are the owner's
 /// business, and a broadcast would offer them to the pages themselves.
-const MAIN_LABEL: &str = "main";
+pub(crate) const MAIN_LABEL: &str = "main";
 
 /// `{tabId, url, title, loading, canGoBack, canGoForward, secure}`, on every navigation, title or
 /// load change.
@@ -60,6 +60,24 @@ const ENV_REBUILT_EVENT: &str = "browser://env-rebuilt";
 /// `{project: null, role: "agent"}`: the no-project agent environment was torn down after its last
 /// tab closed; the next agent tab without a project needs a new `browser_env_ensure`.
 const ENV_RETIRED_EVENT: &str = "browser://env-retired";
+
+/// The scope of a live tab, for the bind commands: its project (`None` = no project) and role. An
+/// unknown tab is `unknown_tab`.
+pub(crate) fn tab_scope(app: &AppHandle, tab_id: &str) -> Result<(Option<String>, Role), String> {
+    let state = app.state::<Browser>();
+    let registry = state.registry();
+    let key = registry.env_of(tab_id).ok_or("unknown_tab")?;
+    Ok((key.wire_project(), key.role))
+}
+
+/// The owner environment's CDP endpoint for a project (`None` = no project): `None` if that
+/// environment was not built yet or has no CDP. Read-only; it never creates the environment.
+pub(crate) fn owner_cdp_of(app: &AppHandle, project: Option<&str>) -> Option<String> {
+    let key = EnvKey::scoped(project, Role::Owner);
+    let state = app.state::<Browser>();
+    let port = state.registry().env(&key)?.cdp_port?;
+    Some(cdp_http_of(port))
+}
 
 /// A tab's webview label is this prefix followed by the tab id the React side minted.
 const LABEL_PREFIX: &str = "browser-";
@@ -102,16 +120,33 @@ impl Role {
     }
 }
 
-/// The scope word of the no-project environments: their data directory is `browser/none/<role>`
-/// and their keepalive id `agent-keepalive-none`. Reserved, so no project may carry it (any case:
-/// Windows directory names are case-insensitive), which keeps the scope apart from every project.
+/// The folder and keepalive word of [`Scope::None`]: its data directory is `browser/none/<role>`
+/// and its keepalive id `agent-keepalive-none`. Reserved, so no project may carry it (any case:
+/// Windows directory names are case-insensitive), which keeps its folder apart from every project's.
 const NO_PROJECT_SCOPE: &str = "none";
 
-/// An environment is one WebView2 data directory with one fixed argument string. Its scope is a
-/// project, or no project at all, held as the reserved word [`NO_PROJECT_SCOPE`].
+/// What an environment belongs to: a project, or no project at all.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Scope {
+    Project(String),
+    None,
+}
+
+impl Scope {
+    /// The one word this scope takes in a data directory and in a keepalive id.
+    fn dir_name(&self) -> &str {
+        match self {
+            Scope::Project(id) => id,
+            Scope::None => NO_PROJECT_SCOPE,
+        }
+    }
+}
+
+/// An environment is one WebView2 data directory with one fixed argument string, for one scope and
+/// one role.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnvKey {
-    project: String,
+    scope: Scope,
     role: Role,
 }
 
@@ -130,17 +165,17 @@ impl EnvKey {
     /// The no-project environment of `role`.
     fn none(role: Role) -> EnvKey {
         EnvKey {
-            project: NO_PROJECT_SCOPE.to_string(),
+            scope: Scope::None,
             role,
         }
     }
 
-    /// The key of an already validated scope: `None` is the no-project scope. Unchecked; anything
-    /// from outside goes through [`EnvKey::parse`].
+    /// The key of an already validated project id (`None`: no project). Unchecked; anything from
+    /// outside goes through [`EnvKey::parse`].
     fn scoped(project: Option<&str>, role: Role) -> EnvKey {
         match project {
             Some(project) => EnvKey {
-                project: project.to_string(),
+                scope: Scope::Project(project.to_string()),
                 role,
             },
             None => EnvKey::none(role),
@@ -156,12 +191,15 @@ impl EnvKey {
     }
 
     fn is_no_project(&self) -> bool {
-        self.project == NO_PROJECT_SCOPE
+        self.scope == Scope::None
     }
 
     /// The project as the events carry it: `null` for the no-project scope.
     fn wire_project(&self) -> Option<String> {
-        (!self.is_no_project()).then(|| self.project.clone())
+        match &self.scope {
+            Scope::Project(id) => Some(id.clone()),
+            Scope::None => None,
+        }
     }
 }
 
@@ -261,7 +299,7 @@ fn check_project(project: &str) -> Result<(), String> {
 }
 
 /// A tab id ends up inside a webview label, which tauri restricts to a small alphabet.
-fn check_tab_id(tab_id: &str) -> Result<(), String> {
+pub(crate) fn check_tab_id(tab_id: &str) -> Result<(), String> {
     let ok = !tab_id.is_empty()
         && !is_keepalive_tab_id(tab_id)
         && tab_id.len() <= 64
@@ -290,7 +328,7 @@ fn tab_id_of_label(label: &str) -> Option<&str> {
 fn data_dir(base: &Path, key: &EnvKey) -> PathBuf {
     base.join("nucleos")
         .join("browser")
-        .join(&key.project)
+        .join(key.scope.dir_name())
         .join(key.role.as_str())
 }
 
@@ -755,6 +793,9 @@ fn watch_process_failures(webview: &tauri::Webview, app: &AppHandle, tab_id: &st
                         kind: process_failed_kind(kind.0),
                     };
                     let _ = app.emit_to(MAIN_LABEL, PROCESS_FAILED_EVENT, payload);
+                    // The association ends with the process; the daemon ignores a tab
+                    // that has none.
+                    crate::browser_bind::clear_binding_in_background(&app, &id);
                     Ok(())
                 }));
             let mut token = 0i64;
@@ -862,7 +903,7 @@ fn checked_url(app: &AppHandle, raw: &str, agent: bool) -> Result<Url, String> {
     }
 }
 
-fn webview_of(app: &AppHandle, tab_id: &str) -> Result<tauri::Webview, String> {
+pub(crate) fn webview_of(app: &AppHandle, tab_id: &str) -> Result<tauri::Webview, String> {
     check_tab_id(tab_id)?;
     app.get_webview(&label_for(tab_id))
         .ok_or_else(|| "unknown_tab".to_string())
@@ -880,14 +921,35 @@ fn ensure_env(app: &AppHandle, key: &EnvKey) -> Result<EnvInfo, String> {
             .ok_or_else(|| "agent_env_missing".to_string());
     }
     let base = app.path().local_data_dir().map_err(|e| e.to_string())?;
+    if let Some(existing) = state.registry().env(key) {
+        return Ok(existing);
+    }
+    // The port is picked outside the registry lock; a lost race just wastes one port.
+    let port = if OWNER_CDP {
+        Some(free_loopback_port()?)
+    } else {
+        None
+    };
     let mut registry = state.registry();
-    Ok(registry.ensure_env(key, || EnvInfo {
-        args: browser_args(&[]),
-        data_dir: data_dir(&base, key),
+    Ok(registry.ensure_env(key, || owner_env(data_dir(&base, key), port)))
+}
+
+/// Whether the owner environment exposes CDP. Windows only: the
+/// args are fixed per WebView2 data directory and the other platforms have no CDP spike. The
+/// caller only reaches `ensure_env` when the browser feature is enabled (a tab is being created).
+const OWNER_CDP: bool = cfg!(windows);
+
+/// The owner environment: default browser args, plus CDP on `port` when given, and never a proxy.
+fn owner_env(data_dir: PathBuf, port: Option<u16>) -> EnvInfo {
+    let extra = port.map(owner_args).unwrap_or_default();
+    let refs: Vec<&str> = extra.iter().map(String::as_str).collect();
+    EnvInfo {
+        args: browser_args(&refs),
+        data_dir,
         proxy_addr: None,
-        cdp_port: None,
+        cdp_port: port,
         generation: 0,
-    }))
+    }
 }
 
 /// Builds (or reuses, or rebuilds) the agent environment of `key` for `proxy_addr`. Blocking-thread
@@ -898,7 +960,7 @@ fn ensure_agent_env(app: &AppHandle, key: &EnvKey, proxy_addr: &str) -> Result<E
     let _gate = state.agent_gate.lock().unwrap_or_else(|e| e.into_inner());
     let no_project = key.is_no_project();
     if no_project {
-        // The first no-project agent build of this process is "shell start" for its directories.
+        // A no-op once the shell-start sweep ran; otherwise it must happen before this build.
         sweep_none_agent_dirs_once(app);
     }
 
@@ -915,7 +977,7 @@ fn ensure_agent_env(app: &AppHandle, key: &EnvKey, proxy_addr: &str) -> Result<E
         (RebuildDecision::Rebuild, Some(old)) => {
             rebuilt = true;
             // Close every webview of the environment, the keepalive included, before rebuilding.
-            let old_keepalive = keepalive_label_for(&key.project, old.generation)?;
+            let old_keepalive = keepalive_label_for(key.scope.dir_name(), old.generation)?;
             // Tabs still being built are included: removing them cancels the reservation, so the
             // creator closes the webview it built against the old generation.
             let ids = state.registry().tabs_and_creating_of(key);
@@ -983,7 +1045,7 @@ fn build_agent_env(
         cdp_port: Some(port),
         generation,
     };
-    create_keepalive(app, &key.project, &env)?;
+    create_keepalive(app, key.scope.dir_name(), &env)?;
     Ok(env)
 }
 
@@ -1065,9 +1127,19 @@ fn remove_none_agent_tombstones(none_dir: &Path, attempts: u32) {
     }
 }
 
-/// Once per process, before the first no-project agent build: deletes the agent directories an
-/// earlier run left behind, and makes the generation counter skip any that is still locked, so a
-/// build never lands on a directory an old browser process may hold. Called under `agent_gate`.
+/// Deletes the agent directories and tombstones under `none_dir`, none of them live (`owner` is
+/// kept), and returns the highest agent generation still there because it could not be removed.
+fn sweep_none_agent_dirs(none_dir: &Path) -> Option<u32> {
+    remove_none_agent_dirs(none_dir, dead_none_agent_dirs(none_dir), 1);
+    dir_names(none_dir)
+        .iter()
+        .filter_map(|name| agent_generation_of(name))
+        .max()
+}
+
+/// Once per process: deletes the agent directories an earlier run left behind, and makes the
+/// generation counter skip any that is still locked, so a build never lands on a directory an old
+/// browser process may hold. Called under `agent_gate`.
 fn sweep_none_agent_dirs_once(app: &AppHandle) {
     if NONE_AGENT_SWEPT.swap(true, Ordering::SeqCst) {
         return;
@@ -1075,15 +1147,20 @@ fn sweep_none_agent_dirs_once(app: &AppHandle) {
     let Ok(base) = app.path().local_data_dir() else {
         return;
     };
-    let none_dir = none_scope_dir(&base);
-    remove_none_agent_dirs(&none_dir, dead_none_agent_dirs(&none_dir), 1);
-    let survivor = dir_names(&none_dir)
-        .iter()
-        .filter_map(|name| agent_generation_of(name))
-        .max();
-    if let Some(max) = survivor {
+    if let Some(max) = sweep_none_agent_dirs(&none_scope_dir(&base)) {
         NONE_AGENT_GENERATION.fetch_max(max.saturating_add(1), Ordering::SeqCst);
     }
+}
+
+/// The shell-start sweep of `browser/none/agent*`, off the main thread since the deletes block. An
+/// agent build that gets `agent_gate` first runs the same sweep itself, so no build precedes it.
+pub(crate) fn sweep_none_agent_dirs_at_startup(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let state = app.state::<Browser>();
+        let _gate = state.agent_gate.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_none_agent_dirs_once(&app);
+    });
 }
 
 /// Tears down the no-project agent environment once its last tab is gone: closes the keepalive,
@@ -1105,7 +1182,7 @@ fn retire_none_agent(app: &AppHandle, generation: Option<u32>) {
             registry.env(&key)
         };
         if let Some(env) = env {
-            if let Ok(label) = keepalive_label_for(&key.project, env.generation) {
+            if let Ok(label) = keepalive_label_for(key.scope.dir_name(), env.generation) {
                 if let Some(webview) = app.get_webview(&label) {
                     let _ = webview.close();
                 }
@@ -1310,7 +1387,8 @@ fn create_reserved(
 
 #[derive(Debug, Serialize)]
 pub struct EnsureReply {
-    /// `None` for the owner environment: it has no CDP port.
+    /// The environment's CDP endpoint. `None` only for an owner environment without CDP (not
+    /// Windows).
     cdp_http: Option<String>,
 }
 
@@ -1358,8 +1436,10 @@ pub async fn browser_env_ensure(
             if proxy_addr.is_some() {
                 return Err("owner_proxy_unexpected".to_string());
             }
-            ensure_env(&app, &key)?;
-            Ok(EnsureReply { cdp_http: None })
+            let env = ensure_env(&app, &key)?;
+            Ok(EnsureReply {
+                cdp_http: env.cdp_port.map(cdp_http_of),
+            })
         }
         Role::Agent => {
             let proxy = proxy_addr
@@ -1367,7 +1447,7 @@ pub async fn browser_env_ensure(
                 .filter(|p| !p.is_empty())
                 .ok_or_else(|| "agent_proxy_required".to_string())?;
             check_proxy_addr(&proxy)?;
-            keepalive_tab_id(&key.project)?;
+            keepalive_tab_id(key.scope.dir_name())?;
             let env =
                 tauri::async_runtime::spawn_blocking(move || ensure_agent_env(&app, &key, &proxy))
                     .await
@@ -1376,7 +1456,7 @@ pub async fn browser_env_ensure(
                 .cdp_port
                 .ok_or_else(|| "agent_env_missing".to_string())?;
             Ok(EnsureReply {
-                cdp_http: Some(format!("http://127.0.0.1:{port}")),
+                cdp_http: Some(cdp_http_of(port)),
             })
         }
     }
@@ -1532,8 +1612,13 @@ pub fn browser_tab_close(app: AppHandle, tab_id: String) -> Result<(), String> {
     let state = app.state::<Browser>();
     let mut registry = state.registry();
     let removed = registry.remove_tab(&tab_id);
+    let was_owner = removed.as_ref().is_some_and(|k| k.role == Role::Owner);
     let retire = removed.is_some_and(|key| should_retire_none_agent(&registry, &key));
     drop(registry);
+    if was_owner {
+        // An owner tab's association ends with the tab.
+        crate::browser_bind::clear_binding_in_background(&app, &tab_id);
+    }
     let closed = match app.get_webview(&label_for(&tab_id)) {
         Some(webview) => webview.close().map_err(|e| e.to_string()),
         None => Ok(()),
@@ -1562,7 +1647,7 @@ mod tests {
         );
         assert_ne!(
             EnvKey::none(Role::Agent),
-            EnvKey::new("none", "agent").unwrap_or_else(|_| EnvKey::none(Role::Owner))
+            EnvKey::new("p", "agent").unwrap()
         );
         assert_eq!(EnvKey::scoped(None, Role::Owner), EnvKey::none(Role::Owner));
         assert_eq!(EnvKey::scoped(None, Role::Agent), EnvKey::none(Role::Agent));
@@ -1575,14 +1660,68 @@ mod tests {
 
     #[test]
     fn envkey_refuses_a_project_named_none() {
-        assert_eq!(
-            EnvKey::new("none", "owner"),
-            Err("invalid_project".to_string())
-        );
-        assert_eq!(
-            EnvKey::new("none", "agent"),
-            Err("invalid_project".to_string())
-        );
+        for project in ["none", "None", "NONE"] {
+            for role in ["owner", "agent"] {
+                assert_eq!(
+                    EnvKey::parse(Some(project), role),
+                    Err("invalid_project".to_string()),
+                    "{project} {role}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn envkey_keeps_the_wire_format_of_a_project_id_or_null() {
+        let none = EnvKey::parse(None, "agent").unwrap();
+        assert_eq!(none.scope, Scope::None);
+        assert_eq!(none.wire_project(), None);
+        let proj = EnvKey::parse(Some("proj"), "agent").unwrap();
+        assert_eq!(proj.scope, Scope::Project("proj".to_string()));
+        assert_eq!(proj.wire_project(), Some("proj".to_string()));
+        assert_eq!(EnvKey::parse(None, "root"), Err("invalid_role".to_string()));
+    }
+
+    #[test]
+    fn the_no_project_folder_and_a_project_folder_are_two_different_folders() {
+        let base = Path::new("base");
+        let browser: PathBuf = ["base", "nucleos", "browser"].iter().collect();
+        for role in ["owner", "agent"] {
+            let none = data_dir(base, &EnvKey::parse(None, role).unwrap());
+            let proj = data_dir(base, &EnvKey::parse(Some("p1"), role).unwrap());
+            assert_eq!(none, browser.join("none").join(role));
+            assert_eq!(proj, browser.join("p1").join(role));
+            assert_ne!(none, proj);
+        }
+    }
+
+    #[test]
+    fn the_sweep_deletes_the_no_project_agent_folders_and_keeps_the_owner_one() {
+        let base = tempfile::tempdir().unwrap();
+        let none_dir = none_scope_dir(base.path());
+        let agent = data_dir(base.path(), &EnvKey::none(Role::Agent));
+        let owner = data_dir(base.path(), &EnvKey::none(Role::Owner));
+        let later = agent.with_file_name(generation_dir_name(2));
+        let tombstone = none_dir.join(tombstone_name("agent-1", 1, 0));
+        let project = data_dir(base.path(), &key("p1", Role::Agent));
+        for dir in [&agent, &owner, &later, &tombstone, &project] {
+            std::fs::create_dir_all(dir.join("Default")).unwrap();
+        }
+
+        assert_eq!(sweep_none_agent_dirs(&none_dir), None);
+
+        assert!(!agent.exists());
+        assert!(!later.exists());
+        assert!(!tombstone.exists());
+        assert!(owner.join("Default").exists());
+        assert!(project.join("Default").exists());
+        assert_eq!(dir_names(&none_dir), vec!["owner".to_string()]);
+    }
+
+    #[test]
+    fn the_shell_sweeps_the_no_project_agent_folders_at_startup() {
+        assert!(include_str!("lib.rs")
+            .contains("browser::sweep_none_agent_dirs_at_startup(app.handle());"));
     }
 
     #[test]
@@ -1753,7 +1892,7 @@ mod tests {
 
     fn key(project: &str, role: Role) -> EnvKey {
         EnvKey {
-            project: project.to_string(),
+            scope: Scope::Project(project.to_string()),
             role,
         }
     }
@@ -1928,6 +2067,35 @@ mod tests {
             "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --a=1 --b"
         );
         assert_eq!(browser_args(&["--a=1"]), browser_args(&["--a=1"]));
+    }
+
+    #[test]
+    fn owner_env_with_cdp_has_a_port_and_no_proxy_for_projects_and_no_project() {
+        for k in [key("p1", Role::Owner), EnvKey::none(Role::Owner)] {
+            let env = owner_env(data_dir(Path::new("base"), &k), Some(9333));
+            assert_eq!(env.cdp_port, Some(9333));
+            assert_eq!(env.proxy_addr, None);
+            assert_eq!(env.generation, 0);
+            assert_eq!(
+                env.args,
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+                 --remote-debugging-port=9333 --remote-allow-origins=http://127.0.0.1:1"
+            );
+            assert!(!env.args.contains("proxy"));
+            assert!(!env.args.contains("keepalive"));
+        }
+    }
+
+    #[test]
+    fn owner_env_without_cdp_is_the_plain_default() {
+        let env = owner_env(PathBuf::from("d"), None);
+        assert_eq!(env.cdp_port, None);
+        assert_eq!(env.args, browser_args(&[]));
+    }
+
+    #[test]
+    fn owner_cdp_is_a_windows_only_feature() {
+        assert_eq!(OWNER_CDP, cfg!(windows));
     }
 
     #[test]

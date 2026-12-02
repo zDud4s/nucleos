@@ -127,7 +127,7 @@ describe("the pins document on the Workflows screen", () => {
 
   /**
    * Pins that do not parse are something somebody has to fix, so the answer that says so must be
-   * able to fix them: the page used to send them to a raw editor in another mode.
+   * able to fix them, on this page.
    */
   it("offers the document beside the parser's words when the pins do not read, and recovers", async () => {
     const state = pinsWorld({}, { pinsError: "pins: mapping values are not allowed at line 3" });
@@ -149,7 +149,7 @@ describe("the pins document on the Workflows screen", () => {
     );
 
     const panel = within(await screen.findByRole("region", { name: "Workflow pins" }));
-    expect(await panel.findByText(/has no workflow_pins document/)).toBeTruthy();
+    expect(await panel.findByTitle("This project has no workflow_pins document to edit.")).toBeTruthy();
     expect(panel.queryByRole("button", { name: "Save" })).toBeNull();
   });
 });

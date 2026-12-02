@@ -43,11 +43,13 @@ import { TurnEfficiencyPanel } from "./TurnEfficiencyPanel";
 import { Card, MetricCard, joined, summary, unreachable, type Metric } from "./sections";
 
 /**
- * Development time (spec analytics-devtime §7): the owner's own sessions, under F1's readout, with the
+ * Development time: the owner's own sessions, under F1's readout, with the
  * same window and project. Its own query, so its failure never takes the run analytics down with it.
  */
 
 export interface DevtimeSectionProps {
+  /** One machine's id; absent is every machine. */
+  machine?: string;
   projectId?: string;
   days: AnalyticsDays;
   /** The section's id, for the page's section links. */
@@ -61,8 +63,8 @@ const minutes = (ms: number) => duration(ms, humanMinutes);
 const count = (value: number) => String(Math.round(value));
 const safeId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/g, "");
 
-export function DevtimeSection({ projectId, days, anchor }: DevtimeSectionProps) {
-  const report = useDevtime(projectId, days);
+export function DevtimeSection({ projectId, days, anchor, machine }: DevtimeSectionProps) {
+  const report = useDevtime(projectId, days, machine);
   const [open, setOpen] = useState<DevtimeMetric>("active");
   return (
     <Card id={anchor} label="Development time" className="an-dt">
@@ -331,7 +333,7 @@ const PANELS: Record<DevtimeMetric, PanelContent> = {
   waste: { title: "Waste per day", body: (r) => <WastePanel report={r} /> },
   interruptions: {
     title: "Turns per day",
-    // Both shown (spec §6.4): a rate over few classified turns is not a rate over all of them.
+    // Both shown: a rate over few classified turns is not a rate over all of them.
     aside: ({ totals }) =>
       totals.correction_rate === null || totals.correction_coverage === null
         ? ""
@@ -383,7 +385,7 @@ function FindingsSection({ projectId, days }: { projectId?: string; days: Analyt
   );
 }
 
-/** Optimistic (spec §7.6): the local verdict flips at once, and reverts with an error if the POST fails. */
+/** Optimistic: the local verdict flips at once, and reverts with an error if the POST fails. */
 function FindingRow({ item, days, inProject }: { item: DevtimeFinding; days: AnalyticsDays; inProject: boolean }) {
   const mark = useMarkFinding(days);
   const [shown, setShown] = useState<Verdict | null>(item.feedback?.verdict ?? null);

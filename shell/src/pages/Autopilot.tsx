@@ -47,7 +47,7 @@ import {
   Button,
   Callout,
   ConfirmButton,
-  Disclosure,
+  SheetButton,
   Count,
   ErrorNote,
   Inset,
@@ -61,33 +61,31 @@ import {
   Row,
   Rows,
   Section,
-  SectionNav,
   Skeleton,
   StaleNote,
   StateBadge,
+  StateView,
   Table,
   Td,
-  Teach,
   Th,
+  Tip,
   readState,
   usd,
+  useDelayedLoading,
   usePaletteGroup,
 } from "../ui";
 import { apiFetch } from "../data/client";
 import { keys } from "../data/keys";
 import { newIdempotencyKey } from "../lib/idempotency";
 import { registerPrefetcher } from "../lib/prefetch";
-import { whereWaiting } from "../data/roster";
 import {
   EASE,
   caption,
   cardPose,
   circularOffset,
   describeProject,
-  evidence,
   fanConfig,
   gateFor,
-  headlineFor,
   holdOrder,
   nearestTarget,
   shortPath,
@@ -111,9 +109,8 @@ import { ExclusionsPanel } from "./AutopilotExclusions";
 import "./autopilot.css";
 
 /**
- * The page's map: where each group of panels starts, in the order the page reads. Each label is
- * the heading the reader lands on ("Setting for alpha", "Trigger brakes", "Shadow decisions",
- * "Jobs in flight", "Records and feed"), so a jump never arrives somewhere named differently.
+ * The page's map: where each group of panels starts, in the order the page reads. Only the command
+ * palette jumps to them now (the on-page section nav is gone), so the ids stay as anchors.
  */
 const SECTIONS = [
   { id: "ap-setting", label: "Setting" },
@@ -122,41 +119,11 @@ const SECTIONS = [
   { id: "ap-jobs", label: "Jobs in flight" },
   { id: "ap-records", label: "Records and feed" },
 ];
-const SECTION_IDS = SECTIONS.map((section) => section.id);
 
 // Hovering the rail link warms the roster the whole page is built from (#7).
 registerPrefetcher("/autopilot", (qc) =>
   qc.prefetchQuery({ queryKey: keys.projects.all, queryFn: () => apiFetch<ProjectSummary[]>("/projects"), staleTime: 5_000 }),
 );
-
-/**
- * The section the reader is in: the first group, in page order, whose box crosses the top 40% of
- * the viewport. `undefined` with no `IntersectionObserver` (jsdom), and the nav then marks none.
- */
-function useCurrentSection(ids: readonly string[]): string | undefined {
-  const [current, setCurrent] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    if (typeof IntersectionObserver === "undefined") return;
-    const inView = new Set<string>();
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) inView.add(entry.target.id);
-          else inView.delete(entry.target.id);
-        }
-        const first = ids.find((id) => inView.has(id));
-        if (first !== undefined) setCurrent(first);
-      },
-      { rootMargin: "0px 0px -60% 0px" },
-    );
-    for (const id of ids) {
-      const element = document.getElementById(id);
-      if (element !== null) observer.observe(element);
-    }
-    return () => observer.disconnect();
-  }, [ids]);
-  return current;
-}
 
 /** The three periods the núcleo writes, as the noun each one is: `daily` becomes `day`, not `dai`. */
 const PERIOD_NOUN: Record<string, string> = {
@@ -168,29 +135,20 @@ const PERIOD_NOUN: Record<string, string> = {
 /**
  * Autopilot — the governance cockpit.
  *
- * The page answers one question, in the order a person asks it: *is anything
- * allowed to act right now, and on whose authority?* So the brakes come first
- * (global kill, budget hold, per-scope kills), then the per-project setting that
- * decides whether a project may act at all, then the evidence that setting is
- * earned (the shadow review and the scoreboard), and only then the work itself.
+ * Reads in the order a person asks "is anything allowed to act right now, and on whose
+ * authority?": the brakes first (global kill, budget hold, per-scope kills), then the per-project
+ * setting, then the evidence for it (shadow review, scoreboard), then the work itself.
  *
- * **Deciding proposals does not live here.** The cockpit governs; the queue
- * decides. A second approve button on this page would be a second place to
- * answer the same question, and the two would disagree the first time somebody
- * used the wrong one. What is here is a *count* and a way to `/waiting`.
+ * **Deciding proposals does not live here.** The queue decides; a second approve button would be a
+ * second place to answer the same question. Here is a *count* and a way to `/waiting`.
  *
- * **The kill switch is a banner, not a control.** The switch itself is in the
- * frame, on every page. Repeating the control would be a second thing to keep
- * in step; repeating the *fact* is the point of a governance page, because
- * everything below it is suspended while it is engaged.
+ * **The kill switch is a banner, not a control.** The switch is in the frame on every page;
+ * repeating the *fact* matters because everything below is suspended while it is engaged.
  *
- * **The last two panels before the feed are records, not controls**: what a job put down
- * overnight and what the injection barrier refused. Nothing in them is waiting on a
- * decision, so they live here with the rest of what governance reads back, and not in the
- * Waiting queue.
+ * **The last two panels before the feed are records, not controls** (what a job put down overnight,
+ * what the injection barrier refused); nothing in them waits on a decision.
  */
 export function Autopilot() {
-  const currentSection = useCurrentSection(SECTION_IDS);
   const projects = useProjects();
   const budget = useBudget();
   const kill = useKillSwitch();
@@ -205,10 +163,9 @@ export function Autopilot() {
   /**
    * The order the carousel draws, most urgent first: ranked once, then held.
    *
-   * Re-ranking on every poll would move the card somebody just changed out from under their
-   * hand, so the held order is written only when a project arrives or leaves — `holdOrder` keeps
-   * every held id where it is — and never during render. Until the effect below has run, a render
-   * draws what `holdOrder` answers over whatever is held, which is the list about to be held.
+   * Re-ranking on every poll would move the card somebody just changed, so the held order is
+   * written only when a project arrives or leaves (`holdOrder` keeps held ids in place), never
+   * during render. Until the effect below has run, a render draws what `holdOrder` answers.
    */
   const [held, setHeld] = useState<readonly string[]>([]);
   const order = useMemo(() => holdOrder(held, rows, refused), [held, rows, refused]);
@@ -218,11 +175,8 @@ export function Autopilot() {
   /**
    * The project the carousel is on, and so the one the shadow panels are about.
    *
-   * Falls back to the first of the held order — the most urgent project — rather than to
-   * nothing: a cockpit that shows an empty review panel until somebody picks a project teaches
-   * that there is nothing to review. And not to the roster's first row either, which is simply
-   * whatever the núcleo listed first. Held as *state plus a fallback* rather than written during
-   * render, so the component stays a pure function of what it was given.
+   * Falls back to the first of the held order (the most urgent project), not to nothing and not to
+   * the roster's first row. Held as *state plus a fallback* so render stays pure.
    */
   const selected = chosen !== null && order.includes(chosen) ? chosen : (order[0] ?? null);
   const focused = rows.find((row) => row.project_id === selected);
@@ -257,10 +211,7 @@ export function Autopilot() {
     <>
       {/* Always the span, even before the roster answers: the box is two lines tall from the
           first paint, so the page does not move down when the sentence arrives. */}
-      <PageHeader
-        title="Autopilot"
-        headline={<span className="ap-headline">{headlineFor(rows, answered) ?? ""}</span>}
-      />
+      <PageHeader title="Autopilot" />
 
       {kill.data?.engaged === true && <KillBanner />}
       {budget.data?.paused === true && (
@@ -271,8 +222,6 @@ export function Autopilot() {
       {projects.isError && projects.data === undefined && (
         <RosterError error={projects.error} />
       )}
-
-      <SectionNav label="Autopilot sections" items={SECTIONS} current={currentSection} />
 
       <div className="ap-sections">
         <div id="ap-setting" className="ap-block">
@@ -299,32 +248,32 @@ export function Autopilot() {
         {/* The panels below act on the project in focus. With none (the roster is still being read,
             or it is empty and the carousel already says so) they would each repeat the same absence. */}
         <div id="ap-evidence" className="ap-block">
-          {focused !== undefined && <ProjectBar project={focused} />}
           {selected !== null && <ShadowReviewPanel projectId={selected} project={focused} />}
           {selected !== null && <ScoreboardPanel projectId={selected} project={focused} />}
           {selected !== null && (
-            // Open from the first view: which judge rules this project is a decision only the
-            // owner makes, so it is folded only by somebody who has seen it.
-            <Disclosure label="Advanced: judge and resolve" defaultOpen>
-              <JudgePanel projectId={selected} project={focused} />
+            // Judge and resolve open in a side sheet: secondary content never unfolds into the page.
+            <SheetButton label="Judge and resolve" title="Judge and resolve">
+              <div className="ap-panel-pair">
+                <JudgePanel projectId={selected} project={focused} />
+                <ResolvePanel projectId={selected} project={focused} />
+                <ExclusionsPanel />
+              </div>
               <JudgeReviewPanel projectId={selected} />
-              <ResolvePanel projectId={selected} project={focused} />
-            </Disclosure>
+            </SheetButton>
           )}
         </div>
         <div id="ap-jobs" className="ap-block">
           <JobsPanel rows={rows} selected={selected} />
-          <ExclusionsPanel />
         </div>
         {/* Records of what the night and the barrier already settled. They were on the Waiting
             page, which now holds only what asks for a decision. Records, not controls: shut until
             somebody wants to read back. */}
         <div id="ap-records" className="ap-block">
-          <Disclosure label="Records and feed">
+          <SheetButton label="Records and feed" title="Records and feed">
             <SkippedItemsPanel />
             <RefusedActionsPanel />
             <FeedEmbed />
-          </Disclosure>
+          </SheetButton>
         </div>
       </div>
     </>
@@ -336,9 +285,12 @@ export function Autopilot() {
 function RosterError({ error }: { error: unknown }) {
   if (isApiRefusal(error)) return <RefusalNote refusal={error} />;
   return (
-    <ErrorNote>
-      Could not reach the {DAEMON_NAME}: nothing is known about the roster.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail="Nothing is known about the roster"
+    />
   );
 }
 
@@ -347,9 +299,7 @@ function RosterError({ error }: { error: unknown }) {
 function KillBanner() {
   return (
     <Callout tone="danger" title="Emergency stop is engaged" role="status">
-      Nothing autonomous starts while this is on: no scheduled rule, no repo
-      trigger, no job. The switch is under the rail, on every page. Everything
-      below is what <em>would</em> happen once it is released.
+      Nothing autonomous starts.
     </Callout>
   );
 }
@@ -364,8 +314,6 @@ function BudgetPausedBanner({ budget }: { budget: BudgetView }) {
       {budget.limit_usd === null
         ? ""
         : ` against a ceiling of $${budget.limit_usd.toFixed(2)}`}
-      . This clears itself when the window rolls or the ceiling is raised; it
-      is not a fault.
     </Callout>
   );
 }
@@ -373,10 +321,8 @@ function BudgetPausedBanner({ budget }: { budget: BudgetView }) {
 /* ---------------------------------------------------------------- the ledger -- */
 
 /**
- * What the four stat cards used to say that nothing else on the page says: the open proposals and
- * the window's spend. The acting/shadow/off counts are the headline's, and the roster's size is the
- * carousel's own count, so those cards repeated them. Two facts do not earn a card each, nor the top
- * of the page above the roster — one quiet line under the carousel.
+ * The open proposals and the window's spend, as one quiet line under the carousel (the other
+ * counts are the headline's and the carousel's own).
  */
 function Ledger({
   projects,
@@ -453,28 +399,6 @@ function reducedMotion(): boolean {
   );
 }
 
-/** Where this machine remembers that somebody hid the fan. */
-const FAN_KEY = "nucleos.autopilot.fan";
-
-/** Whether the fan shows: yes unless it was hidden here. Storage that throws counts as never hidden. */
-function readFanShown(): boolean {
-  try {
-    return window.localStorage.getItem(FAN_KEY) !== "hidden";
-  } catch {
-    return true;
-  }
-}
-
-/** Remember the choice; storage that throws leaves it for this visit only. */
-function writeFanShown(shown: boolean): void {
-  try {
-    if (shown) window.localStorage.removeItem(FAN_KEY);
-    else window.localStorage.setItem(FAN_KEY, "hidden");
-  } catch {
-    // Nothing to do: the toggle still works until the page is left.
-  }
-}
-
 /** The map without one project's entry — the same map when it had none, so nothing re-renders. */
 function without(
   map: ReadonlyMap<string, Refused>,
@@ -484,15 +408,6 @@ function without(
   const next = new Map(map);
   next.delete(id);
   return next;
-}
-
-/** A roster row's reading: the map's word, the exceptions, and the evidence. */
-function readingOf(project: ProjectSummary, refused: boolean): string {
-  const bits = [readState("autopilot", project.mode)?.label ?? project.mode];
-  if (project.queue_full) bits.push("queue full");
-  if (refused) bits.push("setting refused");
-  bits.push(evidence(project));
-  return bits.join(" · ");
 }
 
 /** A drag in progress: where it started, where it is, and the last tenth of a second of it. */
@@ -509,12 +424,10 @@ interface Drag {
 /**
  * The roster as a fan, one project in focus at a time, and the setting for that project under it.
  *
- * Three parts. The setting is the selected project's, and nobody else's. The stage is drawing, not
- * controls: hidden from assistive technology as a whole, it takes pointer input only (a drag, a
- * fling, a click on a neighbouring card, a sideways swipe) and never a tab stop. The list is every
- * project at once, most urgent first — the answer to "is everything fine?" that one card cannot
- * give — and it is the keyboard's only way in: a listbox with one tab stop whose selection follows
- * focus, and the fan follows the selection.
+ * Two parts. The setting is the selected project's, and nobody else's. The stage takes pointer
+ * input (a drag, a fling, a click on a card, a sideways swipe) and, from two projects up, is one
+ * listbox with one tab stop: the arrows, Home and End walk the cards, most urgent first, and the
+ * selection follows. A single project is drawn, not controlled, and hidden from assistive technology.
  *
  * One mutation for the whole roster, each refusal kept against the project that caused it: only one
  * project's switch is on screen at a time, and a refusal has to outlive walking to another project
@@ -542,21 +455,11 @@ function ProjectCarousel({
   onRefusals: Dispatch<SetStateAction<ReadonlyMap<string, Refused>>>;
 }) {
   const setMode = useSetProjectMode();
+  const showRosterSkeleton = useDelayedLoading(!answered);
   /** What the live region says: a change that went through, or a project the stage moved to. */
   const [said, setSaid] = useState("");
   const [cfg, setCfg] = useState<FanConfig>(() => fanConfig(900));
   const [dragging, setDragging] = useState(false);
-  /**
-   * The fan is a picture of the roster; the list under it carries the same triage in words. Shown
-   * by default, and hiding it is remembered on this machine.
-   */
-  const [fanPreferred, setFanPreferred] = useState(readFanShown);
-  function toggleFan() {
-    const next = !fanPreferred;
-    writeFanShown(next);
-    setFanPreferred(next);
-  }
-
   const base = useId();
   const panelId = `${base}-panel`;
 
@@ -573,10 +476,6 @@ function ProjectCarousel({
   const focused: ProjectSummary | undefined = shown[index];
   const many = total >= 2;
   const hasStage = total > 0;
-  // The toggle lives with the list, which only exists for two projects or more: a single
-  // project always shows its card, so a remembered "hidden" can never strand the page without a
-  // way back.
-  const fanOn = fanPreferred || !many;
 
   const stageRef = useRef<HTMLDivElement>(null);
   const cards = useRef(new Map<string, HTMLElement>());
@@ -730,6 +629,24 @@ function ProjectCarousel({
     [],
   );
 
+  /**
+   * The keyboard's way in: the stage is one tab stop, and the arrows walk it (a ring at three or
+   * more, a line below), Home and End go to its ends. Selection follows; the fan catches up.
+   */
+  function onStageKey(event: ReactKeyboardEvent<HTMLDivElement>) {
+    const at = latest.current.index;
+    const count = latest.current.shown.length;
+    const step = (by: number) => (count >= 3 ? wrap(at + by, count) : clamp(at + by, 0, count - 1));
+    let next: number | null = null;
+    if (event.key === "ArrowDown" || event.key === "ArrowRight") next = step(1);
+    else if (event.key === "ArrowUp" || event.key === "ArrowLeft") next = step(-1);
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = count - 1;
+    if (next === null) return;
+    event.preventDefault();
+    if (next !== at) chooseFromStage(next);
+  }
+
   function onStageDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (total <= 1 || event.button !== 0) return;
     // The name and path of the card in focus can be selected and copied; a drag there would steal it.
@@ -841,18 +758,14 @@ function ProjectCarousel({
     // The setting for the project in focus is the first thing under the header, with the fan beside it
     // (no section title above either: the list names every project). The fan is the roster's picture and
     // the setting is the control, so the control is never pushed below the picture.
-    <section className={fanOn ? "ap-fan" : "ap-fan ap-fan-nofan"} aria-label="Projects">
+    <section className="ap-fan" aria-label="Projects">
       {answered && rows.length === 0 && (
-        <Teach title="No project is under autopilot">
-          <p>
-            A project appears here once the {DAEMON_NAME} has been told where it lives.
-            Nothing is broken and nothing is hidden. There is simply no project
-            to govern yet.
-          </p>
-        </Teach>
+        <div title={`A project appears here once the ${DAEMON_NAME} has been told where it lives.`}>
+          <p className="ap-note">No project is under autopilot</p>
+        </div>
       )}
       {/* The fan stage's own height (card + its room), so the cards drop in without a jump. */}
-      {!answered && <RosterSkeleton />}
+      {!answered && showRosterSkeleton && <RosterSkeleton />}
       {focused !== undefined && (
         <>
           {/* The setting leads, in the document and on the screen: project, mode, switch. The fan
@@ -873,12 +786,6 @@ function ProjectCarousel({
                 onChange={(mode, withRoot) => change(focused, mode, withRoot)}
               />
             </div>
-            {/* What each setting means, said once rather than on every card, in the map's words. */}
-            <p className="ap-note ap-fan-note">
-              Three settings and not two. <strong>Off</strong> means {MODE_MEANING.off}.{" "}
-              <strong>Shadow</strong> means {MODE_MEANING.shadow}.{" "}
-              <strong>Active</strong> means {MODE_MEANING.active}.
-            </p>
           </div>
 
           <div className="ap-fan-view">
@@ -888,7 +795,16 @@ function ProjectCarousel({
               <div
                 ref={stageRef}
                 className={stageClass}
-                aria-hidden="true"
+                {...(many
+                  ? {
+                      role: "listbox",
+                      "aria-label": "All projects by urgency",
+                      "aria-controls": panelId,
+                      "aria-activedescendant": `${base}-card-${index}`,
+                      tabIndex: 0,
+                      onKeyDown: onStageKey,
+                    }
+                  : { "aria-hidden": true })}
                 onPointerDown={onStageDown}
                 onPointerMove={onStageMove}
                 onPointerUp={onStageUp}
@@ -902,6 +818,9 @@ function ProjectCarousel({
                       else cards.current.set(row.project_id, element);
                     }}
                     data-index={at}
+                    id={`${base}-card-${at}`}
+                    {...(many ? { role: "option", "aria-selected": at === index } : {})}
+                    onClick={many ? () => onSelect(row.project_id) : undefined}
                     className={at === index ? "ap-fan-card ap-fan-card-focus" : "ap-fan-card"}
                   >
                     <FanCard
@@ -912,35 +831,7 @@ function ProjectCarousel({
                   </article>
                 ))}
               </div>
-              {many && fanOn && (
-                <p className="ap-fan-hint">
-                  <kbd>←</kbd> <kbd>→</kbd> on the list, or drag the cards ·{" "}
-                  <Button variant="quiet" onClick={toggleFan}>
-                    Hide the fan
-                  </Button>
-                </p>
-              )}
             </div>
-            {/* With the fan hidden, one line heads the list, with the way back to the fan. */}
-            {many && !fanOn && (
-              <div className="ap-roster-head">
-                <span className="ap-roster-count">
-                  {total} projects, most urgent first
-                </span>
-                <Button variant="quiet" onClick={toggleFan}>
-                  Show the fan
-                </Button>
-              </div>
-            )}
-            {many && (
-              <RosterList
-                rows={shown}
-                selected={focused.project_id}
-                refusals={refusals}
-                onSelect={onSelect}
-                controls={panelId}
-              />
-            )}
           </div>
         </>
       )}
@@ -948,98 +839,6 @@ function ProjectCarousel({
         {said}
       </p>
     </section>
-  );
-}
-
-/**
- * The roster as a list, most urgent first: name, the map's word for its mode, and a one-line
- * reading. It is the triage the fan only draws, and the keyboard's way to choose: a listbox with one
- * tab stop, where the arrows walk it (a ring at three or more, a line below), Home and End go to its
- * ends, and selection follows focus — the setting above and the fan follow the selection. Ten or
- * twenty projects fit on one screen.
- */
-function RosterList({
-  rows,
-  selected,
-  refusals,
-  onSelect,
-  controls,
-}: {
-  rows: readonly ProjectSummary[];
-  selected: string;
-  refusals: ReadonlyMap<string, Refused>;
-  onSelect: (projectId: string) => void;
-  controls: string;
-}) {
-  const options = useRef<(HTMLLIElement | null)[]>([]);
-  const total = rows.length;
-  const index = Math.max(
-    0,
-    rows.findIndex((row) => row.project_id === selected),
-  );
-
-  function onKey(event: ReactKeyboardEvent<HTMLUListElement>) {
-    const from = options.current.findIndex((option) => option === event.target);
-    const at = from < 0 ? index : from;
-    const step = (by: number) => (total >= 3 ? wrap(at + by, total) : clamp(at + by, 0, total - 1));
-    let next: number | null = null;
-    if (event.key === "ArrowDown" || event.key === "ArrowRight") next = step(1);
-    else if (event.key === "ArrowUp" || event.key === "ArrowLeft") next = step(-1);
-    else if (event.key === "Home") next = 0;
-    else if (event.key === "End") next = total - 1;
-    if (next === null) return;
-    event.preventDefault();
-    const row = rows[next];
-    if (row === undefined) return;
-    onSelect(row.project_id);
-    options.current[next]?.focus();
-  }
-
-  return (
-    <ul
-      className="ap-roster"
-      role="listbox"
-      aria-label="All projects by urgency"
-      aria-controls={controls}
-      onKeyDown={onKey}
-    >
-      {rows.map((row, at) => (
-        <li
-          key={row.project_id}
-          ref={(element) => {
-            options.current[at] = element;
-          }}
-          role="option"
-          className="ap-roster-row"
-          aria-selected={at === index}
-          tabIndex={at === index ? 0 : -1}
-          onClick={() => onSelect(row.project_id)}
-        >
-          <span className="ap-roster-name">{row.project_id}</span>
-          <StateBadge domain="autopilot" state={row.mode} />
-          <span className="ap-roster-reading">
-            {readingOf(row, refusals.has(row.project_id))}
-          </span>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-/**
- * The project every panel below acts on, kept in view while the page scrolls.
- *
- * Eight panels read or change the project in focus but the picker is at the top, so somebody in
- * "Start a job" could send work to a project they stopped looking at. This bar sits in the flow
- * after the brakes and sticks once the carousel has scrolled away.
- */
-function ProjectBar({ project }: { project: ProjectSummary }) {
-  return (
-    <div className="ap-project-bar" role="group" aria-label="Project in focus">
-      <span className="ap-project-bar-label">Acting on</span>
-      <strong className="ap-project-bar-name">{project.project_id}</strong>
-      <StateBadge domain="autopilot" state={project.mode} />
-    </div>
   );
 }
 
@@ -1092,14 +891,14 @@ function FanCard({
 /**
  * The reading, in a sunken well. In shadow and off it is the evidence: classes clearing the bar,
  * one segment per class in the mode's tone. Once a project acts the evidence is history, and what
- * matters is how full its review queue is — proposals and shadow decisions together, which is
+ * matters is how full its review queue is — the pending proposals, which is
  * what `open_review_items` counts and what the ceiling holds.
  */
 function FanVisor({ project }: { project: ProjectSummary }) {
   if (project.mode === "active") {
     return (
       <div className="ap-fan-visor">
-        <span className="ap-fan-visor-label">waiting for review</span>
+        <span className="ap-fan-visor-label">To review</span>
         <div className="ap-fan-reading">
           <span className="ap-fan-figure">
             {project.open_review_items}
@@ -1121,7 +920,7 @@ function FanVisor({ project }: { project: ProjectSummary }) {
   }
   return (
     <div className="ap-fan-visor">
-      <span className="ap-fan-visor-label">classes ready</span>
+      <span className="ap-fan-visor-label">Ready</span>
       <div className="ap-fan-reading">
         {project.classes_total === 0 ? (
           <span className="ap-fan-figure ap-fan-figure-word">none yet</span>
@@ -1151,15 +950,11 @@ function FanVisor({ project }: { project: ProjectSummary }) {
 
 /** The two facts under the well: what is waiting for a verdict, and how full the queue is. */
 function FanFacts({ project }: { project: ProjectSummary }) {
-  // Which queue, not just how many: a person reading the bare number went to the proposals list
-  // and found it empty, because on that project all of it was shadow decisions. `null` when the
-  // daemon sent no split, and then the line says only what the total is.
-  const waitingWhere = whereWaiting(project);
   if (project.mode === "active") {
     return (
       <dl className="ap-fan-facts">
         <div className="ap-fan-fact">
-          <dt>classes ready</dt>
+          <dt title="Classes ready">Ready</dt>
           <dd>
             {project.classes_ready}/{project.classes_total}
           </dd>
@@ -1183,8 +978,8 @@ function FanFacts({ project }: { project: ProjectSummary }) {
           {project.wip_limit === null
             ? project.open_review_items
             : `${project.open_review_items} of ${project.wip_limit}`}
-          <span className="ap-fan-fact-sub" title={waitingWhere ?? undefined}>
-            {waitingWhere ?? (project.wip_limit === null ? "no ceiling" : "waiting for review")}
+          <span className="ap-fan-fact-sub">
+            {project.wip_limit === null ? "no ceiling" : "waiting for review"}
           </span>
         </dd>
       </div>
@@ -1201,11 +996,9 @@ function FanFacts({ project }: { project: ProjectSummary }) {
  * the reader is no longer looking at.
  *
  * The gate is a line every project has, always rendered and at least two lines tall, so the switch
- * under it never moves as the fan turns: an acting project says how to stop it, an earned one says
- * so, any other says why not in the núcleo's terms. While the third segment is armed the same line
- * says what confirming would do — and that segment is described by it from the first render, because
- * a description attached at the moment of arming lands on a button that already has focus and is
- * not re-announced.
+ * under it never moves as the fan turns. While the third segment is armed the same line says what
+ * confirming would do; that segment is described by it from the first render, because a description
+ * attached at the moment of arming lands on an already-focused button and is not re-announced.
  */
 function FocusSetting({
   project,
@@ -1239,12 +1032,9 @@ function FocusSetting({
   /**
    * A bare 422 is the *only* other refusal that opens the root input.
    *
-   * `activation_status` maps three different causes onto one bare 422 with an
-   * empty body — no root given, no PreToolUse hook pointing at `ask_daemon.py`,
-   * or a root that is not a git repository — and the daemon sends nothing that
-   * distinguishes them. So the page names the set, says it does not know which,
-   * and offers the one of them it can do something about. Guessing a single
-   * cause here would be wrong two times out of three.
+   * `activation_status` maps three causes onto one bare 422 with an empty body (no root given, no
+   * PreToolUse hook pointing at `ask_daemon.py`, a root that is not a git repository). So the page
+   * names the set, says it does not know which, and offers the one it can act on.
    */
   const needsRoot = refused !== undefined && refused.refusal.status === 422 && !notOnboarded;
 
@@ -1259,10 +1049,23 @@ function FocusSetting({
   return (
     <>
       <p className="ap-fan-focus-title">
-        Setting for <strong>{project.project_id}</strong>
+        Setting for <strong>{project.project_id}</strong>{" "}
+        <Tip
+          name="What the settings mean"
+          tip={
+            <>
+              <strong>Off</strong> means {MODE_MEANING.off}. <strong>Shadow</strong> means{" "}
+              {MODE_MEANING.shadow}. <strong>Active</strong> means {MODE_MEANING.active}.
+            </>
+          }
+        />
       </p>
-      <p id={gateId} className={gate.open ? "ap-fan-gate" : "ap-fan-gate ap-fan-gate-locked"}>
-        {armed ? promotionConsequence(project) : gate.text}
+      <p
+        id={gateId}
+        className={gate.open ? "ap-fan-gate" : "ap-fan-gate ap-fan-gate-locked"}
+        title={project.mode === "active" && !armed ? gate.text : undefined}
+      >
+        {armed ? promotionConsequence(project) : project.mode === "active" ? "Acting" : gate.text}
       </p>
       <ModeSwitch
         value={project.mode}
@@ -1377,16 +1180,22 @@ function ShadowReviewPanel({
   const verdict = useSetShadowVerdict();
   const rows = decisions.data ?? [];
   const opinions = useJudgeOpinionsForDecisions(rows.map((decision) => decision.id));
+  const showSkeleton = useDelayedLoading(projectId !== null && decisions.data === undefined && !decisions.isError);
   const opinionOf = (id: number) => opinions.data?.find((opinion) => opinion.shadow_decision_id === id);
 
   if (projectId !== null && decisions.data !== undefined && rows.length === 0) {
     return (
-      <Section label="Shadow decisions">
-        {/* The selected row is the subject; name it because its light-theme mark has no fill weight, while "this project" is only for the first render. */}
-        <Quiet says={`Nothing is waiting for a verdict on ${project?.project_id ?? "this project"}.`}>
-          <p className="ap-note">What the classifier decided while enforcing nothing. Answering these is the only thing that moves a project toward acting on its own: agreeing says the classifier read the action the way you would, disagreeing says it did not, and both are evidence.</p>
-        </Quiet>
-      </Section>
+      <Panel
+        title="Shadow decisions"
+        tip={
+          <Tip
+            name="About shadow decisions"
+            tip="What the classifier decided while enforcing nothing. Answering these is the only thing that moves a project toward acting on its own: agreeing says the classifier read the action the way you would, disagreeing says it did not, and both are evidence."
+          />
+        }
+      >
+        <p className="ap-note">Nothing waiting</p>
+      </Panel>
     );
   }
 
@@ -1401,7 +1210,7 @@ function ShadowReviewPanel({
         </>
       }
     >
-      {projectId === null && <Quiet says="Choose a project above." />}
+      {projectId === null && <p className="ap-note">Choose a project above.</p>}
       {projectId !== null &&
         decisions.isError &&
         decisions.data === undefined && (
@@ -1409,7 +1218,7 @@ function ShadowReviewPanel({
         )}
       {projectId !== null &&
         !decisions.isError &&
-        decisions.data === undefined && (
+        showSkeleton && (
           <Skeleton
             label="Reading the shadow decisions"
             variant="cards"
@@ -1450,7 +1259,7 @@ function ShadowReviewPanel({
                 </div>
               </dl>
               {decision.reason === null || decision.reason.trim() === "" ? (
-                <Quiet says="The classifier recorded no reason." />
+                <Quiet compact says="The classifier recorded no reason." />
               ) : (
                 <p className="ap-reason">{decision.reason}</p>
               )}
@@ -1512,11 +1321,9 @@ function VerdictError({ error }: { error: unknown }) {
 /**
  * A shadow decision's arguments, verbatim.
  *
- * Verbatim and **not** flattened into fields the way the approval queue does it,
- * and the difference is the point: an approval is a decision about whether an
- * action may happen, so readability wins. This is a decision about whether the
- * *classifier read the action correctly*, and the thing being judged is exactly
- * the text the classifier saw. Prettifying it would judge a different input.
+ * Not flattened into fields as the approval queue does: here the judged thing is whether the
+ * *classifier read the action correctly*, i.e. exactly the text it saw. Prettifying would judge a
+ * different input.
  */
 function RawInput({ raw }: { raw: string | null }) {
   if (raw === null || raw.trim() === "") return null;
@@ -1537,17 +1344,24 @@ function ScoreboardPanel({
   project: ProjectSummary | undefined;
 }) {
   const scoreboard = useScoreboard(projectId);
+  const showSkeleton = useDelayedLoading(projectId !== null && scoreboard.data === undefined && !scoreboard.isError);
   const rows = scoreboard.data ?? [];
   const evidence = rows.filter((row) => row.mode === SHADOW_EVIDENCE_MODE);
   const history = rows.filter((row) => row.mode !== SHADOW_EVIDENCE_MODE);
 
   if (projectId !== null && scoreboard.data !== undefined && rows.length === 0) {
     return (
-      <Section label="Scoreboard">
-        <Quiet says={`${project?.project_id ?? "This project"} has recorded no classified decision yet.`}>
-          <p className="ap-note">Read-only. The bar is {READINESS_MIN_REVIEWED} reviews at {READINESS_MIN_AGREE_PERCENT}% agreement per action class; the ready/total figure is the {DAEMON_NAME}&apos;s own and gates the promote control.</p>
-        </Quiet>
-      </Section>
+      <Panel
+        title="Scoreboard"
+        tip={
+          <Tip
+            name="About the scoreboard"
+            tip={`Read-only. The bar is ${READINESS_MIN_REVIEWED} reviews at ${READINESS_MIN_AGREE_PERCENT}% agreement per action class; the ready/total figure is the ${DAEMON_NAME}'s own and gates the promote control.`}
+          />
+        }
+      >
+        <p className="ap-note">No decisions yet</p>
+      </Panel>
     );
   }
 
@@ -1561,11 +1375,23 @@ function ScoreboardPanel({
             <span className="ui-count">
               {`${project.classes_ready}/${project.classes_total} classes ready`}
             </span>
+            <Tip
+              name="About the scoreboard"
+              persist
+              tip={
+                <>
+                  These verdicts are hypothetical: what the classifier would do, not something it
+                  did. The count that decides it is not the count below: the {DAEMON_NAME} counts
+                  reviews distinct by tool and arguments, so ten answers to the same command are
+                  ten here and one at the bar.
+                </>
+              }
+            />
           </>
         )
       }
     >
-      {projectId === null && <Quiet says="Choose a project above." />}
+      {projectId === null && <p className="ap-note">Choose a project above.</p>}
       {projectId !== null &&
         scoreboard.isError &&
         scoreboard.data === undefined && (
@@ -1573,7 +1399,7 @@ function ScoreboardPanel({
         )}
       {projectId !== null &&
         !scoreboard.isError &&
-        scoreboard.data === undefined && (
+        showSkeleton && (
           <Skeleton label="Reading the scoreboard" variant="table" count={4} columns={8} />
         )}
       {evidence.length > 0 && (
@@ -1589,11 +1415,6 @@ function ScoreboardPanel({
             <TallyTable label="Enforced decisions" rows={history} projectMode={project?.mode} />
           </Section>
         </div>
-      )}
-      {rows.length > 0 && (
-        <p className="ap-note ap-note-foot">
-          the count that decides it is not the count below: the {DAEMON_NAME} counts reviews distinct by tool and arguments, so ten answers to the same command are ten here and one at the bar.
-        </p>
       )}
     </Panel>
   );
@@ -1613,6 +1434,9 @@ function TallyTable({
   const unreviewedWithheld = rows.filter((row) => row.would_pend > 0 && row.reviewed_pend === 0);
   return (
     <>
+      {/* Fifteen columns do not fit a narrow panel: the table scrolls inside its own region (keyboard
+          reachable) instead of spilling over the box. */}
+      <div className="ap-score-scroll" role="region" aria-label={`${label}, scrollable`} tabIndex={0}>
       <Table caption={label}>
         <thead>
           <tr>
@@ -1661,17 +1485,19 @@ function TallyTable({
           ))}
         </tbody>
       </Table>
-      <p className="ap-note">
-        These verdicts are hypothetical: what the classifier would do, not something it did.
-      </p>
+      </div>
       {unreviewedWithheld.map((row) => (
-        <p key={`${row.mode}:${row.action_class}`} className="ap-note">
-          {/* Only shadow rows count toward the bar: the same table also lists enforced decisions. */}
-          {`${row.action_class}: ${row.would_pend} withheld decisions, none reviewed${
+        <p
+          key={`${row.mode}:${row.action_class}`}
+          className="ap-note"
+          title={
             row.mode === SHADOW_EVIDENCE_MODE && projectMode === "shadow"
-              ? ": this blocks promotion until one is"
-              : ""
-          }`}
+              ? "This blocks promotion until one is reviewed"
+              : undefined
+          }
+        >
+          {/* Only shadow rows count toward the bar: the same table also lists enforced decisions. */}
+          {`${row.action_class}: ${row.would_pend} withheld decisions, none reviewed`}
         </p>
       ))}
     </>
@@ -1746,18 +1572,12 @@ function Agreement({ row }: { row: ClassTally }) {
 /**
  * The trigger scopes, and whether the núcleo reads them.
  *
- * `reads` is not decoration and is not a guess: each `true` below is a
- * `scoped_kill_engaged(pool, "trigger", …)` call site in `core/src/`, named in
- * the comment beside it. All four scopes are read now, `team` last —
- * `core/src/team/trigger.rs:461` calls `scoped_kill_engaged(&state.pool,
- * "trigger", "team")` before any rule is considered, and its test
- * `the_scoped_kill_stops_the_rules_and_not_the_work` is what pins that.
+ * `reads` is not a guess: each `true` below is a `scoped_kill_engaged(pool, "trigger", …)` call
+ * site in `core/src/`, named in the comment beside it (the `team` one is pinned by
+ * `the_scoped_kill_stops_the_rules_and_not_the_work`).
  *
- * The `reads` field and both branches of the ternary below stay even though
- * every scope now reads `true` — the mechanism is what keeps this panel from
- * ever promising a brake that does not brake, a fifth scope is a matter of
- * time, and deleting the check here would mean the next one arrives with
- * nothing to catch it before it does.
+ * Keep the `reads` field and both ternary branches even though every scope reads `true`: they stop
+ * this panel from promising a brake that does not brake when a fifth scope arrives.
  */
 const TRIGGER_SCOPES: {
   id: string;
@@ -1835,11 +1655,8 @@ function TriggerKills() {
                   {engaged ? "Release" : "Hold"}
                 </Button>
               ) : (
-                <p className="ap-trigger-note">
-                  The {DAEMON_NAME} will store this brake and nothing in it reads the
-                  value, so engaging it would stop nothing. It becomes a real
-                  switch when the Teams slice lands and team triggers exist to
-                  be held.
+                <p className="ap-trigger-note" title={`The ${DAEMON_NAME} stores this brake but nothing reads it yet.`}>
+                  Not wired
                 </p>
               )}
             </Row>
@@ -1869,15 +1686,12 @@ function RosterSkeleton() {
         <Skeleton label="Reading the roster" variant="line" width="45%" />
         <Skeleton label="Reading the gate" lines={2} />
         <Skeleton label="Reading the mode" variant="block" height="2.75rem" />
-        <Skeleton label="Reading the note" lines={4} />
       </div>
       <div className="ap-fan-view">
         <div className="ap-fan-pane">
           <Skeleton label="Reading the fan" variant="block" height="calc(316px + 4rem)" />
-          <Skeleton label="Reading the fan hint" variant="line" width="60%" />
         </div>
       </div>
-      <Skeleton label="Reading the roster list" variant="row" count={4} height="1.9rem" />
       <Skeleton label="Reading the spend" variant="block" height="2.5rem" />
     </>
   );
@@ -1891,6 +1705,7 @@ function JobsPanel({
   selected: string | null;
 }) {
   const jobs = useLiveJobs();
+  const showSkeleton = useDelayedLoading(jobs.data === undefined && !jobs.isError);
   const create = useCreateJob();
   const [prompt, setPrompt] = useState("");
   // One key per intent (#19): minted on the first click, reused by a retry after a failure, so a
@@ -1899,19 +1714,18 @@ function JobsPanel({
   const live = jobs.data ?? [];
 
   const target = rows.find((row) => row.project_id === selected);
-  // Which queue is holding it, not just how many items: a person reading the bare number went to
-  // the proposals list and found it empty, because all of it was shadow decisions.
-  const targetWaitingWhere = target === undefined ? null : whereWaiting(target);
   const blocked = target === undefined || target.queue_full || target.mode === "off";
 
   return (
     <Panel title="Jobs in flight" aside={<Count n={jobs.data?.length} />}>
       {jobs.isError && jobs.data === undefined && <ListError error={jobs.error} what="the jobs" />}
-      {!jobs.isError && jobs.data === undefined && (
+      {!jobs.isError && showSkeleton && (
         // The shape of a job row: id and state on one line, the round under it, the actions last.
         <Skeleton label="Reading the jobs" variant="cards" count={1} gridClassName="ap-list" height="5.75rem" />
       )}
-      {jobs.data !== undefined && live.length === 0 && <Quiet says="Nothing is running. Start one below." />}
+      {jobs.data !== undefined && live.length === 0 && (
+        <p className="ap-note">Nothing is running.</p>
+      )}
       {live.length > 0 && (
         <ul className="ap-list" aria-label="Jobs in flight">
           {live.map((job) => (
@@ -1941,19 +1755,14 @@ function JobsPanel({
             explains. A project that is off starts nothing, and one whose queue is full defers
             rather than refuses — two different reasons the button would not do what it says. */}
         {target !== undefined && target.mode === "off" && (
-          <p className="ap-hedge">
-            {target.project_id} is off, so the {DAEMON_NAME} would not start this.
-          </p>
+          <p className="ap-hedge">{target.project_id} is off.</p>
         )}
         {target !== undefined && target.queue_full && (
           <p className="ap-hedge">
-            {target.project_id} is holding {target.open_review_items} items waiting for review
-            {targetWaitingWhere === null ? "" : ` (${targetWaitingWhere})`} against its ceiling of{" "}
-            {target.wip_limit ?? "none"}.{" "}
+            {target.open_review_items} of {target.wip_limit ?? "no ceiling"} waiting.{" "}
             <Link className="ap-link" to="/waiting">
               Review {plural(target.open_review_items, "item")}
-            </Link>{" "}
-            and the brake releases itself.
+            </Link>
           </p>
         )}
         <Button
@@ -2002,15 +1811,18 @@ const JOB_RETRY_LIMIT = "10";
  */
 function JobRetries() {
   const retries = useFeed({ kind: "job_item_retry", limit: JOB_RETRY_LIMIT });
+  const showSkeleton = useDelayedLoading(retries.data === undefined && !retries.isError);
   const rows = (retries.data ?? []).filter((entry) => entry.kind === "job_item_retry");
   return (
     <div className="ap-retries">
       <h3 className="ap-field-label">Recent item retries</h3>
       {retries.isError && retries.data === undefined && <ListError error={retries.error} what="the retries" />}
-      {!retries.isError && retries.data === undefined && (
+      {!retries.isError && showSkeleton && (
         <Skeleton label="Reading the retries" variant="block" height="2.5rem" />
       )}
-      {retries.data !== undefined && rows.length === 0 && <Quiet compact says="No job item has been retried lately." />}
+      {retries.data !== undefined && rows.length === 0 && (
+        <p className="ap-note">No job item has been retried lately.</p>
+      )}
       {rows.length > 0 && (
         <ul className="ap-list" aria-label="Job item retries">
           {rows.map((entry) => {
@@ -2039,26 +1851,29 @@ function JobRow({ job }: { job: Job }) {
   // A job is stopped through its own route (`POST /jobs/{id}/cancel`), never as a run: the job id
   // and a run id are different numbers, and the wrong one would stop somebody else's work.
   const cancel = useCancelSlotOwner();
+  const jobRound =
+    `round ${job.round + 1} of ${job.max_rounds}` +
+    (job.rule_name === null ? "" : `, ${job.rule_name}`) +
+    (job.team_id !== null
+      ? ` (${job.team_name ?? job.team_id}, up to ${job.team_max_parallel ?? 1} at once)`
+      : "");
   return (
     <Inset as="li" className="ap-job">
-      <div className="ap-card-head">
+      <div className="ap-card-head ap-job-head">
         <span className="ap-card-id">job {job.id}</span>
         <StateBadge domain="job" state={job.status} />
         {job.wait_reason !== null && (
           <StateBadge domain="wait_reason" state={job.wait_reason} />
         )}
         <span className="ap-meta">{job.project_id}</span>
+        {/* One line with the rest: the full text rides in the title when the ellipsis cuts it.
+            A directed job looks nothing like a sequential one from the inside, so the team and
+            its ceiling are said here too. */}
+        <span className="ap-meta ap-job-round" title={jobRound}>
+          {jobRound}
+        </span>
         <RelativeTime at={job.created_at} />
       </div>
-      <p className="ap-meta">
-        round {job.round + 1} of {job.max_rounds}
-        {job.rule_name === null ? "" : `, ${job.rule_name}`}
-        {/* A directed job looks nothing like a sequential one from the inside
-            and looked exactly like it from here. Said with the ceiling, because
-            the team's name alone does not say what having one buys. */}
-        {job.team_id !== null &&
-          ` (${job.team_name ?? job.team_id}, up to ${job.team_max_parallel ?? 1} at once)`}
-      </p>
       <div className="ap-actions">
         <ConfirmButton
           label="Stop job"
@@ -2113,8 +1928,11 @@ function ListError({ error, what }: { error: unknown; what: string }) {
   if (isApiRefusal(error))
     return <RefusalNote refusal={error} sentences={daemonProse(error)} />;
   return (
-    <ErrorNote>
-      Could not reach the {DAEMON_NAME}: nothing is known about {what}.
-    </ErrorNote>
+    <StateView
+      kind="error"
+      size="inline"
+      title={`Could not reach the ${DAEMON_NAME}`}
+      detail={`Nothing is known about ${what}`}
+    />
   );
 }

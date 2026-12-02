@@ -57,6 +57,40 @@ func parseValue(b []byte) (any, error) {
 	return v, nil
 }
 
+// TestIndexMatchesTree is C.11.2 rule 2 seen from the contract package: the *.json files of the
+// embedded tree, minus index.json, are exactly the files the index lists, each listed once.
+func TestIndexMatchesTree(t *testing.T) {
+	idx := loadIndex(t)
+	listed := map[string]bool{}
+	for _, e := range idx.Fixtures {
+		if listed[e.File] {
+			t.Errorf("index lists %s twice", e.File)
+		}
+		listed[e.File] = true
+	}
+	onDisk := map[string]bool{}
+	err := fs.WalkDir(fixtures.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(p, ".json") && p != "index.json" {
+			onDisk[p] = true
+			if !listed[p] {
+				t.Errorf("orphan: %s is on disk but not in the index", p)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for f := range listed {
+		if !onDisk[f] {
+			t.Errorf("ghost: %s is in the index but not on disk", f)
+		}
+	}
+}
+
 func TestIndexVersion(t *testing.T) {
 	if got := loadIndex(t).ContractVersion; got != contract.Version {
 		t.Errorf("index contract_version = %q, contract.Version = %q", got, contract.Version)
@@ -127,7 +161,9 @@ func effective(e fixtures.Entry) (valid bool, canonical string) {
 	return valid, canonical
 }
 
-func TestConformance(t *testing.T) {
+// TestEveryFixtureConforms runs every non-scenario fixture through its decoder as a subtest, so
+// all failures are reported together rather than stopping at the first.
+func TestEveryFixtureConforms(t *testing.T) {
 	idx := loadIndex(t)
 	for _, e := range idx.Fixtures {
 		if e.Shape == "scenario" {

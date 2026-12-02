@@ -1,17 +1,9 @@
-//! Command-node dispatcher (M4 C3): the nodes of a workflow graph that run a program and not a model.
+//! Command-node dispatcher: the nodes of a workflow graph that run a program and not a model.
 //!
-//! A command node consumes no quota and no budget, so none of `brakes()` applies to it except the
-//! kill switch, which "obeys the kill switch like any step" (spec 3.4) and is re-read immediately
-//! before the process is spawned. It never creates a run, never loads a loadout and never marks a
-//! note delivered: the measurement is a `verify_runs` row (`ORIGIN_JOB_NODE`) and a `job_nodes` row.
-//!
-//! Inside a fan with verdict edges the instance's row is the ITEM's row and the existing
-//! `gate_item_with` / `record_gate` machinery does the work (scoped verify, checkpoint, retry budget,
-//! revert). This module is for every OTHER command node: a lint step, a `pytest` step, a non-fan gate.
-//!
-//! Node status vocabulary written here is the code's own: `passed`, `failed` (a non-zero exit of a
-//! node that is not a gate-of-record) and `gate_errored` (nothing was measured); `gate_status` is
-//! `passed` / `failed` / `errored`, exactly what `record_gate` writes for an item.
+//! A command node uses no quota or budget, so only the kill switch applies, re-read just before the
+//! process spawns. It creates no run; the measurement is a `verify_runs` row and a `job_nodes` row.
+//! Inside a fan with verdict edges the item's row and `gate_item_with` do the work instead.
+//! Node status is `passed`, `failed` (non-zero exit, not a gate-of-record) or `gate_errored`.
 
 use std::time::Duration;
 
@@ -62,7 +54,7 @@ pub(super) enum CommandResult {
     Parked,
 }
 
-/// What the walk does next, per spec gap S9 / OWNER DECISION D6.
+/// What the walk does next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CommandFollow {
     /// Follow the `pass` edge (or the single out-edge).
@@ -77,7 +69,7 @@ pub(super) enum CommandFollow {
     Parked,
 }
 
-/// PURE. D6: verdict edges present -> `Passed` follows pass, `Failed` follows fail; `Errored` is
+/// PURE. Verdict edges present -> `Passed` follows pass, `Failed` follows fail; `Errored` is
 /// `GateErrored` whatever the edges; no verdict edges -> a non-zero exit fails the job and a zero
 /// follows the single out-edge. No retry budget outside a fan.
 pub(super) fn follow_for(result: &CommandResult, has_verdict_edges: bool) -> CommandFollow {
@@ -98,9 +90,9 @@ pub(super) fn follow_for(result: &CommandResult, has_verdict_edges: bool) -> Com
     }
 }
 
-/// Literal -> `Run`. `project:<name>` -> OWNER DECISION D4: (1) `name == "gate"`: the project's
+/// Literal -> `Run`. `project:<name>` -> (1) `name == "gate"`: the project's
 /// `autopilot.yaml` `gate_command` (today's source); (2) the project's `project_commands` row, which
-/// brings `cwd` and `pass_exit_code`. A row that only a person may run is refused (D5) for anything
+/// brings `cwd` and `pass_exit_code`. A row that only a person may run is refused for anything
 /// but `gate`. No source: `NotConfigured` for `gate`, `Refused` for any other name.
 pub(super) async fn resolve_command(state: &AppState, job: &JobRow, node: &Node) -> Resolved {
     let Some(command) = node
@@ -171,6 +163,26 @@ async fn resolve_project(state: &AppState, job: &JobRow, node: &Node, name: &str
                     "`project:{name}` is declared as runnable only by a person, so an autonomous \
                      run does not run it"
                 ));
+            }
+            if found.permission != crate::role_policy::Permission::default() {
+                // A job has no run and no node row of its own: it is the engine acting for the
+                // owner, so it asks as the top-level session.
+                let who = crate::role_policy::resolve_requester(
+                    &state.pool,
+                    &crate::role_policy::Caller {
+                        agent_id: None,
+                        agent_type: None,
+                        subagent: false,
+                    },
+                    None,
+                )
+                .await;
+                if !found.permission.admits(&who) {
+                    return Resolved::Refused(format!(
+                        "`project:{name}` may be run only by {}",
+                        found.permission.who_may()
+                    ));
+                }
             }
             Resolved::Run {
                 argv: found.command,
@@ -416,6 +428,7 @@ mod tests {
             is_gate: name == "gate",
             pass_exit_code: pass,
             runnable_by: by,
+            permission: Default::default(),
         }
     }
 
@@ -499,7 +512,7 @@ mod tests {
             &node("id: gate\ntype: command\ncommand: \"project:gate\"\n"),
         )
         .await;
-        // D5: the gate is the one name a person-only row may still be run under.
+        // The gate is the one name a person-only row may still be run under.
         assert_eq!(
             resolved,
             Resolved::Run {

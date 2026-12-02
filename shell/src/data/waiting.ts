@@ -121,7 +121,7 @@ export interface ApprovalOutcome {
 /* ------------------------------------------------------------------ reads -- */
 
 /**
- * §2 — the approvals, which is what `GET /proposals` actually answers.
+ * The approvals, which is what `GET /proposals` actually answers.
  *
  * Re-exported from `data/system.ts` rather than declared again. Two hooks on one
  * route is two cache entries on one truth, and this particular route is also the
@@ -133,7 +133,7 @@ export interface ApprovalOutcome {
 export { useProposals as useActionApprovals } from "./system";
 
 /**
- * §7 — the exclusion requests, from the fleet's slice.
+ * The exclusion requests, from the fleet's slice.
  *
  * Re-exported for the reason above: the Autopilot page lists the rules these
  * become and this page decides them; one query key is what keeps an approval
@@ -142,28 +142,22 @@ export { useProposals as useActionApprovals } from "./system";
 export { useExclusionRequests } from "./fleet";
 
 /**
- * §1 — the sessions where an agent has asked for the wheel.
+ * The sessions where an agent has asked for the wheel.
  *
- * Moved to `data/browser.ts` — Browser data, and now read from two pages —
- * and re-exported here under the idiom this file already uses for
- * `useContactMerges`, so nothing below has to change which door it imports
- * these through.
+ * Lives in `data/browser.ts` (read from two pages), re-exported here.
  */
 export { useWheelRequests, isWheelRequest, type BrowserSession, type WheelRequest } from "./browser";
 
 /**
- * §5 — the pairs the núcleo thinks are one person, and the shapes they carry.
+ * The pairs the núcleo thinks are one person, and the shapes they carry.
  *
- * Moved to `data/contacts.ts` — Contacts data, and now read from two pages —
- * and re-exported here under the idiom this file already uses for
- * `useProposals` and `useExclusionRequests`, so nothing below has to change
- * which door it imports these through.
+ * Lives in `data/contacts.ts` (read from two pages), re-exported here.
  */
 export { useContactMerges, type MergeSide, type MergeSuggestion } from "./contacts";
 
 /**
- * §3 & §4 — a department's own action approvals and its recruitment requests,
- * plus the join table §3 reads its execution state from.
+ * A department's own action approvals and its recruitment requests,
+ * plus the join table the approvals read their execution state from.
  *
  * Re-exported for the reason above: `data/teams.ts` is where the Teams pages
  * read these same routes, and one query key is what keeps a decision made
@@ -181,7 +175,7 @@ export { useOpenTeamActions, useRecruitProposals, useTeamActionProposals } from 
  * answered decision.
  *
  * A run parked on `awaiting_approval` is the run side of an action approval
- * already counted in §2, so `useAwaitingRuns` is not read here.
+ * already counted with the approvals, so `useAwaitingRuns` is not read here.
  * `runs::reconcile_stranded_approvals` sweeps a parked run whose pending
  * `action-approval` proposal is gone; it either has a proposal already counted
  * or is not a decision anybody can take. Every decision is counted once.
@@ -234,9 +228,8 @@ export function sumWaitingCount(read: WaitingCountRead): number | undefined {
 /**
  * The one shared "waiting on you" number, as a single read.
  *
- * It used to mount the seven decision lists and take their lengths — seven polls from every
- * page, each shipping a whole list for a number. `GET /waiting/count` counts the same lists the
- * same way on the daemon (`countWaitingDecisions` stays the owner of the arithmetic for the
+ * `GET /waiting/count` counts the seven decision lists on the daemon, so no page polls whole
+ * lists for a number (`countWaitingDecisions` stays the owner of the arithmetic for the
  * Waiting page, which draws the lists anyway). A partial count is still more useful than a
  * blank when one list fails.
  */
@@ -250,7 +243,7 @@ export function useWaitingCount(): number | undefined {
   return read.data === undefined ? undefined : sumWaitingCount(read.data);
 }
 
-/** §8 — what the night put down without doing. A record to read, not a queue to work. */
+/** What the night put down without doing. A record to read, not a queue to work. */
 export function useSkippedItems() {
   return useQuery({
     queryKey: keys.waiting.skippedItems,
@@ -261,7 +254,7 @@ export function useSkippedItems() {
 }
 
 /**
- * §9 — what the injection barrier refused.
+ * What the injection barrier refused.
  *
  * Each row carries the tool the barrier refused and the input it was given.
  */
@@ -275,7 +268,7 @@ export function useRefusedActions() {
 }
 
 /**
- * §10 — the git queue.
+ * The git queue.
  *
  * Nothing prunes `vcs_requests`, so this is the permanent history of every
  * operation the daemon has queued, capped at 200 rows. A listing that arrives at
@@ -292,7 +285,7 @@ export function useVcsRequests() {
 }
 
 /**
- * §10 — the git rows that still want a person, from `GET /waiting/git`.
+ * The git rows that still want a person, from `GET /waiting/git`.
  *
  * The daemon's `vcs::waiting_on_a_person`: escalated or blocked, and not settled. A row is settled
  * when a later identical request succeeded, a resolution took it, its branch is already in the
@@ -312,7 +305,7 @@ export function useVcsWaiting() {
 /** How many rows `GET /vcs/requests` returns at most — `vcs::LIST_LIMIT`. */
 export const VCS_LIST_LIMIT = 200;
 
-/** §11 — the worktree runs holding a tree, parked until somebody answers. */
+/** The worktree runs holding a tree, parked until somebody answers. */
 export function useAwaitingRuns() {
   return useQuery({
     queryKey: keys.runs.awaitingApproval,
@@ -392,7 +385,7 @@ export function useRejectProposal() {
 }
 
 /**
- * Refuse only the action (spec B D12): the run continues in the same conversation without it.
+ * Refuse only the action: the run continues in the same conversation without it.
  *
  * Nothing is granted and nothing is queued: a declined push never reaches the git queue. The
  * same action asked again in this task is refused without asking anybody. A job's node answers

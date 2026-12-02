@@ -54,7 +54,7 @@ function renderCockpit() {
   return renderWithRouter(<Autopilot />, { initialPath: "/autopilot" });
 }
 
-/** The cockpit with its records opened: the skipped, refused and feed panels sit in a shut disclosure. */
+/** The cockpit with its records opened: the skipped, refused and feed panels open in a side sheet. */
 async function renderRecords() {
   await renderCockpit();
   fireEvent.click(await screen.findByRole("button", { name: "Records and feed" }));
@@ -255,10 +255,15 @@ function rowOf(roster: readonly ProjectSummary[], id: string): ProjectSummary {
   return found;
 }
 
-/** The roster list's options, in the order they are drawn. */
+/** The fan's cards (the listbox's options), in the order they are drawn. Far cards are visibility:hidden. */
 function options(): HTMLElement[] {
   const roster = screen.getByRole("listbox", { name: "All projects by urgency" });
-  return within(roster).getAllByRole("option");
+  return within(roster).getAllByRole("option", { hidden: true });
+}
+
+/** The fan stage itself: the one tab stop, which the keys are pressed on. */
+function stage(): HTMLElement {
+  return screen.getByRole("listbox", { name: "All projects by urgency" });
 }
 
 /**
@@ -319,11 +324,9 @@ function press(key: string): void {
 async function landsOn(index: number): Promise<void> {
   await waitFor(() => {
     const all = options();
-    expect(document.activeElement).toBe(all[index]);
+    expect(document.activeElement).toBe(stage());
+    expect(stage().getAttribute("aria-activedescendant")).toBe(all[index].id);
     expect(all[index].getAttribute("aria-selected")).toBe("true");
-    expect(all.map((option) => option.getAttribute("tabindex"))).toEqual(
-      all.map((_, at) => (at === index ? "0" : "-1")),
-    );
   });
 }
 
@@ -342,8 +345,8 @@ describe("Autopilot - the carousel sets one project at a time, most urgent first
     await renderCockpit();
 
     const roster = await screen.findByRole("listbox", { name: "All projects by urgency" });
-    expect(within(roster).getAllByRole("option")).toHaveLength(4);
-    expect(options().map((option) => option.getAttribute("tabindex"))).toEqual(["0", "-1", "-1", "-1"]);
+    expect(within(roster).getAllByRole("option", { hidden: true })).toHaveLength(4);
+    expect(roster.getAttribute("tabindex")).toBe("0");
     expect(selectedOption()).toBe(options()[0]);
 
     // The list controls the one panel, and the panel is named for the selected project.
@@ -351,7 +354,7 @@ describe("Autopilot - the carousel sets one project at a time, most urgent first
     expect(roster.getAttribute("aria-controls")).toBe(panel().id);
     expect(panel().getAttribute("aria-label")).toBe("Setting for bravo");
 
-    options()[0].focus();
+    stage().focus();
     press("ArrowDown");
     await landsOn(1);
     expect(panel().getAttribute("aria-label")).toBe("Setting for alpha");
@@ -407,11 +410,8 @@ describe("Autopilot - the carousel sets one project at a time, most urgent first
     expect(selectedOption().textContent?.startsWith("bravo")).toBe(true);
     expect(panel().querySelector(".ap-fan-focus-title strong")?.textContent).toBe("bravo");
 
-    // The stage is drawing, not controls: hidden from assistive technology as a whole, so the
-    // focused card is read off the page by its class and not by any role.
     const card = document.querySelector(".ap-fan-card-focus");
     expect(card).not.toBeNull();
-    expect(card?.closest('[aria-hidden="true"]')).not.toBeNull();
     expect(card?.textContent).toContain("bravo");
     const cardWords = Array.from(card?.querySelectorAll(".ui-badge") ?? []).map((badge) => badge.textContent);
     expect(cardWords).toContain("active");
@@ -426,7 +426,7 @@ describe("Autopilot - the carousel sets one project at a time, most urgent first
     expect(words).not.toContain("acting");
 
     // And the panels below follow the project the fan opened on.
-    expect(await screen.findByText("Nothing is waiting for a verdict on bravo.")).toBeDefined();
+    expect(await screen.findByText("Nothing waiting")).toBeDefined();
   });
 
   /**
@@ -443,7 +443,7 @@ describe("Autopilot - the carousel sets one project at a time, most urgent first
     await renderCockpit();
 
     await screen.findByRole("listbox", { name: "All projects by urgency" });
-    options()[0].focus();
+    stage().focus();
     press("ArrowRight");
     await landsOn(1);
     expect(selectedOption().textContent?.startsWith("alpha")).toBe(true);
@@ -484,7 +484,8 @@ describe("Autopilot - the carousel sets one project at a time, most urgent first
     await screen.findByRole("listbox", { name: "All projects by urgency" });
 
     // bravo acts: the gate is passed, and the line says how to take it back.
-    expect(gate().textContent).toBe(PROMOTION_ACTING);
+    expect(gate().textContent).toBe("Acting");
+    expect(gate().title).toBe(PROMOTION_ACTING);
     expect(gate().className).not.toContain("ap-fan-gate-locked");
     expect(gate().id).not.toBe("");
 
@@ -494,7 +495,7 @@ describe("Autopilot - the carousel sets one project at a time, most urgent first
           "",
       );
 
-    options()[0].focus();
+    stage().focus();
     press("ArrowRight");
     await landsOn(1);
     expect(gate().textContent).toBe(PROMOTION_EARNED);
@@ -648,7 +649,7 @@ describe("Autopilot - the carousel sets one project at a time, most urgent first
     fireEvent.click(screen.getByRole("button", { name: "Onboard alpha" }));
     const gate = (await screen.findByLabelText("Gate command")) as HTMLInputElement;
     expect(gate.value).toBe("make ci");
-    fireEvent.click(screen.getByRole("button", { name: "onboard it" }));
+    fireEvent.click(screen.getByRole("button", { name: "Onboard it" }));
 
     await waitFor(() => expect(sent).toEqual([{ project_root: "C:/repos/alpha", gate_command: "make ci" }]));
     await waitFor(() => {
@@ -746,46 +747,25 @@ describe("Autopilot - the carousel sets one project at a time, most urgent first
     await renderCockpit();
 
     await waitFor(() => {
-      expect(document.querySelector(".ap-headline")?.textContent).toContain("1 watching in shadow");
+      expect(document.querySelector(".ap-fan-card-focus")).not.toBeNull();
     });
 
     // One project is the whole roster: nothing to choose between, so no list is drawn.
     expect(screen.queryByRole("listbox")).toBeNull();
   });
 
-  /**
-   * Names only for what a glance must find — a full queue, and whatever is acting — and only while
-   * two of them fit; everything else is a count. Acting, shadow and off partition the roster, so
-   * every project is counted once: the full queue and "ready to be let out" are clauses about
-   * projects already counted, never a fourth or fifth group.
-   */
-  it("the headline names the full queue and the acting project and still counts every project once", async () => {
-    const roster = previewRoster();
-    daemon.apiFetch.mockImplementation(cockpitFetch(cockpitWorld({ projects: roster })));
-
-    const first = await renderCockpit();
-
-    const said =
-      "bravo’s queue is full; bravo acts on its own; 2 watching in shadow, 1 of them ready to be let out; 1 off";
-    await waitFor(() => {
-      expect(document.querySelector(".ap-headline")?.textContent).toBe(said);
-    });
-    // 1 acting + 2 in shadow + 1 off is every project on the roster, once.
-    expect(1 + 2 + 1).toBe(roster.length);
-    first.unmount();
-
-    // Three acting is more than a sentence carries by name, so they become a count.
-    const many = ["echo", "foxtrot", "golf"].map((id) => project({ project_id: id, mode: "active" }));
-    daemon.apiFetch.mockImplementation(cockpitFetch(cockpitWorld({ projects: many })));
+  it("the page carries no headline sentence under its title", async () => {
+    daemon.apiFetch.mockImplementation(cockpitFetch(cockpitWorld({ projects: previewRoster() })));
 
     await renderCockpit();
 
     await waitFor(() => {
-      expect(document.querySelector(".ap-headline")?.textContent).toBe("3 projects act on their own");
+      expect(document.querySelector(".ap-fan-card-focus")).not.toBeNull();
     });
+    expect(document.querySelector(".ap-headline")).toBeNull();
   });
 
-  it("the page sheet holds the gate, and the headline at two lines", () => {
+  it("the page sheet holds the gate at two lines", () => {
     // Read the way `sheet-layout.test.ts` reads a page sheet: comments stripped, one rule's body.
     const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "autopilot.css"), "utf8").replace(
       /\/\*[\s\S]*?\*\//g,
@@ -796,7 +776,6 @@ describe("Autopilot - the carousel sets one project at a time, most urgent first
     // The gate is always two lines tall, one sentence or two, so the switch below it never moves
     // as the fan turns from a short gate to a long one.
     expect(body(/\.ap-fan-gate\s*\{([^}]*)\}/)).toMatch(/min-height:\s*2lh\b/);
-    expect(body(/\.ap-headline\s*\{([^}]*)\}/)).toMatch(/min-height:\s*2lh\b/);
   });
 
   it("the budget period is a word and not a stem", async () => {
@@ -969,8 +948,8 @@ describe("Autopilot - the empty panels", () => {
 
     await renderCockpit();
 
-    expect(await screen.findByText("Nothing is waiting for a verdict on alpha.")).toBeDefined();
-    expect(screen.getByText("alpha has recorded no classified decision yet.")).toBeDefined();
+    expect(await screen.findByText("Nothing waiting")).toBeDefined();
+    expect(screen.getByText("No decisions yet")).toBeDefined();
     expect(screen.queryByText(/on this project/)).toBeNull();
   });
 });
@@ -997,7 +976,7 @@ describe("Autopilot - the scoreboard is read-only and says what it is not", () =
     // The distinction that makes this panel honest rather than decorative: the
     // bar counts reviews distinct by tool and arguments, this table counts rows,
     // and the two are not the same number.
-    expect(screen.getByText(/the count that decides it is not the count below/)).toBeDefined();
+    expect(screen.getByText(/the count that decides it is not the count below/i)).toBeDefined();
     // The authority stays the daemon's own figure.
     expect(screen.getByText("1/2 classes ready")).toBeDefined();
   });
@@ -1069,9 +1048,8 @@ describe("Autopilot - the scoreboard reports review quality", () => {
 
     await renderCockpit();
 
-    expect(
-      await screen.findByText("vcs-local: 3 withheld decisions, none reviewed: this blocks promotion until one is"),
-    ).toBeDefined();
+    const note = await screen.findByText("vcs-local: 3 withheld decisions, none reviewed");
+    expect(note.getAttribute("title")).toBe("This blocks promotion until one is reviewed");
   });
 
   it("the unreviewed-withheld note does not claim to block promotion on enforced decisions", async () => {
@@ -1312,11 +1290,11 @@ describe("Autopilot - the overnight and barrier records", () => {
 
     await renderRecords();
 
-    // Empty: one quiet line each, with the reasoning behind "why?".
-    const skipped = await screen.findByRole("region", { name: "Skipped items" });
-    expect(within(skipped).getByText("no job put anything down")).toBeDefined();
-    const refused = screen.getByRole("region", { name: "Refused actions" });
-    expect(within(refused).getByText("the barrier has refused nothing")).toBeDefined();
+    // Empty: one inline state each, with the reasoning behind an info tip beside the title.
+    expect(await screen.findByText("No job put anything down")).toBeDefined();
+    expect(screen.getByText("The barrier has refused nothing")).toBeDefined();
+    expect(screen.getByRole("button", { name: "About skipped items" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "About refused actions" })).toBeDefined();
   });
 
   it("posts a skipped item to /dismiss and never to /reject", async () => {
@@ -1431,7 +1409,11 @@ describe("Autopilot - the overnight and barrier records", () => {
 
     // Nothing to allow: the turn that reached for this ended long ago, so a control here would
     // read as "handled" for something nobody handled.
-    expect(within(panel as HTMLElement).queryAllByRole("button")).toEqual([]);
+    // (The info mark beside the title is the one button, and it only explains.)
+    const controls = within(panel as HTMLElement)
+      .queryAllByRole("button")
+      .filter((button) => button.getAttribute("aria-label") !== "About refused actions");
+    expect(controls).toEqual([]);
 
     // It is still a record worth reading — the verb, and what it was going to do, as fields
     // rather than as a JSON dump.
@@ -1558,7 +1540,7 @@ describe("Autopilot - agreement, the project in focus, and the page order", () =
     expect(within(list).queryByText("Allow #301")).toBeNull();
   });
 
-  it("keeps the project in focus in a bar, and puts the trigger brakes before the evidence", async () => {
+  it("puts the trigger brakes before the evidence, with no 'acting on' strip", async () => {
     const world = cockpitWorld({
       projects: [project({ project_id: "alpha", mode: "shadow" })],
       decisions: [decision()],
@@ -1567,13 +1549,11 @@ describe("Autopilot - agreement, the project in focus, and the page order", () =
 
     await renderCockpit();
 
-    const bar = await screen.findByRole("group", { name: "Project in focus" });
-    expect(within(bar).getByText("alpha")).toBeDefined();
-
     const brakes = await screen.findByRole("list", { name: "Trigger brakes" });
     const evidence = await screen.findByRole("list", { name: "Shadow decisions" });
     // The brakes come first in the document, as the page's own doc-comment promises.
     expect(brakes.compareDocumentPosition(evidence) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByRole("group", { name: "Project in focus" })).toBeNull();
   });
 
   it("draws no project-dependent panel, and no 'choose a project above', when the roster is empty", async () => {
@@ -1586,7 +1566,7 @@ describe("Autopilot - agreement, the project in focus, and the page order", () =
     expect(screen.queryByRole("group", { name: "Project in focus" })).toBeNull();
   });
 
-  it("lists every project by urgency as options, and can hide the fan", async () => {
+  it("walks the projects on the fan itself, with no roster list and no way to hide the fan", async () => {
     const world = cockpitWorld({
       projects: [
         project({ project_id: "alpha", mode: "shadow" }),
@@ -1598,92 +1578,61 @@ describe("Autopilot - agreement, the project in focus, and the page order", () =
     await renderCockpit();
 
     const roster = await screen.findByRole("listbox", { name: "All projects by urgency" });
-    expect(within(roster).getAllByRole("option")).toHaveLength(2);
-
-    // The fan shows by default, with one line under it naming both ways to walk it and the way to
-    // put it away. No strip of markers and no "1 of N" readout: the list is the index.
-    expect(document.querySelector(".ap-fan-stage")).not.toBeNull();
-    expect(document.querySelector(".ap-fan-nofan")).toBeNull();
-    expect(screen.queryByRole("tablist")).toBeNull();
-    const hint = document.querySelector<HTMLElement>(".ap-fan-pane .ap-fan-hint");
-    expect(hint?.textContent).toContain("on the list, or drag the cards");
-    expect(within(hint!).getByRole("button", { name: "Hide the fan" })).toBeDefined();
-
-    // Hidden, the hint goes with the fan: one line heads the list with the way back, and the list
-    // itself stays.
-    fireEvent.click(screen.getByRole("button", { name: "Hide the fan" }));
-    expect(document.querySelector(".ap-fan-nofan")).not.toBeNull();
-    expect(document.querySelector(".ap-fan-hint")).toBeNull();
-    expect(document.querySelector(".ap-roster-head")?.textContent).toContain("2 projects, most urgent first");
-    expect(
-      within(screen.getByRole("listbox", { name: "All projects by urgency" })).getAllByRole("option"),
-    ).toHaveLength(2);
-
-    fireEvent.click(screen.getByRole("button", { name: "Show the fan" }));
-    expect(document.querySelector(".ap-fan-nofan")).toBeNull();
+    expect(within(roster).getAllByRole("option", { hidden: true })).toHaveLength(2);
+    expect(roster.classList.contains("ap-fan-stage")).toBe(true);
+    expect(document.querySelector(".ap-roster")).toBeNull();
     expect(document.querySelector(".ap-roster-head")).toBeNull();
-    expect(screen.getByRole("button", { name: "Hide the fan" })).toBeDefined();
+    expect(screen.queryByRole("tablist")).toBeNull();
+    expect(screen.queryByRole("button", { name: /the fan/ })).toBeNull();
   });
 
-  it("remembers a hidden fan on the next visit", async () => {
-    const world = cockpitWorld({
-      projects: [
-        project({ project_id: "alpha", mode: "shadow" }),
-        project({ project_id: "bravo", mode: "active" }),
-      ],
-    });
-    daemon.apiFetch.mockImplementation(cockpitFetch(world));
-    localStorage.setItem("nucleos.autopilot.fan", "hidden");
-
-    await renderCockpit();
-
-    expect(await screen.findByRole("button", { name: "Show the fan" })).toBeDefined();
-    expect(document.querySelector(".ap-fan-nofan")).not.toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Show the fan" }));
-    expect(localStorage.getItem("nucleos.autopilot.fan")).toBeNull();
-  });
-
-  it("shows a single project's card even when the fan was hidden, since there is no toggle to undo it", async () => {
+  it("shows a single project's card with no list", async () => {
     const world = cockpitWorld({ projects: [project({ project_id: "alpha", mode: "shadow" })] });
     daemon.apiFetch.mockImplementation(cockpitFetch(world));
-    localStorage.setItem("nucleos.autopilot.fan", "hidden");
 
     await renderCockpit();
 
     await screen.findByText("alpha", { selector: ".ap-fan-focus-title strong" });
-    expect(document.querySelector(".ap-fan-nofan")).toBeNull();
     expect(document.querySelector(".ap-fan-card-focus")?.textContent).toContain("alpha");
-    expect(screen.queryByRole("button", { name: /the fan/ })).toBeNull();
+    expect(screen.queryByRole("listbox")).toBeNull();
   });
 });
 
 describe("Autopilot - the page map and the advanced panels", () => {
-  it("offers a section nav whose entries land on a heading that says the same thing", async () => {
+  it("carries no section nav and no separate project heading", async () => {
     daemon.apiFetch.mockImplementation(
       cockpitFetch(cockpitWorld({ projects: [project({ project_id: "alpha", mode: "shadow" })] })),
     );
 
     await renderCockpit();
 
-    const nav = await screen.findByRole("navigation", { name: "Autopilot sections" });
-    const links = within(nav).getAllByRole("link");
-    expect(links.map((link) => link.textContent)).toEqual([
-      "Setting",
-      "Trigger brakes",
-      "Shadow decisions",
-      "Jobs in flight",
-      "Records and feed",
-    ]);
-    for (const link of links) {
-      const id = (link.getAttribute("href") ?? "").replace(/^#/, "");
-      const target = document.getElementById(id);
-      expect(target).not.toBeNull();
-      await waitFor(() => expect(target?.textContent).toContain(link.textContent ?? ""));
-    }
+    await screen.findByRole("button", { name: "Records and feed" });
+    expect(screen.queryByRole("navigation", { name: "Autopilot sections" })).toBeNull();
+    expect(screen.queryByRole("heading", { level: 2, name: /alpha\s*·\s*Autopilot/ })).toBeNull();
   });
 
-  it("keeps the records shut until asked, and the judge and resolve panels open from the first view", async () => {
+  it("puts Judge, Resolving blocks and Never at the same time in one row", async () => {
+    daemon.apiFetch.mockImplementation(
+      cockpitFetch(cockpitWorld({ projects: [project({ project_id: "alpha", mode: "shadow" })] })),
+    );
+
+    await renderCockpit();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Judge and resolve" }));
+    const judge = await screen.findByRole("heading", { name: "Judge" });
+    expect(judge.closest(".ap-panel-pair")?.textContent).toContain("Never at the same time");
+  });
+
+  it("scrolls the scoreboard table inside its own region instead of overflowing", () => {
+    const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "autopilot.css"), "utf8").replace(
+      /\/\*[\s\S]*?\*\//g,
+      "",
+    );
+    expect(/\.ap-score-scroll\s*\{([^}]*)\}/.exec(css)?.[1] ?? "").toMatch(/overflow-x:\s*auto/);
+    expect(/\.ap-score-scroll\s*\{([^}]*)\}/.exec(css)?.[1] ?? "").toMatch(/min-width:\s*0/);
+  });
+
+  it("opens the records, and the judge and resolve panels, in a side sheet instead of the page", async () => {
     daemon.apiFetch.mockImplementation(
       cockpitFetch(cockpitWorld({ projects: [project({ project_id: "alpha", mode: "shadow" })] })),
     );
@@ -1691,15 +1640,13 @@ describe("Autopilot - the page map and the advanced panels", () => {
     await renderCockpit();
 
     const records = await screen.findByRole("button", { name: "Records and feed" });
-    expect(records.getAttribute("aria-expanded")).toBe("false");
-    // Which judge rules a project is a decision only the owner makes: never hidden on first view.
-    const advanced = screen.getByRole("button", { name: "Advanced: judge and resolve" });
-    expect(advanced.getAttribute("aria-expanded")).toBe("true");
-    expect(await screen.findByRole("heading", { name: "Judge" })).toBeDefined();
+    expect(records.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Judge" })).toBeNull();
 
     fireEvent.click(records);
-    expect(records.getAttribute("aria-expanded")).toBe("true");
-    expect(await screen.findByRole("region", { name: "Skipped items" })).toBeDefined();
+    expect(screen.getByRole("dialog", { name: "Records and feed" })).toBeDefined();
+    expect(await screen.findByRole("heading", { name: "Skipped items" })).toBeDefined();
   });
 
   it("puts the trigger brakes in the same group as the ledger", async () => {

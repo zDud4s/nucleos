@@ -83,87 +83,83 @@
   align-items: baseline;
 }
 
-/* ================================================================= table == */
+/* ================================================================= list == */
 
-/*
-  The scroller is the wrapper and not the page. Wide content slides inside its
-  own box; a table that made the whole document slide sideways would take the
-  sidebar and the header with it.
-*/
-.agents-scroller {
-  overflow-x: auto;
+/* What stands under the header: its panels a section gap apart, as on Contacts. */
+.agents-body > * + * {
+  margin-top: var(--section-gap);
 }
 
+.agents-filter {
+  margin-bottom: var(--space-4);
+}
+
+/* The key is a tip's body: it reads as a sentence, not as a column head. */
 .agents-key {
-  margin: var(--space-2) 0 0;
-  font-size: var(--text-xs);
-  color: var(--text-faint);
-}
-
-/* The shared `.ui-table` draws the rules and the heads; the catalogue's rows are roomier, top-aligned,
-   and their leading cell is a name rather than a head, so it undoes the head's small caps. */
-.ui-table .agents-row > th,
-.ui-table .agents-row > td {
-  padding: var(--space-3);
-  vertical-align: top;
-}
-
-.ui-table .agents-who {
-  font-size: var(--text-sm);
-  font-weight: var(--weight-regular);
-  letter-spacing: normal;
+  display: block;
+  max-width: 28rem;
   text-transform: none;
-  white-space: normal;
+  letter-spacing: normal;
+  font-weight: var(--weight-regular);
+  font-size: var(--text-xs);
+  line-height: var(--leading-snug);
+}
+
+/* The catalogue: a responsive grid of portrait cards. */
+.agents-deck {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* The name is the way in, and its hit area is the whole card. */
+.agents-card .agents-name::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-xl);
+}
+
+/* The name sits on the card's band: its face, not the link's. */
+.agents-card .ui-pcard-band .agents-name {
+  font: inherit;
   color: inherit;
 }
 
-.agents-row:hover {
-  background: var(--surface-raised);
+.agents-card .ui-pcard-band .agents-name:hover {
+  text-decoration: none;
 }
 
-/*
-  The open row is marked by `.ui-current` — a 2px inset rule on the leading
-  edge, in `--text` — and by nothing else. It was `background:
-  var(--surface-sunken)`, argued for here on the grounds that sunken recedes
-  below the panel in dark and in light alike; that argument was sound and is no
-  longer the point. The app says "this one" one way everywhere now (the This-One
-  Rule, decided by the owner on 2026-09-06), and a page keeping its own good
-  answer is exactly how six pages each arrived at a different one.
-
-  **The class goes on the leading cell, not on the `tr`.** In a
-  `border-collapse: collapse` table a row is not a box that paints a shadow of
-  its own, so an inset rule asked for on the `tr` is a mark nobody sees. The row
-  header IS the row's leading edge and is a box, so the geometry the rule asks
-  for lands there unchanged. `agents-row-open` stays on the `tr` because the
-  weight below is a fact about the whole row rather than about one cell.
-
-  The weight is emphasis and not a second mark: `.ui-current` says which row,
-  and the semibold name says which agent the editor below is holding. What the
-  rule forbids is restating the choice as a fill, and this is not one.
-*/
-.agents-row-open .agents-name {
-  font-weight: var(--weight-semibold);
+.agents-card .ui-pcard-sub .agents-id {
+  font-size: var(--text-xs);
 }
 
-/* ------------------------------------------------------------ row header -- */
+.agents-card .agents-figure {
+  justify-content: flex-end;
+}
 
-/*
-  Name and id on one line, the speciality on the next. Both lines always, so the
-  row below starts at the same height on every row — the defect the console's
-  cards had.
+.agents-card .agents-model-default {
+  font-size: var(--text-xs);
+}
 
-  **Ordinary inline flow, and emphatically not `display: flex`.** This cell was a
-  flex container first, and it looked correct in every unit test and wrong in the
-  first screenshot: a `th` given a flex display stops being a table cell, so it
-  no longer shares the row's box. The rule under each row broke into two
-  segments at different heights, and the selected row's band had a notch cut out
-  of it where the header cell used to be. jsdom computes no layout, so nothing
-  but a picture was ever going to say so.
-*/
-.agents-who {
-  min-width: 16rem;
-  max-width: 40rem;
-  font-weight: var(--weight-regular);
+.agents-card .agents-model {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* What the agent is for: two lines at most, the whole sentence in the title. */
+.agents-card .agents-speciality {
+  margin: 0;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  text-align: center;
+  font-size: var(--text-sm);
+  color: var(--text-muted);
 }
 
 /*
@@ -179,14 +175,10 @@
   see the field rule below, which is one of them.
 */
 .agents-name {
-  padding: 0;
-  border: none;
-  background: none;
+  text-decoration: none;
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
   color: var(--text);
-  text-align: left;
-  cursor: pointer;
 }
 
 .agents-name:hover {
@@ -200,7 +192,6 @@
   nobody what it is.
 */
 .agents-id {
-  margin-left: var(--space-2);
   color: var(--text-faint);
 }
 
@@ -216,14 +207,6 @@
 
 .agents-id-diverged::before {
   content: "≠ ";
-}
-
-.agents-speciality {
-  display: block;
-  margin-top: var(--space-1);
-  font-size: var(--text-sm);
-  line-height: var(--leading-snug);
-  color: var(--text-muted);
 }
 
 /* ---------------------------------------------------------------- cells -- */
@@ -387,28 +370,11 @@
   color: var(--text-faint);
 }
 
-/* ================================================================ remove == */
-
-/*
-  The delete, under a rule of its own, with what this page can see standing on
-  the agent beside it rather than after the refusal.
-*/
-.agents-remove {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-3);
-  margin-top: var(--space-4);
-  padding-top: var(--space-4);
-  border-top: 1px solid var(--border);
-}
-
-.agents-holds {
-  flex: 1 1 22rem;
-  margin: 0;
-  font-size: var(--text-xs);
-  line-height: var(--leading-normal);
-  color: var(--text-muted);
+/* One capability checkbox and its name, side by side. */
+.agents-capability {
+  display: inline-flex;
+  gap: var(--space-1);
+  margin-right: var(--space-3);
 }
 
 /* Why Save is off, or that it worked: pushed to the footer's left edge, beside the buttons. */
@@ -424,4 +390,76 @@
 .agents-standing,
 .agents-changed {
   font-variant-numeric: tabular-nums;
+}
+
+/* The agent page's form (`AgentFields compact`): a column that fills its panel, the prompt taking what is left. */
+.agents-form.agents-form-page {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.agents-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 3fr);
+  align-items: start;
+  gap: var(--space-3);
+}
+
+.agents-form-page .agents-field {
+  grid-column: auto;
+  min-width: 0;
+}
+
+/* A field's label line: one height for all of them, so a Tip beside one does not push its control down. */
+.agents-field-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 1.25rem;
+}
+
+/* Wrapping chips: two to three to a row, in the case the capability is written in. */
+.agents-capabilities {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr));
+  gap: var(--space-1) var(--space-3);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.agents-capabilities legend {
+  grid-column: 1 / -1;
+  padding: 0;
+  margin-bottom: var(--space-1);
+}
+
+.agents-capabilities .agents-capability {
+  margin-right: 0;
+  align-items: center;
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.agents-field.agents-field-grow {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.agents-field-grow textarea {
+  flex: 1 1 auto;
+  min-height: 9rem;
+  resize: none;
+}
+
+@media (max-width: 40rem) {
+  .agents-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

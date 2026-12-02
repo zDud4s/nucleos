@@ -182,7 +182,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         method: "POST",
         path: "/runs/{id}/message",
         purpose: "Post run message.",
-        body: Body::Shapeless("RunMessageRequest"),
+        body: Body::None,
         handler: "post_run_message",
     },
     RouteEntry {
@@ -198,6 +198,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Beside the run it belongs to.",
         body: Body::None,
         handler: "get_run_tail",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/sandbox/status",
+        purpose: "Get sandbox status.",
+        body: Body::None,
+        handler: "get_sandbox_status",
     },
     RouteEntry {
         method: "GET",
@@ -303,6 +310,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Post extract.",
         body: Body::None,
         handler: "post_extract",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/specs/{id}/status",
+        purpose: "Post status.",
+        body: Body::Shapeless("StatusRequest"),
+        handler: "post_status",
     },
     RouteEntry {
         method: "GET",

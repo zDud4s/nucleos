@@ -130,6 +130,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "create_agent",
     },
     RouteEntry {
+        method: "GET",
+        path: "/agents/route-report",
+        purpose: "Cost per completed task and the shadow -> apply gate for subagent spawns.",
+        body: Body::None,
+        handler: "get_agent_report",
+    },
+    RouteEntry {
         method: "DELETE",
         path: "/agents/{id}",
         purpose: "Delete agent.",
@@ -151,11 +158,25 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "update_agent",
     },
     RouteEntry {
+        method: "PUT",
+        path: "/agents/{id}/area",
+        purpose: "Put agent area.",
+        body: Body::Shapeless("AreaBody"),
+        handler: "put_agent_area",
+    },
+    RouteEntry {
         method: "GET",
         path: "/analytics",
         purpose: "Get analytics.",
         body: Body::None,
         handler: "get_analytics",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/analytics/context-fit",
+        purpose: "Get analytics context fit.",
+        body: Body::None,
+        handler: "get_analytics_context_fit",
     },
     RouteEntry {
         method: "GET",
@@ -247,6 +268,27 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Revoke api token.",
         body: Body::None,
         handler: "revoke_api_token",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/areas",
+        purpose: "List areas route.",
+        body: Body::None,
+        handler: "list_areas_route",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/areas",
+        purpose: "Create area route.",
+        body: Body::Shapeless("CreateAreaBody"),
+        handler: "create_area_route",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/areas/{slug}",
+        purpose: "Get area route.",
+        body: Body::None,
+        handler: "get_area_route",
     },
     RouteEntry {
         method: "POST",

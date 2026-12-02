@@ -334,6 +334,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/hooks/agent-model",
+        purpose: "Which model an Agent tool call gets, asked by the PreToolUse hook.",
+        body: Body::Shapeless("AgentModelRequest"),
+        handler: "agent_model",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/hooks/agent-outcome",
+        purpose: "How a subagent ended, forwarded by the same script on `SubagentStop`.",
+        body: Body::Shapeless("AgentOutcomeRequest"),
+        handler: "agent_outcome",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/hooks/ask-wait",
         purpose: "The blocking half of the same conversation.",
         body: Body::Shapeless("AskWaitRequest"),
@@ -348,6 +362,34 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "POST",
+        path: "/hooks/devtime-session",
+        purpose: "What a starting session of an opted-in project is told about its rework, and the opt-in itself.",
+        body: Body::Shapeless("DevtimeSessionRequest"),
+        handler: "devtime_session",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/hooks/devtime-session/opt-in",
+        purpose: "Devtime session opt in.",
+        body: Body::Shapeless("DevtimeOptInRequest"),
+        handler: "devtime_session_opt_in",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/hooks/node-gate",
+        purpose: "The engine-neutral pair: same key, same questions, answered per engine.",
+        body: Body::Shapeless("NodeGateRequest"),
+        handler: "node_gate",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/hooks/node-gate-post",
+        purpose: "Node gate post.",
+        body: Body::Shapeless("NodeGatePostRequest"),
+        handler: "node_gate_post",
+    },
+    RouteEntry {
+        method: "POST",
         path: "/hooks/posttooluse",
         purpose: "The third leg: what the tool call actually did, reported back after the fact.",
         body: Body::Shapeless("PostToolUsePayload"),
@@ -356,9 +398,9 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "POST",
         path: "/hooks/pretooluse-decision",
-        purpose: "Pretooluse decision.",
+        purpose: "Pretooluse with phase wall.",
         body: Body::Shapeless("PreToolUsePayload"),
-        handler: "pretooluse_decision",
+        handler: "pretooluse_with_phase_wall",
     },
     RouteEntry {
         method: "POST",

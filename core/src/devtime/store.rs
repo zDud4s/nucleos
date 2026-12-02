@@ -33,9 +33,10 @@ pub use self::shadow::{
 };
 #[allow(unused_imports)] // the actions step is the reader
 pub use self::shadow::{
-    cross_reappearance, decisions_for, get_action_state, insert_decision, pending_due,
-    proposal_status, resolve, session_attempt_verified, session_findings, set_action_state,
-    set_human_verdict, thresholds_hash, void_pending, void_stale, void_stale_thresholds,
+    SHADOW_RETENTION_DAYS, cross_reappearance, decisions_for, get_action_state, insert_decision,
+    pending_due, proposal_status, prune_closed_before, resolve, session_attempt_verified,
+    session_findings, set_action_state, set_human_verdict, thresholds_hash, void_pending,
+    void_stale, void_stale_thresholds,
 };
 pub use self::turn_stat_window::*;
 
@@ -239,7 +240,7 @@ pub struct AttemptRow {
     pub parser_version: i64,
     /// `completed|failed|killed` ([`BG_STATUSES`]) once a background task's notification said so.
     pub bg_status: Option<String>,
-    /// JSON arrays of 8-hex reference hashes (see the plan's D4/D5 rows); empty is written as `[]`.
+    /// JSON arrays of 8-hex reference hashes (rules D4 and D5); empty is written as `[]`.
     pub refs_in: String,
     pub refs_out: String,
 }
@@ -368,6 +369,40 @@ pub async fn upsert_session(conn: &mut SqliteConnection, row: &SessionRow) -> sq
     .bind(now())
     .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+/// The run and tree node a transcript's session belongs to, with the run's project: `runs.session_id`
+/// joined to `work_node_runs`. The newest run wins when a session was resumed. `None` when no run
+/// with a project is bound to a node, which is how a plain daemon run stays skipped.
+pub async fn node_run_for_session(
+    pool: &SqlitePool,
+    session_id: &str,
+) -> sqlx::Result<Option<(i64, String, String)>> {
+    sqlx::query_as(
+        "SELECT r.id, n.node_id, r.project_id FROM runs r
+         JOIN work_node_runs n ON n.run_id = r.id
+         WHERE r.session_id = ? AND r.project_id IS NOT NULL
+         ORDER BY r.id DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Stamps a session with the run and node it belongs to; the rules pass copies them to its findings.
+pub async fn set_session_node(
+    pool: &SqlitePool,
+    session_id: &str,
+    run_id: i64,
+    node_id: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE devtime_sessions SET run_id = ?, node_id = ? WHERE session_id = ?")
+        .bind(run_id)
+        .bind(node_id)
+        .bind(session_id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -744,13 +779,19 @@ pub async fn set_file_identity(
     path: &str,
     session_id: &str,
     lane: &str,
+    account_id: Option<&str>,
 ) -> sqlx::Result<()> {
-    sqlx::query("UPDATE devtime_files SET session_id = ?, lane = ? WHERE path = ?")
-        .bind(session_id)
-        .bind(lane)
-        .bind(path)
-        .execute(&mut *conn)
-        .await?;
+    // COALESCE: a later cycle that cannot resolve the account never erases one already stored.
+    sqlx::query(
+        "UPDATE devtime_files SET session_id = ?, lane = ?, account_id = COALESCE(?, account_id)
+         WHERE path = ?",
+    )
+    .bind(session_id)
+    .bind(lane)
+    .bind(account_id)
+    .bind(path)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -1086,6 +1127,7 @@ mod tests {
                     "unknown_records",
                     "parser_version",
                     "updated_at",
+                    "account_id",
                 ],
             ),
             (
@@ -1107,6 +1149,9 @@ mod tests {
                     "updated_at",
                     "rules_version",
                     "rules_at",
+                    "run_id",
+                    "node_id",
+                    "machine_id",
                 ],
             ),
             (
@@ -1725,6 +1770,9 @@ mod tests {
                     "sessions",
                     "rules_version",
                     "parser_version",
+                    // Migration 0305 stamps a tree node's findings with its run and node.
+                    "run_id",
+                    "node_id",
                 ],
             ),
             (

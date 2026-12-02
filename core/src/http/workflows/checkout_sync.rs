@@ -22,18 +22,15 @@ pub(super) struct WorkflowSyncAnswer {
 /// Materialize a project's pinned workflows into a checkout somebody made by hand.
 ///
 /// **Which project is decided by the repository, not by the caller.** The checkout's git common
-/// directory (`git_exec::repo_key`) is compared against every rostered root's; the one that shares
-/// it is the project. A caller naming a project the repository does not match would be a caller
-/// able to put one project's workflow into another's checkout, so `project_id` is refused (400,
-/// `project_not_a_match`) unless it is one of the matches.
+/// directory (`git_exec::repo_key`) is compared against every rostered root's. A `project_id` the
+/// repository does not match is refused (400, `project_not_a_match`), so one project's workflow
+/// cannot be put into another's checkout.
 ///
-/// **More than one match is not guessed.** Two rostered projects can point at one repository, and
-/// the first row is not an answer: without a `project_id` the sync is refused with 409
-/// `ambiguous_project`, naming every candidate (id and root), and nothing is written.
+/// **More than one match is not guessed**: without a `project_id` the sync is refused with 409
+/// `ambiguous_project`, naming every candidate, and nothing is written.
 ///
-/// A worktree gets its own record under `~/.nucleos/projects/<id>/materialized/`, so a file edited
-/// in it is protected exactly as one edited in the main checkout; the main checkout itself, named
-/// here, uses the project's record.
+/// A worktree gets its own record under `~/.nucleos/projects/<id>/materialized/`; the main checkout
+/// uses the project's record.
 pub(super) async fn post_workflow_sync(
     State(state): State<AppState>,
     Json(body): Json<WorkflowSyncRequest>,
@@ -67,10 +64,8 @@ pub(super) async fn post_workflow_sync(
             .map_err(|detail| {
                 refusal_with_detail(StatusCode::UNPROCESSABLE_ENTITY, "not_a_checkout", detail)
             })?;
-        // Read before the roster, never after it. A repair writes the root and only then drops the
-        // lease, so a lease seen gone here means the roster read below has the new root. Read
-        // afterwards, a repair landing between the two looked like no repair at all, and the rows
-        // it had just replaced became a `no_project`.
+        // Read before the roster, never after it: a repair writes the root and only then drops the
+        // lease, so a lease seen gone here means the roster read below has the new root.
         let lease = super::projects::live_repair_wait(&state.pool)
             .await
             .map_err(|_| refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
@@ -193,10 +188,8 @@ pub(super) async fn post_workflow_sync(
 /// (`nucleos.integrationBranch`), where the `reference-transaction` hook reads which branch only the
 /// queue may move.
 ///
-/// **Fail-open, and only a branch that is known.** A sync that placed its files is not undone by a
-/// config write that failed, so every failure is a `warn!` and nothing more. A `Stale` or `Unknown`
-/// reading writes nothing: closing a branch is only right when it is the branch work actually lands
-/// on, and a wrong name would close the wrong one while leaving the real target open.
+/// **Fail-open, and only a branch that is known**: every failure is a `warn!`, and a `Stale` or
+/// `Unknown` reading writes nothing, since a wrong name would close the wrong branch.
 ///
 /// `integration_branch_reading` and not `integration_branch`: a sync must not pin the roster column
 /// as a side effect, for the reason that function's doc gives for a GET.
@@ -220,11 +213,54 @@ async fn record_integration_branch(state: &AppState, project_id: &str, root: &st
             return;
         }
     };
+    // Already recorded: skip the write, so a held `config.lock` cannot fail a value that is right.
+    if current_integration_config(root).await.as_deref() == Some(branch.as_str()) {
+        return;
+    }
+    // A fresh budget of its own: the DB read above spent part of `deadline`.
+    let write_deadline = std::time::Instant::now() + INTEGRATION_CONFIG_WRITE_BUDGET;
     if let Err(error) =
-        crate::execution::git_exec::set_integration_config(root, &branch, deadline).await
+        crate::execution::git_exec::set_integration_config(root, &branch, write_deadline).await
     {
         tracing::warn!(%error, project_id, branch = %branch, "recording the integration branch in git config failed");
+        if is_config_lock_error(&error) {
+            workflow_feed(
+                state,
+                project_id,
+                &format!(
+                    "the integration branch `{branch}` could not be recorded in git config: the config file is locked. Remove a stale `.git/config.lock` if no git process is running"
+                ),
+            )
+            .await;
+        }
     }
+}
+
+/// `nucleos.integrationBranch` from the repository's local config, `None` when unset or unreadable.
+async fn current_integration_config(root: &std::path::Path) -> Option<String> {
+    let result = crate::execution::git_exec::run_git(
+        root,
+        &[
+            std::ffi::OsStr::new("config"),
+            std::ffi::OsStr::new("--local"),
+            std::ffi::OsStr::new("--get"),
+            std::ffi::OsStr::new("nucleos.integrationBranch"),
+        ],
+        INTEGRATION_CONFIG_READ_BUDGET,
+    )
+    .await
+    .ok()?;
+    if !result.succeeded() {
+        return None;
+    }
+    let value = result.stdout.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Whether a git config write failed because another process holds the config lock.
+fn is_config_lock_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("could not lock config file") || error.contains("config.lock")
 }
 
 /// The feed line of a sync. `checkout` is canonical and the line is for a person: the feed goes out
@@ -239,6 +275,14 @@ fn synced_line(checkout: &std::path::Path, said: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_config_lock_failure_is_told_apart_from_other_failures() {
+        assert!(super::is_config_lock_error(
+            "error: could not lock config file .git/config: File exists"
+        ));
+        assert!(!super::is_config_lock_error("not a git repository"));
+    }
+
     #[test]
     fn a_sync_line_names_the_checkout_without_the_verbatim_prefix() {
         assert_eq!(

@@ -37,11 +37,9 @@ export function Chain({ id }: ChainProps) {
     events.some((event) => event.note === "quoted_owner_text");
 
   return (
-    // A well and not a box: the chain is the same row seen further back in time,
-    // and the rung below the row is what the system calls a recess cut into a
-    // surface. `reads` because every line of it is somebody's writing, which the
-    // well's default mono face would deny; `capped` because the decisions grow by
-    // one each time a person answers something.
+    // A well, not a box: the chain is the same row further back in time. `reads` because every
+    // line is somebody's writing (the well's default mono face would deny that); `capped` because
+    // decisions grow by one each time a person answers.
     <Well as="div" reads capped>
       {quotedOwner && (
         <p className="learned-chain-line">
@@ -72,7 +70,9 @@ export function Chain({ id }: ChainProps) {
           line, nothing to teach, and `Quiet`'s muted rung rather than the faint
           one — in an empty region the sentence is the content. */}
       {replaced.length === 0 && replacedBy === null && (
-        <Quiet says="This one replaced nothing and nothing has replaced it." />
+        <Quiet says="No chain">
+          <p>This one replaced nothing and nothing has replaced it.</p>
+        </Quiet>
       )}
       {events.length > 0 && (
         <ul className="learned-events">

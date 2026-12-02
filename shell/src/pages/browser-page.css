@@ -103,6 +103,36 @@
   outline-offset: -1px;
 }
 
+.browser-tab[data-driving="true"] {
+  border-color: var(--tone-info-border);
+  outline: 1px solid var(--tone-info-border);
+  outline-offset: -1px;
+}
+
+.browser-tab-bound {
+  color: var(--tone-info-fg);
+}
+
+.browser-tab-driving {
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-left: var(--space-2);
+  border-radius: 50%;
+  background: var(--tone-info-fg);
+}
+
+.browser-binding {
+  display: flex;
+  flex: none;
+  gap: var(--space-1);
+}
+
+.browser-content[data-driving="true"] {
+  outline: 2px solid var(--tone-info-border);
+  outline-offset: -2px;
+}
+
 .browser-tab-badge {
   flex: none;
   margin-left: var(--space-2);
@@ -139,12 +169,6 @@
 .browser-agent-bar button[data-highlight="true"] {
   outline: 2px solid var(--tone-info-fg);
   outline-offset: 2px;
-}
-
-.browser-agent-notice {
-  margin: 0;
-  color: var(--text-faint);
-  font-size: var(--text-sm);
 }
 
 .browser-content {

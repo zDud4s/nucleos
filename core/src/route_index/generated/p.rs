@@ -96,6 +96,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/projects/{id}/analytics/devtime/summary",
+        purpose: "Get project devtime summary.",
+        body: Body::None,
+        handler: "get_project_devtime_summary",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/projects/{id}/analytics/pipeline",
         purpose: "Get project pipeline.",
         body: Body::None,
@@ -252,7 +259,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         method: "POST",
         path: "/projects/{id}/judge",
         purpose: "Two doors and not one PUT with a nullable field, because the three states are not a value and its absence: naming nobody is a decision, and taking the row away is withdrawing one.",
-        body: Body::None,
+        body: Body::Shapeless("JudgeRequest"),
         handler: "post_project_judge",
     },
     RouteEntry {
@@ -406,7 +413,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         method: "POST",
         path: "/projects/{id}/onboard",
         purpose: "Bringing a project under NucleOS: the GET is what a person reads before confirming (what is in the folder, the proposed gate), the POST is the confirmation.",
-        body: Body::None,
+        body: Body::Shapeless("OnboardRequest"),
         handler: "post_project_onboard",
     },
     RouteEntry {
@@ -434,14 +441,14 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         method: "POST",
         path: "/projects/{id}/repair",
         purpose: "Repairing points an existing daemon project back at its main checkout.",
-        body: Body::None,
+        body: Body::Shapeless("RepairRequest"),
         handler: "post_project_repair",
     },
     RouteEntry {
         method: "POST",
         path: "/projects/{id}/repair/begin",
         purpose: "Post project repair begin.",
-        body: Body::None,
+        body: Body::Shapeless("RepairBeginRequest"),
         handler: "post_project_repair_begin",
     },
     RouteEntry {
@@ -508,6 +515,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "get_project_tests_map",
     },
     RouteEntry {
+        method: "GET",
+        path: "/projects/{id}/tuner-changes",
+        purpose: "List.",
+        body: Body::None,
+        handler: "list",
+    },
+    RouteEntry {
         method: "POST",
         path: "/projects/{id}/wip-limit",
         purpose: "Post project wip limit.",
@@ -571,6 +585,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "post_project_workflow_adopt",
     },
     RouteEntry {
+        method: "POST",
+        path: "/projects/{id}/workflows/new",
+        purpose: "`new` is not a workflow name here: it would be read as one beside `{name}` routes.",
+        body: Body::Shapeless("NewRequest"),
+        handler: "post_project_workflow_new",
+    },
+    RouteEntry {
         method: "DELETE",
         path: "/projects/{id}/workflows/{name}",
         purpose: "Delete project workflow.",
@@ -583,6 +604,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Every command a bundle version would run in this project, verbatim, and which of them differ from what the project runs today.",
         body: Body::None,
         handler: "get_project_workflow_consent",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/projects/{id}/workflows/{name}/copy-to-edit",
+        purpose: "Post project workflow copy to edit.",
+        body: Body::None,
+        handler: "post_project_workflow_copy_to_edit",
     },
     RouteEntry {
         method: "GET",
@@ -604,6 +632,27 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Get project workflow graph.",
         body: Body::None,
         handler: "get_project_workflow_graph",
+    },
+    RouteEntry {
+        method: "PUT",
+        path: "/projects/{id}/workflows/{name}/graph",
+        purpose: "Put project workflow graph.",
+        body: Body::Shapeless("Value"),
+        handler: "put_project_workflow_graph",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/projects/{id}/workflows/{name}/graph/source",
+        purpose: "Get project workflow graph source.",
+        body: Body::None,
+        handler: "get_project_workflow_graph_source",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/projects/{id}/workflows/{name}/graph/validate",
+        purpose: "Post project workflow graph validate.",
+        body: Body::Shapeless("Value"),
+        handler: "post_project_workflow_graph_validate",
     },
     RouteEntry {
         method: "GET",

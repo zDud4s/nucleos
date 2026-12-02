@@ -1,8 +1,8 @@
-//! Shape conformance (Anexo C, C.11): every fixture of the shared tree is run through the
+//! Shape conformance: every fixture of the shared tree is run through the
 //! core's strict decoders. Valid ones must decode and re-encode to their canonical form; invalid
 //! ones must fail with the code and pointer the index names. The Go side reads the same files;
 //! the `go` overlay of an index entry is none of the core's business and is ignored here.
-//! (The `scenario` entries belong to the capability scenarios of I2, not to this file.)
+//! (The `scenario` entries belong to the capability scenarios, not to this file.)
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -225,7 +225,7 @@ fn every_fixture_conforms() {
     );
 }
 
-// ---- by hand: the tables of C.4-C.9 that name their file -----------------------------------
+// ---- by hand: the tables that name their file ----------------------------------------------
 
 fn value_of(shape: &str, rel: &str) -> Value {
     decode_as(shape, &read(rel))
@@ -255,6 +255,128 @@ fn explicit_defaults_encode_to_the_canonical_form() {
         value_of("ack", "acks/ok-empty-refs.json"),
         value_of("ack", "acks/ok-no-refs.json")
     );
+}
+
+fn compat_of(rel: &str) -> bool {
+    let hello = value_of("hello", rel);
+    compatible(hello["version"].as_str().expect("a hello version"))
+}
+
+#[test]
+fn compatible_follows_the_hello_fixtures() {
+    // Same major, and not newer than ours in the minor.
+    assert!(compat_of("hello/telegram-full.json"));
+    assert!(compat_of("hello/compat-patch.json"));
+    assert!(!compat_of("hello/compat-newer-minor.json"));
+    assert!(!compat_of("hello/compat-future-major.json"));
+}
+
+#[test]
+fn minimal_hello_decodes_to_false_flags_and_empty_lists() {
+    let hello = decode::<HelloShape>(&read("hello/minimal.json")).expect("minimal decodes");
+    let caps = &hello.capabilities;
+    assert!(!caps.buttons && !caps.edit && !caps.typing && !caps.threads && !caps.reply_to);
+    assert!(caps.media_in.is_empty() && caps.media_out.is_empty());
+    assert_eq!(caps.max_text, 2000);
+}
+
+#[test]
+fn the_contract_version_error_equals_its_fixture() {
+    // The 409 the core answers a future-major adapter with.
+    let hello = decode::<HelloShape>(&read("hello/compat-future-major.json")).expect("decodes");
+    let body = serde_json::to_value(ErrorResponse::contract_version(&hello)).expect("encodes");
+    assert_eq!(body, read_json("errors/contract-version.json"));
+    assert_eq!(body["contract_version"], CONTRACT_VERSION);
+}
+
+#[test]
+fn a_thread_without_parent_yields_the_bad_request_body() {
+    let err = decode::<EventShape>(&read("events/thread-without-parent.json"))
+        .expect_err("a thread needs its parent");
+    let mut body = serde_json::to_value(ErrorResponse::from(err)).expect("encodes");
+    // The fixture carries a human `detail`; the generated body has only code and pointer.
+    let mut want = read_json("errors/bad-request.json");
+    want.as_object_mut().expect("an object").remove("detail");
+    body.as_object_mut().map(|o| o.remove("detail"));
+    assert_eq!(body, want);
+}
+
+#[test]
+fn error_fixtures_decode_as_error_responses() {
+    for rel in [
+        "errors/channel-mismatch.json",
+        "errors/media-too-large.json",
+        "errors/not-leased.json",
+    ] {
+        let body = value_of("error_response", rel);
+        assert!(body["error"].is_string(), "{rel}");
+    }
+}
+
+#[test]
+fn conversation_keys_are_channel_colon_reference() {
+    // The key of message-full, and its parent.
+    let event = value_of("event", "events/message-full.json");
+    let conv = &event["conversation"];
+    let key = ConversationKey::new("telegram", conv["ref"].as_str().expect("a ref"));
+    assert_eq!(key.chat_id(), "telegram:-100123:5");
+    let parent = ConversationKey::new("telegram", conv["parent"].as_str().expect("a parent"));
+    assert_eq!(parent.chat_id(), "telegram:-100123");
+    assert_eq!(ConversationKey::parse("telegram:-100123:5"), Some(key));
+}
+
+#[test]
+fn ack_fixtures_carry_their_fields() {
+    let ok = decode::<AckShape>(&read("acks/ok.json")).expect("ok");
+    assert_eq!(ok.platform_refs.len(), 2);
+    assert_eq!(ok.ok, Some(true));
+
+    let retry = decode::<AckShape>(&read("acks/failed-retryable.json")).expect("retryable");
+    let failed = retry.failed.expect("a failure");
+    assert!(failed.retryable);
+    assert_eq!(failed.retry_after_ms, Some(45_000));
+
+    let no_delay =
+        decode::<AckShape>(&read("acks/failed-retryable-no-delay.json")).expect("no delay");
+    assert_eq!(no_delay.failed.expect("a failure").retry_after_ms, None);
+
+    let permanent = decode::<AckShape>(&read("acks/failed-permanent.json")).expect("permanent");
+    let failed = permanent.failed.expect("a failure");
+    assert!(!failed.retryable);
+    assert_eq!(failed.reason, "thread_not_found");
+
+    let unsupported =
+        decode::<AckShape>(&read("acks/unsupported-capability.json")).expect("unsupported");
+    let failed = unsupported.failed.expect("a failure");
+    assert!(!failed.retryable);
+    assert_eq!(failed.reason, "unsupported_capability");
+}
+
+#[test]
+fn outbox_fixtures_carry_their_buttons_and_silence() {
+    // send-full has a row of two buttons.
+    let send = value_of("action", "outbox/send-full.json");
+    assert_eq!(send["buttons"][0].as_array().map(Vec::len), Some(2));
+    assert_eq!(send["silent"], true);
+    let answer = value_of("action", "outbox/answer-action.json");
+    assert_eq!(answer["type"], "answer_action");
+}
+
+#[test]
+fn lane_orders_the_mixed_response_and_answers_immediately() {
+    // C.8: response-mixed is [send, answer_action]; answer-action alone is Immediate.
+    let mixed = decode::<OutboxResponseShape>(&read("outbox/response-mixed.json")).expect("mixed");
+    assert_eq!(mixed.lane(), vec![Lane::Ordered, Lane::Immediate]);
+    let answer = decode::<OutActionShape>(&read("outbox/answer-action.json")).expect("answer");
+    assert_eq!(answer.lane(), Lane::Immediate);
+    let send = decode::<OutActionShape>(&read("outbox/send-text.json")).expect("send");
+    assert_eq!(send.lane(), Lane::Ordered);
+}
+
+#[test]
+fn an_event_without_a_time_stays_without_one() {
+    let event = value_of("event", "events/message-private-text.json");
+    assert_eq!(event.get("at"), None);
 }
 
 #[test]

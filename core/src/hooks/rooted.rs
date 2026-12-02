@@ -61,23 +61,19 @@ pub(super) fn effective_permission(
 
 /// What `bypass` says when it lowers a refusal to a question.
 ///
-/// BOTH reasons are rewritten where this is used, not one. `Classification` carries the sentence
-/// twice — on the `Decision` and again at the top — and `downgrade_if_unreadable` already rewrites
-/// both when it makes this same move. Leaving the old one would label the question in the window
-/// "destructive deletion commands are denied", which is the sentence of a refusal that has just
-/// stopped existing.
+/// BOTH reasons are rewritten where this is used: `Classification` carries the sentence twice (on
+/// the `Decision` and at the top), as `downgrade_if_unreadable` also assumes. Leaving the old one
+/// would label the question with the sentence of a refusal that no longer exists.
 pub(super) const BYPASS_STILL_ASKS: &str =
     "this conversation does not ask about anything else, and asks about this: it deletes";
 
 /// The clause a refusal on `dont_ask` carries, after the classifier's own sentence.
 ///
-/// A constant and not a literal at the return, for the reason `BYPASS_STILL_ASKS` above is one: the
-/// test that pins the rung's position asserts on this text, and two copies of a sentence that must
-/// match is how a reason drifts away from the test that guards it. The leading em dash is part of
-/// it — this is APPENDED to a reason, never used alone.
+/// A constant, like `BYPASS_STILL_ASKS`, because the test that pins the rung's position asserts on
+/// this text. The leading em dash is part of it: this is APPENDED to a reason, never used alone.
 pub(super) const DONT_ASK_CLAUSE: &str = " — and this conversation asks nobody";
 
-/// Spec B D12, word for word: a person already answered this exact action for this task.
+/// The refusal sentence when a person already declined this exact action for this task.
 pub const A_PERSON_DECLINED_THIS: &str = "A person already declined this exact action for this task. It was not run. Do not try it again. Carry on with the task another way if there is one, or finish what you can and say what is missing in your final message.";
 
 /// Which of the classifier's `allow`s survive this rung.
@@ -87,25 +83,20 @@ pub const A_PERSON_DECLINED_THIS: &str = "A person already declined this exact a
 /// `allow` for `Edit` and `Write` inside the workspace — they share the `read-local` branch with the
 /// reads — so a rung that left the verdict alone would be `auto` under another name.
 ///
-/// **`action_class` and NOT `only_reads`, and this is the biggest practical decision in the file.**
-/// `only_reads` is a list of five TOOLS with `Bash` deliberately outside it, so a `manual` built on
-/// its negation asks about every shell command a turn makes — `ls`, `git status`, `cargo check` —
-/// five to fifteen questions a turn, each one blocking its own hook call against a 45-second window.
-/// That is not what the CLI's own unelevated rung does, and it does not need building: this
-/// classifier already answers `read-local` for a recognised non-mutating shell command. The two
-/// questions are different and `only_reads`' own doc says so — it asks whether a TOOL can write
-/// whatever it is handed, which is the right question for the third-party-text barrier; the class
-/// asks whether THIS action changes anything, which is the right question here.
+/// **`action_class` and NOT `only_reads`.** `only_reads` is a list of five TOOLS with `Bash`
+/// deliberately outside it, so a `manual` built on its negation would ask about every shell command
+/// a turn makes (`ls`, `git status`), each blocking its own hook call against a 45-second window.
+/// The classifier already answers `read-local` for a recognised non-mutating shell command. The
+/// two questions differ: `only_reads` asks whether a TOOL can write whatever it is handed (right
+/// for the third-party-text barrier); the class asks whether THIS action changes anything.
 ///
 /// `WRITE_TOOLS` is subtracted from `manual` for the mirror-image reason: `read-local` covers
 /// ordinary in-workspace writes too, and those are the next rung up, not this one.
 ///
-/// **`dont_ask` is here with `auto` and that is the whole of its share of this function.** This is
-/// consulted only where the classifier has ALREADY said `allow`, so the only thing a rung can do
-/// here is keep an allow or drop it, and `dont_ask` keeps every one of them — it is `auto`'s
-/// permission exactly, not a narrower one. What makes the rung different is not in this function at
-/// all: it is what happens to the calls that are NOT allows, which `auto` turns into a question and
-/// `dont_ask` turns into a refusal, one screen down in `rooted_decision`.
+/// **`dont_ask` is here with `auto`.** This is consulted only where the classifier has ALREADY
+/// said `allow`, so a rung can only keep an allow or drop it, and `dont_ask` keeps every one. What
+/// differs is what happens to the calls that are NOT allows: `auto` asks, `dont_ask` refuses, in
+/// `rooted_decision`.
 pub(super) fn allowed_at(
     permission: crate::chats::PermissionMode,
     action_class: &str,
@@ -171,15 +162,12 @@ pub(super) async fn rooted_verdict(
     }
 
     // The project comes down from the caller, off the same `runs` row that gave it `mode` — NOT out
-    // of `vcs::project_for_worktree(root)`, which would be the obvious way to get it from `root` and
-    // is the wrong one here. That function spawns a `git rev-parse` and canonicalises every roster
-    // row on each call, and a hook runs in front of every single tool call; the comment on
-    // `session_git_decision` makes the same point about its neighbour — this path would be spending
-    // git subprocesses on a person's keystrokes. The row already knows.
+    // of `vcs::project_for_worktree(root)`, which spawns a `git rev-parse` and canonicalises every
+    // roster row on each call, and a hook runs in front of every single tool call.
     //
-    // Filtered like the sibling call, and for the same reason: an unreadable list parks everything,
-    // so a read no tool call could consult is a read whose failure costs more than the read itself.
-    // The GitHub policy rides its own gate, as it does there, and for the reason given there.
+    // Filtered like the sibling call: an unreadable list parks everything, so a read no tool call
+    // could consult is a read whose failure costs more than the read itself. The GitHub policy
+    // rides its own gate, as it does there.
     let rules = if crate::governance::classifier::reads_shell_rules(&payload.tool_name) {
         shell_rules_of(state, project_id).await
     } else {
@@ -213,23 +201,18 @@ pub(super) async fn rooted_verdict(
 
     // **`bypass` moves the VERDICT. It does not move the path.**
     //
-    // Lowering the answer here and letting control fall through is not a style choice against
-    // jumping to `ask_about` from the `deny` return below. That jump would step over the
-    // third-party-text barrier a few lines down — for precisely the family this mode lowers — so a
-    // turn that had read a stranger's words and then reached for `rm -rf` would be ASKED about
-    // instead of refused, and a person could say yes. Falling through goes past the barrier by
-    // construction rather than by somebody remembering to.
+    // Lowering the answer here and letting control fall through, rather than jumping to
+    // `ask_about` from the `deny` return below, matters: a jump would step over the third-party-text
+    // barrier a few lines down, so a turn that had read a stranger's words and then reached for
+    // `rm -rf` would be ASKED about instead of refused, and a person could say yes.
     //
-    // What lowers and what does not comes to one sentence: this mode lowers a refusal about a
-    // command's SHAPE, and never one about where the command POINTS, what somebody DECLARED, or a
-    // fact about the TURN. So `destructive` — the two blind text tests — becomes a question, and
-    // `destructive-outside`, `outside-workspace` and `project-denied` stay refusals. A class this
-    // match has never heard of stays a refusal too: whoever adds a fourth family of `deny` should
-    // not have to know this code exists for it to fail in the safe direction.
+    // This mode lowers a refusal about a command's SHAPE, and never one about where the command
+    // POINTS, what somebody DECLARED, or a fact about the TURN. So `destructive` becomes a
+    // question, and `destructive-outside`, `outside-workspace` and `project-denied` stay refusals.
+    // An unknown class stays a refusal too, so a new family of `deny` fails in the safe direction.
     //
-    // The other half is the rung's whole purpose: what the rules would have ASKED about, this mode
-    // runs. That is what somebody chose when they chose it — no second opinion, no latency, no
-    // model bill — and it is still not silent about the one thing it lowers.
+    // What the rules would have ASKED about, this mode runs: no second opinion, no latency, no
+    // model bill.
     if permission == crate::chats::PermissionMode::Bypass {
         // Read out first: matching on the struct borrows it for every arm, and two of them write
         // to it.
@@ -251,7 +234,7 @@ pub(super) async fn rooted_verdict(
     // project's own lists could not be read, and no rung of this ladder lifts that: an unreadable
     // `deny` list is the "somebody may have declared this" case, which is exactly what `bypass`
     // above refuses to lower. Run first, its downgrade would be promoted straight back to `allow`
-    // by the arm above — handing bypass the free pass that
+    // by the arm above, which
     // `rules_that_cannot_be_read_cost_an_approval_and_never_an_allow` exists to refuse.
     let classification = rules.downgrade_if_unreadable(classification);
 
@@ -262,16 +245,13 @@ pub(super) async fn rooted_verdict(
         });
     }
 
-    // The read-untrusted barrier, extended to the tools this turn now has.
+    // The read-untrusted barrier, for the built-in tools too: without it a turn that read a mail
+    // body could not `approve_proposal`, yet could run `Bash`.
     //
-    // Without it the barrier would hold on the MCP side and be walked around on the other: a turn
-    // that read a mail body could not `approve_proposal`, and could run `Bash`.
-    //
-    // Keyed on `classifier::only_reads` and NOT on `action_class == "read-local"`, which was the
-    // first attempt and was wrong in the direction that matters: that class is about approval, and
-    // it covers ordinary in-workspace writes too, so `Write` sailed through the barrier. An
-    // allow-list of tools that cannot change anything, rather than a deny-list of the classes that
-    // can — because the second hands every future class through by default.
+    // Keyed on `classifier::only_reads` and NOT on `action_class == "read-local"`: that class is
+    // about approval and covers ordinary in-workspace writes too, so `Write` would pass. An
+    // allow-list of tools that cannot change anything, not a deny-list of classes that can, which
+    // would hand every future class through by default.
     //
     // `read_untrusted_since` and not `read_untrusted_context`: a live task's calls arrive under its
     // launcher's id, and the process it runs in was fed by every later turn of the chat too, so
@@ -350,17 +330,6 @@ pub(super) async fn rooted_decision(
         };
     let run_id = payload.run_id;
 
-    // Asked about, rather than refused. `ROOTED_APPROVAL_DENY_REASON` said "do it in the window" and
-    // there was nowhere in the window to do it — which made a coding conversation stop at the first
-    // action the classifier did not recognise as read-only.
-    //
-    // `asking` and not a verdict, because the hook has five seconds and a person does not. The fast
-    // path stays fast; the waiting happens on a second call the hook makes only when it hears this.
-    // A script too old to know the word fails closed on an unrecognised verdict, which is the same
-    // refusal it gave before.
-    //
-    // `detail_of` and not the whole input, for the reason it exists: a `Write` carries the file it
-    // is writing, and a window that printed that argument would print the file.
     // A verdict already given, this turn, about this exact call. Answered straight rather than
     // asked again: the question would be registered and resolved in the same breath, which shows a
     // person a flicker of something already decided.
@@ -381,27 +350,21 @@ pub(super) async fn rooted_decision(
     // The POSITION is the feature, and each of the three boundaries around it is load-bearing:
     //
     // - **After the `deny` return** and after the third-party-text barrier, so this can never
-    //   SOFTEN a refusal. A call those two turned down is already gone by the time control reaches
-    //   here, and a future edit that moves this block above them would quietly convert their
-    //   refusals into this one's — the same verdict with a weaker reason, and the barrier's warning
-    //   never logged.
-    // - **After `allowed_at`**, so every allow still runs. This rung's promise is that it permits
-    //   PRECISELY what `auto` permits; moved above that block it would refuse the reads, the
-    //   in-workspace writes and the recognised commands as well, which is not a stricter version of
-    //   this feature but a different and useless one.
-    // - **Before `ask_about`**, which is the point of the whole change. No `Ask` is ever registered,
-    //   so nothing waits out the 45-second window for an answer nobody is there to give, and
-    //   `spawn_judge` — reached only from inside the block below — never fires, so the rung costs no
-    //   model call either.
+    //   SOFTEN a refusal: moved above them it would convert their refusals into this one's, with a
+    //   weaker reason and the barrier's warning never logged.
+    // - **After `allowed_at`**, so every allow still runs. This rung permits PRECISELY what `auto`
+    //   permits; moved above that block it would refuse the reads, the in-workspace writes and the
+    //   recognised commands as well.
+    // - **Before `ask_about`**: no `Ask` is ever registered, so nothing waits out the 45-second
+    //   window for an answer nobody is there to give, and `spawn_judge` — reached only from inside
+    //   the block below — never fires, so the rung costs no model call either.
     //
-    // What it does NOT do: end the run. This refuses ONE tool call and returns, exactly as a
-    // classifier `deny` does on every other rung; the turn goes on and the model may do something
-    // else. Nothing here mints a proposal, stops a prober or terminates a conversation, and nothing
-    // here should start.
+    // It does NOT end the run. This refuses ONE tool call and returns, exactly as a classifier
+    // `deny` does on every other rung; nothing here mints a proposal, stops a prober or terminates
+    // a conversation.
     //
-    // The reason is the classifier's own, with a clause appended rather than replaced: a refusal
-    // that said only "this conversation asks nobody" would tell the model the rung and not the
-    // fact, and the model's next attempt would be a guess.
+    // The reason is the classifier's own with a clause appended: a refusal that said only "this
+    // conversation asks nobody" would tell the model the rung and not the fact.
     if permission == crate::chats::PermissionMode::DontAsk {
         return Json(Decision {
             decision: "deny".to_owned(),
@@ -434,13 +397,10 @@ pub(super) async fn rooted_decision(
             ask_id.clone(),
             payload.tool_name.clone(),
         );
-        // **`auto` only.** Not `manual`, where a rung called Manual whose answer comes from a model
-        // is a rung that lies; not `accept_edits`, one line above for the same reason; not `bypass`,
-        // which is the rung of asking nobody; and not `plan`, whose restraint already comes from the
-        // CLI's own flag and which is governed here without a second opinion. One mode has a judge,
-        // and the reason each of the other four exists is to decide without one. `dont_ask` is not
-        // among the four because it never arrives — it returned above, before the ask was
-        // registered, which is what makes it the rung that summons no judge at all.
+        // **`auto` only.** Not `manual` or `accept_edits`, whose answer must not come from a model;
+        // not `bypass`, which asks nobody; and not `plan`, whose restraint already comes from the
+        // CLI's own flag. `dont_ask` never arrives here: it returned above, before the ask was
+        // registered.
         if permission == crate::chats::PermissionMode::Auto {
             spawn_judge(
                 state,
@@ -461,8 +421,8 @@ pub(super) async fn rooted_decision(
         });
     }
 
-    // No conversation to ask — which is not a state a rooted turn can be in, since being rooted is a
-    // property of its chat. Refused the way it always was rather than allowed on a technicality.
+    // No conversation to ask, which a rooted turn should never be in (being rooted is a property of
+    // its chat): refused rather than allowed on a technicality.
     Json(Decision {
         decision: "deny".to_owned(),
         reason: ROOTED_APPROVAL_DENY_REASON.to_owned(),
@@ -498,6 +458,7 @@ pub async fn reconsider_asks(
             tool_input: call.tool_input,
             agent_id: None,
             agent_type: None,
+            subagent: false,
         };
         let permission = effective_permission(call.snapshot, chosen);
         let verdict = rooted_verdict(

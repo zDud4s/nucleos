@@ -6,13 +6,14 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "tsc && vite build && node scripts/stage-docs.mjs dist",
     "build:panel": "vite build --config panel.vite.config.mjs",
-    "build:remote": "vite build --config remote.vite.config.mjs",
+    "build:remote": "vite build --config remote.vite.config.mjs && node scripts/stage-docs.mjs dist-remote",
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "screens": "node scripts/screens.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.101.4",
@@ -22,7 +23,7 @@
     "@tauri-apps/plugin-notification": "^2.7.0",
     "@tauri-apps/plugin-opener": "^2",
     "@tauri-apps/plugin-process": "^2.4.0",
-    "@tauri-apps/plugin-updater": "^2.13.1",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "@visx/curve": "^4.0.0",
     "@visx/group": "^4.0.0",
     "@visx/scale": "^4.0.0",

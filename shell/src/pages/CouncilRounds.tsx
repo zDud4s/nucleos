@@ -28,17 +28,12 @@ import { CouncilRich } from "./CouncilRich";
 /**
  * The deliberation: one tab per round, and in each tab every seat side by side.
  *
- * One round across all seats is the comparison a reader makes — "how did they
- * differ here" — so a tab is a grid of seat columns rather than a seats x rounds
- * matrix, which at eight seats and four rounds is 32 cramped cells repeating
- * the same identity header in each. The tabs keep the round axis without
- * drawing it 32 times, and each answer exists only in the Answers tab, so it is
- * never printed twice. The panel opens on the last round with a recorded step:
- * where the council ended, or where it is now, is what a reader comes for.
+ * A tab is a grid of seat columns (one round across all seats is the comparison a reader makes)
+ * rather than a seats x rounds matrix. Each answer exists only in the Answers tab, so it is never
+ * printed twice. The panel opens on the last round with a recorded step.
  *
- * Every anonymous label is turned back into a seat name before it is drawn.
- * The labels were the blinding the seats deliberated under; to the reader they
- * are a code to decode against `anon_map`, and decoding it is this page's job.
+ * Every anonymous label is turned back into a seat name before it is drawn: the labels were the
+ * blinding the seats deliberated under, decoded against `anon_map` by this page.
  */
 export function CouncilDeliberation({ view, running }: { view: CouncilView; running: boolean }) {
   // `rounds_run` counts finished rounds; a step already recorded in the next
@@ -56,7 +51,7 @@ export function CouncilDeliberation({ view, running }: { view: CouncilView; runn
   return (
     <Panel title="Deliberation" aside={<Count n={view.seats.length} />}>
       {view.seats.length === 0 ? (
-        <Quiet says="no seat has been recorded for this council yet." />
+        <Quiet says="No seats recorded" />
       ) : (
         <Tabs value={picked ?? String(lastRound)} onValueChange={setPicked}>
           <TabsList aria-label="Rounds">
@@ -84,8 +79,7 @@ export function CouncilDeliberation({ view, running }: { view: CouncilView; runn
         /* Its own element, apart from the facts line in the header: the round it
            stopped at is the fact here, and the header only says that it did. */
         <p className="council-note council-stopped">
-          Stopped early at round {view.rounds_run}: no seat changed its answer,
-          so another round would have changed nothing.
+          Stopped early at round {view.rounds_run}: no seat changed its answer.
         </p>
       )}
     </Panel>
@@ -97,18 +91,12 @@ export function CouncilDeliberation({ view, running }: { view: CouncilView; runn
 /**
  * What this seat is called out loud.
  *
- * An agent's name wins the title, and the model stays underneath it in
- * `.council-seat-ref`: *who* answered and *what* ran are different facts, and
- * the second is the one you reach for when the answer is bad. A seat the
- * roster named by model has no name of its own, so its kind is still the title
- * — that case is unchanged and is not the lesser one.
+ * An agent's name wins the title, and the model stays underneath it in `.council-seat-ref`. A seat
+ * the roster named by model has no name of its own, so its kind is the title.
  *
- * The agent's id stands in when the name is gone. `agent_name` is read from
- * the catalogue as the view is built, so a `null` beside a set `agent_id`
- * means the agent has been deleted since it answered — a real state the seat
- * says out loud rather than papering over with a blank line. (`seatName`, used
- * away from the column header, falls back to the model instead: there the
- * header is not beside it to say which agent is gone.)
+ * The agent's id stands in when the name is gone: `agent_name` is read from the catalogue as the
+ * view is built, so a `null` beside a set `agent_id` means the agent was deleted since it answered.
+ * (`seatName`, used away from the column header, falls back to the model instead.)
  */
 function seatTitle(seat: SeatView): string {
   if (seat.agent_name !== null) return seat.agent_name;
@@ -229,7 +217,7 @@ function AnswerCell({ seat }: { seat: SeatView }) {
             aria-label={`${full ? "less" : "more"} of ${seatName(seat)}'s answer`}
             onClick={() => setFull(!full)}
           >
-            {full ? "less" : "more"}
+            {full ? "Less" : "More"}
           </Button>
         </>
       ) : (
@@ -457,9 +445,8 @@ function RankEvolution({
 /**
  * What a seat's running step has written so far, read off its run's live tail.
  *
- * Mounted only while the step is pending and the council runs — the caller
- * decides that, so a settled step or an ended council never asks for a tail at
- * all. It reads exactly as `RunDetail.tsx::RunTail` does: each chunk is taken
+ * Mounted only while the step is pending and the council runs (the caller decides). It reads
+ * exactly as `RunDetail.tsx::RunTail` does: each chunk is taken
  * once, by object identity (react-query hands back the same object for a
  * deep-equal refetch, and a StrictMode remount would otherwise append a chunk
  * twice), and the next read starts at `chunk.next`, the daemon's own BYTE

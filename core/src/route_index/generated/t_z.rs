@@ -83,7 +83,7 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         method: "GET",
         path: "/team-pressure",
-        purpose: "`/team-pressure` e nao `/teams/pressure`: os irmaos que colhem sobre todas as equipas chamam-se `/team-runs`, `/team-files`, `/team-actions`, e sob `/teams/` o segmento estatico ficaria a sombrear o `/teams/{id}` para uma equipa que se chamasse `pressure`.",
+        purpose: "`/team-pressure` and not `/teams/pressure`: the siblings that collect across all teams are called `/team-runs`, `/team-files`, `/team-actions`, and under `/teams/` the static segment would shadow `/teams/{id}` for a team that happened to be named `pressure`.",
         body: Body::None,
         handler: "get_team_pressure",
     },
@@ -277,6 +277,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "synthesise_theme",
     },
     RouteEntry {
+        method: "GET",
+        path: "/tree-decisions",
+        purpose: "Get tree decisions.",
+        body: Body::None,
+        handler: "get_tree_decisions",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/tree-decisions/{id}/answer",
+        purpose: "Post tree decision answer.",
+        body: Body::Shapeless("AnswerBody"),
+        handler: "post_tree_decision_answer",
+    },
+    RouteEntry {
         method: "POST",
         path: "/trees",
         purpose: "Post tree.",
@@ -319,6 +333,13 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         handler: "post_bind",
     },
     RouteEntry {
+        method: "GET",
+        path: "/trees/{id}/branches/{name}/diff",
+        purpose: "Get branch diff.",
+        body: Body::None,
+        handler: "get_branch_diff",
+    },
+    RouteEntry {
         method: "POST",
         path: "/trees/{id}/branches/{name}/open",
         purpose: "Post open.",
@@ -334,10 +355,24 @@ pub(super) const ROUTES: &[RouteEntry] = &[
     },
     RouteEntry {
         method: "GET",
+        path: "/trees/{id}/context-fit",
+        purpose: "Get tree context fit.",
+        body: Body::None,
+        handler: "get_tree_context_fit",
+    },
+    RouteEntry {
+        method: "GET",
         path: "/trees/{id}/cost",
         purpose: "Get cost.",
         body: Body::None,
         handler: "get_cost",
+    },
+    RouteEntry {
+        method: "GET",
+        path: "/trees/{id}/diff",
+        purpose: "Get tree diff.",
+        body: Body::None,
+        handler: "get_tree_diff",
     },
     RouteEntry {
         method: "POST",
@@ -429,6 +464,20 @@ pub(super) const ROUTES: &[RouteEntry] = &[
         purpose: "Control/admin only, on purpose: absent from the `auth.rs` scope tables, so a run key cannot keep a worktree's verify box alive.",
         body: Body::Shapeless("BeatArgs"),
         handler: "post_box_beat",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/verify/cancel",
+        purpose: "Control/admin only, on purpose: absent from the `auth.rs` scope tables, so a run key cannot cancel other callers' verify units.",
+        body: Body::Shapeless("CancelArgs"),
+        handler: "post_verify_cancel",
+    },
+    RouteEntry {
+        method: "POST",
+        path: "/verify/queue",
+        purpose: "Owner-only for the same reason: a run key must not see another run's units.",
+        body: Body::Shapeless("QueueArgs"),
+        handler: "post_verify_queue",
     },
     RouteEntry {
         method: "POST",

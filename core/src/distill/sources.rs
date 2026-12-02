@@ -1,5 +1,5 @@
 //! The distiller's per-source switches (chat and calendar), on by default, and the P8 history cut
-//! of the automatic chat path. Spec 2026-10-22 B8, B14.
+//! of the automatic chat path.
 
 use crate::state::AppState;
 use axum::Json;

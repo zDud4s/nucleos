@@ -1,29 +1,21 @@
 //! Killing a spawned process's whole TREE, and the two platform contracts that make that possible.
 //!
 //! `kill_on_drop` reaches the direct child and stops there. Every program this daemon spawns is a
-//! supervisor of something: `claude` and `codex` run bash, cargo, git and node; a gate command is
-//! whatever the project put in it; and `git push` runs ssh and a credential helper. Terminating only
-//! the parent orphans all of them, and an orphaned `cargo build` keeps file locks inside the worktree
-//! the run was supposed to release — which is what makes `git worktree remove` fail through its
-//! entire backoff and leaves the GC reporting the same failure every half hour.
+//! supervisor of something (`claude`/`codex` run bash, cargo, git, node; `git push` runs ssh and a
+//! credential helper). Terminating only the parent orphans them, and an orphaned `cargo build`
+//! keeps file locks inside the worktree, so `git worktree remove` fails through its whole backoff.
 //!
-//! **This module owns the spawn as well as the kill, and that pairing is the reason it exists rather
-//! than a tidier copy of what was here before.** Two divergent copies of `TreeKiller` lived in
-//! `gate.rs` and `runner.rs`, and BOTH were wrong, each on a different platform:
+//! **This module owns the spawn as well as the kill**, and that pairing is why it exists:
 //!
-//! - Off Windows, the gate's copy ran `kill -KILL -<pid>`, which names a process *group* led by
-//!   `<pid>` — and nothing in this repository ever created one, so every child inherited the daemon's
-//!   group. That arm either killed nothing (no group with that id) or killed a group somebody else
-//!   led. The runner's copy called `taskkill` with no `cfg` at all, so off Windows it was a silent
-//!   no-op; the honest one of the two was the one that admitted nothing.
-//! - On Windows, both ran `taskkill /T`, which walks the parent/child links in a process snapshot.
-//!   **Measured on this machine: those links do not survive MSYS's `fork` emulation.** `sh -c 'sleep
-//!   30 & sleep 30'` leaves a `sleep` whose recorded Windows parent is a forked stub that has already
-//!   exited, so `/T` finds no such child and the grandchild outlives the kill — which is exactly the
-//!   `bash` → `cargo` shape the runner's comment was written about.
+//! - Off Windows, `kill -KILL -<pid>` names a process *group* led by `<pid>`, which nothing created,
+//!   so every child inherited the daemon's group and the kill hit nothing or somebody else's group.
+//! - On Windows, `taskkill /T` walks parent/child links in a process snapshot.
+//!   **Measured: those links do not survive MSYS's `fork` emulation.** `sh -c 'sleep 30 & sleep
+//!   30'` leaves a `sleep` whose recorded Windows parent is an already-exited forked stub, so `/T`
+//!   finds no such child and the grandchild outlives the kill (the `bash` -> `cargo` shape).
 //!
-//! So each platform gets the primitive that actually holds a set of processes together, and each is
-//! established at the moment that platform requires:
+//! So each platform gets the primitive that actually holds a set of processes together, established
+//! at the moment that platform requires:
 //!
 //! | | Unix | Windows |
 //! |---|---|---|
@@ -31,9 +23,8 @@
 //! | Established | `spawn_in_own_group`, BEFORE the spawn | `TreeKiller::new`, just AFTER it |
 //! | Reaches a descendant spawned later | yes (inherits the group) | yes (inherits the job) |
 //!
-//! Neither is a copy-pasteable line, which is the argument for one module over two call sites. The
-//! Windows half keeps `taskkill /T` as a fallback for when a job cannot be created or assigned, so a
-//! refusal degrades to what this code already did rather than to nothing.
+//! The Windows half keeps `taskkill /T` as a fallback for when a job cannot be created or
+//! assigned, so a refusal degrades rather than doing nothing.
 
 /// Prepares `command` so a `TreeKiller` on its pid can name every process it goes on to spawn.
 ///
@@ -43,16 +34,14 @@
 /// wanted anyway: a Ctrl-C in the daemon's console should not reach a gate command mid-measurement.
 ///
 /// On Windows this does nothing and the work is `TreeKiller::new`'s, because a job object is assigned
-/// to a process that already exists. **Calling this is still mandatory at every call site**, and not
-/// as a formality: whoever adds a call site on one platform and skips it is writing the exact defect
-/// this module was extracted to end.
+/// to a process that already exists. **Calling this is still mandatory at every call site**:
+/// skipping it on one platform reintroduces the defect this module exists to end.
 pub fn spawn_in_own_group(command: &mut tokio::process::Command) -> &mut tokio::process::Command {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // Through `as_std_mut` rather than tokio's own wrapper of the same name: this is the std
-        // API the wrapper forwards to, and going straight to it keeps the call independent of which
-        // tokio version re-exported it.
+        // Through `as_std_mut` rather than tokio's same-named wrapper, to stay independent of the
+        // tokio version.
         command.as_std_mut().process_group(0);
     }
     command
@@ -64,10 +53,9 @@ pub fn spawn_in_own_group(command: &mut tokio::process::Command) -> &mut tokio::
 /// Windows reusing the pid. So every call site owes two things: `disarm()` the moment the child is
 /// reaped, and declare the killer AFTER the child so it drops FIRST.
 ///
-/// On Windows `new` does real work — it opens the process and puts it in a fresh job object — and
-/// there is a window between `spawn()` and this call in which a descendant would escape that job.
-/// It is the process-creation latency of a program that has not run a line of its own code yet, and
-/// it is the price of not spawning suspended; stated because a silent race is worse than a small one.
+/// On Windows `new` opens the process and puts it in a fresh job object, and between `spawn()` and
+/// this call a descendant would escape that job. The window is the startup latency of a program
+/// that has not run any of its own code yet, the price of not spawning suspended.
 pub struct TreeKiller {
     pid: u32,
     armed: bool,
@@ -86,8 +74,27 @@ impl TreeKiller {
         }
     }
 
-    pub fn disarm(&mut self) {
+    /// The direct child has exited and its output is drained: terminates whatever is still in its
+    /// tree (Windows: `TerminateJobObject` on the job; Unix: SIGTERM then SIGKILL to the process
+    /// group) and disarms the killer. This is what a call site wants by default after reaping.
+    ///
+    /// The Windows job is made WITHOUT `KILL_ON_JOB_CLOSE`, so dropping a disarmed killer leaves a
+    /// background child (a gate step's `&` job) alive for ever. Call it only AFTER the child's pipes
+    /// were drained, or output in flight is lost. A no-op when already disarmed or killed.
+    pub fn reap(&mut self) {
+        self.kill_now();
+    }
+
+    /// Disarms WITHOUT killing: whatever is left in the tree is deliberately allowed to outlive the
+    /// child (a daemon the command was meant to start, say). The opt-out from [`Self::reap`]; a
+    /// call site that has no such intent should call `reap` instead.
+    pub fn release(&mut self) {
         self.armed = false;
+    }
+
+    /// Old name of [`Self::release`]; new code should use `reap` or `release`.
+    pub fn disarm(&mut self) {
+        self.release();
     }
 
     /// Kills now rather than at drop, for the call sites that must take the tree down *before* they
@@ -102,9 +109,8 @@ impl TreeKiller {
 
     #[cfg(windows)]
     fn terminate(&self) {
-        // The job when there is one, and only then the snapshot walk. They are not equivalent and
-        // the fallback is strictly weaker — it is what runs when the OS refused us a job, not a
-        // second opinion.
+        // The job when there is one, and only then the snapshot walk: the fallback is strictly
+        // weaker, for when the OS refused us a job.
         match &self.job {
             Some(job) => job.terminate(),
             None => taskkill_tree(self.pid),
@@ -127,26 +133,18 @@ impl Drop for TreeKiller {
 
 /// A set of processes that dies when THIS process dies, however this process dies.
 ///
-/// [`TreeKiller`] is the other shape of the same problem and does not cover this one. It kills on
-/// `Drop`, and a drop is a thing that happens in a program that is still running: `TerminateProcess`
-/// — which is what `Stop-Process`, Task Manager and a crash all do — runs no destructor, unwinds
-/// nothing, and leaves every child alive.
+/// [`TreeKiller`] does not cover this. It kills on `Drop`, and `TerminateProcess` (what
+/// `Stop-Process`, Task Manager and a crash do) runs no destructor and leaves every child alive.
+/// `kill_on_drop(true)` on the sidecar supervisor was inert against that: orphaned sidecars kept
+/// the loopback port, so every freshly spawned sidecar died at `bind` and was "restarted" forever
+/// while the daemon reported `running` about the wrong process.
 ///
-/// MEASURED, 2026-08-20: the sidecar supervisor set `kill_on_drop(true)` for exactly this reason and
-/// it was inert against the case that actually happens. Two days of daemon restarts had left 31
-/// orphaned sidecars — fourteen `email`, fourteen `telegram`, one each of the rest — and because an
-/// orphan keeps the loopback port, every freshly spawned sidecar died at `bind` and was "restarted"
-/// forever. The browser sidecar the app was talking to was two days old and would have stayed that
-/// way through any number of restarts. The daemon was reporting `running`, and it was true, and it
-/// was about the wrong process.
+/// The Windows primitive is a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. The kernel
+/// holds the set, so the promise is kept by the OS even when our code never gets to run.
 ///
-/// The Windows primitive for this is a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. The
-/// kernel holds the set, so the promise is kept by the OS rather than by our code getting the chance
-/// to run — which is the whole point, since the case being covered is the one where it does not.
-///
-/// This is the same primitive [`TreeKiller`] uses and the OPPOSITE flag, deliberately. There, closing
-/// the handle must not kill, because `disarm()` exists to say "these are yours now". Here, closing
-/// the handle is the only signal that will still be delivered.
+/// Same primitive as [`TreeKiller`]'s and the OPPOSITE flag, deliberately: there, closing the
+/// handle must not kill, because `disarm()` says "these are yours now". Here, closing the handle is
+/// the only signal that will still be delivered.
 ///
 /// Off Windows this adopts nothing: there is no job object. What takes the sidecars down with a
 /// hard-killed daemon there is the stdin lifeline `sidecar::supervise` gives each of them
@@ -167,10 +165,9 @@ impl Litter {
 
     /// Puts a process, and everything it goes on to spawn, into the set.
     ///
-    /// Best effort and silent about refusal, because the caller's alternative is not to spawn the
-    /// sidecar at all — a supervisor that refused to start a child it could not adopt would trade a
-    /// leak for an outage. The lifetime rule is the same as [`TreeKiller`]'s: the pid must belong to
-    /// a child the caller still holds, or Windows may have reused it.
+    /// Best effort and silent about refusal: refusing to start a child it could not adopt would
+    /// trade a leak for an outage. Same lifetime rule as [`TreeKiller`]: the pid must belong to a
+    /// child the caller still holds, or Windows may have reused it.
     pub fn adopt(&self, pid: u32) {
         #[cfg(windows)]
         if let Some(job) = &self.job {
@@ -201,10 +198,9 @@ fn taskkill_tree(pid: u32) {
 
 /// Whether a process with this pid is running right now. Reports and touches nothing.
 ///
-/// For a caller that holds a pid it recorded while the process's `Child` was alive, and wants to ask
-/// afterwards whether that process is still there before declaring its owner dead. A pid can be
-/// reissued once the process is gone, so a `true` is "something holds this pid", which is the safe
-/// direction for that question: it can only keep a run alive, never end one.
+/// For a caller holding a pid it recorded while the `Child` was alive, before declaring its owner
+/// dead. A pid can be reissued, so `true` means "something holds this pid", the safe direction: it
+/// can only keep a run alive, never end one.
 #[cfg(windows)]
 pub fn pid_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -244,12 +240,11 @@ pub fn pid_alive(pid: u32) -> bool {
 
 /// Sends `signal` to the process group `pid` leads, and to nothing else.
 ///
-/// `killpg(2)` and not the `kill` program, and the reason was measured rather than reasoned: Ubuntu
-/// 24.04's `/usr/bin/kill` (procps-ng 4.0.4) misreads `kill -KILL -<pid>` (`kill -0 -99999`, a group
-/// that does not exist, exits 0) and with `-KILL` the signal reached every process of the user, the
-/// WSL session itself included. The arguments this module passed were right; the binary was the
-/// fault, and a kill that is only as safe as whichever `kill` is first on PATH is not one to run from
-/// a destructor. The syscall takes the group id as a positive number: no sign left to misparse.
+/// `killpg(2)` and not the `kill` program, by measurement: Ubuntu 24.04's `/usr/bin/kill`
+/// (procps-ng 4.0.4) misreads `kill -KILL -<pid>` (`kill -0 -99999`, a nonexistent group, exits 0)
+/// and the signal reached every process of the user, the WSL session included. A kill only as safe
+/// as whichever `kill` is first on PATH is not one to run from a destructor; the syscall takes the
+/// group id as a positive number, with no sign left to misparse.
 ///
 /// Refuses 0 and 1 before the call: `killpg(0, _)` is the CALLER's own group, which would take the
 /// daemon down with the tree, and group 1 is init's. A pid that does not fit a `pid_t` names no group.
@@ -269,8 +264,8 @@ fn signal_group(pid: u32, signal: libc::c_int) -> std::io::Result<()> {
 
 /// How long a group is given to act on the ask before the signal it cannot refuse arrives.
 ///
-/// Read by the tests as well as by [`kill_process_group`], deliberately: a test carrying its own
-/// copy of this number would still pass if the grace here grew to an hour.
+/// Read by the tests as well as by [`kill_process_group`]: a test with its own copy would still
+/// pass if the grace here grew to an hour.
 #[cfg(not(windows))]
 const GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -285,24 +280,22 @@ const POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// spawned without it inherits the daemon's group, and then no group with this id exists: `killpg`
 /// fails with ESRCH and kills nothing, rather than reaching processes nobody asked us to touch.
 ///
-/// **SIGTERM first, and that ordering is the point.** SIGKILL cannot be trapped, so a tree that is
-/// only ever sent one is destroyed where it stands having never been *asked* to stop: a half-written
-/// file stays half-written, and a lock taken inside the worktree is released by the kernel rather
-/// than by the program that took it. Asking cannot be the whole of it either — a process is free to
-/// ignore SIGTERM, and a cancel that only asked would leave the daemon waiting forever on a run it
-/// told to stop. So the ask goes out, the grace runs, and SIGKILL ends whatever is still standing.
+/// **SIGTERM first, and that ordering is the point.** SIGKILL cannot be trapped, so a tree only
+/// ever sent one is destroyed where it stands, never *asked* to stop: half-written files stay
+/// half-written and locks are freed by the kernel rather than the program. But a process may
+/// ignore SIGTERM, and a cancel that only asked would wait forever. So: ask, wait out the grace,
+/// then SIGKILL whatever is still standing.
 ///
-/// The grace is waited out on a plain `std::thread`, NOT a tokio task, because `terminate` is called
-/// from `Drop`: a destructor cannot await, and a task that blocked here would hold a tokio worker
-/// for two seconds of doing nothing. The thread is detached on purpose — outliving this call is what
-/// it is for — which also means it is only as durable as this process: a daemon that exits inside
-/// the grace never sends the SIGKILL, the same best-effort bargain `taskkill_tree` makes.
+/// The grace is waited on a plain `std::thread`, NOT a tokio task, because `terminate` is called
+/// from `Drop`: a destructor cannot await, and a task would hold a tokio worker idle for two
+/// seconds. The thread is detached on purpose, so it is only as durable as this process: a daemon
+/// that exits inside the grace never sends the SIGKILL, the same best-effort bargain as
+/// `taskkill_tree`.
 ///
-/// Residual, recorded because it cannot be closed from here: once the leader is reaped its pid is
-/// free for the kernel to issue again, and a process that became a group leader under that same id
-/// inside the grace window would receive a SIGKILL meant for the group that is gone. The poll returns
-/// the moment the group is empty, which makes that window as small as it can be made without help
-/// from the kernel — there is no pidfd for a process group to wait on instead.
+/// Residual race, which cannot be closed from here: once the leader is reaped its pid can be
+/// reissued, and a process that became a group leader under that id inside the grace window would
+/// receive a SIGKILL meant for the dead group. The poll returns the moment the group is empty, which
+/// keeps the window minimal; there is no pidfd for a process group.
 #[cfg(not(windows))]
 fn kill_process_group(pid: u32) {
     // Best effort, as `taskkill_tree` is: this runs from `Drop` and has nobody to report to.
@@ -356,15 +349,12 @@ mod windows {
 
     /// A job object holding one process and, from the moment of assignment, everything it spawns.
     ///
-    /// This is the Windows answer to a process group, and the reason it is worth a dependency and an
-    /// `unsafe` block: membership is inherited by descendants and recorded by the kernel, so it
-    /// survives the parent-link severing that `taskkill /T` cannot see through.
+    /// The Windows answer to a process group: membership is inherited by descendants and recorded
+    /// by the kernel, so it survives the parent-link severing that `taskkill /T` cannot see through.
     ///
     /// **Deliberately WITHOUT `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.** That flag would make closing
-    /// this handle kill everything in the job — which is precisely what `disarm()` exists to say we
-    /// must not do, and disarming would then have to rewrite the job's limits before dropping it. One
-    /// explicit `TerminateJobObject` is the smaller mechanism, and it keeps `Drop` meaning "release
-    /// the handle" rather than "and by the way, kill".
+    /// this handle kill everything in the job, which is what `disarm()` exists to prevent. One
+    /// explicit `TerminateJobObject` keeps `Drop` meaning "release the handle".
     pub struct Job(HANDLE);
 
     // A kernel handle is a value, not a pointer into this process's memory, and nothing about a job
@@ -374,10 +364,9 @@ mod windows {
     unsafe impl Sync for Job {}
 
     impl Job {
-        /// An empty job. `kill_on_close` decides what the kernel does when the last handle to it
-        /// goes — which, for a process that was terminated rather than shut down, is the only thing
-        /// that still happens. See [`super::Litter`] and [`super::TreeKiller`]: they want opposite
-        /// answers, and the difference is this one flag.
+        /// An empty job. `kill_on_close` decides what the kernel does when the last handle goes,
+        /// the only thing that still happens to a terminated process. [`super::Litter`] and
+        /// [`super::TreeKiller`] want opposite answers.
         pub fn create(kill_on_close: bool) -> Option<Self> {
             // SAFETY: the handle is checked before use and released on every path out.
             unsafe {
@@ -461,9 +450,9 @@ mod tests {
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
 
-    /// `sleep` as a *program*, which on Windows means Git's `usr/bin` must be on PATH — the same
-    /// dependency nine tests in `gate::` and `transcribe::` already carry for `echo`. Long enough
-    /// that "it exited on its own" is never the reason a test below sees a dead process.
+    /// `sleep` as a *program*, which on Windows means Git's `usr/bin` must be on PATH, as for `echo`
+    /// in `gate::` and `transcribe::` tests. Long enough that exiting on its own never explains a
+    /// dead process in a test below.
     fn long_sleep() -> tokio::process::Command {
         let mut command = tokio::process::Command::new("sleep");
         command
@@ -481,9 +470,9 @@ mod tests {
 
     /// A shell in a group of its own that prints `ready`, then `got` if and only if SIGURG reaches it.
     ///
-    /// SIGURG because its default action is to be IGNORED: should `signal_group` ever regress into a
-    /// broadcast (what procps-ng's misparse did with SIGKILL, taking the whole WSL session down), every
-    /// process without this trap, the test runner included, does not notice.
+    /// SIGURG because its default action is to be IGNORED: should `signal_group` regress into a
+    /// broadcast (as procps-ng's misparse did), processes without this trap, the runner included,
+    /// do not notice.
     #[cfg(unix)]
     fn urg_listener() -> (tokio::process::Child, Lines) {
         use tokio::io::AsyncBufReadExt;
@@ -576,15 +565,9 @@ mod tests {
         }
     }
 
-    /// The case `kill_on_drop` and `TreeKiller` both miss, and the one that actually happens.
-    ///
-    /// Both of those kill from a destructor, and a destructor is a thing that runs in a program that
-    /// is still running. `TerminateProcess` — Stop-Process, Task Manager, a crash — runs none, so
-    /// the promise has to be held by the kernel instead. Dropping the `Litter` closes the last
-    /// handle to the job, which is the signal that is still delivered when nothing of ours is.
-    ///
-    /// Not a hypothetical: 31 orphaned sidecars from two days of daemon restarts, an orphan holding
-    /// each loopback port, and every replacement dying at `bind` and being "restarted" forever.
+    /// The case `kill_on_drop` and `TreeKiller` both miss: they kill from a destructor, and
+    /// `TerminateProcess` (Stop-Process, Task Manager, a crash) runs none. Dropping the `Litter`
+    /// closes the last handle to the job, a signal still delivered when nothing of ours is.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_process_in_a_litter_does_not_outlive_it() {
@@ -600,8 +583,8 @@ mod tests {
             .expect("waiting on the child must succeed");
     }
 
-    /// The control, and it is not a formality: without it the test above passes just as well against
-    /// a `sleep` that was never going to last, and would prove nothing about the job at all.
+    /// The control: without it the test above passes just as well against a `sleep` that was never
+    /// going to last.
     #[cfg(windows)]
     #[tokio::test]
     async fn a_process_outside_a_litter_is_left_alone() {
@@ -631,8 +614,7 @@ mod tests {
             .expect("waiting on the child must succeed");
     }
 
-    /// The other direction, and the one a no-op implementation would pass by accident if it were the
-    /// only test: disarming has to actually withhold the kill.
+    /// The other direction: disarming has to actually withhold the kill.
     #[tokio::test]
     async fn a_disarmed_killer_leaves_the_process_alone() {
         let mut child = long_sleep().spawn().expect("`sleep` must be on PATH");
@@ -648,22 +630,75 @@ mod tests {
         let _ = child.kill().await;
     }
 
-    /// **The assertion that distinguishes killing a TREE from killing a child, which is the entire
-    /// reason this type exists rather than `kill_on_drop` — and the one that failed on the
-    /// `taskkill /T` implementation this module replaced.**
+    /// `sh` that leaves a background `sleep` holding the pipe and exits 0 at once.
+    async fn exited_child_with_a_stray() -> (
+        tokio::process::Child,
+        tokio::process::ChildStdout,
+        TreeKiller,
+    ) {
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 30 & echo started")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        spawn_in_own_group(&mut command);
+        let mut child = command.spawn().expect("`sh` must be on PATH");
+        let stdout = child.stdout.take().expect("stdout was piped");
+        let killer = TreeKiller::new(child.id().expect("a live child has a pid"));
+        // The direct child exits cleanly; the stray outlives it.
+        let status = child.wait().await.expect("wait for the shell");
+        assert!(status.success());
+        (child, stdout, killer)
+    }
+
+    /// Reaping after the direct child exited 0 takes the leftover grandchild down. Observed through
+    /// the pipe, as the tree test below is: EOF means every holder of the write end is gone.
+    #[tokio::test]
+    async fn reaping_an_exited_child_terminates_what_it_left_behind() {
+        let (_child, mut stdout, mut killer) = exited_child_with_a_stray().await;
+
+        killer.reap();
+
+        let mut sink = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), stdout.read_to_end(&mut sink))
+            .await
+            .expect("the grandchild survived the reap")
+            .expect("reading the pipe to EOF must succeed");
+    }
+
+    /// The opt-out: `release` must leave the stray alone, or the test above proves nothing.
+    #[tokio::test]
+    async fn releasing_an_exited_child_leaves_what_it_left_behind() {
+        let (_child, mut stdout, mut killer) = exited_child_with_a_stray().await;
+
+        killer.release();
+        drop(killer);
+
+        let mut sink = Vec::new();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), stdout.read_to_end(&mut sink))
+                .await
+                .is_err(),
+            "release must not kill the stray"
+        );
+        // Cleanup is the `sleep`'s own 30 s; nothing here may kill a group.
+    }
+
+    /// **The assertion that distinguishes killing a TREE from killing a child**, and the one that
+    /// failed on the `taskkill /T` implementation.
     ///
-    /// The subject is deliberately an MSYS shell, because that is the shape that broke: `sh`'s
-    /// background job is created through a `fork` emulation that leaves the surviving `sleep` naming
-    /// an already-exited stub as its Windows parent, so a snapshot walk finds no descendant to kill.
-    /// A job object records membership in the kernel instead, so it does not care how the process
-    /// came to exist. This is `claude` → `bash` → `cargo` with the runtime cost of two `sleep`s.
+    /// The subject is deliberately an MSYS shell: its background job is created through a `fork`
+    /// emulation that leaves the surviving `sleep` naming an already-exited stub as its Windows
+    /// parent, so a snapshot walk finds no descendant. A job object records membership in the
+    /// kernel regardless of how the process came to exist.
     ///
-    /// Observed through the pipe rather than by tracking the grandchild's pid, and that is the point
-    /// rather than a convenience: EOF on stdout arrives only when EVERY holder of the write end has
-    /// closed it, and the background `sleep` inherited that handle. So a read that finishes means the
-    /// grandchild is gone, and a read that hangs means it is not — which is exactly the failure this
-    /// guards against, stated as `gate.rs`'s drain loop already states it. Tracking pids instead
-    /// would not even work here: MSYS `sh` reports its own pid namespace in `$!`, not the Windows one.
+    /// Observed through the pipe rather than by pid: EOF on stdout arrives only when EVERY holder of
+    /// the write end has closed it, and the background `sleep` inherited it. A finished read means
+    /// the grandchild is gone, a hung one means it is not. Tracking pids would not work anyway: MSYS
+    /// `sh` reports its own pid namespace in `$!`, not the Windows one.
     #[tokio::test]
     async fn killing_a_tree_kills_a_grandchild_the_direct_child_left_behind() {
         let mut command = tokio::process::Command::new("sh");
@@ -693,16 +728,13 @@ mod tests {
             .expect("reading the pipe to EOF must succeed");
     }
 
-    /// **SIGKILL cannot be trapped**, which is why an implementation that only ever sends it is
-    /// incomplete rather than merely blunt: the tree is destroyed where it stands, having never been
-    /// *asked* to stop, so nothing it holds is released in order — a half-written file stays
-    /// half-written and a lock inside the worktree is freed by the kernel rather than by the program
-    /// that took it. This test proves the ask ARRIVES; its sibling below proves the ask is not the
-    /// end of it.
+    /// **SIGKILL cannot be trapped**, so an implementation that only ever sends it never *asks* the
+    /// tree to stop and nothing it holds is released in order. This test proves the ask ARRIVES; its
+    /// sibling below proves the ask is not the end of it.
     ///
-    /// Read through the pipe, as the grandchild test above is, and for the same reason: `read_to_string`
-    /// returns only once every holder of the write end has closed it, so one reading carries both what
-    /// the tree said and the fact that the tree is gone.
+    /// Read through the pipe, as in the grandchild test: `read_to_string` returns only once every
+    /// holder of the write end has closed it, so one reading carries both what the tree said and
+    /// the fact that it is gone.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_cancelled_tree_is_asked_to_stop_before_it_is_killed() {
@@ -735,15 +767,11 @@ mod tests {
         );
     }
 
-    /// The other half, and the reason asking cannot be the whole of it: a process is free to ignore
-    /// SIGTERM, and a tree that is only ever asked would then be cancelled in name only — the daemon
-    /// waits forever on a run that was told to stop and did not. So the grace expires and SIGKILL,
-    /// which nothing can trap, ends it.
+    /// The other half: a process may ignore SIGTERM, and a tree only ever asked would be cancelled
+    /// in name only. So the grace expires and SIGKILL, which nothing can trap, ends it.
     ///
-    /// `trap '' TERM` is inherited across `exec`, so the `sleep` this shell becomes ignores TERM too:
-    /// nothing in the group stops on the ask. `GRACE` is read from the production code on purpose —
-    /// a test carrying its own copy of the timeout would still pass if the implementation's grace
-    /// grew to an hour.
+    /// `trap '' TERM` is inherited across `exec`, so the `sleep` this shell becomes ignores TERM
+    /// too. `GRACE` is read from the production code on purpose, as above.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_tree_that_ignores_the_request_is_killed_after_the_grace() {

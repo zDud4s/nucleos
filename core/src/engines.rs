@@ -4,7 +4,7 @@
 //! (contract E3), so a test can append a fourth row without any production registration path;
 //! production code passes `TABLE`.
 //!
-//! The vocabularies that used to repeat these facts (`capabilities::Engine`, `RunnerKind`,
+//! The vocabularies that would otherwise repeat these facts (`capabilities::Engine`, `RunnerKind`,
 //! `ChatEngine`, `ENGINE_SEAT_KINDS`, the runner and utility-default lookups) read from here.
 //! What stays engine-specific (capability walls in `translate`, Codex flags) lives beside its
 //! engine, not in a row.
@@ -15,8 +15,17 @@ use crate::config::{ModelsConfig, SeatKind};
 use crate::execution::runner::CommandRunner;
 use crate::models::model_catalog::Discovered;
 
+pub mod adapters;
 pub mod agy;
 mod agy_setting;
+pub mod choice;
+pub mod events;
+pub mod fold;
+// Sibling files of this one (not under `engines/`): the descriptor data and the per-unit config dir.
+#[path = "engines_descriptor.rs"]
+pub mod descriptor;
+#[path = "engines_unit_config.rs"]
+pub mod unit_config;
 
 /// Engine ids, named once so the enums that mirror the table can match on them.
 pub const CLAUDE: &str = "claude";
@@ -423,6 +432,77 @@ mod tests {
     use crate::models::model_catalog::Discovered;
     use std::sync::Arc;
 
+    #[test]
+    fn an_engine_descriptor_holds_binary_config_var_settings_flag_and_domains() {
+        let claude = descriptor::descriptor_for(CLAUDE).expect("claude has a built-in descriptor");
+        assert_eq!(claude.binary, "claude");
+        assert_eq!(claude.config_var, "CLAUDE_CONFIG_DIR");
+        assert_eq!(claude.settings_flag.as_deref(), Some("--settings"));
+        assert!(!claude.domains.is_empty());
+        let codex = descriptor::descriptor_for(CODEX).expect("codex has a built-in descriptor");
+        assert_eq!(codex.config_var, "CODEX_HOME");
+        assert_eq!(codex.settings_flag, None);
+
+        // A stored descriptor wins over the built-in, and a doc with two rows for one id is refused.
+        use crate::settings::testing::{self as settings_testing};
+        use crate::settings::{Document, Scope, Settings, Snapshot};
+        let stored = descriptor::EngineDescriptor {
+            binary: "C:/tools/claude.exe".to_owned(),
+            ..claude.clone()
+        };
+        let doc = descriptor::EngineDescriptorsDoc {
+            descriptors: vec![stored.clone()],
+        };
+        let _gate = settings_testing::install(Settings::from_snapshot(
+            Snapshot::default().with_document(&Scope::Machine, doc.clone()),
+        ));
+        assert_eq!(descriptor::descriptor_for(CLAUDE), Some(stored.clone()));
+        let twice = descriptor::EngineDescriptorsDoc {
+            descriptors: vec![stored.clone(), stored],
+        };
+        assert!(twice.finish().is_err(), "one id, one descriptor");
+    }
+
+    #[test]
+    fn a_descriptor_under_a_grant_is_refused() {
+        let grant = tempfile::TempDir::new().unwrap();
+        let binary = grant.path().join("bin").join("claude.exe");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"").unwrap();
+        let under = descriptor::EngineDescriptor {
+            binary: binary.to_string_lossy().into_owned(),
+            ..descriptor::descriptor_for(CLAUDE).unwrap()
+        };
+        let grants = vec![grant.path().to_path_buf()];
+        let refusal = under.refuse_under_grants(&grants).unwrap_err();
+        assert!(refusal.contains("grant"), "{refusal}");
+
+        // The built-in (a bare name on PATH) and a binary elsewhere are fine.
+        let outside = tempfile::TempDir::new().unwrap();
+        let elsewhere = descriptor::EngineDescriptor {
+            binary: outside
+                .path()
+                .join("claude.exe")
+                .to_string_lossy()
+                .into_owned(),
+            ..under.clone()
+        };
+        assert!(elsewhere.refuse_under_grants(&grants).is_ok());
+        assert!(
+            descriptor::descriptor_for(CLAUDE)
+                .unwrap()
+                .refuse_under_grants(&grants)
+                .is_ok()
+        );
+
+        // Never under `.ai/`, grant or not.
+        let retired = descriptor::EngineDescriptor {
+            binary: "C:/repo/.ai/bin/claude.exe".to_owned(),
+            ..under
+        };
+        assert!(retired.refuse_under_grants(&[]).is_err());
+    }
+
     fn always_installed() -> bool {
         true
     }
@@ -509,9 +589,8 @@ mod tests {
         assert!((row("local").runner)(&models).is_none());
     }
 
-    /// RED (plan Node 3, test 1; contract E6/E22). The Gemini API is ONE Http row with no CLI runner,
-    /// whose gate is "a key is stored". The gate is flipped through
-    /// `gemini_test_support::gemini_gate`, which GREEN adds beside `agy_test_support` and which
+    /// The Gemini API is ONE Http row with no CLI runner, whose gate is "a key is stored". The gate
+    /// is flipped through `gemini_test_support::gemini_gate`, beside `agy_test_support`, which
     /// replaces the credential-store read for the guard's lifetime; no real credential is touched.
     #[test]
     fn gemini_api_row_is_http_without_runner_and_off_cli_lists() {
@@ -942,8 +1021,8 @@ pub mod gemini_test_support {
 
 /// Shared fixtures for the tests that need agy's opt-in on or off, or a stand-in `agy` binary.
 ///
-/// RED (plan Node 2, leaf D). The gate is turned on by publishing the real `AgyDoc` through the same
-/// settings snapshot the document is read from; there is no test-only registration path (E3).
+/// The gate is turned on by publishing the real `AgyDoc` through the same settings snapshot the
+/// document is read from; there is no test-only registration path.
 /// Lock order, for every test that uses both: the stand-in binary first (it takes
 /// `worktree::test_env_lock`), then the gate (it takes the settings serial lock).
 #[cfg(any(test, feature = "testkit"))]
@@ -1080,6 +1159,7 @@ pub mod agy_test_support {
             agents: Vec::new(),
             append_system_prompt: None,
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             messages: None,
@@ -1110,9 +1190,8 @@ pub mod agy_test_support {
     }
 }
 
-/// `runner_for_primary` and `RefusingRunner` (plan Node 2, test 32). They live here, not in
-/// `main.rs`, so they are unit-testable in the lib: the plan's `--bin nucleos-core` filter does not
-/// apply; the command is `cargo test -p nucleos-core --lib engines::primary_tests`.
+/// `runner_for_primary` and `RefusingRunner`. They live here, not in `main.rs`, so they are
+/// unit-testable in the lib: a `--bin nucleos-core` filter does not apply; the command is `cargo test -p nucleos-core --lib engines::primary_tests`.
 #[cfg(test)]
 mod primary_tests {
     use super::agy_test_support::{FakeAgyBin, agy_gate, run_once};

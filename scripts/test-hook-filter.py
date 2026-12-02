@@ -580,6 +580,38 @@ def token_file_cases():
     return cases
 
 
+def sandbox_account_cases():
+    """test_interactive_token_search_refuses_when_running_as_a_sandbox_account (sandbox plan 1e).
+
+    Inside a sandbox account the interactive search (`git` and the daemon's `--print-token`) is
+    never run: it would hand the unit the daemon's control token. With no run key of its own the
+    hook answers `(None, "sandbox")` and spawns nothing; a run key still wins, as everywhere.
+    """
+    cases = []
+    env = {"NUCLEOS_SANDBOX_ACCOUNT": "nucleos-unit-1"}
+    with mock.patch.dict(os.environ, env, clear=True):
+        with mock.patch.object(hook.subprocess, "run", side_effect=AssertionError("ran")):
+            try:
+                got = hook.read_control_token("/work/repo")
+            except AssertionError:
+                got = "ran a subprocess"
+    cases.append((
+        "test_interactive_token_search_refuses_when_running_as_a_sandbox_account",
+        "" if got == (None, "sandbox") else f"got {got!r}",
+    ))
+    with mock.patch.dict(os.environ, dict(env, NUCLEOS_DAEMON_TOKEN="7.run-key"), clear=True):
+        with mock.patch.object(hook.subprocess, "run", side_effect=AssertionError("ran")):
+            try:
+                got = hook.read_control_token("/work/repo")
+            except AssertionError:
+                got = "ran a subprocess"
+    cases.append((
+        "a sandbox account's own run key is still its answer",
+        "" if got == ("7.run-key", None) else f"got {got!r}",
+    ))
+    return cases
+
+
 def one_source_cases():
     """One hook source compiled into the daemon, and the tracked `.claude/` copy equal to it.
 
@@ -1116,6 +1148,59 @@ def run_unavailable_cases():
     return cases
 
 
+def run_timeout_cases():
+    """D5: a gate timeout is retried once, and told apart from a refusal."""
+    import socket
+
+    cases = []
+    allow = {"decision": "allow", "reason": "ok"}
+    slow = socket.timeout("timed out")
+
+    code, printed = _run_main_gate([slow, allow])
+    special = _special_of(printed)
+    cases.append((
+        "one gate timeout is retried and the allow that follows is honoured",
+        _verdict(
+            special is not None and special.get("permissionDecision") == "allow",
+            f"{code!r} {printed!r}",
+        ),
+    ))
+
+    code, printed = _run_main_gate([slow, urllib.error.URLError(slow), allow])
+    reason = json.loads(printed).get("reason", "") if printed else ""
+    cases.append((
+        "a gate that times out twice says transient and repeat the same call, not a refusal",
+        _verdict(
+            "transient" in reason and "repeat the same call" in reason
+            and "failing closed" not in reason,
+            f"{code!r} {printed!r}",
+        ),
+    ))
+
+    code, printed = _run_main_gate([OSError("connection refused"), allow])
+    reason = json.loads(printed).get("reason", "") if printed else ""
+    cases.append((
+        "a refused connection is still reported as unreachable, with no retry",
+        _verdict("failing closed" in reason, f"{code!r} {printed!r}"),
+    ))
+
+    code, printed = _run_interactive(
+        tempfile.gettempdir(),
+        {"session_id": "s", "tool_name": "Bash",
+         "tool_input": {"command": "git merge --no-ff feat/x"}, "cwd": "/work/repo"},
+        socket.timeout("timed out"),
+    )
+    cases.append((
+        "a session-git timeout is transient, is not retried and does not call the request lost",
+        _verdict(
+            "transient" in printed and "may already be in the queue" in printed
+            and "failing closed" not in printed,
+            f"{code!r} {printed!r}",
+        ),
+    ))
+    return cases
+
+
 def run_rewrite_cases():
     """A run's allow forwards the daemon's `updated_input` as `updatedInput`; nothing else does."""
     cases = []
@@ -1474,6 +1559,29 @@ def session_start_cases():
         "SessionStart fails open when the daemon is unreachable",
         "" if code == 0 and printed == "" else f"exit {code!r}, printed {printed!r}",
     ))
+
+    # A run's key is refused by `/hooks/bundle`, so a governed run must not make the call at all.
+    calls = []
+
+    def run_urlopen(request, timeout=None):
+        calls.append(request.full_url)
+        return reply
+
+    captured = io.StringIO()
+    code = "no exit"
+    with mock.patch.dict(os.environ, {"NUCLEOS_RUN_ID": "7"}):
+        with mock.patch.object(hook, "read_control_token", return_value=("tok", None)) as token:
+            with mock.patch.object(hook.urllib.request, "urlopen", side_effect=run_urlopen):
+                with mock.patch("sys.stdout", captured):
+                    try:
+                        hook.bundle_hooks(payload)
+                    except SystemExit as exit_:
+                        code = exit_.code
+    cases.append((
+        "bundle_hooks in a governed run (NUCLEOS_RUN_ID) skips the daemon call and fails open",
+        "" if code == 0 and not calls and not token.called and captured.getvalue() == ""
+        else f"exit {code!r}, calls {calls!r}, token read {token.called!r}, printed {captured.getvalue()!r}",
+    ))
     return cases
 
 
@@ -1695,7 +1803,7 @@ def claims_prompt_cases():
 
     with tempfile.TemporaryDirectory() as tmp:
         code, printed, _ = _run_claims_main(tmp, prompt, [answer, bundle_none])
-        good = code == 0 and incident in printed and "task_claim" in printed
+        good = code == 0 and incident in printed and hook.TICKET_HEADERS["master-red"] in printed
         cases.append(("a prompt lists the live incidents even when no workflow bundle has a hook", "" if good else f"{code!r} {printed!r}"))
 
         code, printed, _ = _run_claims_main(tmp, prompt, [answer, bundle_none])
@@ -2090,7 +2198,7 @@ def agent_identity_cases():
                             pass
         first = seen[0] if seen else {}
         good = (first.get("agent_id"), first.get("agent_type")) == (extra.get("agent_id"), extra.get("agent_type"))
-        good = good and (bool(extra) or set(first) == {"run_id", "tool_name", "tool_input"})
+        good = good and (bool(extra) or set(first) == {"run_id", "engine", "tool_name", "tool_input", "cwd", "session_id"})
         cases.append((f"agent ids, run_decision_{label}_ids", "" if good else repr(seen)))
 
     # D12: markers of a subagent without a usable agent_id are never read as the root.
@@ -2181,9 +2289,11 @@ def main() -> int:
         + verify_hint_cases()
         + run_rewrite_cases()
         + run_unavailable_cases()
+        + run_timeout_cases()
         + run_ask_wait_cases()
         + admit_cases()
         + one_source_cases()
+        + sandbox_account_cases()
         + session_start_cases()
         + claims_exchange_cases()
         + claims_tool_call_cases()

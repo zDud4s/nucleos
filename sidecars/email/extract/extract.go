@@ -26,9 +26,8 @@ import (
 // making the delivery payload enormous before the núcleo ever sees it.
 const MaxBodyBytes = 32 * 1024
 
-// HeadersOfInterest are the ones the núcleo's noise gate reads (spec §4.2). Only these are
-// forwarded: the rest of a message's headers are not the sidecar's to relay, and a smaller payload
-// is a smaller surface.
+// HeadersOfInterest are the ones the núcleo's noise gate reads. Only these are forwarded: a smaller
+// payload is a smaller surface.
 var HeadersOfInterest = []string{"list-unsubscribe", "precedence", "auto-submitted"}
 
 var tagPattern = regexp.MustCompile(`(?s)<[^>]*>`)
@@ -37,7 +36,7 @@ var tagPattern = regexp.MustCompile(`(?s)<[^>]*>`)
 //
 // `internalDate` is the server's IMAP INTERNALDATE and is used as `received_at` — deliberately NOT
 // the `Date:` header, which the sender writes and could therefore use to govern the núcleo's
-// backfill cutoff and retention with a value of their choosing (spec §3.3).
+// backfill cutoff and retention with a value of their choosing.
 func Message(raw []byte, uid uint32, internalDate time.Time) (daemon.Message, error) {
 	parsed, err := mail.ReadMessage(strings.NewReader(string(raw)))
 	if err != nil {
@@ -72,14 +71,10 @@ func Message(raw []byte, uid uint32, internalDate time.Time) (daemon.Message, er
 
 // SentMessage builds one delivery record for a message the USER wrote.
 //
-// The sent folder is read for a different reason than the inbox: there, the interesting party is
-// the sender; here it is the recipient, because writing to someone is what makes them a known
-// correspondent. Recipients are therefore forwarded only from this path — an inbox message's
-// `To:` line names people the user did not choose to tell us about, and the núcleo discards it
-// anyway. The núcleo also discards an outbound body and stores no record of an outbound attachment,
-// so putting either on the wire would move the user's own content across a process boundary only to
-// be dropped. Not sending it is the smaller surface, and the threat model need not explain why
-// sending it is harmless.
+// Here the interesting party is the recipient, because writing to someone makes them a known
+// correspondent. Recipients are forwarded only from this path: an inbox `To:` line names people the
+// user did not choose to tell us about. The núcleo discards an outbound body and stores no outbound
+// attachment, so neither goes on the wire (the smaller surface).
 func SentMessage(raw []byte, uid uint32, internalDate time.Time) (daemon.Message, error) {
 	message, err := Message(raw, uid, internalDate)
 	if err != nil {
@@ -170,10 +165,9 @@ type collector struct {
 	plain       string
 	htmlPart    string
 	attachments []daemon.Attachment
-	// want is `wantNone` for the ordinary describe-only walk, `wantEvery` to keep everything, or a
-	// single position. All three readings share ONE walk so the position that addresses an
-	// attachment is derived the same way in each — a second traversal with its own idea of ordering
-	// is how a description and its content start pointing at different files.
+	// want is `wantNone` for the describe-only walk, `wantEvery` to keep everything, or a single
+	// position. All three share ONE walk so an attachment's position is derived the same way in
+	// each; a second traversal could make a description and its content point at different files.
 	want     int
 	contents map[int][]byte
 	// corrupt marks the positions whose content failed to decode; their `contents` entry is empty.
@@ -184,12 +178,9 @@ type collector struct {
 // attachment. The HTML fallback is deliberately naive: this text is triage input, not a rendering,
 // and a real HTML parser would be a dependency earning nothing.
 //
-// It DESCENDS the MIME tree, and that is not a refinement — it is the difference between reading a
-// message and not. Gmail wraps any message carrying an attachment in a `multipart/mixed` whose
-// first part is the `multipart/alternative` that holds the actual text, and does the same with
-// `multipart/related` for inline images. A walk that reads only the top level finds no `text/*`
-// there at all and returns nothing: in the first real mailbox this pillar ever read, a third of
-// the messages arrived with an empty body and were triaged on subject and sender alone.
+// It DESCENDS the MIME tree: Gmail wraps a message with an attachment in a `multipart/mixed` whose
+// first part is the `multipart/alternative` holding the text (and `multipart/related` for inline
+// images), so a top-level-only walk finds no `text/*` and returns an empty body.
 func bodyAndAttachments(msg *mail.Message) (string, []daemon.Attachment) {
 	mediaType, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
 	if err != nil {
@@ -216,9 +207,7 @@ func bodyAndAttachments(msg *mail.Message) (string, []daemon.Attachment) {
 // Attachment returns one attachment's description and its bytes, addressed by the same position
 // the stored description carries.
 //
-// The message is re-read from the mailbox rather than kept: an attachment is a stranger's file, and
-// the one place it is guaranteed to already exist is the mailbox it arrived in. Nothing is written
-// to disk on the way through.
+// The message is re-read from the mailbox rather than kept; nothing is written to disk.
 func Attachment(raw []byte, position int) (daemon.Attachment, []byte, error) {
 	parsed, err := mail.ReadMessage(strings.NewReader(string(raw)))
 	if err != nil {
@@ -246,10 +235,8 @@ func Attachment(raw []byte, position int) (daemon.Attachment, []byte, error) {
 
 // AllAttachments returns every attachment in one pass, described and with its bytes.
 //
-// The reason this exists rather than a loop over `Attachment` is arithmetic: each call fetches the
-// WHOLE message from IMAP, so eight attachments meant eight downloads of the same eight files, and
-// eight TLS handshakes. Reading them together is one fetch, and the total is bounded anyway — every
-// attachment in a message weighs less than the message.
+// It exists because each `Attachment` call fetches the WHOLE message from IMAP; reading them
+// together is one fetch.
 //
 // An attachment past MaxAttachmentBytes comes back with its true `SizeBytes` and only the first
 // MaxAttachmentBytes of content, so `SizeBytes > len(content)` marks the truncation for the caller.
@@ -281,10 +268,9 @@ func AllAttachments(raw []byte) ([]daemon.Attachment, map[int][]byte, error) {
 // readDecoded reads a part's real content, undoing base64 where multipart does not, and stops at
 // MaxAttachmentBytes so one hostile part cannot be answered with unbounded memory.
 //
-// `size` is the part's TRUE decoded size: past the cap the rest is counted and discarded rather than
-// kept, so a truncated read shows itself as `size > len(content)` instead of passing for a whole
-// file. A read that fails — base64 that stops decoding halfway — returns the error and no bytes: the
-// bytes before the failure would carry a size matching their length, and so pass for the whole file.
+// `size` is the part's TRUE decoded size: past the cap the rest is counted and discarded, so a
+// truncated read shows as `size > len(content)`. A failed read (base64 stopping halfway) returns the
+// error and no bytes, since the partial bytes would pass for the whole file.
 func readDecoded(part *multipart.Part) (content []byte, size int64, err error) {
 	var reader io.Reader = part
 	if strings.EqualFold(part.Header.Get("Content-Transfer-Encoding"), "base64") {
@@ -387,10 +373,8 @@ func attachmentName(dispParams, typeParams map[string]string) string {
 	return ""
 }
 
-// partSize reports the DECODED size, which is the number a person recognises from their own file
-// system. `multipart` decodes quoted-printable transparently and hides the header when it does,
-// but leaves base64 alone — and base64 is 4/3 of the real thing, so reporting it raw would
-// overstate the size of essentially every attachment Gmail sends.
+// partSize reports the DECODED size. `multipart` decodes quoted-printable but leaves base64 alone,
+// and base64 is 4/3 of the real size.
 func partSize(part *multipart.Part) int64 {
 	var reader io.Reader = part
 	if strings.EqualFold(part.Header.Get("Content-Transfer-Encoding"), "base64") {
@@ -402,11 +386,9 @@ func partSize(part *multipart.Part) int64 {
 
 // StripHTML reduces markup to the text a triage prompt needs.
 //
-// Decoding is a SINGLE pass, which sequential `strings.ReplaceAll` calls are not: replacing
-// `&amp;` before `&lt;` decodes `&amp;lt;` twice and yields `<`, so a sender could smuggle markup
-// past the tag pass above (which runs first, and sees no tag in `&amp;lt;`) by encoding it twice.
-// `html.UnescapeString` resolves each entity once and covers the numeric forms the hand-rolled list
-// missed. `&nbsp;` becomes U+00A0, which `strings.Fields` counts as space, so it still collapses.
+// Decoding is a SINGLE pass: sequential `strings.ReplaceAll` calls would decode `&amp;lt;` twice to
+// `<`, letting a sender smuggle markup past the tag pass. `&nbsp;` becomes U+00A0, which
+// `strings.Fields` counts as space, so it still collapses.
 func StripHTML(markup string) string {
 	text := tagPattern.ReplaceAllString(markup, " ")
 	text = html.UnescapeString(text)

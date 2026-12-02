@@ -12,7 +12,10 @@ use crate::governance::budget::{parse_run_timestamp, unmeasured_usd};
 /// One finished run, as the analytics reads it.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct RunRow {
+    /// The run's id on the machine that ran it: only meaningful together with `machine_id`.
     pub id: i64,
+    /// The machine that ran it: this one, or a node whose run the central replicated.
+    pub machine_id: String,
     pub project_id: Option<String>,
     pub mode: String,
     pub session_id: Option<String>,
@@ -30,17 +33,17 @@ pub struct RunRow {
 }
 
 impl RunRow {
-    /// The UTC day this run lands on: the day it COMPLETED (spec §4.2).
+    /// The UTC day this run lands on: the day it COMPLETED.
     pub fn day(&self) -> &str {
         day_of(&self.completed_at)
     }
 
     /// `session_id`, or the run's own key: a run with no session is its own session, the rule
-    /// `session_totals` uses.
+    /// `session_totals` uses. Run ids repeat across machines, so the key names the machine too.
     pub fn session_key(&self) -> String {
         self.session_id
             .clone()
-            .unwrap_or_else(|| format!("run:{}", self.id))
+            .unwrap_or_else(|| format!("run:{}:{}", self.machine_id, self.id))
     }
 
     /// Measured means the three counts the efficiency baseline needs are all present
@@ -57,7 +60,9 @@ pub fn day_of(timestamp: &str) -> &str {
     timestamp.get(..10).unwrap_or(timestamp)
 }
 
-/// Every run that completed in `[from, to)`, for one project or for all.
+/// Every run that completed in `[from, to)`, for one project or for all, on every machine or on
+/// the one `machine` names (an unknown id answers nothing). Replicated runs of the nodes are read
+/// through `unified_runs` (migration 0324); with no replicas that is exactly `runs`.
 ///
 /// `from`/`to` are `YYYY-MM-DD` day bounds: a day string sorts before every timestamp of that day
 /// and after every timestamp of the day before, so the comparison is exact whatever offset spelling
@@ -67,26 +72,33 @@ pub async fn finished_runs(
     project: Option<&str>,
     from: &str,
     to: &str,
+    machine: Option<&str>,
 ) -> sqlx::Result<Vec<RunRow>> {
     sqlx::query_as::<_, RunRow>(
-        "SELECT id, project_id, mode, session_id, created_at, completed_at, cost_usd,
+        "SELECT CAST(source_id AS INTEGER) AS id,
+                COALESCE(machine_id, (SELECT value FROM schema_meta WHERE key = 'machine.id'), '')
+                    AS machine_id,
+                project_id, mode, session_id, created_at, completed_at, cost_usd,
                 input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, gate_status,
                 model_watch, model_requested_at
-           FROM runs
+           FROM unified_runs
           WHERE completed_at IS NOT NULL AND completed_at >= ?1 AND completed_at < ?2
             AND (?3 IS NULL OR project_id = ?3)
             AND imported_at IS NULL
-          ORDER BY completed_at, id",
+            AND (?4 IS NULL OR COALESCE(machine_id,
+                    (SELECT value FROM schema_meta WHERE key = 'machine.id'), '') = ?4)
+          ORDER BY completed_at, id, 2",
     )
     .bind(from)
     .bind(to)
     .bind(project)
+    .bind(machine)
     .fetch_all(pool)
     .await
 }
 
 /// One run with what it cost: its reported cost, or — when it reported none — the time
-/// approximation the spend ceiling uses, marked so the page can show it apart (spec §4.4).
+/// approximation the spend ceiling uses, marked so the page can show it apart.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Priced<'a> {
     pub row: &'a RunRow,
@@ -192,6 +204,8 @@ pub fn top_sessions(priced: &[Priced<'_>], window: Window, limit: usize) -> Vec<
         let row = run.row;
         let session = sessions.entry(row.session_key()).or_insert_with(|| TopRun {
             run_id: row.id,
+            machine_id: row.machine_id.clone(),
+            local: true,
             project_id: row.project_id.clone(),
             mode: row.mode.clone(),
             completed_at: row.completed_at.clone(),
@@ -204,6 +218,7 @@ pub fn top_sessions(priced: &[Priced<'_>], window: Window, limit: usize) -> Vec<
             (row.completed_at.as_str(), row.id) > (session.completed_at.as_str(), session.run_id);
         if later {
             session.run_id = row.id;
+            session.machine_id = row.machine_id.clone();
             session.project_id = row.project_id.clone();
             session.mode = row.mode.clone();
             session.completed_at = row.completed_at.clone();
@@ -239,6 +254,7 @@ mod tests {
         };
         RunRow {
             id,
+            machine_id: "m".into(),
             project_id: Some("alpha".into()),
             mode: "worktree".into(),
             session_id: session.map(str::to_owned),
@@ -297,8 +313,8 @@ mod tests {
         assert_eq!(s1.last_run_id, 2);
         // Crossed midnight: counted once, on the day of its last run.
         assert_eq!(day_of(&s1.completed_at), "2026-10-02");
-        assert!(sessions.iter().any(|s| s.session_key == "run:3"));
-        assert!(sessions.iter().any(|s| s.session_key == "run:4"));
+        assert!(sessions.iter().any(|s| s.session_key == "run:m:3"));
+        assert!(sessions.iter().any(|s| s.session_key == "run:m:4"));
     }
 
     /// The four-column grouping is a sibling of `session_totals`, not a second opinion: on the
@@ -420,7 +436,7 @@ mod tests {
             .format("%Y-%m-%d")
             .to_string();
         assert_eq!(
-            finished_runs(&origin, None, &from, &to)
+            finished_runs(&origin, None, &from, &to, None)
                 .await
                 .unwrap()
                 .len(),
@@ -437,7 +453,9 @@ mod tests {
         transfer_package::import(&destination, &package, Path::new("unused"))
             .await
             .unwrap();
-        let finished = finished_runs(&destination, None, &from, &to).await.unwrap();
+        let finished = finished_runs(&destination, None, &from, &to, None)
+            .await
+            .unwrap();
         assert!(finished.is_empty(), "{finished:?}");
         // The chat's own total keeps what the conversation cost, wherever it was spent.
         let total: f64 = sqlx::query_scalar("SELECT SUM(cost_usd) FROM runs WHERE chat_id = 'c1'")

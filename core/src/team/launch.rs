@@ -165,8 +165,7 @@ pub(super) async fn launch_director(
     }
 
     // The marker is written BEFORE the spawn and cleared by the ingestion, which is what makes it a
-    // marker and not a derived condition — the lesson migration 0051 bought, where a derived
-    // `replanning` cost one wasted node per round.
+    // marker and not a derived condition (a derived `replanning` costs one wasted node per round).
     sqlx::query(
         "UPDATE team_runs SET director_node = ?, director_run_id = ?, updated_at = ? WHERE id = ?",
     )
@@ -204,7 +203,7 @@ pub(super) async fn launch_specialist(
         .bind(&run.team_id)
         .fetch_one(&state.pool)
         .await?;
-    let mut prompt = specialist_prompt(state, run, &team, item).await;
+    let (mut prompt, area_ids) = specialist_prompt_with_area(state, run, &team, item).await;
 
     // Read BEFORE the run is opened and stamped AFTER, and never both in one breath. A read taken
     // and claimed together looks identical from here right up until this launch fails — and a
@@ -217,6 +216,10 @@ pub(super) async fn launch_specialist(
     }
 
     let (run_id, session_id) = open_run(state, &run.id, &prompt, !waiting.is_empty()).await?;
+    // After the run exists, like the notes below: rows shown to a node that never started are not shown.
+    if let Err(error) = crate::area::block::record_shown(&state.pool, run_id, &area_ids).await {
+        tracing::warn!(run_id, %error, "could not record the area principles shown to a specialist");
+    }
 
     let ids: Vec<i64> = waiting.iter().map(|note| note.id).collect();
     if let Err(error) = crate::team_notes::mark_delivered(&state.pool, &ids, run_id).await {
@@ -245,10 +248,9 @@ pub(super) async fn launch_specialist(
 /// Resolves and records what one team node is given: the knowledge block, the tools and the trace
 /// of what it was shown. Returns the run's tools and the block to append to its prompt.
 ///
-/// Spec 2026-10-08 section 6: a department agent reads the machine's knowledge, its team's and its
-/// own, and no project's. The block is appended to the prompt because `state.runner` may be Codex.
-/// Since R3 a team agent leaves a trace of what it was shown (this supersedes D15 for
-/// departments), so a later outcome can credit the rows that were in front of it.
+/// A department agent reads the machine's knowledge, its team's and its own, and no project's. The
+/// block is appended to the prompt because `state.runner` may be Codex. A team agent leaves a trace
+/// of what it was shown, so a later outcome can credit the rows that were in front of it.
 ///
 /// Shared by both engines, and that is the point: the local loop's `LocalToolBox` is derived from
 /// the same `run_loadout` row the Claude path's Team box is served from, so the two cannot disagree
@@ -266,6 +268,8 @@ async fn resolve_node_loadout(
         &crate::loadout::LoadoutInput {
             agent: Some(&agent.id),
             team: Some(&run.team_id),
+            // The area block is rendered by `area::block`, not by the generic brief.
+            area: None,
             project: None,
             job: None,
             task_text: prompt,
@@ -323,13 +327,13 @@ pub(super) async fn spawn_agent(
     let with_tools = agent.tool_policy() == "mcp_only";
     let pool = state.pool.clone();
 
-    // Spec 2026-10-08 section 6: see `resolve_node_loadout`. Resolved before the engine is known,
+    // See `resolve_node_loadout`. Resolved before the engine is known,
     // because the engine decides how the prompt is run and never what the node is shown, so every
     // engine holds the same tools.
     let (run_tools, block) =
         resolve_node_loadout(state, run, agent, run_id, with_tools, &prompt).await;
 
-    // Spec 2026-10-20 sections 6 and 8: the effective engine launches. `resolve_agent_launch` reads
+    // The effective engine launches. `resolve_agent_launch` reads
     // the pin from the agent's own row (a team pins nothing of its own) and, with none, says which
     // runners the router may choose from; it does no HTTP.
     let launch = match crate::agents::launch::resolve_agent_launch(
@@ -338,6 +342,7 @@ pub(super) async fn spawn_agent(
         crate::agents::launch::Pins::default(),
         &prompt,
         &block,
+        None,
         None,
     )
     .await
@@ -466,6 +471,7 @@ pub(super) async fn spawn_agent(
     };
 
     let mcp_team_run = mcp_guard.as_ref().map(|_| run_id);
+    let seat_dir = crate::sandbox::empty_dir::empty_run_dir("team", &run.id);
     // A closure, because the same request is built twice when an answer fails its output shape:
     // `RunRequest` owns channel ends and is not `Clone`.
     let build =
@@ -478,9 +484,9 @@ pub(super) async fn spawn_agent(
             prompt,
             // The RUN's own key, never `state.token`. `auth::TEAM_ROUTES` is what it reaches.
             env: crate::execution::runs::run_env(&token, run_id, None, capacity),
-            // No working directory, exactly as a council seat has none — which is also why the
-            // `PreToolUse` hook may never fire and why the route table has to hold alone.
-            cwd: None,
+            // An empty folder of the run's own: no project, so the `PreToolUse` hook may never fire
+            // and the route table has to hold alone, but never the daemon's checkout either.
+            cwd: seat_dir.clone(),
             permission: crate::execution::runner::Permission::Default,
             resume_session_id: None,
             mcp_config: mcp_config.clone(),
@@ -514,6 +520,7 @@ pub(super) async fn spawn_agent(
             agents: Vec::new(),
             append_system_prompt: None,
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             // The loadout's effective set: the box's base plus what the owner approved for this agent
@@ -523,7 +530,7 @@ pub(super) async fn spawn_agent(
         };
 
     // The model the row pins, else the one the agent names beside no engine (which the router may
-    // still replace under `apply`). Spec 2026-10-20 section 6: a model alone pins no engine.
+    // still replace under `apply`). A model alone pins no engine.
     let pinned_model = launch
         .pin
         .as_ref()
@@ -620,7 +627,7 @@ pub(super) async fn spawn_agent(
             )
         };
         let mut outcome = run_once(request).await;
-        // Spec 2026-10-20 section 7: a package agent's answer that does not fit its output shape is
+        // A package agent's answer that does not fit its output shape is
         // asked for ONCE more, on the same engine and model, with the validator's report appended.
         let mut unshaped = None;
         if let Some(shape) = &shape
@@ -791,8 +798,7 @@ struct Seat {
     router: Option<std::sync::Arc<crate::models::route_advice::Router>>,
 }
 
-/// Spec 2026-10-20 section 8: the effective engine launches, where a `codex` member used to run on
-/// the daemon's own runner. A pinned engine is used as pinned; with none, the router chooses among
+/// The effective engine launches (a `codex` member must not run on the daemon's own runner). A pinned engine is used as pinned; with none, the router chooses among
 /// `runners`. Without a router there is nothing to choose with and the daemon's runner launches, as
 /// it always did. May rewrite `request.model` and `request.effort` (see the two seat routers).
 async fn pick_seat(
@@ -916,11 +922,8 @@ async fn stop_if_the_run_ended(state: &AppState, team_run_id: &str, run_id: i64)
 /// an invented list would be an answer, and a false one.
 ///
 /// Separate from the branch that calls it because what it does with a turn is the part that can
-/// be wrong, independently of who answered. This used to say the surrounding task could not be
-/// exercised at all without a live Ollama, and that was true for exactly as long as the local
-/// path built its own `OllamaChat` against `OLLAMA_BASE_URL`: it asks the factory now, so a test
-/// can hand it a chat pointed anywhere and `a_local_team_member_is_served_by_the_configured_engine`
-/// does.
+/// be wrong, independently of who answered. It asks the chat factory, so a test can hand it a chat
+/// pointed anywhere (`a_local_team_member_is_served_by_the_configured_engine`).
 pub(super) async fn record_local_turn(
     pool: &sqlx::SqlitePool,
     run_id: i64,

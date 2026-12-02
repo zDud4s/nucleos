@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useAcceptLayers, useSetLayer, type Layering, type ProjectMap } from "../data/project-map";
 import { buildBands, isolate, ladder, maxLayer, type Band, type LayerBlock } from "./layers-model";
 import { DAEMON_NAME } from "../copy";
-import { Button, Select } from "../ui";
+import { Button, Panel, Select } from "../ui";
 
 /**
  * The modules stacked by layer, highest first: what may import what, and which imports break it.
@@ -15,7 +15,7 @@ import { Button, Select } from "../ui";
 export function AtlasLayers({ projectId, data }: { projectId: string; data: ProjectMap }) {
   const layering = data.layers;
   if (layering === undefined) {
-    return <p className="text-sm text-text-muted">This {DAEMON_NAME} does not report layers.</p>;
+    return <p className="ws-map-quiet">This {DAEMON_NAME} does not report layers.</p>;
   }
   return <Stack projectId={projectId} data={data} layering={layering} />;
 }
@@ -54,78 +54,96 @@ function Stack({
           .find((b) => b.layer === chosen.layer && b.key === chosen.key);
 
   return (
-    <div className="ws-layers">
-      <p className="m-0 text-sm text-text-muted">
-        <span className={upward > 0 ? "ws-layer-up" : undefined}>
-          {upward} upward imports ({upwardNew} new)
-        </span>
-        {upwardNew > 0 ? (
-          <button
-            type="button"
-            className="ml-2"
-            disabled={accept.isPending}
-            onClick={() => accept.mutate()}
-          >
-            Accept today&apos;s graph
-          </button>
-        ) : null}
-      </p>
-
-      {upward === 0 ? null : <LayerLines bands={bands} layering={layering} />}
-
-      {shown.map((band) => (
-        <section key={band.layer} className="ws-layer-band">
-          <button
-            type="button"
-            aria-pressed={isolated === band.layer}
-            onClick={() => setIsolated(isolated === band.layer ? null : band.layer)}
-          >
-            {`Layer ${band.layer} · ${band.files} files · ↑${band.upward}`}
-          </button>
-          <div className="flex flex-wrap gap-2">
-            {band.blocks.map((b) => (
-              <button
-                key={b.key}
-                type="button"
-                className="ws-layer-block"
-                aria-pressed={chosen?.layer === b.layer && chosen.key === b.key}
-                onClick={() =>
-                  setChosen(
-                    chosen?.layer === b.layer && chosen.key === b.key
-                      ? null
-                      : { layer: b.layer, key: b.key },
-                  )
-                }
-              >
-                <span>{b.label}</span>
-                <span>{b.files.length}</span>
-                {b.upward > 0 ? <span className="ws-layer-up">{`↑${b.upward}`}</span> : null}
-              </button>
+    <div className="ws-split ws-layers">
+      <div className="ws-split-main">
+        <Panel
+          title="Layers"
+          aside={<span className="ws-figure">{shown.length}</span>}
+        >
+          <div className="ws-map-bands">
+            {shown.map((band) => (
+              <section key={band.layer} className="ws-layer-band">
+                <button
+                  type="button"
+                  aria-pressed={isolated === band.layer}
+                  onClick={() => setIsolated(isolated === band.layer ? null : band.layer)}
+                >
+                  {`Layer ${band.layer} · ${band.files} files · ↑${band.upward}`}
+                </button>
+                <div className="ws-layer-blocks">
+                  {band.blocks.map((b) => (
+                    <button
+                      key={b.key}
+                      type="button"
+                      className="ws-layer-block"
+                      aria-pressed={chosen?.layer === b.layer && chosen.key === b.key}
+                      onClick={() =>
+                        setChosen(
+                          chosen?.layer === b.layer && chosen.key === b.key
+                            ? null
+                            : { layer: b.layer, key: b.key },
+                        )
+                      }
+                    >
+                      <span>{b.label}</span>
+                      <span>{b.files.length}</span>
+                      {b.upward > 0 ? <span className="ws-layer-up">{`↑${b.upward}`}</span> : null}
+                    </button>
+                  ))}
+                </div>
+              </section>
             ))}
           </div>
-        </section>
-      ))}
 
-      {view === null ? null : (
-        <p className="m-0 text-sm text-text-muted">
-          {`In from ${describe(view.into)}; out to ${describe(view.outOf)}.`}
-        </p>
-      )}
+          {view === null ? null : (
+            <p className="ws-map-note">
+              {`In from ${describe(view.into)}; out to ${describe(view.outOf)}.`}
+            </p>
+          )}
+        </Panel>
 
-      {block === undefined ? null : (
-        <BlockFiles projectId={projectId} block={block} layering={layering} />
-      )}
+        {block === undefined ? null : (
+          <Panel title={block.label} aside={<span className="ws-figure">{block.files.length}</span>}>
+            <BlockFiles projectId={projectId} block={block} layering={layering} />
+          </Panel>
+        )}
+      </div>
 
-      {upward === 0 ? null : (
-        <ul className="m-0 flex list-none flex-col gap-1 p-0 text-sm">
-          {layering.violations.map((violation) => (
-            <li key={`${violation.from}\0${violation.to}`} className="ws-layer-up">
-              {`${violation.from} → ${violation.to}, ${violation.from_layer} → ${violation.to_layer}`}
-              {violation.new ? " · new" : ""}
-            </li>
-          ))}
-        </ul>
-      )}
+      <div className="ws-split-side">
+        <Panel
+          title="Upward imports"
+          aside={
+            upwardNew > 0 ? (
+              <Button disabled={accept.isPending} onClick={() => accept.mutate()}>
+                Accept today&apos;s graph
+              </Button>
+            ) : undefined
+          }
+        >
+          <p className="ws-map-note">
+            <span className={upward > 0 ? "ws-layer-up" : undefined}>
+              {upward} upward imports ({upwardNew} new)
+            </span>
+          </p>
+
+          {upward === 0 ? null : (
+            <div className="ws-map-ground">
+              <LayerLines bands={bands} layering={layering} />
+            </div>
+          )}
+
+          {upward === 0 ? null : (
+            <ul className="ws-list">
+              {layering.violations.map((violation) => (
+                <li key={`${violation.from}\0${violation.to}`} className="ws-li ws-layer-up">
+                  {`${violation.from} → ${violation.to}, ${violation.from_layer} → ${violation.to_layer}`}
+                  {violation.new ? " · new" : ""}
+                </li>
+              ))}
+            </ul>
+          )}
+        </Panel>
+      </div>
     </div>
   );
 }
@@ -201,10 +219,10 @@ function BlockFiles({
   const setLayer = useSetLayer(projectId);
   const choices = Array.from({ length: maxLayer(layering) + 2 }, (_, layer) => layer);
   return (
-    <ul className="m-0 flex list-none flex-col gap-1 p-0 text-sm">
+    <ul className="ws-list">
       {block.files.map((path) => (
-        <li key={path} className="flex items-center gap-2">
-          <span>{path}</span>
+        <li key={path} className="ws-li">
+          <span className="ws-li-name ws-mono">{path}</span>
           <Select
             density="sm"
             aria-label={`Layer of ${path}`}
@@ -223,7 +241,7 @@ function BlockFiles({
               disabled={setLayer.isPending}
               onClick={() => setLayer.mutate({ path, layer: null })}
             >
-              reset
+              Reset
             </Button>
           ) : null}
         </li>

@@ -4,29 +4,26 @@ use super::*;
 
 /// How often the advice looks to see whether the council has settled.
 ///
-/// Fifteen seconds against a deliberation measured in minutes: the poll costs one indexed lookup by
-/// primary key, and the alternative — a channel the council signals — would mean `council.rs`
-/// knowing that proposals exist, which is a dependency in the wrong direction for a feature that is
-/// best-effort by design.
+/// Polling is one indexed lookup by primary key; a channel the council signals would make
+/// `council.rs` know that proposals exist, a dependency in the wrong direction for a best-effort
+/// feature.
 pub(super) const PROPOSAL_ADVICE_POLL: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How long the advice waits before giving up on a council.
 ///
 /// Longer than any roster's `timeout_seconds` may be (`MAX_COUNCIL_TIMEOUT_SECONDS` is an hour, per
 /// SEAT, and a council runs its seats in parallel), so this is a backstop against a driver that
-/// died rather than a second clock racing the first one. `council::reconcile` settles an abandoned
-/// council at the next daemon startup, so the usual end of a stuck council is a terminal status
-/// arriving late, not this ceiling — but a daemon that never restarts would otherwise leave this
-/// task alive for the process's whole life.
+/// died rather than a second clock. `council::reconcile` settles an abandoned council at the next
+/// daemon startup; without this ceiling a daemon that never restarts would keep the task alive for
+/// the process's whole life.
 pub(super) const PROPOSAL_ADVICE_CEILING: std::time::Duration =
     std::time::Duration::from_secs(2 * 60 * 60);
 
 /// The question the council is asked about a refused action.
 ///
-/// Deliberately phrased as "what should the person weigh", not "should this be allowed". The
-/// council is not the arbiter here and must not be invited to behave like one — `.ai/decisions.md`
-/// fixed that the arbiter of an ambiguity is the human, and a synthesis written as a verdict is one
-/// a tired person approves without reading.
+/// Deliberately phrased as "what should the person weigh", not "should this be allowed": the
+/// arbiter of an ambiguity is the human, and a synthesis written as a verdict is one a tired
+/// person approves without reading.
 ///
 /// The tool input is the agent's own text and goes to every seat and to the chairman, so it is
 /// treated exactly as the judge treats it (`judge::render_state`): through `redact_for_judge`, so a
@@ -53,15 +50,13 @@ pub(super) fn proposal_advice_question(tool_name: &str, reason: &str, tool_input
 /// Puts a council behind a proposal, so the person deciding it has an opinion to read.
 ///
 /// **A NOTE, never a verdict.** `proposals::note` writes a `proposal_events` row whose `from_status`
-/// and `to_status` are both the status the proposal already has — it decides nothing, and it exists
-/// for exactly this. `transition` is not called here and must not be: `.ai/decisions.md` records
-/// that the arbiter of an ambiguity is the human and that the council gates nothing, so a council
-/// approving its own advice would contradict a standing decision rather than extend a feature.
+/// and `to_status` are both the status the proposal already has — it decides nothing. `transition`
+/// must not be called here: the arbiter is the human and the council gates nothing.
 ///
-/// **Best-effort, exactly like `record_refused_action` beside it.** Detached into its own task and
+/// **Best-effort, like `record_refused_action` beside it.** Detached into its own task and
 /// returning nothing: the proposal is already written and the run is already parked by the time
-/// this starts, and failing to advise must not change what happens to either. Off unless the owner
-/// asked — `advises_proposals` is false with no roster, which is the shipped state.
+/// this starts, and failing to advise must not change what happens to either. Off unless a roster
+/// is configured (`advises_proposals`).
 pub(super) fn advise_on_proposal(
     state: &AppState,
     proposal_id: i64,
@@ -102,14 +97,11 @@ pub(super) fn advise_on_proposal(
 
 /// Waits for one council to settle and writes its synthesis onto a proposal as a note.
 ///
-/// The clock is a parameter rather than the constants above, so the tests can walk both endings —
-/// a council that answers and one that never does — without spending the real ceiling on the second
-/// one.
+/// The clock is a parameter so the tests can walk both endings without spending the real ceiling.
 ///
-/// Every ending except "settled with a synthesis" leaves the proposal untouched: a council that
-/// errored, one that was cancelled, one whose row vanished, one whose chairman left no transcript,
-/// and one that outran the ceiling. The proposal is a thing a person will decide either way, and a
-/// note saying the council failed would be a line of noise in the one place attention is scarce.
+/// Every ending except "settled with a synthesis" (an error, a cancel, a vanished row, no chairman
+/// transcript, the ceiling) leaves the proposal untouched: a person decides it either way, and a
+/// note that the council failed would be noise where attention is scarce.
 pub(super) async fn note_the_council_on(
     state: &AppState,
     proposal_id: i64,

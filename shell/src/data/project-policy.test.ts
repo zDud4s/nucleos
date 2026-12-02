@@ -20,6 +20,8 @@ import {
   useForgetGithubOp,
   useForgetLandTarget,
   useForgetShellRule,
+  gitOpName,
+  type GitOpEntry,
   useProjectGitOps,
   useProjectGithubOps,
   useProjectLandTargets,
@@ -127,6 +129,7 @@ function fakeDaemon(project = "alpha") {
   const rules = new Map<string, ShellRule>();
   const ops = new Set<string>();
   const gitOps = new Set<string>();
+  const restrictedGitOps: GitOpEntry[] = [];
   const targets = new Set<string>();
   /*
     Where a landing goes with no argument. `declared`, from `autopilot_state.integration_branch` —
@@ -222,7 +225,7 @@ function fakeDaemon(project = "alpha") {
     }
 
     if (table === "git-ops") {
-      if (method === "GET") return [...gitOps].sort();
+      if (method === "GET") return [...[...gitOps].sort(), ...restrictedGitOps];
       const opKind = String(body?.op_kind ?? "");
       if (method === "POST") {
         if (!GIT_CATALOGUE.some((operation) => operation.kind === opKind)) {
@@ -279,6 +282,7 @@ function fakeDaemon(project = "alpha") {
     },
     declareOp: (opKind: string) => ops.add(opKind),
     declareGitOp: (opKind: string) => gitOps.add(opKind),
+    declareRestrictedGitOp: (entry: GitOpEntry) => restrictedGitOps.push(entry),
     declareTarget: (branch: string) => targets.add(branch),
     setIntegration: (arm: IntegrationBranch) => {
       integration = arm;
@@ -366,6 +370,16 @@ describe("the three reads", () => {
     expect(result.current.data).toEqual(["merge", "push"]);
   });
 
+  it("reads a git op listed with its permission as an object beside the bare names", async () => {
+    fake.declareGitOp("merge");
+    fake.declareRestrictedGitOp({ op_kind: "push", roles: ["reviewer"], max_depth: 1 });
+
+    const { result } = renderHook(() => useProjectGitOps("alpha"), { wrapper: mount() });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(result.current.data?.map(gitOpName)).toEqual(["merge", "push"]);
+  });
+
   /** Empty is a real answer: it means "nowhere but the integration branch", which needs no row. */
   it("reads the land targets, and an empty list is not an absent one", async () => {
     const { result } = renderHook(() => useProjectLandTargets("alpha"), { wrapper: mount() });
@@ -377,12 +391,8 @@ describe("the three reads", () => {
   /**
    * **The default comes from the route that owns landings, and it is not in `targets`.**
    *
-   * The route used to serve the extra targets alone, and the page filled the default in from
-   * `GET /projects/{id}/branches` — `inspect::Branches::integration`, the branch the main checkout
-   * is *parked on*. That field's own doc in the núcleo says the design creating `land.rs` killed
-   * that read *"precisely because a checkout parked on the wrong branch silently redirected every
-   * landing"*, so the page named a branch `--land` refuses while the admissible one appeared
-   * nowhere.
+   * It must not be read from the branch the main checkout is parked on: a checkout parked on the
+   * wrong branch would name a branch `--land` refuses.
    *
    * Kept out of `targets` deliberately: it is admissible with no row, and a caller that found it in
    * the list would offer to close a row that does not exist.
@@ -599,7 +609,7 @@ describe("withdrawing", () => {
   });
 
   /**
-   * **A prefix alone no longer names a rule, and the DELETE body is where that is felt.**
+   * **A prefix alone does not name a rule, and the DELETE body is where that is felt.**
    *
    * The daemon's `WHERE` matches `(project_id, tool, prefix)`. A project may hold `deny migrations`
    * as a command and `deny Edit migrations` as a directory at once, so a withdrawal that left the
@@ -794,13 +804,10 @@ describe("the note a rule carries", () => {
    *
    * `declare_shell_rule` is declarative: `note = excluded.note` overwrites, so a second POST
    * carrying no note writes `NULL` over the justification the rule already had. An editor flipping
-   * a verdict has to send the existing note back — and while the GET served two lists of prefixes
-   * it had nowhere to read that note from. This test used to reach into the fake's table for
-   * exactly that reason.
+   * a verdict has to send the existing note back.
    *
    * So it asks the daemon, and every value it sends back came out of the answer. Make the GET drop
-   * `note` again and there is nothing to resend, which is the failure the old shape made
-   * unobservable.
+   * `note` and there is nothing to resend.
    */
   it("reads a rule's note back and keeps it through a verdict change", async () => {
     fake.declareRule("remove-item", "deny", "nothing here deletes recursively");
@@ -983,10 +990,8 @@ describe("what a project MAY declare", () => {
   /**
    * **The catalogue, and the operations it says NO to.**
    *
-   * `POST /projects/{id}/github-ops` validates against this set, and until the route existed the
-   * only place it reached the shell was inside an `undeclarable_op` refusal — so a picker had to
-   * hardcode the names and drift from the compiled ceilings in silence, or discover them by sending
-   * something invalid.
+   * `POST /projects/{id}/github-ops` validates against this set; a picker must read it from the
+   * route rather than hardcode names that could drift from the compiled ceilings.
    *
    * The `declarable: false` rows are asserted by name because they are the reason the route serves
    * every operation rather than the admitted ones alone. `api_read` is outside `ACTION_CEILING`:
@@ -1048,9 +1053,8 @@ describe("what a project MAY declare", () => {
 describe("a project this daemon has never heard of", () => {
   /**
    * The GETs ask the roster nothing and every write 404s by name, which is the daemon's own
-   * asymmetry. It is worth a test because the two together closed a real hole: a typo'd id used to
-   * answer 204 and then serve the rule back through the GET, so the owner's only feedback loop
-   * confirmed a rule nothing would ever enforce.
+   * asymmetry. A typo'd id must not answer 204 and then serve the rule back through the GET, which
+   * would confirm a rule nothing enforces.
    */
   it("is refused by name on a write, and reads as a project with nothing declared", async () => {
     const { result } = renderHook(

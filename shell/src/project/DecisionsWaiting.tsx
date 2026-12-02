@@ -8,17 +8,14 @@ import { DAEMON_NAME } from "../copy";
 /**
  * The pile nobody has read, and the one gesture that is missing from it.
  *
- * §4: nothing enters the map without the owner's approval, **line by line**. So this surface draws
+ * Nothing enters the map without the owner's approval, **line by line**. So this surface draws
  * the decision itself — the sentence a model pulled out of the document, and the heading it came
- * from — and never a summary of it. A summary would be the thousand-line plan again, only shorter,
- * and the whole product here is that twelve numbered lines are read in two minutes.
+ * from — and never a summary of it.
  *
- * **There is no control that answers more than one line, and its absence is the design.** A button
- * that took the list in one gesture would be precisely the gesture this mode exists to replace: the
- * accepting-without-reading that turns a false sense of confidence into a sense of insecurity the
- * moment somebody notices. There is a test that counts every button on this surface for that
- * reason, and it passes only while the count is two per line — plus the one that shows the rest of
- * the list, which answers nothing.
+ * **There is no control that answers more than one line, and its absence is the design**: a bulk
+ * button would be the accepting-without-reading this mode exists to replace. A test counts every
+ * button on this surface and passes only while the count is two per line, plus the one that shows
+ * the rest of the list, which answers nothing.
  */
 
 export interface DecisionsWaitingProps {
@@ -72,9 +69,11 @@ export function DecisionsWaiting({ projectId }: DecisionsWaitingProps) {
   return (
     <section aria-label="Decisions waiting" className="flex flex-col gap-2">
       <SectionTitle level={2}>Waiting on you</SectionTitle>
-      <p className="m-0 text-sm text-text-muted">
-        {count} {count === 1 ? "line" : "lines"} from the specs, answered one at a time; none is in
-        the map yet.
+      <p
+        className="m-0 text-sm text-text-muted"
+        title="Lines from the specs, answered one at a time. None is in the map yet."
+      >
+        {count} {count === 1 ? "line" : "lines"}
       </p>
 
       <div className="ws-waiting">
@@ -109,7 +108,7 @@ export function DecisionsWaiting({ projectId }: DecisionsWaitingProps) {
 const FIRST = 5;
 
 /**
- * §4.1 in a sentence each, on the tag rather than as a paragraph over the list. The two kinds ask
+ * A sentence per kind, on the tag rather than as a paragraph over the list. The two kinds ask
  * different things later — one reaches you only when it breaks, the other is answerable by nothing
  * but a stamp.
  */
@@ -122,13 +121,11 @@ const KIND_MEANING: Record<string, string> = {
 /**
  * One decision, and the two answers to it.
  *
- * The mutation is per row, the way `Workflows` gives each installed row its own: a refusal belongs
- * to the line it was refused about, and one shared mutation would put the last failure's sentence
- * under whichever row happened to be looking.
+ * The mutation is per row: a refusal belongs to the line it was refused about, and one shared
+ * mutation would put the last failure's sentence under whichever row happened to be looking.
  *
- * Both buttons carry the line's number in their accessible name. Twelve buttons all called
- * "approve" are twelve identical announcements to anybody not looking at the screen, and this is a
- * surface whose entire promise is that you know which line you just answered.
+ * Both buttons carry the line's number in their accessible name, so twelve "approve" buttons are
+ * not twelve identical announcements.
  */
 function Line({ projectId, row, number }: { projectId: string; row: MapDecision; number: number }) {
   const decide = useDecideMapLine(projectId);
@@ -152,7 +149,7 @@ function Line({ projectId, row, number }: { projectId: string; row: MapDecision;
           disabled={decide.isPending}
           onClick={() => decide.mutate({ id: row.id, approved: true })}
         >
-          approve
+          Approve
         </Button>
         {/*
           Beside approve and never smaller than it. A rejected line is not a mistake being cleaned
@@ -164,7 +161,7 @@ function Line({ projectId, row, number }: { projectId: string; row: MapDecision;
           disabled={decide.isPending}
           onClick={() => decide.mutate({ id: row.id, approved: false })}
         >
-          reject
+          Reject
         </Button>
       </div>
 
@@ -192,7 +189,7 @@ function Refused({ error }: { error: unknown }) {
   return (
     <ErrorNote>
       {error.status === 404
-        ? "That line is not yours to answer now: it has been answered already, or it is gone."
+        ? "That line was already answered, or is gone."
         : error.detail}
     </ErrorNote>
   );

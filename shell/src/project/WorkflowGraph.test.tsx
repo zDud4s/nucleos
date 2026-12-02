@@ -93,9 +93,8 @@ function openGraph(overrides: Partial<DaemonState> = {}, props: Partial<Paramete
 
 describe("the workflow canvas", () => {
   /**
-   * The lesson `FleetCanvas` paid for, asserted again because it is invisible until it is a
-   * performance bug. xyflow compares these by reference and rebuilds every node when either
-   * changes; declared inside the component they would be new objects on every render.
+   * xyflow compares these by reference and rebuilds every node when either changes; declared inside
+   * the component they would be new objects on every render.
    */
   it("hands xyflow the same nodeTypes and edgeTypes on every render", async () => {
     const { rendered } = openGraph();
@@ -114,7 +113,7 @@ describe("the workflow canvas", () => {
   });
 
   /**
-   * §6.4: the node says what it is without anybody reading a field. The accessible name carries the
+   * The node says what it is without anybody reading a field. The accessible name carries the
    * same distinction the colour does, which is what keeps the vocabulary readable to somebody who
    * cannot see the colour at all.
    */
@@ -125,8 +124,8 @@ describe("the workflow canvas", () => {
   });
 
   /**
-   * §6.2: a node switched off here stays in the graph, marked. Hiding it would make the picture lie
-   * about what the workflow is — and §12 needs it to stay distinguishable from a node the bundle
+   * A node switched off here stays in the graph, marked. Hiding it would make the picture lie
+   * about what the workflow is — and it has to stay distinguishable from a node the bundle
    * does not have, which cannot be drawn at all.
    */
   it("keeps a node this project switched off in the picture, marked", async () => {
@@ -206,9 +205,8 @@ describe("the workflow canvas", () => {
   });
 
   /**
-   * The keyboard path, which did not exist. Enter on a focused node goes through xyflow's internal
-   * selection and never through `onNodeClick`, so a canvas wired only to the click could be tabbed
-   * to and never opened — and every overlay control lives in the inspector it opens.
+   * Enter on a focused node goes through xyflow's internal selection and never through
+   * `onNodeClick`, so a canvas wired only to the click could be tabbed to and never opened.
    */
   it("opens a node from the keyboard, moves focus into the inspector, and Escape brings it back", async () => {
     openGraph();
@@ -244,8 +242,8 @@ describe("the workflow canvas", () => {
   });
 
   /**
-   * A núcleo that went away between the blur and the answer is a failure, not a refusal, and it was
-   * dropped: the field kept a value that was never saved and nothing said so.
+   * The núcleo going away between the blur and the answer is a failure, not a refusal: it must not
+   * be dropped silently, or the field keeps a value that was never saved.
    */
   it("says so when a change could not be saved because the background service gave no reply", async () => {
     const { ApiUnavailable } = await import("../data/client");
@@ -272,7 +270,7 @@ describe("the workflow canvas", () => {
   it("closes the instructions guard on Escape and returns focus to its button", async () => {
     openGraph();
     fireEvent.click(await screen.findByLabelText(/Plan, a model is asked/));
-    fireEvent.click(await screen.findByRole("button", { name: "edit the instructions" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit the instructions" }));
     const guard = screen.getByRole("group", { name: "Edit this node's instructions" });
     expect(document.activeElement).toBe(guard);
 
@@ -280,7 +278,7 @@ describe("the workflow canvas", () => {
     expect(screen.queryByRole("group", { name: "Edit this node's instructions" })).toBeNull();
     // One press closed one thing: the inspector is still open on the node.
     await waitFor(() =>
-      expect(document.activeElement).toBe(screen.getByRole("button", { name: "edit the instructions" })),
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit the instructions" })),
     );
   });
 
@@ -295,19 +293,19 @@ describe("the workflow canvas", () => {
   });
 
   /**
-   * §6.3, and only for the edit it is actually about: changing what a node SAYS is changing the
+   * Only for the edit it is actually about: changing what a node SAYS is changing the
    * bundle. Three exits, inline, and the middle one is the point — most of the time what somebody
    * wants is to improve the workflow rather than diverge from it.
    */
   it("guards editing the instructions of a referenced node, inline and never as a dialog", async () => {
     const { rendered } = openGraph();
     fireEvent.click(await screen.findByLabelText(/Plan, a model is asked/));
-    fireEvent.click(await screen.findByRole("button", { name: "edit the instructions" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit the instructions" }));
 
     expect(screen.getByRole("group", { name: "Edit this node's instructions" })).toBeTruthy();
     expect(rendered.container.querySelector("dialog")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "edit in the library" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit in the library" }));
     expect(opener.openUrl).toHaveBeenCalledWith("vscode://file/C:/lib/harness/1.0");
   });
 
@@ -318,13 +316,13 @@ describe("the workflow canvas", () => {
   it("opens an ejected node's instructions with no guard at all", async () => {
     openGraph({ graph: graph({ source: "project" }) }, { ejected: true });
     fireEvent.click(await screen.findByLabelText(/Plan, a model is asked/));
-    fireEvent.click(await screen.findByRole("button", { name: "edit the instructions" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit the instructions" }));
     expect(screen.queryByRole("group", { name: "Edit this node's instructions" })).toBeNull();
     expect(opener.openUrl).toHaveBeenCalled();
   });
 
   /**
-   * §12: `switched off here` ≠ `not in the bundle`. The second cannot be drawn, so it is said — and
+   * `switched off here` ≠ `not in the bundle`. The second cannot be drawn, so it is said — and
    * this is the only moment somebody learns a bundle they updated dropped the node they configured.
    */
   it("says which overrides apply to nothing", async () => {
@@ -340,13 +338,13 @@ describe("the workflow canvas", () => {
     openGraph({ graph: null });
     // Matched on the half that lives in one text node — the file name is its own `<span>`, so a
     // regex across the whole sentence matches nothing.
-    expect(await screen.findByText(/halfway state, not a broken bundle/)).toBeTruthy();
+    expect(await screen.findByText(/This bundle has no/)).toBeTruthy();
   });
 });
 
 describe("the workflow miniature", () => {
   /**
-   * §4.5: the chain in the Estado mode reads in the same order the canvas lays out, so the two
+   * The chain in the Estado mode reads in the same order the canvas lays out, so the two
    * cannot teach different shapes for one workflow.
    */
   it("draws the installed workflow as a chain in the state mode", async () => {

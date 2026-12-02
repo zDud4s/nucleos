@@ -1,37 +1,29 @@
 //! Whether one conversation may hand a message to another.
 //!
-//! A conversation can already act on another's behalf — `assistant.rs` lets a turn address a
-//! second conversation instead of answering in its own — and the question this module answers is
-//! narrower than "should it": given the chain of conversations a message has already travelled
-//! through, root first, may it travel one hop further into `to`? `admits` is PURE, the same shape
-//! as `team_trigger::closes_a_cycle` cut loose from its pool: no row is read here, because the
-//! caller already has the chain by the time it needs an answer, and a decision this small earns
-//! nothing from a database round trip except a reason to mock one in every test.
+//! Given the chain of conversations a message has already travelled through, root first, may it
+//! travel one hop further into `to`? `admits` is PURE (like `team_trigger::closes_a_cycle`): no row
+//! is read, because the caller already has the chain.
 //!
-//! `MAX_RELAY_DEPTH` is the sibling of `team_trigger::MAX_TRIGGER_DEPTH` — the same number, the
-//! same shape of guess, this time bounding how far a message may be handed on between
-//! conversations instead of how far a department may trigger another. Departments get a second,
-//! dynamic brake (`closes_a_cycle` cannot see a chain that leaves the graph and comes back) because
-//! a trigger fires unattended, days apart, off a signal nobody is reading in order. A relay chain
-//! has no such blind spot: every hop is a value in `chain`, seen whole, in one call — so one
-//! function carries both checks, and there is no static half living apart from a dynamic one.
+//! `MAX_RELAY_DEPTH` is the sibling of `team_trigger::MAX_TRIGGER_DEPTH`. Departments need a second,
+//! dynamic brake because a trigger fires unattended and `closes_a_cycle` cannot see a chain that
+//! leaves the graph and comes back; a relay chain is seen whole in `chain`, so one function carries
+//! both checks.
 //!
-//! Refusals rank themselves. `Itself` and `Cycle` are mutually exclusive by construction — one
-//! looks only at the last element of the chain, the other at everything before it — and either one
-//! beats `TooDeep` when both would apply, because a chain that has looped back on itself is a
-//! wrong chain, not merely a long one, and saying so is more useful than counting its length.
+//! Refusals rank themselves. `Itself` and `Cycle` are mutually exclusive by construction (one looks
+//! only at the last element, the other at everything before it), and either beats `TooDeep`: a chain
+//! that looped back on itself is a wrong chain, and saying so is more useful than its length.
 
 /// How many relays a chain may carry before it is refused for length alone.
 ///
 /// Counts relays, not conversations: a chain of `n` conversations already carries `n - 1` relays
 /// (the sending conversation is element one, with no relay behind it yet), so the refusal is
 /// `chain.len() > MAX_RELAY_DEPTH`, not `chain.len() >= MAX_RELAY_DEPTH` — a chain of exactly four
-/// conversations, three relays deep, is still admitted. Three, the same number as
-/// `team_trigger::MAX_TRIGGER_DEPTH` and for the same reason: a chain of three conversations
-/// relaying into each other is a workflow; a fourth hop is the shape of a loop nobody drew.
+/// conversations, three relays deep, is still admitted. Three, the same as
+/// `team_trigger::MAX_TRIGGER_DEPTH`: three conversations relaying into each other is a workflow; a
+/// fourth hop is the shape of a loop nobody drew.
 ///
 /// A linked pair (a browser agent and its mother, `chats::links`) is held by this same ceiling,
-/// which is what makes lifting `Cycle` for it safe (spec 4.4): the mother's task to the child is
+/// which is what makes lifting `Cycle` for it safe: the mother's task to the child is
 /// `[M, F]`, the child's answer `[M, F]` -> M, a woken mother's follow-up `[M, F, M]` -> F, and the
 /// child's second answer `[M, F, M, F]` -> M is `TooDeep`. At most three hops past the typed turn,
 /// so at most two turns of the child and one woken turn of the mother per typed message.
@@ -40,9 +32,7 @@ pub const MAX_RELAY_DEPTH: usize = 3;
 /// What a proposed relay was decided to be, and why, when it is refused.
 ///
 /// Three refusals and not one boolean, because "no" without a reason is a dead end for whoever
-/// reads it back — a person watching the chain, or a model deciding whether to try a different
-/// conversation instead. `Cycle` carries `at` for the same reason: the chain may be long, and a
-/// refusal that does not say where it closes sends its reader back through the whole thing by hand.
+/// reads it back. `Cycle` carries `at` so the reader need not search the whole chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     /// The relay may proceed.
@@ -64,19 +54,16 @@ pub enum Verdict {
 /// question "may the conversation a person is in hand this message to B", and a chain of length
 /// four already reflects three relays that already happened.
 ///
-/// An empty `chain` answers `Ok`. No caller in this codebase can produce one — the type permits it,
-/// nothing does — and inventing a fifth `Verdict` for a shape that never occurs would be a case to
-/// maintain forever against a bug that has never shown up. Zero relays is, truthfully, not a cycle,
-/// not a relay to itself, and not too deep.
+/// An empty `chain` answers `Ok`. No caller can produce one, so it gets no `Verdict` of its own;
+/// zero relays is not a cycle, not a relay to itself, and not too deep.
 ///
 /// `linked` says that the sender and `to` are a linked pair (`chats::links::are_linked`): a child
 /// answering its mother, or a mother asking her child again, revisits a conversation already in
 /// the chain by design, so for that pair alone `Cycle` is not decided. `Itself` and `TooDeep` are
 /// unchanged, and `MAX_RELAY_DEPTH` is what bounds the back-and-forth (see its doc comment).
 pub fn admits(chain: &[&str], to: &str, linked: bool) -> Verdict {
-    // `Itself` and `Cycle` are decided before length is even considered — a chain that has looped
-    // back on itself is a wrong chain, not merely a long one, and that is the more useful thing to
-    // say even when the chain is also past `MAX_RELAY_DEPTH` (see the second pinned test below).
+    // `Itself` and `Cycle` are decided before length, even when the chain is also past
+    // `MAX_RELAY_DEPTH` (see the second pinned test below).
     if let Some(&last) = chain.last() {
         if to == last {
             return Verdict::Itself;
@@ -107,23 +94,15 @@ pub fn admits(chain: &[&str], to: &str, linked: bool) -> Verdict {
 /// the table, not the authority the walk answers to; see 0122's header. The chain is DERIVED, never
 /// stored, and this walk is what a caller trusts when it and `depth` could ever disagree.
 ///
-/// **Bounded, not merely optimistic.** `admits` refuses, at write time, any relay that would carry
-/// a chain past `MAX_RELAY_DEPTH`, so a *legitimate* chain never reaches more than
-/// `MAX_RELAY_DEPTH + 1` conversations — that is the walk's own ceiling, borrowed rather than
-/// guessed. A walk that has not reached a person's turn within that many hops did not get long by
-/// any route `admits` ever allowed: it is a cycle among the rows, or a pointer a hand-edit left
-/// dangling, and either way the walk stops there and returns `Err`, not the chain gathered so far.
-/// Truncating silently was rejected on purpose: a truncated chain is a SHORTER chain, and `admits`
-/// reads a short chain as one safe to relay through — silence here would let a malformed chain pass
-/// as an admissible one, which is the direction that fails OPEN.
+/// **Bounded.** `admits` refuses any relay that would carry a chain past `MAX_RELAY_DEPTH`, so a
+/// legitimate chain never exceeds `MAX_RELAY_DEPTH + 1` conversations — the walk's ceiling. A walk
+/// that has not reached a person's turn within that many hops is a cycle among the rows or a
+/// dangling pointer, and returns `Err`, not the chain gathered so far: a truncated chain is a
+/// SHORTER chain, which `admits` reads as safe, so truncating would fail OPEN.
 ///
-/// **An unknown `run_id` answers `RowNotFound`, not an empty chain.** `Vec::new()` is not a shape
-/// this walk can honestly return for a live run — even the shallowest real chain, a person's own
-/// turn with nothing relayed yet, is one element — so an empty result would read as "relayed from
-/// nothing" when the truth is "no such run", two facts a caller must never be left to confuse.
-/// Every row the walk expects and does not find — the starting run, or a `from_relay_id` /
-/// `sending_run_id` pointer partway through — surfaces the same way, through `fetch_one`'s own
-/// `RowNotFound`, rather than a second bespoke error for the same fact.
+/// **An unknown `run_id` answers `RowNotFound`, not an empty chain**, so "no such run" is never
+/// confused with "relayed from nothing". Every row the walk expects and does not find surfaces the
+/// same way, through `fetch_one`'s own `RowNotFound`.
 pub async fn chain_of(pool: &sqlx::SqlitePool, run_id: i64) -> sqlx::Result<Vec<String>> {
     Ok(links_of(pool, run_id)
         .await?
@@ -174,53 +153,40 @@ async fn links_of(pool: &sqlx::SqlitePool, run_id: i64) -> sqlx::Result<Vec<(i64
 
 /// Why `admit` refused to write a relay.
 ///
-/// One variant per cause, each carrying whatever it takes to name itself — the same rule
-/// `team_trigger::closes_a_cycle` already follows for its own cycle. A refusal that only says "no"
-/// sends its reader back through the whole gate by hand to work out which brake actually caught it.
+/// One variant per cause, each carrying whatever it takes to name itself, so a reader need not
+/// re-walk the gate to learn which brake caught it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Refusal {
     /// `to_chat_id` names no live conversation — never created, or archived. The two are not told
-    /// apart on purpose: `chats::brain_of`, and everything else that reads `chats`, already treats
-    /// an archived row as gone (`archived_at IS NULL`), so a relay follows the same rule rather than
-    /// inventing a second meaning of "absent" that only this module believes.
+    /// apart on purpose: everything that reads `chats` treats an archived row as gone
+    /// (`archived_at IS NULL`).
     NoSuchDestination { to_chat_id: String },
-    /// The sending turn's `origin` is remote (`Origin::is_remote`: any channel). Named on its own rather than left to fall
-    /// out of some other rule, because a boundary that only holds by accident of what else happens
-    /// to be configured is not one a reader can trust — see this module's header.
+    /// The sending turn's `origin` is remote (`Origin::is_remote`: any channel). Named on its own
+    /// so the boundary does not depend on what else happens to be configured.
     RemoteOrigin,
-    /// The chain itself refuses the hop. Carried whole, not re-decomposed into new variants:
-    /// `Verdict` already names `Itself`, `Cycle { at }` and `TooDeep` as specifically as they can be
-    /// named, and repeating that shape here would be a second definition of the same fact, free to
-    /// drift out of step with `admits`.
+    /// The chain itself refuses the hop. Carried whole: `Verdict` already names the causes, and
+    /// repeating them here would be a second definition free to drift from `admits`.
     Chain(Verdict),
     /// The chain this hop would extend has already spent its ceiling
-    /// (`autopilot_global.relay_chain_limit_usd`, 0194). Both figures are carried so whoever reads
-    /// the refusal can tell a chain that ran away from a ceiling set too low.
+    /// (`autopilot_global.relay_chain_limit_usd`). Both figures are carried so a chain that ran
+    /// away can be told from a ceiling set too low.
     ChainOverBudget { spent_usd: f64, limit_usd: f64 },
     /// `attention::owner_is_present` answered false for `now`.
     OwnerAway,
     /// A read or write this gate depends on failed outright — sqlx itself broke, not a verdict
-    /// about the relay. `step` names which one so a reader of a log can tell "the destination
-    /// could not be looked up" from "the chain could not be walked" without parsing `error`'s
-    /// text; `error` keeps sqlx's own message, since none of the three call sites below has
-    /// anything truer to say about a failure they did not cause.
+    /// about the relay. `step` names which one without parsing `error`; `error` keeps sqlx's own
+    /// message.
     ///
-    /// **Not the same fact as `NoSuchDestination`.** That variant means the destination lookup
-    /// SUCCEEDED and found nothing — an archived or a never-created conversation, a legitimate
-    /// empty answer. This variant means the lookup itself failed and the answer is unknown;
-    /// collapsing the two would let an infrastructure failure read back as a deliberate, ordinary
-    /// refusal. It is the same distinction `attention::owner_is_present` draws between "no
-    /// heartbeat recorded" (a valid empty state, allowed) and "the read itself broke" (fails
-    /// closed) — see that module's header.
+    /// **Not the same fact as `NoSuchDestination`.** That means the lookup SUCCEEDED and found
+    /// nothing; this means the lookup failed and the answer is unknown. Collapsing the two would
+    /// let an infrastructure failure read as an ordinary refusal (the same distinction
+    /// `attention::owner_is_present` draws, failing closed on a broken read).
     ///
-    /// **The write below reaches this variant for a different reason than the two reads above.**
-    /// A failed read means the gate could not yet decide whether to admit. A failed INSERT means
-    /// the gate had ALREADY decided to admit and then failed to record that decision — and
-    /// because `runs.from_relay_id` goes on to point at the row that INSERT was writing, an
-    /// admitted relay that was never recorded is precisely the dangling pointer `chain_of` can
-    /// neither see nor walk through. Refusing is still correct here — the caller must never be
-    /// handed an id that names no row — but it is refusing a different failure than "could not
-    /// decide", not the same fact wearing two names.
+    /// **The write reaches this variant for a different reason than the reads.** A failed INSERT
+    /// means the gate had ALREADY decided to admit and failed to record it; because
+    /// `runs.from_relay_id` goes on to point at that row, an unrecorded relay is a dangling pointer
+    /// `chain_of` cannot walk. Refusing is still correct: the caller must never be handed an id that
+    /// names no row.
     Unreadable { step: &'static str, error: String },
 }
 
@@ -247,36 +213,24 @@ impl Refusal {
 /// on into `to_chat_id` — and, if so, the id of the `chat_relays` row recording that it did.
 ///
 /// Five brakes, checked in the order below, each cheaper or more specific than the next: existence,
-/// then origin, then the chain, then the chain's spend, then attention. Only the first one that refuses is ever reported —
-/// a caller is never told about a second reason a relay already impossible for a first, cheaper
-/// reason would also have failed.
+/// then origin, then the chain, then the chain's spend, then attention. Only the first that refuses
+/// is reported.
 ///
 /// **The house budget is not checked here; the chain's own ceiling is.** Every relay-born run
-/// already counts against the house ceiling in `budget.rs`, and a second opinion about that figure
-/// here would be free to disagree with it. The chain ceiling is a different fact — what ONE chain
-/// started from one typed turn may spend — and it exists because a relayed turn can hold a shell
-/// (decision of 2026-10-11). The arithmetic is still `budget.rs`'s (`relay_chain_spend`); only the
-/// question is asked here.
+/// already counts against the house ceiling in `budget.rs`. The chain ceiling is a different fact —
+/// what ONE chain started from one typed turn may spend — and exists because a relayed turn can
+/// hold a shell. The arithmetic is `budget.rs`'s (`relay_chain_spend`); only the question is asked
+/// here.
 ///
-/// **`depth`, on the row this writes, is `chain.len()` — the chain as it stood before this hop, not
-/// after.** 0122's worked example is the check: the first relay out of a person's turn (a chain of
-/// one) is written with `depth = 1`, the next with `depth = 2`, and so on. It is read back by
-/// nobody this function trusts; `chain_of` re-derives the true chain on every read, per that
-/// migration's own header, so this column can only ever be a courtesy to a person skimming the
-/// table, never the thing a caller relies on.
+/// **`depth`, on the row this writes, is `chain.len()` — the chain as it stood before this hop.**
+/// The first relay out of a person's turn is written with `depth = 1`. Nothing trusts it;
+/// `chain_of` re-derives the true chain on every read, so the column is only a courtesy to a person
+/// skimming the table.
 ///
-/// **`body` is written, and the row is worth reading because of it.** This parameter did not exist
-/// when `admit` was first written: there was no caller composing relay text, so every row went in
-/// with the empty string. `http::relay_send_to_chat` has held that text all along, which made
-/// `chat_relays` a table recording that SOMETHING was relayed and never what — an audit trail whose
-/// one interesting column was blank on every row. Passed in rather than read back out of the
-/// destination's own turn afterwards: a queued relay has no turn yet, and one that is refused
-/// downstream never gets one, so the message would be unrecoverable in exactly the cases somebody
-/// would go looking for it.
-///
-/// Not truncated, and not redacted. What a conversation said to another conversation is already in
-/// `runs.prompt` on the receiving turn once one exists; this is the same words, in the row that
-/// says where they came from, and shortening them here would make the two disagree.
+/// **`body` is written so the `chat_relays` row records what was relayed, not just that something
+/// was.** It is passed in rather than read from the destination's turn: a queued relay has no turn
+/// yet, and one refused downstream never gets one. Not truncated, not redacted: it is the same
+/// words as `runs.prompt` on the receiving turn, and shortening them would make the two disagree.
 pub async fn admit(
     pool: &sqlx::SqlitePool,
     from_chat_id: &str,
@@ -286,13 +240,8 @@ pub async fn admit(
     body: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<i64, Refusal> {
-    // Cheapest and least specific first: one lookup, no chain to walk yet. Reusing `chats::brain_of`
-    // rather than a second `... AND archived_at IS NULL` clause means "still there" has exactly one
-    // definition in this codebase, not two that a future edit could drift apart.
-    //
-    // A failure here is answered `Unreadable`, not `NoSuchDestination` — see that variant's doc
-    // comment. `chats::brain_of` returning `Err` means the lookup itself broke, and the caller must
-    // not be told the same thing it would hear for an archived or never-created conversation.
+    // Cheapest and least specific first. Reusing `chats::brain_of` keeps one definition of "still
+    // there". A failure here is `Unreadable`, not `NoSuchDestination` (see that variant's doc).
     let destination_lives = crate::chats::brain_of(pool, to_chat_id)
         .await
         .map_err(|error| Refusal::Unreadable {
@@ -306,23 +255,15 @@ pub async fn admit(
         });
     }
 
-    // Refused on its own line, not left to fall out of some other brake. A boundary that only holds
-    // because no cheaper rule happened to catch a Telegram turn first would move with whatever else
-    // is configured — a local model wired in tomorrow could quietly let one through — and a security
-    // boundary nobody can point at is not one anybody can trust.
+    // Refused on its own line, not left to fall out of some other brake: a boundary that holds only
+    // because no cheaper rule happened to catch a remote turn would move with the configuration.
     if origin.is_remote() {
         return Err(Refusal::RemoteOrigin);
     }
 
-    // The chain is the only brake below that needs more than the row already in hand: `chain_of`
-    // does the one walk this function needs, and `admits` — PURE, and already proven by the table
-    // above — is the sole judge of what that walk means.
-    //
-    // `chain_of` failing is the SECURITY case its own doc comment names: a malformed chain that
-    // cannot be walked within `MAX_RELAY_DEPTH + 1` hops, or a `sending_run_id` that names no row
-    // at all. The design states the rule for exactly this as a table: cannot read the chain →
-    // Closed. `Unreadable` is that refusal — not a panic that takes the request handler down with
-    // it, and not `Ok`, which would let a chain nobody could verify pass as one proven safe.
+    // A failing walk is the SECURITY case `chain_of` names: a malformed chain not walkable within
+    // `MAX_RELAY_DEPTH + 1` hops, or a `sending_run_id` that names no row. Cannot read the chain →
+    // closed: `Unreadable`, not a panic and not `Ok`, which would pass an unverifiable chain.
     let links = links_of(pool, sending_run_id)
         .await
         .map_err(|error| Refusal::Unreadable {
@@ -343,28 +284,19 @@ pub async fn admit(
         return Err(Refusal::Chain(verdict));
     }
 
-    // After the chain, because it needs the chain's root — the first link, the turn a person wrote.
-    // `links_of` never returns an empty walk for a run that exists, so the root is always there.
+    // After the chain, because it needs the chain's root — the turn a person wrote. `links_of`
+    // never returns an empty walk for a run that exists.
     chain_has_room(pool, links[0].0, now).await?;
 
-    // `owner_is_present`, deliberately, and not `attention_permits_new_run`. The latter defers
-    // whenever ANY project-less run is in flight — and the turn sending this very relay IS one — so
-    // calling it here would refuse every relay ever written, including the one about to clear every
-    // other brake. Fallen into once already during design; `owner_is_present` asks the narrower
-    // question this brake actually means: is anyone there to see the message land.
+    // `owner_is_present`, deliberately, and not `attention_permits_new_run`: the latter defers
+    // whenever ANY project-less run is in flight, and the turn sending this relay IS one, so it
+    // would refuse every relay.
     if !crate::attention::owner_is_present(pool, now).await {
         return Err(Refusal::OwnerAway);
     }
 
-    // Every brake above has now passed: this INSERT is not deciding whether to admit the relay,
-    // it is recording a decision already made. A failure here still answers `Unreadable` — the
-    // caller must never be handed an id that names no row — but it is a different fact from the
-    // two reads above, not the same one under a shared name. A failed read means the gate could
-    // not yet tell whether to admit. A failed write here means the gate already decided to admit
-    // and then failed to record that it had: `runs.from_relay_id` will go on to point at this very
-    // row, so an admitted relay that was never written is precisely the dangling pointer
-    // `chain_of` cannot see or walk through on some later hop. See `Refusal::Unreadable`'s own doc
-    // comment for the same distinction spelled out in full.
+    // Every brake has passed: this INSERT records a decision already made. A failure still answers
+    // `Unreadable` (see that variant's doc for why it differs from a failed read).
     let depth = links.len() as i64;
     let relay_id = sqlx::query_scalar::<_, i64>(
         "INSERT INTO chat_relays (from_chat_id, to_chat_id, sending_run_id, body, depth, created_at)
@@ -389,20 +321,15 @@ pub async fn admit(
 /// Records that `relay_id` became `run_id` — the mirror of `runs.from_relay_id`, written from the
 /// other side once the receiving turn exists.
 ///
-/// **Auditing, and its failure mode says so.** `Result` is returned rather than swallowed, but no
-/// caller may treat an `Err` as a failed turn: 0122's header is explicit that the property this
-/// module protects — that a chain is always reconstructible, and therefore always boundable —
-/// hangs entirely on `runs.from_relay_id`, written in the same INSERT that creates the run.
-/// `chain_of` walks that column and never this one. What is lost when this write fails is a
-/// person's ability to ask "did this relay land, and where", which is worth a warning in the log
-/// and is not worth undoing a turn that has already started.
+/// **Auditing only.** No caller may treat an `Err` as a failed turn: the property this module
+/// protects — a chain is always reconstructible, hence boundable — hangs entirely on
+/// `runs.from_relay_id`, written in the same INSERT that creates the run; `chain_of` never reads
+/// this column. A failed write only loses "did this relay land, and where": log a warning, do not
+/// undo a started turn.
 ///
-/// A second statement, necessarily: the run's id does not exist until the run is inserted, and the
-/// relay row was written before that, by `admit`, as the thing whose id the run then points at.
-/// The window between them is the reason the two pointers are not equally trusted, and the reason
-/// `delivered_to_run_id` being NULL is an ordinary state rather than a defect — the relay was
-/// admitted and has not been claimed yet, or was queued and is still waiting, or was dropped by a
-/// drain that found a brake newly engaged.
+/// A second statement, necessarily: the run's id does not exist until the run is inserted, and
+/// `admit` wrote the relay row first. So `delivered_to_run_id` NULL is an ordinary state (not yet
+/// claimed, still queued, or dropped by a drain that found a brake engaged), not a defect.
 pub async fn mark_delivered(
     pool: &sqlx::SqlitePool,
     relay_id: i64,
@@ -460,11 +387,10 @@ pub async fn root_of_relay(pool: &sqlx::SqlitePool, relay_id: i64) -> sqlx::Resu
 /// How a turn came to be, as far as the tools it may hold are concerned — the fourth input of
 /// `assistant::tool_policy_for`.
 ///
-/// Three values and not "relayed or not", because the owner's answer to the design's §13 (decision
-/// of 2026-10-11) gives a relayed turn the shell only behind two brakes this type carries: it is
-/// the FIRST hop out of a turn a person wrote, and the conversation that sent it read nothing
-/// untrusted. The third brake, the chain's spend, is `chain_has_room` and refuses the relay itself
-/// rather than shrinking its tools.
+/// Three values and not "relayed or not", because a relayed turn gets the shell only behind two
+/// brakes this type carries: it is the FIRST hop out of a turn a person wrote, and the conversation
+/// that sent it read nothing untrusted. The third brake, the chain's spend, is `chain_has_room` and
+/// refuses the relay itself rather than shrinking its tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handover {
     /// No relay: a person wrote this turn, or Telegram carried it in.
@@ -562,10 +488,25 @@ mod tests {
         crate::testdb::fresh_pool().await
     }
 
-    /// Pins every case the semantics distinguish: the plain grant, refusing a conversation that
-    /// would relay to itself, a cycle closing at two different depths, and the `TooDeep` boundary
-    /// on both sides — a chain three relays deep still admitted, a fourth refused. Table-shaped
-    /// because the interesting fact is the boundary between rows, not any single one of them.
+    /// Finding the runs a relay produced (`runs.from_relay_id = ?`) is an index search, not a scan
+    /// of `runs`. Fails if a table rebuild drops the index.
+    #[tokio::test]
+    async fn runs_born_of_a_relay_are_found_by_index() {
+        let pool = test_pool().await;
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as("EXPLAIN QUERY PLAN SELECT id FROM runs WHERE from_relay_id = ?")
+                .bind(1_i64)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(
+            plan.iter().any(|row| row.3.contains("idx_runs_from_relay")),
+            "runs.from_relay_id lookup must use idx_runs_from_relay: {plan:?}"
+        );
+    }
+
+    /// Pins every case the semantics distinguish: the plain grant, relaying to itself, a cycle
+    /// closing at two depths, and the `TooDeep` boundary on both sides.
     #[test]
     fn a_table_of_relay_decisions_matches_the_pinned_verdicts() {
         for (chain, to, expected, why) in [
@@ -614,9 +555,7 @@ mod tests {
         }
     }
 
-    /// `Cycle` outranks `TooDeep` when a chain is both: a chain long enough to be refused on
-    /// length is exactly the kind of chain likely to have looped back on itself too, and naming
-    /// where it closes is the more useful refusal to hand back.
+    /// `Cycle` outranks `TooDeep` when a chain is both: naming where it closes is more useful.
     #[test]
     fn a_cycle_is_named_even_in_a_chain_that_is_also_too_deep() {
         assert_eq!(
@@ -1036,7 +975,7 @@ mod tests {
             .unwrap();
     }
 
-    /// The first two brakes of the decision of 2026-10-11, one row each: a typed turn, the first
+    /// The first two brakes on a relayed turn's shell, one row each: a typed turn, the first
     /// hop out of it, a second hop, a first hop whose sender read untrusted text, one whose sender's
     /// SESSION did in an earlier turn, and a relay that names no row.
     #[tokio::test]
@@ -1216,15 +1155,13 @@ mod tests {
         ));
     }
 
-    // -- linked pairs (spec 4.4) ---------------------------------------------------------------
+    // -- linked pairs ---------------------------------------------------------------
     //
-    // A browser agent and the conversation that called it may hand messages back and forth: the
-    // answer of the child travels back to the mother, and a woken mother may ask the child again.
-    // Both hops revisit a conversation already in the chain, so without the linked exception every
-    // one of them would be a `Cycle`. The exception lifts only that; the self relay and the depth
-    // limit stay exactly where they were.
+    // A browser agent and its mother hand messages back and forth, revisiting a conversation already
+    // in the chain, which would be a `Cycle`. The linked exception lifts only that; the self relay
+    // and the depth limit stay.
 
-    /// Spec 4.4 steps 2 and 3: the child answers the mother (`[M, F]` -> M), and the woken mother
+    /// The child answers the mother (`[M, F]` -> M), and the woken mother
     /// asks the child again (`[M, F, M]` -> F). Both are admitted because the pair is linked.
     #[test]
     fn a_linked_pair_may_hop_back_to_a_conversation_already_in_the_chain() {
@@ -1253,11 +1190,34 @@ mod tests {
     }
 
     /// A link never lets a conversation relay to itself, and never lets a chain grow past
-    /// `MAX_RELAY_DEPTH`: spec 4.4 step 4, the child's second answer, is `TooDeep`.
+    /// `MAX_RELAY_DEPTH`: the child's second answer is `TooDeep`.
     #[test]
     fn a_link_lifts_neither_the_self_relay_nor_the_depth_limit() {
         assert_eq!(admits(&["M", "F"], "F", true), Verdict::Itself);
         assert_eq!(admits(&["M", "F", "M", "F"], "M", true), Verdict::TooDeep);
+    }
+
+    /// A link lifts only the cycle: a linked pair whose chain spent its ceiling is still refused.
+    #[tokio::test]
+    async fn a_linked_pair_is_still_refused_once_its_chain_spent_the_ceiling() {
+        let pool = test_pool().await;
+        let now = timestamp("2026-08-22T00:00:00Z");
+        seed_chat(&pool, "M", false).await;
+        seed_chat(&pool, "F", false).await;
+        seed_owner_present(&pool, now).await;
+        crate::chats::links::open(&pool, "F", Some("M"), "browser", None)
+            .await
+            .expect("link the child to its mother");
+        let sending = seed_chain(&pool, &["M", "F"]).await;
+        set_cost(&pool, sending, 5.0).await;
+
+        assert_eq!(
+            admit(&pool, "F", "M", sending, Origin::Shell, "answer", now).await,
+            Err(Refusal::ChainOverBudget {
+                spent_usd: 5.0,
+                limit_usd: 5.0
+            })
+        );
     }
 
     /// `admit` reads the link itself, in either direction: a mother whose child is linked to her
@@ -1338,7 +1298,7 @@ mod tests {
         );
     }
 
-    /// Spec 4.4, the ceiling counted: the child's SECOND answer travels on `[M, F, M, F]`, four
+    /// The ceiling counted: the child's SECOND answer travels on `[M, F, M, F]`, four
     /// conversations, and is refused for length even though the pair is linked.
     #[tokio::test]
     async fn the_second_reply_of_a_linked_child_is_too_deep() {

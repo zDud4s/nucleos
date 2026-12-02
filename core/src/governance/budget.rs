@@ -42,16 +42,15 @@ pub struct BudgetConfig {
 
 /// Whether a paused budget will lift on its own, and roughly when.
 ///
-/// Carried because a job is a sequence and therefore has a choice a single run never had: park and
-/// resume, or stop and hand back the partial. Getting it from the reason string would work until
-/// somebody reworded the message.
+/// A job can park and resume or stop and hand back the partial; this carries the choice so nobody
+/// parses the reason string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseKind {
     /// The trailing-hour brake, or a check that could not be made this time. Both reopen without
     /// anyone doing anything, so work stopped for this reason is worth coming back to.
     Transient,
-    /// The budget window's own ceiling. Nothing reopens it before the period rolls over, which for
-    /// the default monthly window can be weeks — far past any deadline a caller is willing to wait.
+    /// The budget window's own ceiling. Nothing reopens it before the period rolls over (weeks, for
+    /// the default monthly window).
     Window,
 }
 
@@ -69,9 +68,8 @@ pub enum BudgetDecision {
 /// One run's contribution to the budget, already parsed from the `runs` table.
 #[derive(Debug, Clone)]
 pub struct SpendRow {
-    // Loaded and no longer read by the arithmetic: spend is summed run by run, and grouping by
-    // session was the undercount `compute_spend` describes. Kept so a reader can still tell which
-    // runs continued one conversation.
+    // Not read by the arithmetic (spend is summed run by run, see `compute_spend`); kept to tell
+    // which runs continued one conversation.
     #[allow(dead_code)]
     pub session_id: Option<String>,
     pub cost_usd: Option<f64>,
@@ -94,27 +92,21 @@ pub struct SpendRow {
 }
 
 /// A run with an unknown cost still consumed at least this much wall time for approximation, so a
-/// zero/near-zero-duration run is never counted as $0 (spec §8.5: unmeasured cost is never free).
+/// zero/near-zero-duration run is never counted as $0 (an unmeasured cost is never free).
 const MIN_APPROX_SECONDS: i64 = 60;
 
 /// The most wall time one run is ever approximated for: four hours, so $12 at the default $3/h.
 ///
-/// Nothing else bounds it. No run has a hard duration limit — the runners' timeouts are silence
-/// timeouts, and an assistant turn whose CLI hangs stays `running` until somebody cancels it or the
-/// daemon restarts — so without a ceiling the approximation grows with the clock and stops meaning
-/// anything. Run 900677, a browser-panel turn that never reported a result, sat open for 44.6 hours
-/// and was billed $133.71 on the Analytics page for it. Four hours because the longest run in the
-/// house database that reported its own usage while doing work ran 2.7 hours, and the largest cost
-/// any run ever reported is $11.57: the cap still covers the most expensive run ever measured, and
-/// past it the elapsed time says the run was forgotten, not that it was spending.
+/// Nothing else bounds it: no run has a hard duration limit (the runners' timeouts are silence
+/// timeouts), so a hung run stays `running` and the approximation would grow with the clock. The
+/// cap still covers the longest and most expensive run measured; past it the run was forgotten,
+/// not spending.
 const MAX_APPROX_SECONDS: i64 = 4 * 60 * 60;
 
 /// PURE: what a run that lasted `created_at`..`end` is assumed to have cost at `rate_per_hour`.
 ///
-/// Public because the same approximation is written durably at termination (`runs.rs`) for a run
-/// that ended without reporting a cost. Two implementations of one number would drift, and the drift
-/// would show up as a total that moves the moment a stored value lands. The same function is what
-/// the Analytics page prices with (`analytics/sessions.rs`), for the same reason.
+/// Public because the same approximation is written at termination (`runs.rs`) and priced on the
+/// Analytics page (`analytics/sessions.rs`); two implementations would drift.
 ///
 /// Floored at `MIN_APPROX_SECONDS` and capped at `MAX_APPROX_SECONDS`.
 pub fn time_approx_usd(created_at: DateTime<Utc>, end: DateTime<Utc>, rate_per_hour: f64) -> f64 {
@@ -124,10 +116,9 @@ pub fn time_approx_usd(created_at: DateTime<Utc>, end: DateTime<Utc>, rate_per_h
 }
 
 /// PURE: what a run that reported no cost is priced at. `time_approx_usd`, except that $0 is
-/// allowed when we MEASURED that no model request was sent (spec §8.5, decision of 2026-07-20:
-/// an unmeasured cost is never free).
+/// allowed when we MEASURED that no model request was sent (an unmeasured cost is never free).
 ///
-/// - `model_watch` NULL: the watcher was never armed, so nothing is known; the estimate, as before.
+/// - `model_watch` NULL: the watcher was never armed, so nothing is known; the estimate.
 /// - armed and a request marked: the estimate.
 /// - armed, no request, `terminal`: nothing was ever sent, so 0.
 /// - armed, no request, still open: the estimate, because the marker write may lag the request.
@@ -160,16 +151,9 @@ fn time_approx(row: &SpendRow, now: DateTime<Utc>, rate_per_hour: f64) -> f64 {
 /// Total spend across `rows`: each run for the cost it reported, and a run that reported none for
 /// the time it ran. `now` is used for the duration of rows that have not completed yet.
 ///
-/// **Run by run, and never one figure per session.** This used to count the largest cost in each
-/// session, on the belief that `--resume` reports the cumulative session total. It reports its own
-/// invocation, and the database had been saying so: the assistant's session `e38f60a4` is thirteen
-/// resumed turns with a cost each, running 0.084, 0.207, 0.309, 0.043 — no running total goes down —
-/// and approval resume 900475 reported 5 turns and $0.12 for a session that had taken 31. Counting
-/// the largest billed that conversation 0.309 of the 1.49 it reported, and billed every run an
-/// approval split for the part after the approval, while the budget believed it was rounding up.
-///
-/// Summing keeps what the maximum was defending: a later, smaller report can no longer erase spend
-/// already counted, because nothing is ever replaced.
+/// **Run by run, never one figure per session.** `--resume` reports its own invocation's cost, not
+/// a cumulative session total, so taking the session maximum undercounts. Summing also means a
+/// later, smaller report never erases spend already counted.
 pub fn compute_spend(rows: &[SpendRow], now: DateTime<Utc>, cfg: &BudgetConfig) -> f64 {
     let rate = cfg.time_cost_per_hour_usd;
     rows.iter()
@@ -244,53 +228,42 @@ type RawRow = (
     Option<String>,
 );
 
-/// The modes that count as autonomy spend, and this list IS the definition of the phrase.
-///
-/// `assistant` is deliberately absent: a chat turn is one message a person typed and is waiting on,
-/// and pausing it because the night's jobs were expensive would silence the remote control rather
-/// than restrain the agent.
-///
-/// `council` is deliberately PRESENT, and it is the closer call of the two. A council is also
-/// something a person asked for and is watching — but the voice pillar is exempt because it spends
-/// nothing, and a chat is exempt because it is one turn; a council is up to eight cloud invocations
-/// plus a chairman from one sentence, which is the shape of spend this ceiling exists to bound.
-/// `council::start` checks the ceiling ONCE before the first seat, so the money it counts here is
-/// money already spent rather than money it might refuse midway.
 /// Every run that counts as autonomy spend. The mode list in the query IS the definition of the
-/// phrase, so what is left out of it is as much a decision as what is in.
+/// phrase, so what is left out is as much a decision as what is in.
 ///
-/// `assistant` is deliberately absent: a chat turn is one message a person typed and is waiting on,
-/// and pausing it because the night's jobs were expensive would silence the remote control rather
-/// than restrain the agent.
+/// `assistant` is deliberately absent: a chat turn is one message a person typed and is waiting
+/// on, and pausing it would silence the remote control rather than restrain the agent.
 ///
-/// `council` is deliberately present, and it is the closer call of the two. A council is also
-/// something a person asked for and is watching — but a chat is exempt because it is ONE turn, and
-/// a council is up to eight cloud invocations plus a chairman from one sentence, which is exactly
-/// the shape of spend this ceiling exists to bound. `council::start` reads the ceiling once, before
-/// the first seat, so what this counts is money already spent rather than money it might refuse
-/// halfway through.
+/// `council` is deliberately present: up to eight cloud invocations plus a chairman from one
+/// sentence is the shape of spend this ceiling exists to bound. `council::start` reads the
+/// ceiling once, before the first seat, so this counts money already spent.
 ///
 /// **`OR from_relay_id IS NOT NULL`, not `'assistant'` added to the mode list.** A relay-born turn
-/// is a chat turn nobody was at the keyboard for — `relay::admit` wrote it because ANOTHER
-/// conversation asked, not because a person typed into this one — and that is precisely the gap
-/// the paragraph above leaves: `assistant` is exempt on the strength of a person waiting on it, and
-/// a relayed turn has no person waiting on it at all. Adding `'assistant'` to the mode list would
-/// count the wrong turns to close that gap: every keyboard-typed message would start counting
-/// against a ceiling built for UNATTENDED spend, and would be refused mid-conversation over money
-/// its own owner chose, right then, to spend — the opposite of what this list exists to protect.
-/// `from_relay_id IS NOT NULL` counts the right ones without touching the ones a person is
-/// answering: it is `NULL` for every turn a person or Telegram wrote, by construction of the same
-/// INSERT that also sets `mode = 'assistant'` (`assistant::send_message_inner`'s own doc), and set
-/// on nothing else this list already reaches — every mode above is already counted by name, and
-/// none of them is ever relay-born.
-async fn autonomous_rows(pool: &SqlitePool) -> sqlx::Result<Vec<SpendRow>> {
+/// (`relay::admit`, written because ANOTHER conversation asked) has no person waiting on it.
+/// Adding `'assistant'` would count keyboard-typed messages against a ceiling built for
+/// UNATTENDED spend. `from_relay_id` is `NULL` for every turn a person or Telegram wrote and is
+/// never set on the modes already listed.
+///
+/// **Bounded by `since` in SQL, and read from a covering index.** Callers only want runs still
+/// spending when their window opened (`overlaps_window`); the bound is a prefilter one minute wide
+/// of `since`, compared as text against the stored RFC 3339 strings, and the exact test stays in
+/// Rust. Every column read is in `runs_spend_cover` (migration 0320) so SQLite never touches the
+/// table rows: reaching the cost columns walks each run's transcript overflow pages.
+async fn autonomous_rows(pool: &SqlitePool, since: DateTime<Utc>) -> sqlx::Result<Vec<SpendRow>> {
+    let bound = since
+        .checked_sub_signed(chrono::Duration::minutes(1))
+        .unwrap_or(since)
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
     let raw: Vec<RawRow> = sqlx::query_as(
         "SELECT session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens, num_turns,
                 created_at, completed_at, model_watch, model_requested_at
-         FROM runs
-         WHERE mode IN ('shadow', 'worktree', 'email_triage', 'council', 'team')
-            OR from_relay_id IS NOT NULL",
+         FROM runs INDEXED BY runs_spend_cover
+         WHERE (completed_at IS NULL OR completed_at >= ?1)
+           AND (mode IN ('shadow', 'worktree', 'email_triage', 'council', 'team')
+                OR from_relay_id IS NOT NULL)",
     )
+    .bind(bound)
     .fetch_all(pool)
     .await?;
     spend_rows(raw)
@@ -298,10 +271,8 @@ async fn autonomous_rows(pool: &SqlitePool) -> sqlx::Result<Vec<SpendRow>> {
 
 /// The runs one job has spent money on.
 ///
-/// Not filtered by mode, unlike the global figure: every run carrying this `job_id` was started by
-/// the job, so the mode list would only be a way to miss one. Filtered by nothing else either —
-/// a job's budget is for the whole job, and clipping it to a calendar window would let a job that
-/// crossed midnight start again with a full purse.
+/// Not filtered by mode (every run with this `job_id` was started by the job) nor by calendar
+/// window: a job's budget is for the whole job, and clipping it would refill it at midnight.
 async fn job_rows(pool: &SqlitePool, job_id: i64) -> sqlx::Result<Vec<SpendRow>> {
     let raw: Vec<RawRow> = sqlx::query_as(
         "SELECT session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens, num_turns,
@@ -318,11 +289,9 @@ async fn job_rows(pool: &SqlitePool, job_id: i64) -> sqlx::Result<Vec<SpendRow>>
 /// The relay-born runs downstream of `root_run_id`, the turn a person wrote that a relay chain
 /// started from.
 ///
-/// Walked downward through `chat_relays.sending_run_id` → `runs.from_relay_id`, so a fan-out — one
-/// turn relaying to two conversations — counts both branches, which a walk up from the sending run
-/// would not. `UNION`, not `UNION ALL`: a row cycle left by a hand-edit ends the recursion instead
-/// of looping. The root itself is left out: it is the turn a person typed and was there for, the
-/// same reason `autonomous_rows` leaves it out of the house ceiling.
+/// Walked downward through `chat_relays.sending_run_id` → `runs.from_relay_id`, so a fan-out
+/// counts both branches. `UNION`, not `UNION ALL`: a row cycle ends the recursion instead of
+/// looping. The root itself is left out: a person typed it, as in `autonomous_rows`.
 async fn relay_chain_rows(pool: &SqlitePool, root_run_id: i64) -> sqlx::Result<Vec<SpendRow>> {
     let raw: Vec<RawRow> = sqlx::query_as(
         "WITH RECURSIVE chain(id) AS (
@@ -372,17 +341,12 @@ pub async fn set_relay_chain_limit(pool: &SqlitePool, limit_usd: f64) -> sqlx::R
 
 /// What one project's runs cost over a window, for the workspace's cost reading.
 ///
-/// The third sibling of the two above, and here rather than in `project/readings.rs` for the reason
-/// the note below already gives: what a run contributed to spend is decided in one place. A reading
-/// that computed its own total would drift from the ceiling that governs the same runs, and the two
-/// numbers disagreeing on the same screen is worse than either being slightly wrong.
+/// Lives here, not in `project/readings.rs`, so what a run contributed to spend is decided in one
+/// place and never drifts from the ceiling.
 ///
-/// Not filtered by mode, unlike the global figure. That list exists to say what the *ceiling*
-/// restrains — a chat turn is exempt because a person is waiting on it — but the question here is
-/// what this project cost, and money a person spent interactively is money the project cost.
+/// Not filtered by mode: the question is what this project cost, interactive spend included.
 ///
-/// The window is on `created_at`: a run that started inside it belongs to it, even if it finished
-/// after. The alternative would move a long run between windows depending on when it was asked.
+/// The window is on `created_at`, so a long run does not move between windows with the asking time.
 pub async fn project_spend(
     pool: &SqlitePool,
     project_id: &str,
@@ -419,20 +383,20 @@ pub async fn project_spend(
 /// Whose judge calls a spend reader is asking about.
 pub enum JudgeSpendScope<'a> {
     /// Every judge call. The judge is only consulted for `shadow` and `worktree` runs, both on the
-    /// autonomy list `autonomous_rows` spells out, so "all" IS the autonomous figure.
+    /// autonomy list, so "all" IS the autonomous figure.
     All,
     Project(&'a str),
     Job(i64),
 }
 
-/// Spec A D12: what the judge cost, summed on its own from `judge_verdicts.cost_usd` and `judge_resolutions.cost_usd` (spec B D13) and never
-/// written into `runs.cost_usd` (that column is overwritten when a run terminates, and NULL there
-/// is the "approximate from the time" signal `compute_spend` reads). Every consultation counts,
-/// observation included: it costs money before the judge decides anything.
+/// What the judge cost, summed on its own from `judge_verdicts.cost_usd` and
+/// `judge_resolutions.cost_usd`, never written into `runs.cost_usd` (overwritten when a run
+/// terminates; NULL there is the "approximate from the time" signal `compute_spend` reads). Every
+/// consultation counts, observation included.
 ///
 /// `since`/`until` bound each table's `created_at`; a verdict is instantaneous, so there is no
-/// overlap question like `overlaps_window`'s. Three spelled-out queries, each summing both tables, rather than one assembled,
-/// for the reason `spend_rows` gives.
+/// `overlaps_window` question. Three spelled-out queries, each summing both tables, rather than
+/// one assembled (see `spend_rows`).
 pub async fn judge_spend(
     pool: &SqlitePool,
     since: Option<DateTime<Utc>>,
@@ -506,9 +470,8 @@ pub fn parse_run_timestamp(value: &str) -> sqlx::Result<DateTime<Utc>> {
         .map_err(|error| sqlx::Error::Protocol(format!("invalid run timestamp {value}: {error}")))
 }
 
-/// Spelled out twice above rather than assembled, because sqlx refuses SQL built at runtime — a
-/// guard worth keeping. What the two queries share is the parsing, and that lives here so a
-/// timestamp cannot come to mean two different things depending on which limit is asking.
+/// The queries above are spelled out because sqlx refuses SQL built at runtime; the shared
+/// parsing lives here so a timestamp means one thing to every limit.
 fn spend_rows(raw: Vec<RawRow>) -> sqlx::Result<Vec<SpendRow>> {
     let parse = parse_run_timestamp;
 
@@ -545,10 +508,9 @@ fn spend_rows(raw: Vec<RawRow>) -> sqlx::Result<Vec<SpendRow>> {
 
 /// What one job has spent, all of it, summed run by run exactly as the global figure is.
 ///
-/// The same arithmetic as the house limit and deliberately so: a resumed node and the run it
-/// resumed each reported their own invocation, so both count, and a run whose cost the CLI never
-/// reported is approximated from elapsed time rather than treated as free — *failing to measure a
-/// cost cannot mean treating it as zero* (decision of 2026-07-20).
+/// The same arithmetic as the house limit: a resumed node and the run it resumed each reported
+/// their own invocation, so both count, and an unreported cost is approximated from elapsed time,
+/// never treated as zero.
 pub async fn job_spend(pool: &SqlitePool, job_id: i64, now: DateTime<Utc>) -> sqlx::Result<f64> {
     let cfg = load_budget_config(pool).await?;
     let rows = job_rows(pool, job_id).await?;
@@ -558,14 +520,12 @@ pub async fn job_spend(pool: &SqlitePool, job_id: i64, now: DateTime<Utc>) -> sq
 
 /// Total autonomous spend in the current budget window (calendar-anchored in UTC by the configured period).
 ///
-/// A run counts if it was still spending when the window opened, by the same rule and for the same
-/// reason as `hourly_spend`: `created_at >= since` left a run begun before midnight and still going
-/// after it out of the new day altogether. A known cost counts whole, an approximated one for its
-/// time inside the window.
+/// A run counts if it was still spending when the window opened (same rule as `hourly_spend`). A
+/// known cost counts whole, an approximated one for its time inside the window.
 pub async fn window_spend(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<f64> {
     let cfg = load_budget_config(pool).await?;
     let since = window_start(cfg.period, now);
-    let rows: Vec<SpendRow> = autonomous_rows(pool)
+    let rows: Vec<SpendRow> = autonomous_rows(pool, since)
         .await?
         .into_iter()
         .filter(|row| overlaps_window(row, since))
@@ -580,33 +540,28 @@ pub async fn window_spend(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result
 
 /// PURE: whether a run was still spending at some point in `[since, now]`.
 ///
-/// The test used to be `created_at >= since`, which asks when a run STARTED rather than whether it
-/// was running. A run that began 61 minutes ago and is burning money right now was invisible to
-/// the hourly cap — and it is the long expensive run, not the short one, that the cap exists to
-/// catch. A run is in the window if it had not finished when the window opened.
+/// A run is in the window if it had not finished when the window opened, so a long expensive run
+/// begun before `since` is still caught.
 fn overlaps_window(row: &SpendRow, since: DateTime<Utc>) -> bool {
     row.completed_at.unwrap_or(DateTime::<Utc>::MAX_UTC) >= since
 }
 
 /// Total autonomous spend in the trailing 60 minutes (independent of the window boundary).
 ///
-/// Counted in full rather than apportioned to the part of the run inside the hour. Splitting a
-/// reported cost across time would be inventing a spending curve the CLI never reports, and it
-/// would contradict this module's own rule that a known cost is authoritative. Counting in full
-/// over-counts a run that finished early in the hour, which is the direction a limit should round:
-/// a $40 run that ended twenty minutes ago is recent spending, and it drops out an hour later.
+/// Counted in full, not apportioned to the part of the run inside the hour: a known cost is
+/// authoritative and the CLI reports no spending curve. Over-counting a run that finished early in
+/// the hour is the direction a limit should round.
 pub async fn hourly_spend(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<f64> {
     let cfg = load_budget_config(pool).await?;
     let since = now - chrono::Duration::hours(1);
-    let rows: Vec<SpendRow> = autonomous_rows(pool)
+    let rows: Vec<SpendRow> = autonomous_rows(pool, since)
         .await?
         .into_iter()
         .filter(|row| overlaps_window(row, since))
         .map(|row| SpendRow {
-            // Only for the rows whose cost is approximated from elapsed time: there the model
-            // already says cost is linear in duration, so clipping the start to the window is that
-            // model applied, not a new one. `cost_usd` ignores this field entirely, which is what
-            // keeps a known cost whole and authoritative.
+            // Only for rows approximated from elapsed time (cost is linear in duration, so clipping
+            // the start to the window applies that model). `cost_usd` ignores this field, which
+            // keeps a known cost whole.
             created_at: row.created_at.max(since),
             ..row
         })
@@ -653,9 +608,8 @@ async fn evaluate_budget(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<
 pub async fn budget_permits_new_run(pool: &SqlitePool, now: DateTime<Utc>) -> BudgetDecision {
     match evaluate_budget(pool, now).await {
         Ok(decision) => decision,
-        // Transient, deliberately: a database that would not answer says nothing about how much has
-        // been spent. Calling it a window ceiling would end a job outright over a read that may well
-        // succeed thirty seconds later, and the failure would be indistinguishable from a real one.
+        // Transient, deliberately: a failed read says nothing about spend, and calling it a window
+        // ceiling would end a job outright over a read that may succeed shortly.
         Err(error) => BudgetDecision::Pause {
             reason: format!("budget check failed, pausing to be safe: {error}"),
             kind: PauseKind::Transient,
@@ -840,8 +794,7 @@ mod tests {
     #[test]
     fn a_resumed_session_counts_every_run_it_was_split_into() {
         // A paused run (no result -> cost None, 30 min -> 1.5 at $3/h) then its resume, which
-        // reports its own invocation and nothing before it: 1.5 + 0.9. Counting only the 0.9 is
-        // the undercount `compute_spend` describes.
+        // reports its own invocation and nothing before it: 1.5 + 0.9, not only the 0.9.
         let rows = vec![
             SpendRow {
                 session_id: Some("s1".into()),
@@ -876,10 +829,8 @@ mod tests {
 
     #[test]
     fn a_later_smaller_report_cannot_erase_spend_already_counted() {
-        // What the old per-session maximum was defending, and summing still holds it: a resume
-        // that reports LESS than the session already spent — which is simply what a cheap turn
-        // after an expensive one looks like — must not wipe out real money and reopen the budget
-        // gate. Nothing is replaced, so the earlier 40 stays counted beside the 0.02.
+        // A resume reporting LESS than the session already spent (a cheap turn after an expensive
+        // one) must not wipe out real money: the earlier 40 stays counted beside the 0.02.
         let rows = vec![
             SpendRow {
                 session_id: Some("s1".into()),
@@ -1044,9 +995,8 @@ mod tests {
         );
     }
 
-    /// The shape of run 900677: no reported cost, open 44.6 hours. Uncapped that was $133.71 at
-    /// $3/h; the approximation stops at four hours, $12, whether the run has ended or is still open
-    /// and measured to `now`.
+    /// No reported cost, open 44.6 hours: the approximation stops at four hours ($12 at $3/h),
+    /// whether the run has ended or is still open and measured to `now`.
     #[test]
     fn an_unreported_cost_is_capped_at_four_hours() {
         let ended = SpendRow {
@@ -1077,8 +1027,8 @@ mod tests {
         );
     }
 
-    /// The cap is a ceiling and nothing else: a run that ran less than four hours is approximated
-    /// exactly as before, three hours at $3/h being $9.
+    /// The cap is a ceiling only: a run under four hours is approximated exactly, three hours at
+    /// $3/h being $9.
     #[test]
     fn an_unreported_cost_under_the_cap_is_unchanged() {
         let rows = vec![SpendRow {
@@ -1144,6 +1094,42 @@ mod tests {
         );
     }
 
+    /// The SQL bound only drops runs that finished before the window opened: a run still going, one
+    /// that finished inside the window and one that finished a few seconds after `since` all come
+    /// back, and `overlaps_window` stays the exact test.
+    #[tokio::test]
+    async fn autonomous_rows_drops_only_runs_finished_before_the_window() {
+        let pool = test_pool().await;
+        for (created, completed) in [
+            ("2026-07-09T08:00:00Z", Some("2026-07-09T09:00:00Z")),
+            ("2026-07-09T23:00:00Z", Some("2026-07-10T00:00:03.5+00:00")),
+            ("2026-07-10T01:00:00Z", Some("2026-07-10T02:00:00Z")),
+            ("2026-07-09T22:00:00Z", None),
+        ] {
+            sqlx::query(
+                "INSERT INTO runs (prompt, status, mode, created_at, completed_at)
+                 VALUES ('p', 'cancelled', 'worktree', ?, ?)",
+            )
+            .bind(created)
+            .bind(completed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let since = ts("2026-07-10T00:00:00Z");
+        let rows = autonomous_rows(&pool, since).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| overlaps_window(row, since)));
+        assert_eq!(
+            autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
     #[tokio::test]
     async fn the_ceiling_counts_nothing_for_a_run_that_never_requested() {
         let pool = test_pool().await;
@@ -1164,7 +1150,9 @@ mod tests {
             .unwrap();
         }
 
-        let rows = autonomous_rows(&pool).await.unwrap();
+        let rows = autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 2);
         // Only the run that may have reached the model is priced: one hour at the default $3/h.
         approx(
@@ -1174,9 +1162,9 @@ mod tests {
     }
 
     /// Migration 0213 gives a superseded run back the time it paused, so an unmeasured one is
-    /// priced for the four minutes it ran and not for the 30.9 hours its approval took (the shape
-    /// of run 900428). Seeded between 0212 and 0213: a fresh database reaches the UPDATE with no
-    /// rows in it. Only the repaired run is unmeasured, so the total is its price alone.
+    /// priced for the four minutes it ran, not the 30.9 hours its approval took. Seeded between
+    /// 0212 and 0213: a fresh database reaches the UPDATE with no rows. Only the repaired run is
+    /// unmeasured, so the total is its price alone.
     #[tokio::test]
     async fn a_superseded_run_with_no_cost_is_priced_up_to_its_pause() {
         let pool = crate::testdb::pool_migrated_through(212).await;
@@ -1235,7 +1223,9 @@ mod tests {
                 (4, approved.to_owned()),
             ]
         );
-        let rows = autonomous_rows(&pool).await.unwrap();
+        let rows = autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+            .await
+            .unwrap();
         // Four minutes at $3/h, where the approval time would have hit the four-hour cap ($12).
         approx(
             compute_spend(&rows, ts("2026-08-09T00:00:00Z"), &cfg(3.0)),
@@ -1267,29 +1257,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_gate_execution_is_not_an_autonomous_row() {
-        // This test cannot fail, and is kept only long enough to say so where someone looking for
-        // the property will find it. `run_gate(worktree, command, timeout)` takes no pool and
-        // `gate.rs` contains no SQL, so it is structurally incapable of writing a row; the two
-        // counts below read the same empty table and compare 0 to 0. It was cited during the
-        // instrumentation series as evidence that the gate stays out of the autonomy budget, which
-        // is the mistake this comment exists to stop repeating: a test that exists is not a
-        // property that holds.
-        //
-        // The real claim — that the gate costs the budget nothing because `completed_at` is captured
-        // before it runs — is pinned by `runs::tests::a_gate_is_not_billed_to_the_run_it_measures`,
-        // which can fail. Delete this one once that is habit rather than news.
+        // This test cannot fail: `run_gate` takes no pool and `gate.rs` has no SQL, so the two
+        // counts below compare 0 to 0. The real claim (the gate costs the budget nothing because
+        // `completed_at` is captured before it runs) is pinned by
+        // `runs::tests::a_gate_is_not_billed_to_the_run_it_measures`.
         let pool = test_pool().await;
-        let before = autonomous_rows(&pool).await.unwrap();
-        let after = autonomous_rows(&pool).await.unwrap();
+        let before = autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+            .await
+            .unwrap();
+        let after = autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+            .await
+            .unwrap();
         assert_eq!(after.len(), before.len());
     }
 
     /// Every mode the house spends money on without being watched, and the one it does not.
     ///
-    /// A department is up to `max_parallel` cloud specialists times `max_rounds`, which makes it
-    /// the fastest way to spend in this codebase — leaving it out of the count would have made the
-    /// house budget silently stop measuring the largest thing it governs. Asserted mode by mode so
-    /// that adding an autonomous mode and forgetting the `WHERE` fails here.
+    /// A department is up to `max_parallel` cloud specialists times `max_rounds`, the fastest way
+    /// to spend here. Asserted mode by mode so that adding an autonomous mode and forgetting the
+    /// `WHERE` fails here.
     #[tokio::test]
     async fn every_autonomous_mode_is_counted_and_an_attended_one_is_not() {
         let pool = test_pool().await;
@@ -1307,8 +1293,7 @@ mod tests {
             )
             .await;
         }
-        // The desktop app's own turns: somebody is at the screen paying attention, so they are the
-        // person's spending and not the machine's.
+        // The desktop app's own turns: somebody is at the screen, so they are the person's spending.
         insert_run(
             &pool,
             "assistant",
@@ -1319,7 +1304,9 @@ mod tests {
         )
         .await;
 
-        let rows = autonomous_rows(&pool).await.unwrap();
+        let rows = autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+            .await
+            .unwrap();
         assert_eq!(
             rows.len(),
             5,
@@ -1328,14 +1315,9 @@ mod tests {
     }
 
     /// The predicate this counts by is `from_relay_id IS NOT NULL`, not `mode = 'assistant'` —
-    /// see `autonomous_rows`'s own doc for why the mode alone would count the wrong turns. Both
-    /// rows below share `mode = 'assistant'`; only the relay-born one carries `from_relay_id`, and
-    /// only it may count.
-    ///
-    /// `insert_run` cannot write the relay-born row — it has no `from_relay_id` parameter, and
-    /// every other test in this file relies on that shape staying as it is — so this test writes
-    /// that one row itself, directly, rather than widening a helper twenty-odd call sites share for
-    /// a column only this test needs.
+    /// see `autonomous_rows` for why the mode alone would count the wrong turns. Both rows below
+    /// share `mode = 'assistant'`; only the relay-born one carries `from_relay_id`, and only it
+    /// may count. `insert_run` has no `from_relay_id` parameter, so this test writes that row itself.
     #[tokio::test]
     async fn a_relay_born_run_counts_and_a_keyboard_typed_one_does_not() {
         let pool = test_pool().await;
@@ -1359,7 +1341,9 @@ mod tests {
         .await
         .unwrap();
 
-        let rows = autonomous_rows(&pool).await.unwrap();
+        let rows = autonomous_rows(&pool, DateTime::<Utc>::MIN_UTC)
+            .await
+            .unwrap();
         assert_eq!(
             rows.len(),
             1,
@@ -1412,13 +1396,9 @@ mod tests {
         approx(window_spend(&pool, now).await.unwrap(), 1.5);
     }
 
-    /// A council is up to eight cloud invocations plus a chairman, all from one sentence, and that
-    /// is the shape of spend the window ceiling exists to bound.
-    ///
-    /// `assistant` beside it in this test is the contrast that makes the inclusion a decision rather
-    /// than an oversight: a chat turn is also asked for by a person and is also watched by one, and
-    /// it stays out because it is ONE turn — pausing it over the night's jobs would silence the
-    /// remote control rather than restrain the agent.
+    /// A council is up to eight cloud invocations plus a chairman, all from one sentence, the shape
+    /// of spend the window ceiling exists to bound. `assistant` beside it stays out: it is ONE turn
+    /// a person is waiting on.
     #[tokio::test]
     async fn council_runs_count_towards_the_window() {
         let pool = test_pool().await;
@@ -1508,9 +1488,7 @@ mod tests {
         approx(hourly_spend(&pool, now).await.unwrap(), 0.4);
     }
 
-    /// The hourly cap is a brake on bursts, and the run it most needs to see is the long expensive
-    /// one — which was the single shape it could not see, because the test asked when a run started
-    /// rather than whether it was running.
+    /// The hourly cap must see the long expensive run: one that started earlier but is still running.
     #[tokio::test]
     async fn hourly_spend_sees_a_run_that_started_before_the_hour_and_is_still_going() {
         let pool = test_pool().await;
@@ -1529,9 +1507,7 @@ mod tests {
         approx(hourly_spend(&pool, now).await.unwrap(), 40.0);
     }
 
-    /// Counted in full, not apportioned: splitting a reported cost across time would invent a
-    /// spending curve the CLI never reports. Over-counting a run that ended early in the hour is
-    /// the direction a limit should round, and it drops out an hour after it finishes.
+    /// Counted in full, not apportioned; it drops out an hour after it finishes.
     #[tokio::test]
     async fn a_known_cost_stays_whole_while_it_overlaps_the_hour() {
         let pool = test_pool().await;
@@ -1561,9 +1537,8 @@ mod tests {
         );
     }
 
-    /// An unknown cost is approximated from elapsed time, so for those rows the linear model is the
-    /// whole basis of the number — and clipping the start to the window is that model applied
-    /// rather than a second one invented on top.
+    /// An unknown cost is approximated linearly from elapsed time; clipping the start to the window
+    /// applies that same model.
     #[tokio::test]
     async fn an_approximated_cost_counts_only_its_time_inside_the_hour() {
         let pool = test_pool().await;
@@ -1629,11 +1604,9 @@ mod tests {
         approx(hourly_spend(&pool, now).await.unwrap(), 0.7); // within the trailing hour -> included
     }
 
-    /// The window had the bug the hourly cap had: `created_at >= since` asks when a run STARTED,
-    /// so a run begun at 23:00 and still spending at 01:00 counted nothing toward the new day — the
-    /// long expensive run walking through the ceiling on a technicality. Same answer as the hourly
-    /// cap: a run counts in a window it had not finished before, a known cost whole, an
-    /// approximated one for its time inside the window.
+    /// A run begun at 23:00 and still spending at 01:00 counts toward the new day: a run counts in
+    /// a window it had not finished before, a known cost whole, an approximated one for its time
+    /// inside the window.
     #[tokio::test]
     async fn window_spend_sees_a_run_that_straddles_the_window_start() {
         let pool = test_pool().await;
@@ -1862,10 +1835,8 @@ mod tests {
         ));
     }
 
-    /// A caller that can park and come back — a job, as opposed to a single run — needs to know
-    /// which of the two limits stopped it. The hourly brake reopens by itself within the hour; the
-    /// window ceiling does not reopen until the period rolls over, which for the default monthly
-    /// window is weeks away. Waiting out the first is patience; waiting out the second is a hang.
+    /// A job that can park needs to know which limit stopped it: the hourly brake reopens within
+    /// the hour, the window ceiling not until the period rolls over (weeks, by default).
     #[tokio::test]
     async fn the_hourly_brake_reopens_by_itself_and_the_window_ceiling_does_not() {
         let pool = test_pool().await;
@@ -1923,8 +1894,8 @@ mod tests {
         ));
     }
 
-    /// A budget that cannot be read says nothing about how much has been spent. Reporting it as the
-    /// window ceiling would end a job outright over a read that may well succeed on the next tick.
+    /// A budget that cannot be read says nothing about spend; reporting it as the window ceiling
+    /// would end a job over a read that may succeed on the next tick.
     #[tokio::test]
     async fn an_unreadable_budget_is_transient_rather_than_a_spent_window() {
         let pool = test_pool().await;
@@ -1973,9 +1944,8 @@ mod tests {
         .unwrap();
     }
 
-    /// Spec A D12: the judge's cost reaches all four spend readers, observation included, and the
-    /// run's own cost is never touched — `runs.cost_usd` is overwritten at termination, and NULL
-    /// there means "approximate from the time", which a judge's cents would hide.
+    /// The judge's cost reaches all four spend readers, observation included, and the run's own
+    /// cost is never touched: NULL in `runs.cost_usd` means "approximate from the time".
     #[tokio::test]
     async fn the_judge_is_counted_apart_and_never_in_the_run_row() {
         let pool = test_pool().await;
@@ -2009,7 +1979,7 @@ mod tests {
         assert_eq!(run_cost, 1.0);
     }
 
-    /// Spec B D13: the resolver's cost reaches the same four readers, apart from the run's own.
+    /// The resolver's cost reaches the same four readers, apart from the run's own.
     #[tokio::test]
     async fn the_resolver_is_counted_with_the_judge() {
         let pool = test_pool().await;

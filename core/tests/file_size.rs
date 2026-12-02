@@ -140,20 +140,34 @@ fn problems(counts: &BTreeMap<String, usize>, ceilings: &BTreeMap<String, usize>
 fn no_core_file_holds_more_code_than_its_ceiling() {
     let built_in = Path::new(env!("CARGO_MANIFEST_DIR"));
     let running_in = std::env::current_dir().expect("the working directory should be readable");
-    assert_eq!(
-        built_in,
-        running_in.as_path(),
-        "this test binary was compiled in {} and is running in {} — a shared target directory has \
-         handed this checkout a binary built somewhere else. Touch this file to force a rebuild.",
+    // Canonicalised so `\\?\` prefixes, drive-letter case and symlinks on Windows do not read as
+    // a different checkout. The scan roots are fixed at compile time, so a binary built in
+    // another worktree cannot be pointed here: it can only be named and rebuilt.
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    assert!(
+        same(built_in, &running_in),
+        "stale test binary built in {}, running in {}: touch core/tests/file_size.rs or cargo \
+         clean -p nucleos-core",
         built_in.display(),
         running_in.display(),
     );
 
-    let counts = crate::source_scan::rust_files()
+    // This file compiles into the `nucleos-daemon` binary's unit tests (see `src/main.rs`), whose
+    // package is `core/crates/nucleos-daemon`; the sources and the baseline hang from `core/`, two
+    // levels up, which is also the root `nucleos_core::source_scan` scans from.
+    let core_root = built_in
+        .parent()
+        .and_then(Path::parent)
+        .expect("the daemon package sits two levels below core/");
+
+    let counts = nucleos_core::source_scan::rust_files()
         .into_iter()
         .map(|path| {
             let name = path
-                .strip_prefix(built_in)
+                .strip_prefix(core_root)
                 .expect("every source root is inside the package")
                 .components()
                 .map(|part| part.as_os_str().to_string_lossy())
@@ -176,7 +190,7 @@ fn no_core_file_holds_more_code_than_its_ceiling() {
     );
 
     let ceilings = baseline(
-        &fs::read_to_string(built_in.join("file-size-baseline.txt"))
+        &fs::read_to_string(core_root.join("file-size-baseline.txt"))
             .expect("file-size-baseline.txt should be readable"),
     );
 

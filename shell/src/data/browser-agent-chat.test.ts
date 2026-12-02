@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 const daemon = vi.hoisted(() => ({ apiFetch: vi.fn(), apiText: vi.fn(), probeHealth: vi.fn() }));
 vi.mock("./client", async (original) => ({
@@ -27,7 +28,7 @@ import { NO_PROJECT } from "./browser-tabs";
 import { createAppQueryClient } from "../app/queryClient";
 
 /**
- * The data layer of the linked browser agent (plan leaf P1), against the daemon
+ * The data layer of the linked browser agent, against the daemon
  * contract only: the network is `apiFetch`, mocked. `createElement` rather than
  * JSX, so this file stays a `.ts` like the other data tests.
  */
@@ -44,7 +45,7 @@ function wrapper({ children }: { children: ReactNode }) {
   return createElement(QueryClientProvider, { client: createAppQueryClient() }, children);
 }
 
-/** `GET /browser/sessions` rows carry `chat_id` once the daemon side lands; typed locally until then. */
+/** `GET /browser/sessions` rows carry `chat_id`; typed locally. */
 type SessionRow = BrowserSession & { chat_id: string | null };
 
 function session(id: number, chatId: string | null): SessionRow {
@@ -156,6 +157,56 @@ describe("createBrowserTask", () => {
     expect(call(2).path).toBe("/assistant/chats/child-1/link");
     expect(call(3).path).toBe("/assistant/message");
     expect(started.queued).toBe(true);
+  });
+
+  it("createBrowserTask binds the new chat to the tab after the link and before the first message", async () => {
+    const order: string[] = [];
+    daemon.apiFetch.mockImplementation((path: string) => {
+      order.push(path);
+      if (path === "/assistant/chats") return Promise.resolve({ chat_id: "child-1" });
+      if (path === "/assistant/chats/child-1/link") return Promise.resolve({ link: link("child-1", null) });
+      if (path === "/assistant/message") return Promise.resolve({ turn_id: 7 });
+      return Promise.reject(new Error(`unexpected ${path}`));
+    });
+    invoke.mockImplementation(async (command: string) => {
+      order.push(command);
+    });
+
+    await createBrowserTask("Find a flight", null, { tabId: "t1", project: "alpha", url: "https://example.com/" });
+
+    expect(invoke).toHaveBeenCalledWith("browser_tab_bind", {
+      tabId: "t1",
+      conversationId: "child-1",
+      treeId: null,
+      project: "alpha",
+      url: "https://example.com/",
+    });
+    expect(order).toEqual([
+      "/assistant/chats",
+      "/assistant/chats/child-1/link",
+      "browser_tab_bind",
+      "/assistant/message",
+    ]);
+  });
+
+  it("createBrowserTask archives the new chat when the bind is refused, and never sends the task", async () => {
+    const refused = new Error("tab already bound");
+    daemon.apiFetch.mockImplementation((path: string, init?: RequestInit) => {
+      if (path === "/assistant/chats" && init?.method === "POST") return Promise.resolve({ chat_id: "child-1" });
+      if (path === "/assistant/chats/child-1/link") return Promise.resolve({ link: link("child-1", null) });
+      if (path === "/assistant/chats/child-1" && init?.method === "DELETE") return Promise.resolve(undefined);
+      return Promise.reject(new Error(`unexpected ${path}`));
+    });
+    invoke.mockRejectedValue(refused);
+
+    await expect(
+      createBrowserTask("Find a flight", null, { tabId: "t1", project: "alpha", url: "https://example.com/" }),
+    ).rejects.toBe(refused);
+
+    expect(daemon.apiFetch.mock.calls.some(([p]) => p === "/assistant/message")).toBe(false);
+    expect(
+      daemon.apiFetch.mock.calls.some(([p, i]) => p === "/assistant/chats/child-1" && i?.method === "DELETE"),
+    ).toBe(true);
   });
 
   it("createBrowserTask archives the new chat and rethrows when the first message fails", async () => {

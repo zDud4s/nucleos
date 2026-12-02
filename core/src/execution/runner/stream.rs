@@ -95,10 +95,8 @@ pub(super) fn task_event(
 
 /// How long this turn's prompt cache lives: `"1h"`, `"5m"`, or `None` when the stream never said.
 ///
-/// Read off the `cache_creation` split the API reports on every usage block. The main agent's
-/// messages decide it — a subagent's cache is its own — and the `result`'s usage is the fallback
-/// for a stream with no such message. Any 1-hour write wins: that is the entry that outlives the
-/// others.
+/// Read off the main agent's `cache_creation` split (a subagent's cache is its own), with the
+/// `result`'s usage as fallback. Any 1-hour write wins.
 pub fn cache_ttl_from_stream(stdout: &str) -> Option<&'static str> {
     fn ttl_of(usage: Option<&serde_json::Value>) -> Option<&'static str> {
         let split = usage?.get("cache_creation")?;
@@ -184,8 +182,8 @@ pub fn model_from_stream(stdout: &str) -> Option<String> {
 
 /// Context occupied while a Claude `stream-json` run is still alive.
 ///
-/// This is deliberately separate from `extract_usage`: assistant events describe current context
-/// pressure during a run, while the final result describes aggregate usage after it has ended.
+/// Separate from `extract_usage`: assistant events give current context pressure, the final result
+/// aggregate usage.
 pub fn context_fill_from_line(line: &str, current: Option<i64>) -> Option<i64> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return current;
@@ -229,12 +227,8 @@ pub fn context_fill_from_line(line: &str, current: Option<i64>) -> Option<i64> {
 
 /// The fullest the stream ever got, rather than where it ended.
 ///
-/// Written on top of `context_fill_from_line` instead of re-reading the JSON: there is one
-/// definition of "what occupies the window" — `input_tokens + cache_read_input_tokens +
-/// cache_creation_input_tokens` — and it lives there. Two copies would drift the day the CLI added a third counter, and drift silently.
-///
-/// The `None` in the call is deliberate: what is wanted is what THIS line says, not the running
-/// total, so that the larger of the two can be chosen here.
+/// Built on `context_fill_from_line` so there is one definition of what occupies the window
+/// (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`).
 pub fn context_peak_from_line(line: &str, current: Option<i64>) -> Option<i64> {
     match context_fill_from_line(line, None) {
         Some(fill) => Some(current.map_or(fill, |peak| peak.max(fill))),
@@ -244,39 +238,41 @@ pub fn context_peak_from_line(line: &str, current: Option<i64>) -> Option<i64> {
 
 /// The environment this run's context window is expressed in, or nothing when it names none.
 ///
-/// A function rather than two lines at the spawn site for one reason: the variable's NAME is the
-/// part that fails silently. A typo in it leaves the CLI on its own default window, the daemon
-/// still writes the number the window draws, and the only symptom is a conversation that compacts
-/// at a size nobody asked for. Spelled once, here, where a test can read it back.
+/// A function so the variable's NAME is spelled once: a typo fails silently, leaving the CLI on its
+/// own window while the daemon still draws the number it wrote.
 pub fn window_env(request: &RunRequest) -> Option<(&'static str, String)> {
     request
         .context_window
         .map(|window| ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", window.to_string()))
 }
 
+/// `BASH_DEFAULT_TIMEOUT_MS`: what a Bash call gets when it names no timeout. The CLI's own default
+/// is two minutes, which kills a `python scripts/heavy.py` call that is only waiting for a slot.
+/// Ten minutes is the timeout `heavy.py` tells its caller to retry with after its exit 75.
+pub const BASH_DEFAULT_TIMEOUT_MS: &str = "600000";
+
+/// `BASH_MAX_TIMEOUT_MS`: the most a Bash call may ask for. Above `heavy.py`'s ten-minute stall
+/// watchdog (exit 76) on purpose, so that the watchdog fires, and leaves its thread dump, before the
+/// CLI's own timeout kills the shell and the evidence with it.
+pub const BASH_MAX_TIMEOUT_MS: &str = "720000";
+
+/// The environment that bounds a Bash call coherently with `scripts/heavy.py` (75 = retry with
+/// timeout 600000, 76 = stalled and killed). Set before `request.env` at the spawn site, like
+/// [`window_env`], so an explicit entry still wins.
+pub fn bash_timeout_env() -> [(&'static str, &'static str); 2] {
+    [
+        ("BASH_DEFAULT_TIMEOUT_MS", BASH_DEFAULT_TIMEOUT_MS),
+        ("BASH_MAX_TIMEOUT_MS", BASH_MAX_TIMEOUT_MS),
+    ]
+}
+
 /// The environment that takes background tasks away from a run nothing can wake, or nothing for a
 /// run something can.
 ///
-/// A background task reports back by waking the session that started it, and a run with no later
-/// turn has no session left to wake: once its turn ends the CLI exits and kills the task with it.
-/// Measured on run 900473 (CLI 2.1.263): the model launched the gate's build in the background,
-/// ended its turn with "I'll wait for the background gate build (task `b84qqcytz`) to finish before
-/// continuing — it'll notify automatically when done", and the stream closed on that task being
-/// `killed`. The run was recorded `completed`, its work half done and uncommitted. A `sleep 20`
-/// launched the same way reproduces it in thirteen seconds.
-///
-/// With `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` the CLI takes `run_in_background` out of the
-/// `Bash` schema, so the same request is refused as an unexpected parameter and nothing is left
-/// running when the turn ends — measured with the same prompt against the same CLI.
-///
-/// Only a steerable run with somewhere its later turns come from keeps them: its process outlives
-/// the turn, which is what a task's notification needs. A steerable run with no channel closes its
-/// stdin after the opening turn, and for this purpose is a headless run.
-///
-/// A chat turn (`background_tasks`) keeps them too: a person is watching it, and returning `None`
-/// also exempts it from the orphan check at turn end.
-///
-/// Set before `request.env` at the spawn site, like [`window_env`], so an explicit entry still wins.
+/// A background task wakes the session that started it, and a run with no later turn has none
+/// left: once its turn ends the CLI exits and kills the task, yet the run would be recorded
+/// `completed` half done. Only a steerable run with a channel, or a chat turn (`background_tasks`),
+/// keeps them. Set before `request.env` at the spawn site, like [`window_env`].
 pub fn background_env(request: &RunRequest) -> Option<(&'static str, &'static str)> {
     let can_be_woken = request.steerable && request.messages.is_some();
     (!can_be_woken && !request.background_tasks)
@@ -368,56 +364,24 @@ pub fn compacted_from_line(line: &str, current: bool) -> bool {
         && value.get("status").and_then(serde_json::Value::as_str) == Some("compacting")
 }
 
-/// Usage reported by the final `result` event of a Claude `stream-json` transcript.
-///
-/// Missing fields stay unknown rather than becoming measured zeroes. `num_turns` belongs to the
-/// result event itself; the token counts live under its `usage` object.
 /// The processes kept alive between a conversation's turns, held so the kernel takes them down if
 /// this daemon goes without getting the chance to.
 ///
-/// A `Litter` and not a `TreeKiller`: the two are the same primitive with opposite flags, and this
-/// is the one whose promise survives the daemon being killed rather than asked to stop.
-pub(super) static KEPT_ALIVE: std::sync::LazyLock<crate::process_tree::Litter> =
+/// A `Litter` and not a `TreeKiller`: its promise survives the daemon being killed, not just asked
+/// to stop.
+pub(crate) static KEPT_ALIVE: std::sync::LazyLock<crate::process_tree::Litter> =
     std::sync::LazyLock::new(crate::process_tree::Litter::new);
 
-/// Where a pending tool call opens and closes in the stream: an assistant line's `tool_use` ids
-/// open, a user line's `tool_result.tool_use_id`s close. Pure, so both readers that exempt an open
-/// tool call from the silence deadline — the one-shot loop in `claude.rs` and a kept process's
-/// `LiveChat::gather` — share one reading of it.
+/// Where a pending tool call opens and closes in the stream, for any engine: the line's
+/// `ToolStarted` events open a call and its `ToolEnded` events close it (see `fold`). Pure, so every
+/// reader that exempts an open tool call from the silence deadline — the one-shot loops of Claude and
+/// Codex and a kept process's `LiveChat::gather` — shares one reading of it.
 pub fn track_open_tools(line: &str, open: &mut std::collections::HashSet<String>) {
-    if !line.contains("tool_use") && !line.contains("tool_result") {
+    // Cheap exit for the bulk of a stream: no engine opens or closes a call without one of these.
+    if !line.contains("tool_use") && !line.contains("tool_result") && !line.contains("item.") {
         return;
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-        return;
-    };
-    let Some(items) = value
-        .pointer("/message/content")
-        .and_then(serde_json::Value::as_array)
-    else {
-        return;
-    };
-    match value.get("type").and_then(serde_json::Value::as_str) {
-        Some("assistant") => {
-            for item in items {
-                if item.get("type").and_then(serde_json::Value::as_str) == Some("tool_use")
-                    && let Some(id) = item.get("id").and_then(serde_json::Value::as_str)
-                {
-                    open.insert(id.to_owned());
-                }
-            }
-        }
-        Some("user") => {
-            for item in items {
-                if item.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")
-                    && let Some(id) = item.get("tool_use_id").and_then(serde_json::Value::as_str)
-                {
-                    open.remove(id);
-                }
-            }
-        }
-        _ => {}
-    }
+    super::fold::fold_open_tools(&super::fold::events_of(line).1, open);
 }
 
 #[cfg(test)]

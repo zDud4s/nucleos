@@ -1,16 +1,14 @@
-//! Chat commands (flow D, Anexo D D.8): the port of `shortcuts/router.go`. P0 holds the `Intent`
-//! type; A2 owns the real routing and `execute`.
+//! Chat commands: the port of `shortcuts/router.go`. `Intent` is what a message asks for, `route`
+//! parses typed text and `execute` runs it.
 //!
-//! `execute`, `answer_capture` and `capture_target` take `ingest::Inbound` and `contract::InMessage`
-//! as annex D says. In A1 the placeholder `route` only ever yields `Pair` and `Chat`, and
-//! `capture_target` finds nothing, so `execute` and `answer_capture` are unreachable until A2.
+//! `execute`, `answer_capture` and `capture_target` take `ingest::Inbound` and `contract::InMessage`.
 
 use super::strings::{self, Text};
 use super::{access, contract, ingest, media, outbox};
 use crate::state::AppState;
 use crate::tree_job::decisions::{self, Decision, DecisionError};
 
-/// The one channel whose owner may answer a tree decision (D7): e-mail and Fleet do not approve.
+/// The one channel whose owner may answer a tree decision: e-mail and Fleet do not approve.
 const DECISION_CHANNEL: &str = "telegram";
 
 /// What a message asks for. Port of `shortcuts.Intent` plus the channel-only commands.
@@ -188,8 +186,7 @@ fn has_prefix_fold(s: &str, prefix: &str) -> bool {
 }
 
 /// Runs a command and enqueues its answer in the same conversation, through service functions only
-/// (no HTTP). C2a covers help, budget, proposals, projects and a refused voice command; the rest
-/// arrive with C2b (mail, inbox, note) and C3 (kill, cancel, approve, reject), and C4 (cap).
+/// (no HTTP).
 pub async fn execute(
     state: &AppState,
     at: &ingest::Inbound<'_>,
@@ -287,7 +284,9 @@ async fn run_note(state: &AppState, at: &ingest::Inbound<'_>, text: &str) -> Str
         return strings::render(&Text::NoteUsage);
     }
     let origin = crate::assistant::Origin::Channel(at.channel).as_wire();
-    match crate::owner_notes::create(&state.pool, text, origin).await {
+    // A secret pasted into a note is replaced by its label before anything is written.
+    let text = crate::governance::redact::redact_secrets(text);
+    match crate::owner_notes::create(&state.pool, &text, origin).await {
         Ok(id) => strings::render(&Text::Noted { id }),
         Err(error) => {
             tracing::warn!(channel = at.channel, %error, "a channel note could not be saved");
@@ -525,8 +524,7 @@ pub enum CaptureTarget {
 }
 
 /// Which capture request a message answers, if any: a reply to a capture request or a digest this very
-/// conversation was sent, else the typed `/cap <N> <text>` form. The "open captures" hint of the
-/// Telegram v1 is left out on purpose (Q14).
+/// conversation was sent, else the typed `/cap <N> <text>` form.
 pub async fn capture_target(
     state: &AppState,
     at: &ingest::Inbound<'_>,
@@ -676,6 +674,7 @@ mod tests {
         assert_eq!(route("  Approve   7 "), Intent::Approve(7));
         assert_eq!(route("reject 3"), Intent::Reject(3));
         assert_eq!(route("REJECT 3"), Intent::Reject(3));
+        assert_eq!(route("reject 12"), Intent::Reject(12));
         assert_eq!(route("approve"), chat("approve"));
         assert_eq!(route("approve x"), chat("approve x"));
         assert_eq!(route("approve 1 2"), chat("approve 1 2"));
@@ -930,6 +929,28 @@ mod tests {
         );
         let answer = the_one_answer(&state).await;
         assert!(answer.starts_with("Noted (#"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn execute_note_redacts_secrets_before_storing() {
+        let state = crate::channels::testkit::state().await;
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        run(&state, Intent::Note(format!("deploy token {secret} ok"))).await;
+        let stored: String = sqlx::query_scalar("SELECT note_text FROM owner_notes")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, "deploy token [SECRET:github] ok");
+        let answer = the_one_answer(&state).await;
+        assert!(answer.starts_with("Noted (#"), "{answer}");
+        assert!(!answer.contains(secret), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn execute_note_whitespace_only_answers_usage() {
+        let state = crate::channels::testkit::state().await;
+        run(&state, Intent::Note("  \n ".to_string())).await;
+        assert_eq!(the_one_answer(&state).await, "Usage: /note <text>");
     }
 
     #[tokio::test]
@@ -1435,11 +1456,9 @@ mod tests {
     }
 
     async fn decision_now(state: &AppState, id: &str) -> decisions::Decision {
-        decisions::list(&state.pool)
+        decisions::get(&state.pool, id)
             .await
             .unwrap()
-            .into_iter()
-            .find(|decision| decision.id == id)
             .expect("the decision is still there")
     }
 

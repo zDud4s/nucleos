@@ -1,6 +1,5 @@
-//! Integration steps (spec 2026-11-09 passos de integracao §1-§2): the project's declared programs
-//! run on the merged tree in the integration worktree, after the merge and before the gate, and what
-//! they changed lands as one `integrate:` commit on top of the merge.
+//! Integration steps: the project's declared programs run on the merged tree in the integration
+//! worktree, after the merge and before the gate, and what they changed lands as one `integrate:` commit on top of the merge.
 //!
 //! Exclusivity comes from the queue: one operation per repository at a time, so nothing else moves
 //! the integration worktree while a step runs. A step failing is terminal for the land — its reason
@@ -64,11 +63,8 @@ pub fn integration_steps_of(project_id: &str) -> Result<Vec<IntegrationStep>, Ou
 
 /// Runs `steps` in `run.integration` (HEAD == `run.merge`), then commits what they changed.
 ///
-/// Each step's files are the difference between the tree staged before it and after it, so two
-/// steps touching different files are reported apart even though they share one commit. A step
-/// that moves HEAD (commits, resets, checks out) is refused: the queue owns every commit here.
-/// `git_timeout` is the budget of each git command this function runs, counted fresh after each
-/// step, because a step may legitimately take far longer than git ever should.
+/// Each step's files are the tree diff before/after it. A step that moves HEAD is refused: the queue
+/// owns every commit here. `git_timeout` is the budget of each git command, restarted per step.
 pub async fn run_integration_steps(
     run: &StepRun<'_>,
     steps: &[IntegrationStep],
@@ -186,7 +182,15 @@ async fn run_one(
 
     let env = step_env(run, step);
     let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(DEFAULT_STEP_TIMEOUT_SECS));
-    let ran = crate::gate::run_argv(&argv, run.integration, &env, timeout).await;
+    // The integration worktree is the owner's: queue-gate profile, never a writable grant.
+    let ran = crate::sandbox::gate::run_argv(
+        crate::sandbox::RunMode::QueueGate,
+        &argv,
+        run.integration,
+        &env,
+        timeout,
+    )
+    .await;
     let summary = last_bytes(&ran.tail, STEP_SUMMARY_BYTES);
     let why = if ran.timed_out {
         Some("timed out".to_owned())
@@ -225,7 +229,7 @@ async fn run_builtin(
     }
 }
 
-/// The environment contract of a step (plan 2026-11-09, decision 9).
+/// The environment contract of a step.
 fn step_env(run: &StepRun<'_>, step: &IntegrationStep) -> Vec<(String, String)> {
     let config = if step.config.is_null() {
         "{}".to_owned()

@@ -48,7 +48,25 @@ pub(super) fn queue_op(segment: &str, branch: &str) -> Option<crate::execution::
         .or_else(|| crate::execution::vcs::tag_from_command(segment, branch))
         .or_else(|| crate::execution::vcs::fetch_from_command(segment))
         .or_else(|| crate::execution::vcs::branch_delete_from_command(segment))
+        .or_else(|| crate::execution::vcs::branch_discard_from_command(segment))
+        .or_else(|| crate::execution::vcs::worktree_discard_from_command(segment))
         .or_else(|| crate::execution::vcs::rebase_from_command(segment, branch))
+}
+
+/// Whether `target` (the checkout a command names) is the checkout the session itself stands in.
+/// Fails closed: a session cwd that is not a working tree, or a path that cannot be compared,
+/// is not "own".
+async fn own_checkout(target: &Path, session_cwd: &Path, deadline: Instant) -> bool {
+    let Ok(own) = crate::execution::git_exec::toplevel(session_cwd, deadline).await else {
+        return false;
+    };
+    match (
+        tokio::fs::canonicalize(target).await,
+        tokio::fs::canonicalize(&own).await,
+    ) {
+        (Ok(target), Ok(own)) => target == own,
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -64,7 +82,7 @@ pub struct SessionGitPayload {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub agent_type: Option<String>,
-    /// The hook saw subagent markers on a call that has no usable `agent_id` (D12).
+    /// The hook saw subagent markers on a call that has no usable `agent_id`.
     #[serde(default)]
     pub subagent: bool,
 }
@@ -72,30 +90,23 @@ pub struct SessionGitPayload {
 /// The decision for a session nobody launched: a person's own editor, in a worktree, with no run
 /// behind it.
 ///
-/// **This exists because the pillar was governing the wrong half of its own purpose.** The queue is
-/// there to order git operations *between sessions*, and the sessions doing the most work are the
-/// ones a person opens by hand. Those carry no `NUCLEOS_RUN_ID`, so `ask_daemon.py` expressed no
-/// opinion and git ran directly — measured, not theorised: an editor session was asked to
-/// `git merge master` and it merged, with no hook, no proposal and no row. Every guarantee the queue
-/// offers is a guarantee about requests that reach the queue.
+/// The queue orders git operations *between sessions*, and sessions a person opens by hand carry no
+/// `NUCLEOS_RUN_ID`, so `ask_daemon.py` expresses no opinion for them and git would run directly,
+/// outside the queue. This route closes that.
 ///
-/// **It answers with `deny` or with nothing, never with `allow`**, and that is what makes it safe to
-/// add where the old code chose silence. The comment it replaces was right about its own case:
-/// registered repo-wide, an `allow` emitted by a daemon that does not know what the person is doing
-/// would auto-approve their tools. A refusal grants nothing.
+/// **It answers with `deny` or with nothing, never with `allow`**: registered repo-wide, an `allow`
+/// from a daemon that does not know what the person is doing would auto-approve their tools. A
+/// refusal grants nothing.
 ///
 /// **Only what the queue can actually perform is refused** — the same six parsers that decide it for
-/// runs, not the classifier's much wider `pending_approval` net. That distinction is the difference
-/// between a gate and a wall: the classifier sends everything not provably read-only for approval, so
-/// refusing on its verdict would stop a session at its second command. And a spelling the queue
-/// declines (`git merge --squash`, `git branch -D`) must keep working directly, or it becomes
-/// impossible rather than governed.
+/// runs, not the classifier's much wider `pending_approval` net, which would stop a session at its
+/// second command. A spelling the queue declines (`git merge --squash`, `git branch -D`) must keep
+/// working directly, or it becomes impossible rather than governed.
 ///
 /// The refusal is not a redirect: the operation is admitted here, in the daemon, the daemon waits a
 /// bounded time for the queue to settle it, and the session is told how it ended — or, if it is
-/// still running, that it will be told later. The alternative was to answer "ask the queue
-/// yourself", which would have meant telling every editor session how to obtain the control token —
-/// handing out the master key to avoid one round trip.
+/// still running, that it will be told later. Answering "ask the queue yourself" would mean handing
+/// every editor session the control token.
 pub async fn session_git_decision(
     State(state): State<AppState>,
     Json(payload): Json<SessionGitPayload>,
@@ -140,25 +151,22 @@ pub(super) async fn session_git_decision_within(
     let deadline = std::time::Instant::now() + crate::execution::git_exec::OPERATION_TIMEOUT;
 
     // Per SEGMENT, not per command. Every parser below matches its whole token list as an exact
-    // shape, so a shell operator in front of the git call made the list longer and the match fail —
-    // and a failed match here is an ALLOW. `cd repo && git merge master` was permitted by the route
-    // whose entire purpose is to refuse it, measured against the running daemon. The strictness of
-    // the parsers is not what was wrong and is not touched; they are simply asked about each command
-    // in the line rather than about the line.
+    // shape, so a shell operator in front of the git call would make the match fail, and a failed
+    // match here is an ALLOW (`cd repo && git merge master` would pass). The parsers are asked
+    // about each command in the line rather than about the line.
     //
-    // **And each segment in the directory it runs in.** The branch a merge moves was read from the
-    // session's cwd alone, so `cd <worktree> && git merge master` from a session on `master` queued
-    // `master into master` and reported it performed. The shape is matched first with a stand-in
-    // branch (the parsers only copy the branch into the op), and the real one is read afterwards
-    // from where the segment actually runs.
+    // **And each segment in the directory it runs in.** The branch a merge moves must be read where
+    // the segment runs, not from the session's cwd alone (`cd <worktree> && git merge master` from
+    // a session on `master` would queue `master into master`). The shape is matched first with a
+    // stand-in branch (the parsers only copy the branch into the op), and the real one is read
+    // afterwards.
     let segments = crate::execution::vcs::directed_segments(command);
     let Some((segment, probe)) = segments.iter().find_map(|segment| {
         queue_op(&segment.command, QUEUE_OP_PROBE_BRANCH).map(|probe| (segment, probe))
     }) else {
-        // Declined by the queue is not the same sentence as fine to run by hand, and reading them
-        // as one left `git push --force` passing. A spelling that still writes something other
-        // sessions share is refused with NOTHING queued — there is nothing to queue, because the
-        // queue cannot perform that spelling either. Per segment, for the reason above.
+        // Declined by the queue is not the same as fine to run by hand (else `git push --force`
+        // passes). A spelling that still writes something other sessions share is refused with
+        // NOTHING queued, because the queue cannot perform that spelling either. Per segment.
         let Some(reason) = crate::execution::vcs::shell_segments(command)
             .into_iter()
             .find_map(crate::execution::vcs::unqueueable_but_shared)
@@ -215,7 +223,7 @@ pub(super) async fn session_git_decision_within(
         }
         Err(_) => return no_opinion(),
     };
-    let Some(op) = queue_op(&segment.command, &branch) else {
+    let Some(mut op) = queue_op(&segment.command, &branch) else {
         // The shape matched with the stand-in and not with the real branch: the parsers refuse only
         // a detached HEAD on that ground, and it names no branch the queue could move.
         return Json(
@@ -227,6 +235,29 @@ pub(super) async fn session_git_decision_within(
             .into(),
         );
     };
+
+    // A rebase carries the worktree it was asked from, so the executor can tell the requester's own
+    // checkout from somebody else's when the project grants `rebase-own-worktree`. Only this hook
+    // stamps it, and it withdraws the stamp below when the grant's roles or depth do not cover the
+    // requester.
+    //
+    // **Stamped only when the command targets the session's OWN checkout** (the top level of the
+    // session's cwd). `git -C <another worktree> rebase ...` names somebody else's directory, and
+    // stamping that would let the executor rewrite it as "the requester's own"; it is left `None`
+    // so the normal holder block applies.
+    if let crate::execution::vcs::Op::Rebase { worktree, .. } = &mut op
+        && own_checkout(&root, Path::new(&payload.cwd), deadline).await
+    {
+        *worktree = Some(root.to_string_lossy().into_owned());
+    }
+
+    // A push is accepted only from the owner's top-level session.
+    if matches!(op, crate::execution::vcs::Op::Push { .. }) {
+        let who = role_policy::resolve_requester(&state.pool, &caller, None).await;
+        if !role_policy::may_push(&who) {
+            return Json(deny_with(role_policy::PUSH_REFUSAL).into());
+        }
+    }
 
     // From here the command IS one the queue performs, so every remaining failure refuses rather
     // than falls through. The direction is deliberately the opposite of `runs::queueable_operation`,
@@ -246,6 +277,28 @@ pub(super) async fn session_git_decision_within(
                 );
             }
         };
+    // The grant's roles/depth are judged here, where the caller is known: a declaration that does
+    // not cover this requester leaves the rebase unstamped, so the executor treats it as asked from
+    // nowhere in particular and blocks it. The executor separately requires the declaration itself.
+    if let crate::execution::vcs::Op::Rebase { worktree, .. } = &mut op
+        && worktree.is_some()
+    {
+        let granted = crate::project::policy::git_ops(&state.pool, &project_id)
+            .await
+            .into_iter()
+            .find(|(kind, _)| kind == crate::execution::vcs::REBASE_OWN_WORKTREE)
+            .map(|(_, permission)| permission);
+        let covered = match granted {
+            Some(permission) => {
+                let who = role_policy::resolve_requester(&state.pool, &caller, None).await;
+                permission.admits(&who)
+            }
+            None => false,
+        };
+        if !covered {
+            *worktree = None;
+        }
+    }
     let repo = match crate::execution::vcs::resolve_repo(&state.pool, &project_id).await {
         Ok(repo) => repo,
         Err(error) => {
@@ -288,9 +341,24 @@ pub(super) async fn session_git_decision_within(
             };
             let settled =
                 crate::execution::vcs::TERMINAL_STATUSES.contains(&ticket.status.as_str());
+            // Only an escalated request can have a resolver run working on it; read it so the
+            // sentence does not claim a person has it while a run is already resolving it.
+            let resolver_run = if ticket.status == "escalated" {
+                sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT resolution_run_id FROM vcs_requests WHERE id = ?",
+                )
+                .bind(id)
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+            } else {
+                None
+            };
             Json(SessionGitDecision {
                 decision: "deny".to_owned(),
-                reason: session_git_reason(id, op.kind(), &ticket, settled),
+                reason: session_git_reason_with(id, op.kind(), &ticket, settled, resolver_run),
                 request_id: Some(id),
                 settled: Some(settled),
             })
@@ -311,11 +379,24 @@ pub(super) async fn session_git_decision_within(
 /// What the session is told about a request it caused, by where the request stands. Pure, so every
 /// outcome can be asserted without a queue. The sentence always opens the same way, and never names
 /// a route the session cannot read: an editor session holds no control token.
+#[cfg(test)]
 pub(super) fn session_git_reason(
     id: i64,
     kind: &str,
     ticket: &crate::execution::vcs::Ticket,
     settled: bool,
+) -> String {
+    session_git_reason_with(id, kind, ticket, settled, None)
+}
+
+/// `session_git_reason` for a caller that knows the request's `resolution_run_id`: an escalated
+/// request with a resolver run is being resolved by that run, not waiting on a person.
+pub(super) fn session_git_reason_with(
+    id: i64,
+    kind: &str,
+    ticket: &crate::execution::vcs::Ticket,
+    settled: bool,
+    resolver_run: Option<i64>,
 ) -> String {
     let head = format!("queued as vcs request #{id} ({kind}) — ");
     let why = ticket
@@ -328,9 +409,27 @@ pub(super) fn session_git_reason(
              moved under you, so re-read `git status`/`git log` before going on.",
             ticket.result_sha.as_deref().unwrap_or("an unrecorded sha")
         ),
-        "escalated" => "it hit a conflict and was escalated to a person. Do not retry it or \
-                        resolve it by hand; the resolution arrives as a new request."
-            .to_owned(),
+        "escalated" => match resolver_run {
+            Some(run) => format!(
+                "it hit a conflict; resolver run {run} is resolving it. Do not retry it or \
+                 resolve it by hand; the resolution arrives as a new request."
+            ),
+            None => "it hit a conflict and was escalated to a person. Do not retry it or \
+                     resolve it by hand; the resolution arrives as a new request."
+                .to_owned(),
+        },
+        // A session's rebase always names the branch its own worktree has checked out. Unless the
+        // project granted `rebase-own-worktree` (and the worktree is clean) the executor never
+        // rewrites a checked-out branch, so this blocks: retrying the same command cannot help
+        // until that changes, and the advice that can is the merge the queue does perform.
+        "blocked" if kind == "rebase" => format!(
+            "the queue refused to start it: {why}. Nothing was changed. Retrying the same rebase \
+             cannot succeed until that changes: by default the queue does not rewrite a branch a \
+             worktree has checked out, and this command always names yours. Bring the base in with \
+             `git merge --no-ff <onto>` (queued, from the same worktree), ask for the rebase from \
+             a worktree that does not hold the branch, or have the owner grant \
+             `rebase-own-worktree` in the project's git permissions."
+        ),
         "blocked" => format!(
             "the queue refused to start it: {why}. Nothing was changed. Clear what that names, \
              then run the same command again to queue it anew."
@@ -368,7 +467,7 @@ pub(super) fn session_git_reason(
     format!("{head}{tail}")
 }
 
-/// Spec A: the one call this hook puts to the judge, built once from what the hook already holds.
+/// The one call this hook puts to the judge, built once from what the hook already holds.
 /// Owned, because an observation outlives the request that started it.
 pub(super) fn judge_asked(
     run_id: i64,
@@ -387,5 +486,33 @@ pub(super) fn judge_asked(
         cwd: cwd.to_owned(),
         action_class: classification.action_class,
         classifier_decision: classification.decision.decision.clone(),
+    }
+}
+
+#[cfg(test)]
+mod escalated_wording_tests {
+    use super::*;
+
+    fn escalated() -> crate::execution::vcs::Ticket {
+        crate::execution::vcs::Ticket {
+            id: 7,
+            status: "escalated".into(),
+            result_sha: None,
+            failure_reason: None,
+        }
+    }
+
+    #[test]
+    fn escalated_with_a_resolver_run_names_the_run() {
+        let text = session_git_reason_with(7, "merge", &escalated(), true, Some(6607));
+        assert!(text.contains("resolver run 6607 is resolving it"), "{text}");
+        assert!(!text.contains("a person"), "{text}");
+    }
+
+    #[test]
+    fn escalated_without_a_resolver_run_keeps_the_person_wording() {
+        let text = session_git_reason_with(7, "merge", &escalated(), true, None);
+        assert!(text.contains("escalated to a person"), "{text}");
+        assert_eq!(text, session_git_reason(7, "merge", &escalated(), true));
     }
 }

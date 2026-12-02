@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { Pin } from "lucide-react";
 import { useCancelRun } from "../data/runs";
+import { Button } from "../ui";
 import { usePin } from "./pins";
 import { useFleetUi } from "./ui-context";
 import type { FleetNode as WireNode } from "./types";
@@ -69,8 +70,8 @@ function PinButton({ node }: { node: WireNode }) {
  * Stop with the confirmation drawn in the node: "Stop this run? Yes / No".
  *
  * The cancel is `useCancelRun`, the same one `RunDetail` uses, so the two cannot disagree about
- * what stopping means. (`RunDetail` confirms with the press-and-hold `ConfirmButton`; the spec,
- * section 7, asks for this inline "Yes / No" in the node, which is why the widget differs.) Focus moves to No when armed (the safe answer) and back to the stop button
+ * what stopping means. (`RunDetail` confirms with the press-and-hold `ConfirmButton`; the node needs an inline
+ * "Yes / No", so the widget differs.) Focus moves to No when armed (the safe answer) and back to the stop button
  * when it is dismissed; Escape dismisses and does not reach the panel's Escape.
  */
 function StopControl({ runId, label }: { runId: number; label: string }) {
@@ -119,19 +120,18 @@ function StopControl({ runId, label }: { runId: number; label: string }) {
       }}
     >
       <span>Stop this run?</span>
-      <button
-        type="button"
-        className="fleet-confirm-yes"
+      <Button
+        variant="danger"
         onClick={() => {
           cancel.mutate(runId);
           setArmed(false);
         }}
       >
         Yes
-      </button>
-      <button ref={noButton} type="button" onClick={() => setArmed(false)}>
+      </Button>
+      <Button ref={noButton} onClick={() => setArmed(false)}>
         No
-      </button>
+      </Button>
     </span>
   );
 }

@@ -25,6 +25,27 @@ export interface OwnerDecision {
   status: string;
   answer: string | null;
   kind: OwnerDecisionKind;
+  /** Why the daemon marked it `obsolete`; `null` otherwise. */
+  obsolete_reason?: string | null;
+  /** `spec_question` or `tree_decision`; empty when the wire row does not say. */
+  origin: string;
+  /** Spec id for a spec question, tree id for a tree decision; empty when absent. */
+  subject: string;
+  /** Triage bookkeeping; `null` on a row never closed or proposed to. */
+  closed_reason: string | null;
+  /** `rule:<name>` or `triage`. */
+  closed_by: string | null;
+  closed_at: string | null;
+  duplicate_of: string | null;
+  citation: DecisionCitation | null;
+  proposed_answer: string | null;
+}
+
+/** Where in the spec a triage answer was quoted from. */
+export interface DecisionCitation {
+  spec_path: string;
+  section: string;
+  quote: string;
 }
 
 /** The wire row: everything but `id` and `question` may be absent, and unknown fields are ignored. */
@@ -37,6 +58,33 @@ interface WireDecision {
   status?: string | null;
   answer?: string | null;
   kind?: string | null;
+  /** Set only when `status` is `obsolete`. */
+  obsolete_reason?: string | null;
+  origin?: string | null;
+  subject?: string | null;
+  closed_reason?: string | null;
+  closed_by?: string | null;
+  closed_at?: string | null;
+  duplicate_of?: string | null;
+  /** A JSON string on the wire. */
+  citation?: string | null;
+  proposed_answer?: string | null;
+}
+
+/** The citation travels as JSON text; anything that does not parse to a quote is none. */
+export function parseCitation(raw: string | null | undefined): DecisionCitation | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  try {
+    const value = JSON.parse(raw) as Partial<DecisionCitation>;
+    if (typeof value.quote !== "string") return null;
+    return {
+      spec_path: typeof value.spec_path === "string" ? value.spec_path : "",
+      section: typeof value.section === "string" ? value.section : "",
+      quote: value.quote,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /** A missing or unrecognised `kind` is a decision: the safe reading is the one the owner can act on. */
@@ -50,6 +98,15 @@ export function parseOwnerDecision(row: WireDecision): OwnerDecision {
     status: row.status ?? "open",
     answer: row.answer ?? null,
     kind: row.kind === "notice" ? "notice" : "decision",
+    obsolete_reason: row.obsolete_reason ?? null,
+    origin: row.origin ?? "",
+    subject: row.subject ?? "",
+    closed_reason: row.closed_reason ?? null,
+    closed_by: row.closed_by ?? null,
+    closed_at: row.closed_at ?? null,
+    duplicate_of: row.duplicate_of ?? null,
+    citation: parseCitation(row.citation),
+    proposed_answer: row.proposed_answer ?? null,
   };
 }
 
@@ -67,25 +124,132 @@ export function useOwnerDecisions() {
     queryKey: keys.ownerDecisions.open,
     queryFn: async () => {
       const rows = await apiFetch<WireDecision[]>("/decisions?status=open");
-      return rows.map(parseOwnerDecision);
+      // The daemon already returns live rows only; filter again so an `obsolete` (or any
+      // unknown) status is never counted or shown as waiting.
+      return rows.map(parseOwnerDecision).filter((d) => d.status === "open");
     },
     refetchInterval: POLL.queue,
   });
 }
 
+/**
+ * Auto-handled: closed by a rule or by triage, or answered by triage. A row closed by
+ * re-extraction has no `closed_by` and is not listed.
+ */
+export function useAutoHandledDecisions() {
+  return useQuery({
+    queryKey: keys.ownerDecisions.handled,
+    queryFn: async () => {
+      const [closed, answered] = await Promise.all([
+        apiFetch<WireDecision[]>("/decisions?status=closed"),
+        apiFetch<WireDecision[]>("/decisions?status=answered&closed_by=triage"),
+      ]);
+      return [...closed, ...answered]
+        .map(parseOwnerDecision)
+        .filter((d) => d.closed_by !== null)
+        .sort((a, b) => (b.closed_at ?? b.at).localeCompare(a.closed_at ?? a.at));
+    },
+    refetchInterval: POLL.queue,
+  });
+}
+
+/** Put a closed or auto-answered decision back to open. Not retried. */
+export function useReopenOwnerDecision() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      apiFetch<void>(`/decisions/${encodeURIComponent(id)}/reopen`, {
+        method: "POST",
+        body: JSON.stringify({ by: "shell" }),
+      }),
+    retry: false,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: keys.ownerDecisions.all });
+    },
+  });
+}
+
+export type DecisionKind = "spec" | "tree" | "ticket";
+export type DecisionFamily = "blocked" | "gate" | "land" | "other";
+
+/** `sq-` is a spec question, `ticket-` a ticket, everything else a tree decision. */
+export function decisionKind(d: OwnerDecision): DecisionKind {
+  if (d.id.startsWith("sq-") || d.origin === "spec_question") return "spec";
+  if (d.id.startsWith("ticket-")) return "ticket";
+  return "tree";
+}
+
+/** The family, read from the text: the wire carries no structured cause. */
+export function decisionFamily(d: OwnerDecision): DecisionFamily {
+  const text = d.question.slice(0, 600).toLowerCase();
+  if (/\b(gate|vitest|tests? fail)/.test(text)) return "gate";
+  if (/\b(land|merge conflict|conflict)/.test(text)) return "land";
+  if (/\b(blocked|failed|waits-for|outside its declared paths|ended its run)/.test(text)) return "blocked";
+  return "other";
+}
+
+/** The tree a decision belongs to: `tree_id`, else the one a `stale-park-<tree>` id carries. */
+export function decisionTree(d: OwnerDecision): string {
+  if (d.tree_id !== null && d.tree_id !== "") return d.tree_id;
+  if (d.id.startsWith("stale-park-")) return d.id.slice("stale-park-".length);
+  return d.subject !== "" ? d.subject : d.id;
+}
+
+export interface DecisionGroup {
+  /** `spec:<id>` or `tree:<id>`. */
+  key: string;
+  kind: "spec" | "tree";
+  name: string;
+  rows: OwnerDecision[];
+}
+
+/** Group by spec (spec questions) or tree (the rest); oldest first inside a group. */
+export function groupDecisions(rows: OwnerDecision[]): DecisionGroup[] {
+  const groups = new Map<string, DecisionGroup>();
+  for (const row of rows) {
+    const isSpec = decisionKind(row) === "spec";
+    const name = isSpec ? row.subject || row.id : decisionTree(row);
+    const key = `${isSpec ? "spec" : "tree"}:${name}`;
+    const group = groups.get(key) ?? { key, kind: isSpec ? "spec" : "tree", name, rows: [] };
+    group.rows.push(row);
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) group.rows.sort((a, b) => a.at.localeCompare(b.at));
+  return [...groups.values()].sort((a, b) => b.rows.length - a.rows.length || a.name.localeCompare(b.name));
+}
+
+const FENCE_PARK =
+  /changed files outside its declared paths \[[^\]]*\]:\s*([\s\S]+?)\.\s*Move that change to the branch that owns those paths/;
+
+/**
+ * The files a fence-park decision names after the colon, or `null` when the question is not a
+ * fence park (or names no file). The wire row carries no structured list, so the text is parsed.
+ */
+export function fenceParkFiles(question: string): string[] | null {
+  const match = FENCE_PARK.exec(question);
+  if (match === null) return null;
+  const files = match[1]
+    .split(",")
+    .map((file) => file.trim().replace(/^[`'"]+|[`'"]+$/g, ""))
+    .filter((file) => file !== "");
+  return files.length === 0 ? null : files;
+}
+
 export interface AnswerOwnerDecisionInput {
   id: string;
   answer: string;
+  /** Files to add to the branch's declared paths; sent only when present. */
+  widen_paths?: string[];
 }
 
 /** Answer one decision. Not retried: a refused answer does not become a different one. */
 export function useAnswerOwnerDecision() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, answer }: AnswerOwnerDecisionInput) =>
+    mutationFn: ({ id, answer, widen_paths }: AnswerOwnerDecisionInput) =>
       apiFetch<void>(`/decisions/${encodeURIComponent(id)}`, {
         method: "POST",
-        body: JSON.stringify({ answer }),
+        body: JSON.stringify(widen_paths === undefined ? { answer } : { answer, widen_paths }),
       }),
     retry: false,
     onSuccess: () => {

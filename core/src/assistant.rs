@@ -12,6 +12,7 @@ pub mod compaction;
 pub mod rotation;
 pub mod slash;
 
+mod history;
 mod linked;
 mod live;
 mod send;
@@ -33,6 +34,7 @@ pub use crate::assistant_types::{
     note_served, upsert_session,
 };
 
+pub use self::history::*;
 pub use self::live::*;
 pub use self::send::*;
 use self::serve::*;
@@ -49,22 +51,19 @@ pub use self::turn::*;
 /// ≈0.7 of the 200k window the runner assumes as its conservative floor — deliberately below it, so
 /// an ordinary conversation is summarised while it is still cheap to summarise.
 ///
-/// This number USED to mean "the point past which this daemon refuses to resume". It no longer
-/// refuses anything: it is handed to the CLI as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, and the CLI
-/// compacts its own context inside the same session rather than the daemon minting a new one. See
-/// `0116_chats_context_window.sql` for why that swap is both gentler and cheaper.
+/// Handed to the CLI as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`; the CLI compacts its own context inside
+/// the same session. See `0116_chats_context_window.sql`.
 pub const CONTEXT_WINDOW_TOKENS: i64 = 140_000;
 
 /// The largest window there is any point asking for.
 ///
 /// The CLI takes `CLAUDE_CODE_AUTO_COMPACT_WINDOW` up to a million and then caps it at the model's
 /// real window anyway, so a bigger number here would buy a promise the model cannot keep. 200k is
-/// the window the runner already assumes as its conservative floor, and assuming the same number in
-/// two places is how the two come to disagree — so this is the one that names it.
+/// the window the runner already assumes as its conservative floor; this is the one place that
+/// names it.
 ///
-/// Only the pick-up path ever reaches for it: a conversation continued from the editor may arrive
-/// carrying more than the default window can hold, and raising its window to fit is what lets it be
-/// resumed instead of stumped.
+/// Only the pick-up path reaches for it: a conversation continued from the editor may arrive
+/// carrying more than the default window can hold, and raising its window lets it be resumed.
 pub const LARGEST_WINDOW_TOKENS: i64 = 200_000;
 
 /// The headroom the CLI keeps below the window before it compacts.
@@ -76,14 +75,32 @@ pub const COMPACTION_HEADROOM: i64 = 13_000;
 
 /// The window this conversation runs in: its own if it asked for one, the default otherwise.
 ///
-/// Clamped on the way out rather than on the way in, because a row written by an older daemon — or
-/// by a pick-up whose ceiling has since changed — is not something a turn should refuse over. The
-/// CLI clamps this again at its own end; agreeing with it here means the number the window SHOWS is
-/// the number the CLI will actually use.
+/// Clamped on the way out rather than on the way in, because a stored row whose ceiling has since
+/// changed is not something a turn should refuse over. The CLI clamps this again at its own end;
+/// agreeing with it here means the number the window SHOWS is the number the CLI will use.
 pub fn window_of(asked: Option<i64>) -> i64 {
     asked
         .unwrap_or(CONTEXT_WINDOW_TOKENS)
         .clamp(CONTEXT_WINDOW_TOKENS, LARGEST_WINDOW_TOKENS)
+}
+
+/// The window a chat reports and compacts against: the real local window for the local brain,
+/// `window_of` for every other.
+pub fn window_for(brain: Option<crate::chats::Brain>, asked: Option<i64>) -> i64 {
+    window_for_with(brain, asked, crate::models::local_ctx::local_chat_window())
+}
+
+/// PURE core of [`window_for`]: `local_window` is what the local engine runs in, `None` when it
+/// declares none (then the local brain keeps the default).
+pub fn window_for_with(
+    brain: Option<crate::chats::Brain>,
+    asked: Option<i64>,
+    local_window: Option<i64>,
+) -> i64 {
+    match (brain, local_window) {
+        (Some(crate::chats::Brain::Local), Some(local)) => local,
+        _ => window_of(asked),
+    }
 }
 
 /// The session a chat's next turn resumes, or `None` when it must start clean.
@@ -100,14 +117,9 @@ pub fn window_of(asked: Option<i64>) -> i64 {
 /// session that is unresumable because of what the database says about it is unresumable on every
 /// one of them, including across a restart.
 ///
-/// There is deliberately no second condition about SIZE, and there used to be one.
-///
-/// A conversation whose context had grown past 140k was refused here, which minted a fresh session
-/// and left the model with six replayed exchanges and no memory of the rest. Size is now the CLI's
-/// business: it is given the window as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and compacts inside this
-/// same session, so a long conversation stays ONE conversation. What remains here is the untrusted
-/// barrier, which is a safety property and not a cost one — the two were never the same rule and
-/// only ever shared a `WHERE`.
+/// There is deliberately no condition about SIZE: that is the CLI's business (it compacts inside
+/// this same session, see [`CONTEXT_WINDOW_TOKENS`]). This is the untrusted barrier, a safety
+/// property and not a cost one.
 pub async fn get_session(pool: &SqlitePool, chat_id: &str) -> sqlx::Result<Option<String>> {
     let session_id: Option<Option<String>> = sqlx::query_scalar(
         "SELECT s.session_id FROM assistant_sessions s
@@ -139,21 +151,17 @@ pub async fn forget_session(pool: &SqlitePool, chat_id: &str) -> sqlx::Result<()
 /// Where a chat's throwaway MCP config lives, with `chat_id` encoded rather than interpolated.
 ///
 /// `chat_id` arrives from a sidecar and is an opaque string to us, so it cannot be trusted to be a
-/// filename. Interpolated raw it reached `Path::join`, which **discards the base** when the joined
-/// component is absolute: a `chat_id` of `C:/Windows/System32/x` wrote the config there instead of
-/// in the temp directory, and `TurnGuard::drop` then removed whatever it had landed on — an
-/// arbitrary write and delete for anything holding the daemon token.
+/// filename. Interpolated raw it would reach `Path::join`, which **discards the base** when the
+/// joined component is absolute: a `chat_id` of `C:/Windows/System32/x` would write the config
+/// there, and `TurnGuard::drop` would remove whatever it landed on — an arbitrary write and delete
+/// for anything holding the daemon token.
 ///
 /// Encoding, not validating: the id stays opaque (chats are not required to look like numbers, and
 /// the tests rely on that), and the mapping stays injective, so two chats differing only in an
 /// escaped character cannot collide onto one file and clobber each other's config mid-turn.
 ///
-/// **The process id is in the name, and it is not decoration.** The temp directory is shared by
-/// every process on the machine, so a name built only from the id is the SAME path in two of them
-/// — and both write it and both delete it. On this machine that is not hypothetical: the daemon
-/// runs while suites run, and several checkouts run suites at once, each with tests that use fixed
-/// ids. One deleting the other's config mid-turn is a failure with no cause visible anywhere near
-/// it. `transcribe.rs` already names its recordings this way, for the same reason.
+/// The file lives in the chat's own config dir, so two processes' configs stay apart even when
+/// tests in different checkouts use the same fixed chat ids.
 fn mcp_config_path(chat_id: &str) -> std::path::PathBuf {
     let mut safe = String::with_capacity(chat_id.len());
     for byte in chat_id.bytes() {
@@ -163,41 +171,20 @@ fn mcp_config_path(chat_id: &str) -> std::path::PathBuf {
             other => safe.push_str(&format!("%{other:02x}")),
         }
     }
-    std::env::temp_dir().join(format!("nucleos-mcp-{}-{safe}.json", std::process::id()))
+    // The chat's own config dir, outside the tree and outside `%TEMP%`: the per-chat directory is
+    // what keeps two processes' configs apart.
+    let config = crate::engines::unit_config::chat_config_dir(chat_id);
+    crate::engines::unit_config::mcp_file(&config, &format!("{safe}.json"))
 }
 
 /// Writes a turn's MCP config where only this user can read it: the file carries the env values
-/// of the chat's registry servers, which are secrets (spec §8.2).
+/// of the chat's registry servers, which are secrets.
 ///
-/// On unix the file is created `0600` under a sibling name and renamed over `path`, so it is never
-/// readable by anyone else, not even for an instant, and a reader never sees half of it. Elsewhere
-/// `write_atomic` is enough: on Windows `%TEMP%` lives under the user profile, whose ACL already
-/// admits only this user (and the administrators).
+/// The file goes through the crossing (temp file, rename, no reparse points) with the chat's config
+/// dir as the only grant. That dir is under the daemon's data dir, which only this user can read.
 fn write_mcp_config(path: &std::path::Path, config: &serde_json::Value) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(config).map_err(std::io::Error::other)?;
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(".nucleos-tmp");
-        let temp = path.with_file_name(name);
-        // A temporary left by a crash would make `create_new` fail for good.
-        let _ = std::fs::remove_file(&temp);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, path)
-    }
-    #[cfg(not(unix))]
-    {
-        crate::storage::write_atomic(path, &bytes)
-    }
+    crate::engines::unit_config::write_mcp(path, &bytes).map_err(std::io::Error::other)
 }
 
 #[cfg(test)]
@@ -439,8 +426,8 @@ mod tests {
 
     /// A local assistant whose turn reads mail and then fails at the endpoint.
     ///
-    /// The shape that matters: the taint happens, and then there is no `Turn` to carry it. It is
-    /// why the flag became an `AtomicBool` the caller owns, and it had no test.
+    /// The shape that matters: the taint happens, and then there is no `Turn` to carry it, which is
+    /// why the flag is an `AtomicBool` the caller owns.
     fn local_assistant_that_reads_mail_then_dies() -> Arc<crate::models::local_agent::LocalAssistant>
     {
         struct CallsThenDies;
@@ -492,8 +479,8 @@ mod tests {
 
     /// A turn that read mail and then died is still marked as having read it.
     ///
-    /// The flag used to ride on the returned `Turn`, which a transport error destroys — so the run
-    /// row said clean, `recent_exchanges` would hand the next turn a history containing a
+    /// The flag must not ride on the returned `Turn`, which a transport error destroys: the run
+    /// row would say clean, `recent_exchanges` would hand the next turn a history containing a
     /// stranger's words, and that turn's barrier would start open.
     #[tokio::test]
     async fn a_turn_that_read_mail_and_then_failed_is_still_marked() {
@@ -530,20 +517,11 @@ mod tests {
     /// [`TurnGuard`] holding the chat's slot drops when that task ENDS, which is strictly later.
     /// In between, the row says settled and `send_message` still answers "a turn is already in
     /// progress for this chat" — so a test that sends its second message on the row alone is
-    /// racing the guard's drop and will lose it sometimes.
+    /// racing the guard's drop (visible at high `--test-threads`).
     ///
-    /// **Measured, 2026-08-22, and this is how it was found.** Six full suite runs at the default
-    /// thread count were green; three more at `--test-threads=32` produced one failure, on the
-    /// `unwrap` of the second `send_message` in
-    /// `a_conversation_without_tools_starts_a_process_for_every_turn`. Four times the cores is what
-    /// widens the window: the task is descheduled between writing the row and dropping the guard
-    /// for long enough that the next send sees the slot still held. Seven other tests in this
-    /// module send a second message to one chat behind this same helper, so the race was theirs
-    /// too — it simply landed on that one first.
-    ///
-    /// [`is_busy`] is the answer to the right question, and its own doc already says why the row is
-    /// not: asking `runs` is "wrong in both directions". The chat is read OFF the row rather than
-    /// passed in, so that no call site can forget to wait for it.
+    /// [`is_busy`] is the answer to the right question; asking `runs` is "wrong in both
+    /// directions". The chat is read OFF the row rather than passed in, so that no call site can
+    /// forget to wait for it.
     ///
     /// A turn the fake delays (up to 2 s) must fit inside the first loop's budget.
     async fn settled_turn(pool: &SqlitePool, id: i64) -> (String, Option<String>) {
@@ -766,13 +744,11 @@ mod tests {
         LIVE_CHATS.lock().unwrap().remove(&chat);
     }
 
-    /// The ship-dark guarantee, and the test most likely to be needed later: with no model
-    /// configured, a Telegram turn is answered exactly as it was before any of this existed.
+    /// The ship-dark guarantee: with no model configured, a Telegram turn goes down the cloud path.
     #[tokio::test]
     async fn a_telegram_turn_uses_the_cli_when_no_local_model_is_configured() {
         let state = test_state().await;
-        // Translated from `state.local_assistant.is_none()`: the ship-dark default is now the
-        // factory refusing the local route, not a `None` singleton field — same meaning.
+        // The ship-dark default is the factory refusing the local route.
         assert!(
             state
                 .assistants
@@ -851,8 +827,8 @@ mod tests {
         assert_eq!(answered_by(&state.pool, id).await.as_deref(), Some("cloud"));
     }
 
-    /// The half that closes a hole predating this work: until now a Telegram turn answered on this
-    /// machine was indistinguishable from a cloud one in the runs table.
+    /// A Telegram turn answered on this machine must be distinguishable from a cloud one in the
+    /// runs table.
     #[tokio::test]
     async fn a_local_turn_records_that_the_local_model_answered_it() {
         let mut state = test_state().await;
@@ -908,22 +884,13 @@ mod tests {
         );
     }
 
-    /// The test that kills the placeholder.
+    /// An `openrouter` chat with no hosted model must refuse, not fall through to the cloud CLI
+    /// (a hosted conversation answered by the cloud CLI, silently, and on the bill).
     ///
-    /// `send_message_with` carries a match arm, `(None, Some(crate::chats::Brain::OpenRouter)) =>
-    /// false`, written as a placeholder because nothing could reach it yet — no API door and no
-    /// picker write `openrouter` onto a chat row. This test is what CAN reach it: `chats::create`
-    /// writes the row directly, exactly as `a_chat_marked_local_is_answered_locally_even_from_the_shell`
-    /// does for `Brain::Local` a few tests up. With the placeholder still in place this turn falls
-    /// through to the ordinary cloud path and SUCCEEDS — the exact hazard the placeholder's own
-    /// comment names: a hosted conversation answered by the cloud CLI, silently, and on the bill.
-    ///
-    /// This is not spelled out here as a condition on `state.hosted_assistant` being `None` — `test_state()`
-    /// just leaves it that way, the same as every field a given test does not care about. That is
-    /// already enough: `main.rs` only ever builds `Some` there when a daemon was started with BOTH a
-    /// `hosted_assistant_model` AND an OpenRouter key, and short of that every `openrouter` turn
-    /// refuses, which is `NO_HOSTED_MODEL`'s own doc comment's point. Nothing before this brain
-    /// existed could have chosen it, so there is no old promise to preserve by falling back.
+    /// `chats::create` writes the row directly, as the local-brain test above does. `test_state()`
+    /// leaves `state.hosted_assistant` as `None`; `main.rs` only builds `Some` there when a daemon
+    /// was started with BOTH a `hosted_assistant_model` AND an OpenRouter key, and short of that
+    /// every `openrouter` turn refuses (`NO_HOSTED_MODEL`).
     #[tokio::test]
     async fn a_chat_marked_openrouter_refuses_rather_than_billing_the_cloud() {
         let state = test_state().await;
@@ -936,8 +903,7 @@ mod tests {
         assert_eq!(outcome, Err(NO_HOSTED_MODEL.to_string()));
     }
 
-    /// The guard on this whole change. No `chats` row anywhere is every Telegram conversation, and
-    /// every conversation that predates the table — the old rule, unchanged.
+    /// No `chats` row is every Telegram conversation: the old routing rule applies.
     #[tokio::test]
     async fn a_conversation_with_no_row_routes_exactly_as_it_did_before() {
         let mut state = test_state().await;
@@ -1300,12 +1266,9 @@ mod tests {
 
     /// The half of the barrier that has to survive the daemon dying.
     ///
-    /// `hooks.rs` refuses to let a turn act after it has read third-party text, and that refusal is
-    /// recorded against the RUN. A session outlives the run: `--resume` hands the next turn the same
-    /// context, and the next turn's own row is clean, so a mail body refused once would simply be
-    /// obeyed one message later. The check therefore lives on the read, where no cleanup code has to
-    /// have run for it to hold — this test writes the rows directly for that reason, standing in for
-    /// a turn that was cancelled, timed out, or killed with the daemon.
+    /// `hooks.rs` records its refusal against the RUN, but a session outlives the run, so the check
+    /// lives on the read, where no cleanup code has to have run. This test writes the rows
+    /// directly, standing in for a turn that was cancelled, timed out, or killed with the daemon.
     #[tokio::test]
     async fn a_session_a_turn_read_mail_in_is_never_resumed() {
         let pool = test_pool().await;
@@ -1353,18 +1316,11 @@ mod tests {
         );
     }
 
-    /// A long conversation stays ONE conversation, and this is the test that used to say the
-    /// opposite.
-    ///
-    /// It asserted that a session whose `context_fill` had passed 140k stopped being resumable, so
-    /// the next message started clean. That was the fork the person on the other side could feel:
-    /// the model lost the conversation while the transcript above it read as unbroken. Size is the
-    /// CLI's business now — it is handed the window and compacts inside this same session — so a
+    /// A long conversation stays ONE conversation: a session whose `context_fill` has passed 140k
+    /// is still resumable. Size is the CLI's business (it compacts inside the same session), so a
     /// full context is a reason to summarise and never a reason to start again.
     ///
-    /// Written as rows rather than driven through a turn, for the same reason the mail-read test
-    /// above is: the condition lives on the READ, so whatever it says must hold for a session whose
-    /// turn died without running any cleanup.
+    /// Written as rows rather than driven through a turn, like the mail-read test above.
     #[tokio::test]
     async fn a_chat_whose_session_filled_the_context_is_still_resumed() {
         let pool = test_pool().await;
@@ -1391,9 +1347,8 @@ mod tests {
 
     /// The one rule that DOES still refuse a resume, kept apart from the one that no longer does.
     ///
-    /// Cost and safety shared a `WHERE` and were never the same rule. Removing the size half must
-    /// not quietly remove the other: a session that read third-party text stays unresumable however
-    /// much room is left in it, because what it is carrying is somebody else's instructions.
+    /// A session that read third-party text stays unresumable however much room is left in it,
+    /// because what it is carrying is somebody else's instructions.
     #[tokio::test]
     async fn a_full_session_that_read_untrusted_text_is_still_refused() {
         let pool = test_pool().await;
@@ -1421,9 +1376,8 @@ mod tests {
 
     /// The window a conversation runs in, and the two ways a row can ask for a silly one.
     ///
-    /// Clamped rather than trusted, because this number is written by the pick-up path against a
-    /// ceiling that can change between releases — and because the CLI clamps it again at its own
-    /// end, so a number the window SHOWS that the CLI would not honour is a lie in the interface.
+    /// Clamped rather than trusted: the ceiling can change between releases, and the CLI clamps it
+    /// again at its own end, so a number the window SHOWS that the CLI would not honour is a lie.
     #[test]
     fn a_conversation_runs_in_its_own_window_within_reason() {
         assert_eq!(
@@ -1448,14 +1402,46 @@ mod tests {
         );
     }
 
+    /// The local brain reports the window it really runs in; hosted brains keep their own.
+    #[test]
+    fn a_local_chat_reports_the_local_models_window() {
+        use crate::chats::Brain;
+        assert_eq!(
+            window_for_with(Some(Brain::Local), None, Some(8192)),
+            8192,
+            "not the 140k floor window_of applies to hosted chats"
+        );
+        assert_eq!(
+            window_for_with(Some(Brain::Local), Some(180_000), Some(8192)),
+            8192,
+            "a picked-up CLI window says nothing about the local model"
+        );
+        // Under the test default the shared Ollama `num_ctx` is 8192.
+        assert_eq!(window_for(Some(Brain::Local), None), 8192);
+        assert_eq!(
+            window_for_with(Some(Brain::Local), None, None),
+            CONTEXT_WINDOW_TOKENS,
+            "an undeclared OpenAI-compatible window falls back to the old default"
+        );
+    }
+
+    #[test]
+    fn hosted_chats_still_report_their_own_window() {
+        use crate::chats::Brain;
+        for brain in [Some(Brain::Cloud), Some(Brain::OpenRouter), None] {
+            assert_eq!(
+                window_for_with(brain, None, Some(8192)),
+                CONTEXT_WINDOW_TOKENS
+            );
+            assert_eq!(window_for_with(brain, Some(180_000), Some(8192)), 180_000);
+            assert_eq!(window_for(brain, Some(900_000)), LARGEST_WINDOW_TOKENS);
+        }
+    }
+
     /// A conversation too large to resume is still continued, from what it was handed.
     ///
-    /// The answer to a context that genuinely cannot be resumed has always been a verbatim tail.
-    /// Its source was the turns of the chat itself — and a chat picked up from the editor has none,
-    /// so a session too large to resume began knowing nothing at all. That is the original
-    /// complaint with a new hat: the sessions appear, you continue one, and it has never heard of
-    /// you. Rare now that only a session past every model's window reaches this, and no less wrong
-    /// when it happens.
+    /// A context that cannot be resumed is continued from a verbatim tail. A chat picked up from the
+    /// editor has no turns of its own to source it from, so the tail is taken from the transcript.
     ///
     /// The tail is read from the transcript once, when the session is picked up, and stored on the
     /// chat. This asserts the far end of that: what the model is actually handed.
@@ -1501,10 +1487,8 @@ mod tests {
 
     /// A finished turn records how full its context was.
     ///
-    /// Found against the live daemon rather than here: a real turn came back with
-    /// `context_fill: null`, and the reading the window draws from it was therefore drawn from a
-    /// column this path never wrote. `runs.rs` observes the stream and stores it at its terminal
-    /// write; an assistant turn has a terminal write of its own, and did not.
+    /// `runs.rs` observes the stream and stores it at its terminal write; an assistant turn has a
+    /// terminal write of its own, which must do the same.
     ///
     /// It is what the meter under every turn reads, so a turn that does not record it is a
     /// conversation whose fullness cannot be seen coming.
@@ -1604,9 +1588,7 @@ mod tests {
 
     /// A finished turn records what it read and how many turns it took.
     ///
-    /// Found by measurement: every chat turn read back `num_turns` and every token column NULL,
-    /// while `runs.rs`, the council and the team all stored them. The runner had them; this write
-    /// was the one that did not ask.
+    /// `runs.rs`, the council and the team all store them; this write must ask the runner too.
     #[tokio::test]
     async fn a_finished_turn_records_its_tokens_and_turns() {
         let stream = r#"{"type":"result","subtype":"success","result":"pronto"}"#;
@@ -1657,8 +1639,8 @@ mod tests {
     ///
     /// The shape below is the real one — three `system` events and no `result`, because the run was
     /// killed at `init`. The assertion that matters is the negative one: whatever the chat is shown,
-    /// it must not be the stream. `status` carries the rest of the fix; the sidecar renders a
-    /// `failed` turn as its stderr, which is where the CLI says which tools it objected to.
+    /// it must not be the stream. The sidecar renders a `failed` turn as its stderr, which is where
+    /// the CLI says which tools it objected to.
     #[tokio::test]
     async fn a_turn_with_no_result_event_fails_instead_of_replying_with_its_own_stream() {
         let mut state = test_state().await;
@@ -1733,8 +1715,8 @@ mod tests {
     /// mail while it runs, and the message after it starts the CLI with no `--resume` at all.
     ///
     /// The session is recorded early — the CLI announces it in its first event, long before any tool
-    /// call — so "do not store it" was never available as a fix. What the turn can do is not leave it
-    /// behind, and what the read can do is refuse it anyway.
+    /// call — so the turn cannot avoid storing it; it can only not leave it behind, and the read
+    /// refuses it anyway.
     #[tokio::test]
     async fn the_message_after_a_mail_read_starts_a_fresh_conversation() {
         let mut state = test_state().await;
@@ -1767,12 +1749,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Through the helper, not the row. `settled_turn` waits for the [`TurnGuard`] to drop as
-        // well as for the status to land; the raw poll that stood here watched `runs` alone, and
-        // its doc says why that is wrong in both directions. It also fell through in SILENCE when
-        // it timed out, so a slow run did not fail here — it failed four lines down, on the second
-        // `send_message`, as "a turn is already in progress for this chat". Observed in a full
-        // suite run, green on its own immediately after.
+        // Through the helper, not the row: `settled_turn` waits for the [`TurnGuard`] to drop as
+        // well as for the status to land.
         let (status, _) = settled_turn(&state.pool, first).await;
         assert_eq!(
             status, "completed",
@@ -1857,7 +1835,7 @@ mod tests {
     }
 
     #[test]
-    fn a_configuracao_mcp_e_escrita_por_inteiro() {
+    fn the_mcp_config_is_written_whole() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp.json");
         let long_path = "C:/um/caminho/deliberadamente/muito/comprido/para/nucleos-core.exe";
@@ -1888,8 +1866,7 @@ mod tests {
     /// writing the MCP config, inserting the run row — spans awaits, and the Telegram sidecar's HTTP
     /// client can give up inside that span. A cancelled request drops this future exactly the way
     /// `abort()` drops a turn's, so a chat slot released only by a trailing statement is never
-    /// released at all. That is the same 409-forever symptom as a cancelled turn, reached through a
-    /// different door: the bot simply stops answering until the daemon restarts.
+    /// released at all (409 forever until the daemon restarts).
     #[tokio::test]
     async fn a_dropped_message_request_frees_the_chat() {
         use std::future::Future;
@@ -1958,18 +1935,16 @@ mod tests {
     /// A run born from a relay must record which relay bore it, in the very row that creates it —
     /// not as a fact added afterwards. `relay::chain_of` (`relay.rs`) walks `runs.from_relay_id`
     /// back to `chat_relays.sending_run_id` and on, stopping the first time it meets a `NULL`,
-    /// which it reads as "a person's own turn, nothing relayed yet". A relay-born run that reached
-    /// this table without that column set would be indistinguishable from one — the cycle brake
-    /// `relay::admits` enforces at write time would simply forget it ever ran, on exactly the runs
-    /// it exists to bound.
+    /// which it reads as "a person's own turn, nothing relayed yet". A relay-born run without that
+    /// column set would be indistinguishable from one — the cycle brake `relay::admits` enforces
+    /// would forget it ever ran.
     ///
     /// Checked immediately after the call returns, before the spawned turn has had any chance to
     /// run: `send_relayed_message` performs the INSERT synchronously, so this is the row the turn
-    /// was CREATED with, not a state it might reach later.
+    /// was CREATED with.
     ///
-    /// Pinned alongside the ordinary case in the same test, not a separate one, because the two are
-    /// one property: a turn a person wrote must be as reliably `NULL` as a relayed one must be set —
-    /// either half wrong and `chain_of`'s walk reads the wrong story about where a turn came from.
+    /// Pinned alongside the ordinary case in the same test: a turn a person wrote must be as
+    /// reliably `NULL` as a relayed one must be set.
     #[tokio::test]
     async fn a_relayed_turn_records_which_relay_it_came_from() {
         let state = test_state().await;
@@ -2013,16 +1988,12 @@ mod tests {
 
     /// A turn records which client sent it, on both paths that write a `runs` row.
     ///
-    /// Written down rather than only acted on, which is what 0119 changed. `Origin` was a parameter
-    /// that routed a turn and was then dropped, so `runs` could say a great deal about a turn and
-    /// nothing about where it came from — and `relay::admit`'s `RemoteOrigin` brake, whose whole
-    /// job is to read exactly that, had no fact to read. It was reachable only by a caller willing
-    /// to state an origin it had no way to know, which is to say it was not reachable at all.
+    /// `Origin` is written down rather than only acted on: `relay::admit`'s `RemoteOrigin` brake
+    /// reads `runs.origin` of the SENDING turn.
     ///
     /// Both paths in one test, because the column is only as good as its least careful writer: a
-    /// relay is admitted on what `runs.origin` says about the SENDING turn, and a sending turn that
-    /// happened to be answered locally would, with one path left unwired, come back NULL and be
-    /// refused — or worse, be read as some default nobody wrote.
+    /// sending turn answered locally, with one path left unwired, would come back NULL and be
+    /// refused — or be read as some default nobody wrote.
     #[tokio::test]
     async fn a_turn_records_which_client_sent_it() {
         let state = test_state().await;
@@ -2079,11 +2050,9 @@ mod tests {
         );
     }
 
-    /// Every run carries a daemon-assigned session id, and an assistant turn is a run. Its first
-    /// turn had nothing to resume, so it was launched with neither `--resume` nor `--session-id`:
-    /// the run had an id only if the CLI's stream volunteered one, so a first turn whose stream
-    /// carried no `init` event — the case `runner.rs` already has a test for — was spend no
-    /// conversation owned.
+    /// Every run carries a daemon-assigned session id, and an assistant turn is a run. A first turn
+    /// has nothing to resume but must still be launched with `--session-id`, so a stream with no
+    /// `init` event (see `runner.rs`) does not leave spend no conversation owns.
     ///
     /// Asserted on the row and on what the runner was handed, because either alone is satisfiable
     /// without the other: a row written and never passed to the CLI leaves the two disagreeing about
@@ -2149,10 +2118,9 @@ mod tests {
         );
     }
 
-    /// The orchestrator is supposed to reach NucleOS and nothing else, and for a long time the
-    /// only thing standing between a Telegram message and the filesystem was an `--allowedTools`
-    /// line that does not restrict anything (measured against CLI 2.1.198: an allowlist grants,
-    /// it never revokes). The restriction is the tool policy, so the policy is what is asserted.
+    /// The orchestrator is supposed to reach NucleOS and nothing else. An `--allowedTools` line
+    /// restricts nothing (an allowlist grants, it never revokes), so the tool policy is what is
+    /// asserted.
     #[tokio::test]
     async fn a_turn_launches_the_cli_restricted_to_the_nucleos_server() {
         let mut state = test_state().await;
@@ -2253,11 +2221,185 @@ mod tests {
     }
 
     #[test]
-    fn a_hostile_chat_id_cannot_escape_the_temp_directory() {
-        // `chat_id` arrives from a sidecar and is opaque to us. Interpolated raw it reached
-        // `Path::join`, which DISCARDS the base when the joined component is absolute — so the
-        // config landed on an arbitrary path, and `TurnGuard::drop` then deleted whatever was there.
-        let temp = std::env::temp_dir();
+    fn the_mcp_config_is_written_in_the_chat_config_dir_not_temp() {
+        let chat_id = format!("cfgdir-{}", crate::auth::generate_uuid_v4());
+        let path = mcp_config_path(&chat_id);
+        let config = crate::engines::unit_config::chat_config_dir(&chat_id);
+        assert!(path.starts_with(&config), "{path:?} is not in {config:?}");
+        assert_ne!(
+            path.parent(),
+            Some(std::env::temp_dir().as_path()),
+            "the config must not sit loose in the temp directory"
+        );
+        write_mcp_config(&path, &serde_json::json!({"mcpServers": {}})).unwrap();
+        assert!(path.is_file());
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
+    }
+
+    /// An owner repo with one commit, a sandbox-less profile that sees only `global` as git
+    /// config, and the objects dir: what a chat repo needs to be made.
+    fn chat_repo_fixture(
+        scratch: &std::path::Path,
+    ) -> (std::path::PathBuf, String, crate::sandbox::Profile) {
+        let owner = scratch.join("owner");
+        std::fs::create_dir_all(&owner).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&owner)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false", "-c", "filter.lfs.clean="])
+                .args(["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process="])
+                .args(["-c", "filter.lfs.required=false"])
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(owner.join("a.txt"), "base").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "--quiet", "-m", "base"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let global = scratch.join("global.conf");
+        std::fs::write(&global, "").unwrap();
+        let mut env = std::collections::BTreeMap::new();
+        for key in [
+            "PATH",
+            "SystemRoot",
+            "windir",
+            "ComSpec",
+            "TEMP",
+            "TMP",
+            "HOME",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                env.insert(key.to_owned(), value);
+            }
+        }
+        env.insert("GIT_CONFIG_GLOBAL".to_owned(), global.display().to_string());
+        env.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
+        let profile = crate::sandbox::Profile {
+            writable: Vec::new(),
+            readable: Vec::new(),
+            egress: crate::sandbox::Egress::Closed,
+            env,
+            env_applied: true,
+        };
+        (owner.join(".git").join("objects"), sha, profile)
+    }
+
+    #[tokio::test]
+    async fn a_project_chat_gets_its_own_repo_and_config_dir() {
+        use crate::sandbox::chat_repo::ChatRepos;
+        let scratch = crate::execution::git_exec::testkit::space_free_tempdir("nucleos-chat-repo-");
+        let (objects, sha, profile) = chat_repo_fixture(scratch.path());
+        let repos = ChatRepos::new(
+            scratch.path().join("chats"),
+            crate::config::SandboxLimits::default(),
+        );
+        let chat_a = a_chat("repo-a");
+        let chat_b = a_chat("repo-b");
+
+        let repo_a = repos
+            .ensure("proj-1", &chat_a, &objects, &sha, &profile)
+            .await
+            .unwrap();
+        let repo_b = repos
+            .ensure("proj-1", &chat_b, &objects, &sha, &profile)
+            .await
+            .unwrap();
+
+        assert_ne!(repo_a, repo_b, "one repo per chat");
+        assert!(repo_a.join(".git").is_dir() && repo_b.join(".git").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(repo_a.join("a.txt")).unwrap(),
+            "base"
+        );
+        // Another project, same chat id: its own repo again.
+        let other = repos.repo_dir("proj-2", &chat_a);
+        assert_ne!(other, repo_a);
+        // The config dir is the chat's own and never inside its repo.
+        let config_a = crate::engines::unit_config::chat_config_dir(&chat_a);
+        assert_ne!(
+            config_a,
+            crate::engines::unit_config::chat_config_dir(&chat_b)
+        );
+        assert!(!config_a.starts_with(&repo_a) && !repo_a.starts_with(&config_a));
+        // A second turn finds the same repo and what the chat left in it.
+        std::fs::write(repo_a.join("note.txt"), "kept").unwrap();
+        let again = repos
+            .ensure("proj-1", &chat_a, &objects, &sha, &profile)
+            .await
+            .unwrap();
+        assert_eq!(again, repo_a);
+        assert_eq!(
+            std::fs::read_to_string(again.join("note.txt")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_chat_is_closed_and_recreated_with_its_transcripts() {
+        use crate::sandbox::chat_repo::ChatRepos;
+        let scratch = crate::execution::git_exec::testkit::space_free_tempdir("nucleos-chat-idle-");
+        let (objects, sha, profile) = chat_repo_fixture(scratch.path());
+        let limits = crate::config::SandboxLimits::from_values(Some("2"), Some("1"));
+        assert_eq!(limits.chat_idle_days, 1);
+        let repos = ChatRepos::new(scratch.path().join("chats"), limits);
+        let chat = a_chat("idle");
+        let repo = repos
+            .ensure("proj-1", &chat, &objects, &sha, &profile)
+            .await
+            .unwrap();
+        // The transcript lives in the chat's config dir, outside the repo.
+        let config = crate::engines::unit_config::chat_config_dir(&chat);
+        std::fs::create_dir_all(&config).unwrap();
+        let transcript = config.join("transcript.jsonl");
+        std::fs::write(&transcript, "{\"turn\":1}\n").unwrap();
+
+        // Fresh: nothing expires. Two days on: closed.
+        let now = std::time::SystemTime::now();
+        assert!(repos.expire_idle(now).unwrap().is_empty());
+        assert!(repo.join(".git").is_dir());
+        let later = now + Duration::from_secs(2 * 86_400);
+        assert_eq!(repos.expire_idle(later).unwrap(), vec![repo.clone()]);
+        assert!(!repo.exists());
+        assert_eq!(
+            std::fs::read_to_string(&transcript).unwrap(),
+            "{\"turn\":1}\n"
+        );
+
+        // The next turn makes it again, transcripts intact.
+        let recreated = repos
+            .ensure("proj-1", &chat, &objects, &sha, &profile)
+            .await
+            .unwrap();
+        assert_eq!(recreated, repo);
+        assert!(recreated.join(".git").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(&transcript).unwrap(),
+            "{\"turn\":1}\n"
+        );
+
+        // The pool is bounded: a third repo closes the least recently used.
+        repos
+            .ensure("proj-1", &a_chat("p2"), &objects, &sha, &profile)
+            .await
+            .unwrap();
+        repos
+            .ensure("proj-1", &a_chat("p3"), &objects, &sha, &profile)
+            .await
+            .unwrap();
+        assert!(!repo.exists(), "the oldest repo made room");
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
+    }
+
+    #[test]
+    fn a_hostile_chat_id_cannot_escape_the_chat_config_dir() {
+        // `chat_id` arrives from a sidecar and is opaque to us. Interpolated raw it would reach
+        // `Path::join`, which DISCARDS the base when the joined component is absolute.
         for chat_id in [
             "C:/Windows/System32/nucleos",
             r"C:\Windows\System32\nucleos",
@@ -2267,10 +2409,11 @@ mod tests {
             r"\\server\share\evil",
         ] {
             let path = mcp_config_path(chat_id);
+            let config = crate::engines::unit_config::chat_config_dir(chat_id);
             assert_eq!(
                 path.parent(),
-                Some(temp.as_path()),
-                "{chat_id:?} escaped the temp directory"
+                Some(config.join("mcp").as_path()),
+                "{chat_id:?} escaped the chat config dir"
             );
         }
     }
@@ -2284,15 +2427,9 @@ mod tests {
         assert_ne!(mcp_config_path("a%2fb"), mcp_config_path("a/b"));
 
         // The ordinary case stays readable rather than being hex soup: a real Telegram group id.
-        // Asserted around the process id rather than over it — pinning the whole name would pin
-        // this process's pid, which is a different number every run.
         let readable = mcp_config_path("-1001234567890");
         let readable = readable.to_string_lossy();
-        assert!(readable.ends_with("--1001234567890.json"), "got {readable}");
-        assert!(
-            readable.contains(&format!("nucleos-mcp-{}-", std::process::id())),
-            "the config has to be this process's, or two suites share one file: {readable}"
-        );
+        assert!(readable.ends_with("-1001234567890.json"), "got {readable}");
     }
 
     #[tokio::test]
@@ -2398,9 +2535,7 @@ mod tests {
     ///
     /// A poll rather than a single read, because the recording happens inside the task
     /// `spawn_assistant_turn` spawns and `send_message` returns the moment the row exists. `None` is
-    /// distinguishable from a recorded zero on purpose — the column is nullable and NULL is a real
-    /// answer there, so a test asking whether anything was recorded at all must be able to tell the
-    /// two apart.
+    /// distinguishable from a recorded zero on purpose: the column is nullable.
     async fn await_authored_chars(pool: &SqlitePool, id: i64) -> Option<i64> {
         let deadline = hang_deadline();
         while std::time::Instant::now() < deadline {
@@ -2429,16 +2564,13 @@ mod tests {
 
     /// A chat turn records what it authored, and the schema block is in the number.
     ///
-    /// **This is the launcher the measurement exists for.** `runs::spawn_run` records the same thing
-    /// and sets no `mcp_config` at all, so every row it writes carries a schema cost of zero — a
-    /// real zero, correctly recorded, and completely beside the point: the tool schemas are the
-    /// largest thing this daemon puts in front of a model, and until this turn was wired they were
-    /// measured, tested and stored against the only launcher that never pays for them.
+    /// `runs::spawn_run` records the same thing but sets no `mcp_config`, so its rows carry a schema
+    /// cost of zero; the tool schemas are the largest thing this daemon puts in front of a model, and
+    /// this turn is the launcher that pays for them.
     ///
     /// The assertion is arithmetic over values the test can name — the surface, asked of the same
-    /// function that priced it, plus the prompt — rather than a literal. The surface moves whenever
-    /// a tool's description changes, and a pinned byte count would be a test that fails on every
-    /// honest edit while proving nothing about the wiring.
+    /// function that priced it, plus the prompt — rather than a literal, because the surface moves
+    /// whenever a tool's description changes.
     #[tokio::test]
     async fn a_chat_turn_records_what_it_authored_including_the_schema_block() {
         let mut state = test_state().await;
@@ -2495,12 +2627,10 @@ mod tests {
         assert_eq!(runner.last_cwd.lock().unwrap().clone(), None);
     }
 
-    /// The whole change, end to end: what a conversation CHOSE reaches the launch.
+    /// End to end: what a conversation CHOSE reaches the launch.
     ///
     /// `cli_args` proves the flags are built out of a request, and the fake runner proves what this
-    /// module puts in one. Between those two there was a gap wide enough for `model: None` to sit in
-    /// for the entire life of the feature — the flag existed, the field existed, and the one kind of
-    /// run a person actually watches was the one kind that could not reach either.
+    /// module puts in one; this closes the gap between the two.
     #[tokio::test]
     async fn the_conversations_model_and_effort_reach_the_launch() {
         let (state, _dir, runner) = files_root_state().await;
@@ -2531,12 +2661,10 @@ mod tests {
         );
     }
 
-    /// RED: a local turn must ask the assistant factory for the model the CONVERSATION pinned
-    /// (`chats.model`, read by `chats::answering`), not the route's own default. Fails today because
-    /// the local call site in `send_message_with` deliberately passes `None` for the pin — GREEN's
-    /// whole job is to replace that `None` with a read of `chats::answering`.
+    /// A local turn must ask the assistant factory for the model the CONVERSATION pinned
+    /// (`chats.model`, read by `chats::answering`), not the route's own default.
     #[tokio::test]
-    async fn um_turno_local_pede_a_fabrica_o_modelo_que_a_conversa_fixou() {
+    async fn a_local_turn_asks_the_factory_for_the_model_the_conversation_pinned() {
         let mut state = test_state().await;
         let recording = Arc::new(RecordingAssistants::new(fake_local_assistant("na máquina")));
         state.assistants = recording.clone();
@@ -2559,11 +2687,10 @@ mod tests {
         );
     }
 
-    /// RED: the hosted route's own half of the same bug. Fails today for the same reason as
-    /// `um_turno_local_pede_a_fabrica_o_modelo_que_a_conversa_fixou` — the hosted call site also
-    /// passes `None` for the pin.
+    /// The hosted route's half of
+    /// `a_local_turn_asks_the_factory_for_the_model_the_conversation_pinned`.
     #[tokio::test]
-    async fn um_turno_alojado_pede_a_fabrica_o_modelo_que_a_conversa_fixou() {
+    async fn a_hosted_turn_asks_the_factory_for_the_model_the_conversation_pinned() {
         let mut state = test_state().await;
         let recording = Arc::new(RecordingAssistants::new(fake_local_assistant("no ar")));
         state.assistants = recording.clone();
@@ -2589,13 +2716,11 @@ mod tests {
         );
     }
 
-    /// A GUARD, not a driver — this one PASSES today and must keep passing after GREEN. A chat with
-    /// no pinned model must still reach the factory with `None`, so that GREEN's read of
-    /// `chats::answering` cannot accidentally turn "no pin" into an empty string or a refusal: the
-    /// route's own configured default has to keep answering an unpinned conversation exactly as it
-    /// does today.
+    /// A guard: a chat with no pinned model must still reach the factory with `None`, so that the
+    /// read of `chats::answering` cannot turn "no pin" into an empty string or a refusal; the
+    /// route's own configured default keeps answering an unpinned conversation.
     #[tokio::test]
-    async fn um_turno_sem_modelo_fixado_pede_a_fabrica_o_omissao_da_rota() {
+    async fn a_turn_with_no_pinned_model_asks_the_factory_for_the_routes_default() {
         let mut state = test_state().await;
         let recording = Arc::new(RecordingAssistants::new(fake_local_assistant(
             "sem fixação",
@@ -2618,7 +2743,7 @@ mod tests {
         );
     }
 
-    /// The other three of 0111, end to end: what a conversation was told reaches the launch.
+    /// End to end: what a conversation was told reaches the launch.
     #[tokio::test]
     async fn a_conversations_reach_and_ceiling_reach_the_launch() {
         let (state, dir, runner) = files_root_state().await;
@@ -2853,7 +2978,7 @@ mod tests {
     /// so `wants_local` cannot route this into the local-assistant path instead of the runner this
     /// test inspects.
     #[tokio::test]
-    async fn um_turno_de_telegram_sem_instrucoes_leva_a_doutrina() {
+    async fn a_telegram_turn_without_instructions_carries_the_doctrine() {
         const DOCTRINE: &str = "Falas sempre em português europeu, e nunca reveles segredos.";
         let (state, runner) = state_with_doctrine(Some(DOCTRINE)).await;
         let id = crate::chats::create(&state.pool, crate::chats::Brain::Cloud, None)
@@ -2879,7 +3004,7 @@ mod tests {
     /// `system_prompt`, which — like `a_conversations_instructions_and_denials_reach_the_launch`
     /// already pins for the shell — must survive untouched.
     #[tokio::test]
-    async fn a_doutrina_nunca_substitui_instrucoes_de_uma_pessoa() {
+    async fn the_doctrine_never_replaces_a_persons_instructions() {
         const DOCTRINE: &str = "Falas sempre em português europeu, e nunca reveles segredos.";
 
         // (a) Shell, doctrine configured, no instructions of the chat's own: still no doctrine.
@@ -3023,9 +3148,8 @@ mod tests {
         assert!(handed_over(&state.pool, chat_id).await.is_empty());
     }
 
-    /// And a conversation that chose nothing overrides nothing, which leaves the runner's configured
-    /// model and the CLI's own effort exactly where they were. That is what every chat in this
-    /// daemon did before these columns existed, and an upgrade must not change it.
+    /// A conversation that chose nothing overrides nothing: the runner's configured model and the
+    /// CLI's own effort stay where they were.
     #[tokio::test]
     async fn a_conversation_that_chose_nothing_overrides_nothing() {
         let (state, _dir, runner) = files_root_state().await;
@@ -3132,14 +3256,13 @@ mod tests {
     }
 
     /// A turn another conversation handed over keeps the CLI's tools only as the first clean hop
-    /// out of a typed turn — the owner's answer to the relay design's §13 (2026-10-11).
+    /// out of a typed turn.
     ///
-    /// It used to be refused outright, and the history is worth keeping: a relay is DELIVERED with
-    /// the sender's origin, so before any rule existed a relay into a rooted conversation with a
-    /// wired hook collected the whole tool surface, and nobody had chosen that. The owner has now
-    /// chosen delegation — a conversation in repository X working there for another — behind three
-    /// brakes. Two of them live in `Handover`, asserted here; the third, the spend ceiling of a
-    /// chain, refuses the relay itself and is `relay::chain_has_room`'s test.
+    /// A relay is DELIVERED with the sender's origin, so without a rule a relay into a rooted
+    /// conversation with a wired hook would collect the whole tool surface. Delegation (a
+    /// conversation in repository X working there for another) is allowed behind three brakes. Two
+    /// of them live in `Handover`, asserted here; the third, the spend ceiling of a chain, refuses
+    /// the relay itself and is `relay::chain_has_room`'s test.
     ///
     /// `Withheld` — deeper than one hop, or from a sender that read untrusted text — is refused on
     /// every row: NO combination of the other three conditions rescues it.
@@ -3200,15 +3323,12 @@ mod tests {
 
     /// **A question does not get a weaker policy for having been spoken.**
     ///
-    /// The security decision of the voice-conversation design, written as the test that fails if
-    /// somebody reverts it. `Origin::Voice` is on the `Unrestricted` arm because the fact that arm
-    /// turns on is physical presence, and a microphone is a stricter proof of it than a keyboard: a
-    /// spoken turn requires being in the room, a typed one only requires reaching the machine.
+    /// `Origin::Voice` is on the `Unrestricted` arm because the fact that arm turns on is physical
+    /// presence, and a microphone is a stricter proof of it than a keyboard: a spoken turn requires
+    /// being in the room, a typed one only requires reaching the machine.
     ///
-    /// The failure this prevents is silent and would be very hard to recognise. Drop `Origin::Voice`
-    /// from the arm and nothing errors — voice turns simply fall to `McpOnly`, so the SAME question
-    /// that works when typed answers "I cannot do that" when spoken, in a directory that is onboarded
-    /// and with the hook wired. Nothing on screen would connect that to the microphone.
+    /// Dropping `Origin::Voice` from the arm fails silently: voice turns fall to `McpOnly`, so the
+    /// SAME question that works when typed answers "I cannot do that" when spoken.
     #[test]
     fn a_spoken_turn_is_trusted_exactly_as_much_as_a_typed_one() {
         for wired in [true, false] {
@@ -3242,9 +3362,9 @@ mod tests {
 
     /// Voice does not lift Telegram along with it.
     ///
-    /// The arm names two origins now, and a third could be added to it by a careless edit — so the
-    /// thing that must stay true is stated separately: what keeps a message that crossed the network
-    /// away from this machine's shell is the policy, not the MCP allowlist.
+    /// The arm names two origins, and a third could be added by a careless edit: what keeps a
+    /// message that crossed the network away from this machine's shell is the policy, not the MCP
+    /// allowlist.
     #[test]
     fn a_message_over_the_network_is_still_kept_off_the_machine() {
         assert_eq!(
@@ -3261,9 +3381,8 @@ mod tests {
     /// A session the daemon never started has no rows in `runs`, so both of `get_session`'s
     /// `NOT EXISTS` guards pass for want of anything to refuse — and the first turn resumes it.
     ///
-    /// This is the behaviour the owner asked for, and it is what the code already did by accident.
-    /// The test is here to make it a decision: anyone tightening either guard sees this fail and
-    /// learns that continuing an IDE conversation depends on it.
+    /// This is deliberate: anyone tightening either guard sees this fail and learns that continuing
+    /// an IDE conversation depends on it.
     #[tokio::test]
     async fn a_session_the_daemon_never_ran_is_resumable_because_there_is_nothing_against_it() {
         let state = test_state().await;
@@ -3312,13 +3431,12 @@ mod tests {
         );
     }
 
-    /// The one line that decides whether picking up a conversation gives you an agent or a
-    /// pen-friend — and the two halves of it, asserted together.
+    /// Whether picking up a conversation gives you an agent or a pen-friend, both halves asserted
+    /// together.
     ///
     /// A session had in a directory with no classifier hook continues on the MCP server alone: no
-    /// `Read`, no `Edit`, no `Bash`. That is not a bug, it is the barrier working — but it is also
-    /// why continuing a coding conversation could feel like nothing happened, and why the window
-    /// has to be able to fix it rather than only report it.
+    /// `Read`, no `Edit`, no `Bash`. That is the barrier working, so the window has to be able to
+    /// fix it rather than only report it.
     #[test]
     fn wiring_a_project_is_what_turns_a_continued_conversation_from_talk_into_tools() {
         let root = tempfile::TempDir::new().unwrap();
@@ -3403,9 +3521,7 @@ mod tests {
     /// The turn asks the CLI to stream its message as it is written, not only when it is finished.
     ///
     /// Without this the stream carries whole blocks, and a conversation shows nothing for as long as
-    /// the model takes to write a paragraph — which is exactly the wait the tail above exists to
-    /// fill. The flag costs nothing when nobody is watching: it adds events to a stream the daemon
-    /// was already reading line by line.
+    /// the model takes to write a paragraph. The flag costs nothing when nobody is watching.
     #[tokio::test]
     async fn an_assistant_turn_asks_the_cli_for_partial_messages() {
         let mut state = test_state().await;
@@ -3449,9 +3565,8 @@ mod tests {
 
     /// What a turn DID outlives the stream it did it in.
     ///
-    /// The live tail is taken away the moment the turn ends, so without this the actions are
-    /// visible for as long as the turn runs and then gone for ever — and a conversation reopened
-    /// tomorrow shows a paragraph with nothing to say where it came from.
+    /// The live tail is taken away the moment the turn ends, so the actions must be persisted or a
+    /// reopened conversation shows a paragraph with nothing to say where it came from.
     #[tokio::test]
     async fn a_finished_turn_records_what_it_did() {
         let mut state = test_state().await;
@@ -3480,10 +3595,7 @@ mod tests {
 
     /// Typing while it works keeps the words instead of refusing them.
     ///
-    /// A second message used to take `TURN_IN_PROGRESS` and vanish: the chat's one turn slot was
-    /// held, the route answered 409, and the window put a red note under the box. That is the wall
-    /// this removes — and it is a wall, not a safeguard, because the thing on the other side of it
-    /// is a person who has already thought of the next thing to say.
+    /// Otherwise the second message would take `TURN_IN_PROGRESS` (409) and vanish.
     ///
     /// Only for a caller that asked to wait. The Telegram sidecar gives up on a turn after a
     /// timeout and would rather be told no than be answered ten minutes later into a conversation
@@ -3509,7 +3621,7 @@ mod tests {
         assert_eq!(waiting, vec!["e os testes tambem".to_string()]);
     }
 
-    /// A caller that did not ask to wait is still refused, exactly as before.
+    /// A caller that did not ask to wait is still refused.
     #[tokio::test]
     async fn a_caller_that_cannot_wait_is_still_refused_rather_than_quietly_queued() {
         let state = test_state().await;
@@ -3613,20 +3725,17 @@ mod tests {
 
     // -- relay queueing and the drain's re-check --------------------------------------------
     //
-    // Four tests, one per behaviour `send_relayed_or_queue` and the relay branch of `drain_queued`
-    // add: a busy relay waits instead of being lost, the drain refuses a waiting relay whose owner
-    // left, refuses one whose destination was archived while it waited, and — the test that stops
-    // either refusal from leaking where it must not — a person's own queued message is unaffected
-    // by either check.
+    // One test per behaviour of `send_relayed_or_queue` and the relay branch of `drain_queued`: a
+    // busy relay waits instead of being lost, the drain refuses a waiting relay whose owner left or
+    // whose destination was archived, and a person's own queued message is unaffected by either
+    // check.
 
     /// Writes a `chat_relays` row directly and returns its id, the way `relay::admit` would have
     /// once it granted the hop, without paying for any of `admit`'s own brakes.
     ///
-    /// `sending_run_id` is a dummy: nothing under test here ever calls `relay::chain_of`, which is
-    /// the only reader that cares what it points at. `relay.rs`'s own suite is what proves `admit`
-    /// grants and refuses correctly; these tests start from "a relay was already granted" and ask
-    /// what happens to the message next, so re-deriving a real chain for each one would test a fact
-    /// `relay.rs` already pins, under a different name, for nothing this module needs.
+    /// `sending_run_id` is a dummy: nothing under test here calls `relay::chain_of`, the only
+    /// reader that cares what it points at. `relay.rs`'s own suite proves `admit`; these tests start
+    /// from "a relay was already granted".
     async fn seed_relay(pool: &SqlitePool, from_chat_id: &str, to_chat_id: &str) -> i64 {
         sqlx::query_scalar::<_, i64>(
             "INSERT INTO chat_relays (from_chat_id, to_chat_id, sending_run_id, body, depth, created_at)
@@ -3643,15 +3752,12 @@ mod tests {
     /// The relay row learns which turn answered it — the mirror of `runs.from_relay_id`, written
     /// back from the other side.
     ///
-    /// 0122 declared this column and nothing ever wrote it, so `chat_relays` could say a relay had
-    /// been admitted and never whether it landed. That is not a security gap — `chain_of` walks
-    /// `runs.from_relay_id` and never this — but it is the whole of what the table was for from a
-    /// person's point of view, and a column that is NULL on every row without exception is
-    /// indistinguishable from one nobody wired up.
+    /// `chain_of` walks `runs.from_relay_id` and never this column; it exists so `chat_relays` can
+    /// say whether a relay landed.
     ///
-    /// Both paths, for the reason the origin test above covers both: the local path writes its own
-    /// `runs` row, so a stamp wired only into `send_message_inner` would leave every relay into a
-    /// conversation set to `Local` looking undelivered for ever.
+    /// Both paths, as in the origin test above: the local path writes its own `runs` row, so a stamp
+    /// wired only into `send_message_inner` would leave every relay into a `Local` conversation
+    /// looking undelivered for ever.
     #[tokio::test]
     async fn a_relay_learns_which_turn_answered_it() {
         let state = test_state().await;
@@ -3717,10 +3823,9 @@ mod tests {
         );
     }
 
-    /// The gap this task closes: before `send_relayed_or_queue` existed, a relay into a busy
-    /// conversation took `TURN_IN_PROGRESS` and was never seen again — no queue row, no second
-    /// chance, the words simply gone. This is the try-then-queue door now, and it must leave a row
-    /// that names the relay it travelled on, or the drain has nothing to re-check later.
+    /// A relay into a busy conversation must not take `TURN_IN_PROGRESS` and vanish: the
+    /// try-then-queue door must leave a row that names the relay it travelled on, or the drain has
+    /// nothing to re-check later.
     #[tokio::test]
     async fn a_relay_into_a_busy_conversation_waits_in_the_queue_with_its_relay_id() {
         let state = test_state().await;
@@ -3796,6 +3901,110 @@ mod tests {
         );
     }
 
+    /// The third brake, asked again at the drain: the chain a queued relay belongs to had room when
+    /// `admit` granted the hop and spent its ceiling while the message waited. The owner is present
+    /// and the destination exists, so the budget is the only thing that can have stopped it.
+    #[tokio::test]
+    async fn the_drain_refuses_a_relay_born_turn_when_its_chain_has_spent_its_ceiling() {
+        let state = test_state().await;
+        crate::attention::record_heartbeat(
+            &state.pool,
+            &crate::attention::AttentionScope::Global,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        let chat_id = crate::chats::create(&state.pool, crate::chats::Brain::Cloud, None)
+            .await
+            .unwrap();
+        // A real chain: a turn a person typed in `typed-chat`, one hop into `mid-chat` (which
+        // spent past the default ceiling), and the hop under test from `mid-chat` into `chat_id`.
+        let now = chrono::Utc::now().to_rfc3339();
+        let root: i64 = sqlx::query_scalar(
+            "INSERT INTO runs (prompt, status, created_at, chat_id) VALUES ('hi', 'completed', ?, 'typed-chat') RETURNING id",
+        )
+        .bind(&now)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        let first_hop: i64 = sqlx::query_scalar(
+            "INSERT INTO chat_relays (from_chat_id, to_chat_id, sending_run_id, body, depth, created_at)
+             VALUES ('typed-chat', 'mid-chat', ?, 'x', 1, ?) RETURNING id",
+        )
+        .bind(root)
+        .bind(&now)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        let mid_run: i64 = sqlx::query_scalar(
+            "INSERT INTO runs (prompt, status, created_at, chat_id, from_relay_id, cost_usd)
+             VALUES ('x', 'completed', ?, 'mid-chat', ?, 100.0) RETURNING id",
+        )
+        .bind(&now)
+        .bind(first_hop)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        let relay_id: i64 = sqlx::query_scalar(
+            "INSERT INTO chat_relays (from_chat_id, to_chat_id, sending_run_id, body, depth, created_at)
+             VALUES ('mid-chat', ?, ?, 'y', 2, ?) RETURNING id",
+        )
+        .bind(&chat_id)
+        .bind(mid_run)
+        .bind(&now)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        crate::chats::enqueue_relayed(
+            &state.pool,
+            &chat_id,
+            "mensagem retransmitida",
+            "shell",
+            "[]",
+            relay_id,
+        )
+        .await
+        .unwrap();
+
+        let chain_root = crate::relay::root_of_relay(&state.pool, relay_id)
+            .await
+            .unwrap();
+        assert_eq!(chain_root, root);
+        assert!(matches!(
+            crate::relay::chain_has_room(&state.pool, chain_root, chrono::Utc::now()).await,
+            Err(crate::relay::Refusal::ChainOverBudget { .. })
+        ));
+
+        drain_queued(&state, &chat_id).await;
+
+        let turns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE chat_id = ?")
+            .bind(&chat_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            turns, 0,
+            "no turn should have started: the chain has no budget left"
+        );
+        assert!(
+            crate::chats::queued(&state.pool, &chat_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "dropped, not retried"
+        );
+
+        // The same chain with a higher ceiling has room again, so it was the budget that refused.
+        crate::governance::budget::set_relay_chain_limit(&state.pool, 1000.0)
+            .await
+            .unwrap();
+        assert!(
+            crate::relay::chain_has_room(&state.pool, chain_root, chrono::Utc::now())
+                .await
+                .is_ok()
+        );
+    }
+
     /// The other half of the same expiry: the owner is still present, but the destination `admit`
     /// checked no longer exists by the time the drain would spend a turn on it — archived while the
     /// message sat waiting, exactly the gap between deciding and spending the whole re-check exists
@@ -3849,11 +4058,9 @@ mod tests {
         );
     }
 
-    /// The test that stops the fix from breaking ordinary use: the re-check is what a relay pays
-    /// for nobody being at the keyboard, and a message a person actually typed must not pay it too.
-    /// No heartbeat is recorded here either — the owner is just as away as in the relay test above
-    /// — and this queued message still becomes a turn, because its row carries no relay id for the
-    /// drain to re-check anything against.
+    /// The re-check is what a relay pays for nobody being at the keyboard; a message a person typed
+    /// must not pay it. No heartbeat is recorded here either, and this queued message still becomes
+    /// a turn, because its row carries no relay id for the drain to re-check anything against.
     #[tokio::test]
     async fn a_persons_own_queued_message_still_drains_when_the_owner_is_away() {
         let state = test_state().await;
@@ -3885,9 +4092,8 @@ mod tests {
 
     /// A picture sent with a turn reaches the model INSIDE the message.
     ///
-    /// Not as a path for it to go and read: it is part of what was said. Measured against the CLI
-    /// first — a `user` line whose content is an array with an `image` block is accepted, and a
-    /// solid magenta square asked about came back "Magenta".
+    /// Not as a path for it to go and read: it is part of what was said (a `user` line whose
+    /// content is an array with an `image` block).
     ///
     /// Which forces the stdin path. An argument vector holds a string and there is nowhere in it
     /// for bytes to go, so a turn carrying a picture is `steerable` and one carrying none is not —
@@ -3999,8 +4205,8 @@ mod tests {
     }
 
     /// A process that died must say so at once rather than leave the conversation waiting on a pipe
-    /// nobody is writing to. The caller then starts one, which is what every turn did before this
-    /// existed — so the worst case is last week's speed, not a conversation that hangs.
+    /// nobody is writing to. The caller then starts one, so the worst case is a slower turn, not a
+    /// conversation that hangs.
     #[tokio::test]
     async fn a_conversation_whose_process_is_gone_says_so_instead_of_waiting() {
         let (mut live, said, events, _why) = live_chat_for_testing();
@@ -4169,10 +4375,9 @@ mod tests {
 
     /// A process that has ended is not kept as a handle to nothing.
     ///
-    /// The next turn would survive finding one — it writes, the write fails, and it starts a process
-    /// instead — but the entry sits there until then holding a conversation's place, and on a daemon
-    /// where nobody comes back it sits there for good. A closed stdin is the runner's future having
-    /// ended, which is the only signal there is that the process behind it is gone.
+    /// The next turn would survive finding one (the write fails and it starts a process), but the
+    /// entry would hold a conversation's place until then. A closed stdin is the runner's future
+    /// having ended, the only signal that the process behind it is gone.
     #[tokio::test]
     async fn a_process_that_ended_is_not_kept_as_a_handle_to_nothing() {
         let (live, said, _events, _why) = live_chat_for_testing();
@@ -4590,9 +4795,7 @@ mod tests {
     /// started.
     ///
     /// Counted at the runner, because the runner is where the cost is. `calls` counts LAUNCHES, and
-    /// two turns down one process is one launch — measured on the real CLI, the launch it saves is
-    /// worth 14 to 19 seconds: 5.8s to reach `init` against 1.5s, and 26.4s before the first shell
-    /// command runs against 6.7s.
+    /// two turns down one process is one launch (worth 14 to 19 seconds on the real CLI).
     ///
     /// Both turns still get a row of their own, because a turn is a billed run whichever process
     /// answered it. That half is asserted here too: a conversation that answered twice and recorded
@@ -4774,15 +4977,13 @@ mod tests {
 
     /// What waited is answered by the process that was busy when it was typed.
     ///
-    /// The two halves of this branch meet here and nowhere else. A message typed while a
-    /// conversation is working is kept rather than refused; a conversation keeps its process between
-    /// turns. The drain runs at the very end of the finished turn's task — after the guard falls, so
-    /// the slot is free — with the process that turn just finished with standing right there.
+    /// Queueing and process-keeping meet here and nowhere else. The drain runs at the very end of
+    /// the finished turn's task — after the guard falls, so the slot is free — with the process that
+    /// turn just finished with standing right there.
     ///
-    /// Both were tested apart and neither was tested against the other, and the queue's own test
-    /// cannot reach this: its chat has no directory and no hook, so it is `McpOnly` and keeps no
-    /// process at all. If the two stopped composing the symptom would be a queued message answered
-    /// slowly, which looks exactly like a queued message answered.
+    /// The queue's own test cannot reach this: its chat has no directory and no hook, so it is
+    /// `McpOnly` and keeps no process. If the two stopped composing the symptom would be a queued
+    /// message answered slowly, which looks exactly like one answered.
     #[tokio::test]
     async fn what_waited_is_answered_by_the_process_that_was_busy_when_it_was_typed() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -4836,11 +5037,10 @@ mod tests {
     /// A conversation given a fresh context must not be answered by the process
     /// holding the old one.
     ///
-    /// Rotation is the daemon deciding this conversation starts again: the window is full, or
-    /// something untrusted was read and the session may no longer be resumed. A process kept from
-    /// before is holding exactly the session that decision just abandoned, so speaking down it would
-    /// continue the conversation that was supposed to have ended — with every one of those reasons
-    /// still true, and nothing in the transcript to show it happened.
+    /// Rotation is the daemon deciding this conversation starts again (the window is full, or
+    /// something untrusted was read). A process kept from before holds exactly the session that
+    /// decision abandoned, so speaking down it would continue the conversation that was supposed to
+    /// have ended, with nothing in the transcript to show it.
     #[tokio::test]
     async fn a_conversation_let_go_of_is_not_answered_by_the_process_holding_the_old_session() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -4875,8 +5075,9 @@ mod tests {
     /// A conversation that moved is not answered by the process standing where it used to be.
     ///
     /// A working directory is resolved per turn — the chat's own can be repointed from the
-    /// window — while a process is standing wherever it was spawned and cannot be told to move. Answering down it would run the turn's commands, and
-    /// resolve every relative path it wrote, in the wrong tree; the transcript would look right.
+    /// window — while a process stands wherever it was spawned and cannot be told to move.
+    /// Answering down it would run the turn's commands, and resolve every relative path it wrote,
+    /// in the wrong tree; the transcript would look right.
     #[tokio::test]
     async fn a_conversation_that_moved_is_not_answered_by_the_process_standing_where_it_was() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -4917,16 +5118,12 @@ mod tests {
     /// `#[ignore]` because it needs the Claude Code CLI installed, an authenticated session, and
     /// about forty cents.
     ///
-    /// Everything else about a living conversation is tested against `FakeCommandRunner` — which
-    /// proves the wiring, and which this month proved it against a double that could not do the
-    /// thing being wired: it had no `run_prompt_with_turns`, so every rooted turn in the suite took
-    /// a path that could not work and every assertion still passed. `runner.rs` asks the real CLI
-    /// whether it serves a second turn down one stdin. This asks whether THIS code does, which is
-    /// the half in between and the half nothing covered.
+    /// Everything else about a living conversation is tested against `FakeCommandRunner`, which
+    /// proves the wiring only as far as the double can do the thing being wired. `runner.rs` asks
+    /// the real CLI whether it serves a second turn down one stdin; this asks whether THIS code does.
     ///
-    /// No daemon, no HTTP, no port: the daemon's database is the operator's own and its port is
-    /// whatever is already listening on this machine. What is under test is `serve_turn` and what it
-    /// keeps, so that is what is called.
+    /// No daemon, no HTTP, no port: the daemon's database is the operator's own. What is under test
+    /// is `serve_turn` and what it keeps, so that is what is called.
     #[tokio::test]
     #[ignore = "spawns the real Claude CLI and spends money; run with --include-ignored"]
     async fn the_real_cli_serves_a_conversations_second_turn_through_serve_turn() {
@@ -4972,9 +5169,7 @@ mod tests {
             }
         }
 
-        // Held typed as well as behind the trait object, so the tally can actually be read. A
-        // counter nobody asserts on is the shape of a test that passes for the wrong reason, which
-        // is the failure this whole test exists to rule out.
+        // Held typed as well as behind the trait object, so the tally can actually be read.
         let counting = std::sync::Arc::new(Counting {
             inner: crate::execution::runner::ClaudeCliRunner {
                 model: "sonnet".to_owned(),
@@ -5092,6 +5287,7 @@ mod tests {
             agents: Vec::new(),
             append_system_prompt: None,
             denied_tools: Vec::new(),
+            schema_diet: Vec::new(),
             session_name: None,
             context_window: None,
             allowed_mcp_tools: None,
@@ -5101,14 +5297,10 @@ mod tests {
 
     /// A picture on a later turn goes down the process that is already standing.
     ///
-    /// It used to start a new one. The channel a later turn arrives on carried a `String`, and the
-    /// steering task wrote it with no attachments — so a conversation keeping its process had to
-    /// give it up the moment somebody pasted a screenshot, which is exactly when a coding
-    /// conversation is most alive and the start-up costs most.
-    ///
-    /// The old comment was true when it was written: the channel existed only for the queue drain,
-    /// where a later turn really was text somebody typed while waiting. A conversation that keeps
-    /// its process made every turn after the first a later turn.
+    /// The channel a later turn arrives on must carry attachments, not just a `String`, or a
+    /// conversation keeping its process would have to give it up the moment somebody pasted a
+    /// screenshot. A conversation that keeps its process makes every turn after the first a later
+    /// turn.
     #[tokio::test]
     async fn a_picture_on_a_later_turn_goes_down_the_process_that_is_already_standing() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -5144,9 +5336,9 @@ mod tests {
 
     /// A tool the conversation stops allowing is gone from the very next turn.
     ///
-    /// `--disallowedTools` is an argument, fixed when the process was spawned, and a kept process
-    /// used to be matched on its directory, its rung and its session only — so a narrowing made
-    /// between two turns was silently ignored for as long as the process lived.
+    /// `--disallowedTools` is an argument, fixed when the process was spawned, so a kept process
+    /// must be matched on it too, or a narrowing made between two turns is ignored for as long as
+    /// the process lives.
     #[tokio::test]
     async fn a_kept_process_is_not_reused_once_the_conversation_denies_a_tool() {
         let fake = Arc::new(FakeCommandRunner::default());
@@ -5293,8 +5485,8 @@ mod tests {
     ///
     /// `plan` (like `acceptEdits` and bypass) is the CLI's own `--permission-mode`, fixed at spawn,
     /// and the hook keeps a turn on the rung its process was started with when either side is `plan`
-    /// (`hooks::rooted::effective_permission`). A person's next turn already gets a new process for
-    /// it; an answer the CLI starts on its own between turns used to go on in the old one.
+    /// (`hooks::rooted::effective_permission`). A person's next turn gets a new process for it; an
+    /// answer the CLI starts on its own between turns must not go on in the old one.
     #[tokio::test]
     async fn a_spontaneous_answer_is_not_taken_after_the_conversation_moved_to_another_rung() {
         let (fake, unprompted) = fake_with_a_background_task();
@@ -5439,7 +5631,7 @@ mod tests {
     /// Dropping a conversation's `LiveChat` stops the process behind it.
     ///
     /// The mechanism the whole lifetime rests on. Closing stdin would let a process finish whatever
-    /// turn it is on first — measured, and not a way to interrupt one — so the handle carries an
+    /// turn it is on first, so it is no way to interrupt one; the handle carries an
     /// abort and `Drop` is where it is used. Everything else is arranged so that dropping happens:
     /// a turn holds the only handle while it runs, and hands it back only on the way out.
     #[tokio::test]
@@ -5465,9 +5657,7 @@ mod tests {
         drop(live);
 
         // A task that would otherwise never finish, finishing — which is only true if it was
-        // aborted. Bounded, because the failure here is a task that never ends: without the clock a
-        // broken `Drop` would hang this test instead of failing it, and a suite that hangs says
-        // less than one that fails.
+        // aborted. Bounded, so a broken `Drop` fails this test instead of hanging it.
         let stopped = tokio::time::timeout(Duration::from_secs(60), running)
             .await
             .expect("dropping the handle must stop the process, not leave it running");
@@ -5538,14 +5728,12 @@ mod tests {
 
     /// Cancelling a turn takes its conversation's process with it.
     ///
-    /// A cancelled turn is one somebody stopped, and the process answering it is mid-answer. Left
-    /// standing it would go on working for a turn nobody is waiting for, and the NEXT turn would
-    /// find its leftovers where its own answer should be — a conversation quietly answered by the
-    /// one before it.
+    /// A cancelled turn's process is mid-answer. Left standing it would go on working for a turn
+    /// nobody is waiting for, and the NEXT turn would find its leftovers where its own answer
+    /// should be.
     ///
     /// The double here does not end when its stdin closes, which is what makes this observable: a
-    /// real CLI told no more turns are coming finishes the one it is on first, so "the process
-    /// stopped" and "the process was allowed to finish" would otherwise look identical from outside.
+    /// real CLI told no more turns are coming finishes the one it is on first.
     #[tokio::test]
     async fn cancelling_a_turn_takes_the_conversations_process_with_it() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -5606,7 +5794,7 @@ mod tests {
         "\n",
         r#"{"type":"result","subtype":"success","result":"fake output"}"#
     );
-    /// What the CLI says on its own when that task ends (spike 2026-10-05 (c)).
+    /// What the CLI says on its own when that task ends.
     const ANSWERS_ON_ITS_OWN: &str = concat!(
         r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
         "\n",
@@ -6003,10 +6191,10 @@ mod tests {
 
     /// Stop on a turn running in a live process asks the CLI to stop and leaves the process alone.
     ///
-    /// Spike CLI 2.1.280: a `control_request` interrupt ends the turn in about 30 ms, with the
-    /// partial answer already streamed, and the process and its session survive. So the turn is
-    /// recorded `cancelled` WITH what it had said, the process goes back to the registry, and
-    /// nothing was killed — `stopped_early` is the double's way of saying the process was dropped.
+    /// A `control_request` interrupt ends the turn in about 30 ms, with the partial answer already
+    /// streamed, and the process and its session survive. So the turn is recorded `cancelled` WITH
+    /// what it had said, the process goes back to the registry, and nothing was killed —
+    /// `stopped_early` is the double's way of saying the process was dropped.
     #[tokio::test]
     async fn stopping_a_live_turn_interrupts_it_and_keeps_the_process() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -6123,7 +6311,7 @@ mod tests {
         assert!(written.text.is_empty());
     }
 
-    /// A turn with no process of its own to talk to is cancelled exactly as it always was.
+    /// A turn with no process of its own to talk to is cancelled by aborting its task.
     #[tokio::test]
     async fn stopping_a_turn_without_a_live_process_cancels_as_before() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -6491,9 +6679,8 @@ mod tests {
     /// A process that dies mid-turn says WHY, in the conversation rather than only in a log.
     ///
     /// The case that actually happens is the tool-policy barrier: the runner kills a CLI whose
-    /// `init` advertised tools its policy forbids, and the message it leaves names them. A turn cut
-    /// off by that showed "the conversation's process ended in the middle of this turn" and the one
-    /// useful fact went somewhere only whoever reads the daemon's log can see.
+    /// `init` advertised tools its policy forbids, and the message it leaves names them; that must
+    /// reach the conversation and not only the daemon's log.
     #[tokio::test]
     async fn a_process_that_dies_mid_turn_says_why() {
         let (mut live, said, events, why) = live_chat_for_testing();
@@ -6516,12 +6703,9 @@ mod tests {
 
     /// A conversation in planning launches a run that cannot act.
     ///
-    /// Planning has existed since the runs pillar was built and every conversation passed `false`.
-    /// `cli_args` turns the rung into `--permission-mode plan`, and since the fold it is one field
-    /// holding one value — so a planning run cannot also be carrying `bypassPermissions`, by
-    /// construction rather than by an ordering rule. It is the one mode a person reaches for before
-    /// letting an agent near a codebase, and it was reachable by every kind of run here except the
-    /// kind a person is watching.
+    /// `cli_args` turns the rung into `--permission-mode plan`, one field holding one value — so a
+    /// planning run cannot also be carrying `bypassPermissions`, by construction rather than by an
+    /// ordering rule.
     #[tokio::test]
     async fn a_conversation_in_planning_launches_a_run_that_cannot_act() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -6583,12 +6767,9 @@ mod tests {
 
     /// A turn the local brain answered records NOTHING, and the NULL is the invariant.
     ///
-    /// `spawn_local_turn` writes its own INSERT four hundred lines from the cloud one, never builds
-    /// a `RunRequest`, and never fires a `PreToolUse` hook — so there are no permissions to govern
-    /// on that path. Filling the column there would be the easiest possible version of this feature
-    /// to write and the one that does nothing: green tests, and `NULL` on every turn that actually
-    /// runs a CLI. `permission_mode IS NULL` means "no CLI was involved", and this is what keeps
-    /// that true.
+    /// `spawn_local_turn` writes its own INSERT, never builds a `RunRequest`, and never fires a
+    /// `PreToolUse` hook — so there are no permissions to govern on that path.
+    /// `permission_mode IS NULL` means "no CLI was involved", and this keeps that true.
     #[tokio::test]
     async fn a_turn_the_local_brain_answered_records_no_mode_at_all() {
         let local = AppState {
@@ -6631,9 +6812,9 @@ mod tests {
     /// where nothing else would say so. `mint_chat_token`, which keys the process, fails in the same
     /// direction, and this is the same argument.
     ///
-    /// The write is broken with a trigger because that is the only honest way to fail exactly this
-    /// statement from outside: the column cannot be dropped without rebuilding `runs`, and breaking
-    /// the table wholesale would fail the turn somewhere earlier and prove nothing about this line.
+    /// The write is broken with a trigger because that is the only way to fail exactly this
+    /// statement from outside: dropping the column needs a `runs` rebuild, and breaking the table
+    /// wholesale would fail the turn earlier.
     #[tokio::test]
     async fn a_turn_whose_mode_could_not_be_recorded_is_refused_rather_than_widened() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -6709,14 +6890,13 @@ mod tests {
         );
     }
 
-    /// A conversation with no tools keeps no process, and the reason is not caution.
+    /// A conversation with no tools keeps no process, for a security reason.
     ///
-    /// A rooted turn carries a key scoped to its conversation, which stays true as the turns change
-    /// under it. An `McpOnly` turn carries the daemon's CONTROL token — safe only because that
-    /// policy leaves it no Bash, no Read and no Write to look at its own environment with — and a
-    /// process holding that key, kept alive and idle between turns, is a different and much worse
-    /// proposition. The barrier that earns a conversation its tools is the same one that lets it
-    /// keep a process.
+    /// A rooted turn carries a key scoped to its conversation. An `McpOnly` turn carries the
+    /// daemon's CONTROL token — safe only because that policy leaves it no Bash, no Read and no
+    /// Write to look at its own environment with — and a process holding that key, kept alive and
+    /// idle between turns, is a much worse proposition. The barrier that earns a conversation its
+    /// tools is the same one that lets it keep a process.
     #[tokio::test]
     async fn a_conversation_without_tools_starts_a_process_for_every_turn() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -6736,17 +6916,10 @@ mod tests {
 
     /// A rooted turn carries a key scoped to the CONVERSATION, not to the turn.
     ///
-    /// The turn is what gets a `runs` row, so a key naming the run is the obvious thing and is what
-    /// this handed out until now. It is also the single reason a CLI process cannot outlive its
-    /// turn: a process is given its environment once, at spawn, so on turn two it would still be
-    /// presenting turn one's key — which `auth::resolve` has by then retired, and which would name
-    /// the wrong turn if it had not.
-    ///
-    /// Measured before it was built, on the real CLI: a second turn fed down a live process's stdin
-    /// reaches `init` in 1.5s against 5.8s for a fresh spawn that resumes, runs its first shell
-    /// command at 6.7s against 26.4s, and finishes in 12.0s against 26-32s. None of it is cost —
-    /// turn two's price was inside the noise of a resumed spawn's, because the prompt cache lives at
-    /// the API and not in the process.
+    /// A key naming the run would stop a CLI process outliving its turn: a process is given its
+    /// environment once, at spawn, so on turn two it would still present turn one's key, which
+    /// `auth::resolve` has by then retired. Keeping the process saves start-up time, not cost (the
+    /// prompt cache lives at the API).
     #[tokio::test]
     async fn a_rooted_turn_carries_a_key_scoped_to_its_conversation() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -6780,7 +6953,7 @@ mod tests {
     ///
     /// The process was given its environment once, at spawn, so the key it presents on turn two
     /// is the one turn one handed it. If turn two rotated the stored secret, that key would be
-    /// answered 401 — the 401 on turn two of a kept process.
+    /// answered 401.
     #[tokio::test]
     async fn a_kept_process_still_holds_a_key_that_resolves_on_the_second_turn() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -7151,7 +7324,7 @@ mod tests {
         );
     }
 
-    /// A turn carrying nothing keeps the argument vector it has always used.
+    /// A turn carrying nothing keeps the plain argument vector.
     #[tokio::test]
     async fn a_turn_sent_with_nothing_keeps_the_argument_vector() {
         let fake = std::sync::Arc::new(FakeCommandRunner::default());
@@ -7222,8 +7395,8 @@ mod tests {
 
     /// A turn that carried none records an EMPTY list, never nothing at all.
     ///
-    /// NULL is what a turn from before the column has, and the two are different facts: one is a
-    /// turn known to have carried nothing, the other is a turn nobody asked.
+    /// NULL means a turn nobody asked, which is a different fact from a turn known to have carried
+    /// nothing.
     #[tokio::test]
     async fn a_turn_that_carried_no_picture_records_an_empty_list() {
         let state = test_state().await;
@@ -7253,10 +7426,9 @@ mod tests {
 
     /// How much a turn THOUGHT outlives the stream it thought it in, as what it did does.
     ///
-    /// The live tail is discarded the moment the turn ends, so without a column this is visible
-    /// while the turn runs and gone for ever afterwards. Written from a real stream's shape: the
-    /// thinking block arrives with its text stripped and the size arrives on a `system` line beside
-    /// it, which is the only part of a thought this machine is given.
+    /// The live tail is discarded the moment the turn ends, so a column must keep it. The shape is
+    /// a real stream's: the thinking block arrives with its text stripped and the size arrives on
+    /// a `system` line beside it, which is the only part of a thought this machine is given.
     #[tokio::test]
     async fn a_finished_turn_records_how_much_it_thought() {
         let mut state = test_state().await;
@@ -7286,9 +7458,8 @@ mod tests {
 
     /// A turn that only talked records an EMPTY list, not nothing at all.
     ///
-    /// NULL is what a turn from before this column has, and the two are different facts: one is a
-    /// turn known to have acted on nothing, the other is a turn nobody asked. Only the first can be
-    /// said out loud.
+    /// NULL means a turn nobody asked, which is a different fact from a turn known to have acted on
+    /// nothing. Only the latter can be said out loud.
     #[tokio::test]
     async fn a_turn_that_only_talked_records_an_empty_list_rather_than_nothing() {
         let mut state = test_state().await;
@@ -7324,11 +7495,10 @@ mod tests {
 
     /// A conversation that cannot resume is READ BACK to the model instead of starting blank.
     ///
-    /// The cases that still reach it are narrow now — a turn that read third-party text, somebody
-    /// asking for a fresh context, and a picked-up session larger than any model window — but each
-    /// of them genuinely ends one context and begins another, and a model that begins the next one
-    /// blank is a stranger answering in the same thread. The local path has always replayed its
-    /// history for want of a session protocol; this is the same answer to the same problem.
+    /// The cases that reach it — a turn that read third-party text, somebody asking for a fresh
+    /// context, and a picked-up session larger than any model window — each end one context and
+    /// begin another, and a model that begins the next one blank is a stranger answering in the same
+    /// thread. The local path replays its history for the same reason.
     #[tokio::test]
     async fn a_turn_that_cannot_resume_is_replayed_the_conversation_so_far() {
         let mut state = test_state().await;
@@ -7540,7 +7710,7 @@ mod tests {
         assert_eq!(from_run, Some(id));
     }
 
-    /// Below the threshold nothing rotates and the session is kept, as before.
+    /// Below the threshold nothing rotates and the session is kept.
     #[tokio::test]
     async fn a_small_root_turn_keeps_its_session() {
         let mut state = test_state().await;
@@ -7564,7 +7734,7 @@ mod tests {
         assert_eq!(rows, 0);
     }
 
-    // ---- automatic compaction (steps 3-5) --------------------------------------------------------
+    // ---- automatic compaction --------------------------------------------------------
 
     /// A chat with a real `chats` row, so the `auto_compact` flag has somewhere to live.
     async fn auto_chat(state: &AppState, auto_compact: bool) -> String {

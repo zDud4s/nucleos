@@ -114,14 +114,8 @@ describe("normaliseMode", () => {
   });
 
   /**
-   * The migration window, and the reason it is a test rather than a comment.
-   *
-   * These three were the route until 2026-09-02. Renaming a URL is not renaming
-   * an identifier — the old one is in somebody's bookmark and in the scrollback
-   * of whatever they pasted it into, and neither is in this repository to be
-   * updated. Falling through to the default would be the quiet version of the
-   * failure: `/projects/x/mapa` would answer 200 with the wrong mode, which
-   * reads as the app having forgotten where you were.
+   * The migration window: old URLs live in bookmarks, outside the repository. Falling through to
+   * the default would answer 200 with the wrong mode (`/projects/x/mapa`).
    */
   it("still answers the three Portuguese segments it used to be", () => {
     expect(normaliseMode("estado")).toBe("state");
@@ -130,16 +124,15 @@ describe("normaliseMode", () => {
   });
 
   /**
-   * `github` was the Authority mode's segment until 2026-09-23, and it is in the same window the
-   * Portuguese three are: a link somebody kept must land on the mode it always meant, not on State.
+   * `github` is the old Authority segment, in the same window: a kept link must land on the mode
+   * it meant, not on State.
    */
   it("still answers the segment the Authority mode used to be", () => {
     expect(normaliseMode("github")).toBe("authority");
   });
 
   /**
-   * The rule the inspector this replaces already followed. A route parameter is
-   * a string, anybody can type one, and a typo in a path is not a missing page.
+   * A route parameter is a string anybody can type; a typo is not a missing page.
    */
   it("lands on State for anything else, including nothing at all", () => {
     expect(normaliseMode("rules")).toBe("state");
@@ -162,20 +155,12 @@ describe("the project workspace", () => {
   });
 
   /**
-   * Two of the four are doors rather than places.
+   * Code and Workflows are doors rather than places: the strip says how much is behind each before
+   * the press.
    *
-   * Code reads a *run's* worktree and Workflows reads an installed bundle, and on most projects
-   * most of the time there is neither — so four equal tabs send somebody through a click onto a
-   * page whose whole content explains why it is empty. The strip says how much is there before the
-   * press instead.
-   *
-   * **A nought and never the em dash**, which is the point the test below this one protects: on
-   * these pages the dash means a reading nobody took, and how many runs hold a worktree here is a
-   * reading the daemon gave.
-   *
-   * **What is asserted as hard as the number is that nothing was taken away.** The route, the link
-   * and the press all survive; a tab that quietly stopped working would be a capability lost to a
-   * cosmetic change, and this workspace has already lost one that way.
+   * A nought and never the em dash: the dash means a reading nobody took, and the run count is a
+   * reading the daemon gave. Equally asserted: nothing was taken away (route, link and press all
+   * survive).
    */
   it("says how much the two conditional modes are holding, and still opens them", async () => {
     await openWorkspace();
@@ -201,14 +186,9 @@ describe("the project workspace", () => {
   });
 
   /**
-   * The migration window through the real router, which is the half
-   * {@link normaliseMode}'s own test cannot reach.
-   *
-   * A kept link has to arrive at the mode it meant AND find the tabs pointing
-   * somewhere new, because that second half is what makes the window closeable:
-   * nothing here rewrites the address, so an old URL corrects itself the first
-   * time somebody clicks anything. Without the tabs emitting the new segment
-   * this would be a permanent alias wearing a deprecation's clothes.
+   * The migration window through the real router, which {@link normaliseMode}'s own test cannot
+   * reach. A kept link must arrive at the mode it meant AND find the tabs pointing at the new
+   * segment; nothing rewrites the address, so the URL corrects itself on the first click.
    */
   it("answers a kept github link on Authority, and hands back the new segment", async () => {
     await openWorkspace({ mode: "github" });
@@ -223,9 +203,8 @@ describe("the project workspace", () => {
   /**
    * The tab you are standing in is never the dimmed one.
    *
-   * Quiet says "nothing behind this door", which is advice about a tab somebody has not pressed. On
-   * the tab they HAVE pressed it took away the one mark that says where they are: an empty Code mode
-   * read as current and faded at once. The count still says nought; only the dimming is withheld.
+   * Quiet advises about a tab not yet pressed; on the current tab it would remove the one "you are
+   * here" mark. The count still says nought; only the dimming is withheld.
    */
   it("does not dim the current tab when it holds nothing", async () => {
     await openWorkspace({ mode: "code" });
@@ -251,16 +230,11 @@ describe("the project workspace", () => {
   });
 
   /**
-   * **The invariant the whole page is built to keep.**
+   * The page's core invariant: only the weight of the top section may change between a calm
+   * project and one demanding a decision. A panel appearing or vanishing would reflow the page
+   * under a reader when a proposal lands (the poll makes that routine).
    *
-   * The design permits exactly one thing to change between a calm project and a
-   * project demanding a decision: the weight of the top section. If a panel
-   * could appear or vanish, the page would reflow under the eyes of somebody
-   * halfway down it the moment a proposal landed — and the poll makes that a
-   * regular event, not an edge case.
-   *
-   * Compared by `aria-label` rather than by class, because the structure being
-   * defended is the one a screen reader walks as much as the one an eye scans.
+   * Compared by `aria-label` rather than class: a screen reader walks the same structure.
    */
   it("renders the same panels, in the same order, calm and demanding", async () => {
     const calm = await openWorkspace({ openProposals: 0 });
@@ -283,6 +257,9 @@ describe("the project workspace", () => {
       "Workflow",
       "Commands",
       "Autopilot rules",
+      "Gate targets",
+      "Browser origins",
+      "Automations",
       "Test map",
     ]);
   });
@@ -299,16 +276,11 @@ describe("the project workspace", () => {
   /**
    * The loudest sentence on the page is the one with somewhere to go.
    *
-   * Those two proposals are rows in the Waiting queue, and a page that names them without
-   * offering the way there makes somebody find the queue by hand and then find this project
-   * inside it. The destination carries the project, so what opens is this project's share of
-   * the queue and not the whole of it.
+   * The proposals are rows in the Waiting queue, so the page links there; the destination carries
+   * the project, so what opens is this project's share of the queue.
    *
-   * Two further things are asserted here rather than in cases of their own, because they are
-   * properties of this same box under the same poll: the section announces itself, since its
-   * sentence changes underneath a reader with nothing else to say so; and it carries no
-   * `shadow-float`, which DESIGN.md’s shadow vocabulary calls “applied to nothing” — this box
-   * was the one place applying it, so DESIGN.md was describing a tree it did not have.
+   * Also asserted: the section announces itself (its sentence changes under a reader), and it
+   * carries no `shadow-float`, which DESIGN.md's shadow vocabulary calls "applied to nothing".
    */
   it("the decisions sentence is a link to that project's queue", async () => {
     const { container } = await openWorkspace({ openProposals: 2 });
@@ -336,7 +308,7 @@ describe("the project workspace", () => {
   });
 
   /**
-   * §12, from the top of the page. A reading nobody has taken must not be able
+   * From the top of the page. A reading nobody has taken must not be able
    * to impersonate a reading that came back fine — so the empty readings say so
    * in words, and the calm sentence claims nothing about them.
    */
@@ -393,6 +365,9 @@ describe("the project workspace", () => {
       "Workflow",
       "Commands",
       "Autopilot rules",
+      "Gate targets",
+      "Browser origins",
+      "Automations",
       "Test map",
     ]);
   });
@@ -424,12 +399,13 @@ describe("the project workspace", () => {
     expect(screen.getByText(/3 failed · 1 could not run · 12 ungated/)).toBeTruthy();
 
     // The runs that reported nothing are said out loud beside the median they are not in.
-    expect(screen.getByText(/41 measured, 7 reporting no usage/)).toBeTruthy();
-    // Fewer tokens than before is an improvement, and the page says which way it went.
-    expect(screen.getByText(/fewer tokens than the month before/)).toBeTruthy();
+    expect(screen.getByText(/41 measured · 7 unreported/)).toBeTruthy();
+    // Fewer tokens than before is an improvement, and the title says which way it went.
+    expect(screen.getByTitle(/41 measured, 7 reporting no usage · fewer tokens than the month before/)).toBeTruthy();
 
-    // A median over 18 of 22 is shown as a median over 18 of 22.
-    expect(screen.getByText(/1.2 h median, over 18 of 22/)).toBeTruthy();
+    // A median over 18 of 22 is shown as a median over 18 of 22 (the figure's title carries the base).
+    expect(screen.getByText("1.2 h median")).toBeTruthy();
+    expect(screen.getByTitle(/1.2 h median, over 18 of 22/)).toBeTruthy();
   });
 
   it("draws the branches against the branch the root is actually on", async () => {
@@ -484,7 +460,7 @@ describe("the project workspace", () => {
     expect(screen.getByText("distance unknown")).toBeTruthy();
 
     // A ceiling that hid what it dropped would read as "these are all your branches".
-    expect(screen.getByText("2 older branches not measured.")).toBeTruthy();
+    expect(screen.getByText("+2 older, not measured")).toBeTruthy();
   });
 
   it("takes the run to review from the route, so a slot can link straight to it", async () => {
@@ -587,7 +563,7 @@ describe("the project workspace", () => {
     expect(daemon.apiFetch.mock.calls.map(([path]) => String(path))).toContain(
       "/projects/nucleos/analytics?days=30",
     );
-    // A project's view has no quota (§9.8).
+    // A project's view has no quota.
     expect(screen.queryByRole("region", { name: "Quota" })).toBeNull();
   });
 
@@ -640,9 +616,8 @@ describe("the project workspace", () => {
               unmatched: 0,
             },
           },
-          // The verdict half, which arrives on this same answer. Left out, every count the stamp
-          // panel reads would be `undefined` and the mode would go down with it — which is what
-          // `junction` did one slice ago, on this exact mock.
+          // The verdict half, on this same answer. Left out, every count the stamp panel reads
+          // would be `undefined` and the mode would go down with it.
           standings: {},
           stamps: {
             settled: 0,
@@ -657,10 +632,9 @@ describe("the project workspace", () => {
             unwatched: 0,
             decisions: 0,
           },
-          // The triager's axis, which arrives on this same answer too. §5.3's `K` and `J` are read
-          // off `triage_counts` and not off `stamps` since slice 5 — a mock that stopped at the
-          // stamps would leave the header printing `undefined`, which is what `junction` and then
-          // `standings` each did in turn on this exact mock.
+          // The triager's axis, on this same answer too. `K` and `J` are read off `triage_counts`,
+          // not `stamps`; a mock that stopped at the stamps would leave the header printing
+          // `undefined`.
           triage: {},
           triage_counts: {
             flagged: 0,
@@ -833,7 +807,7 @@ describe("the autopilot rules", () => {
     await openState(state);
 
     const panel = within(await screen.findByRole("region", { name: "Autopilot rules" }));
-    expect(await panel.findByText(/has no autopilot document/)).toBeTruthy();
+    expect(await panel.findByTitle("This project has no autopilot document to edit.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
     const asked = daemon.apiFetch.mock.calls.map(([path]) => String(path));
     expect(asked.filter((path) => path.includes("/settings/"))).toEqual([]);
@@ -864,7 +838,7 @@ describe("the settings this app authors", () => {
 
     expect(await screen.findByText("2 of 3 taken")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "no ceiling" }));
+    fireEvent.click(screen.getByRole("button", { name: "No ceiling" }));
     await waitFor(() => expect(state.projects[0].wip_limit).toBe(null));
     expect(await screen.findByText(/no ceiling: 2 proposals waiting on you/)).toBeTruthy();
   });
@@ -955,14 +929,12 @@ describe("the settings this app authors", () => {
   /**
    * Arming it says what it would mean, under the switch — where nothing above the button moves.
    *
-   * The sentence used to be the armed LABEL, and on the roster that was measurable damage: 52
-   * characters inside a fixed track wrapped and grew the row from 90.6 to 125.0 pixels, sliding
-   * the button out from under a pointer that has four seconds left to press it a second time.
-   * Here the block is a column, so the sentence goes immediately under the switch and above the
-   * standing copy: arming pushes what is below it down and moves the control itself not at all.
+   * The sentence goes immediately under the switch, not in the armed label: a long label wraps and
+   * grows the row, sliding the button from under a pointer about to confirm. Arming pushes what is
+   * below down and never moves the control.
    *
-   * The segment says a short line that names the project, because on a page reached by project
-   * the name is what says which one is about to be let loose.
+   * The segment says a short line that names the project, which is what says which one is about
+   * to be let loose.
    */
   it("the mode block says the consequence while the third segment is armed", async () => {
     await openState(
@@ -1003,12 +975,9 @@ describe("the settings this app authors", () => {
   /**
    * And it is the switch's description before anybody presses it.
    *
-   * The paragraph used to be mounted by the arming, which meant `aria-describedby` arrived in
-   * the same render that swapped a focused button's label — and a description added to an
-   * element that already has focus is not re-announced by any major screen reader. The
-   * sentence was attached at the one moment it could not be heard. It is a standing
-   * description now: the element is always there, `.sr-only` at rest (absolutely positioned,
-   * so nothing in the block moves), and arming only swaps the class.
+   * A description added to an already-focused element is not re-announced by any major screen
+   * reader, so the element is always mounted, `.sr-only` at rest (absolutely positioned, nothing
+   * moves), and arming only swaps the class.
    */
   it("the mode switch is described before it is armed", async () => {
     await openState(
@@ -1044,10 +1013,8 @@ describe("the settings this app authors", () => {
   /**
    * The same control the roster draws, saying the same three things.
    *
-   * This block used to render the daemon's own words — `off`, `shadow`, `active` — as three
-   * buttons, while the Autopilot page offered the same decision in verbs. One decision said in two
-   * vocabularies is a decision a reader has to translate, so there is one control now
-   * (`ui/ModeSwitch`) and the nouns are gone from the controls.
+   * One decision in one vocabulary: `ui/ModeSwitch` is shared with the Autopilot page, so the
+   * daemon's nouns (`off`, `shadow`, `active`) do not appear on the controls.
    */
   it("the mode block offers the three verbs", async () => {
     await openState(
@@ -1075,6 +1042,8 @@ describe("the settings this app authors", () => {
   it("says no class was measured rather than saying none cleared", async () => {
     await openState(settingsState(), AUTHORITY);
     expect(await screen.findByText(/Nothing recorded in shadow yet/)).toBeTruthy();
+    const quiet = screen.getByText(/Nothing recorded in shadow yet/).closest(".ui-quiet") as HTMLElement;
+    fireEvent.click(within(quiet).getByRole("button", { name: "Why?" }));
     expect(screen.getByText(/not the same as a bad one/)).toBeTruthy();
   });
 });
@@ -1112,7 +1081,7 @@ describe("what this project can be asked to do", () => {
     expect(screen.queryByRole("button", { name: /^docs,/ })).toBeNull();
     // And the door to the rest says how many there are, so a short bar is not mistaken for a short
     // list.
-    expect(screen.getByRole("button", { name: /all 3/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /All 3/ })).toBeTruthy();
   });
 
   /**
@@ -1121,10 +1090,8 @@ describe("what this project can be asked to do", () => {
    * the palette context's inert default swallows a failed registration without a word — so this
    * opens the palette and reads the row.
    *
-   * And it reads the outcome sentence's COUNT. It used to be drawn twice on every row: once in
-   * the label, left over from the page-local palette this group replaced, and once in the
-   * palette's own trailing slot. Two `margin-left: auto` spans in one flex row split the free
-   * space between them, so the same four words appeared at two different places on the row.
+   * And it reads the outcome sentence's COUNT: it must be drawn once per row (two
+   * `margin-left: auto` spans in one flex row would split the space and show it twice).
    */
   it("puts everything else in the palette, its outcome said once", async () => {
     await openState(
@@ -1162,7 +1129,7 @@ describe("what this project can be asked to do", () => {
    */
   it("says nothing here claims to know whether the project is green", async () => {
     await openState(withCommands([projectCommand({ id: 2, name: "fmt", is_gate: false })]));
-    expect(await screen.findByText(/No command here is marked a gate/)).toBeTruthy();
+    expect(await screen.findByText("No gate marked")).toBeTruthy();
   });
 
   /** What was SENT — the id the núcleo will act on, not the button the component thinks it drew. */
@@ -1260,10 +1227,8 @@ describe("what this project can be asked to do", () => {
   /**
    * Drift takes the top of the page, and an ejected copy does not.
    *
-   * `workflowDrift` was a hard-coded `false` until the library existed to fill it. Both halves are
-   * asserted together because the risk is one of them: a page that led with an ejected copy would
-   * be shouting about a decision somebody made on purpose, which is how a surface teaches people to
-   * stop reading its top.
+   * Both halves are asserted together: leading with an ejected copy would shout about a decision
+   * somebody made on purpose, teaching people to stop reading the top.
    */
   it("leads with a drifted workflow and says nothing at the top about an ejected one", async () => {
     await openState(
@@ -1303,7 +1268,7 @@ describe("what this project can be asked to do", () => {
       context both a reader and a screen reader get it from.
     */
     const commands = within(screen.getByRole("region", { name: "Commands" }));
-    fireEvent.click(commands.getByRole("button", { name: "why?" }));
+    fireEvent.click(commands.getByRole("button", { name: "Why?" }));
     expect(commands.getByText(/declaration rather than detection/)).toBeTruthy();
   });
 
@@ -1320,11 +1285,11 @@ describe("what this project can be asked to do", () => {
     const state = withCommands([]);
     await openState(state);
 
-    fireEvent.click(await screen.findByRole("button", { name: "declare a command" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Declare a command" }));
     fireEvent.change(screen.getByLabelText("Command name"), { target: { value: "  gate  " } });
     fireEvent.change(screen.getByLabelText("What it runs"), { target: { value: "cargo test" } });
     fireEvent.click(screen.getByLabelText(/says whether this project is green/));
-    fireEvent.click(screen.getByRole("button", { name: "declare" }));
+    fireEvent.click(screen.getByRole("button", { name: "Declare" }));
 
     await waitFor(() => expect(state.declared.length).toBe(1));
     expect(state.declared[0]).toEqual({
@@ -1355,12 +1320,12 @@ describe("what this project can be asked to do", () => {
       return daemonFetch(state)(path, init);
     });
 
-    fireEvent.click(await screen.findByRole("button", { name: "declare a command" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Declare a command" }));
     fireEvent.change(screen.getByLabelText("Command name"), { target: { value: "gate" } });
     fireEvent.change(screen.getByLabelText("What it runs"), {
       target: { value: 'bash -c "cargo test' },
     });
-    fireEvent.click(screen.getByRole("button", { name: "declare" }));
+    fireEvent.click(screen.getByRole("button", { name: "Declare" }));
 
     expect(await screen.findByText(/unbalanced quote/)).toBeTruthy();
     expect((screen.getByLabelText("Command name") as HTMLInputElement).value).toBe("gate");
@@ -1378,8 +1343,8 @@ describe("what this project can be asked to do", () => {
     ]);
     await openState(state);
 
-    fireEvent.click(await screen.findByRole("button", { name: "declare a command" }));
-    const forgets = screen.getAllByRole("button", { name: "forget" });
+    fireEvent.click(await screen.findByRole("button", { name: "Declare a command" }));
+    const forgets = screen.getAllByRole("button", { name: "Forget" });
     expect(forgets.length).toBe(1);
     expect(screen.getByText("the workflow's")).toBeTruthy();
 
@@ -1397,7 +1362,7 @@ describe("the workspace shell", () => {
     await openState(daemonState({ projects: [project({ project_id: "nucleos", mode: "shadow" })] }), "/projects/ghost/state");
 
     const missing = await screen.findByRole("region", { name: "Project not found" });
-    expect(within(missing).getByText("ghost")).toBeTruthy();
+    expect(within(missing).getByText("No project called ghost")).toBeTruthy();
     expect(within(missing).getByRole("link", { name: "Back to Projects" })).toBeTruthy();
     expect(screen.queryByRole("navigation", { name: "Project modes" })).toBeNull();
   });
@@ -1521,8 +1486,10 @@ describe("the workspace header", () => {
       "/projects/nucleos/code",
     );
     await screen.findByText("Nothing to review");
-    const reviewTeach = review.container.querySelector(".ui-teach") as HTMLElement;
-    expect(reviewTeach.parentElement?.classList.contains("ws-teach")).toBe(true);
+    // Review's empty state is a Quiet now, styled by `.ws-page .ui-quiet`; Workflows still draws a
+    // Teach and pulls it flush through the `ws-teach` wrapper.
+    const reviewQuiet = review.container.querySelector(".ui-quiet") as HTMLElement;
+    expect(reviewQuiet).not.toBeNull();
     review.unmount();
 
     const workflows = await openState(
@@ -1533,6 +1500,11 @@ describe("the workspace header", () => {
     const workflowsTeach = workflows.container.querySelector(".ui-teach") as HTMLElement;
     expect(workflowsTeach.parentElement?.classList.contains("ws-teach")).toBe(true);
 
-    expect(workspaceCss()).toMatch(/\.ws-teach\s*>\s*\.ui-teach\s*\{[^}]*padding-inline:\s*0/);
+    // Moved to the Workflows tab's own sheet when the workspace sheet was split per tab.
+    const workflowsCss = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "mode-workflows.css"),
+      "utf8",
+    );
+    expect(workflowsCss).toMatch(/\.ws-teach\s*>\s*\.ui-teach\s*\{[^}]*padding-inline:\s*0/);
   });
 });

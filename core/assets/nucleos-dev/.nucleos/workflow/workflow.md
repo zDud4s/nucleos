@@ -8,7 +8,7 @@
 2. **Plan**: planner produces execution packet(s) using the schemas in `.nucleos/workflow/packets/`
 3. **Execute**: executor follows packet steps literally, fills Handoff section when done
 4. **Review**: reviewer checks Handoff output after the controller's single final verification (runs when Risk is `elevated` or Size is `medium`/`large` — see Rules 3 and 6)
-5. **Maintain**: update `<state_dir>/memory.md` and `<state_dir>/decisions.md` with discoveries
+5. **Maintain**: record discoveries with the `memory_append` and `decision_append` tools
 
 When an intent was required, review compares the execution Handoff against its `Outcome`. Any deviation is recorded as a `scope_creep` rework row (`mcp__nucleos__record`, kind `rework`) before the reviewer returns its verdict.
 
@@ -39,7 +39,7 @@ Two paths are not fixed in this text and are read from `.nucleos/workflow/projec
 |---|---|---|
 | **Workflow core** | `.nucleos/workflow/*.md` and `*.yaml`, `.claude/skills/*/SKILL.md`, `.claude/agents/wf-*.md` (the phase cockpits — the `tools:` line in each is the wall the harness enforces), `.agents/skills/*/SKILL.md` (the mirror a Codex controller reads FIRST, generated from `.claude/skills/` when the bundle is packaged; bridge skills `codex`/`claude` intentionally differ) | Read-only — materialized by the daemon from the bundle; changes only when the bundle version changes. |
 | **Packet schemas** | `.nucleos/workflow/packets/*.md` | **Read-only templates.** Phases READ + EMIT filled copies; never edit. |
-| **Project state** | `<state_dir>/project.yaml`, `<state_dir>/models.yaml`, `<state_dir>/pricing.yaml`, `<state_dir>/memory.md`, `<state_dir>/decisions.md` (+ `<state_dir>/memory-archive.md`, append-only by consolidation, never read by phases) | Mutable per task by `maintenance` + human edits. |
+| **Project state** | `<state_dir>/project.yaml`, `<state_dir>/models.yaml`, `<state_dir>/pricing.yaml`, `<state_dir>/memory.md`, `<state_dir>/decisions.md` (`memory.md`, `decisions.md` and `memory-archive.md` are generated from the entries store; the only writers are the `memory_append` and `decision_append` tools; the archive is never read by phases) | Mutable per task by `maintenance` + human edits (memory and decisions only through the tools). |
 | **Task instances** | `<state_dir>/plans/<date>-<slug>.md`, `<state_dir>/specs/<date>-<slug>.md` | New-file persistent copies for medium/large tasks; never overwrite. |
 
 Filled packets flow via stdin/temp files (see `dispatch.md`); never Edit/Write `.nucleos/workflow/packets/*.md` during a task — workflow violation.
@@ -56,7 +56,7 @@ Filled packets flow via stdin/temp files (see `dispatch.md`); never Edit/Write `
 | `pipelines/` | Saved agent-pipeline YAML definitions, structure-only DAGs, authored by `orchestrate-agents`. | A definition, not a run: it holds no outputs. |
 | `agent-runs/` | Filled run records persisted by `run-pipeline`. | The result of one run; `pipelines/` is what it ran. |
 
-Metrics, rework, intent and event rows are not files you write: the controller records them with the MCP tool `mcp__nucleos__record` (`{kind: metric|rework|intent|event, task_id, phase?, caught_by?, payload}`), and the daemon owns the ledgers.
+Metrics, rework, intent and event rows are not files you write: the controller records them with the MCP tool `mcp__nucleos__record` (`{kind: metric|rework|intent|event, task_id, phase?, caught_by?, payload}`), and the daemon owns the ledgers. A `rework` record should carry `payload.root_cause` (why the work had to be redone), `fix` (what corrected it) and `lesson` (what to do next time): the daemon turns them into a memory lesson without a model.
 
 ## Rules
 
@@ -66,9 +66,19 @@ Metrics, rework, intent and event rows are not files you write: the controller r
 4. Prefer the smallest correct change; do not broaden scope silently.
 5. A phase SHOULD be launched through the tool/model configured in `<state_dir>/models.yaml` (or the planner's `## Selected models` block when auto-select is enabled). Manual runs that bypass dispatch generate no metric row (`mcp__nucleos__record`, kind `metric`), so they cannot be scored by the adaptive selector — the orchestrator marks them `source=manual` if a user later replays them.
 6. Review runs when Risk level is `elevated` OR Size is `medium`/`large`. Size alone never bypasses risk; for code changes the deterministic gate is the ship/no-ship decision; LLM review is advisory. Review may run in parallel with the final verify when the branch's previous verify was green; the verdict is accepted only after that verify comes back green and `python <bundle_dir>/scripts/review_gate.py` (filled review packet on stdin) exits 0 — see `dispatch.md`, "Plan pin" and "Review handoff".
-7. **Shared problems have one owner.** Before fixing something outside your own task (a red master, a test you did not break, a bug you tripped over), call `mcp__nucleos__task_claim` with its key (`master-red`, `test:<path>::<name>`, `file:<path>`); if `won` is false, do not fix it: carry on with your task and re-verify once the task closes. `mcp__nucleos__task_list` shows what is already claimed; `task_done` or `task_release` when you finish or give up.
+7. **Shared problems have one owner.** You are given tickets; you do not pick them. If a ticket is assigned to you, work it or `task_decline` it. Claim a problem yourself only if you tripped over it in your own task (`master-red`, `test:<path>::<name>`, `file:<path>`); a claim on any other key, or on one offered to someone else, is refused. If `won` is false, do not fix it: carry on with your task and re-verify once the task closes. `mcp__nucleos__task_list` is compact; use `id=` for detail. `task_done` or `task_release` when you finish or give up.
 
 The resolved speed can add review, never remove it: `review_required` from `python <bundle_dir>/scripts/resolve_speed.py` is `true` under `thorough` whatever the size and risk, and under every other speed it is exactly this rule.
+
+## Recovering a discarded branch or worktree
+
+A vcs Discard does not destroy work: before deleting a branch or worktree it pins the tip under `refs/nucleos/discarded/<name>-<unix secs>`, and, when the worktree held uncommitted changes, a snapshot commit of that state. Recover with plain git:
+
+- Branch only: `git branch <name> refs/nucleos/discarded/<name>-<unix secs>`
+- Branch and worktree: `git worktree add <path> -b <name> <ref>`
+- Uncommitted state: the snapshot commit is reachable from the same ref family; check it out (`git checkout <snapshot commit>`, or branch from it as above) to get the files that were never committed.
+
+List the candidates with `git for-each-ref refs/nucleos/discarded/`. The refs are kept for 30 days by default and then pruned; set `NUCLEOS_DISCARDED_RETENTION_DAYS` to change that. Recover inside the window: a pruned ref leaves the commits to ordinary `git gc`.
 
 ## Spec sessions: exit criteria and closing report
 

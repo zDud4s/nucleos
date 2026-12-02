@@ -1,4 +1,4 @@
-//! The `outbox_response` and `action` shapes (D3): what the núcleo sends an adapter.
+//! The `outbox_response` and `action` shapes: what the núcleo sends an adapter.
 
 use super::*;
 
@@ -97,6 +97,30 @@ pub struct EphemeralWire {
 pub struct OutboxWire {
     pub actions: Vec<OutActionWire>,
     pub ephemeral: Vec<EphemeralWire>,
+}
+
+/// The delivery lane of an outbox action (§6.1): `answer_action` is `Immediate` (it expires
+/// quickly and never waits behind the conversation's queue), `send` and `edit` are `Ordered`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Ordered,
+    Immediate,
+}
+
+impl OutActionWire {
+    pub fn lane(&self) -> Lane {
+        match self.kind {
+            OutActionType::AnswerAction => Lane::Immediate,
+            OutActionType::Send | OutActionType::Edit => Lane::Ordered,
+        }
+    }
+}
+
+impl OutboxWire {
+    /// The lane of each action, in the order they were delivered.
+    pub fn lane(&self) -> Vec<Lane> {
+        self.actions.iter().map(OutActionWire::lane).collect()
+    }
 }
 
 fn validate_out_part(part: &OutPartWire, at: &str) -> Result<(), ContractError> {
@@ -292,7 +316,7 @@ impl Shape for OutboxResponseShape {
     }
 }
 
-/// D3: `outbox_response` and `action`. Every fixture of Anexo C.8 is one test with its JSON
+/// `outbox_response` and `action`. Every fixture is one test with its JSON
 /// inline (the fixture harness re-runs them over the files).
 #[cfg(test)]
 mod tests {

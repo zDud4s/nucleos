@@ -10,11 +10,11 @@ import type {
 import type { ChartDatum, ChartKey, ShareItem, StepSeries } from "../ui";
 
 /**
- * The §6 blocks as chart props, and the words a card says about a change. Pure, so the arithmetic
+ * The report blocks as chart props, and the words a card says about a change. Pure, so the arithmetic
  * that decides what a chart claims is tested without rendering one.
  */
 
-/** The client-side series for cost estimated from run time (§4.4: shown apart, never summed silently). */
+/** The client-side series for cost estimated from run time (shown apart, never summed silently). */
 export const ESTIMATED_KEY = "__estimated__";
 
 /** Reserved keys with a tone of their own; never one of the eight categorical colours. */
@@ -75,7 +75,7 @@ export function totalTokens(total: TokenTotal): number {
   return total.input + total.cache_read + total.cache_creation + total.output;
 }
 
-/** The four `GateTally` literals plus `other`, never merged (§4.6), in the tones `ModeState` gives them. */
+/** The four `GateTally` literals plus `other`, never merged, in the tones `ModeState` gives them. */
 export const GATE_KEYS: ChartKey[] = [
   { key: "passed", label: "Passed", className: "ui-chart-passed" },
   { key: "failed", label: "Failed", className: "ui-chart-failed" },
@@ -170,7 +170,7 @@ export function tokenShares(total: TokenTotal): ShareItem[] {
 }
 
 /**
- * The change against the previous window, in words and without arrows or percentages (§9.2). Generic
+ * The change against the previous window, in words and without arrows or percentages. Generic
  * where `ModeState`'s `TREND_TEXT` is about tokens; same tenth-either-way band as `efficiencyTrend`.
  * Empty when either side was not measured — silence, never a made-up direction.
  */
@@ -183,10 +183,11 @@ export function versus(now: number | null, before: number | null, days: number):
   return change > 0 ? `more than ${window}` : `less than ${window}`;
 }
 
-export function quotaSeries(history: QuotaHistory): StepSeries[] {
+export function quotaSeries(history: QuotaHistory, machineNames: ReadonlyMap<string, string> = new Map()): StepSeries[] {
+  const several = new Set(history.series.map((one) => one.machine_id)).size > 1;
   return history.series.map((one) => ({
-    key: `${one.provider}:${one.window}`,
-    label: `${one.provider} ${one.window}${one.fidelity === "derived" ? " (derived)" : ""}`,
+    key: `${one.machine_id}:${one.provider}:${one.window}`,
+    label: `${several ? `${machineNames.get(one.machine_id) ?? one.machine_id} ` : ""}${one.provider} ${one.window}${one.fidelity === "derived" ? " (derived)" : ""}`,
     points: one.points.map((point) => ({ at: Date.parse(point.at), value: point.used_fraction, stale: point.stale })),
   }));
 }
