@@ -27,6 +27,14 @@ async fn run_due_live(
     run_due_with_promotion(pool, runner, exec, now, due, ExamPromotion::Active).await
 }
 
+/// `expire_area_trials` with the exam live, for the tests of expiry by age and idleness.
+async fn expire_live(
+    pool: &sqlx::SqlitePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> sqlx::Result<usize> {
+    expire_area_trials(pool, now, ExamPromotion::Active).await
+}
+
 /// A scripted [`CodeExec`]: replies, fails, records the dir it was given, or panics when called.
 struct FakeExec {
     reply: Option<Result<String, String>>,

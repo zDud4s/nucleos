@@ -155,3 +155,27 @@ async fn backfill_marks_an_exam_promoted_row_and_not_an_owner_confirmed_one() {
         .collect();
     assert_eq!(marked, vec![exam]);
 }
+
+#[tokio::test]
+async fn suspended_keeps_an_overdue_in_flight_trial_row_but_active_expires_it() {
+    // A row the exam is examining, older than every time limit: while suspended it keeps its slot.
+    let (pool, id) = setup_area_with_tasks(10).await;
+    sqlx::query("UPDATE knowledge SET trial_started_at = '2025-01-01T00:00:00+00:00' WHERE id = ?")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap();
+
+    let kept = expire_area_trials(&pool, now, ExamPromotion::Suspended)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+    assert_eq!(row_state(&pool, id).await, ("active".to_string(), 1));
+
+    let expired = expire_area_trials(&pool, now, ExamPromotion::Active)
+        .await
+        .unwrap();
+    assert_eq!(expired, 1);
+    assert_eq!(row_state(&pool, id).await.0, "expired");
+}
