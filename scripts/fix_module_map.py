@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Rewrite core/MODULE_MAP.md so its rows are one per line, unique and sorted by path.
+"""Rewrite core/MODULE_MAP.md so its rows are one per line, unique, sorted by path and free of spec references.
 
 Run after a merge that left duplicate or unsorted rows (`core/MODULE_MAP.md merge=union` in
 .gitattributes keeps both sides' rows; this settles them):  python scripts/fix_module_map.py
-Of two rows for one path the longer is kept; drop the stale one by hand if it was the wrong pick.
+Of two rows for one path the longer is kept, so the choice is deterministic; drop the stale one by
+hand if it was the wrong pick. Specs are private, so a row's description never points at one: the
+patterns below mirror site/tests/spec-refs.test.mjs and the matching text is removed.
+`fix` is also what scripts/merge_module_map.py applies after a union merge.
 """
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
@@ -15,11 +19,91 @@ spec = importlib.util.spec_from_file_location("check_invariants", HERE / "check_
 ci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci)
 
+SPEC_PATTERNS = [
+    re.compile(r"§"),
+    re.compile(r"\b\d{4}-\d{2}-\d{2}-[a-z]|\bspikes?\s+\d{4}"),
+    re.compile(r"\bS\d+[a-z]?\b"),
+    re.compile(r"docs/specs|state_dir>?/specs|\{specs\b|`specs`"),
+    re.compile(r"\bspecs?\s+(section\b|\d|`|[A-Z]\d*\b|[a-z0-9]+(-[a-z0-9]+)+)"),
+    re.compile(r"\b[a-z0-9]+(-[a-z0-9]+)+\s+spec\b"),
+    re.compile(r"\bspecs?\s*\)|\(\s*specs?\b", re.IGNORECASE),
+    re.compile(r"\bSpec [A-Z]\d*\b"),
+    re.compile(r"\b(see|the design|the owning|owner's)\s+spec\b", re.IGNORECASE),
+]
+# A bare decision or step tag ("D4", "F3-3"); matched with code spans blanked, like the site test.
+TAG = re.compile(r"\b[A-F]\d{1,2}[a-z]?(-[A-F]?\d{1,2}[a-z]?)?(?![\w%-]|\.\w)|\bR\d{1,2}\b")
+CODE_SPAN = re.compile(r"`[^`]*`")
+
+
+def blank_code(text):
+    return CODE_SPAN.sub(lambda m: " " * len(m.group(0)), text)
+
+
+def first_ref(text):
+    """`(start, end)` of the first spec reference in `text`, widened to the end of the word (or
+    code span) it began in; None when there is none."""
+    found = None
+    for pattern in SPEC_PATTERNS:
+        m = pattern.search(text)
+        if m and (found is None or m.start() < found[0]):
+            found = (m.start(), m.end())
+    m = TAG.search(blank_code(text))
+    if m and (found is None or m.start() < found[0]):
+        found = (m.start(), m.end())
+    if found is None:
+        return None
+    start, end = found
+    if text[start:end].count("`") % 2:
+        close = text.find("`", end)
+        end = len(text) if close < 0 else close + 1
+    while end < len(text) and text[end] not in " ,;)":
+        end += 1
+    return start, end
+
+
+def strip_spec_refs(row):
+    """`row` without spec references: the key cell stays, a parenthesis holding a reference goes
+    whole and any other reference goes alone."""
+    cut = row.find("` |")
+    head, text = (row[: cut + 3], row[cut + 3 :]) if cut >= 0 else ("", row)
+    for _ in range(200):
+        ref = first_ref(text)
+        if ref is None:
+            break
+        start, end = ref
+        open_at = text.rfind("(", 0, start + 1)
+        close_at = text.find(")", end)
+        if open_at >= 0 and close_at >= 0 and ")" not in text[open_at:start] and "(" not in text[end:close_at]:
+            start, end = open_at, close_at + 1
+        text = text[:start] + " " + text[end:]
+        text = re.sub(r"\(\s*\)", " ", text)
+    text = re.sub(r" {2,}", " ", text)
+    text = re.sub(r" +([.,;:])", r"\1", text)
+    text = re.sub(r" +\|$", " |", text)
+    return head + text
+
+
+def strip_map_refs(text):
+    """`text` with every row of the module map block free of spec references."""
+    lines = text.split("\n")
+    block = ci.map_block(lines)
+    if block is None:
+        return text
+    for index in range(block[0], block[1]):
+        if lines[index].startswith("| `"):
+            lines[index] = strip_spec_refs(lines[index])
+    return "\n".join(lines)
+
+
+def fix(text):
+    """The text with rows joined, deduped, sorted by path and stripped of spec references."""
+    return strip_map_refs(ci.normalize_map(text))
+
 
 def main(root=HERE.parent):
     path = Path(root) / "core" / "MODULE_MAP.md"
     old = path.read_bytes().decode("utf-8")
-    new = ci.normalize_map(old)
+    new = fix(old)
     if new == old:
         print("core/MODULE_MAP.md already normalised")
         return 0
