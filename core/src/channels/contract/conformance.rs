@@ -374,6 +374,12 @@ fn lane_orders_the_mixed_response_and_answers_immediately() {
 }
 
 #[test]
+fn an_event_without_a_time_stays_without_one() {
+    let event = value_of("event", "events/message-private-text.json");
+    assert_eq!(event.get("at"), None);
+}
+
+#[test]
 fn event_time_is_kept_verbatim() {
     let event = value_of("event", "events/message-group-image.json");
     assert_eq!(event["at"], "2026-10-19T10:31:00+01:00");
