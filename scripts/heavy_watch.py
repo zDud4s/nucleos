@@ -777,14 +777,15 @@ def cpu_compact(rec: dict, used: float | None, field: str) -> str:
     return f"{tbar(min(used, usual * 0.99), usual, BAR_W)} {DIM}cpu est{RESET}"
 
 
+PHASE_ORDER = ("prepare", "compile", "test", "run")
+
+
 def job_cells(f: Path, r: dict, primed: dict, owned: set[int]) -> tuple[dict, list]:
-    """The table cells of a running job (`job`, `phase`, `progress`, `time`, `notes`) and its
+    """The table cells of a running job (`job`, `phase_name`, `progress`, `time`, `notes`) and its
     optional dim detail lines as (rank, text), which `fit` drops first, lowest rank last."""
     phases = phases_of(r.get("argv") or [])
     prog = read_progress(r.get("pid"))
     now = current_phase(phases, prog)
-    # The phase name alone: a `3/3` beside it reads as a test count.
-    phase = f"{YELLOW}{now}{RESET}"
     failed = 0
     details: list[tuple[int, str]] = []
     if now == "compile":
@@ -830,7 +831,7 @@ def job_cells(f: Path, r: dict, primed: dict, owned: set[int]) -> tuple[dict, li
     infos, tree = job_tree(r.get("pid"), primed)
     owned |= tree
     details += [(i, rustc_line(info, "rustc ")) for i, info in enumerate(infos)]
-    cells = {"job": job_kind(r), "phase": phase, "progress": prog_txt, "time": took,
+    cells = {"job": job_kind(r), "phase_name": now, "progress": prog_txt, "time": took,
              "notes": f" {DIM}·{RESET} ".join(notes)}
     return cells, sorted(details, key=lambda d: d[0])
 
@@ -892,86 +893,96 @@ def build(primed: dict, cols: int = 10**6) -> dict:
     rows = history()
     live_locks = [l for l in locks if l["alive"]]
 
-    # RUNNING, grouped by worktree: a live lock (usually a gate) is the group header, its
-    # jobs sit below; a worktree without a lock gets a plain header.
-    groups: dict[str, dict] = {}
-    for lock in live_locks:
-        groups.setdefault(job_worktree(lock["rec"]), {"lock": lock, "jobs": []})
-    for f, r in held:
-        groups.setdefault(job_worktree(r), {"lock": None, "jobs": []})["jobs"].append((f, r))
+    # RUNNING, grouped by phase: a heading per phase (pipeline order, "between jobs" last), a
+    # row per job. Every row names its own worktree and that worktree's live lock (usually a
+    # gate); the lock's notes sit on the first row of the worktree.
+    lock_of = {job_worktree(lock["rec"]): lock for lock in live_locks}
+    wts = list(lock_of) + [wt for wt in dict.fromkeys(job_worktree(r) for _, r in held)
+                           if wt not in lock_of]
+    name_w = min(30 if cols >= WIDE_COLS else 20, max((len(wt) for wt in wts), default=0))
+    short = {wt: wt if len(wt) <= name_w else wt[:name_w - 1] + "…" for wt in wts}
+    gate_of: dict[str, str] = {}
+    notes_of: dict[str, list[str]] = {}
+    for wt in wts:
+        lock = lock_of.get(wt)
+        gate_of[wt] = f"{DIM}·{RESET}"
+        notes_of[wt] = []
+        if lock is None:
+            continue
+        rec = lock["rec"]
+        gate_of[wt] = f"{gate_arg(rec) or 'gate'} {DIM}{fmt_short(lock['age'])}{RESET}"
+        lprio = heavy._int_prio(rec.get("prio"))
+        if lprio != 0:
+            notes_of[wt].append(f"prio {lprio}")
+        if is_warm(rec):
+            notes_of[wt].append(f"{YELLOW}WARM{RESET}")
+        lefts = []
+        for prio, wage, wrec in lock["waiters"]:
+            left = exit75_in(wage, waiter_cap(wrec))
+            if left is not None:
+                lefts.append(left)
+                alerts.append(f"{RED}waiter on {wt} (prio {prio}) waited {fmt_age(wage)}: "
+                              f"exit 75 in ~{fmt_age(left)}{RESET}")
+        if lefts:
+            notes_of[wt].append(f"{RED}{len(lock['waiters'])} waiting, "
+                                f"exit 75 in ~{fmt_age(min(lefts))}{RESET}")
+        elif lock["waiters"]:
+            notes_of[wt].append(f"{YELLOW}{len(lock['waiters'])} waiting{RESET}")
     owned: set[int] = set()
-    # One table: a row per job, a gate-only row for a lock with no job. Rows are collected as
-    # cells first so every column is as wide as its widest cell.
-    titles = ["WORKTREE", "GATE", "JOB", "PHASE", "PROGRESS", "TIME", "NOTES"]
-    table: list[dict] = []
-    name_w = min(30 if cols >= WIDE_COLS else 20, max((len(wt) for wt in groups), default=0))
-    for wt, g in groups.items():
-        lock = g["lock"]
-        name = wt if len(wt) <= name_w else wt[:name_w - 1] + "…"
-        gate = f"{DIM}·{RESET}"
-        lock_notes: list[str] = []
-        if lock is not None:
-            rec = lock["rec"]
-            gate = f"{gate_arg(rec) or 'gate'} {DIM}{fmt_short(lock['age'])}{RESET}"
-            lprio = heavy._int_prio(rec.get("prio"))
-            if lprio != 0:
-                lock_notes.append(f"prio {lprio}")
-            if is_warm(rec):
-                lock_notes.append(f"{YELLOW}WARM{RESET}")
-            lefts = []
-            for prio, wage, wrec in lock["waiters"]:
-                left = exit75_in(wage, waiter_cap(wrec))
-                if left is not None:
-                    lefts.append(left)
-                    alerts.append(f"{RED}waiter on {wt} (prio {prio}) waited {fmt_age(wage)}: "
-                                  f"exit 75 in ~{fmt_age(left)}{RESET}")
-            if lefts:
-                lock_notes.append(f"{RED}{len(lock['waiters'])} waiting, "
-                                  f"exit 75 in ~{fmt_age(min(lefts))}{RESET}")
-            elif lock["waiters"]:
-                lock_notes.append(f"{YELLOW}{len(lock['waiters'])} waiting{RESET}")
-        first = True
-        if not g["jobs"]:
-            table.append({"wt": name, "gate": gate, "job": f"{DIM}·{RESET}",
-                          "phase": f"{DIM}between jobs{RESET}", "span": True, "progress": "",
-                          "time": fmt_short(lock["age"]) if lock else "",
-                          "notes": f" {DIM}·{RESET} ".join(lock_notes), "details": []})
-        for f, r in g["jobs"]:
-            cells, details = job_cells(f, r, primed, owned)
-            notes = (lock_notes if first else []) + ([cells["notes"]] if cells["notes"] else [])
-            table.append({"wt": name if first else "", "gate": gate if first else "",
-                          "job": cells["job"], "phase": cells["phase"],
-                          "progress": cells["progress"], "time": cells["time"],
-                          "notes": f" {DIM}·{RESET} ".join(notes), "details": details})
-            first = False
+    by_phase: dict[str, list[dict]] = {}
+    for f, r in held:
+        cells, details = job_cells(f, r, primed, owned)
+        wt = job_worktree(r)
+        by_phase.setdefault(cells["phase_name"], []).append(
+            {"wt": wt, "job": cells["job"], "progress": cells["progress"], "time": cells["time"],
+             "own": cells["notes"], "details": details})
+    busy = {t["wt"] for rows_ in by_phase.values() for t in rows_}
+    idle = [{"wt": wt, "job": f"{DIM}·{RESET}", "progress": "",
+             "time": fmt_short(lock_of[wt]["age"]), "own": "", "details": []}
+            for wt in lock_of if wt not in busy]
+    order = [p for p in PHASE_ORDER if p in by_phase]
+    order += [p for p in by_phase if p not in PHASE_ORDER]
+    sections = [(p.upper(), by_phase[p]) for p in order]
+    if idle:
+        sections.append(("BETWEEN JOBS", idle))
+    # Cells are collected first so every column is as wide as its widest cell, across phases.
+    seen: set[str] = set()
+    for _, rows_ in sections:
+        for t in rows_:
+            wt = t["wt"]
+            first = wt not in seen
+            seen.add(wt)
+            notes = (notes_of[wt] if first else []) + ([t["own"]] if t["own"] else [])
+            t["notes"] = f" {DIM}·{RESET} ".join(notes)
+            t["wt"], t["gate"] = short[wt], gate_of[wt]
+    table = [t for _, rows_ in sections for t in rows_]
+    titles = ["WORKTREE", "GATE", "JOB", "PROGRESS", "TIME"]
     running = [f"{BOLD}RUNNING ({len(held)}){RESET}"]
     if table:
-        keys = ["wt", "gate", "job", "phase", "progress", "time"]
-        w = {k: max((visible_len(t[k]) for t in table if not (k == "phase" and t.get("span"))),
-                    default=0) for k in keys}
+        keys = ["wt", "gate", "job", "progress", "time"]
+        w = {k: max((visible_len(t[k]) for t in table), default=0) for k in keys}
         for k, title in zip(keys, titles):
             w[k] = max(w[k], len(title))
         running.append(" " + DIM + "  ".join(pad(t, w[k]) for k, t in zip(keys, titles))
                        + "  NOTES" + RESET)
         job_col = 1 + w["wt"] + 2 + w["gate"] + 2
-        for t in table:
-            if t.get("span"):
-                mid = pad(t["phase"], w["phase"] + 2 + w["progress"])
-            else:
-                mid = pad(t["phase"], w["phase"]) + "  " + pad(t["progress"], w["progress"])
-            base = (" " + pad(t["wt"], w["wt"]) + "  " + pad(t["gate"], w["gate"]) + "  "
-                    + pad(t["job"], w["job"]) + "  " + mid + "  " + pad(t["time"], w["time"]))
-            line = base + "  " + t["notes"]
-            if cols < WIDE_COLS and t["notes"] and visible_len(line) > cols:
-                # Too wide for the screen: the notes (FROZEN, "N failed") go on their own
-                # line under the row rather than being clipped.
-                running.append(base.rstrip())
-                running.append(" " * job_col + t["notes"])
-            else:
-                running.append(line.rstrip())
-            for rank, text in t["details"]:
-                running.append(f"{RUSTC_MARK}{rank}{RUSTC_MARK}" + " " * job_col
-                               + f"{DIM}{text}{RESET}")
+        for head, rows_ in sections:
+            running.append(f"{YELLOW}{BOLD}{head} ({len(rows_)}){RESET}")
+            for t in rows_:
+                base = (" " + pad(t["wt"], w["wt"]) + "  " + pad(t["gate"], w["gate"]) + "  "
+                        + pad(t["job"], w["job"]) + "  " + pad(t["progress"], w["progress"])
+                        + "  " + pad(t["time"], w["time"]))
+                line = base + "  " + t["notes"]
+                if cols < WIDE_COLS and t["notes"] and visible_len(line) > cols:
+                    # Too wide for the screen: the notes (FROZEN, "N failed") go on their own
+                    # line under the row rather than being clipped.
+                    running.append(base.rstrip())
+                    running.append(" " * job_col + t["notes"])
+                else:
+                    running.append(line.rstrip())
+                for rank, text in t["details"]:
+                    running.append(f"{RUSTC_MARK}{rank}{RUSTC_MARK}" + " " * job_col
+                                   + f"{DIM}{text}{RESET}")
     else:
         running.append(f"  {DIM}(nothing){RESET}")
 

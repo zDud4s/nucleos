@@ -336,9 +336,9 @@ class WatchTests(unittest.TestCase):
         rows = [l for l in text.split("\n") if "nextest nucleos-core" in l]
         self.assertEqual(len(rows), 1, text)
         row = rows[0]
-        self.assertIn(" test ", row)
-        # The phase carries no n/N: beside a test count it reads as one.
-        self.assertNotIn("3/3", row)
+        # The phase is the section heading, without an n/N that would read as a test count.
+        self.assertIn("TEST (1)", text)
+        self.assertNotIn("3/3", text)
         self.assertIn("25%", row)
         self.assertIn("50/200", row)
         self.assertIn("2 failed", row)
@@ -379,7 +379,7 @@ class WatchTests(unittest.TestCase):
         self.held_job(1)
         lines = self.plain(W.frame({})).split("\n")
         job = next(i for i, l in enumerate(lines) if "cargo test x" in l)
-        # The gate shares the group's first row with the job, named by its gates.sh argument
+        # The gate shares the worktree's row with the job, named by its gates.sh argument
         # (never the interpreter's path), under the table's column titles.
         self.assertRegex(lines[job], r"\bcore\b")
         self.assertNotIn("bash", lines[job])
@@ -392,8 +392,24 @@ class WatchTests(unittest.TestCase):
         self.write_lock("g", self.live(hold=True, prio=0, argv=["bash", "gates.sh", "all"],
                                        acquired=time.time() - 300))
         text = self.plain(W.frame({}))
-        row = next(l for l in text.split("\n") if "between jobs" in l)
-        self.assertRegex(row, r"\ball\b")
+        lines = text.split("\n")
+        head = next(i for i, l in enumerate(lines) if "BETWEEN JOBS (1)" in l)
+        self.assertRegex(lines[head + 1], r"\ball\b")
+
+    def test_jobs_group_under_their_phase_heading(self) -> None:
+        ppid = os.getppid()
+        self.held_job(1, worktree=str(self.tmp))
+        self.held_job(2, worktree=str(self.tmp), pid=ppid,
+                      ctime=heavy.proc_identity(ppid)[1])
+        (self.dir / "progress").mkdir()
+        (self.dir / "progress" / str(os.getpid())).write_text(json.dumps(
+            {"runner": "nextest", "tests_total": 10, "tests_done": 1}), encoding="utf-8")
+        (self.dir / "progress" / str(ppid)).write_text(json.dumps(
+            {"units_total": 10, "units_done": 3}), encoding="utf-8")
+        text = self.plain(W.frame({}))
+        self.assertIn("COMPILE (1)", text)
+        self.assertIn("TEST (1)", text)
+        self.assertLess(text.index("COMPILE (1)"), text.index("TEST (1)"))
 
     def test_cargo_job_names_several_crates_by_count(self) -> None:
         argv = ["cargo", "nextest", "run", "-p", "a", "-p", "b", "-p", "c"]
