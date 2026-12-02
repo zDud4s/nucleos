@@ -250,6 +250,10 @@ async fn daemon_main() -> std::process::ExitCode {
         }
     }
 
+    // Data backfills run here, in bounded batches after startup, never in a migration (migrations
+    // carry DDL only). Register each with `backfill::register(name, batch_fn)` above this line.
+    tokio::spawn(nucleos_core::backfill::run_registered(pool.clone()));
+
     startup::reconcile_after_restart(&pool).await;
     // After the runs were reconciled and before the server or any loop can call `launch`: it clears
     // the empty launch reservations of unfinished tree jobs. It relaunches below, after AppState exists.
