@@ -95,7 +95,9 @@ pub fn routes() -> Router<AppState> {
         .route("/backlog/finish", post(post_finish))
         .route("/backlog/finish/cancel", post(post_finish_cancel))
         .route("/decisions", get(get_decisions))
+        .route("/decisions/triage/rules/run", post(post_triage_rules_run))
         .route("/decisions/{id}", post(post_decision))
+        .route("/decisions/{id}/reopen", post(post_decision_reopen))
 }
 
 /// Reads the project's real spec directories into the backlog.
@@ -413,19 +415,75 @@ async fn post_finish_cancel(
 #[derive(Deserialize)]
 struct DecisionsQuery {
     status: Option<String>,
+    kind: Option<String>,
+    spec: Option<String>,
+    tree: Option<String>,
+    closed_by: Option<String>,
+    reason: Option<String>,
 }
 
 async fn get_decisions(
     State(state): State<AppState>,
     Query(query): Query<DecisionsQuery>,
 ) -> Result<Json<Vec<crate::spec_backlog::model::OwnerDecision>>, StatusCode> {
-    store::list_owner_decisions_by_status(&state.pool, query.status.as_deref())
+    let filter = store::DecisionFilter {
+        status: non_empty(query.status),
+        kind: non_empty(query.kind),
+        spec: non_empty(query.spec),
+        tree: non_empty(query.tree),
+        closed_by: non_empty(query.closed_by),
+        reason: non_empty(query.reason),
+    };
+    store::list_owner_decisions_filtered(&state.pool, &filter)
         .await
         .map(Json)
         .map_err(|error| {
             tracing::warn!(%error, "could not list owner decisions");
             StatusCode::INTERNAL_SERVER_ERROR
         })
+}
+
+#[derive(Deserialize, Default)]
+struct TriageRunRequest {
+    /// Also reads the cause of causeless decisions from their text (the one-time backlog cleanup).
+    #[serde(default)]
+    backlog_cleanup: bool,
+}
+
+/// Runs every triage rule once. Idempotent: a second call closes nothing more.
+async fn post_triage_rules_run(State(state): State<AppState>, body: axum::body::Bytes) -> Answer {
+    // An empty or null body is the plain run.
+    let request: TriageRunRequest = serde_json::from_slice(&body).unwrap_or_default();
+    match crate::spec_backlog::triage_rules::run_rules(&state.pool, request.backlog_cleanup).await {
+        Ok(report) => (StatusCode::OK, Json(json!(report))),
+        Err(error) => failed("could not run the triage rules", error),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ReopenRequest {
+    by: Option<String>,
+}
+
+/// Puts a decision a rule closed back to open.
+async fn post_decision_reopen(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Answer {
+    let request: ReopenRequest = serde_json::from_slice(&body).unwrap_or_default();
+    let by = non_empty(request.by).unwrap_or_else(|| "owner".to_owned());
+    match crate::spec_backlog::triage_rules::reopen(&state.pool, &id, &by).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "id": id, "status": "open" }))),
+        Err(store::StoreError::NotFound(_)) => {
+            refuse(StatusCode::NOT_FOUND, format!("decision {id} not found"))
+        }
+        Err(store::StoreError::Invalid(_)) => refuse(
+            StatusCode::CONFLICT,
+            format!("decision {id} was not closed by triage"),
+        ),
+        Err(error) => failed("could not reopen the decision", error),
+    }
 }
 
 /// Records an owner decision without waiting for any restarted backlog work.
@@ -651,6 +709,80 @@ mod tests {
         assert_eq!(decision["at"], "2026-10-30T09:00:00+00:00");
         assert!(decision["answer"].is_null());
         assert_eq!(row("pending-http-1")["kind"], "notice");
+    }
+
+    #[tokio::test]
+    async fn triage_run_route_closes_by_rule_is_idempotent_and_reopen_restores() {
+        let state = state().await;
+        for (id, at) in [
+            ("d-http-t1", "2026-10-30T09:00:00+00:00"),
+            ("d-http-t2", "2026-10-30T10:00:00+00:00"),
+        ] {
+            sqlx::query(
+                "INSERT INTO decisions (id, tree_id, node_id, question, origin, at, status) \
+                 VALUES (?, 'tree-h', 'node-h', 'Same ask?', 'agent', ?, 'open')",
+            )
+            .bind(id)
+            .bind(at)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+
+        let (status, report) = request(
+            &app(&state),
+            "POST",
+            "/decisions/triage/rules/run",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report["closed"]["duplicate"], 1);
+        assert!(report["run_id"].as_str().unwrap().starts_with("triage-"));
+        let (_, again) = request(
+            &app(&state),
+            "POST",
+            "/decisions/triage/rules/run",
+            json!({}),
+        )
+        .await;
+        assert!(again["closed"].as_object().unwrap().is_empty());
+
+        let (_, closed) = request(
+            &app(&state),
+            "GET",
+            "/decisions?status=closed&reason=duplicate&closed_by=rule:duplicate&tree=tree-h",
+            Value::Null,
+        )
+        .await;
+        let closed = closed.as_array().unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0]["id"], "d-http-t2");
+        assert_eq!(closed[0]["duplicate_of"], "d-http-t1");
+        let (_, listed) = request(&app(&state), "GET", "/decisions", Value::Null).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        let (status, _) = request(
+            &app(&state),
+            "POST",
+            "/decisions/d-http-t2/reopen",
+            json!({ "by": "owner" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = request(
+            &app(&state),
+            "POST",
+            "/decisions/d-http-t2/reopen",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) =
+            request(&app(&state), "POST", "/decisions/d-nope/reopen", json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (_, listed) = request(&app(&state), "GET", "/decisions", Value::Null).await;
+        assert_eq!(listed.as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]

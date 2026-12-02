@@ -892,6 +892,7 @@ where
 
 /// One sweep over the finish intents: a whole-project pass for each.
 pub async fn sweep_finishes(state: &AppState) {
+    run_triage_rules(state).await;
     sweep_with(state, |state, project_id| async move {
         finish(
             &state,
@@ -902,6 +903,20 @@ pub async fn sweep_finishes(state: &AppState) {
         .await
     })
     .await;
+}
+
+/// Runs the triage rules (idempotent) on every sweep: the first run of the process, right after the
+/// migrations, also does the one-time backlog cleanup that reads free text. Errors are logged only.
+async fn run_triage_rules(state: &AppState) {
+    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    let cleanup = FIRST.swap(false, std::sync::atomic::Ordering::SeqCst);
+    match super::triage_rules::run_rules(&state.pool, cleanup).await {
+        Ok(report) if report.total_closed() > 0 => {
+            tracing::info!(closed = ?report.closed, skipped = ?report.skipped, "triage rules ran");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "triage rules failed"),
+    }
 }
 
 /// Sweeps the finish intents every `SWEEP_EVERY`, the first time one period after it starts.
