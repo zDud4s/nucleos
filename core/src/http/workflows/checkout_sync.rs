@@ -213,11 +213,54 @@ async fn record_integration_branch(state: &AppState, project_id: &str, root: &st
             return;
         }
     };
+    // Already recorded: skip the write, so a held `config.lock` cannot fail a value that is right.
+    if current_integration_config(root).await.as_deref() == Some(branch.as_str()) {
+        return;
+    }
+    // A fresh budget of its own: the DB read above spent part of `deadline`.
+    let write_deadline = std::time::Instant::now() + INTEGRATION_CONFIG_WRITE_BUDGET;
     if let Err(error) =
-        crate::execution::git_exec::set_integration_config(root, &branch, deadline).await
+        crate::execution::git_exec::set_integration_config(root, &branch, write_deadline).await
     {
         tracing::warn!(%error, project_id, branch = %branch, "recording the integration branch in git config failed");
+        if is_config_lock_error(&error) {
+            workflow_feed(
+                state,
+                project_id,
+                &format!(
+                    "the integration branch `{branch}` could not be recorded in git config: the config file is locked. Remove a stale `.git/config.lock` if no git process is running"
+                ),
+            )
+            .await;
+        }
     }
+}
+
+/// `nucleos.integrationBranch` from the repository's local config, `None` when unset or unreadable.
+async fn current_integration_config(root: &std::path::Path) -> Option<String> {
+    let result = crate::execution::git_exec::run_git(
+        root,
+        &[
+            std::ffi::OsStr::new("config"),
+            std::ffi::OsStr::new("--local"),
+            std::ffi::OsStr::new("--get"),
+            std::ffi::OsStr::new("nucleos.integrationBranch"),
+        ],
+        INTEGRATION_CONFIG_READ_BUDGET,
+    )
+    .await
+    .ok()?;
+    if !result.succeeded() {
+        return None;
+    }
+    let value = result.stdout.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Whether a git config write failed because another process holds the config lock.
+fn is_config_lock_error(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("could not lock config file") || error.contains("config.lock")
 }
 
 /// The feed line of a sync. `checkout` is canonical and the line is for a person: the feed goes out
@@ -232,6 +275,14 @@ fn synced_line(checkout: &std::path::Path, said: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_config_lock_failure_is_told_apart_from_other_failures() {
+        assert!(super::is_config_lock_error(
+            "error: could not lock config file .git/config: File exists"
+        ));
+        assert!(!super::is_config_lock_error("not a git repository"));
+    }
+
     #[test]
     fn a_sync_line_names_the_checkout_without_the_verbatim_prefix() {
         assert_eq!(
