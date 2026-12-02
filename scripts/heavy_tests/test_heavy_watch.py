@@ -347,7 +347,7 @@ class WatchTests(unittest.TestCase):
         self.assertNotIn("pool-", row)
         for noise in ("no Claude session", "usually", "never ran", "slot none"):
             self.assertNotIn(noise, text)
-        self.assertIn("last: core::a::b", text)
+        self.assertNotIn("core::a::b", text)
 
     def test_failed_count_is_not_clipped_at_120_cols(self) -> None:
         wt = self.tmp / "a-rather-long-worktree-name-for-ticket-1"
@@ -362,10 +362,10 @@ class WatchTests(unittest.TestCase):
         self.assertTrue(all(len(l) <= 120 for l in lines if "1 failed" in l))
 
     def test_detail_lines_go_first_when_short(self) -> None:
-        self.held_job(1)
+        self.held_job(1, argv=["cargo", "fmt"])
         (self.dir / "progress").mkdir()
         (self.dir / "progress" / str(os.getpid())).write_text(json.dumps(
-            {"runner": "nextest", "tests_total": 10, "tests_done": 1, "last_test": "t::x"}),
+            {"runner": "nextest", "step": "t::x"}),
             encoding="utf-8")
         full = self.plain(W.fit(W.frame({}), 100))
         self.assertIn("t::x", full)

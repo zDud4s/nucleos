@@ -799,11 +799,7 @@ def job_cells(f: Path, r: dict, primed: dict, owned: set[int]) -> tuple[dict, li
             prog_txt = f"{tbar(done, total, BAR_W)}  {DIM}{done}/{total}{RESET}"
         else:
             prog_txt = f"{DIM}starting…{RESET}"
-        if prog.get("last_test"):
-            # Runners report a test when it ends: the latest to finish is as close to "what is
-            # running" as their output gets. Its tail (module and test) is what tells tests apart.
-            name = prog["last_test"]
-            details.append((3, f"last: {name if len(name) <= 90 else '…' + name[-89:]}"))
+        # The name of the latest finished test is not shown: the owner finds it noise.
     else:
         prog_txt = cpu_compact(r, prog.get("cpu_s"), "cpu_s" if now == "run" else "prep_cpu_s")
         if prog.get("step"):
