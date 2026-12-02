@@ -164,6 +164,8 @@ fn alpha_heterogeneous_null_is_at_most_five_percent() {
     });
 }
 
+/// A failure here is an owner decision, not a bug to fix: report the three measured rates and leave
+/// the `SPRT_*` constants, the pair cap, the 0.75 bar and this test (no `#[ignore]`) as they are.
 #[test]
 fn power_at_p_075_is_at_least_75_percent() {
     assert_promote_rates("power", 0.75, 0.5, SEED + 6, |rate| rate >= 0.75);
