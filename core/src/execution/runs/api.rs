@@ -729,6 +729,8 @@ pub async fn create_run(
                 tree_leaf: false,
                 launch,
                 phase: req.phase.clone(),
+                briefing: true,
+                builtin_tools: Vec::new(),
             },
         )
         .await

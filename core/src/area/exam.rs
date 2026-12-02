@@ -52,6 +52,58 @@ pub const EXAM_WAIT_MAX_DAYS: i64 = 180;
 /// Real-use recurrences that demote a promoted principle.
 pub const REAL_USE_RECUR: i64 = 2;
 
+/// The protocol version stamped on every result row the current binary writes. A row below it, or
+/// without one (an older binary), is not evidence. The literal 2 in migrations 0360/0361 is this
+/// value; a test keeps them equal.
+pub const EXAM_PROTOCOL_VERSION: i64 = 2;
+
+/// The protocol version as a string literal, so it can be spliced into `concat!`.
+macro_rules! exam_protocol_version {
+    () => {
+        "2"
+    };
+}
+pub(crate) use exam_protocol_version;
+
+/// THE validity predicate of an exam result: not invalidated and written by a trusted protocol.
+/// `valid_result_sql!()` is for a query over one table, `valid_result_sql!("r")` qualifies the
+/// columns with an alias. A NULL version is not `>= 2`, so old-binary rows are invalid; test the
+/// negation as `(<predicate>) IS NOT 1`, never `NOT (<predicate>)` (NULL-unsafe).
+macro_rules! valid_result_sql {
+    () => {
+        concat!(
+            "invalidated_at IS NULL AND protocol_version >= ",
+            $crate::area::exam::exam_protocol_version!()
+        )
+    };
+    ($alias:literal) => {
+        concat!(
+            $alias,
+            ".invalidated_at IS NULL AND ",
+            $alias,
+            ".protocol_version >= ",
+            $crate::area::exam::exam_protocol_version!()
+        )
+    };
+}
+pub(crate) use valid_result_sql;
+
+/// [`valid_result_sql!`] without alias, for code that needs a `&str` value.
+pub const VALID_RESULT_SQL: &str = valid_result_sql!();
+
+/// Environment variable that switches the automatic exam side effects on (`1`/`true`).
+pub const EXAM_EFFECTS_ENV: &str = "NUCLEOS_EXAM_EFFECTS";
+
+/// Whether the automatic side effects of an exam round are suspended: promotion, expiry or
+/// rejection by exam verdict, and `retire_flat_tasks`. Suspended by default: every result recorded
+/// before the exam protocol was fixed was invalid, and no verdict should act until the new rounds
+/// have been looked at. Exams keep running and recording while suspended. This is the ONE switch;
+/// it gates nothing outside the exam subsystem.
+pub fn exam_effects_suspended() -> bool {
+    !std::env::var(EXAM_EFFECTS_ENV)
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
 fn non_blank(v: Option<&serde_json::Value>) -> bool {
     v.and_then(|v| v.as_str())
         .is_some_and(|s| !s.trim().is_empty())
@@ -213,6 +265,9 @@ pub use real_use::*;
 mod verdict;
 pub use verdict::*;
 
+mod restore;
+pub use restore::*;
+
 /// What one `run_due` pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ExamReport {
@@ -270,15 +325,29 @@ pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport>
     .await
 }
 
-/// At most ONE round (of the first due in-flight trial row), then the verdict of that round.
-/// `due(knowledge_id)` says whether the row may be attempted now; it is asked once per row, just
-/// before the round, so the attempt is recorded whatever the outcome.
+/// [`run_due_with_effects`] with the process-wide gate ([`exam_effects_suspended`]).
 pub async fn run_due_with(
     pool: &SqlitePool,
     runner: &dyn ExamRunner,
     exec: &dyn CodeExec,
     now: chrono::DateTime<chrono::Utc>,
     due: &(dyn Fn(i64) -> bool + Sync),
+) -> sqlx::Result<ExamReport> {
+    run_due_with_effects(pool, runner, exec, now, due, exam_effects_suspended()).await
+}
+
+/// At most ONE round (of the first due in-flight trial row), then the verdict of that round.
+/// `due(knowledge_id)` says whether the row may be attempted now; it is asked once per row, just
+/// before the round, so the attempt is recorded whatever the outcome. With `suspended` the round is
+/// still run and recorded, but its verdict is only logged: no promotion, no expiry, no task
+/// retirement.
+pub async fn run_due_with_effects(
+    pool: &SqlitePool,
+    runner: &dyn ExamRunner,
+    exec: &dyn CodeExec,
+    now: chrono::DateTime<chrono::Utc>,
+    due: &(dyn Fn(i64) -> bool + Sync),
+    suspended: bool,
 ) -> sqlx::Result<ExamReport> {
     let _guard = EXAM_LOCK.lock().await;
     let mut report = ExamReport::default();
@@ -303,6 +372,16 @@ pub async fn run_due_with(
             }
             let gains = round_gains(pool, id).await?;
             let rounds = gains.len();
+            if suspended {
+                tracing::info!(
+                    area = %slug,
+                    knowledge_id = id,
+                    rounds,
+                    verdict = ?decide(&gains),
+                    "area exam: effects suspended, verdict not applied"
+                );
+                return Ok(report);
+            }
             match decide(&gains) {
                 Decision::Promote => {
                     let g = gains.last().map_or(0.0, |r| r.gain);
