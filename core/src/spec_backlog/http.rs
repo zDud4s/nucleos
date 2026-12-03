@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::spec_backlog::model::{DepSource, SpecStatus};
-use crate::spec_backlog::{finish, scan, store};
+use crate::spec_backlog::{finish, gate, scan, store};
 use crate::state::AppState;
 use crate::tree_job::decisions::DecisionError;
 
@@ -276,8 +276,9 @@ async fn get_backlog(
     get_specs(State(state)).await
 }
 
-/// Starts a finish when it can run: the scope names a known spec or a project with a root, and no
-/// other finish holds that project. The claim lives as long as the finish does.
+/// Starts a finish: the scope names a known spec or a project with a root. A project finish is
+/// refused while another one holds the project's claim; a single-spec one is queued instead. The
+/// claim is given back while the finish waits on its trees.
 async fn post_finish(State(state): State<AppState>, Json(request): Json<FinishRequest>) -> Answer {
     let (scope, project_id) = if let Some(spec_id) = non_empty(request.spec_id) {
         match store::get_spec(&state.pool, &spec_id).await {
@@ -334,10 +335,32 @@ async fn post_finish(State(state): State<AppState>, Json(request): Json<FinishRe
     if let Err(error) = finish::lift_cancel(&state.pool, &scope).await {
         return failed("could not lift the finish cancel", error);
     }
-    // A whole-project request writes its intent before the claim is tried: a request refused with a
-    // 409 is not lost, the sweeper runs it once the live pass ends. A pass for one spec writes none
-    // up front; it leaves one behind only if it defers something.
     let requested_at = chrono::Utc::now().to_rfc3339();
+    // A single-spec request is persisted before the claim is tried and is never refused as busy:
+    // the sweeper runs it when it can, across a restart too.
+    if let finish::FinishScope::One { spec_id } = &scope {
+        if let Err(error) = gate::queue_spec(&state.pool, spec_id, &project_id, &requested_at).await
+        {
+            return failed("could not record the finish", error);
+        }
+        if let Some(in_flight) = gate::spec_pass(&state.pool, spec_id)
+            && let Some(claim) = finish::claim_project(&project_id)
+        {
+            let queued = (spec_id.clone(), project_id, requested_at);
+            tokio::spawn(gate::run_spec(
+                state,
+                claim,
+                in_flight,
+                queued,
+                |state, spec_id| async move {
+                    finish::finish(&state, finish::FinishScope::One { spec_id }).await
+                },
+            ));
+        }
+        return (StatusCode::ACCEPTED, Json(json!({ "accepted": true })));
+    }
+    // A whole-project request writes its intent before the claim is tried too: one refused with a
+    // 409 is not lost, the sweeper runs it once the live pass has launched what it had to.
     if matches!(scope, finish::FinishScope::All { .. })
         && let Err(error) =
             store::write_finish_intent_at(&state.pool, &project_id, &requested_at).await
@@ -350,13 +373,15 @@ async fn post_finish(State(state): State<AppState>, Json(request): Json<FinishRe
             format!("a finish is already running for project {project_id}"),
         );
     };
-    tokio::spawn(async move {
-        let _claim = claim;
+    // Keeps the sweeper from starting this request again while it only waits.
+    let in_flight = gate::whole_pass(&state.pool, &project_id, &requested_at);
+    tokio::spawn(gate::holding(claim, async move {
+        let _in_flight = in_flight;
         let result = finish::finish(&state, scope.clone()).await;
         // The owner is not watching this task: a failed finish shows in the feed, and a pass that
         // held specs for disk leaves its intent for the sweeper.
         finish::settle_intent(&state.pool, &project_id, &requested_at, &scope, &result).await;
-    });
+    }));
     (StatusCode::ACCEPTED, Json(json!({ "accepted": true })))
 }
 
