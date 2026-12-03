@@ -1126,20 +1126,29 @@ def build(primed: dict, cols: int = 10**6) -> dict:
             "running": running, "side": side, "items": items, "tags": tags}
 
 
-def frame(primed: dict, cols: int = 120, rows: int | None = None, keep: dict | None = None) -> str:
+def frame(primed: dict, cols: int = 120, rows: int | None = None, keep: dict | None = None,
+          sel: str | None = None) -> str:
     """The screen as text. Narrow (`cols` < WIDE_COLS): one column, alerts first. Wide: running
     groups left, alerts/queue/slots/health right, each column fitted to `rows` on its own.
-    With `rows` None a narrow frame is returned unfitted, detail lines still marked for `fit`."""
+    With `rows` None a narrow frame is returned unfitted, detail lines still marked for `fit`.
+    `sel` is the selected item id: a cut never hides its row."""
     s = build(primed, cols)
     if keep is not None:
         keep["build"] = s  # the parts the navigable screen is made of
+    return layout(s, cols, rows, sel)
+
+
+def layout(s: dict, cols: int, rows: int | None = None, sel: str | None = None) -> str:
+    """`frame`'s cheap half: lay the parts `build` returned out for a size. Pure formatting, so
+    the key loop redraws from cached parts at the current size and selection."""
+    want = _wants(s.get("tags") or [], sel)
     if cols < WIDE_COLS:
         lines = [s["header"], ""] + s["alerts"] + [""] + s["running"] + [""] + s["side"] + ["", s["footer"]]
         text = "\n".join(lines)
-        return text if rows is None else "\n".join(fit(text, rows))
+        return text if rows is None else "\n".join(fit(text, rows, want))
     room = 10**6 if rows is None else max(3, rows - 3)
-    left = fit("\n".join(s["running"]), room)
-    right = fit("\n".join(s["alerts"] + ([""] if s["alerts"] else []) + s["side"]), room)
+    left = fit("\n".join(s["running"]), room, want)
+    right = fit("\n".join(s["alerts"] + ([""] if s["alerts"] else []) + s["side"]), room, want)
     # The left column is as wide as its widest line (so the right one sits right beside it,
     # never across a gap), short of what leaves the right column SIDE_MIN.
     need = max((visible_len(l) for l in left), default=0)
@@ -1154,10 +1163,25 @@ def frame(primed: dict, cols: int = 120, rows: int | None = None, keep: dict | N
     return "\n".join([s["header"], ""] + body + [s["footer"]])
 
 
-def fit(text: str, rows: int) -> list[str]:
+_TAG = re.compile(r"\[(\d+)[zy]")
+
+
+def _wants(tags: list[str], sel: str | None):
+    """A predicate on a screen line: does it carry the selected item's row?"""
+    if sel is None or not tags:
+        return None
+
+    def want(line: str) -> bool:
+        return any(0 < int(m.group(1)) <= len(tags) and tags[int(m.group(1)) - 1] == sel
+                   for m in _TAG.finditer(line))
+    return want
+
+
+def fit(text: str, rows: int, want=None) -> list[str]:
     """The text cut to the given height, so it never scrolls: drop the detail lines (rustc,
     last finished test) of each job from the last rank up, then cut the tail and say how
-    much was left out. Marked lines are returned without their mark."""
+    much was left out. Marked lines are returned without their mark. `want(line)` picks the
+    selected row: when the cut would hide it the window moves down to show it."""
     lines = text.split("\n")
 
     def keep(limit: int) -> list[str]:
@@ -1182,15 +1206,19 @@ def fit(text: str, rows: int) -> list[str]:
         out[-1] += f"   {DIM}(+{hidden} detail lines not shown){RESET}"
     if len(out) > rows:
         cut = len(out) - rows + 1
-        out = out[:rows - 1] + [f"{YELLOW}… {cut} more lines: enlarge the terminal{RESET}"]
+        at = next((i for i, line in enumerate(out) if want and want(line)), None)
+        start = 0
+        if at is not None and at >= rows - 1:
+            start = min(at - (rows - 2), len(out) - (rows - 1))  # the selected row is the last shown
+        out = out[start:start + rows - 1] + [f"{YELLOW}… {cut} more lines: enlarge the terminal{RESET}"]
     return out
 
 
-def render(primed: dict, cols: int, rows: int, keep: dict | None = None) -> list[str]:
+def render(primed: dict, cols: int, rows: int, keep: dict | None = None, sel: str | None = None) -> list[str]:
     """One screenful: the frame cut to `rows` and every line clipped to `cols`. A frame that
     raises becomes a red footer on the last row instead of ending the view."""
     try:
-        text, err = frame(primed, cols, rows, keep), None
+        text, err = frame(primed, cols, rows, keep, sel), None
     except Exception as exc:  # a view must outlive one bad frame
         text, err = "", f"{RED}frame error: {type(exc).__name__}: {exc}{RESET}"
     out = text.split("\n") if text else []
@@ -1220,7 +1248,8 @@ class Collector:
         keep: dict = {}
         lines = render(self.primed, cols, rows - 2, keep)  # a tab bar above and a hint below
         built = keep.get("build")
-        model = ({k: built[k] for k in ("header", "alerts", "items", "tags")} if built else None)
+        model = ({k: built[k] for k in ("header", "alerts", "items", "tags", "running", "side", "footer")}
+                 if built else None)
         prune_primed(self.primed)
         try:
             jobs = held_jobs()
@@ -1249,6 +1278,14 @@ class Collector:
                     pass
                 time.sleep(self.interval)
         threading.Thread(target=loop, daemon=True).start()
+
+
+def relayout(model: dict, cols: int, rows: int, sel: str | None) -> list[str]:
+    """The broker screen lines for a size and selection, from the parts the Collector cached."""
+    try:
+        return [clip(l, cols) for l in layout(model, cols, rows, sel).split("\n")[:rows]]
+    except Exception:
+        return []
 
 
 def apply_keys(keys: list[str], screen: str, ui: dict, order: list[str], *, tree: dict | None = None,
@@ -1331,6 +1368,8 @@ def main() -> int:
                     out = tree_view.render_trees(snap, size.columns, rows, jobs, ui=ui)
                 else:
                     ui = broker_view.handle_key(ui, None, order)
+                    if "running" in model:  # re-laid out at once for this size and selection
+                        broker = relayout(model, size.columns, rows - 2, ui.get("sel")) or broker
                     out = broker_view.render_broker(model, broker, size.columns, rows, ui)
                 sys.stdout.write("\x1b[H" + "\x1b[K\n".join(out) + "\x1b[K\x1b[J")
                 sys.stdout.flush()

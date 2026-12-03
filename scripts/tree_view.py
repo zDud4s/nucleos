@@ -1220,7 +1220,7 @@ def _detail_action_key(state: dict, key: str | None, qs: list[dict]) -> dict:
     return state
 
 
-def handle_key(state: dict, key: str | None, order: list[str], tree: dict | None = None) -> dict:
+def _handle_key(state: dict, key: str | None, order: list[str], tree: dict | None = None) -> dict:
     """The next key state for a key. `state` is {screen: list|detail, sel: tree id|None}; `order`
     is the selectable tree ids top to bottom; `tree` is the overview entry of the open tree, whose
     questions the detail screen can answer. Pure, so tests drive it without a terminal."""
@@ -1247,6 +1247,32 @@ def handle_key(state: dict, key: str | None, order: list[str], tree: dict | None
     elif key == "enter" and sel is not None:
         return {**state, "screen": "detail", "sel": sel}
     return {**state, "screen": "list", "sel": sel}
+
+
+def nearest_sel(sel: str | None, was: list[str], order: list[str]) -> str | None:
+    """`sel` if it is still listed; else the closest survivor of the previous list (the next one
+    below it, or the one above when it was last); the first row only when nothing is known."""
+    if sel in order:
+        return sel
+    if sel in was:
+        i = was.index(sel)
+        gone = set(was) - set(order)
+        for cand in was[i + 1:] + was[:i][::-1]:
+            if cand not in gone:
+                return cand
+    return order[0] if order else None
+
+
+def handle_key(state: dict, key: str | None, order: list[str], tree: dict | None = None) -> dict:
+    """`_handle_key`, with the selection kept when its row vanishes: it moves to the neighbour it
+    had in the previous list (`_order`, remembered in the state), not to the top."""
+    sel = state.get("sel")
+    if sel is not None and sel not in order and state.get("screen", "list") != "detail":
+        near = nearest_sel(sel, list(state.get("_order") or ()), order)
+        if near != sel:
+            state = {**state, "sel": near}
+    out = _handle_key(state, key, order, tree)
+    return {**out, "_order": list(order)}
 
 
 def text_mode(ui: dict) -> bool:
@@ -1324,6 +1350,80 @@ def decode_key(ch: str, nxt, sequences: bool = True, keep_case: bool = False, ex
     return ch if keep_case else ch.lower()
 
 
+# Windows console input: ReadConsoleInputW gives every key as a record (virtual-key code, char,
+# key-down flag, repeat count), so an arrow needs no prefix byte and no timing, unlike
+# msvcrt.getwch (a prefix 0xE0 followed by 'H' was read as two keys, the second as a letter).
+_VK_KEYS = {0x26: "up", 0x28: "down", 0x21: "pgup", 0x22: "pgdn", 0x0D: "enter",
+            0x1B: "esc", 0x08: "backspace"}
+
+
+def record_keys(key_down: bool, vk: int, char: str, repeat: int, keep_case: bool = False) -> list[str]:
+    """The key names one KEY_EVENT record stands for ([] for a key-up, a modifier, or nothing)."""
+    if not key_down:
+        return []
+    name = _VK_KEYS.get(vk)
+    if name is None:
+        if not char or char == "\x00" or ord(char) < 0x20:
+            return []
+        name = char if keep_case else char.lower()
+    return [name] * max(1, repeat)
+
+
+class _WinConsole:
+    """stdin console handle + ctypes structures. `ok` is False when stdin is not a console."""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+        self.ct = ctypes
+        self.wt = wintypes
+
+        class KeyEvent(ctypes.Structure):
+            _fields_ = [("bKeyDown", wintypes.BOOL), ("wRepeatCount", wintypes.WORD),
+                        ("wVirtualKeyCode", wintypes.WORD), ("wVirtualScanCode", wintypes.WORD),
+                        ("uChar", wintypes.WCHAR), ("dwControlKeyState", wintypes.DWORD)]
+
+        class Event(ctypes.Union):
+            _fields_ = [("KeyEvent", KeyEvent), ("pad", ctypes.c_byte * 16)]
+
+        class InputRecord(ctypes.Structure):
+            _fields_ = [("EventType", wintypes.WORD), ("Event", Event)]
+
+        self.InputRecord = InputRecord
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetStdHandle.restype = wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.GetNumberOfConsoleInputEvents.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.ReadConsoleInputW.argtypes = [wintypes.HANDLE, ctypes.POINTER(InputRecord), wintypes.DWORD,
+                                          ctypes.POINTER(wintypes.DWORD)]
+        k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        self.k32 = k32
+        self.handle = k32.GetStdHandle(-10)
+        mode = wintypes.DWORD()
+        self.ok = bool(self.handle) and bool(k32.GetConsoleMode(self.handle, ctypes.byref(mode)))
+
+    def wait(self, timeout_ms: int) -> bool:
+        return self.k32.WaitForSingleObject(self.handle, timeout_ms) == 0
+
+    def pending(self) -> list[tuple[bool, int, str, int]]:
+        """Every KEY_EVENT queued now as (down, vk, char, repeat); other events are consumed."""
+        ct, wt = self.ct, self.wt
+        n = wt.DWORD()
+        if not self.k32.GetNumberOfConsoleInputEvents(self.handle, ct.byref(n)) or n.value == 0:
+            return []
+        buf = (self.InputRecord * n.value)()
+        got = wt.DWORD()
+        if not self.k32.ReadConsoleInputW(self.handle, buf, n.value, ct.byref(got)):
+            return []
+        out = []
+        for rec in buf[:got.value]:
+            if rec.EventType == 1:  # KEY_EVENT
+                ke = rec.Event.KeyEvent
+                out.append((bool(ke.bKeyDown), ke.wVirtualKeyCode, ke.uChar, ke.wRepeatCount))
+        return out
+
+
 class Keys:
     """Non-blocking single-key reads. Without a TTY on stdin every read is None.
     `HEAVY_WATCH_KEYLOG=<path>` appends every raw char and every decoded key to that file."""
@@ -1334,6 +1434,7 @@ class Keys:
         self.tty = False
         self.keep_case = False  # set while a text answer is typed
         self._old = None
+        self._win = None
         self._log_path = os.environ.get("HEAVY_WATCH_KEYLOG")
 
     def log(self, text: str) -> None:
@@ -1354,6 +1455,12 @@ class Keys:
         # A first line even when no key follows: a missing file then means the keylog never ran
         # (another checkout, the variable not set in that shell), an empty one cannot happen.
         self.log(f"start tty={self.tty} os={os.name}")
+        if self.tty and os.name == "nt":
+            try:
+                win = _WinConsole()
+                self._win = win if win.ok else None
+            except (ImportError, AttributeError, OSError):
+                self._win = None
         if self.tty and os.name != "nt":
             import termios
             import tty
@@ -1393,11 +1500,24 @@ class Keys:
                 return None
             time.sleep(0.002)
 
+    def _read_win(self, timeout: float) -> list[str]:
+        keys: list[str] = []
+        if timeout > 0:
+            self._win.wait(int(timeout * 1000))
+        for down, vk, char, repeat in self._win.pending():
+            ks = record_keys(down, vk, char, repeat, self.keep_case)
+            if down:
+                self.log(f"rec vk={vk:#04x} char={char!r} repeat={repeat} -> {ks!r}")
+            keys.extend(ks)
+        return keys
+
     def read_all(self) -> list[str]:
         """Every key pending now, in order (a burst of arrows is not dropped)."""
         keys: list[str] = []
         if not self.tty:
             return keys
+        if self._win is not None:
+            return self._read_win(0.0)
         while True:
             ch = self._getch()
             if ch is None:
@@ -1419,6 +1539,11 @@ class Keys:
         """Sleep up to `seconds`, returning at once with every key pressed."""
         end = time.time() + seconds
         while True:
+            if self._win is not None:
+                ks = self._read_win(max(0.0, min(0.25, end - time.time())))
+                if ks or time.time() >= end:
+                    return ks
+                continue
             ks = self.read_all()
             if ks or time.time() >= end:
                 return ks

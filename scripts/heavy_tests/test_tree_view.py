@@ -426,13 +426,110 @@ class AttentionTests(unittest.TestCase):
         self.assertTrue(any("BROKER  jobs 1" in l for l in out))
 
 
+class WindowsRecordTests(unittest.TestCase):
+    """KEY_EVENT records -> key names, with fabricated records (no real console)."""
+
+    def test_arrows_and_navigation_keys_map_by_virtual_key_code(self):
+        for vk, name in ((0x26, "up"), (0x28, "down"), (0x21, "pgup"), (0x22, "pgdn"),
+                         (0x0D, "enter"), (0x1B, "esc"), (0x08, "backspace")):
+            self.assertEqual(T.record_keys(True, vk, "\x00", 1), [name])
+        # the char of an arrow record is NUL or a control code: the vk wins
+        self.assertEqual(T.record_keys(True, 0x28, "P", 1), ["down"])
+
+    def test_key_up_modifiers_and_nul_make_no_key(self):
+        self.assertEqual(T.record_keys(False, 0x28, "\x00", 1), [])
+        self.assertEqual(T.record_keys(True, 0x10, "\x00", 1), [])  # Shift
+        self.assertEqual(T.record_keys(True, 0x11, "", 1), [])
+
+    def test_letters_and_digits_use_the_char_and_case_follows_keep_case(self):
+        self.assertEqual(T.record_keys(True, 0x4A, "J", 1), ["j"])
+        self.assertEqual(T.record_keys(True, 0x4A, "J", 1, keep_case=True), ["J"])
+        self.assertEqual(T.record_keys(True, 0x31, "1", 1), ["1"])
+        self.assertEqual(T.record_keys(True, 0xBF, "à", 1, keep_case=True), ["à"])  # typed a-grave
+
+    def test_repeat_count_repeats_the_key(self):
+        self.assertEqual(T.record_keys(True, 0x28, "\x00", 3), ["down"] * 3)
+        self.assertEqual(T.record_keys(True, 0x28, "\x00", 0), ["down"])
+
+    def test_keys_reads_a_burst_of_records_in_order_and_logs_vk_and_char(self):
+        import os
+        import tempfile
+        fd, path = tempfile.mkstemp()
+        os.close(fd)
+        try:
+            with mock.patch.dict(os.environ, {"HEAVY_WATCH_KEYLOG": path}):
+                keys = T.Keys()
+            keys.tty = True
+
+            class Fake:
+                calls = 0
+
+                def wait(self, ms):
+                    return True
+
+                def pending(self):
+                    Fake.calls += 1
+                    if Fake.calls > 1:
+                        return []
+                    return [(True, 0x28, "\x00", 1), (False, 0x28, "\x00", 1), (True, 0x28, "\x00", 1),
+                            (True, 0x26, "\x00", 1), (True, 0x51, "q", 1)]
+            keys._win = Fake()
+            self.assertEqual(keys.read_all(), ["down", "down", "up", "q"])
+            text = open(path, encoding="utf-8").read()
+            self.assertIn("vk=0x28", text)
+            self.assertIn("'q'", text)
+            self.assertEqual(keys.wait_keys(0.05), [])  # nothing pending: returns at the deadline
+        finally:
+            os.unlink(path)
+
+
+class SelectionStepTests(unittest.TestCase):
+    def press(self, ui, order, *keys):
+        for k in keys:
+            ui = T.handle_key(ui, k, order)
+        return ui
+
+    def test_each_key_steps_exactly_one_item(self):
+        order = [f"i{n}" for n in range(8)]
+        ui = {"screen": "list", "sel": "i3"}
+        self.assertEqual(self.press(ui, order, "down")["sel"], "i4")
+        self.assertEqual(self.press(ui, order, "up")["sel"], "i2")
+        self.assertEqual(self.press(ui, order, "down", "down", "up")["sel"], "i4")
+
+    def test_selection_follows_the_id_across_a_reorder_then_steps_one(self):
+        ui = self.press({"screen": "list", "sel": "i3"}, ["i0", "i1", "i2", "i3", "i4"], None)
+        shuffled = ["i4", "i3", "i0", "i2", "i1"]
+        ui = self.press(ui, shuffled, None)
+        self.assertEqual(ui["sel"], "i3")
+        self.assertEqual(self.press(ui, shuffled, "down")["sel"], "i0")
+
+    def test_a_vanished_selection_moves_to_the_nearest_neighbour_not_the_top(self):
+        order = ["a", "b", "c", "d", "e"]
+        ui = self.press({"screen": "list", "sel": "c"}, order, None)
+        ui = self.press(ui, ["a", "b", "d", "e"], None)  # c finished
+        self.assertEqual(ui["sel"], "d")
+        ui = self.press({"screen": "list", "sel": "e"}, order, None)
+        ui = self.press(ui, ["a", "b", "c", "d"], None)  # the last one vanished: the one above
+        self.assertEqual(ui["sel"], "d")
+        # a neighbour that vanished too is skipped
+        ui = self.press({"screen": "list", "sel": "b"}, order, None)
+        ui = self.press(ui, ["a", "e"], None)
+        self.assertEqual(ui["sel"], "e")
+
+    def test_the_next_press_after_a_vanish_steps_from_the_neighbour(self):
+        order = ["a", "b", "c", "d", "e"]
+        ui = self.press({"screen": "list", "sel": "c"}, order, None)
+        ui = self.press(ui, ["a", "b", "d", "e"], "down")
+        self.assertEqual(ui["sel"], "e")
+
+
 class KeyStateTests(unittest.TestCase):
     ORDER = ["a", "b", "c"]
 
     def step(self, state, *keys):
         for k in keys:
             state = T.handle_key(state, k, self.ORDER)
-        return state
+        return {k: v for k, v in state.items() if k != "_order"}  # the remembered list is not under test
 
     def test_selection_moves_and_clamps(self):
         s = {"screen": "list", "sel": None}
@@ -455,8 +552,8 @@ class KeyStateTests(unittest.TestCase):
         self.assertEqual(s["sel"], "a")
 
     def test_enter_with_nothing_to_select_stays_on_the_list(self):
-        self.assertEqual(T.handle_key({"screen": "list", "sel": None}, "enter", []),
-                         {"screen": "list", "sel": None})
+        out = T.handle_key({"screen": "list", "sel": None}, "enter", [])
+        self.assertEqual((out["screen"], out["sel"]), ("list", None))
 
     def test_decode_windows_and_posix_arrows(self):
         feed = lambda *c: iter(c).__next__  # noqa: E731
