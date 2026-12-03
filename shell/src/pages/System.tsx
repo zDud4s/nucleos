@@ -7,6 +7,7 @@ import { registerPrefetcher } from "../lib/prefetch";
 import { formatBytes } from "../data/files";
 import { routeTriple, useRouteReport, type RoutePair } from "../data/route";
 import { NotchProviders } from "./NotchProviders";
+import { ClaudeRunCaps } from "./ClaudeRunCaps";
 import { AppearanceSettings } from "./AppearanceSettings";
 import {
   scopeEngaged,
@@ -180,7 +181,7 @@ export function System() {
         {view === "limits" && (
           <>
             <SpendBrakesPanel />
-            <BudgetPanel />
+            <BudgetPanel trail={<ClaudeRunCaps />} />
           </>
         )}
         {view === "backups" && <BackupsView />}
@@ -912,7 +913,7 @@ function parseQuotaPercent(raw: string): number | null {
  * (`form === null` guard): the query polls at `POLL.fast`, and re-seeding on
  * every tick would erase whatever a person is in the middle of typing.
  */
-function BudgetPanel() {
+function BudgetPanel({ trail }: { trail?: ReactNode }) {
   const budget = useBudget();
   const setBudget = useSetBudget();
   const quotaBrake = useQuotaBrake();
@@ -1213,6 +1214,7 @@ function BudgetPanel() {
           </Panel>
         )}
         {quotaBrakeForm === null && (form === null ? !budget.isError : !quotaBrake.isError) && <LimitsSkeletonQuota />}
+        {trail}
       </div>
     </>
   );
