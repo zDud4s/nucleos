@@ -125,7 +125,9 @@ pub fn builtin() -> Vec<EngineDescriptor> {
             binary: "codex".to_owned(),
             config_var: "CODEX_HOME".to_owned(),
             settings_flag: None,
-            domains: vec!["api.openai.com".to_owned()],
+            // The egress proxy matches hosts exactly, so each one codex uses is listed:
+            // `chatgpt.com` is what sandbox spec D6 measured, `api.openai.com` serves API-key auth.
+            domains: vec!["api.openai.com".to_owned(), "chatgpt.com".to_owned()],
         },
     ]
 }
@@ -137,4 +139,18 @@ pub fn descriptor_for(id: &str) -> Option<EngineDescriptor> {
         .as_deref()
         .and_then(|doc| doc.descriptors.iter().find(|d| d.id == id).cloned())
         .or_else(|| builtin().into_iter().find(|d| d.id == id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_codex_domains_include_chatgpt() {
+        let codex = builtin()
+            .into_iter()
+            .find(|d| d.id == crate::engines::CODEX)
+            .expect("codex is built in");
+        assert!(codex.domains.iter().any(|d| d == "chatgpt.com"));
+    }
 }
