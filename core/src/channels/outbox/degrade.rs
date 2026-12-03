@@ -263,7 +263,8 @@ pub(super) async fn degrade(
                 silent: false,
             }))
         }
-        answer @ OutAction::AnswerAction { .. } => Ok(Some(answer)),
+        // Nothing to rewrite: neither has a poorer form. `create_topic` is never degraded.
+        other @ (OutAction::AnswerAction { .. } | OutAction::CreateTopic { .. }) => Ok(Some(other)),
     }
 }
 

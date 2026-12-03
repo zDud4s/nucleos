@@ -75,7 +75,25 @@ func (r *Runner) execute(ctx context.Context, a contract.Action) (refs []string,
 			err = Retryable(ReasonAdapterPanic, 0)
 		}
 	}()
-	return r.Adapter.Execute(ctx, a)
+	return dispatch(ctx, r.Adapter, a)
+}
+
+// dispatch hands a to the adapter: create_topic goes to its TopicCreator (the new
+// thread id is the only platform ref), everything else to Execute.
+func dispatch(ctx context.Context, ad Adapter, a contract.Action) ([]string, error) {
+	ct, ok := a.(contract.CreateTopic)
+	if !ok {
+		return ad.Execute(ctx, a)
+	}
+	creator, ok := ad.(TopicCreator)
+	if !ok {
+		return nil, Permanent(ReasonUnsupportedCapability)
+	}
+	threadID, err := creator.CreateTopic(ctx, ct.Conversation, ct.Name)
+	if err != nil {
+		return nil, err
+	}
+	return []string{threadID}, nil
 }
 
 // ackLogged sends an ack with retry and logs a failure to settle it.

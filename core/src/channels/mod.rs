@@ -19,6 +19,7 @@ pub mod telegram_switch;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 pub mod tokens;
+pub mod topics;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -41,6 +42,8 @@ pub struct ChannelsRuntime {
     /// Each channel's `channels/<id>` settings document, read at startup and re-read by
     /// [`ChannelsRuntime::reload`] when one is published through the settings routes.
     pub configs: RwLock<HashMap<&'static str, registry::ChannelConfig>>,
+    /// The topic settings last seen, so a change retries the unavailable topics once.
+    pub topics_seen: topics::lifecycle::SeenConfigs,
 }
 
 impl ChannelsRuntime {
@@ -81,6 +84,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .merge(outbox::routes())
         .merge(access::routes())
+        .merge(topics::http::routes())
 }
 
 /// The channel a request speaks for, taken from the authenticated scope and never from the body.
