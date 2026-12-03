@@ -1,11 +1,19 @@
 //! Where each category's feed lines go: the owner's `topics` entries and the `channel_topics`
-//! rows. Read side only; nothing here creates a topic.
+//! rows. This file only reads; `lifecycle` creates and loses topics, `http` is the shell's view.
+
+pub mod http;
+pub mod lifecycle;
+#[cfg(test)]
+mod lifecycle_tests;
 
 use std::collections::BTreeMap;
 
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::channels::routing::Category;
+
+const ACTIVE_ROWS: &str = "SELECT category, conversation_ref FROM channel_topics \
+     WHERE channel = ? AND state = 'active' AND conversation_ref IS NOT NULL";
 
 /// The topics of one channel, loaded once per routing pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -19,18 +27,32 @@ impl TopicMap {
         channel: &str,
         configured: &BTreeMap<String, String>,
     ) -> sqlx::Result<Self> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT category, conversation_ref FROM channel_topics \
-             WHERE channel = ? AND state = 'active' AND conversation_ref IS NOT NULL",
-        )
-        .bind(channel)
-        .fetch_all(pool)
-        .await?;
+        let rows: Vec<(String, String)> = sqlx::query_as(ACTIVE_ROWS)
+            .bind(channel)
+            .fetch_all(pool)
+            .await?;
+        Ok(Self::merge(rows, configured))
+    }
+
+    /// `load` inside the caller's transaction.
+    pub async fn load_on(
+        conn: &mut SqliteConnection,
+        channel: &str,
+        configured: &BTreeMap<String, String>,
+    ) -> sqlx::Result<Self> {
+        let rows: Vec<(String, String)> = sqlx::query_as(ACTIVE_ROWS)
+            .bind(channel)
+            .fetch_all(conn)
+            .await?;
+        Ok(Self::merge(rows, configured))
+    }
+
+    fn merge(rows: Vec<(String, String)>, configured: &BTreeMap<String, String>) -> Self {
         // Configured entries come last, so they replace the row of the same category.
         let configured = configured
             .iter()
             .map(|(key, conversation)| (key.clone(), conversation.clone()));
-        Ok(Self(
+        Self(
             rows.into_iter()
                 .chain(configured)
                 .filter(|(_, conversation)| !conversation.trim().is_empty())
@@ -38,7 +60,7 @@ impl TopicMap {
                     Category::from_key(&key).map(|category| (category, conversation))
                 })
                 .collect(),
-        ))
+        )
     }
 
     /// The category's own topic, else the fallback. Geral is always home.

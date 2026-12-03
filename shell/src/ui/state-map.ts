@@ -240,6 +240,8 @@ const READINGS: Record<StateDomain, Record<string, StateReading>> = {
     work_tree_stalled: { tone: "paused", label: "node tree stalled" },
     // The audit before a spec's tree could not run (`spec_backlog/finish.rs`): the spec went on unaudited, said once.
     spec_audit_unavailable: { tone: "info", label: "spec audit unavailable" },
+    // A channel could not give a category its topic (`channels/topics`): lines go elsewhere, said once.
+    channel_topics_unavailable: { tone: "info", label: "channel topics unavailable" },
     // Runs.
     run_retry: { tone: "info", label: "run retried" },
     run_failed_final: { tone: "danger", label: "run failed for good" },

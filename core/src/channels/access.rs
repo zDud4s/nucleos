@@ -204,7 +204,7 @@ fn refuse(refusal: contract::ManagementRefusal, detail: &str) -> Response {
         .into_response()
 }
 
-fn database_failure(error: &sqlx::Error, what: &str) -> Response {
+pub(super) fn database_failure(error: &sqlx::Error, what: &str) -> Response {
     tracing::warn!(%error, "channel management {what} failed");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
@@ -212,7 +212,7 @@ fn database_failure(error: &sqlx::Error, what: &str) -> Response {
 /// Common checks, in order: `400 malformed_channel`, then `404 unknown_channel`.
 // The refusal is a ready-made HTTP response the caller returns as is; boxing it would only add noise.
 #[allow(clippy::result_large_err)]
-fn resolve_channel(channel: &str) -> Result<&'static registry::Manifest, Response> {
+pub(super) fn resolve_channel(channel: &str) -> Result<&'static registry::Manifest, Response> {
     if !contract::valid_channel_id(channel) {
         return Err(refuse(
             contract::ManagementRefusal::MalformedChannel,
