@@ -1,10 +1,13 @@
-//! One exam round: the same sample of tasks answered by the area's subject agent with and without
-//! the principle on trial, scored mechanically and written one result row at a time.
+//! The pair loop of the exam: random with/without pairs over the principle's probe tasks, graded
+//! per check and written only when both arms were scored.
 
 use sqlx::SqlitePool;
 
 use super::{
-    CodeExec, EXAM_K, EXAM_PROTOCOL_VERSION, Scored, TaskKind, live_tasks, retire_task, score_task,
+    CodeExec, EXAM_PROTOCOL_VERSION, PairOrder, Scored, SetStatus, SprtDecision, TaskDraw,
+    TaskKind, admitted_tasks, context_hash, draw_task, exam_prompt, new_pair_seed, pair_order,
+    pair_verdict, parse_checks, record_infra_failure, retire_task, reuse_cap, score_task,
+    set_status,
 };
 use crate::area::{AREA_PRINCIPLE_CHARS, AREA_TRIAL_CAP};
 use crate::state::AppState;
@@ -35,6 +38,8 @@ pub struct LaunchAudit {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub prompt_hash: String,
+    /// Hash of everything the subject saw except the principle line; equal across a fair pair.
+    pub context_hash: String,
 }
 
 /// The engine the pair's first answer ran on; the second answer is pinned to it, with no router fallback.
@@ -50,11 +55,6 @@ pub struct ExamOutput {
     pub run_id: Option<i64>,
     /// `None` for a runner that does not launch real runs.
     pub audit: Option<LaunchAudit>,
-}
-
-fn sha256_hex(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 #[async_trait::async_trait]
@@ -193,11 +193,18 @@ impl ExamRunner for RunExamRunner<'_> {
                                 audit: Some(LaunchAudit {
                                     subject: subject.to_string(),
                                     principle_id: principle.map(|p| p.id),
-                                    principle_hash: line.as_deref().map(sha256_hex),
+                                    principle_hash: line.as_deref().map(context_hash),
                                     runner: Some(runner),
                                     model,
                                     effort: effort.or_else(|| fixed.and_then(|p| p.effort.clone())),
-                                    prompt_hash: sha256_hex(&prompt),
+                                    prompt_hash: context_hash(&prompt),
+                                    // The principle line is appended last; a prompt it cannot be
+                                    // stripped from is hashed whole, so the pair shows as skewed.
+                                    context_hash: context_hash(
+                                        line.as_deref()
+                                            .and_then(|l| prompt.strip_suffix(&format!("\n\n{l}")))
+                                            .unwrap_or(&prompt),
+                                    ),
                                 }),
                             })
                             .map_err(|e| match e {
@@ -245,71 +252,17 @@ pub async fn in_flight(pool: &SqlitePool, area: &str) -> sqlx::Result<Vec<i64>> 
     .await
 }
 
-/// The round `run_round` works on: the newest one while it holds fewer than `2 x k` rows, else the next.
-async fn current_round(pool: &SqlitePool, knowledge_id: i64, k: usize) -> sqlx::Result<i64> {
-    // Only valid rows count: invalidated rows are history, so the round numbering restarts logically.
-    let newest: Option<(i64, i64)> = sqlx::query_as(concat!(
-        "SELECT round, COUNT(*) FROM area_exam_results WHERE knowledge_id = ? AND ",
-        valid_result_sql!(),
-        " GROUP BY round ORDER BY round DESC LIMIT 1"
-    ))
-    .bind(knowledge_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(match newest {
-        None => 1,
-        Some((round, rows)) if rows < 2 * k as i64 => round,
-        Some((round, _)) => round + 1,
-    })
-}
-
-/// `k` live tasks for the row's current round: least used first (results of earlier rounds only, so the
-/// order never moves while a round is in progress), then by id, skipping tasks the row has already seen
-/// when at least `k` others remain. Deterministic.
-pub async fn sample_tasks(
-    pool: &SqlitePool,
-    area: &str,
-    knowledge_id: i64,
-    k: usize,
-) -> sqlx::Result<Vec<i64>> {
-    let round = current_round(pool, knowledge_id, k).await?;
-    let ordered: Vec<i64> = sqlx::query_scalar(concat!(
-        "SELECT t.id FROM area_exam_tasks t
-         LEFT JOIN area_exam_results r ON r.task_id = t.id AND r.round < ? AND ",
-        valid_result_sql!("r"),
-        " WHERE t.area = ? AND t.retired_at IS NULL
-         GROUP BY t.id
-         ORDER BY COUNT(r.id) ASC, t.id ASC"
-    ))
-    .bind(round)
-    .bind(area)
-    .fetch_all(pool)
-    .await?;
-    let seen: Vec<i64> = sqlx::query_scalar(concat!(
-        "SELECT DISTINCT task_id FROM area_exam_results WHERE knowledge_id = ? AND round < ? AND ",
-        valid_result_sql!()
-    ))
-    .bind(knowledge_id)
-    .bind(round)
-    .fetch_all(pool)
-    .await?;
-    let unseen: Vec<i64> = ordered
-        .iter()
-        .copied()
-        .filter(|id| !seen.contains(id))
-        .collect();
-    let pool_of = if unseen.len() >= k { unseen } else { ordered };
-    Ok(pool_of.into_iter().take(k).collect())
-}
-
-#[derive(Debug)]
-pub enum RoundOutcome {
-    Finished {
-        round: i64,
-    },
-    /// No exam is possible yet: too few live tasks, no subject agent, or the row is gone.
+/// What one batch of pairs did.
+#[derive(Debug, PartialEq)]
+pub enum PairBatchOutcome {
+    /// This many pairs were written. Fewer than asked means the batch stopped at a decision or ran
+    /// out of eligible tasks.
+    Ran { pairs: usize },
+    /// Nothing can run yet: no subject agent, no ready task set, or no task that can be scored here.
     Waiting,
-    /// A run or a score hit an infrastructure failure; rows written so far are kept.
+    /// Every usable task is at its reuse cap.
+    Exhausted,
+    /// A pair broke for a reason that says nothing about the principle; it left no result row.
     Infra(String),
 }
 
@@ -322,166 +275,241 @@ async fn load_principle(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Princ
     Ok(row.map(|(title, body)| Principle { id, title, body }))
 }
 
-/// Runs the missing (task, condition) pairs of the next round of `knowledge_id`; writes one result row per
-/// pair as soon as it is scored. A round is finished when it has `2 x EXAM_K` result rows.
-pub async fn run_round(
+/// `(task, distinct pairs of this principle that used it)`.
+async fn task_uses(
+    pool: &SqlitePool,
+    knowledge_id: i64,
+    tasks: &[i64],
+) -> sqlx::Result<Vec<(i64, i64)>> {
+    let mut uses = Vec::with_capacity(tasks.len());
+    for &task_id in tasks {
+        let used: i64 = sqlx::query_scalar(concat!(
+            "SELECT COUNT(DISTINCT pair_seq) FROM area_exam_results
+             WHERE knowledge_id = ? AND task_id = ? AND ",
+            valid_result_sql!()
+        ))
+        .bind(knowledge_id)
+        .bind(task_id)
+        .fetch_one(pool)
+        .await?;
+        uses.push((task_id, used));
+    }
+    Ok(uses)
+}
+
+/// Whether no admitted task is left under the reuse cap (none admitted counts as none left).
+pub async fn lacks_eligible_task(
+    pool: &SqlitePool,
+    _area: &str,
+    knowledge_id: i64,
+) -> sqlx::Result<bool> {
+    let admitted = admitted_tasks(pool, knowledge_id).await?;
+    let cap = reuse_cap(admitted.len());
+    let uses = task_uses(pool, knowledge_id, &admitted).await?;
+    Ok(uses.iter().all(|&(_, used)| used >= cap))
+}
+
+/// The admitted tasks that can be scored here: coding ones only where the sandbox is available.
+async fn usable_tasks(
+    pool: &SqlitePool,
+    exec: &dyn CodeExec,
+    admitted: &[i64],
+) -> sqlx::Result<Vec<i64>> {
+    let mut usable = Vec::with_capacity(admitted.len());
+    for &task_id in admitted {
+        let kind: String = sqlx::query_scalar("SELECT kind FROM area_exam_tasks WHERE id = ?")
+            .bind(task_id)
+            .fetch_one(pool)
+            .await?;
+        if exec.available() || TaskKind::parse(&kind) != Some(TaskKind::Coding) {
+            usable.push(task_id);
+        }
+    }
+    Ok(usable)
+}
+
+/// Runs up to `batch` pairs of one principle, stopping at an SPRT decision.
+pub async fn run_pairs(
     pool: &SqlitePool,
     runner: &dyn ExamRunner,
     exec: &dyn CodeExec,
     area: &str,
     knowledge_id: i64,
-) -> sqlx::Result<RoundOutcome> {
-    if live_tasks(pool, area).await?.len() < EXAM_K {
-        return Ok(RoundOutcome::Waiting);
-    }
+    batch: usize,
+) -> sqlx::Result<PairBatchOutcome> {
     let Some(subject) = exam_subject(pool, area).await? else {
-        return Ok(RoundOutcome::Waiting);
+        return Ok(PairBatchOutcome::Waiting);
     };
     let Some(principle) = load_principle(pool, knowledge_id).await? else {
-        return Ok(RoundOutcome::Waiting);
+        return Ok(PairBatchOutcome::Waiting);
+    };
+    if set_status(pool, knowledge_id).await? != Some(SetStatus::Ready) {
+        return Ok(PairBatchOutcome::Waiting);
+    }
+    let mut pairs = 0;
+    while pairs < batch {
+        if pair_verdict(pool, knowledge_id).await? != SprtDecision::Continue {
+            break;
+        }
+        let admitted = admitted_tasks(pool, knowledge_id).await?;
+        let usable = usable_tasks(pool, exec, &admitted).await?;
+        if usable.is_empty() {
+            return Ok(match pairs {
+                0 => PairBatchOutcome::Waiting,
+                _ => PairBatchOutcome::Ran { pairs },
+            });
+        }
+        let eligible = task_uses(pool, knowledge_id, &usable).await?;
+        // The cap follows every admitted task, whether or not this platform can score it.
+        let cap = reuse_cap(admitted.len());
+        let TaskDraw::Task(task_id) = draw_task(&eligible, cap, new_pair_seed()) else {
+            return Ok(match pairs {
+                0 => PairBatchOutcome::Exhausted,
+                _ => PairBatchOutcome::Ran { pairs },
+            });
+        };
+        match one_pair(pool, runner, exec, area, &subject, &principle, task_id).await? {
+            Ok(()) => pairs += 1,
+            Err(why) => return Ok(PairBatchOutcome::Infra(why)),
+        }
+    }
+    Ok(PairBatchOutcome::Ran { pairs })
+}
+
+/// One with/without pair on one task. `Err` is an infrastructure failure: no result row is written.
+async fn one_pair(
+    pool: &SqlitePool,
+    runner: &dyn ExamRunner,
+    exec: &dyn CodeExec,
+    area: &str,
+    subject: &str,
+    principle: &Principle,
+    task_id: i64,
+) -> sqlx::Result<Result<(), String>> {
+    let (kind, prompt, key, checks): (String, String, String, Option<String>) =
+        sqlx::query_as("SELECT kind, prompt, answer_key, checks FROM area_exam_tasks WHERE id = ?")
+            .bind(task_id)
+            .fetch_one(pool)
+            .await?;
+    let parsed = TaskKind::parse(&kind).zip(serde_json::from_str::<serde_json::Value>(&key).ok());
+    let Some((kind, key)) = parsed else {
+        retire_task(pool, task_id, "broken_key").await?;
+        return Ok(Err(format!("task {task_id} has an unreadable key")));
+    };
+    // Checked before anything runs: a pair on such a task could never be graded.
+    if checks.as_deref().and_then(parse_checks).is_none() {
+        retire_task(pool, task_id, "broken_checks").await?;
+        return Ok(Err(format!("task {task_id} has unusable checks")));
+    }
+    let prompt = exam_prompt(kind, &prompt);
+    let seed = new_pair_seed();
+    let order = pair_order(seed);
+    let arms = match order {
+        PairOrder::WithFirst => [true, false],
+        PairOrder::WithoutFirst => [false, true],
     };
 
-    let round = current_round(pool, knowledge_id, EXAM_K).await?;
-    // A resumed round keeps the tasks that already have rows and fills up to k from the same order.
-    let mut tasks: Vec<i64> = sqlx::query_scalar(concat!(
-        "SELECT DISTINCT task_id FROM area_exam_results WHERE knowledge_id = ? AND round = ? AND ",
-        valid_result_sql!()
-    ))
-    .bind(knowledge_id)
-    .bind(round)
-    .fetch_all(pool)
+    let mut pin: Option<PairPin> = None;
+    let mut done = Vec::with_capacity(2);
+    for with in arms {
+        let condition = if with { "with" } else { "without" };
+        let ran = runner
+            .run_pinned(subject, with.then_some(principle), &prompt, pin.as_ref())
+            .await;
+        let scored = match ran {
+            Err(why) => Err(why),
+            Ok(output) => match output.audit {
+                None => Err("the run left no launch audit".to_string()),
+                Some(audit) if audit.runner.is_none() || audit.model.is_none() => {
+                    Err("the launch audit names no engine".to_string())
+                }
+                Some(audit)
+                    if pin.as_ref().is_some_and(|p| {
+                        audit.runner.as_ref() != Some(&p.runner) || audit.model != p.model
+                    }) =>
+                {
+                    Err("the second arm drifted from the pinned engine".to_string())
+                }
+                Some(audit) => {
+                    let scored =
+                        score_task(kind, &key, &output.text, &prompt, checks.as_deref(), exec);
+                    match scored.await {
+                        Scored::Graded(graded) => Ok((audit, output.run_id, graded)),
+                        Scored::Infra(why) => Err(why),
+                        Scored::Score(_) => {
+                            retire_task(pool, task_id, "broken_checks").await?;
+                            Err(format!("task {task_id} was not graded per check"))
+                        }
+                    }
+                }
+            },
+        };
+        match scored {
+            Err(why) => {
+                record_infra_failure(pool, area, principle.id, task_id, condition, &why).await?;
+                return Ok(Err(why));
+            }
+            Ok((audit, run_id, graded)) => {
+                if pin.is_none() {
+                    pin = audit.runner.clone().map(|runner| PairPin {
+                        runner,
+                        model: audit.model.clone(),
+                        effort: audit.effort.clone(),
+                    });
+                }
+                done.push((with, audit, run_id, graded));
+            }
+        }
+    }
+    if done[0].1.context_hash != done[1].1.context_hash {
+        let why = "context_hash mismatch between the arms";
+        record_infra_failure(pool, area, principle.id, task_id, "pair", why).await?;
+        return Ok(Err(why.to_string()));
+    }
+
+    let mut tx = crate::storage::begin_write(pool).await?;
+    let pair_seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(pair_seq), 0) + 1 FROM area_exam_results WHERE knowledge_id = ?",
+    )
+    .bind(principle.id)
+    .fetch_one(&mut *tx)
     .await?;
-    if tasks.len() < EXAM_K {
-        for id in sample_tasks(pool, area, knowledge_id, EXAM_K).await? {
-            if tasks.len() < EXAM_K && !tasks.contains(&id) {
-                tasks.push(id);
-            }
-        }
-    }
-    tasks.sort_unstable();
-
-    // A coding task cannot be scored where the sandboxed run is unavailable: wait before any agent
-    // run is spent, not after (an Infra outcome would re-run the missing pairs on every attempt).
-    if !exec.available() {
-        for task_id in &tasks {
-            let kind: Option<String> =
-                sqlx::query_scalar("SELECT kind FROM area_exam_tasks WHERE id = ?")
-                    .bind(task_id)
-                    .fetch_optional(pool)
-                    .await?;
-            if kind.as_deref().and_then(TaskKind::parse) == Some(TaskKind::Coding) {
-                return Ok(RoundOutcome::Waiting);
-            }
-        }
-    }
-
-    for task_id in tasks {
-        let row: Option<(String, String, String)> =
-            sqlx::query_as("SELECT kind, prompt, answer_key FROM area_exam_tasks WHERE id = ?")
-                .bind(task_id)
-                .fetch_optional(pool)
-                .await?;
-        let Some((kind, prompt, key)) = row else {
-            continue;
-        };
-        let parsed =
-            TaskKind::parse(&kind).zip(serde_json::from_str::<serde_json::Value>(&key).ok());
-        let Some((kind, key)) = parsed else {
-            retire_task(pool, task_id, "broken_key").await?;
-            return Ok(RoundOutcome::Infra(format!(
-                "task {task_id} has an unreadable key"
-            )));
-        };
-        // Both conditions of the pair run on one engine: the one a row of this pair already used
-        // (a resumed round), else the one the first answer below gets routed to.
-        let used: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(concat!(
-            "SELECT runner, model, effort FROM area_exam_results
-             WHERE knowledge_id = ? AND task_id = ? AND round = ? AND runner IS NOT NULL AND ",
-            valid_result_sql!(),
-            " ORDER BY id LIMIT 1"
-        ))
-        .bind(knowledge_id)
+    for (arm_pos, (with, audit, run_id, graded)) in (1_i64..).zip(done) {
+        sqlx::query(
+            "INSERT INTO area_exam_results
+               (knowledge_id, task_id, round, condition, score, run_id, created_at,
+                subject_agent_id, principle_knowledge_id, principle_hash, runner, model, effort,
+                prompt_hash, protocol_version, pair_seq, pair_order, arm_pos, seed, context_hash,
+                kind, checks_passed, checks_total)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(principle.id)
         .bind(task_id)
-        .bind(round)
-        .fetch_optional(pool)
+        .bind(pair_seq)
+        .bind(if with { "with" } else { "without" })
+        .bind(graded.score())
+        .bind(run_id)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(audit.subject)
+        // The principle under test for both arms; only the "without" arm's hash stays NULL.
+        .bind(principle.id)
+        .bind(audit.principle_hash)
+        .bind(audit.runner)
+        .bind(audit.model)
+        .bind(audit.effort)
+        .bind(audit.prompt_hash)
+        .bind(EXAM_PROTOCOL_VERSION)
+        .bind(pair_seq)
+        .bind(order.as_str())
+        .bind(arm_pos)
+        .bind(seed as i64)
+        .bind(audit.context_hash)
+        .bind(kind.as_str())
+        .bind(graded.passed)
+        .bind(graded.total)
+        .execute(&mut *tx)
         .await?;
-        let mut pin = used.map(|(runner, model, effort)| PairPin {
-            runner,
-            model,
-            effort,
-        });
-        for (condition, with) in [("with", true), ("without", false)] {
-            let done: Option<i64> = sqlx::query_scalar(concat!(
-                "SELECT id FROM area_exam_results
-                 WHERE knowledge_id = ? AND task_id = ? AND round = ? AND condition = ? AND ",
-                valid_result_sql!()
-            ))
-            .bind(knowledge_id)
-            .bind(task_id)
-            .bind(round)
-            .bind(condition)
-            .fetch_optional(pool)
-            .await?;
-            if done.is_some() {
-                continue;
-            }
-            let output = match runner
-                .run_pinned(&subject, with.then_some(&principle), &prompt, pin.as_ref())
-                .await
-            {
-                Ok(output) => output,
-                Err(why) => return Ok(RoundOutcome::Infra(why)),
-            };
-            // A v2 row is a verifiable contract: no audit, or an audit without an engine, means no
-            // row at all (the database trigger would refuse it anyway). Effort alone may be unset.
-            let Some(audit) = output.audit.clone() else {
-                return Ok(RoundOutcome::Infra(format!(
-                    "task {task_id}'s {condition} answer carries no launch audit"
-                )));
-            };
-            if audit.runner.is_none() || audit.model.is_none() {
-                return Ok(RoundOutcome::Infra(format!(
-                    "the engine of task {task_id}'s {condition} answer is unknown; the pair cannot be pinned"
-                )));
-            }
-            if pin.is_none() {
-                pin = audit.runner.clone().map(|runner| PairPin {
-                    runner,
-                    model: audit.model.clone(),
-                    effort: audit.effort.clone(),
-                });
-            }
-            let score = match score_task(kind, &key, &output.text, exec).await {
-                Scored::Score(s) => s,
-                Scored::Infra(why) => return Ok(RoundOutcome::Infra(why)),
-            };
-            sqlx::query(
-                "INSERT INTO area_exam_results
-                   (knowledge_id, task_id, round, condition, score, run_id, created_at,
-                    subject_agent_id, principle_knowledge_id, principle_hash,
-                    runner, model, effort, prompt_hash, protocol_version)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(knowledge_id)
-            .bind(task_id)
-            .bind(round)
-            .bind(condition)
-            .bind(score)
-            .bind(output.run_id)
-            .bind(chrono::Utc::now().to_rfc3339())
-            .bind(&audit.subject)
-            // The principle under test, for both conditions: the "without" answer is the baseline
-            // of that very principle, only its hash stays NULL.
-            .bind(knowledge_id)
-            .bind(audit.principle_hash)
-            .bind(audit.runner)
-            .bind(audit.model)
-            .bind(audit.effort)
-            .bind(&audit.prompt_hash)
-            .bind(EXAM_PROTOCOL_VERSION)
-            .execute(pool)
-            .await?;
-        }
     }
-    Ok(RoundOutcome::Finished { round })
+    tx.commit().await?;
+    Ok(Ok(()))
 }

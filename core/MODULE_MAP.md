@@ -68,23 +68,48 @@ the contract, not a snapshot.
 | `area/agent_run.rs` | The seam between the area pipeline and the agents it asks for text: everything that runs an agent goes through `AgentText`, so the pipeline is testable without an `AppState`. |
 | `area/block.rs` | The area principles block of a specialist's prompt: the area's permanent principles ordered by exam gain, a few trial ones, and a titles-only index of the rest. |
 | `area/classify.rs` | Puts user-made agents into an area by a keyword match on their speciality. No LLM, no network: what the table does not recognise stays unset. |
-| `area/exam.rs` | The exam task bank: key validation, pure scoring and the exam constants. Parent of `exam/`. |
+| `area/exam.rs` | The exam task bank: key validation and the exam constants. Parent of `exam/`. |
+| `area/exam/aa.rs` | The A/A check: pairs without any principle run into their own table, the verdict per engine and model, and the log of verdict changes. |
+| `area/exam/calibration.rs` | Calibration of the probe tasks: base runs without the principle, admission by mean score, the set closed as ready or without discriminating tasks, and retirement of tasks whose baseline drifted. |
 | `area/exam/coding.rs` | Hidden coding tests of the area exam, run in a throw-away directory through the sandbox door. An infrastructure failure is `Scored::Infra`, never a score. |
+| `area/exam/design.rs` | The exam's design draws: the task reuse cap, the seeded fair pair order and the seeded uniform task draw. |
+| `area/exam/filter.rs` | The cheap decision filter: each task's question asked without and with the principle, replies classified without a judge, and the set moved to calibration or filtered out. |
+| `area/exam/gate.rs` | The exam's infra-failure log and the owner decisions it raises, one open decision per question. |
 | `area/exam/real_use.rs` | Real use of an area's trial rows: the expiry the consolidate sweep applies to them (never examined, never proved in time) and the demotion when the target failure recurs. |
 | `area/exam/restore.rs` | Causal restoration of exam tasks retired on invalid results alone: runs the data-only migration 0361 text, records the original retirement before clearing it, never deletes. |
 | `area/exam/round.rs` | One exam round: the same sample of tasks answered by the area's subject agent with and without the principle on trial, scored mechanically and written one result row at a time. |
+| `area/exam/scoring.rs` | Judge-free scoring: K deterministic checks per task (score = passed / total), the final-answer and echo-stripping rules, the context hash, and the legacy scorer of tasks without checks. |
+| `area/exam/sprt.rs` | Wald's sequential probability ratio test over the exam's pair outcomes: constants, boundaries and the pure decision. |
+| `area/exam/stats.rs` | Exact binomial and Fisher tests, and the A/A verdict and infrastructure-asymmetry predicates built on them. |
+| `area/exam/taskgen.rs` | Probe tasks written per principle: the generator prompt, candidate validation and the task set stored under the principle text's hash; changed text invalidates it. |
 | `area/exam/tests.rs` | Parent of the exam's tests: the fixtures more than one of them needs (scripted runner and executor, seeded agents, trial rows). |
+| `area/exam/tests/aa.rs` | The A/A check: its rows, run order, task reuse, infra discard, verdict per engine and the verdict log. |
+| `area/exam/tests/calibration.rs` | Calibration: the admission and retirement bands, base runs and resumption, the set's final status and drift retirement. |
+| `area/exam/tests/design.rs` | The reuse cap, the seeded pair order and the seeded task draw. |
+| `area/exam/tests/e2e.rs` | Protocol v3 end to end through `run_due`: promote, expire, filter rejection, blocked gate, v2 history and ties. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
 | `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot (old results invalidated with their reason, wrongly retired tasks restored, schema triggers and index, idempotency); the source is only read. |
+| `area/exam/tests/filter.rs` | The decision filter: letter classification, the net count, the set's status, pinning and resumption. |
+| `area/exam/tests/gate.rs` | The infra-failure row and the idempotent owner decision. |
+| `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot; the source is only read. |
+| `area/exam/tests/kit.rs` | Fixtures of the v3 exam: a scripted runner with checkable replies, and seeders for probe tasks, candidates, v3 pairs and A/A pairs. |
 | `area/exam/tests/launch.rs` | The real `RunExamRunner` against a fake CLI: what the two conditions hand the runner (the principle reaches the prompt, and only it differs). |
 | `area/exam/tests/launch_config.rs` | The two conditions of a pair run on one recorded engine/model/effort/tool configuration, with no machine knowledge, and the result rows carry that audit. |
+| `area/exam/tests/pairs.rs` | The pair loop over probe tasks: graded rows, reuse cap, exhaustion, infra failures and the SPRT verdict. |
+| `area/exam/tests/protocol_v3.rs` | Exam protocol v3 schema (migrations 0378, 0379): the pair identity a valid result row must carry, the probe-task tables, and v2 rows staying readable without counting. |
 | `area/exam/tests/recurrence.rs` | Demotion of an area row by real use: the target failure recurring in runs that showed it. |
 | `area/exam/tests/rounds.rs` | One exam round: subject choice, which tasks, what each condition carries. |
+| `area/exam/tests/scoring.rs` | The graded scorer: each check kind, the final answer line, prompt-echo stripping and coding checks from the sandbox totals. |
+| `area/exam/tests/sprt.rs` | The pure SPRT decision: boundaries, fastest promotion and expiry, ties and the pair cap. |
+| `area/exam/tests/sprt_sim.rs` | Seeded Monte Carlo check of the SPRT rule's alpha and power with ties, the pair cap and task reuse. |
+| `area/exam/tests/stats.rs` | Known values and edges of the exact tests, and the thresholds of the A/A and infrastructure predicates. |
 | `area/exam/tests/suspension.rs` | The exam-promotion switch: suspended keeps status, results and trial slots (no promotion, no expiry by age), active promotes, and the revalidation backfill. |
+| `area/exam/tests/taskgen.rs` | The per-principle task generator: candidate validation, one generator run per principle text and superseded sets. |
 | `area/exam/tests/tasks.rs` | The task bank: key validation, scoring and the coding harness. |
 | `area/exam/tests/validity.rs` | Exam result validity: old rows kept but ignored by every reader, causal task restoration, the migration flow, and the suspended automatic effects. |
+| `area/exam/tests/verdict_v3.rs` | The pair verdict: graded outcomes, the SPRT decision, the per-kind tally, the tie-rate notice and the persisted verdict record. |
 | `area/exam/tests/verdicts.rs` | The verdict over rounds, `run_due`, and the retirement of tasks that do not discriminate. |
-| `area/exam/verdict.rs` | The verdict of the exam: gain per finished round, the promote / expire / continue decision, and the retirement of tasks that stopped discriminating. |
+| `area/exam/verdict.rs` | The verdict of the exam: gain per finished round, the promote / expire / continue decision, the retirement of tasks that stopped discriminating, and the v3 pair verdict with its tally, tie-rate notice and persisted record. |
 | `area/study.rs` | The study queue: which areas wait for a research pass, and the in-flight guard that keeps one area from being studied twice at once. Each is one SQLite transaction. |
 | `area/study/ingest.rs` | Writes a parsed study into the library: judged principles as area trial rows in one transaction, exam tasks before it, rejections after it. |
 | `area/study/parse.rs` | **Pure.** Reads the researcher's reply into principles and exam tasks. |

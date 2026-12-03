@@ -2908,7 +2908,8 @@ Finished in 3.2s\n";
     #[tokio::test]
     async fn run_pass_expires_overdue_area_trials_even_when_there_are_no_projects() {
         let pool = test_pool().await;
-        let k = insert_raw_area_trial(&pool, "coding", "2026-06-01T00:00:00+00:00").await;
+        // No probe task set, so the row is waiting for an exam: it is overdue only past 180 days.
+        let k = insert_raw_area_trial(&pool, "coding", "2026-01-01T00:00:00+00:00").await;
         // Age expiry only acts while the exam is not suspended.
         let report = run_pass_with(&pool, at(1), crate::area::exam::ExamPromotion::Active)
             .await
