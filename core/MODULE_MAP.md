@@ -70,12 +70,14 @@ the contract, not a snapshot.
 | `area/classify.rs` | Puts user-made agents into an area by a keyword match on their speciality. No LLM, no network: what the table does not recognise stays unset. |
 | `area/exam.rs` | The exam task bank: key validation, pure scoring and the exam constants. Parent of `exam/`. |
 | `area/exam/coding.rs` | Hidden coding tests of the area exam, run in a throw-away directory through the sandbox door. An infrastructure failure is `Scored::Infra`, never a score. |
+| `area/exam/design.rs` | The exam's design draws: the task reuse cap, the seeded fair pair order and the seeded uniform task draw. |
 | `area/exam/real_use.rs` | Real use of an area's trial rows: the expiry the consolidate sweep applies to them (never examined, never proved in time) and the demotion when the target failure recurs. |
 | `area/exam/restore.rs` | Causal restoration of exam tasks retired on invalid results alone: runs the data-only migration 0361 text, records the original retirement before clearing it, never deletes. |
 | `area/exam/round.rs` | One exam round: the same sample of tasks answered by the area's subject agent with and without the principle on trial, scored mechanically and written one result row at a time. |
 | `area/exam/sprt.rs` | Wald's sequential probability ratio test over the exam's pair outcomes: constants, boundaries and the pure decision. |
 | `area/exam/stats.rs` | Exact binomial and Fisher tests, and the A/A verdict and infrastructure-asymmetry predicates built on them. |
 | `area/exam/tests.rs` | Parent of the exam's tests: the fixtures more than one of them needs (scripted runner and executor, seeded agents, trial rows). |
+| `area/exam/tests/design.rs` | The reuse cap, the seeded pair order and the seeded task draw. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
 | `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot; the source is only read. |
 | `area/exam/tests/launch.rs` | The real `RunExamRunner` against a fake CLI: what the two conditions hand the runner (the principle reaches the prompt, and only it differs). |

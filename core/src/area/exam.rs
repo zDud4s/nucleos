@@ -339,6 +339,8 @@ mod sprt;
 pub use sprt::*;
 mod stats;
 pub use stats::*;
+mod design;
+pub use design::*;
 
 /// What one `run_due` pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

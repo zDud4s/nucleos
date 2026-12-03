@@ -5,6 +5,7 @@ use super::*;
 use chrono::{TimeZone, Utc};
 use serde_json::json;
 
+mod design;
 mod expiry;
 mod history;
 mod launch;
