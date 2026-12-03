@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import heavy  # noqa: E402
+import tree_view  # noqa: E402
 
 try:
     import psutil
@@ -1165,24 +1166,61 @@ def main() -> int:
     except (AttributeError, ValueError):
         pass
     primed: dict = {}
+    tree_view.HW = sys.modules[__name__]
+    poller = tree_view.Poller()
+    poller.start()
+    screen = "broker"
+    ui = {"screen": "list", "sel": None}  # the trees screen: the list, or one tree in detail
     # Alternate screen (no scrollback to push frames into, as htop and less do), cursor
     # hidden, line wrap off so a long line costs one row; each frame is drawn over the last
     # from the top-left instead of clearing the screen, which is what made the VS Code
     # terminal grow a scrollback and stop following.
     sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l")
     try:
-        while True:
-            size = shutil.get_terminal_size((120, 40))
-            out = render(primed, size.columns, max(5, size.lines))
-            prune_primed(primed)
-            sys.stdout.write("\x1b[H" + "\x1b[K\n".join(out) + "\x1b[K\x1b[J")
-            sys.stdout.flush()
-            time.sleep(args.interval)
+        with tree_view.Keys() as keys:
+            while True:
+                size = shutil.get_terminal_size((120, 40))
+                rows = max(5, size.lines)
+                if screen == "trees":
+                    snap, jobs = poller.snapshot(), held_jobs()
+                    ui = tree_view.handle_key(ui, None, tree_view.selectable_ids(snap, jobs))
+                    poller.select(ui["sel"] if ui["screen"] == "detail" else None)
+                    out = tree_view.render_trees(snap, size.columns, rows, jobs, ui=ui)
+                else:
+                    out = [tree_view.tabs("broker")] + render(primed, size.columns, rows - 1)
+                    prune_primed(primed)
+                sys.stdout.write("\x1b[H" + "\x1b[K\n".join(out) + "\x1b[K\x1b[J")
+                sys.stdout.flush()
+                key = keys.wait(args.interval)
+                if key == "q":
+                    return 0
+                if key in ("t", "b"):
+                    screen = "trees" if key == "t" else "broker"
+                    ui = {"screen": "list", "sel": ui["sel"]}
+                elif screen == "trees" and key:
+                    snap = poller.snapshot()
+                    ui = tree_view.handle_key(ui, key, tree_view.selectable_ids(snap, held_jobs()))
     except KeyboardInterrupt:
         return 0
     finally:
         sys.stdout.write("\x1b[?7h\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
+
+
+def held_jobs() -> list[dict]:
+    """The broker's held jobs in the compact form the trees screen matches to leaves: kind, phase,
+    percent, elapsed, failures, plus the record's `agent`, `session` and worktree name."""
+    jobs = []
+    for f, r in heavy._entries(heavy.state_dir() / "held", reap=False):
+        prog = read_progress(r.get("pid"))
+        phase = current_phase(phases_of(r.get("argv") or []), prog)
+        done, total = ((prog.get("units_done"), prog.get("units_total")) if phase == "compile"
+                       else (prog.get("tests_done"), prog.get("tests_total")))
+        pct = min(100, round(100 * (done or 0) / total)) if total and phase in ("compile", "test") else None
+        jobs.append({"kind": job_kind(r), "phase": phase, "pct": pct, "elapsed": fmt_short(age_s(f, r)),
+                     "failed": prog.get("failed") or 0, "agent": r.get("agent"),
+                     "session": r.get("session"), "worktree": short_wt(r.get("worktree"))})
+    return jobs
 
 
 if __name__ == "__main__":
