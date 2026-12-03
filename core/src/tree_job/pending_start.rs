@@ -6,9 +6,13 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
+use super::budget::Admission;
 use super::decisions;
 use super::driver::{now, persist};
-use super::http::job_lock;
+use super::http::{
+    DOCS_LAYER, admission_book, apply_global_cap, branch_admission, global_cap, job_lock,
+    live_sizes_gb, project_live_branches, tree_limits,
+};
 use super::model::{JOB_TERMINAL_STATE, Manifest};
 use super::store::{self, TreeJob};
 use crate::state::AppState;
@@ -116,9 +120,44 @@ fn fifo_order(pending: &serde_json::Map<String, Value>) -> Vec<(&String, &Value)
 enum Replay {
     /// Started, failed for good, dropped or waiting on its base: the next record may be tried.
     Settled,
-    /// Admission still refuses it (a slot or the disk): the records behind it wait too.
+    /// Admission still refuses it (a slot, the project cap or the disk): the records behind it wait
+    /// too.
     Refused,
 }
+
+/// The admission a new branch of `layer` would get from `manifest` right now: the project's disk,
+/// its floor and caps (per tree and project-wide), and the live branches' sizes. Asked before a
+/// pending start is replayed. `Err` when the free disk cannot be read.
+async fn current_admission(
+    pool: &SqlitePool,
+    manifest: &Manifest,
+    layer: &str,
+) -> Result<Admission, String> {
+    let (floor_gb, max_live) = tree_limits(&manifest.project_root);
+    let free_disk_gb = if layer == DOCS_LAYER {
+        0.0
+    } else {
+        super::open::free_disk_gb(std::path::Path::new(&manifest.project_root))
+            .map_err(|error| format!("could not read the free disk space: {error}"))?
+    };
+    let sizes = live_sizes_gb(manifest).await;
+    let admission = branch_admission(
+        &admission_book(),
+        manifest,
+        layer,
+        free_disk_gb,
+        floor_gb,
+        max_live,
+        &sizes,
+    );
+    let project_live = project_live_branches(pool, &manifest.project_root).await;
+    let cap = global_cap(&manifest.project_root);
+    Ok(apply_global_cap(admission, layer, project_live, cap))
+}
+
+/// The drains of different trees run in parallel: one replay at a time checks the project cap and
+/// starts, so two of them cannot take the same free slot.
+static REPLAY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn retry_pending_start(
     state: &AppState,
@@ -157,6 +196,7 @@ async fn retry_pending_start(
         }
         return Ok(Replay::Settled);
     }
+    let _replay = REPLAY.lock().await;
     // A branch already added by an earlier, half-finished replay needs no admission: the replay
     // only finishes its remaining steps.
     if !job.manifest.branches.contains_key(name) {
@@ -174,7 +214,7 @@ async fn retry_pending_start(
                 .map(|()| Replay::Settled);
         }
         let layer = record["layer"].as_str().unwrap_or("code");
-        let admission = super::http::current_admission(&job.manifest, layer).await?;
+        let admission = current_admission(pool, &job.manifest, layer).await?;
         if !admission.admit {
             // A record from before congestion waits (it has a decision, or crashed before it) asks
             // now, once. A congestion record never asks anybody.
@@ -184,15 +224,25 @@ async fn retry_pending_start(
             {
                 super::branch_start::heal_pending_decision(state, &job.id, name).await?;
             }
-            // Disk or slot: either clears by itself later, so the record stays for the next sweep,
-            // and the records queued behind it stay too. Dropping it for a missing slot used to
-            // strand the whole subtree behind it.
+            // Disk, slot or project cap: each clears by itself later, so the record stays for the
+            // next sweep, and the records queued behind it stay too. Dropping it for a missing
+            // slot used to strand the whole subtree behind it.
             return Ok(Replay::Refused);
         }
     }
-    if let Err((status, reason)) =
-        super::branch_start::start_pending_status(state, &job.id, name, record).await
+    let started = super::branch_start::start_pending_status(state, &job.id, name, record).await;
+    // The route can queue the start again (the slot went between the check and the open, or the base
+    // is not merged): nothing started, so the record stays.
+    if let Ok(answer) = &started
+        && answer["queued"] == json!(true)
     {
+        return Ok(if answer["waiting_for"].is_string() {
+            Replay::Settled
+        } else {
+            Replay::Refused
+        });
+    }
+    if let Err((status, reason)) = started {
         // A request the route will refuse however often it is replayed (an absolute owned path, a
         // bad field) is failed now and its caller told, instead of waiting in the record for ever.
         if refused_for_good(status) {
