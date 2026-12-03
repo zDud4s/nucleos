@@ -1,5 +1,5 @@
 //! The exam's two conditions run on one recorded launch configuration: the real `RunExamRunner`
-//! and `run_round` against a fake CLI, asserting on what the runner received and what the rows keep.
+//! and `run_pairs` against a fake CLI, asserting on what the runner received and what the rows keep.
 
 use std::sync::Arc;
 
@@ -175,26 +175,82 @@ async fn exam_runs_carry_no_seeded_machine_knowledge() {
     assert!(!without.contains("Principle:"));
 }
 
+// Guards: the principle entered the context hash, so no pair could show an identical context.
+#[tokio::test]
+async fn both_arms_of_a_pair_share_one_context_hash() {
+    let (state, runner) = state_with_package_subject().await;
+    let exam = RunExamRunner { state: &state };
+
+    let with = exam
+        .run("subject", Some(&principle(1)), TASK)
+        .await
+        .unwrap()
+        .audit
+        .expect("the real runner records an audit");
+    let without = exam
+        .run("subject", None, TASK)
+        .await
+        .unwrap()
+        .audit
+        .expect("the real runner records an audit");
+
+    assert_eq!(with.context_hash, without.context_hash);
+    assert_ne!(with.prompt_hash, without.prompt_hash);
+    assert_eq!(with.context_hash, context_hash(&prompt(&runner)));
+}
+
+// Guards: a briefing or project context was added around the exam prompt, in one arm or both.
+#[tokio::test]
+async fn exam_prompt_carries_neither_briefing_nor_project_context() {
+    let (state, runner) = state_with_package_subject().await;
+    let exam = RunExamRunner { state: &state };
+
+    exam.run("subject", Some(&principle(1)), TASK)
+        .await
+        .unwrap();
+    let with = prompt(&runner);
+    exam.run("subject", None, TASK).await.unwrap();
+    let without = prompt(&runner);
+
+    assert!(without.starts_with(TASK), "{without}");
+    assert!(!with.contains(MARKER) && !without.contains(MARKER));
+    assert!(with.starts_with(&without), "{with}");
+    assert_eq!(with[without.len()..].trim(), principle(1).line());
+    assert!(!without.contains("Principle"));
+}
+
+// Guards: the context hash was a constant and could never expose a skewed pair.
+#[tokio::test]
+async fn a_different_task_prompt_changes_the_context_hash() {
+    let (state, _runner) = state_with_package_subject().await;
+    let exam = RunExamRunner { state: &state };
+
+    let mut hashes = Vec::new();
+    for task in [TASK, "Answer the task Y"] {
+        let out = exam.run("subject", None, task).await.unwrap();
+        hashes.push(out.audit.expect("an audit").context_hash);
+    }
+    assert_ne!(hashes[0], hashes[1]);
+}
+
 // Guards: result rows could not show that a pair differed only by the principle.
 #[tokio::test]
 async fn result_rows_carry_the_launch_audit_and_the_pair_shares_one_engine() {
     let (state, _runner) = state_with_package_subject().await;
-    seed_research_tasks(&state.pool, EXAM_K).await;
     let k = trial_row(&state.pool, "research", "Cite the source").await;
+    super::kit::seed_probe_set(&state.pool, "research", k, EXAM_K, "research").await;
 
-    let out = run_round(
+    let out = run_pairs(
         &state.pool,
         &RunExamRunner { state: &state },
         &FakeExec::panicking(),
         "research",
         k,
+        EXAM_K,
     )
     .await
     .unwrap();
-    assert!(
-        matches!(out, RoundOutcome::Finished { round: 1 }),
-        "{out:?}"
-    );
+    assert_eq!(out, PairBatchOutcome::Ran { pairs: EXAM_K });
 
     type Row = (
         i64,
@@ -210,7 +266,7 @@ async fn result_rows_carry_the_launch_audit_and_the_pair_shares_one_engine() {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT task_id, condition, subject_agent_id, principle_knowledge_id, principle_hash,
                 runner, model, effort, prompt_hash
-         FROM area_exam_results WHERE knowledge_id = ? AND round = 1 ORDER BY task_id, condition",
+         FROM area_exam_results WHERE knowledge_id = ? ORDER BY round, condition",
     )
     .bind(k)
     .fetch_all(&state.pool)
