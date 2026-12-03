@@ -90,7 +90,6 @@ async fn a_row_that_is_not_due_is_skipped_and_a_due_row_runs() {
 #[tokio::test]
 async fn run_due_with_no_exam_possible_changes_nothing() {
     let pool = crate::testdb::fresh_pool().await;
-    seed_agent(&pool, "subject", Some("research"), "package").await;
     let k = trial_row(&pool, "research", "Cite the source").await; // no probe set
     let runner = KitRunner::new(|_: &Call| -> Reply { panic!("no agent run was expected") });
     let report = run_due_live(&pool, &runner, &FakeExec::panicking(), Utc::now(), &|_| {

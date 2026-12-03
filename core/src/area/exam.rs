@@ -343,10 +343,10 @@ static ATTEMPTS: std::sync::LazyLock<AttemptClock> =
     std::sync::LazyLock::new(AttemptClock::default);
 
 /// Runs the due exam work of the daemon with the real agent runner and the sandboxed interpreter,
-/// under the process-wide switch ([`exam_promotion`]).
+/// under the process-wide switch ([`exam_promotion`]), and sends the owner each notice of the call.
 pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport> {
     let due = |id: i64| ATTEMPTS.try_take(id, std::time::Instant::now());
-    run_due_with_promotion(
+    let report = run_due_with_promotion(
         &state.pool,
         &RunExamRunner { state },
         &SandboxPython,
@@ -354,15 +354,130 @@ pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport>
         &due,
         exam_promotion(),
     )
-    .await
+    .await?;
+    for notice in &report.notices {
+        if let Err(error) = crate::channels::owner_notice::notify_owner(state, notice.clone()).await
+        {
+            tracing::warn!(%error, "exam: owner notice failed");
+        }
+    }
+    Ok(report)
 }
 
-/// Advances the exam by one unit: the first in-flight principle with a ready task set either runs a
-/// batch of pairs or, once the SPRT has decided, has its verdict persisted and applied.
-/// `due(knowledge_id)` says whether the row may be attempted now; it is asked just before the batch,
-/// so the attempt is recorded whatever the outcome. When `promotion` is `Suspended` the pairs still
-/// run and the verdict is persisted, but there is no promotion, no expiry and no task retirement.
-/// Exhaustion raises an owner decision and leaves the row waiting.
+/// What preparing a principle's task set left to do in this visit.
+enum Prepared {
+    /// The set is ready: A/A, pairs and verdict may follow.
+    Ready,
+    /// Nothing to do for this principle; look at the next.
+    Skip,
+    /// This call's unit of work was spent.
+    Spent,
+}
+
+/// Moves a principle's task set one step towards ready: generate, filter, calibrate.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_set(
+    pool: &SqlitePool,
+    runner: &dyn ExamRunner,
+    exec: &dyn CodeExec,
+    area: &str,
+    id: i64,
+    due: &(dyn Fn(i64) -> bool + Sync),
+    promotion: ExamPromotion,
+    now: chrono::DateTime<chrono::Utc>,
+    report: &mut ExamReport,
+) -> sqlx::Result<Prepared> {
+    let status = set_status(pool, id).await?;
+    match status {
+        Some(SetStatus::Ready) => return Ok(Prepared::Ready),
+        Some(SetStatus::FilteredOut | SetStatus::NoDiscriminating) => return Ok(Prepared::Skip),
+        _ => {}
+    }
+    if !due(id) {
+        return Ok(Prepared::Skip);
+    }
+    match status {
+        None | Some(SetStatus::Superseded) => {
+            match ensure_task_set(pool, runner, area, id).await? {
+                GenOutcome::Generated { .. } => report.tasks_generated += 1,
+                GenOutcome::NotNeeded => return Ok(Prepared::Skip),
+                GenOutcome::Infra(why) => {
+                    tracing::warn!(%area, principle = id, %why, "exam: task generation failed");
+                }
+            }
+        }
+        Some(SetStatus::Generated) => match run_filter(pool, runner, area, id).await? {
+            FilterOutcome::Passed { .. } => {}
+            FilterOutcome::Rejected { net } => {
+                report.filtered_out += 1;
+                let questions: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM area_exam_tasks t
+                     JOIN area_exam_task_sets s
+                       ON s.knowledge_id = t.knowledge_id AND s.principle_hash = t.principle_hash
+                     WHERE s.knowledge_id = ? AND s.status = 'filtered_out'",
+                )
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+                let why = format!("does not change decisions, net {net} of {questions} questions");
+                if promotion == ExamPromotion::Active {
+                    let at = now.to_rfc3339();
+                    let note = format!("exam: {why}");
+                    let applied = crate::knowledge::expire_trial(pool, id, &at, &note).await?;
+                    report.expired += usize::from(applied);
+                } else {
+                    tracing::info!(principle = id, "exam: suspended, rejection not applied");
+                }
+                let marked = sqlx::query(
+                    "UPDATE area_exam_task_sets SET notice_sent = 1
+                     WHERE knowledge_id = ? AND status = 'filtered_out' AND notice_sent = 0",
+                )
+                .bind(id)
+                .execute(pool)
+                .await?;
+                if marked.rows_affected() > 0 {
+                    report.notices.push(format!("principle {id}: {why}"));
+                }
+            }
+            FilterOutcome::NotNeeded => return Ok(Prepared::Skip),
+            FilterOutcome::Infra(why) => {
+                tracing::warn!(%area, principle = id, %why, "exam: filter failed");
+            }
+        },
+        Some(SetStatus::Calibrating) => {
+            const RUNS: &str = "SELECT COUNT(*) FROM area_exam_calibration_runs";
+            let before: i64 = sqlx::query_scalar(RUNS).fetch_one(pool).await?;
+            let outcome = run_calibration(pool, runner, exec, area, id).await?;
+            let after: i64 = sqlx::query_scalar(RUNS).fetch_one(pool).await?;
+            report.calibration_runs += usize::try_from(after - before).unwrap_or_default();
+            match outcome {
+                CalOutcome::Ready { admitted } => report.tasks_admitted += admitted,
+                CalOutcome::Ran { .. } => {}
+                CalOutcome::NoDiscriminating => {
+                    report.no_discriminating += 1;
+                    report.notices.push(format!(
+                        "principle {id}: no discriminating tasks, left in trial"
+                    ));
+                }
+                CalOutcome::NotNeeded => return Ok(Prepared::Skip),
+                CalOutcome::Infra(why) => {
+                    tracing::warn!(%area, principle = id, %why, "exam: calibration failed");
+                }
+            }
+        }
+        Some(SetStatus::Ready | SetStatus::FilteredOut | SetStatus::NoDiscriminating) => {}
+    }
+    Ok(Prepared::Spent)
+}
+
+/// Advances the exam by one unit, visiting the in-flight principles oldest first: generate its task
+/// set, filter it, calibrate it, top up the area's A/A check while it has too few pairs, run a batch
+/// of pairs or, once the SPRT has decided, persist and apply the verdict.
+/// `due(knowledge_id)` says whether the row may be attempted now; it is asked just before agent runs,
+/// so the attempt is recorded whatever the outcome. A verdict (and a filter rejection) acts on
+/// knowledge only when `promotion` is `Active`, and a verdict only with the area's gate open;
+/// otherwise it is recorded as not applied. A failed gate and an exhausted task set raise an owner
+/// decision.
 pub async fn run_due_with_promotion(
     pool: &SqlitePool,
     runner: &dyn ExamRunner,
@@ -376,12 +491,57 @@ pub async fn run_due_with_promotion(
     for area in crate::area::list_areas(pool).await? {
         let slug = area.slug;
         for id in in_flight(pool, &slug).await? {
-            if set_status(pool, id).await? != Some(SetStatus::Ready) {
-                continue;
+            let prepared = prepare_set(
+                pool,
+                runner,
+                exec,
+                &slug,
+                id,
+                due,
+                promotion,
+                now,
+                &mut report,
+            )
+            .await?;
+            match prepared {
+                Prepared::Ready => {}
+                Prepared::Skip => continue,
+                Prepared::Spent => return Ok(report),
             }
             let mut decision = pair_verdict(pool, id).await?;
-            if decision == SprtDecision::Continue {
+            let continuing = decision == SprtDecision::Continue;
+            let recorded = !continuing && {
+                let rows: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM area_exam_verdicts
+                     WHERE knowledge_id = ? AND protocol_version = ?",
+                )
+                .bind(id)
+                .bind(EXAM_PROTOCOL_VERSION)
+                .fetch_one(pool)
+                .await?;
+                rows > 0
+            };
+            // Already decided and recorded: nothing left to do while effects are off.
+            if recorded && promotion == ExamPromotion::Suspended {
+                continue;
+            }
+            let mut asked = false;
+            if (continuing || recorded)
+                && aa_status_current(pool, &slug).await? == AaVerdict::Insufficient
+            {
                 if !due(id) {
+                    continue;
+                }
+                asked = true;
+                let ran = run_aa_pairs(pool, runner, exec, &slug, EXAM_K).await?;
+                if ran > 0 {
+                    report.aa_pairs += ran;
+                    record_aa_check(pool, &slug).await?;
+                    return Ok(report);
+                }
+            }
+            if continuing {
+                if !asked && !due(id) {
                     continue;
                 }
                 match run_pairs(pool, runner, exec, &slug, id, EXAM_K).await? {
@@ -406,34 +566,42 @@ pub async fn run_due_with_promotion(
                 if decision == SprtDecision::Continue {
                     return Ok(report);
                 }
-            } else if promotion == ExamPromotion::Suspended {
-                // Already decided and recorded: nothing left to do while effects are off.
-                let recorded: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM area_exam_verdicts
-                     WHERE knowledge_id = ? AND protocol_version = ?",
-                )
-                .bind(id)
-                .bind(EXAM_PROTOCOL_VERSION)
-                .fetch_one(pool)
-                .await?;
-                if recorded > 0 {
-                    continue;
+            }
+            if recorded {
+                match gate_state(pool, &slug).await? {
+                    GateState::Open => {}
+                    GateState::Pending(_) => continue,
+                    GateState::Failed(_) => {
+                        if let Some(question) = raise_gate(pool, &slug).await? {
+                            report.notices.push(question);
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                persist_verdict(pool, id, decision, false).await?;
+                let tally = pair_tally(pool, id).await?;
+                let (wins, losses, ties) = (tally.wins, tally.losses, tally.ties);
+                tracing::info!(area = %slug, principle = id, ?decision, wins, losses, ties, "exam: verdict");
+                if let Some(notice) = take_tie_notice(pool, id).await? {
+                    report.notices.push(notice);
+                }
+                let gate = gate_state(pool, &slug).await?;
+                if matches!(gate, GateState::Failed(_))
+                    && let Some(question) = raise_gate(pool, &slug).await?
+                {
+                    report.notices.push(question);
+                }
+                if promotion == ExamPromotion::Suspended || !matches!(gate, GateState::Open) {
+                    tracing::info!(
+                        principle = id,
+                        "exam: effects suspended or gate closed, verdict not applied"
+                    );
+                    return Ok(report);
                 }
             }
-            persist_verdict(pool, id, decision, false).await?;
             let tally = pair_tally(pool, id).await?;
             let (wins, losses, ties) = (tally.wins, tally.losses, tally.ties);
-            tracing::info!(area = %slug, principle = id, ?decision, wins, losses, ties, "exam: verdict");
-            if let Some(notice) = take_tie_notice(pool, id).await? {
-                report.notices.push(notice);
-            }
-            if promotion == ExamPromotion::Suspended {
-                tracing::info!(
-                    principle = id,
-                    "exam: promotion suspended, verdict not applied"
-                );
-                return Ok(report);
-            }
             let pairs = wins + losses + ties;
             let applied = match decision {
                 SprtDecision::Promote => {
