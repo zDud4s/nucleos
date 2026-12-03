@@ -73,6 +73,7 @@ the contract, not a snapshot.
 | `area/exam/coding.rs` | Hidden coding tests of the area exam, run in a throw-away directory through the sandbox door. An infrastructure failure is `Scored::Infra`, never a score. |
 | `area/exam/design.rs` | The exam's design draws: the task reuse cap, the seeded fair pair order and the seeded uniform task draw. |
 | `area/exam/filter.rs` | The cheap decision filter: each task's question asked without and with the principle, replies classified without a judge, and the set moved to calibration or filtered out. |
+| `area/exam/gate.rs` | The exam's infra-failure log and the owner decisions it raises, one open decision per question. |
 | `area/exam/real_use.rs` | Real use of an area's trial rows: the expiry the consolidate sweep applies to them (never examined, never proved in time) and the demotion when the target failure recurs. |
 | `area/exam/restore.rs` | Causal restoration of exam tasks retired on invalid results alone: runs the data-only migration 0361 text, records the original retirement before clearing it, never deletes. |
 | `area/exam/round.rs` | One exam round: the same sample of tasks answered by the area's subject agent with and without the principle on trial, scored mechanically and written one result row at a time. |
@@ -85,6 +86,7 @@ the contract, not a snapshot.
 | `area/exam/tests/design.rs` | The reuse cap, the seeded pair order and the seeded task draw. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
 | `area/exam/tests/filter.rs` | The decision filter: letter classification, the net count, the set's status, pinning and resumption. |
+| `area/exam/tests/gate.rs` | The infra-failure row and the idempotent owner decision. |
 | `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot; the source is only read. |
 | `area/exam/tests/kit.rs` | Fixtures of the v3 exam: a scripted runner with checkable replies, and seeders for probe tasks, candidates, v3 pairs and A/A pairs. |
 | `area/exam/tests/launch.rs` | The real `RunExamRunner` against a fake CLI: what the two conditions hand the runner (the principle reaches the prompt, and only it differs). |

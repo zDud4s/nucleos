@@ -9,6 +9,7 @@ mod calibration;
 mod design;
 mod expiry;
 mod filter;
+mod gate;
 mod history;
 mod kit;
 mod launch;
