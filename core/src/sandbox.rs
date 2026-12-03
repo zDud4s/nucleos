@@ -587,6 +587,18 @@ fn launch(mut command: Command, profile: &Profile) -> io::Result<Contained> {
     Ok(Contained { killer, child })
 }
 
+/// The daemon binary's door to `win::grants::grant_project_objects`, which says what it does:
+/// nothing when the sandbox is not installed. Blocking.
+#[cfg(windows)]
+pub fn grant_project_objects(
+    data_dir: &std::path::Path,
+    project_root: &std::path::Path,
+) -> io::Result<()> {
+    win::grants::grant_project_objects(data_dir, project_root)
+        .map(|_| ())
+        .map_err(|e| io::Error::other(e.to_string()))
+}
+
 /// The Windows launch: the child starts suspended in its kill-on-close job and is resumed
 /// there. Not reached from production: [`launch`] never calls it until the backend is armed.
 /// A failed logon is returned as it is and never retried.
