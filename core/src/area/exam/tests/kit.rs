@@ -19,6 +19,8 @@ pub(super) struct Call {
     pub nth_for_task: usize,
     pub principle: Option<i64>,
     pub pinned: bool,
+    /// A call of the decision filter.
+    pub is_filter: bool,
 }
 
 pub(super) enum Reply {
@@ -32,6 +34,8 @@ pub(super) enum Reply {
     SkewedContext,
     /// A generator reply holding this many valid candidates.
     Generated(usize),
+    /// A one-letter reply to a decision question.
+    Letter(char),
 }
 
 /// The `i`-th valid candidate of a generator reply.
@@ -95,6 +99,7 @@ impl KitRunner {
                 nth_for_task: seen.iter().filter(|c| c.task_index == task_index).count() + 1,
                 principle: principle.map(|p| p.id),
                 pinned,
+                is_filter: task_prompt.starts_with(crate::area::exam::filter::FILTER_PROMPT_HEAD),
             };
             seen.push(call.clone());
             call
@@ -113,6 +118,7 @@ impl KitRunner {
             Reply::Partial(n) => passing(n.min(CHECKS)),
             Reply::Wrong => "nope".to_string(),
             Reply::Empty => String::new(),
+            Reply::Letter(letter) => letter.to_string(),
             Reply::Infra(why) => return Err(why),
             Reply::Generated(n) => {
                 serde_json::Value::Array((0..n).map(candidate_json).collect()).to_string()
@@ -203,7 +209,9 @@ async fn seed_set(
         let checks: Vec<_> = (1..=CHECKS)
             .map(|k| json!({"kind": "regex", "spec": format!("ok-{i}-{k}")}))
             .collect();
-        let question = json!({"text": "which?", "options": ["A", "B"], "principle_option": "B"});
+        // The text names the task, so the kit can tell the filter's calls apart.
+        let text = format!("which for question {i} ?");
+        let question = json!({"text": text, "options": ["A", "B"], "principle_option": "B"});
         let id = sqlx::query(
             "INSERT INTO area_exam_tasks
                (area, kind, prompt, answer_key, created_at, calibrated_at, knowledge_id,

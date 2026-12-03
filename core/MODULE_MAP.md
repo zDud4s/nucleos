@@ -78,9 +78,11 @@ the contract, not a snapshot.
 | `area/exam/sprt.rs` | Wald's sequential probability ratio test over the exam's pair outcomes: constants, boundaries and the pure decision. |
 | `area/exam/stats.rs` | Exact binomial and Fisher tests, and the A/A verdict and infrastructure-asymmetry predicates built on them. |
 | `area/exam/taskgen.rs` | Probe tasks written per principle: the generator prompt, candidate validation and the task set stored under the principle text's hash; changed text invalidates it. |
+| `area/exam/filter.rs` | The cheap decision filter: each task's question asked without and with the principle, replies classified without a judge, and the set moved to calibration or filtered out. |
 | `area/exam/tests.rs` | Parent of the exam's tests: the fixtures more than one of them needs (scripted runner and executor, seeded agents, trial rows). |
 | `area/exam/tests/design.rs` | The reuse cap, the seeded pair order and the seeded task draw. |
 | `area/exam/tests/expiry.rs` | Expiry of area rows by area runs, idleness and age, and the exemptions. |
+| `area/exam/tests/filter.rs` | The decision filter: letter classification, the net count, the set's status, pinning and resumption. |
 | `area/exam/tests/history.rs` | Exam result history: the validity migrations (0360-0362) and the v2 audit constraint on result rows. Also the ignored integrated check of migrations 0358..0362 on a copy of a production history snapshot; the source is only read. |
 | `area/exam/tests/kit.rs` | Fixtures of the v3 exam: a scripted runner with checkable replies, and seeders for probe tasks, candidates, v3 pairs and A/A pairs. |
 | `area/exam/tests/launch.rs` | The real `RunExamRunner` against a fake CLI: what the two conditions hand the runner (the principle reaches the prompt, and only it differs). |

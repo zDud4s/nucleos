@@ -7,6 +7,7 @@ use serde_json::json;
 
 mod design;
 mod expiry;
+mod filter;
 mod history;
 mod kit;
 mod launch;
