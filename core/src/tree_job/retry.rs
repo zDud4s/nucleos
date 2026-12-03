@@ -36,7 +36,7 @@ pub(super) const LAND_ATTEMPTS_KEY: &str = "land_attempts";
 /// How many conflict-gone landings are re-submitted without counting an attempt; reset with a
 /// fresh allowance (an owner's answer).
 pub(super) const LAND_GONE_FREE: i64 = 3;
-const LAND_GONE_FREE_KEY: &str = "land_gone_free";
+pub(super) const LAND_GONE_FREE_KEY: &str = "land_gone_free";
 /// The key of `Manifest.extra` stamping (RFC 3339) when an escalated landing was first seen
 /// waiting on the conflict resolver.
 pub(super) const LAND_ESCALATED_SINCE: &str = "land_escalated_since";
