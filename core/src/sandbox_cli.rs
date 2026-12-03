@@ -72,7 +72,7 @@ while a daemon answers on this environment's port (NUCLEOS_PORT, else 8791); --u
 --sandbox-gc also while another process holds the database's instance lock (nucleos.lock).
 
 exit codes: 0 done | 1 failed | 2 bad arguments | 3 a daemon is running | 4 no database | 5 not elevated | 6 unsupported platform | 7 sandbox not installed
---sandbox-probe: 0 every applicable check passed | 1 a check failed or the probe could not run";
+--sandbox-probe: 0 every check ran and passed | 1 a check failed or did not run, or the probe could not run";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
