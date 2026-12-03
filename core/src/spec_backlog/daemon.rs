@@ -201,19 +201,25 @@ async fn branch_exists(project_root: &Path, branch: &str) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// Picks what the audit reads. A spec tree lands into the integration branch with a `--no-ff`
-/// merge, and the queue deletes `spec/<stem>` afterwards: landed work is read on the integration
-/// branch, its change list taken from the merge's first parent. Work not landed is read on its
-/// spec branch against the integration branch; with neither, the integration branch is what is
-/// already done. Only a checkout that cannot be made falls back to the project root.
+/// Picks what the audit reads. Before a tree (`before_tree`, also the re-audit of a stuck one) it
+/// is always the integration branch, with itself as the diff base: Done means the work is there,
+/// and a `spec/<stem>` left over from an earlier run may be far behind it. After a tree: a spec
+/// tree lands into the integration branch with a `--no-ff` merge, and the queue deletes
+/// `spec/<stem>` afterwards: landed work is read on the integration branch, its change list taken
+/// from the merge's first parent. Work not landed is read on its spec branch against the
+/// integration branch; with neither, the integration branch is what is already done. Only a
+/// checkout that cannot be made falls back to the project root.
 async fn audit_checkout(
     project_root: &Path,
     spec: &Spec,
     integration_branch: &str,
     landed: Option<&str>,
+    before_tree: bool,
 ) -> AuditCheckout {
     let branch = derived_branch(&spec.path);
-    let (target, diff_base) = if let Some(merge) = landed {
+    let (target, diff_base) = if before_tree {
+        (integration_branch.to_owned(), integration_branch.to_owned())
+    } else if let Some(merge) = landed {
         (integration_branch.to_owned(), format!("{merge}^1"))
     } else if branch_exists(project_root, &branch).await {
         (branch, integration_branch.to_owned())
@@ -310,7 +316,8 @@ impl SpecPreparer for DaemonPreparer<'_> {
 }
 
 impl DaemonPreparer<'_> {
-    /// The audit both entry points share; `before_tree` raises no owner question.
+    /// The audit both entry points share; `before_tree` raises no owner question and reads the
+    /// integration branch.
     async fn audit_with(
         &self,
         spec_id: &str,
@@ -328,6 +335,7 @@ impl DaemonPreparer<'_> {
             &spec,
             &self.integration_branch,
             landed.as_deref(),
+            before_tree,
         )
         .await;
         let worktree = checkout.path;
@@ -1230,7 +1238,8 @@ mod tests {
         repo.git(&["branch", "-q", "-D", &branch]);
         repo.park_elsewhere();
 
-        let checkout = audit_checkout(&repo.path, &spec, "master", Some(merge.as_str())).await;
+        let checkout =
+            audit_checkout(&repo.path, &spec, "master", Some(merge.as_str()), false).await;
 
         assert_ne!(checkout.path, repo.path, "the owner's checkout was audited");
         assert_eq!(head_of(&checkout.path), repo.git(&["rev-parse", "master"]));
@@ -1251,7 +1260,7 @@ mod tests {
         repo.commit("held.txt", "the spec's work\n");
         repo.git(&["checkout", "-q", "master"]);
 
-        let checkout = audit_checkout(&repo.path, &spec, "master", None).await;
+        let checkout = audit_checkout(&repo.path, &spec, "master", None, false).await;
 
         assert_eq!(head_of(&checkout.path), repo.git(&["rev-parse", &branch]));
         assert_eq!(checkout.diff_base, "master");
@@ -1267,9 +1276,35 @@ mod tests {
         let repo = AuditRepo::new();
         repo.park_elsewhere();
 
-        let checkout = audit_checkout(&repo.path, &spec, "master", None).await;
+        let checkout = audit_checkout(&repo.path, &spec, "master", None, false).await;
 
         assert_eq!(head_of(&checkout.path), repo.git(&["rev-parse", "master"]));
+    }
+
+    /// A `spec/<stem>` left behind by an earlier run, with master already past it: the audit
+    /// before a tree judges the integration branch, the audit after one still reads the branch.
+    #[tokio::test]
+    async fn a_stale_spec_branch_is_not_what_the_audit_before_a_tree_reads() {
+        let pool = crate::testdb::fresh_pool().await;
+        let spec = audit_spec(&pool, "stale").await;
+        let repo = AuditRepo::new();
+        let branch = derived_branch(&spec.path);
+        repo.git(&["checkout", "-q", "-b", &branch]);
+        repo.commit("stale.txt", "an abandoned attempt\n");
+        repo.git(&["checkout", "-q", "master"]);
+        repo.commit("shipped.txt", "the spec, shipped from another branch\n");
+
+        let before = audit_checkout(&repo.path, &spec, "master", None, true).await;
+
+        assert_eq!(head_of(&before.path), repo.git(&["rev-parse", "master"]));
+        assert_eq!(before.diff_base, "master");
+        assert!(changed_paths(&before).await.is_empty());
+
+        // The same audit worktree is then moved to the spec branch for the audit after a tree.
+        let after = audit_checkout(&repo.path, &spec, "master", None, false).await;
+
+        assert_eq!(head_of(&after.path), repo.git(&["rev-parse", &branch]));
+        assert_eq!(after.diff_base, "master");
     }
 
     // ---- Fix C: durable finish intents and the sweeper ---------------------------------------------
