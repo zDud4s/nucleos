@@ -356,12 +356,43 @@ pub async fn run_due(state: &crate::state::AppState) -> sqlx::Result<ExamReport>
     )
     .await?;
     for notice in &report.notices {
-        if let Err(error) = crate::channels::owner_notice::notify_owner(state, notice.clone()).await
-        {
+        if let Err(error) = notify_owner(state, notice.clone()).await {
             tracing::warn!(%error, "exam: owner notice failed");
         }
     }
     Ok(report)
+}
+
+/// Enqueues `text` to the primary channel's home conversation; with no destination the owner sees
+/// the work in the app only. `channels::owner_notice` does the same, but it compiles in the app
+/// crate, above this one.
+async fn notify_owner(state: &crate::state::AppState, text: String) -> sqlx::Result<()> {
+    use crate::channels::{access, contract, outbox};
+
+    let Some(primary) = access::primary(&state.pool).await? else {
+        return Ok(());
+    };
+    let Some(home) = access::home_conversation(&state.pool, primary).await? else {
+        return Ok(());
+    };
+    let mut tx = state.pool.begin().await?;
+    outbox::enqueue(
+        &mut tx,
+        &contract::ConversationKey::new(primary, home),
+        outbox::NewAction::Send {
+            reply_to: None,
+            parts: vec![contract::OutPart::Text { text }],
+            buttons: None,
+            silent: false,
+        },
+        outbox::Class::Notification,
+        None,
+        chrono::Utc::now(),
+    )
+    .await?;
+    tx.commit().await?;
+    outbox::wake(state, primary);
+    Ok(())
 }
 
 /// What preparing a principle's task set left to do in this visit.
