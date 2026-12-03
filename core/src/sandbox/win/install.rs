@@ -9,6 +9,7 @@
 use std::path::Path;
 
 use super::accounts::{self, DEFAULT_POOL_SIZE};
+use super::acl::{self, AceRecord, AceSpec};
 use super::registry::{Change, InstallRegistry};
 use super::wfp;
 use crate::secrets::SecretStore;
@@ -38,7 +39,14 @@ pub trait SandboxOs {
     fn delete_account(&self, name: &str) -> Result<(), OsError>;
     fn add_member(&self, group: &str, account: &str) -> Result<(), OsError>;
     fn remove_member(&self, group: &str, account: &str) -> Result<(), OsError>;
-    fn revoke(&self, path: &str, principal: &str) -> Result<(), OsError>;
+    /// The SID of the group `name`, as a string.
+    fn group_sid(&self, name: &str) -> Result<String, OsError>;
+    /// Whether exactly this entry is already on its object.
+    fn has_ace(&self, record: &AceRecord) -> Result<bool, OsError>;
+    /// Writes the entry `spec` describes on `path`.
+    fn add_ace(&self, path: &Path, spec: &AceSpec) -> Result<(), OsError>;
+    /// Removes the entry; one that is not there is not an error.
+    fn remove_ace(&self, record: &AceRecord) -> Result<(), OsError>;
     /// Creates every persistent WFP object of [`wfp::items`] for `group`, all or none.
     fn add_wfp(&self, group: &str, ports: wfp::Ports) -> Result<(), OsError>;
     /// Removes one WFP object by key.
@@ -233,9 +241,14 @@ pub fn uninstall(
                 (format!("delete account {name}"), result)
             }
             Change::Group { name } => (format!("delete group {name}"), os.delete_group(name)),
+            // No version of the installer wrote one; if a list has it, it stays and is reported.
             Change::Grant { path, principal } => (
                 format!("revoke {principal} on {path}"),
-                os.revoke(path, principal),
+                Err(OsError::Other("no automatic revert".into())),
+            ),
+            Change::Ace { record } => (
+                format!("remove the entry on {}", record.path.display()),
+                os.remove_ace(record),
             ),
             Change::Other { what } => match wfp::parse_entry(what) {
                 Some(item) => (format!("remove `{what}`"), os.remove_wfp(item)),
@@ -275,6 +288,52 @@ pub struct WindowsOs;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The SID of the local account or group `name`, as a string (`S-1-5-21-...`).
+fn local_sid_string(name: &str) -> Result<String, OsError> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
+
+    let name = wide(name);
+    // A SID is at most 68 bytes; u32 elements keep it aligned.
+    let mut sid = [0u32; 17];
+    let mut domain = [0u16; 256];
+    let mut sid_len = std::mem::size_of_val(&sid) as u32;
+    let mut domain_len = domain.len() as u32;
+    let mut kind: SID_NAME_USE = 0;
+    // SAFETY: `name` is NUL terminated and both buffers carry their own sizes.
+    let found = unsafe {
+        LookupAccountNameW(
+            std::ptr::null(),
+            name.as_ptr(),
+            sid.as_mut_ptr() as PSID,
+            &mut sid_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        )
+    };
+    if found == 0 {
+        return Err(OsError::NotFound);
+    }
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `sid` was just filled in by the lookup.
+    if unsafe { ConvertSidToStringSidW(sid.as_mut_ptr() as PSID, &mut text) } == 0 {
+        return Err(OsError::Other("cannot format the SID".into()));
+    }
+    let mut len = 0;
+    // SAFETY: the string is NUL terminated and freed once, after it is copied.
+    let out = unsafe {
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text as _);
+        out
+    };
+    Ok(out)
 }
 
 /// Maps a `NET_API_STATUS` to the installer's error class. 2224/2223/1379 are "already exists";
@@ -392,12 +451,26 @@ impl SandboxOs for WindowsOs {
         })
     }
 
-    fn revoke(&self, path: &str, principal: &str) -> Result<(), OsError> {
-        // Install makes no filesystem grant yet; a Grant entry here would be one this adapter
-        // cannot undo, so it is reported, never skipped.
-        Err(OsError::Other(format!(
-            "no revert for a grant of {principal} on {path}"
-        )))
+    fn group_sid(&self, name: &str) -> Result<String, OsError> {
+        local_sid_string(name)
+    }
+
+    fn has_ace(&self, record: &AceRecord) -> Result<bool, OsError> {
+        acl::is_present(record).map_err(|e| OsError::Other(e.to_string()))
+    }
+
+    fn add_ace(&self, path: &Path, spec: &AceSpec) -> Result<(), OsError> {
+        acl::apply(path, spec)
+            .map(drop)
+            .map_err(|e| OsError::Other(e.to_string()))
+    }
+
+    fn remove_ace(&self, record: &AceRecord) -> Result<(), OsError> {
+        match acl::revoke(record) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(OsError::NotFound),
+            Err(e) => Err(OsError::Other(e.to_string())),
+        }
     }
 
     fn add_wfp(&self, group: &str, ports: wfp::Ports) -> Result<(), OsError> {
@@ -423,6 +496,64 @@ mod tests {
         accounts: Mutex<BTreeSet<String>>,
         members: Mutex<BTreeSet<(String, String)>>,
         wfp: Mutex<BTreeSet<String>>,
+        aces: Mutex<Vec<AceRecord>>,
+    }
+
+    #[test]
+    fn every_ace_is_listed_first_and_uninstall_removes_only_what_install_added() {
+        use super::super::acl::GroupSid;
+        use super::super::grants::{self, Plan};
+
+        let data = tempfile::tempdir().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let kept = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(grants::project_objects(project.path())).unwrap();
+        let secrets = InMemorySecrets::default();
+        let os = FakeOs::new(data.path());
+
+        // Without an install the project grant does nothing.
+        assert!(!grants::grant_project_objects_with(&os, data.path(), project.path()).unwrap());
+        assert!(os.aces.lock().unwrap().is_empty());
+
+        let mut password = || "password".to_string();
+        install(&os, &secrets, data.path(), 1, &mut password).unwrap();
+
+        // An entry that was there before the install.
+        let sid = GroupSid::new(&os.group_sid(GROUP).unwrap()).unwrap();
+        let before = acl::record_for(kept.path(), &AceSpec::toolchain_grant(&sid)).unwrap();
+        os.aces.lock().unwrap().push(before.clone());
+
+        let plan = Plan {
+            toolchain: vec![
+                tools.path().to_path_buf(),
+                tools.path().join("absent"),
+                kept.path().to_path_buf(),
+            ],
+            ..Plan::default()
+        };
+        let report = grants::add_aces(&os, data.path(), &plan).unwrap();
+        assert_eq!(report.added, vec![tools.path().to_path_buf()]);
+        assert!(report.failed.is_empty());
+        assert!(
+            grants::add_aces(&os, data.path(), &plan)
+                .unwrap()
+                .added
+                .is_empty()
+        );
+        for _ in 0..2 {
+            assert!(grants::grant_project_objects_with(&os, data.path(), project.path()).unwrap());
+        }
+        let listed = InstallRegistry::load(data.path())
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|c| matches!(c, Change::Ace { .. }))
+            .count();
+        assert_eq!(listed, 2);
+
+        assert!(uninstall(&os, &secrets, data.path()).unwrap().is_empty());
+        assert_eq!(*os.aces.lock().unwrap(), vec![before]);
     }
 
     impl<'a> FakeOs<'a> {
@@ -434,6 +565,7 @@ mod tests {
                 accounts: Default::default(),
                 members: Default::default(),
                 wfp: Default::default(),
+                aces: Default::default(),
             }
         }
 
@@ -491,7 +623,26 @@ mod tests {
                 .remove(&(group.into(), account.into()));
             Ok(())
         }
-        fn revoke(&self, _: &str, _: &str) -> Result<(), OsError> {
+        fn group_sid(&self, _: &str) -> Result<String, OsError> {
+            Ok("S-1-5-21-1-2-3-1001".into())
+        }
+        fn has_ace(&self, record: &AceRecord) -> Result<bool, OsError> {
+            Ok(self.aces.lock().unwrap().contains(record))
+        }
+        fn add_ace(&self, path: &Path, spec: &AceSpec) -> Result<(), OsError> {
+            let record = acl::record_for(path, spec).unwrap();
+            self.assert_listed(Change::Ace {
+                record: record.clone(),
+            });
+            let op = format!("+ace {}", record.path.display());
+            self.ops.lock().unwrap().push(op);
+            self.aces.lock().unwrap().push(record);
+            Ok(())
+        }
+        fn remove_ace(&self, record: &AceRecord) -> Result<(), OsError> {
+            let op = format!("-ace {}", record.path.display());
+            self.ops.lock().unwrap().push(op);
+            self.aces.lock().unwrap().retain(|r| r != record);
             Ok(())
         }
         fn add_wfp(&self, group: &str, ports: wfp::Ports) -> Result<(), OsError> {
