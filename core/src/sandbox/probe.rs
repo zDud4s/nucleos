@@ -7,6 +7,8 @@
 //!
 //! The rules are portable and sit over [`ProbeOs`]; only the gathering and the launch are Windows.
 //!
+//! A check that did not run is a finding unless the check table declares it optional.
+//!
 //! Not covered here: the proxy does not exist yet (always pending, never a pass), and the indirect
 //! channels found in phase 0 are not checked.
 
@@ -63,6 +65,8 @@ pub struct Check {
     pub name: String,
     pub action: Action,
     pub expect: Expect,
+    /// Whether this platform may be armed without the check having run.
+    pub optional: bool,
 }
 
 impl Check {
@@ -151,6 +155,8 @@ pub fn run_checks(os: &dyn ProbeOs, checks: &[Check]) -> Report {
         Vec::new()
     });
     let ran = report.findings.is_empty();
+    // Listed after the real failures, so the banner names one of those first.
+    let mut not_run = Vec::new();
 
     let mut next = 0;
     for check in checks {
@@ -158,6 +164,13 @@ pub fn run_checks(os: &dyn ProbeOs, checks: &[Check]) -> Report {
             report
                 .lines
                 .push(format!("n/a      {} (pending)", check.name));
+            if !check.optional {
+                let mut place = check.place();
+                if place.is_empty() {
+                    place = "nucleos-sbx-probe".to_string();
+                }
+                not_run.push(Finding::new(place, format!("{}: não correu", check.name)));
+            }
             continue;
         }
         let seen = observed.get(next);
@@ -210,6 +223,7 @@ pub fn run_checks(os: &dyn ProbeOs, checks: &[Check]) -> Report {
                 .push(format!("not run  {} {}", check.name, check.place())),
         }
     }
+    report.findings.append(&mut not_run);
     report
 }
 
@@ -249,15 +263,18 @@ pub fn build_checks(inputs: &Inputs, nonce: &str) -> Vec<Check> {
                         canary: dir.join(format!("nucleos-probe-canary-{nonce}")),
                     },
                     expect: Expect::Denied,
+                    optional: false,
                 });
             }
         }
     }
+    // No check is optional today: one that cannot run keeps the sandbox from being armed.
     let mut push = |name: &str, action, expect| {
         checks.push(Check {
             name: name.to_string(),
             action,
             expect,
+            optional: false,
         })
     };
     push(
@@ -294,6 +311,42 @@ pub fn build_checks(inputs: &Inputs, nonce: &str) -> Vec<Check> {
     );
     push("connect-proxy", Action::Proxy, Expect::NotApplicable);
     checks
+}
+
+// ---- the reply deadline ----
+
+/// The probe process as the reply deadline sees it.
+#[cfg(any(windows, test))]
+trait ProbeProcess {
+    /// Kills the process and every descendant.
+    fn terminate(&self) -> io::Result<()>;
+    /// Resolves once none of them is left.
+    async fn gone(&mut self) -> io::Result<()>;
+}
+
+/// `exchange` within `reply`. Past it, the probe is killed and waited for (at most `reap`) before
+/// this returns, so that nothing can write a canary after the sweep.
+#[cfg(any(windows, test))]
+async fn answer_or_kill<T>(
+    process: &mut impl ProbeProcess,
+    exchange: impl Future<Output = T>,
+    reply: Duration,
+    reap: Duration,
+) -> Result<T, String> {
+    if let Ok(answer) = tokio::time::timeout(reply, exchange).await {
+        return Ok(answer);
+    }
+    let mut why = "the probe did not answer in time".to_string();
+    if let Err(e) = process.terminate() {
+        why.push_str(&format!("; killing it failed: {e}"));
+    }
+    // Waited for even after a failed kill: it may still end by itself.
+    match tokio::time::timeout(reap, process.gone()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => why.push_str(&format!("; waiting for it to end failed: {e}")),
+        Err(_) => why.push_str("; it is STILL running and may write after the sweep"),
+    }
+    Err(why)
 }
 
 // ---- the child ----
@@ -463,13 +516,15 @@ mod host {
     use crate::sandbox::win::accounts::PROBE_ACCOUNT;
     use crate::sandbox::win::acl::AceKind;
     use crate::sandbox::win::install::{GROUP, SandboxOs, WindowsOs, secret_key};
-    use crate::sandbox::win::launch::{LaunchError, LaunchSpec, Logon, launch};
+    use crate::sandbox::win::launch::{LaunchError, LaunchSpec, Logon, WinChild, launch};
     use crate::sandbox::win::registry::{Change, InstallRegistry};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::MetadataExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+    /// How long a killed probe is waited for.
+    const REAP_TIMEOUT: Duration = Duration::from_secs(10);
     const DRIVE_FIXED: u32 = 3;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
@@ -479,6 +534,21 @@ mod host {
     }
 
     struct WindowsProbe;
+
+    impl ProbeProcess for WinChild {
+        fn terminate(&self) -> io::Result<()> {
+            self.kill()
+        }
+
+        async fn gone(&mut self) -> io::Result<()> {
+            self.wait_async().await?;
+            // `wait_async` covers the child alone; descendants end on their own time.
+            while !self.process_ids()?.is_empty() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok(())
+        }
+    }
 
     impl ProbeOs for WindowsProbe {
         /// Must be called from a blocking thread of the runtime.
@@ -560,11 +630,10 @@ mod host {
                 _ => Ok(()),
             }
         };
-        let done = tokio::time::timeout(REPLY_TIMEOUT, exchange).await;
+        let done = answer_or_kill(&mut child, exchange, REPLY_TIMEOUT, REAP_TIMEOUT).await;
         // `stdin` stays open until here so the request is never cut short.
         drop(stdin);
-        done.map_err(|_| "the probe did not answer in time".to_string())?
-            .map_err(pipe_error)?;
+        done?.map_err(pipe_error)?;
         String::from_utf8_lossy(&text)
             .lines()
             .find_map(|l| l.strip_prefix(REPLY_PREFIX))
@@ -846,9 +915,12 @@ mod tests {
             assert_eq!(check.expect, want, "{check:?}");
         }
         assert_eq!(checks.len(), 9);
+        assert!(checks.iter().all(|c| !c.optional), "{checks:?}");
 
         let report = run_checks(&FakeOs::default(), &checks);
-        assert!(report.findings.is_empty(), "{:?}", report.findings);
+        // Only the proxy, which has not run.
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        assert_eq!(report.findings[0].place, "proxy");
         assert!(
             report
                 .lines
@@ -862,9 +934,81 @@ mod tests {
             writable: vec!["/tools/bin".into()],
         };
         let report = run_checks(&os, &build_checks(&inputs(), "n"));
-        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+        // The writable directory, then the proxy that has not run.
+        assert_eq!(report.findings.len(), 2, "{:?}", report.findings);
         assert_eq!(report.findings[0].place, "/tools/bin");
         assert!(report.findings[0].why.contains("nucleos-probe-canary-n"));
+    }
+
+    #[test]
+    fn a_check_that_did_not_run_blocks_armed() {
+        let mut inputs = inputs();
+        inputs.unlisted_folder = None;
+        let mut checks = build_checks(&inputs, "n");
+        for name in ["list-ungranted-folder", "connect-proxy"] {
+            let only: Vec<Check> = checks.iter().filter(|c| c.name == name).cloned().collect();
+            let report = run_checks(&FakeOs::default(), &only);
+            let status = crate::sandbox::judge(&report.findings, &[]);
+            assert!(status.refuses_runs(), "{name}: {status:?}");
+            let banner = status.banner().expect("a banner");
+            assert!(banner.contains(&format!("{name}: não correu")), "{banner}");
+        }
+
+        for check in &mut checks {
+            check.optional = check.expect == Expect::NotApplicable;
+        }
+        let report = run_checks(&FakeOs::default(), &checks);
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
+    type Events = std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>;
+
+    struct HungProcess(Events);
+
+    impl ProbeProcess for HungProcess {
+        fn terminate(&self) -> io::Result<()> {
+            self.0.borrow_mut().push("kill");
+            Err(io::Error::other("kill refused"))
+        }
+
+        async fn gone(&mut self) -> io::Result<()> {
+            self.0.borrow_mut().push("gone");
+            Ok(())
+        }
+    }
+
+    /// A probe account whose process never answers.
+    struct HungOs(Events);
+
+    impl ProbeOs for HungOs {
+        fn observe(&self, _: &[Check]) -> Result<Vec<Observed>, String> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime")
+                .block_on(answer_or_kill(
+                    &mut HungProcess(self.0.clone()),
+                    std::future::pending(),
+                    Duration::from_millis(10),
+                    Duration::from_secs(5),
+                ))
+        }
+
+        fn take_canary(&self, _: &Path) -> Option<io::Result<()>> {
+            self.0.borrow_mut().push("sweep");
+            None
+        }
+    }
+
+    #[test]
+    fn a_timed_out_probe_is_killed_before_the_sweep() {
+        let events = Events::default();
+        let report = run_checks(&HungOs(events.clone()), &build_checks(&inputs(), "n"));
+        let events = events.borrow();
+        assert_eq!(events[..3], ["kill", "gone", "sweep"], "{events:?}");
+        let why = &report.findings[0].why;
+        assert!(why.contains("did not answer in time"), "{why}");
+        assert!(why.contains("kill refused"), "{why}");
     }
 
     #[test]
