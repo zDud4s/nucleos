@@ -1068,7 +1068,7 @@ async fn landing_step(
     if !root_is_done(pool, &job.root_node_id).await? {
         // A root that will never report `done` (dropped) with its work already on the
         // integration branch another way: the tree finishes as landed instead of waiting forever.
-        super::already_landed::finish_if_already_landed(pool, job).await?;
+        super::already_landed::finish_if_already_landed(state, job).await?;
         return Ok(());
     }
     let empty = is_empty_tree(&job.manifest);
@@ -1093,6 +1093,11 @@ async fn landing_step(
     if !integration {
         return finish_held(pool, job).await;
     }
+    // Nothing left to land is a landing, not a failure. Looked at before the allowance, so a tree
+    // already parked on it settles too.
+    if super::already_landed::finish_if_already_landed(state, job).await? {
+        return Ok(());
+    }
     // Past the allowance of failed landings the owner decides; an answer is a fresh one.
     if !super::retry::land_allowed(pool, job, parks).await? {
         return Ok(());
@@ -1108,6 +1113,11 @@ async fn landing_step(
     .await
     {
         Ok(_) => Ok(()),
+        // The branch reached the target since the look above: no attempt, the same finish.
+        Err(LandingError::NothingToLand(_)) => {
+            super::already_landed::finish_if_already_landed(state, job).await?;
+            Ok(())
+        }
         Err(LandingError::LandRefused(reason)) => {
             // `land_job` recorded it as `land_refusal`; the job stays open and the refusal counts.
             tracing::warn!(job = %job.id, %reason, "the landing was refused");
@@ -1118,7 +1128,7 @@ async fn landing_step(
 }
 
 /// Ends a job that does not land: `finished`, with `landing = "held"`, the integration branch
-/// untouched. `settle_land` is the only other writer of `finished`.
+/// untouched. `landing::finish_landed` is the only other writer of `finished`.
 pub(super) async fn finish_held(pool: &SqlitePool, job: &mut TreeJob) -> Result<(), String> {
     job.state = JOB_TERMINAL_STATE.to_owned();
     job.manifest.state = JOB_TERMINAL_STATE.to_owned();
@@ -3003,13 +3013,85 @@ pub(super) mod tests {
         assert_eq!(fx.requests().await, 1, "settling queued nothing");
     }
 
+    /// A declared integration branch that does not exist makes every landing a genuine refusal.
+    async fn set_integration_branch(fx: &Fixture, branch: &str) {
+        sqlx::query("UPDATE autopilot_state SET integration_branch = ? WHERE project_id = ?")
+            .bind(branch)
+            .bind(PROJECT)
+            .execute(&fx.state.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Leaves `feat/tree` already part of `master`, with a stale conflict text on the job.
+    async fn job_with_nothing_to_land(fx: &Fixture, job: &str) {
+        assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
+        assert!(git_in(&fx.repo, &["branch", "-f", "feat/tree", "master"]));
+        fx.seed_job(job, vec![merged_branch("api", None)], Some("integration"))
+            .await;
+        let mut seeded = fx.job(job).await;
+        seeded
+            .manifest
+            .extra
+            .insert("land_failure".to_owned(), json!("an old conflict"));
+        store::update(&fx.state.pool, &seeded).await.unwrap();
+        fx.root_done(job).await;
+    }
+
+    async fn assert_finished_as_landed(fx: &Fixture, job: &str) {
+        let stored = fx.job(job).await;
+        assert_eq!(stored.state, "finished");
+        assert_eq!(stored.manifest.state, "finished");
+        assert_eq!(
+            stored.manifest.extra.get("land_sha"),
+            Some(&json!(sha_of(&fx.repo, "master")))
+        );
+        assert!(!stored.manifest.extra.contains_key("land_failure"));
+        assert!(!stored.manifest.extra.contains_key("land_refusal"));
+        assert_eq!(land_attempts(fx, job).await, None);
+        assert!(fx.open_questions(job, &root_node_of(job)).await.is_empty());
+        assert_eq!(fx.requests().await, 0, "nothing is queued");
+    }
+
+    #[tokio::test]
+    async fn a_tree_with_nothing_to_land_finishes_as_landed() {
+        const JOB: &str = "drv-nothing-to-land";
+        let fx = Fixture::new().await;
+        job_with_nothing_to_land(&fx, JOB).await;
+        let gate = FakeGate::answering(vec![]);
+
+        fx.tick(JOB, &gate).await;
+
+        assert_finished_as_landed(&fx, JOB).await;
+        assert!(owner_notices(&fx).await.is_empty());
+    }
+
+    /// A tree already parked past the cap settles on the next pass, closing its question.
+    #[tokio::test]
+    async fn a_parked_tree_with_nothing_to_land_settles_past_the_cap() {
+        const JOB: &str = "drv-nothing-to-land-cap";
+        let fx = Fixture::new().await;
+        job_with_nothing_to_land(&fx, JOB).await;
+        set_integration_branch(&fx, "gone").await;
+        let gate = FakeGate::answering(vec![]);
+        for _ in 0..(LAND_ATTEMPTS + 1) {
+            fx.tick(JOB, &gate).await;
+        }
+        assert_eq!(land_attempts(&fx, JOB).await, Some(LAND_ATTEMPTS));
+        assert_eq!(fx.open_questions(JOB, &root_node_of(JOB)).await.len(), 1);
+
+        set_integration_branch(&fx, "master").await;
+        fx.tick(JOB, &gate).await;
+
+        assert_finished_as_landed(&fx, JOB).await;
+    }
+
     #[tokio::test]
     async fn a_land_refusal_is_recorded_and_the_job_stays_open() {
         const JOB: &str = "drv-refusal";
         let fx = Fixture::new().await;
-        // `feat/tree` is `master`, so the landing is refused as nothing to land.
         assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
-        assert!(git_in(&fx.repo, &["branch", "-f", "feat/tree", "master"]));
+        set_integration_branch(&fx, "gone").await;
         fx.seed_job(JOB, vec![merged_branch("api", None)], Some("integration"))
             .await;
         fx.root_done(JOB).await;
@@ -3022,7 +3104,8 @@ pub(super) mod tests {
         let refusal = stored.manifest.extra["land_refusal"]
             .as_str()
             .expect("the refusal is recorded");
-        assert!(refusal.contains("nothing to land"), "{refusal}");
+        assert!(refusal.contains("does not exist"), "{refusal}");
+        assert_eq!(land_attempts(&fx, JOB).await, Some(2));
         assert!(!stored.manifest.extra.contains_key("land_id"));
         assert_eq!(stored.state, "open");
         assert_eq!(stored.manifest.state, "open");
@@ -3068,9 +3151,8 @@ pub(super) mod tests {
     async fn a_land_stuck_after_retries_notifies() {
         const JOB: &str = "drv-notice-land";
         let fx = Fixture::new().await;
-        // `feat/tree` is `master`, so every landing is refused as nothing to land.
         assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
-        assert!(git_in(&fx.repo, &["branch", "-f", "feat/tree", "master"]));
+        set_integration_branch(&fx, "gone").await;
         fx.seed_job(JOB, vec![merged_branch("api", None)], Some("integration"))
             .await;
         fx.root_done(JOB).await;
@@ -3082,16 +3164,15 @@ pub(super) mod tests {
 
         let notices = owner_notices(&fx).await;
         assert_eq!(notices.len(), 1, "{notices:?}");
-        assert!(notices[0].contains("nothing to land"), "{notices:?}");
+        assert!(notices[0].contains("does not exist"), "{notices:?}");
     }
 
     #[tokio::test]
     async fn a_land_refusal_parks_after_the_cap() {
         const JOB: &str = "drv-refusal-cap";
         let fx = Fixture::new().await;
-        // `feat/tree` is `master`, so every landing is refused as nothing to land.
         assert!(git_in(&fx.repo, &["checkout", "-q", "master"]));
-        assert!(git_in(&fx.repo, &["branch", "-f", "feat/tree", "master"]));
+        set_integration_branch(&fx, "gone").await;
         fx.seed_job(JOB, vec![merged_branch("api", None)], Some("integration"))
             .await;
         fx.root_done(JOB).await;
@@ -3110,7 +3191,7 @@ pub(super) mod tests {
         let questions = fx.open_questions(JOB, &root).await;
         assert_eq!(questions.len(), 1, "the owner is asked once: {questions:?}");
         assert!(
-            questions[0].contains("nothing to land"),
+            questions[0].contains("does not exist"),
             "{:?}",
             questions[0]
         );
